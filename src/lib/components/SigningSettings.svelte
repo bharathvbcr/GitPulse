@@ -40,7 +40,7 @@
 <div class="flex flex-col gap-1.5 pt-2" data-testid="commit-signing">
   <span class="text-xs text-textPrimary">Commit signing</span>
   <p class="text-micro text-textMuted leading-snug">
-    Lets the terminal sessions Waylode sandboxes itself, those whose program brings no sandbox of its own, and sessions in containers have commits and tags signed with your key, outside the sandbox. Claude Code, Codex and Antigravity in their own sandboxes, Mavi threads and Native sessions do not use it. Outside Waylode's own sandbox, git there follows the git settings in force there, including the repository's own, which can choose the signing program, as in any terminal. The commits Waylode makes itself do the same. In a Mavi thread that Waylode sandboxes itself, a commit that needs a signature fails while signing is on.
+    Lets the terminal sessions Waylode sandboxes itself, those whose program brings no sandbox of its own, and sessions in containers have commits and tags signed with your key, outside the sandbox. Claude Code, Codex and Antigravity in their own sandboxes, Manvi threads and Native sessions do not use it. Outside Waylode's own sandbox, git there follows the git settings in force there, including the repository's own, which can choose the signing program, as in any terminal. The commits Waylode makes itself do the same. In a Manvi thread that Waylode sandboxes itself, a commit that needs a signature fails while signing is on.
   </p>
   <p class="text-micro text-textMuted break-all">{signingStatus(view.savedPolicy)}</p>
 

@@ -822,7 +822,7 @@
   function statusTone(status: string): string {
     const s = status.toLowerCase();
     if (["passed", "completed", "done", "winner", "verified", "landed"].includes(s)) return "ok";
-    if (s === "interrupted") return "warn";
+    if (s === "interrupted" || s === "imported") return "warn";
     if (s === "failed" || s === "error") return "danger";
     if (s === "running" || s === "in_progress") return "accent";
     return "neutral";
@@ -941,7 +941,7 @@
                     <span>{startingCampaignId === campaign.id ? "Starting…" : campaign.status === "waiting" ? "Continue" : "Start"}</span>
                   </button>
                 {/if}
-                {#if campaign.status === "running" || campaign.status === "pending" || campaign.status === "waiting"}
+                {#if ["running", "pending", "waiting", "imported"].includes(campaign.status)}
                   <button
                     type="button"
                     class="gp-btn"

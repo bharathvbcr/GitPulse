@@ -197,12 +197,13 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release or read a secret before they pass", () => {
     // Core release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "headless-suite", "publish", "attest", "sign-manifests", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "headless-suite", "sbom", "publish", "attest", "sign-manifests", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
     expect(needs("headless-cli")).toEqual(["preflight"]);
     expect(needs("headless-suite")).toEqual(["preflight"]);
+    expect(needs("sbom")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release"]);
     // The builds are build-installers.yml: a matrix for Linux and Windows and three jobs for macOS.
@@ -234,9 +235,14 @@ describe("release workflow contracts", () => {
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(reach), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
-    // sign's own block names no secret; the workflow it calls reads the signing key.
+    // sign passes the signing secrets by name to the workflow it calls, which reads
+    // them. It holds no repository token, and it waits for the tests.
     expect(calledWorkflow(job("sign"))).toBe("sign-installers.yml");
-    expect(holdsToken(job("sign"))).toBe(false);
+    expect(holdsToken(job("sign"))).toBe(true);
+    // The signing secrets are all it passes: no repository token, and no write grant.
+    expect(job("sign")).not.toMatch(/GH_TOKEN|GITHUB_TOKEN|github\.token/i);
+    expect(writeGrants(job("sign"))).toEqual([]);
+    expect(needs("sign")).toContain("tests");
     expect(holdsToken(signWorkflow)).toBe(true);
     for (const name of ["prepare", "publish", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
@@ -249,7 +255,7 @@ describe("release workflow contracts", () => {
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
-    for (const name of ["tests", "headless-cli", "headless-suite"]) {
+    for (const name of ["tests", "headless-cli", "headless-suite", "sbom"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -283,7 +289,7 @@ describe("release workflow contracts", () => {
     expect(jobIn(nightlyWorkflow, "build")).not.toContain("retention-days");
     // publish waits for the signatures, headless CLI archives, and headless suite archives as it waits for the builds, and verify names every job it reports.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "headless-suite"]);
-    for (const name of ["release", "sign", "headless-cli", "headless-suite", "publish", "attest", "sign-manifests"]) {
+    for (const name of ["release", "sign", "headless-cli", "headless-suite", "sbom", "publish", "attest", "sign-manifests"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -300,7 +306,7 @@ describe("release workflow contracts", () => {
     expect(buildManvi).toContain(
       'cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop',
     );
-    expect(buildManvi).toContain(
+    expect(suiteSteps.find((step) => step.includes("- name: Build Go Programs"))).toContain(
       'CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge',
     );
     expect(stageSuite).toContain(
@@ -309,6 +315,19 @@ describe("release workflow contracts", () => {
     expect(stageSuite).toContain('cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"');
     expect(stageSuite).toContain("expected+=(manvi-proxy-bridge)");
     expect(headlessSuite).not.toContain("_suite_deps/Manvi/crates/manvi-desktop");
+  });
+
+  it("links the C runtime into the Windows archive programs, not through the installer builds", () => {
+    const builds = [job("headless-cli"), job("headless-suite")].flatMap(steps).filter((step) => /^ +cargo build /m.test(step));
+    expect(builds).toHaveLength(4);
+    for (const build of builds) {
+      for (const target of ["X86_64", "AARCH64"]) {
+        expect(build).toContain(`          CARGO_TARGET_${target}_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"\n`);
+      }
+    }
+    // The app gets its runtime from tauri-build. RUSTFLAGS would replace the flags above.
+    expect(buildWorkflow).not.toContain("crt-static");
+    expect(workflow).not.toMatch(/^\s+(CARGO_ENCODED_)?RUSTFLAGS:/m);
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -416,7 +435,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2",
     "tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1",
-    "taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2",
+    "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
     "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4",
     "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
@@ -428,8 +447,8 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  // preflight, tests, prepare, headless-cli, headless-suite (3 checkouts), publish, attest, sign-manifests, verify; the build and sign checkouts live in the reusable workflows.
-  expect(checkouts).toHaveLength(11);
+  // preflight, tests, prepare, headless-cli, headless-suite (3 checkouts), sbom, publish, attest, sign-manifests, verify; the build and sign checkouts live in the reusable workflows.
+  expect(checkouts).toHaveLength(12);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -588,13 +607,8 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, sbom, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(attest).toContain(
-    "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
-  );
-  expect(attest).toContain("upload-release-assets: false");
-  expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
   expect(attest).toContain("RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
@@ -604,7 +618,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(signWorkflow).not.toContain("id-token:");
   expect(signWorkflow).not.toContain("attestations:");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest, sign-manifests]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, sbom, publish, attest, sign-manifests]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
   expect(verify).toContain('if [ "${{ needs.sign-manifests.result }}" != "success" ]; then');
 
@@ -619,6 +633,73 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(sign).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
   expect(verify).toContain("node scripts/sign-manifest.mjs --verify");
   expect(verify).toContain("gpg --batch --verify \"$asc\" \"$sums\"");
+});
+
+it("makes the SBOMs in a read-only job and checks their digests before attest signs anything", () => {
+  const sbom = job("sbom");
+  const attest = job("attest");
+  // Its own block, not the inherited default: the grant is stated and is read-only.
+  expect(grantsAt(sbom, 4)).toEqual([]);
+  expect(sbom).toContain("    permissions:\n      contents: read\n    outputs:\n");
+  expect(holdsToken(sbom)).toBe(false);
+  expect(sbom).toContain("uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4");
+  expect(sbom).toContain("upload-artifact: false");
+  expect(sbom).toContain("upload-release-assets: false");
+  expect(sbom).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(sbom).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(sbom).toContain("git diff --exit-code -- src-tauri/Cargo.lock");
+  // The SBOMs are made with this Bun: never one restored from a shared cache.
+  expect(sbom.match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(1);
+  expect(sbom).toMatch(/^ {10}no-cache: true$/m);
+  // The job that can write the release and sign runs none of those tools.
+  expect(attest).not.toMatch(/bun install|setup-bun|rust-toolchain|install-action|cyclonedx|sbom-action/);
+
+  // Handed over as an artifact publish cannot mistake for an installer, by exact name and digest.
+  const uploaded = /uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/.exec(sbom)?.[1] ?? "";
+  expect(uploaded).toBe("release-sboms");
+  expect(uploaded.startsWith("release-assets-")).toBe(false);
+  expect(sbom).toContain("if-no-files-found: error");
+  expect(sbom).toContain("retention-days: 7");
+  expect(attest).toContain(`          name: ${uploaded}\n          path: \${{ runner.temp }}/release-sboms\n`);
+  expect(attest).toContain("RELEASE_SBOM_SPDX: ${{ runner.temp }}/release-sboms/sbom.spdx.json");
+  expect(attest).toContain("RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json");
+  const at = (text: string) => attest.indexOf(text);
+  expect(at("- name: Download Staged SBOMs")).toBeGreaterThan(-1);
+  expect(at("- name: Verify Staged SBOM Digests")).toBeGreaterThan(at("- name: Download Staged SBOMs"));
+  expect(at("run: node scripts/release-state.mjs attest")).toBeGreaterThan(at("- name: Verify Staged SBOM Digests"));
+});
+
+it.skipIf(process.platform !== "linux")("refuses an SBOM whose digest is missing or is not the one the sbom job reported", () => {
+  const script = (block: string, name: string) => {
+    const step = steps(block).find(text => text.includes(`- name: ${name}\n`)) ?? "";
+    // Values reach the script through env, never pasted into its text.
+    const body = step.slice(step.indexOf("        run: |\n") + "        run: |\n".length).split("\n\n      #")[0];
+    expect(body, name).not.toContain("${{");
+    return body.split("\n").map(line => line.slice(10)).join("\n");
+  };
+  const dir = mkdtempSync(path.join(tmpdir(), "waylode-sbom-"));
+  try {
+    const run = (text: string, env: Record<string, string>) => spawnSync("bash", ["-c", text], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", RUNNER_TEMP: dir, ...env } });
+    writeFileSync(path.join(dir, "sbom.spdx.json"), "{}\n");
+    writeFileSync(path.join(dir, "sbom.cargo.cdx.json"), "[]\n");
+    const output = path.join(dir, "output");
+    expect(run(script(job("sbom"), "Stage SBOMs"), { GITHUB_OUTPUT: output }).status).toBe(0);
+    const reported = Object.fromEntries(readFileSync(output, "utf8").trim().split("\n").map(line => line.split("=")));
+    const good = { SPDX_SHA256: reported.spdx_sha256, CARGO_SHA256: reported.cargo_sha256 };
+    expect(good.SPDX_SHA256).toBe(createHash("sha256").update("{}\n").digest("hex"));
+    expect(good.CARGO_SHA256).toBe(createHash("sha256").update("[]\n").digest("hex"));
+
+    const verify = script(job("attest"), "Verify Staged SBOM Digests");
+    expect(run(verify, good).status).toBe(0);
+    expect(run(verify, { ...good, SPDX_SHA256: "" }).status).toBe(1);
+    expect(run(verify, { ...good, CARGO_SHA256: "" }).status).toBe(1);
+    writeFileSync(path.join(dir, "release-sboms", "sbom.cargo.cdx.json"), "[1]\n");
+    const changed = run(verify, good);
+    expect(changed.status).toBe(1);
+    expect(changed.stdout).toContain("::error::sbom.cargo.cdx.json is not the file the sbom job made");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
@@ -655,17 +736,28 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(Number.isInteger(limit) && limit > 0, `matrix leg ${platform} has no limit`).toBe(true);
     limits.set(platform, limit);
   }
-  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in 47562712800).
-  const slowestOtherLegMinutes = 57.5;
+  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in
+  // 47562712800); ci.yml's ARM bundle on Windows took 71 minutes in run 52030182307.
+  const slowestOtherLegMinutes = 71;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
+  // Ceilings for builds nobody has timed as they are now: each Linux leg builds the
+  // bundle and then the headless programs, and the Windows ones grew since.
+  for (const [platform, least] of [["ubuntu-22.04", 300], ["ubuntu-22.04-arm", 300], ["windows-latest", 180], ["windows-11-arm", 180]] as const) {
+    expect(limits.get(platform), platform).toBeGreaterThanOrEqual(least);
+  }
+  for (const name of ["headless-cli", "headless-suite"]) {
+    expect(Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]), name).toBeGreaterThanOrEqual(300);
+    expect(job(name), name).toContain("sysctl vm.swapusage");
+  }
+  expect(buildJob("macos-arch")).toContain("sysctl vm.swapusage");
   // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
   // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
   // in 47702893706.
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob("macos-arch"))?.[1]);
-  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
+  expect(archLimit).toBeGreaterThanOrEqual(300);
   expect(archLimit).toBeLessThanOrEqual(360);
   for (const name of ["macos-frontend", "macos-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob(name))?.[1]);
@@ -694,8 +786,6 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   const arch = buildJob("macos-arch");
   expect(arch).toContain("triple: [aarch64-apple-darwin, x86_64-apple-darwin]");
   expect(arch).toContain("targets: ${{ matrix.triple }}");
-  // The Rust cache of one architecture is no use to the other.
-  expect(arch).toContain("key: ${{ matrix.triple }}");
   expect(arch).not.toMatch(/bun run build$/m);
   expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
   expect(arch).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
@@ -838,7 +928,9 @@ else {
       expect(run.calls.every((call) => call.prompt === "1")).toBe(true);
     });
 
-    it("retries a transient failure after removing that name's partial asset", () => {
+    // Starts a process for each of some thirty requests, which takes over five
+    // seconds on a busy machine.
+    it("retries a transient failure after removing that name's partial asset", { timeout: 30_000 }, () => {
       const transient: Reply[] = [{ status: 503, leaves: true }, { status: 429 }, { status: 408, leaves: true }, { leaves: true }, { signal: true, leaves: true }];
       const run = publish({
         posts: {
@@ -897,22 +989,136 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
   // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
-  // The installer builds live in build-installers.yml, which release.yml calls.
-  const steps = [workflow, buildWorkflow].flatMap((text) => text.split("uses: Swatinem/rust-cache@").slice(1));
-  expect(steps.length).toBeGreaterThanOrEqual(2);
+  // The tests job is the only one left with a Rust cache: the installer builds hold none (next test).
+  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(steps).toHaveLength(1);
   for (const step of steps) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
   }
 });
 
-it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
+/**
+ * Every step of a workflow that can restore a GitHub Actions cache. Only the
+ * actions listed here are known to restore none, so an action that is new to the
+ * file is a problem until someone has read whether it caches by default.
+ */
+function cacheRestoreProblems(yaml: string, jobs = jobNamesOf(yaml)): string[] {
+  const noCacheActions = new Set([
+    "actions/checkout", "actions/setup-node", "actions/upload-artifact", "actions/download-artifact",
+    "dtolnay/rust-toolchain", "tauri-apps/tauri-action", "./.github/actions/download-release-assets",
+    "taiki-e/install-action", "sigstore/cosign-installer", "anchore/sbom-action", "actions/attest-build-provenance",
+    "docker/login-action", "docker/metadata-action",
+  ]);
+  // Actions that cache unless an input says otherwise: the line each step must carry.
+  const offByInput = new Map([
+    ["oven-sh/setup-bun", "no-cache: true"],
+    ["actions/setup-go", "cache: false"],
+    ["docker/setup-qemu-action", "cache-image: false"],
+    ["docker/setup-buildx-action", "cache-binary: false"],
+  ]);
+  // The layer cache is allowed to runs that publish nothing: empty on a `v*` tag.
+  const offOnATag: Record<string, string> = {
+    "cache-from": "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}",
+    "cache-to": "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}",
+  };
+  const problems: string[] = [];
+  for (const name of jobs) {
+    for (const step of jobIn(yaml, name).replace(/^\s*#.*$/gm, "").split(/\n(?= {6}- )/).slice(1)) {
+      const label = `${name} / ${/- name: (.+)/.exec(step)?.[1] ?? "unnamed step"}`;
+      const action = /^\s+(?:- )?uses: ([^@\s]+)/m.exec(step)?.[1];
+      const required = action === undefined ? undefined : offByInput.get(action);
+      if (action === "docker/build-push-action") {
+        for (const [, key, value] of step.matchAll(/^ {10}(cache-from|cache-to): *(.*)$/gm)) {
+          if (value !== offOnATag[key]) problems.push(`${label}: ${key} is used on a tag`);
+        }
+      } else if (required !== undefined) {
+        if (!step.split("\n").includes(`          ${required}`)) problems.push(`${label}: ${action} without ${required}`);
+      } else if (action !== undefined && !noCacheActions.has(action)) {
+        problems.push(`${label}: ${action} is not known to restore no cache`);
+      }
+      if (/^ {10}(?:cache|package-manager-cache): (?!false$)/m.test(step)) problems.push(`${label}: turns a cache on`);
+    }
+  }
+  return problems;
+}
+
+it("restores no cache into an installer build", () => {
+  // Any job that runs on main can write a cache entry, and tag pushes, dispatches and nightlies
+  // read main's entries. One restored here would be compiled into installers that are then signed.
+  expect(buildJobNames).toEqual(["build", "macos-frontend", "macos-arch", "macos-bundle"]);
+  expect(cacheRestoreProblems(buildWorkflow)).toEqual([]);
+  expect(buildWorkflow.match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(4);
+  // setup-node caches on its own only when package.json names npm as the package manager.
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { packageManager?: string; devEngines?: unknown };
+  expect(manifest.packageManager).toMatch(/^bun@/);
+  expect(manifest.devEngines).toBeUndefined();
+
+  // The check itself: each way a cache could come back is reported, in the job it came back to.
+  const withStep = (step: string) => buildWorkflow.replace("      - name: Setup Bun\n", `${step}      - name: Setup Bun\n`);
+  expect(cacheRestoreProblems(withStep("      - name: Rust Cache\n        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n")))
+    .toEqual(["build / Rust Cache: Swatinem/rust-cache is not known to restore no cache"]);
+  expect(cacheRestoreProblems(withStep("      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n")))
+    .toEqual(["build / unnamed step: actions/cache/restore is not known to restore no cache"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", ""))).toEqual(["build / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", "          no-cache: false\n"))).toEqual(["build / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          node-version: 22\n", "          node-version: 22\n          cache: npm\n")))
+    .toEqual(["build / Setup Node.js: turns a cache on"]);
+});
+
+it("restores no cache into any job that builds, attests or publishes what is released", () => {
+  const read = (path: string) => readFileSync(new URL(`../.github/${path}`, import.meta.url), "utf8");
+  const headless = read("workflows/headless-release.yml");
+  // preflight and tests build nothing that is published. Every other job of release.yml is held,
+  // a new one included.
+  const releaseJobs = jobNamesOf(workflow).filter((name) => name !== "preflight" && name !== "tests");
+  expect(releaseJobs).toEqual(expect.arrayContaining(["headless-cli", "headless-suite", "publish", "attest", "sign-manifests"]));
+  expect(cacheRestoreProblems(workflow, releaseJobs)).toEqual([]);
+  expect(cacheRestoreProblems(headless)).toEqual([]);
+  // The job names are pinned too: a file in which none was found would report no problem.
+  for (const [file, jobs] of Object.entries({
+    "sign-installers.yml": ["sign-macos", "sign-windows", "sign"],
+    "nightly.yml": ["plan", "tag", "build", "sign", "publish", "manifests", "cleanup", "prune"],
+    "channel-manifests.yml": ["publish"],
+    "publish-homebrew.yml": ["verify", "publish"],
+  })) {
+    expect(jobNamesOf(read(`workflows/${file}`)), file).toEqual(jobs);
+    expect(cacheRestoreProblems(read(`workflows/${file}`)), file).toEqual([]);
+  }
+  // The local action those jobs use does nothing but download this run's artifacts.
+  const local = read("actions/download-release-assets/action.yml").match(/uses: [^@\s]+/g) ?? [];
+  expect(new Set(local)).toEqual(new Set(["uses: actions/download-artifact"]));
+
+  // The check itself: each cache that could come back is reported.
+  const problemsAfter = (yaml: string, from: string, to: string, jobs?: string[]) => {
+    expect(yaml).toContain(from);
+    return cacheRestoreProblems(yaml.replace(from, to), jobs);
+  };
+  const image = "oci-image / Build and push multi-arch headless OCI image";
+  expect(problemsAfter(headless, "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}", "type=gha"))
+    .toEqual([`${image}: cache-from is used on a tag`]);
+  expect(problemsAfter(headless, "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}", "type=gha,mode=max"))
+    .toEqual([`${image}: cache-to is used on a tag`]);
+  expect(problemsAfter(headless, "          cache-image: false\n", ""))
+    .toEqual(["oci-image / Set up QEMU: docker/setup-qemu-action without cache-image: false"]);
+  expect(problemsAfter(headless, "          cache-binary: false\n", ""))
+    .toEqual(["oci-image / Set up Docker Buildx: docker/setup-buildx-action without cache-binary: false"]);
+  expect(problemsAfter(read("workflows/sign-installers.yml"), "          no-cache: true\n", ""))
+    .toEqual(["sign / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
+  const suite = jobIn(workflow, "headless-suite");
+  expect(cacheRestoreProblems(workflow.replace(suite, suite.replace("cache: false", "cache: true")), releaseJobs))
+    .toEqual(expect.arrayContaining([expect.stringMatching(/^headless-suite \/ .*actions\/setup-go without cache: false$/)]));
+  const cli = jobIn(workflow, "headless-cli");
+  const cached = cli.replace("    steps:\n", "    steps:\n      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n");
+  expect(cacheRestoreProblems(workflow.replace(cli, cached), releaseJobs))
+    .toEqual(["headless-cli / unnamed step: Swatinem/rust-cache is not known to restore no cache"]);
+});
+
+it("verifies per-leg installer names, macOS app bundle integrity, and release waylode-ptyd symbols", () => {
   const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = buildJob("build");
-  expect(release).toContain("cache-on-failure: true");
-  expect(buildJob("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
   expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
   expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
@@ -1063,4 +1269,33 @@ describe("the public keys for signed helper downloads", () => {
     expect(refused.status).toBe(1);
     expect(refused.stdout).not.toContain("went on");
   });
+});
+
+// In bash's double quotes `\$` is a dollar sign and nothing more, so `\${ASSET}`
+// reached PowerShell unexpanded and the zip landed beside the folder.
+it.skipIf(process.platform === "win32")("writes every zip inside the folder that is uploaded", () => {
+  const dir = new URL("../.github/workflows/", import.meta.url);
+  const lines = readdirSync(dir)
+    .filter((name) => name.endsWith(".yml"))
+    .flatMap((name) => readFileSync(new URL(name, dir), "utf8").split("\n"))
+    .filter((line) => !/^\s*#/.test(line) && line.includes("Compress-Archive"));
+  expect(lines.length).toBeGreaterThanOrEqual(2);
+  for (const line of lines) {
+    const ran = spawnSync("bash", ["-c", `powershell() { printf '%s' "$3"; }\n${line.trim()}`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, STAGE_DIR: "S", OUT_DIR: "O", ASSET: "a.zip" },
+    });
+    expect(ran.stdout, line.trim()).toBe("Compress-Archive -Path 'S\\*' -DestinationPath 'O\\a.zip' -Force");
+  }
+});
+
+it("builds the suite's Go programs before any of its Rust builds", () => {
+  const suite = job("headless-suite");
+  const firstRust = suite.indexOf("cargo build");
+  for (const program of ["./cmd/devcouncil", "./cmd/manvi", "./cmd/anthropic-account", "./cmd/manvi-proxy-bridge"]) {
+    const at = suite.indexOf(`go build -o`, suite.indexOf("- name: Build Go Programs"));
+    expect(at, program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeLessThan(firstRust);
+  }
 });

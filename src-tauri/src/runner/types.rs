@@ -94,6 +94,8 @@ pub struct RunnerView {
     /// RFC 3339.
     pub added_at: String,
     pub target: String,
+    /// Commands run in a container there, not on the machine ssh reaches.
+    pub container: bool,
     pub last_probe: Option<RunnerProbe>,
     /// RFC 3339.
     pub last_used_at: Option<String>,

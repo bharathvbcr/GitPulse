@@ -40,16 +40,22 @@
     withVerdict,
   } from "../../github/prActions";
   import type {
+    CheckRunAnnotation,
     CheckRunAnnotationsReport,
     CheckRunLogsReport,
+    DiffJumpTarget,
     PrAction,
     PrMergeMethod,
     PrOrderReport,
     PrPreflightReport,
     PrReviewVerdict,
     PullRequestCheckRun,
+    PullRequestCommit,
+    PullRequestCommitsReport,
+    PullRequestCompare,
     PullRequestDetail,
     PullRequestDiff,
+    PullRequestFileContent,
     PullRequestFileDiff,
     PullRequestFilesPage,
     PullRequestReviewThread,
@@ -63,9 +69,9 @@
   import { formatDate, shortHash } from "../../format";
   import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PullRequestDiffViewer, { type RemoteCommitRangeSelection } from "./PullRequestDiffViewer.svelte";
   import { appendPullRequestFiles, withLoadedFileDiff } from "../../diff/pullRequestFiles";
-  import type { UnifiedPatchFile, UnifiedPatchFileState } from "../../diff/unifiedPatch";
+  import { splitUnifiedPatch, type UnifiedPatchFile, type UnifiedPatchFileState } from "../../diff/unifiedPatch";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -79,7 +85,9 @@
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
   import {
     arrangeChecks,
+    buildBranchProtectionChecklist,
     checksSummary,
+    detailBlocksMerge,
     newCommitsArrived,
     patchHeadState,
     preflightBlocks,
@@ -87,13 +95,30 @@
   } from "../../github/prDetailView";
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
   import type { PullRequestTab } from "../../github/pullRequestFocus";
+  import {
+    checkActionDone,
+    checkActionFailure,
+    checkRowActions,
+    confirmAndRunCheckAction,
+    failedRunActions,
+    sameCheckAction,
+    type CheckAction,
+  } from "../../github/checkActions";
+  import { collectLogErrors, isLogErrorLine, stepLogError } from "../../github/checkLogs";
+  import { annotationTone } from "../../diff/checkAnnotations";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
   import { associationLabel, hiddenLabel } from "../../github/reviewThread";
+  import {
+    applySuggestionToLocalFile,
+    type ApplyLocalSuggestionOutcome,
+    type ApplySuggestionRequest,
+  } from "../../github/suggestions";
   import { visiblePath } from "../../files/preview/archiveModel";
   import { parseTimestamp } from "../../github/prVelocity";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import { formatAge, formatSnapshotTime } from "../../storage/format";
   import { sendToAgentFromPage, sendUntrustedToAgentFromPage } from "../../terminal/sendFromPage";
+  import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { openReviewThreads } from "../../github/failureText";
@@ -101,7 +126,11 @@
   import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
+  import PullRequestStackNavBar from "./PullRequestStackNavBar.svelte";
   import ReviewThreadCard from "./ReviewThreadCard.svelte";
+  import AiReviewPanel from "../AiReviewPanel.svelte";
+  import ManviReviewSection from "./ManviReviewSection.svelte";
+  import type { PrStackContext } from "../../github/prStackChain";
   import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
@@ -134,6 +163,8 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    stackContext = null,
+    onSelectPr = undefined,
     revision = undefined,
   }: {
     repoPath: string;
@@ -165,6 +196,10 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Ordered stack context when this PR is part of a multi-PR chain. */
+    stackContext?: PrStackContext | null;
+    /** Switches the active expanded pull request when a sibling in the stack is clicked. */
+    onSelectPr?: (number: number) => void;
     /**
      * The listing row's version (its `updated_at` and CI status). When the
      * parent's background refresh sees it move, the detail reloads in place
@@ -194,12 +229,19 @@
   let editing = $state(false);
   let inflight: AsyncGuard | null = null;
 
-  // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
+  // Per-check annotations & cached Actions job logs (loaded on demand when any check is expanded)
   let expandedCheckKey = $state<string | null>(null);
   let annotationsByCheck = $state<Record<string, CheckRunAnnotationsReport>>({});
   let annotationsLoading = $state<Record<string, boolean>>({});
   let logsByCheck = $state<Record<string, CheckRunLogsReport>>({});
   let logsLoading = $state<Record<string, boolean>>({});
+  let logSearchByCheck = $state<Record<string, string>>({});
+  let expandedStepsByCheck = $state<Record<string, Record<number, boolean>>>({});
+  let errorCursorByCheck = $state<Record<string, number>>({});
+  let busyCheckAction = $state<CheckAction | null>(null);
+  let checkActionNotice = $state<string | null>(null);
+  let checkActionError = $state<string | null>(null);
+  let annotationJumpTarget = $state<DiffJumpTarget | null>(null);
   /** One pull request's diagnostics; replaced when the detail shows another. */
   let diagnosticsScope = createAsyncGuard();
   let showPassing = $state(false);
@@ -382,15 +424,103 @@
     annotationsLoading[key] = false;
   }
 
+  function checkIsActionsJob(check: PullRequestCheckRun): boolean {
+    return check.is_actions_job === true;
+  }
+
+  function numberedLines(lines: readonly string[]): { text: string; index: number }[] {
+    return lines.map((text, index) => ({ text, index }));
+  }
+
+  function stepExpanded(checkKey: string, stepIndex: number, hasError: boolean): boolean {
+    const map = expandedStepsByCheck[checkKey];
+    if (map && stepIndex in map) return map[stepIndex];
+    return hasError;
+  }
+
+  function toggleLogStep(checkKey: string, stepIndex: number, hasError: boolean) {
+    const current = stepExpanded(checkKey, stepIndex, hasError);
+    expandedStepsByCheck = {
+      ...expandedStepsByCheck,
+      [checkKey]: { ...(expandedStepsByCheck[checkKey] ?? {}), [stepIndex]: !current },
+    };
+  }
+
+  function jumpLogError(checkKey: string, report: CheckRunLogsReport | undefined, delta: 1 | -1) {
+    const matches = collectLogErrors(report, logSearchByCheck[checkKey] ?? "");
+    if (matches.length === 0) return;
+    const next = stepLogError(errorCursorByCheck[checkKey] ?? -1, delta, matches.length);
+    errorCursorByCheck = { ...errorCursorByCheck, [checkKey]: next };
+    const hit = matches[next];
+    if (hit.stepIndex >= 0) {
+      expandedStepsByCheck = {
+        ...expandedStepsByCheck,
+        [checkKey]: { ...(expandedStepsByCheck[checkKey] ?? {}), [hit.stepIndex]: true },
+      };
+    }
+  }
+
+  function jumpToAnnotation(ann: CheckRunAnnotation) {
+    if (!ann.path) return;
+    annotationJumpTarget = { path: ann.path, line: ann.start_line || 1 };
+    // An annotation counts lines at the head, which only the whole pull request shows.
+    if (activeRange.mode !== "all") void selectCommitRange({ mode: "all" });
+    selectTab("files");
+  }
+
+  async function runCheckAction(action: CheckAction) {
+    if (busyCheckAction || busy || locked || !detail) return;
+    const from = detailKey;
+    busyCheckAction = action;
+    checkActionError = null;
+    checkActionNotice = null;
+    try {
+      const result = await confirmAndRunCheckAction(repoPath, action, detail.repository);
+      if (!result) return;
+      const message = withVerdict(checkActionDone(action), result.policy);
+      toastStore.success(message);
+      if (gone || from !== detailKey) return;
+      checkActionNotice = message;
+      await load();
+    } catch (error) {
+      const { verb, object } = checkActionFailure(action);
+      const message = failure(verb, object, error);
+      if (gone || from !== detailKey) toastStore.error(message);
+      else checkActionError = message;
+    } finally {
+      busyCheckAction = null;
+    }
+  }
+
   async function loadLogs({ check, key }: CheckRow) {
     const scope = diagnosticsScope;
     const checkRunId = check.check_run_id;
     if (!checkRunId || logsLoading[key]) return;
     const headOid = detail?.head_oid ?? "";
+    if (!checkIsActionsJob(check)) {
+      logsByCheck[key] = {
+        available: false,
+        check_run_id: checkRunId,
+        head_oid: headOid,
+        cached: false,
+        failed_steps: [],
+        steps: [],
+        log_tail: "",
+        truncated: false,
+        total_bytes: 0,
+        error: "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
+      };
+      return;
+    }
     logsLoading[key] = true;
     let report: CheckRunLogsReport;
     try {
-      report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", { repoPath, checkRunId, headOid });
+      report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", {
+        repoPath,
+        checkRunId,
+        headOid,
+        isActionsJob: true,
+      });
     } catch (error) {
       report = {
         available: false,
@@ -398,6 +528,7 @@
         head_oid: headOid,
         cached: false,
         failed_steps: [],
+        steps: [],
         log_tail: "",
         truncated: false,
         total_bytes: 0,
@@ -470,6 +601,12 @@
     logsByCheck = {};
     annotationsLoading = {};
     logsLoading = {};
+    logSearchByCheck = {};
+    expandedStepsByCheck = {};
+    errorCursorByCheck = {};
+    checkActionNotice = null;
+    checkActionError = null;
+    annotationJumpTarget = null;
     preflight = null;
     preflightError = null;
     prOrder = null;
@@ -540,8 +677,15 @@
     ),
   );
   const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
-  /** Overriding is offered when preflight said no, and when it could not say anything. */
-  const overrideOffered = $derived(preflightBlocked || (preflight === null && !preflightLoading));
+  const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));
+  /** Overriding is offered when preflight/branch protection said no, and when preflight could not say anything. */
+  const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));
+  const mergeDisabled = $derived(
+    busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight),
+  );
+  const branchProtectionChecklist = $derived(
+    detail ? buildBranchProtectionChecklist(detail, preflight) : null,
+  );
 
   let gone = false;
   onDestroy(() => (gone = true));
@@ -652,7 +796,8 @@
     );
   }
 
-  async function merge() {
+  /** Merges now, or has GitHub do it later: both send commits to the base branch, so both pass this. */
+  async function merge(when: "now" | "auto") {
     if (!detail || busy) return;
     actionError = null;
     // Locked while it runs: a second click would start another and cancel this one.
@@ -691,18 +836,15 @@
       return;
     }
     const trimmedReason = overrideReason.trim();
-    void run(
-      {
-        kind: "merge",
-        number: target.number,
-        method: mergeMethod,
-        delete_branch: deleteBranch,
-        head_oid: target.headOid,
-        override_preflight: overridePreflight,
-        ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
-      },
-      `Merged #${target.number}.`,
-    );
+    const pinned = {
+      number: target.number,
+      method: mergeMethod,
+      head_oid: target.headOid,
+      override_preflight: overridePreflight,
+      ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
+    };
+    if (when === "auto") void run({ kind: "enable_auto_merge", ...pinned }, `Enabled auto-merge on #${target.number}.`);
+    else void run({ kind: "merge", ...pinned, delete_branch: deleteBranch }, `Merged #${target.number}.`);
   }
   const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
   /** Unique per instance: a pinned detail can stand beside the same number's row. */
@@ -758,6 +900,19 @@
   let prFilesHasMore = $state(false);
   let prFilesLoading = $state(false);
   let prFilesError = $state<string | null>(null);
+  let prCommits = $state<PullRequestCommit[]>([]);
+  let commitsLoadedKey = $state("");
+  let commitsGuard: AsyncGuard | null = null;
+  let activeRange = $state<RemoteCommitRangeSelection>({ mode: "all" });
+  let rangeFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  /** GitHub lists at most 300 files of a range. */
+  let rangeTruncated = $state(false);
+  /** Only the first page of commits is read. */
+  let prCommitsTruncated = $state(false);
+  let rangeFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
+  let rangeLoading = $state(false);
+  let rangeError = $state<string | null>(null);
+  let rangeGuard: AsyncGuard | null = null;
   /** The number and head on screen when the files were asked for. */
   let loadedDiffKey = $state("");
   let threads = $state<PullRequestThreadsReport | null>(null);
@@ -868,6 +1023,15 @@
         : diff
           ? patchHeadState(diff.head_oid, detail.head_oid)
           : "unknown",
+  );
+  /** Read from checks of the commit the files are of: after a push, the old ones name other lines. */
+  const loadedAnnotations = $derived(
+    patchHead === "other"
+      ? []
+      : [...checkRows.attention, ...checkRows.passing].flatMap(({ key }) => {
+          const report = annotationsByCheck[key];
+          return report?.available ? report.annotations : [];
+        }),
   );
 
   async function discussInMavi() {
@@ -993,17 +1157,88 @@
     viewedSync?.dispose();
     viewedKey = key;
     // Bound now: a write can outlive this row, which a list reload may take away.
-    const [repo, pr, scope, shown] = [repoPath, number, `pr:${key}`, detail?.repository ?? ""];
+    // Scope local marks per PR (not per head_oid) so blob-SHA reconciliation keeps
+    // unchanged files viewed across pushes and invalidates modified ones.
+    const [repo, pr, scope, shown] = [repoPath, number, `pr:${repoPath}:${number}`, detail?.repository ?? ""];
+    // Marks used to be kept per head commit; those made on this one still hold.
+    if (detail?.head_oid) viewedFilesStore.adoptScope(scope, `${scope}:${detail.head_oid}`);
     viewedSync = createViewedSync({
       read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
       write: (id, path, viewed) => setPullRequestFileViewed(repo, shown, pr, id, path, viewed),
       local: {
         paths: () => viewedFilesStore.getSet(scope),
-        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+        stale: () => viewedFilesStore.getStaleSet(scope),
+        set: (path, viewed, id) => void viewedFilesStore.setViewed(scope, path, viewed, id ?? ""),
+        reconcile: (ids) => viewedFilesStore.reconcile(scope, ids),
       },
       onChange: (next) => (viewedFiles = next),
     });
     void viewedSync.load();
+  }
+
+  async function loadCommits() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (commitsLoadedKey === key) return;
+    commitsGuard?.cancel();
+    const guard = createAsyncGuard();
+    commitsGuard = guard;
+    try {
+      const report = await invoke<PullRequestCommitsReport>("cmd_github_pr_commits", { repoPath, number });
+      if (guard.isLive()) {
+        prCommits = report.commits;
+        prCommitsTruncated = report.truncated;
+        commitsLoadedKey = key;
+      }
+    } catch {
+      // Commit filter is optional enhancement; keep full-PR diff usable if unavailable.
+    }
+  }
+
+  async function selectCommitRange(selection: RemoteCommitRangeSelection) {
+    rangeGuard?.cancel();
+    rangeError = null;
+    if (selection.mode === "all") {
+      activeRange = { mode: "all" };
+      rangeFiles = null;
+      rangeFileStates = {};
+      rangeLoading = false;
+      return;
+    }
+    const base = selection.baseSha || detail?.base_ref || "";
+    const head = selection.headSha || detail?.head_oid || "";
+    if (!base || !head) return;
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    activeRange = selection;
+    rangeLoading = true;
+    try {
+      const compared = await invoke<PullRequestCompare>("cmd_github_pr_compare", { repoPath, base, head });
+      if (!guard.isLive()) return;
+      const listed = appendPullRequestFiles([], {}, compared.files);
+      rangeFiles = listed.files;
+      rangeFileStates = listed.states;
+      rangeTruncated = compared.truncated;
+    } catch (error) {
+      if (guard.isLive()) {
+        rangeError = failure("compare", `${base.slice(0, 7)}...${head.slice(0, 7)}`, error);
+        // The files on screen are the whole pull request's again, so nothing may name the range.
+        activeRange = { mode: "all" };
+        rangeFiles = null;
+        rangeFileStates = {};
+      }
+    } finally {
+      if (guard.isLive()) rangeLoading = false;
+    }
+  }
+
+  async function loadPrFileContent(path: string, blobSha?: string): Promise<PullRequestFileContent | null> {
+    const refName = activeRange.headSha || detail?.head_oid || detail?.head_ref || "HEAD";
+    return invoke<PullRequestFileContent>("cmd_github_pr_file_content", {
+      repoPath,
+      filePath: path,
+      refName,
+      blobSha: blobSha || null,
+    });
   }
 
   const viewedError = $derived.by(() => {
@@ -1048,6 +1283,26 @@
       { kind: "resolve_thread", number, thread_id: threadId, resolved },
       resolved ? "Review thread resolved." : "Review thread unresolved.",
     );
+  }
+
+  async function applySuggestion(request: ApplySuggestionRequest): Promise<ApplyLocalSuggestionOutcome> {
+    // The lines can match on another branch too, and the edit would land there.
+    const head = await invoke<string>("cmd_get_head_id", { repoPath }).catch(() => "");
+    if (!detail || head !== detail.head_oid) {
+      const ok = await askConfirm({
+        title: "Apply this suggestion here?",
+        message: `This checkout is at ${head ? shortHash(head) : "a commit that could not be read"}, and the pull request is at ${shortHash(detail?.head_oid ?? "") || "an unknown commit"}. The change to ${visiblePath(request.filePath)} would be made in this checkout as it is.`,
+        confirmLabel: "Apply here",
+      });
+      if (!ok) return { ok: false, message: "The suggestion was not applied." };
+    }
+    const outcome = await applySuggestionToLocalFile(repoPath, request);
+    if (outcome.ok) {
+      toastStore.success(outcome.message);
+    } else {
+      toastStore.error(outcome.message);
+    }
+    return outcome;
   }
 
   async function loadDiff(force = false) {
@@ -1227,6 +1482,7 @@
     if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
+    void loadThreads();
   }
 
   function onTabKeydown(event: KeyboardEvent) {
@@ -1243,6 +1499,8 @@
     triageGuard?.cancel();
     timelineGuard?.cancel();
     threadsGuard?.cancel();
+    commitsGuard?.cancel();
+    rangeGuard?.cancel();
     conversationOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
@@ -1264,6 +1522,13 @@
     prFilesHasMore = false;
     prFilesLoading = false;
     prFilesError = null;
+    prCommits = [];
+    commitsLoadedKey = "";
+    activeRange = { mode: "all" };
+    rangeFiles = null;
+    rangeFileStates = {};
+    rangeLoading = false;
+    rangeError = null;
     loadedDiffKey = "";
     threads = null;
     threadsLoading = false;
@@ -1282,6 +1547,8 @@
       triageGuard?.cancel();
       timelineGuard?.cancel();
       threadsGuard?.cancel();
+      commitsGuard?.cancel();
+      rangeGuard?.cancel();
       viewedSync?.dispose();
     };
   });
@@ -1305,11 +1572,25 @@
     const head = detail?.head_oid;
     if (activeTab !== "files" || head === undefined) return;
     untrack(loadViewed);
+    untrack(() => void loadCommits());
     if (threadsLoading || threadsError) return;
     // By key alone: an answer that held nothing was still an answer, and asking
     // again for it would never end.
     if (loadedThreadsKey === `${repoPath}:${number}:${head}`) return;
     untrack(() => void loadThreads());
+  });
+
+  // Reconcile persisted viewed-file blob SHAs whenever the loaded file list changes.
+  $effect(() => {
+    // An older commit's content is not what was marked: wait for the full diff.
+    if (rangeFiles) return;
+    const sourceFiles = prFiles ?? (diff?.patch ? splitUnifiedPatch(diff.patch) : null);
+    if (!sourceFiles || !viewedSync) return;
+    const shas = new Map<string, string>();
+    for (const file of sourceFiles) {
+      if (file.sha) shas.set(file.path, file.sha);
+    }
+    if (shas.size > 0) untrack(() => viewedSync?.reconcile(shas));
   });
 </script>
 
@@ -1360,6 +1641,7 @@
   {@const annReport = annotationsByCheck[row.key]}
   {@const logReport = logsByCheck[row.key]}
   {@const extUrl = webAddress(check.details_url)}
+  {@const offers = checkRowActions(check, checks)}
   <div class="rounded border border-edge bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
     <div class="flex flex-wrap items-center gap-2">
       <span class="gp-chip" data-tone={checkTone(check.bucket)}>
@@ -1368,16 +1650,42 @@
       <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
         {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
       </span>
-      {#if check.bucket === "fail"}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-check-annotations-toggle"
+        aria-expanded={isExpanded}
+        onclick={() => toggleCheckDiagnostics(row)}
+      >
+        {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
+      </button>
+      {#if offers.rerun}
+        {@const rerun = offers.rerun}
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
-          data-testid="pr-check-annotations-toggle"
-          aria-expanded={isExpanded}
-          onclick={() => toggleCheckDiagnostics(row)}
+          data-testid="pr-check-rerun-job"
+          disabled={Boolean(busyCheckAction) || busy || locked}
+          onclick={() => void runCheckAction(rerun)}
         >
-          {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
+          {sameCheckAction(busyCheckAction, rerun) ? "Re-running…" : "Rerun job…"}
+        </button>
+      {/if}
+      {#if offers.cancel}
+        {@const cancel = offers.cancel}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="danger"
+          data-size="sm"
+          data-testid="pr-check-cancel-run"
+          disabled={Boolean(busyCheckAction) || busy || locked}
+          title="Stops every unfinished job of this workflow run"
+          onclick={() => void runCheckAction(cancel)}
+        >
+          {sameCheckAction(busyCheckAction, cancel) ? "Cancelling…" : "Cancel run…"}
         </button>
       {/if}
       {#if extUrl}
@@ -1417,7 +1725,7 @@
             data-size="sm"
             disabled={handingOver || !failureMessage}
             onclick={() => void handOver(failureMessage, "mavi")}
-          >Send to Mavi</button>
+          >Send to Manvi</button>
         </div>
         {#if annotationsLoading[row.key]}
           <div class="text-textMuted">Loading annotations…</div>
@@ -1434,8 +1742,17 @@
           {#each annReport.annotations as ann, annIdx (annIdx)}
             <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
               <div class="flex items-center gap-2 text-meta">
-                <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
-                <span class="text-textMuted">{ann.path}{ann.start_line ? `:${ann.start_line}` : ""}</span>
+                <span class="gp-chip" data-tone={annotationTone(ann.annotation_level)}>{ann.annotation_level || "notice"}</span>
+                {#if ann.path}
+                  <button
+                    type="button"
+                    class="text-accent hover:underline font-mono text-left"
+                    data-testid="pr-check-annotation-jump"
+                    onclick={() => jumpToAnnotation(ann)}
+                  >
+                    {ann.path}{ann.start_line ? `:${ann.start_line}` : ""}
+                  </button>
+                {/if}
                 {#if ann.title}<span class="text-textPrimary font-medium">{ann.title}</span>{/if}
               </div>
               {#if ann.message}<div class="whitespace-pre-wrap text-textPrimary/90">{ann.message}</div>{/if}
@@ -1446,14 +1763,28 @@
           {/if}
         {/if}
         {#if check.check_run_id}
+          {@const logQuery = logSearchByCheck[row.key] ?? ""}
+          {@const logQueryLower = logQuery.trim().toLowerCase()}
+          {@const errorMatches = collectLogErrors(logReport, logQuery)}
+          {@const activeErrorIdx = errorCursorByCheck[row.key] ?? -1}
+          {@const activeError = activeErrorIdx >= 0 && activeErrorIdx < errorMatches.length ? errorMatches[activeErrorIdx] : null}
           <div class="pt-1.5 space-y-1.5" data-testid="pr-check-logs">
-            <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-meta font-medium text-textPrimary">
               <span>Job logs</span>
-              {#if logReport?.cached}
-                <span class="gp-chip" data-tone="neutral">cached</span>
-              {/if}
+              <div class="flex items-center gap-1.5">
+                {#if logReport?.cached}
+                  <span class="gp-chip" data-tone="neutral">cached</span>
+                {/if}
+                {#if checkIsActionsJob(check) && !logsLoading[row.key]}
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadLogs(row)}>Refresh logs</button>
+                {/if}
+              </div>
             </div>
-            {#if logsLoading[row.key]}
+            {#if !checkIsActionsJob(check)}
+              <div class="flex flex-wrap items-center gap-2 text-textMuted" data-testid="pr-check-logs-external">
+                <span class="min-w-0">Job logs are only available for GitHub Actions jobs. Open Details to inspect external CI logs.</span>
+              </div>
+            {:else if logsLoading[row.key]}
               <div class="text-textMuted">Loading Actions job logs…</div>
             {:else if logReport && !logReport.available}
               <div class="flex flex-wrap items-center gap-2 text-warn">
@@ -1461,6 +1792,92 @@
                 <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadLogs(row)}>Try again</button>
               </div>
             {:else if logReport}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="search"
+                  class="gp-field flex-1 min-w-36 text-micro"
+                  placeholder="Search job logs…"
+                  aria-label="Search job logs for {check.name}"
+                  data-testid="pr-check-log-search"
+                  value={logQuery}
+                  oninput={(e) => {
+                    logSearchByCheck = { ...logSearchByCheck, [row.key]: (e.currentTarget as HTMLInputElement).value };
+                    errorCursorByCheck = { ...errorCursorByCheck, [row.key]: -1 };
+                  }}
+                />
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="pr-check-log-prev-error"
+                  disabled={errorMatches.length === 0}
+                  onclick={() => jumpLogError(row.key, logReport, -1)}
+                >Prev error</button>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="pr-check-log-next-error"
+                  disabled={errorMatches.length === 0}
+                  onclick={() => jumpLogError(row.key, logReport, 1)}
+                >Next error</button>
+                {#if errorMatches.length > 0}
+                  <span class="font-mono text-meta text-textMuted">
+                    {activeErrorIdx >= 0 ? activeErrorIdx + 1 : 0}/{errorMatches.length}
+                  </span>
+                {/if}
+              </div>
+              {#if activeError}
+                <div class="rounded bg-warn/25 px-2 py-1 font-mono whitespace-pre-wrap break-words text-textPrimary" role="status" data-testid="pr-check-log-current-error">{activeError.text}</div>
+              {/if}
+              {#if (logReport.steps ?? []).length > 0}
+                <div class="space-y-1" data-testid="pr-check-log-steps">
+                  {#each logReport.steps ?? [] as step, sIdx (sIdx)}
+                    {@const filteredLines = logQueryLower
+                      ? numberedLines(step.lines).filter(({ text }) => text.toLowerCase().includes(logQueryLower))
+                      : numberedLines(step.lines)}
+                    {@const isStepOpen = stepExpanded(row.key, sIdx, step.has_error)}
+                    {#if !logQueryLower || filteredLines.length > 0 || step.name.toLowerCase().includes(logQueryLower)}
+                      <div class="rounded border border-edge bg-surface/50 overflow-hidden">
+                        <button
+                          type="button"
+                          class="flex w-full items-center justify-between gap-2 px-2 py-1 text-left font-mono text-micro hover:bg-surface/80"
+                          aria-expanded={isStepOpen}
+                          onclick={() => toggleLogStep(row.key, sIdx, step.has_error)}
+                        >
+                          <span class="truncate text-textPrimary">{isStepOpen ? "▾" : "▸"} {step.name}</span>
+                          <span class="flex items-center gap-1.5 shrink-0">
+                            {#if step.has_error}
+                              <span class="gp-chip" data-tone="danger">error</span>
+                            {/if}
+                            <span class="text-textMuted">{filteredLines.length} lines</span>
+                          </span>
+                        </button>
+                        {#if isStepOpen}
+                          <div class="max-h-48 overflow-auto bg-background/90 px-2 py-1 font-mono text-micro space-y-0.5">
+                            {#each filteredLines as { text: line, index: lineIndex } (lineIndex)}
+                              {@const isCurrentErr = activeError?.stepIndex === sIdx && activeError.lineIndex === lineIndex}
+                              <div
+                                class="whitespace-pre-wrap break-words {isCurrentErr
+                                  ? 'bg-warn/25 text-textPrimary font-medium rounded px-1'
+                                  : isLogErrorLine(line)
+                                    ? 'text-danger'
+                                    : 'text-textPrimary/90'}"
+                              >{line}</div>
+                            {/each}
+                            {#if step.truncated}
+                              <div class="text-meta text-warn">Only this step's last lines and its errors are shown.</div>
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  {/each}
+                  {#if logReport.steps_omitted}
+                    <div class="text-meta text-warn">{logReport.steps_omitted} more {logReport.steps_omitted === 1 ? "step is" : "steps are"} not listed.</div>
+                  {/if}
+                </div>
+              {/if}
               {#if logReport.failed_steps.length > 0}
                 <div class="space-y-1" data-testid="pr-check-failed-steps">
                   {#each logReport.failed_steps as step, sIdx (sIdx)}
@@ -1474,7 +1891,10 @@
                 </div>
               {/if}
               {#if logReport.log_tail}
-                <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{logReport.log_tail}</pre>
+                {@const filteredTail = logQueryLower
+                  ? logReport.log_tail.split("\n").filter((l) => l.toLowerCase().includes(logQueryLower)).join("\n")
+                  : logReport.log_tail}
+                <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{filteredTail || "No log lines matched the filter."}</pre>
               {:else}
                 <div class="text-textMuted">Job log output was empty.</div>
               {/if}
@@ -1509,13 +1929,14 @@
           <span class="gp-chip" data-tone={fact.tone}>{fact.label}</span>
         {/each}
         {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
+        {#if detail.auto_merge_enabled}<span class="gp-chip" data-tone="accent" data-testid="pr-auto-merge-badge">Auto-merge</span>{/if}
         {#if threads && threads.threads.length > 0}
           <span class="gp-chip" data-tone={unresolvedThreads > 0 ? "warn" : "neutral"} data-testid="pr-unresolved-threads">
             {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
           </span>
         {/if}
         <span class="ml-auto flex flex-wrap items-center gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Mavi</button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Manvi</button>
           <button
             type="button"
             class="gp-btn"
@@ -1543,6 +1964,13 @@
         {#if updatedAt !== null}<span title={formatDate(updatedAt / 1000)}>updated {formatAge(updatedAt, readAt)}</span>{/if}
         <span>as of {formatSnapshotTime(readAt)}</span>
       </div>
+      {#if stackContext && stackContext.total >= 2}
+        <PullRequestStackNavBar
+          {stackContext}
+          currentNumber={number}
+          {onSelectPr}
+        />
+      {/if}
     </div>
     {#if loadError}
       <div class="gp-notice" data-tone="danger" role="alert">
@@ -1618,6 +2046,40 @@
             <span>{timelineError}</span>
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
           </div>
+        {/if}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {/if}
+        {#if threads && threads.threads.length > 0}
+          <section class="space-y-2" aria-label="Review threads" data-testid="pr-conversation-threads">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted">
+              <span>
+                Review threads ({openThreads.length} unresolved / {threads.threads.length} total)
+              </span>
+              {#if threads.truncated}
+                <span class="text-warn">Showing {threads.threads.length} of {threads.total_count} threads; the rest are on GitHub.</span>
+              {/if}
+            </div>
+            <div class="overflow-hidden rounded border border-border bg-background py-1">
+              {#each threads.threads as thread (thread.id)}
+                <ReviewThreadCard
+                  {thread}
+                  showLocation
+                  busy={busy || locked}
+                  draftKey={prReplyDraftKey(repoPath, number, thread.id)}
+                  onReply={replyToThread}
+                  onResolve={resolveThread}
+                  onApplySuggestion={applySuggestion}
+                  onSend={sendThreadToAgent}
+                  sending={sendingThread}
+                  {repoPath}
+                />
+              {/each}
+            </div>
+          </section>
         {/if}
         {#if timelineLoaded && timelineItems.length === 0}
           <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
@@ -1757,8 +2219,16 @@
             data-size="sm"
             disabled={handingOver || !threadsMessage}
             onclick={() => void handOver(threadsMessage, "mavi")}
-          >Send to Mavi</button>
+          >Send to Manvi</button>
         </div>
+      {/if}
+      {#if detail.head_oid}
+        <AiReviewPanel
+          {repoPath}
+          target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
+          subject={`#${number}`}
+        />
+        <ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />
       {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
@@ -1777,6 +2247,7 @@
                 draftKey={prReplyDraftKey(repoPath, number, thread.id)}
                 onReply={replyToThread}
                 onResolve={resolveThread}
+                onApplySuggestion={applySuggestion}
                 onSend={sendThreadToAgent}
                 sending={sendingThread}
                 {repoPath}
@@ -1828,7 +2299,7 @@
                 data-testid="pr-send-review-comments-mavi"
                 onclick={() => void sendPrCommentsToAgent("mavi")}
               >
-                Send to Mavi
+                Send to Manvi
               </button>
               <button
                 type="button"
@@ -1972,29 +2443,45 @@
             {/if}
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff?.patch ?? ""}
-          fileList={prFiles}
-          fileStates={prFileStates}
-          onLoadFile={(path) => void loadPrFile(path)}
-          truncated={!prFiles && diff?.truncated}
-          totalBytes={diff?.total_bytes}
+        {#if rangeError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{rangeError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (rangeError = null)}>Dismiss</button>
+          </div>
+        {/if}
+        <PullRequestDiffViewer
+          patch={rangeFiles ? "" : (diff?.patch ?? "")}
+          fileList={rangeFiles ?? prFiles}
+          fileStates={rangeFiles ? rangeFileStates : prFileStates}
+          onLoadFile={rangeFiles ? undefined : (path) => void loadPrFile(path)}
+          onLoadFileContent={loadPrFileContent}
+          truncated={rangeFiles ? rangeTruncated : !prFiles && diff?.truncated}
+          totalBytes={rangeFiles ? undefined : diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
-          onAddComment={patchHead === "other" || diffLoading ? undefined : addPrComment}
+          onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}
           onRemoveComment={removePrComment}
           reviewThreads={threads?.threads ?? []}
           threadsBusy={busy || locked}
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
           onReplyThread={replyToThread}
           onResolveThread={resolveThread}
+          onApplySuggestion={applySuggestion}
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
+          onToggleViewed={rangeFiles ? undefined : (path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
+          commits={prCommits}
+          commitsTruncated={prCommitsTruncated}
+          {activeRange}
+          {rangeLoading}
+          onSelectRange={(selection) => void selectCommitRange(selection)}
+          annotations={loadedAnnotations}
+          jumpTarget={annotationJumpTarget}
+          onJumpHandled={() => (annotationJumpTarget = null)}
         />
       {/if}
     {/if}
@@ -2017,11 +2504,32 @@
     {/if}
 
     {#if checks.length > 0}
+      {@const failedRuns = failedRunActions(checks)}
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-checks-panel">
-        <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-meta font-medium text-textPrimary">
           <span>Checks ({checks.length})</span>
-          <span class="font-normal text-textMuted">{checksSummary(checks)}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-normal text-textMuted">{checksSummary(checks)}</span>
+            {#each failedRuns as run (run.runId)}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="pr-check-rerun-failed"
+                disabled={Boolean(busyCheckAction) || busy || locked}
+                onclick={() => void runCheckAction(run)}
+              >
+                {sameCheckAction(busyCheckAction, run) ? "Re-running…" : failedRuns.length > 1 ? `Rerun failed (${run.workflow})…` : "Rerun failed…"}
+              </button>
+            {/each}
+          </div>
         </div>
+        {#if checkActionNotice}
+          <div class="gp-notice" data-tone="ok" role="status">{checkActionNotice}</div>
+        {/if}
+        {#if checkActionError}
+          <div class="gp-notice" data-tone="danger" role="alert">{checkActionError}</div>
+        {/if}
         <div class="space-y-1">
           {#each checkRows.attention as row (row.key)}{@render checkRow(row)}{/each}
           {#if checkRows.passing.length > 0}
@@ -2075,11 +2583,37 @@
           {#each preflight.blockers as blocker, bIdx (bIdx)}
             <div class="text-danger text-meta">• {blocker}</div>
           {/each}
+          {#if preflight.merge_gate_passes && !mergeBlocked && preflight.blockers.length > 0}
+            <div class="text-textMuted text-meta" data-testid="pr-preflight-advisory">
+              This repository's gate policy makes these findings advisory, so Waylode does not hold the merge back.
+            </div>
+          {/if}
           {#each preflight.warnings as warning, wIdx (wIdx)}
             <div class="text-warn text-meta">• {warning}</div>
           {/each}
         {:else if preflightLoading}
           <div class="text-meta text-textMuted">Running local preflight…</div>
+        {/if}
+        {#if branchProtectionChecklist && branchProtectionChecklist.items.length > 0}
+          <div class="space-y-1 pt-1" data-testid="pr-branch-protection-checklist">
+            <div class="text-micro font-medium text-textPrimary">Branch protection checklist</div>
+            <div class="grid gap-1 sm:grid-cols-2">
+              {#each branchProtectionChecklist.items as item (item.id)}
+                <div
+                  class="flex items-center justify-between gap-2 rounded border border-edge bg-background/60 px-2 py-1 text-micro"
+                  data-testid="pr-bp-item-{item.id}"
+                >
+                  <span class="text-textMuted">{item.label}</span>
+                  <span class="gp-chip" data-size="inline" data-tone={item.tone}>{item.detail}</span>
+                </div>
+              {/each}
+            </div>
+            {#if branchProtectionChecklist.fallbackNotice}
+              <div class="gp-notice text-micro" data-tone="warn" role="status" data-testid="pr-branch-protection-fallback">
+                <span>{branchProtectionChecklist.fallbackNotice}</span>
+              </div>
+            {/if}
+          </div>
         {/if}
       </div>
 
@@ -2312,9 +2846,14 @@
           class="gp-btn"
           data-variant="danger"
           data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={() => void merge()}
+          data-testid="pr-merge-btn"
+          disabled={mergeDisabled}
+          title={detail.is_draft
+            ? "A draft cannot be merged"
+            : mergeBlocked && !overridePreflight
+              ? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight"
+              : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+          onclick={() => void merge("now")}
         >Merge…</button>
       </div>
       {#if editing}
@@ -2336,8 +2875,37 @@
         {/if}
         <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
         <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        {#if detail.auto_merge_enabled}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-auto-merge-btn"
+            disabled={busy || locked}
+            onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
+          >Disable auto-merge…</button>
+        {:else if preflight?.auto_merge_allowed}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-auto-merge-btn"
+            disabled={mergeDisabled}
+            title={detail.is_draft
+              ? "Mark ready for review before enabling auto-merge"
+              : mergeDisabled
+                ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
+                : "GitHub merges it once the base branch's requirements are met"}
+            onclick={() => void merge("auto")}
+          >Enable auto-merge…</button>
+        {/if}
         <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
       </div>
+      {#if preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
+        <div class="text-meta text-textMuted" data-testid="pr-auto-merge-off">
+          Auto-merge is off for this repository. Its <code>.gitpulse/pr-gate-policy.json</code> can allow it.
+        </div>
+      {/if}
     {:else if detail.state === "CLOSED"}
       <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}

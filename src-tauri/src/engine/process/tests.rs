@@ -1535,6 +1535,116 @@ fn the_windows_wait_ends_when_the_child_exits_not_when_its_step_does() {
     );
 }
 
+/// A child's pipes close a moment before it can be reaped. A poll that landed
+/// in that gap had nothing left to wake it and slept its whole step, by then
+/// the 15 ms ceiling, after a git that ran for 3. The ramp has to start again
+/// once the last pipe has closed, and once only, so a child that closes its
+/// output and keeps running is not polled hard.
+#[cfg(unix)]
+#[test]
+fn the_ramp_starts_again_once_when_the_last_pipe_closes() {
+    // Quiet for long enough to reach the ceiling (about 16 ms of waits), then
+    // the pipes close under a child that is still running for as long again.
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "sleep 2; printf last; exec 1>&- 2>&-; sleep 2; exit 0",
+    ]);
+    let (result, waits) = super::runner::poll_waits_during(|| {
+        run_bounded(command, "sh", Duration::from_secs(60), None)
+    });
+    let output = result.expect("the child runs");
+    assert!(output.success);
+    assert_eq!(output.stdout, b"last", "output written before the close");
+
+    let closed = waits
+        .iter()
+        .position(|(open, _)| !open)
+        .expect("a wait after the pipes closed");
+    let (before, after) = waits.split_at(closed);
+    assert!(
+        before.iter().any(|(_, step)| *step == POLL_BACKOFF_MAX),
+        "the ramp never reached its ceiling before the close: {waits:?}"
+    );
+    assert!(after.iter().all(|(open, _)| !open), "{waits:?}");
+    let mut expected = POLL_BACKOFF_START;
+    for (_, step) in after {
+        assert_eq!(*step, expected, "{waits:?}");
+        expected = next_poll_backoff(expected);
+    }
+    assert!(
+        after.iter().any(|(_, step)| *step == POLL_BACKOFF_MAX),
+        "a child that outlives its pipes goes back to the ceiling: {waits:?}"
+    );
+}
+
+/// The runner itself waits for the child, not for its poll step. Its first
+/// step is made far longer than the child lives: a loop that sleeps the step
+/// out returns late, and one that polls on a fixed interval polls many times.
+/// Neither depends on what starting a process costs, which on Windows is as
+/// much as the 15 ms interval this keeps out.
+#[test]
+fn a_run_ends_when_its_child_does_not_when_its_poll_step_does() {
+    use std::cell::Cell;
+    struct CountsPolls<'a>(&'a Cell<u32>);
+    impl ProcessObserver for CountsPolls<'_> {
+        fn cancelled(&self) -> bool {
+            self.0.set(self.0.get() + 1);
+            false
+        }
+    }
+    // A child of about two seconds: some 130 polls at a fixed 15 ms.
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut child = Command::new("sleep");
+        child.arg("2");
+        child
+    };
+    // Windows' own ping by its path: three echoes, a second apart.
+    #[cfg(windows)]
+    let mut child = {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let mut child = Command::new(Path::new(&root).join("System32").join("PING.EXE"));
+        child.args(["-n", "3", "127.0.0.1"]);
+        child
+    };
+    let step = crate::test_support::coverage_relaxed(Duration::from_secs(30));
+    let polls = Cell::new(0);
+    let started = Instant::now();
+    let run = super::runner::with_first_poll_step(step, || {
+        super::runner::run_admitted(
+            &mut child,
+            "two seconds",
+            RunOptions::new(step + Duration::from_secs(60)),
+            None,
+            MAX_OUTPUT_BYTES,
+            &mut CountsPolls(&polls),
+            spawn_gate(),
+            // The gate asks the observer too while a start queues.
+            &|| polls.set(0),
+        )
+    })
+    .expect("the child runs");
+    let took = started.elapsed();
+    let polls = polls.get();
+    assert!(run.success, "the child failed: {}", run.status_code);
+    assert!(
+        polls >= 2,
+        "the child was gone at the first poll, so no wait was tested"
+    );
+    assert!(
+        took < step / 2,
+        "the run took {took:?}: it slept out its {step:?} step after the child had exited"
+    );
+    // One wait, which the exit ends. Unix may add some: the two pipes close one
+    // after the other, and on a loaded host well before the child can be reaped.
+    assert!(
+        polls < 40,
+        "{polls} polls while one child ran: the loop polls on a fixed interval \
+         instead of waiting for the child"
+    );
+}
+
 #[test]
 fn reaching_the_ceiling_costs_a_bounded_number_of_polls() {
     // The whole ramp must be cheap: if getting to the ceiling took
@@ -3375,6 +3485,77 @@ fn a_draining_observer_streams_without_the_run_buffering_the_output() {
         seen <= 100_000,
         "the cap bounds a streamed read too: {seen}"
     );
+}
+
+/// Output that arrives after the last look at the pipes is shown to a draining
+/// observer once and not returned as well: a caller that read both counted it
+/// twice. The child writes when it is asked to stop, which is after that look.
+#[cfg(unix)]
+#[test]
+fn a_draining_observer_is_not_handed_the_last_output_again() {
+    #[derive(Default)]
+    struct Stopping(Vec<u8>);
+    impl ProcessObserver for Stopping {
+        fn cancelled(&self) -> bool {
+            self.0.starts_with(b"ready")
+        }
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        fn drains_stdout(&self) -> bool {
+            true
+        }
+    }
+    let mut seen = Stopping::default();
+    let run = run_observed(
+        Command::new("sh").args([
+            "-c",
+            "trap 'printf last; exit 0' TERM; printf ready; while :; do sleep 0.05; done",
+        ]),
+        "sh",
+        Duration::from_secs(30),
+        None,
+        1024,
+        &mut seen,
+    )
+    .expect("run");
+    assert!(run.cancelled);
+    assert_eq!(String::from_utf8_lossy(&seen.0), "readylast");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
+}
+
+/// Output that arrives after the child has exited reaches a draining observer
+/// once, and is not handed back for the caller to read a second time.
+#[cfg(unix)]
+#[test]
+fn a_draining_observer_gets_a_late_tail_once() {
+    #[derive(Default)]
+    struct Keeping(Vec<u8>);
+    impl ProcessObserver for Keeping {
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        fn drains_stdout(&self) -> bool {
+            true
+        }
+    }
+    let mut observer = Keeping::default();
+    let run = run_observed(
+        Command::new("sh").args(["-c", "(sleep 0.3; printf tail) & printf head"]),
+        "sh",
+        Duration::from_secs(30),
+        None,
+        1024,
+        &mut observer,
+    )
+    .expect("run");
+    assert!(run.success && run.incomplete.is_none());
+    assert_eq!(String::from_utf8_lossy(&observer.0), "headtail");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
 }
 
 #[test]
@@ -6189,18 +6370,30 @@ fn run_options_explicit_qos_tier_overrides_interactive_admission() {
 fn run_options_custom_kill_grace_reaps_sigterm_ignoring_child_promptly() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", r#"trap "" TERM; exec sleep 60"#]);
-    let mut opts = RunOptions::new(Duration::from_millis(40));
+    // A gate of its own: the timeout covers the wait for a slot too, and in the
+    // process-wide gate other tests can hold every slot for that long.
+    let gate = leak_gate(SpawnGate::new(1));
+    let timeout = crate::test_support::coverage_relaxed(Duration::from_millis(200));
+    let mut opts = RunOptions::new(timeout);
     opts.kill_grace = Duration::from_millis(20);
     opts.keep_deadline_prefix = true;
     let started = Instant::now();
-    let run = run_observed_with(&mut cmd, "short-grace-test", opts, None, 1024, &mut ())
-        .expect("keep_deadline_prefix returns BoundedRun");
-    let elapsed = started.elapsed();
+    let run = run_with_gate_options(
+        &mut cmd,
+        "short-grace-test",
+        opts,
+        None,
+        1024,
+        &mut (),
+        gate,
+    )
+    .expect("keep_deadline_prefix returns BoundedRun");
+    let reaping = started.elapsed().saturating_sub(timeout);
     assert!(!run.success);
     assert!(matches!(run.incomplete, Some(Incomplete::Deadline { .. })));
     assert!(
-        elapsed < crate::test_support::coverage_relaxed(DEFAULT_KILL_GRACE),
-        "reaping with 20ms grace took {elapsed:?} (>= default {:?})",
+        reaping < crate::test_support::coverage_relaxed(DEFAULT_KILL_GRACE),
+        "reaping with 20ms grace took {reaping:?} (>= default {:?})",
         DEFAULT_KILL_GRACE
     );
 }

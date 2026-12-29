@@ -59,6 +59,8 @@ describe("visibleGroups", () => {
     expect(groups[0].settings.map((entry) => entry.label)).toEqual([
       "Graph width",
       "Refs drawn",
+      "Commit order",
+      "Branch columns",
       "Branch & remote cap",
       "Collapse linear runs",
     ]);
@@ -80,7 +82,7 @@ describe("tooltips", () => {
   it("names each setting of a group on its own line", () => {
     const [graph] = visibleGroups("graph", () => true);
     expect(groupTooltip(graph)).toBe(
-      "Graph\n• Graph width\n• Refs drawn\n• Branch & remote cap\n• Collapse linear runs",
+      "Graph\n• Graph width\n• Refs drawn\n• Commit order\n• Branch columns\n• Branch & remote cap\n• Collapse linear runs",
     );
   });
 
@@ -88,7 +90,7 @@ describe("tooltips", () => {
     const text = sectionTooltip("Commit graph", visibleGroups("graph", () => true));
     expect(text.split("\n")).toEqual([
       "Commit graph",
-      "Graph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs",
+      "Graph: Graph width, Refs drawn, Commit order, Branch columns, Branch & remote cap, Collapse linear runs",
       "Authors: Author avatars, GitHub profile pictures",
     ]);
   });

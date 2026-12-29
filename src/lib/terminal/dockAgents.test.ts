@@ -16,12 +16,15 @@ import {
   oscAttentionLabel,
   NO_GATE_LABEL,
   oscStatusBadge,
+  providerLacksPreEditHook,
   sessionGatePosture,
   sortDockTriageRows,
+  tabOverlapWarningBadge,
   type DockAgentRow,
 } from "./dockAgents";
 import { SESSION_TYPES } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
+import type { CollisionRisk } from "../insights/types";
 
 const baseHere: DockAgentRow = {
   id: "tab-1",
@@ -323,5 +326,78 @@ describe("isolation reduced badge (O1)", () => {
     expect(isolationReducedBadge(undefined)).toBeNull();
     expect(isolationReducedBadge(null)).toBeNull();
     expect(isolationReducedBadge({ ...asked, degraded_reason: "  " })).toBeNull();
+  });
+});
+
+describe("tab overlap warnings for providers lacking pre-edit hooks (A2)", () => {
+  const emptyCollision: CollisionRisk = {
+    ok: true,
+    error: "",
+    overlapping_files: 0,
+    worktrees_involved: 0,
+    scanned_worktrees: 2,
+    unscanned_worktrees: 0,
+    failed_worktrees: 0,
+    truncated: false,
+    items: [],
+    shared_worktree_files: 0,
+    shared_worktrees: [],
+    sessions_ok: true,
+    sessions_error: "",
+  };
+
+  const claimedCollision: CollisionRisk = {
+    ...emptyCollision,
+    file_claims: [
+      {
+        source: "observed",
+        session_id: "peer-claude",
+        path: "src/shared.rs",
+        worktree: "/repo",
+        ts_ms: 1700000000000,
+      },
+    ],
+  };
+
+  it("shows live overlap warning on Antigravity, Gemini CLI, and OpenCode tabs when another agent claims files", () => {
+    expect(providerLacksPreEditHook("agy")).toBe(true);
+    expect(providerLacksPreEditHook("shell", "Gemini CLI")).toBe(true);
+    expect(providerLacksPreEditHook("shell", "OpenCode")).toBe(true);
+
+    for (const [launcher, customLabel] of [
+      ["agy", null],
+      ["shell", "Gemini CLI"],
+      ["shell", "OpenCode"],
+    ] as const) {
+      const badge = tabOverlapWarningBadge(launcher, claimedCollision, customLabel);
+      expect(badge?.label).toBe("1 file overlap");
+      expect(badge?.title).toContain("src/shared.rs");
+      expect(badge?.title).toContain("local pre-push gate");
+      expect(tabOverlapWarningBadge(launcher, emptyCollision, customLabel)).toBeNull();
+    }
+  });
+
+  it("does not duplicate tab overlap warnings on providers with native pre-edit hooks", () => {
+    expect(tabOverlapWarningBadge("claude", claimedCollision)).toBeNull();
+    expect(tabOverlapWarningBadge("codex", claimedCollision)).toBeNull();
+    expect(tabOverlapWarningBadge("shell", claimedCollision, "Cursor")).toBeNull();
+  });
+
+  it("does not warn a tab about its own claims, or about a lane's that cannot be told from them", () => {
+    const claims = (...file_claims: NonNullable<CollisionRisk["file_claims"]>): CollisionRisk => ({
+      ...emptyCollision,
+      file_claims,
+    });
+    const at = { path: "src/a.rs", worktree: "/repo", ts_ms: 1 };
+    const run = claims({ ...at, source: "declared", run_id: "run-1" });
+    expect(tabOverlapWarningBadge("agy", run, null, { runId: "run-1" })).toBeNull();
+    expect(tabOverlapWarningBadge("agy", run, null, { runId: "run-2" })?.label).toBe("1 file overlap");
+
+    const session = claims({ ...at, source: "observed", session_id: "s-1" });
+    expect(tabOverlapWarningBadge("agy", session, null, { sessionIds: [undefined, "s-1"] })).toBeNull();
+    expect(tabOverlapWarningBadge("agy", session, null, { sessionIds: ["s-2"] })?.label).toBe("1 file overlap");
+
+    const lane = claims({ ...at, source: "declared", run_id: "lane:agy-1", session_id: "s-9" });
+    expect(tabOverlapWarningBadge("agy", lane)).toBeNull();
   });
 });

@@ -60,6 +60,10 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    #[cfg(unix)]
+    if let Some(code) = hooks::git_wrapper::maybe_run() {
+        std::process::exit(code);
+    }
     // Thin Git signing helper (`waylode-hook git-sign ...`) invoked by Git via
     // `gpg.ssh.program` or `gpg.program` inside opt-in sandboxed lanes.
     {
@@ -2493,6 +2497,7 @@ mod tests {
             claude_profiles: vec![Some(prof_a.clone()), Some(prof_b.clone())],
             include_plugins: false,
             plugin_operation: None,
+            guards: Default::default(),
         };
         let plan = build_plan(&env);
         assert_eq!(

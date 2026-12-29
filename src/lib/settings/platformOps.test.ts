@@ -9,6 +9,7 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyWorkspaceImport,
   exportDiagnosticsBundle,
   listCustomLaunchers,
   previewWorkspaceImport,
@@ -72,6 +73,12 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_preview", {
       sourceKind: "cursor",
       customPath: "/tmp/ws.code-workspace",
+    });
+
+    const applyReq = { repositories: [{ path: "/repo" }], mcp_servers: [] };
+    await applyWorkspaceImport(applyReq);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_apply", {
+      request: applyReq,
     });
 
     await exportDiagnosticsBundle("/repo");

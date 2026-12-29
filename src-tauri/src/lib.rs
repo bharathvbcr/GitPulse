@@ -19,6 +19,7 @@ mod adv_w4b_tests;
 pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
+pub mod agent_start;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
@@ -51,6 +52,7 @@ pub mod diff;
 pub mod docs;
 pub mod engine;
 pub mod enterprise_console;
+pub mod enterprise_install;
 pub mod enterprise_policy;
 pub mod enterprise_status;
 pub mod env_compat;
@@ -75,6 +77,8 @@ pub mod ipc_error;
 pub mod isolation;
 pub mod keybindings;
 pub mod lappi;
+#[cfg(feature = "gui")]
+pub(crate) mod launch_guard;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
@@ -112,7 +116,10 @@ pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) mod secret_tool;
 pub mod secrets;
+pub mod settings_folder;
 pub mod singleflight;
 pub mod stack;
 pub mod startup;
@@ -417,39 +424,26 @@ fn install_lease_links() {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
-    let hook = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        let primary = dir.join("waylode-hook");
-        if primary.exists() {
-            Some(primary)
-        } else {
-            let legacy = dir.join("gitpulse-hook");
-            if legacy.exists() {
-                Some(legacy)
-            } else {
-                Some(primary)
-            }
+    let hook = std::env::current_exe()
+        .map_err(|error| format!("cannot locate this executable: {error}"))
+        .and_then(|exe| sysload::lease::hook_beside(&exe));
+    let hook = match hook {
+        Ok(hook) => hook,
+        Err(why) => {
+            log::warn!(target: "leases", "build lease links not installed: {why}");
+            return;
         }
-    });
-    let Some(hook) = hook else {
-        log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
-        return;
     };
-    if desktop::launch_agent::is_ephemeral_mount(&hook) {
-        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
-            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
-        } else {
-            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
-        };
-        log::warn!(
-            target: "leases",
-            "skipping build lease links: {} runs from {kind}",
-            hook.display()
-        );
-        return;
-    }
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
+    }
+    // Links for more programs are made as an agent is launched; ones left from
+    // when that was on would still be found by a session already on the folder.
+    if !tool_config::lease_shell_shim_enabled() {
+        sysload::lease::sync_extra_links(&sysload::lease::bin_dir(&config), None, false);
+    }
+    if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
+        log::warn!(target: "provenance", "git wrapper link not installed: {error}");
     }
 }
 
@@ -687,13 +681,25 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // this starts that verification and settles the card.
             {
                 use tauri::Manager as _;
+                let changed = app.handle().clone();
                 workbench::verification_driver::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    move || {
+                        use tauri::Emitter as _;
+                        if let Err(error) = changed.emit(
+                            "workbench-changed",
+                            serde_json::json!({"sequence": null, "source": "external"}),
+                        ) {
+                            log::warn!("could not announce waiting verifications: {error}");
+                        }
+                    },
                 );
                 // CI results on an agent's branch reach its task and the
-                // inbox; delivery is the notification coordinator above.
+                // inbox; delivery is the notification coordinator above. Those
+                // on a Mavi thread's branch are a notification, once turned on.
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    std::sync::Arc::new(app.state::<mavi::MaviState>().inner().clone()),
                 );
             }
             // A crash or force-quit leaves its task runs holding their
@@ -797,6 +803,15 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
                 watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+                // While the spend caps stop agents, the usage they are judged
+                // on is read here, whatever the windows are doing.
+                insights::spend_refresh::install(
+                    app.handle().clone(),
+                    app.state::<workbench::WorkbenchState>().inner().clone(),
+                    app.state::<watcher::WatcherState>().inner().clone(),
+                    app.state::<terminal::TerminalSessions>().inner().clone(),
+                    app.state::<mavi::MaviState>().inner().clone(),
+                );
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
@@ -990,11 +1005,16 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
+            mavi::cmd_mavi_manvi_status,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
+            mavi::cmd_mavi_revoke_rule,
+            mavi::cmd_mavi_clear_rules,
             mavi::cmd_mavi_interrupt,
+            mavi::cmd_mavi_schedule_resume,
+            mavi::cmd_mavi_cancel_resume,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_set_model,
             mavi::cmd_mavi_stop,
@@ -1008,12 +1028,20 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
             mavi::cmd_mavi_history,
+            mavi::cmd_mavi_search_messages,
             mavi::cmd_mavi_file_diff,
+            mavi::cmd_mavi_list_remote_files,
+            mavi::cmd_mavi_read_remote_file,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_list_commands,
+            mavi::cmd_mavi_mcp_action,
+            mavi::cmd_mavi_mcp_context,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_discover_sessions,
+            mavi::cmd_mavi_search_sessions,
+            mavi::cmd_mavi_delete_session_index,
             commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,
@@ -1108,6 +1136,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_allow_folder_edits,
+            cmd_write_folder_file,
             cmd_get_file_preview,
             cmd_check_language_guards,
             cmd_inspect_asset,
@@ -1213,9 +1243,18 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_page,
             cmd_github_pr_search,
             cmd_github_review_requests,
+            cmd_github_pr_create_check,
+            cmd_github_pr_templates,
+            cmd_github_pr_fill_from_commits,
+            cmd_github_generate_pr_draft,
+            cmd_github_cross_repo_inbox,
             cmd_github_pr_diff,
+            cmd_github_manvi_review,
             cmd_github_pr_files,
             cmd_github_pr_file_diff,
+            cmd_github_pr_commits,
+            cmd_github_pr_compare,
+            cmd_github_pr_file_content,
             cmd_github_pr_check_annotations,
             cmd_github_pr_check_logs,
             cmd_github_run_failed_jobs,
@@ -1299,6 +1338,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_revoke_capability_grant,
             cmd_list_capability_grants,
             cmd_spend_summary,
+            cmd_spend_breakers_get,
             cmd_spend_breakers_save,
             cmd_ai_status,
             cmd_manvi_use,
@@ -1313,6 +1353,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_ai_suggest_branch_name,
             cmd_ai_fix_health,
             cmd_ai_coverage_report,
+            cmd_ai_review,
             cmd_terminal_spawn,
             cmd_terminal_write,
             cmd_terminal_deliver_peer,
@@ -1456,6 +1497,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_tool_config_save,
             cmd_turn_checkpoint_settings,
             cmd_turn_checkpoint_settings_save,
+            cmd_turn_checkpoint_mavi_save,
             cmd_claim_guard_settings,
             cmd_claim_guard_settings_save,
             cmd_compiler_cache_status,
@@ -1488,14 +1530,22 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_host_load_settings_save,
             cmd_attempt_review,
             cmd_attempt_review_record,
+            cmd_attempt_ai_review,
+            cmd_attempt_ai_review_start,
+            cmd_attempt_ai_review_settings_save,
             cmd_review_gate_save,
             cmd_features,
             cmd_features_save,
+            cmd_auto_verify_status,
+            cmd_auto_verify_save,
             cmd_verify_status_enabled,
             cmd_verify_status_save,
             cmd_verify_status_post,
             cmd_tool_ladder,
             cmd_tool_preflight,
+            cmd_runtime_deps_preflight,
+            cmd_runtime_dep_install_run,
+            cmd_runtime_dep_install_cancel,
             cmd_tool_verify,
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
@@ -1519,6 +1569,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
+            cmd_settings_folder_status,
+            cmd_settings_folder_choose,
+            cmd_settings_folder_stop,
+            cmd_settings_folder_commit,
             cmd_keybindings_read,
             cmd_keybindings_write,
             cmd_keybindings_validate,
@@ -1537,6 +1591,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_runner_list,
             cmd_runner_add,
             cmd_runner_probe,
+            cmd_runner_signin,
+            cmd_runner_signin_end,
             cmd_runner_rename,
             cmd_runner_remove,
             cmd_runner_approval_list,
@@ -1579,6 +1635,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::importers::cmd_workspace_import_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

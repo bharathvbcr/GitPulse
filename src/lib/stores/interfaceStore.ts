@@ -26,6 +26,12 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "../graph/refScope";
+import {
+  isGraphLaneLayout,
+  isGraphOrder,
+  type LaneLayout,
+  type GraphOrder,
+} from "../graph/graphOrder";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -135,6 +141,12 @@ export function isWatchScope(value: unknown): value is WatchScope {
   return value === "narrow" || value === "whole";
 }
 
+export type ScreenReaderMode = "auto" | "on" | "off";
+
+function isScreenReaderMode(value: unknown): value is ScreenReaderMode {
+  return value === "auto" || value === "on" || value === "off";
+}
+
 export interface InterfacePrefs extends AppearancePrefs {
   /**
    * Which accent tint the window wears. Applied as an inline `--c-accent`
@@ -183,6 +195,10 @@ export interface InterfacePrefs extends AppearancePrefs {
   diffWordWrap: boolean;
   /** Whether a diff opens with syntax colouring on. */
   diffSyntaxHighlight: boolean;
+  /** Whether fenced code in rendered Markdown is coloured and names its language. */
+  markdownCodeColors: boolean;
+  /** Whether formulas in rendered Markdown are typeset instead of shown as LaTeX. */
+  markdownMath: boolean;
   /** Whether a newly opened repository ignores whitespace-only changes. */
   diffIgnoreWhitespace: boolean;
   /** Columns a literal tab advances to, everywhere code is drawn. */
@@ -208,6 +224,10 @@ export interface InterfacePrefs extends AppearancePrefs {
   graphRefCap: GraphRefCap;
   /** Whether unlabelled linear commit chains collapse into expandable summary rows. */
   graphCollapseLinearRuns: LinearRunCollapseMode;
+  /** The order the commit graph lists commits in: by branch, main first, or by date. */
+  graphOrder: GraphOrder;
+  /** How the commit graph places branches: compact, or the current branch beside main. */
+  graphLaneLayout: LaneLayout;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -389,17 +409,18 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalScrollback: number;
   terminalAgentScrollback: number;
   /**
-   * Builds xterm's accessibility tree — a row list plus a live region that
-   * announces new output — so VoiceOver and other assistive technology can
-   * read the terminal at all. Without it the grid is a canvas of glyphs with
-   * no accessible text behind it.
-   *
-   * Opt-in rather than always on because the tree is rebuilt as output
-   * arrives, which is a real cost on a session that prints continuously, and
-   * the web gives no reliable signal that a screen reader is running. It does
-   * NOT make the shell's current input line an editable accessible field:
-   * xterm's focused textarea stays empty by design, so tools that expand text
-   * by reading and rewriting the focused field still cannot act here.
+   * App-wide screen reader mode:
+   * - `"auto"`: activates automatically when a native OS screen reader (e.g.,
+   *   macOS VoiceOver) is detected by `accessibility.rs`.
+   * - `"on"`: always enables screen reader mode (including xterm's accessibility
+   *   tree and the accessible terminal command input bar).
+   * - `"off"`: disables screen reader mode even when an OS screen reader is active.
+   */
+  screenReaderMode: ScreenReaderMode;
+  /**
+   * Legacy boolean mirror for `screenReaderMode === "on"`. Kept for existing
+   * preference readers and tests; prefer `screenReaderMode` and
+   * `screenReaderActive` from `src/lib/ui/screenReader.ts`.
    */
   terminalScreenReader: boolean;
   /**
@@ -430,6 +451,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    * WebGL only, so `terminalGpu` off means xterm, for live sessions too.
    */
   terminalRustEngine: boolean;
+  /**
+   * Enable OpenType programming font ligatures (`calt` / `liga`) in terminal panes.
+   * Opt-in (`false` by default) so ligature shaping only runs when explicitly requested.
+   */
+  terminalLigatures: boolean;
   /**
    * Automatically copies non-whitespace terminal text selections to the
    * clipboard on mouse/keyboard selection completion. On by default.
@@ -533,18 +559,32 @@ export interface InterfacePrefs extends AppearancePrefs {
   sidebarSide: SidebarSide;
   /** Edge of the workspace the terminal dock attaches to when docked. */
   terminalDockPosition: TerminalDockPosition;
+  /**
+   * A split whose terminals ended with the app: `ask` offers it in the split
+   * layouts menu; `shells` also reopens splits of plain shells and files.
+   */
+  terminalReopenSplits: TerminalReopenSplits;
   /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
+  /**
+   * This computer's name in the settings folder these preferences were last
+   * synced with (`src/lib/settings/folderSync.ts`). It is kept beside them so
+   * that it is lost with them: without it, what is here may be the defaults
+   * and not the person's choices, and is not sent out unasked.
+   */
+  settingsFolderComputer: string;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
   savedProfiles: SavedInterfaceProfile[];
 }
 
 export type SidebarSide = "left" | "right";
 export type TerminalDockPosition = "bottom" | "right";
+
+export type TerminalReopenSplits = "ask" | "shells";
 export type StatusBarWidgetId =
   | "language"
   | "cadence"
@@ -698,6 +738,8 @@ const DEFAULTS: InterfacePrefs = {
   diffLayout: "unified",
   diffWordWrap: false,
   diffSyntaxHighlight: true,
+  markdownCodeColors: false,
+  markdownMath: false,
   diffIgnoreWhitespace: false,
   tabWidth: DEFAULT_TAB_WIDTH,
   showLanguageBar: true,
@@ -709,6 +751,8 @@ const DEFAULTS: InterfacePrefs = {
   graphRefScope: "named",
   graphRefCap: "auto",
   graphCollapseLinearRuns: "auto",
+  graphOrder: "topo",
+  graphLaneLayout: "compact",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -748,11 +792,13 @@ const DEFAULTS: InterfacePrefs = {
   terminalFontSize: TERMINAL_FONT_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
   terminalAgentScrollback: TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  screenReaderMode: "auto",
   terminalScreenReader: false,
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
   terminalGpu: true,
   terminalRustEngine: true,
+  terminalLigatures: false,
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",
@@ -774,9 +820,11 @@ const DEFAULTS: InterfacePrefs = {
   hiddenSurfaces: [],
   sidebarSide: "left",
   terminalDockPosition: "bottom",
+  terminalReopenSplits: "ask",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   activeProfileId: null,
+  settingsFolderComputer: "",
   savedProfiles: [],
 };
 
@@ -885,8 +933,10 @@ function readLegacyDensity(): Density {
 function readPrefs(): InterfacePrefs {
   preservedUnknownKeys = {};
   preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
-  if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
+  if (typeof window === "undefined") return freshDefaults();
   try {
+    // Inside the try, as in `persist`: blocked storage throws when looked at.
+    if (!window.localStorage) return freshDefaults();
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
     // density setting still has it under its own key.
@@ -947,6 +997,8 @@ function readPrefs(): InterfacePrefs {
         parsed.diffSyntaxHighlight,
         DEFAULTS.diffSyntaxHighlight,
       ),
+      markdownCodeColors: bool(parsed.markdownCodeColors, DEFAULTS.markdownCodeColors),
+      markdownMath: bool(parsed.markdownMath, DEFAULTS.markdownMath),
       diffIgnoreWhitespace: bool(
         parsed.diffIgnoreWhitespace,
         DEFAULTS.diffIgnoreWhitespace,
@@ -968,6 +1020,10 @@ function readPrefs(): InterfacePrefs {
       graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
+      graphOrder: isGraphOrder(parsed.graphOrder) ? parsed.graphOrder : DEFAULTS.graphOrder,
+      graphLaneLayout: isGraphLaneLayout(parsed.graphLaneLayout)
+        ? parsed.graphLaneLayout
+        : DEFAULTS.graphLaneLayout,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1027,11 +1083,17 @@ function readPrefs(): InterfacePrefs {
         parsed.terminalAgentScrollback,
         TERMINAL_AGENT_SCROLLBACK_DEFAULT,
       ),
+      screenReaderMode: isScreenReaderMode(parsed.screenReaderMode)
+        ? parsed.screenReaderMode
+        : parsed.terminalScreenReader === true
+          ? "on"
+          : DEFAULTS.screenReaderMode,
       terminalScreenReader: bool(parsed.terminalScreenReader, DEFAULTS.terminalScreenReader),
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalRustEngine: bool(parsed.terminalRustEngine, DEFAULTS.terminalRustEngine),
+      terminalLigatures: bool(parsed.terminalLigatures, DEFAULTS.terminalLigatures),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
@@ -1089,12 +1151,17 @@ function readPrefs(): InterfacePrefs {
       hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
+      terminalReopenSplits: parsed.terminalReopenSplits === "shells" ? "shells" : "ask",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
           ? parsed.activeProfileId
           : null,
+      settingsFolderComputer:
+        typeof parsed.settingsFolderComputer === "string" && parsed.settingsFolderComputer.length <= 64
+          ? parsed.settingsFolderComputer
+          : "",
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
     };
   } catch {
@@ -1103,17 +1170,22 @@ function readPrefs(): InterfacePrefs {
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+/** Whether the preferences are now in storage. */
+function persist(prefs: InterfacePrefs): boolean {
+  if (typeof window === "undefined") return false;
   try {
+    // Inside the try: where storage is blocked, only looking at it throws.
+    if (!window.localStorage) return false;
     const payload = {
       ...preservedUnknownKeys,
       ...prefs,
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
   } catch {
-    /* ignore quota / private-mode failures */
+    /* quota or private mode: the preferences last until the page closes */
+    return false;
   }
 }
 
@@ -1131,7 +1203,11 @@ function createInterfaceStore() {
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
   const { subscribe, set } = writable<InterfacePrefs>(current);
-  const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
+  let saved = false;
+  const save = () => {
+    saved = persist(current);
+  };
+  const pendingSave = createDeferredWrite(save, INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1148,7 +1224,7 @@ function createInterfaceStore() {
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
     current = next;
-    persist(next);
+    save();
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
@@ -1184,8 +1260,15 @@ function createInterfaceStore() {
 
   return {
     subscribe,
-    /** Saves a pending change now; the page-hide handler does the same. */
-    flush: () => pendingSave.flush(),
+    /**
+     * Saves a pending change now, as the page-hide handler does, and tries
+     * again one that failed. False when the preferences could not be saved.
+     */
+    flush: (): boolean => {
+      pendingSave.flush();
+      if (!saved) save();
+      return saved;
+    },
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),
@@ -1196,6 +1279,7 @@ function createInterfaceStore() {
     /** Sets one appearance's intensity; the other keeps its own. */
     setMaterialIntensity: (theme: Appearance, intensity: number) =>
       patch((prefs) => ({ materialIntensity: { ...prefs.materialIntensity, [theme]: intensity } })),
+    setHoldChromeContrast: (hold: boolean) => patch({ holdChromeContrast: hold }),
     setFloatBlur: (px: number) => patch({ floatBlur: Math.round(Math.min(FLOAT_BLUR_MAX, Math.max(0, px))) }),
     setFieldLevel: (level: FieldLevel) => patch({ fieldLevel: level }),
     setFieldHue: (degrees: number) => patch({ fieldHue: degrees }),
@@ -1264,6 +1348,8 @@ function createInterfaceStore() {
     setDiffLayout: (layout: DiffLayout) => patch({ diffLayout: layout }),
     setDiffWordWrap: (wrap: boolean) => patch({ diffWordWrap: wrap }),
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
+    setMarkdownCodeColors: (on: boolean) => patch({ markdownCodeColors: on }),
+    setMarkdownMath: (on: boolean) => patch({ markdownMath: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
     setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),
@@ -1276,6 +1362,8 @@ function createInterfaceStore() {
     setGraphRefCap: (cap: GraphRefCap) => patch({ graphRefCap: cap }),
     setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
       patch({ graphCollapseLinearRuns: mode }),
+    setGraphOrder: (order: GraphOrder) => patch({ graphOrder: order }),
+    setGraphLaneLayout: (layout: LaneLayout) => patch({ graphLaneLayout: layout }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),
@@ -1422,11 +1510,21 @@ function createInterfaceStore() {
       patch({ terminalScrollback: clampTerminalScrollback(rows, TERMINAL_SCROLLBACK_DEFAULT) }),
     setTerminalAgentScrollback: (rows: number) =>
       patch({ terminalAgentScrollback: clampTerminalScrollback(rows, TERMINAL_AGENT_SCROLLBACK_DEFAULT) }),
-    setTerminalScreenReader: (on: boolean) => patch({ terminalScreenReader: on }),
+    setScreenReaderMode: (mode: ScreenReaderMode) =>
+      patch({
+        screenReaderMode: isScreenReaderMode(mode) ? mode : DEFAULTS.screenReaderMode,
+        terminalScreenReader: mode === "on",
+      }),
+    setTerminalScreenReader: (on: boolean) =>
+      patch({
+        terminalScreenReader: on,
+        screenReaderMode: on ? "on" : "off",
+      }),
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalRustEngine: (on: boolean) => patch({ terminalRustEngine: on }),
+    setTerminalLigatures: (on: boolean) => patch({ terminalLigatures: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
@@ -1488,6 +1586,8 @@ function createInterfaceStore() {
       patch({ sidebarSide: sidebarSide === "right" ? "right" : "left" }),
     setTerminalDockPosition: (terminalDockPosition: TerminalDockPosition) =>
       patch({ terminalDockPosition: terminalDockPosition === "right" ? "right" : "bottom" }),
+    setTerminalReopenSplits: (reopen: TerminalReopenSplits) =>
+      patch({ terminalReopenSplits: reopen === "shells" ? "shells" : "ask" }),
     setZenMode: (zenMode: boolean) => patch({ zenMode }),
     toggleZenMode: () => patch((prefs) => ({ zenMode: !prefs.zenMode })),
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>
@@ -1527,6 +1627,7 @@ function createInterfaceStore() {
         savedThemes: [...current.savedThemes],
         taskBoards: { ...current.taskBoards },
         savedProfiles: [...current.savedProfiles],
+        settingsFolderComputer: current.settingsFolderComputer,
       });
     },
     reset: () => {

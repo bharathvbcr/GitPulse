@@ -2212,3 +2212,428 @@ fn land_batch_lands_when_allowed_and_says_what_to_do_when_refused() {
     assert_eq!(git(repo, &["show", "integration:one.txt"]), "one");
     assert_eq!(git(repo, &["show", "integration:two.txt"]), "two");
 }
+
+#[test]
+fn cli_create_with_a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch()
+{
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+
+    // Another agent claims `base.txt`.
+    let (claim_code, claim_out) = f.run(
+        &gate,
+        &[
+            "claim",
+            "--agent",
+            "agent-other",
+            "--branch",
+            "feat/other-lane",
+            "--files",
+            "base.txt",
+        ],
+    );
+    assert_eq!(claim_code, 0, "claim failed: {claim_out}");
+
+    // With the preflight required, a worktree for `base.txt` is refused with
+    // EXIT_COLLISION (10), and no branch or worktree is left behind.
+    let branch = "feat/colliding-lane";
+    let (code, answer) = f.run(
+        &gate,
+        &[
+            "create",
+            "--branch",
+            branch,
+            "--sparse",
+            "base.txt",
+            "--require-preflight",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 10, "expected EXIT_COLLISION (10): {answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["refused"], true, "{answer}");
+    assert_eq!(answer["code"], "preflight_conflict", "{answer}");
+    assert!(
+        !f.has_branch(branch),
+        "refused create must not create branch {branch}"
+    );
+    assert!(
+        !own_place(&f.repo, branch).exists(),
+        "refused create must not create worktree directory"
+    );
+}
+
+#[test]
+fn cli_required_preflight_without_scope_exits_three_and_force_audits_the_override() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+
+    // 1. Unscoped `create` (no --files / --sparse / --symbols / --task-id) refuses with EXIT_INCOMPLETE (3).
+    let (code, answer) = f.run(
+        &gate,
+        &[
+            "create",
+            "--branch",
+            "feat/unscoped-create",
+            "--require-preflight",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 3, "unscoped create must exit 3: {answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["refused"], true, "{answer}");
+    assert_eq!(answer["code"], "preflight_degraded", "{answer}");
+    assert!(!f.has_branch("feat/unscoped-create"));
+    assert!(!own_place(&f.repo, "feat/unscoped-create").exists());
+
+    // 2. Unscoped `switch --create` also refuses with EXIT_INCOMPLETE (3).
+    let (code, answer) = f.run(
+        &gate,
+        &[
+            "switch",
+            "--branch",
+            "feat/unscoped-switch",
+            "--create",
+            "--require-preflight",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 3, "unscoped switch --create must exit 3: {answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["refused"], true, "{answer}");
+    assert_eq!(answer["code"], "preflight_degraded", "{answer}");
+    assert!(!f.has_branch("feat/unscoped-switch"));
+    assert!(!own_place(&f.repo, "feat/unscoped-switch").exists());
+
+    // 3. Another agent claims `base.txt` -> `switch --create --files base.txt` refuses with EXIT_COLLISION (10).
+    let (claim_code, claim_out) = f.run(
+        &gate,
+        &[
+            "claim",
+            "--agent",
+            "agent-other",
+            "--branch",
+            "feat/other-lane",
+            "--files",
+            "base.txt",
+        ],
+    );
+    assert_eq!(claim_code, 0, "claim failed: {claim_out}");
+
+    let (code, answer) = f.run(
+        &gate,
+        &[
+            "switch",
+            "--branch",
+            "feat/colliding-switch",
+            "--create",
+            "--require-preflight",
+            "--files",
+            "base.txt",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 10, "colliding switch --create must exit 10: {answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["refused"], true, "{answer}");
+    assert_eq!(answer["code"], "preflight_conflict", "{answer}");
+    assert!(!f.has_branch("feat/colliding-switch"));
+
+    // 4. Explicit `--force --override-reason` proceeds (exit 0) and records an override audit entry.
+    let (code, forced) = f.run(
+        &gate,
+        &[
+            "create",
+            "--branch",
+            "feat/forced-lane",
+            "--files",
+            "base.txt",
+            "--require-preflight",
+            "--force",
+            "--override-reason",
+            "coordinated handoff from agent-other",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 0, "forced create must exit 0: {forced}");
+    assert_eq!(forced["ok"], true, "{forced}");
+    assert!(f.has_branch("feat/forced-lane"));
+    assert!(own_place(&f.repo, "feat/forced-lane").is_dir());
+
+    fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = find_file(&p, name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let audit_path = find_file(f.home.path(), "override-audit.jsonl").unwrap_or_else(|| {
+        panic!(
+            "override-audit.jsonl missing under isolated home {}",
+            f.home.path().display()
+        )
+    });
+    let audit_text = fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_text.contains("coordinated handoff from agent-other")
+            && audit_text.contains("cli.waylode_worktree.create"),
+        "override audit must record caller and reason: {audit_text}"
+    );
+}
+
+/// A branch Waylode is restacking is no conflict with another lane: the refusal
+/// says "not now" with EXIT_INCOMPLETE (3), and `--force` does not lift it.
+#[test]
+fn cli_required_preflight_exits_three_while_the_branch_is_being_restacked() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let branch = "feat/held";
+    // The hold a restack takes, by a process that is alive: this one.
+    let lanes = f.repo.join(".git").join("gitpulse").join("lanes");
+    fs::create_dir_all(&lanes).unwrap();
+    let hold = serde_json::json!({
+        "holds": [{
+            "branch": branch,
+            "worktree": null,
+            "pid": std::process::id(),
+            "start_ns": null,
+            "identity": null
+        }]
+    });
+    fs::write(lanes.join("restack-holds.json"), hold.to_string()).unwrap();
+
+    let create: &[&str] = &["create"];
+    let switch: &[&str] = &["switch", "--create"];
+    for command in [create, switch] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--branch",
+            branch,
+            "--files",
+            "base.txt",
+            "--require-preflight",
+            "--force",
+            "--devmap-mode",
+            "none",
+        ]);
+        let (code, answer) = f.run(&gate, &args);
+        assert_eq!(answer["code"], "branch_held", "{answer}");
+        assert_eq!(code, 3, "{answer}");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["refused"], true, "{answer}");
+        assert_eq!(answer["incomplete"], true, "{answer}");
+        assert_eq!(answer["collision"], false, "{answer}");
+        assert!(!f.has_branch(branch), "{answer}");
+        assert!(!own_place(&f.repo, branch).exists(), "{answer}");
+    }
+}
+
+#[test]
+fn cli_preflight_and_plan_wave_work_read_only_on_plain_git() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let head_before = git(&f.repo, &["rev-parse", "HEAD"]);
+    let branches_before = git(&f.repo, &["branch", "--list"]);
+
+    // 1. Clean scoped preflight -> exit 0.
+    let (code, clean) = f.run(&gate, &["preflight", "--files", "base.txt", "--isolate"]);
+    assert_eq!(code, 0, "clean preflight must exit 0: {clean}");
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["blocked"], false, "{clean}");
+
+    // 2. Unscoped isolated preflight -> exit 3 (EXIT_INCOMPLETE).
+    let (code, unscoped) = f.run(&gate, &["preflight", "--isolate"]);
+    assert_eq!(
+        code, 3,
+        "unscoped isolated preflight must exit 3: {unscoped}"
+    );
+    assert_eq!(unscoped["ok"], false, "{unscoped}");
+    assert_eq!(unscoped["incomplete"], true, "{unscoped}");
+
+    // 3. Colliding claim -> preflight exits 10 (EXIT_COLLISION).
+    let (claim_code, claim_out) = f.run(
+        &gate,
+        &[
+            "claim", "--agent", "agent-a", "--branch", "feat/a", "--files", "base.txt",
+        ],
+    );
+    assert_eq!(claim_code, 0, "claim failed: {claim_out}");
+
+    let (code, conflict) = f.run(&gate, &["preflight", "--files", "base.txt", "--isolate"]);
+    assert_eq!(code, 10, "colliding preflight must exit 10: {conflict}");
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert_eq!(conflict["blocked"], true, "{conflict}");
+    assert_eq!(conflict["collision"], true, "{conflict}");
+
+    // 4. `plan-wave` with inline JSON and file input produces deterministic waves on plain Git.
+    let candidates_json = serde_json::json!([
+        { "id": "t1", "title": "Edit A", "rank": 0, "files": ["src/a.rs"] },
+        { "id": "t2", "title": "Edit A too", "rank": 1, "files": ["src/a.rs"] },
+        { "id": "t3", "title": "Edit B", "rank": 2, "files": ["src/b.rs"] }
+    ])
+    .to_string();
+    let (code, wave_inline) = f.run(
+        &gate,
+        &[
+            "plan-wave",
+            "--candidates",
+            &candidates_json,
+            "--max-batch-size",
+            "4",
+        ],
+    );
+    assert_eq!(code, 0, "plan-wave inline must exit 0: {wave_inline}");
+    assert_eq!(wave_inline["ok"], true, "{wave_inline}");
+    let waves = wave_inline["waves"].as_array().expect("waves array");
+    assert_eq!(
+        waves.len(),
+        2,
+        "overlapping t1/t2 must split into 2 waves while disjoint t3 joins wave 1: {wave_inline}"
+    );
+    let wave1_ids: Vec<&str> = waves[0]["candidate_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        wave1_ids.contains(&"t1") && wave1_ids.contains(&"t3"),
+        "{wave_inline}"
+    );
+    assert!(!wave1_ids.contains(&"t2"), "{wave_inline}");
+
+    let candidates_file = f.folder.path().join("candidates.json");
+    fs::write(&candidates_file, &candidates_json).unwrap();
+    let (code, wave_file) = f.run(
+        &gate,
+        &[
+            "plan-wave",
+            "--candidates-file",
+            candidates_file.to_str().unwrap(),
+            "--max-batch-size",
+            "4",
+        ],
+    );
+    assert_eq!(code, 0, "plan-wave file must exit 0: {wave_file}");
+    assert_eq!(
+        wave_inline["waves"], wave_file["waves"],
+        "inline and file inputs must be deterministic"
+    );
+
+    // Verify neither preflight nor plan-wave mutated Git refs.
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&f.repo, &["branch", "--list"]), branches_before);
+}
+
+/// Nothing that could create a worktree before the preflight existed is refused
+/// by it: the finding is in the answer, and the worktree is there.
+#[test]
+fn cli_create_and_switch_report_a_preflight_finding_and_create_all_the_same() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let create = |branch: &str, more: &[&str]| {
+        let mut args = vec!["create", "--branch", branch, "--devmap-mode", "none"];
+        args.extend_from_slice(more);
+        let (code, answer) = f.run(&gate, &args);
+        assert_eq!(code, 0, "{branch}: {answer}");
+        assert_eq!(answer["ok"], true, "{branch}: {answer}");
+        assert!(f.has_branch(branch), "{branch}: {answer}");
+        answer
+    };
+
+    let unnamed = create("feat/unnamed", &[]);
+    assert_eq!(unnamed["preflight"]["state"], "not_checked", "{unnamed}");
+
+    let (claimed, claim) = f.run(
+        &gate,
+        &[
+            "claim",
+            "--agent",
+            "agent-other",
+            "--branch",
+            "feat/other-lane",
+            "--files",
+            "base.txt",
+        ],
+    );
+    assert_eq!(claimed, 0, "{claim}");
+
+    let warned = create("feat/warned", &["--files", "base.txt"]);
+    assert_eq!(warned["preflight"]["state"], "warning", "{warned}");
+    assert_eq!(
+        warned["preflight"]["code"], "preflight_conflict",
+        "{warned}"
+    );
+    assert_eq!(
+        warned["preflight"]["offending_paths"],
+        serde_json::json!(["base.txt"]),
+        "{warned}"
+    );
+
+    let (code, switched) = f.run(
+        &gate,
+        &[
+            "switch",
+            "--branch",
+            "feat/warned-switch",
+            "--create",
+            "--files",
+            "base.txt",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 0, "{switched}");
+    assert_eq!(switched["created"], true, "{switched}");
+    assert_eq!(switched["preflight"]["state"], "warning", "{switched}");
+}
+
+/// The agent a lane is made for may already hold the files: its own claim is not
+/// another lane's.
+#[test]
+fn cli_required_preflight_passes_over_the_agents_own_claim() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let (claimed, claim) = f.run(
+        &gate,
+        &[
+            "claim", "--agent", "agent-x", "--branch", "feat/own", "--files", "base.txt",
+        ],
+    );
+    assert_eq!(claimed, 0, "{claim}");
+    let create = |agent: &str| {
+        f.run(
+            &gate,
+            &[
+                "create",
+                "--branch",
+                "feat/own",
+                "--agent",
+                agent,
+                "--files",
+                "base.txt",
+                "--require-preflight",
+                "--devmap-mode",
+                "none",
+            ],
+        )
+    };
+    let (code, other) = create("agent-y");
+    assert_eq!(code, 10, "{other}");
+    let (code, own) = create("agent-x");
+    assert_eq!(code, 0, "{own}");
+    assert_eq!(own["preflight"]["state"], "clear", "{own}");
+}

@@ -1,6 +1,6 @@
 # Views
 
-Waylode has **five views**: Work, Mavi, Code, History and Insights. Each holds sections (lenses) on one subject (except Mavi, which is a single-pane conversation view). Tasks, Fleet, the Agents plane and the terminal dock are workspace surfaces outside those five views.
+Waylode has **five views**: Work, Manvi, Code, History and Insights. Each holds sections (lenses) on one subject (except Manvi, which is a single-pane conversation view). Tasks, Fleet, the Agents plane and the terminal dock are workspace surfaces outside those five views.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Work → Dashboard's cleanup and policy activity, Remote's issue import and release publishing, and Tasks go through Manvi; Code → Map uses DevCouncil's `devmap` module.
 
@@ -20,9 +20,9 @@ Everything in flight, keyed on the **worktree** (or a DevCouncil task when a sto
 
 Uncommitted counts that could not be scanned show nothing rather than `0`. A verdict this build cannot parse is `unreadable`, never `allowed`.
 
-## Mavi (`⌥⌘4` / `Ctrl+Shift+4`)
+## Manvi (`⌥⌘4` / `Ctrl+Shift+4`)
 
-A single-pane coding-agent workspace (no sub-sections): a thread rail, structured agent conversations (local or on an SSH host), inline tool-call approvals paired with the proposed diff, explicit `AskUserQuestion` choice cards, child terminal tab cards, and live per-turn changes. See [Mavi](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md).
+A single-pane coding-agent workspace (no sub-sections): a thread rail, structured agent conversations (local or on an SSH host), inline tool-call approvals paired with the proposed diff, explicit `AskUserQuestion` choice cards, child terminal tab cards, and live per-turn changes. See [Manvi](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MANVI_CHAT.md).
 
 ## Code (`⌥⌘1` / `Ctrl+Shift+1`)
 

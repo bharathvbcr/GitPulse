@@ -27,16 +27,16 @@ use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
 use gpui::{
     div, fill, font, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
-    FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Style, Styled, Task, TextAlign, TextRun, TextSystem, UTF16Selection,
-    UnderlineStyle, Window, WindowTextSystem,
+    FontFeatures, FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Task, TextAlign,
+    TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
 };
 
 use crate::terminal::{
-    CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledViewportSnapshot,
-    TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledCell,
+    StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -76,6 +76,8 @@ pub const DEFAULT_SHAPED_CELL_CACHE_CAPACITY: usize = 4_096;
 pub struct TerminalFontConfig {
     pub family: SharedString,
     pub font_size_px: f32,
+    /// Opt-in OpenType programming ligatures (`calt` + `liga`). Defaults to `false`.
+    pub ligatures: bool,
 }
 
 impl Default for TerminalFontConfig {
@@ -83,6 +85,7 @@ impl Default for TerminalFontConfig {
         Self {
             family: SharedString::from(DEFAULT_TERMINAL_FONT_FAMILY),
             font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            ligatures: false,
         }
     }
 }
@@ -105,7 +108,14 @@ impl TerminalFontConfig {
         Self {
             family,
             font_size_px,
+            ligatures: false,
         }
+    }
+
+    /// Enables or disables opt-in OpenType programming ligatures (`calt` + `liga`).
+    pub fn with_ligatures(mut self, enabled: bool) -> Self {
+        self.ligatures = enabled;
+        self
     }
 
     /// Builds a GPUI [`Font`] with explicit monospace family and cross-platform monospace fallbacks.
@@ -130,7 +140,18 @@ impl TerminalFontConfig {
             .collect();
         let mut gpui_font = font(self.family.clone());
         gpui_font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        gpui_font.features = font_features_for_ligatures(self.ligatures);
         gpui_font
+    }
+}
+
+/// Returns OpenType [`FontFeatures`] enabling `calt` and `liga` when `ligatures` is `true`,
+/// or explicitly disabling ligatures when `false`.
+pub fn font_features_for_ligatures(ligatures: bool) -> FontFeatures {
+    if ligatures {
+        FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]))
+    } else {
+        FontFeatures::disable_ligatures()
     }
 }
 
@@ -228,8 +249,19 @@ pub fn measure_monospace_cell_metrics_from_text_system(
     )
 }
 
-/// Builds the GPUI [`TextRun`] for a single terminal cell's grapheme text and style.
+/// Builds the GPUI [`TextRun`] for a terminal cell or contiguous ligature run.
 pub fn build_cell_text_run(base_font: &Font, style: CellStyle, byte_len: usize) -> TextRun {
+    let ligatures = base_font.features.is_calt_enabled().unwrap_or(false);
+    build_cell_text_run_with_ligatures(base_font, style, byte_len, ligatures)
+}
+
+/// Builds a GPUI [`TextRun`] with explicit OpenType `calt`/`liga` feature control.
+pub fn build_cell_text_run_with_ligatures(
+    base_font: &Font,
+    style: CellStyle,
+    byte_len: usize,
+    ligatures: bool,
+) -> TextRun {
     let fg = rgb_to_hsla(style.fg);
     let mut run_font = base_font.clone();
     if style.bold {
@@ -238,6 +270,7 @@ pub fn build_cell_text_run(base_font: &Font, style: CellStyle, byte_len: usize) 
     if style.italic {
         run_font.style = FontStyle::Italic;
     }
+    run_font.features = font_features_for_ligatures(ligatures);
     let underline = style.underline.then_some(UnderlineStyle {
         thickness: px(1.0),
         color: Some(fg),
@@ -255,6 +288,72 @@ pub fn build_cell_text_run(base_font: &Font, style: CellStyle, byte_len: usize) 
         underline,
         strikethrough,
     }
+}
+
+/// A column-anchored text run ready to pass to `WindowTextSystem::shape_line`.
+///
+/// When `ligatures` is disabled, every cell becomes its own 1-cell run (fast per-cell
+/// `ShapedCellCache` path). When `ligatures` is enabled, contiguous single-column ASCII
+/// cells sharing a [`CellStyle`] are coalesced into a multi-cell run so OpenType `calt`
+/// and `liga` can form programming ligatures (`=>`, `!=`, `->`, `===`) while wide emoji,
+/// CJK, combining marks, spaces, and style changes remain locked to exact `cell_origin`
+/// columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapedCellRun {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub text: String,
+    pub style: CellStyle,
+    pub is_wide: bool,
+}
+
+fn is_ligature_run_eligible(cell: &StyledCell) -> bool {
+    !cell.is_wide && cell.text.len() == 1 && cell.text.is_ascii()
+}
+
+/// Groups a row's [`StyledCell`] entries into column-anchored [`ShapedCellRun`]s.
+pub fn group_row_shaping_runs(cells: &[StyledCell], ligatures: bool) -> Vec<ShapedCellRun> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    if !ligatures {
+        return cells
+            .iter()
+            .map(|cell| ShapedCellRun {
+                start_col: cell.col,
+                col_len: if cell.is_wide { 2 } else { 1 },
+                text: cell.text.clone(),
+                style: cell.style,
+                is_wide: cell.is_wide,
+            })
+            .collect();
+    }
+
+    let mut runs: Vec<ShapedCellRun> = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let eligible = is_ligature_run_eligible(cell);
+        if eligible {
+            if let Some(last) = runs.last_mut() {
+                if !last.is_wide
+                    && last.text.is_ascii()
+                    && last.style == cell.style
+                    && last.start_col + last.col_len == cell.col
+                {
+                    last.text.push_str(&cell.text);
+                    last.col_len += 1;
+                    continue;
+                }
+            }
+        }
+        runs.push(ShapedCellRun {
+            start_col: cell.col,
+            col_len: if cell.is_wide { 2 } else { 1 },
+            text: cell.text.clone(),
+            style: cell.style,
+            is_wide: cell.is_wide,
+        });
+    }
+    runs
 }
 
 /// Computes the exact pixel origin `(bounds.x + col * cell_w, bounds.y + row * cell_h)`
@@ -305,7 +404,8 @@ pub fn pixel_offset_to_cell(
     (row, col)
 }
 
-/// Cache key for a shaped terminal cell: `(grapheme_text, CellStyle, font_id, font_size, scale_factor)`.
+/// Cache key for a shaped terminal cell or run:
+/// `(grapheme_or_run_text, CellStyle, font_id, font_size, scale_factor, ligatures)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShapedCellKey {
     pub text: SharedString,
@@ -313,6 +413,7 @@ pub struct ShapedCellKey {
     pub font_id: FontId,
     pub font_size_bits: u32,
     pub scale_factor_bits: u32,
+    pub ligatures: bool,
 }
 
 impl ShapedCellKey {
@@ -323,12 +424,24 @@ impl ShapedCellKey {
         font_size_px: f32,
         scale_factor: f32,
     ) -> Self {
+        Self::with_ligatures(text, style, font_id, font_size_px, scale_factor, false)
+    }
+
+    pub fn with_ligatures(
+        text: impl Into<SharedString>,
+        style: CellStyle,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+        ligatures: bool,
+    ) -> Self {
         Self {
             text: text.into(),
             style,
             font_id,
             font_size_bits: font_size_px.to_bits(),
             scale_factor_bits: scale_factor.to_bits(),
+            ligatures,
         }
     }
 }
@@ -2202,8 +2315,12 @@ impl Element for TerminalGridElement {
             window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
         }
 
-        // 5. Cached per-cell glyph placement locked to exact (col * cell_w, row * cell_h) origins.
+        // 5. Cached glyph placement locked to exact (col * cell_w, row * cell_h) origins.
+        //    When ligatures are disabled, shapes per cell; when enabled, groups contiguous
+        //    same-style narrow ASCII cells into multi-cell runs with OpenType calt/liga
+        //    while keeping wide emoji/CJK/fallback boundaries column-locked.
         {
+            let ligatures = self.font_config.ligatures;
             let mut cache = self.shaped_cell_cache.borrow_mut();
             cache.sync_metrics(
                 prepaint.metrics.font_id,
@@ -2214,20 +2331,27 @@ impl Element for TerminalGridElement {
                 if row.cells.is_empty() {
                     continue;
                 }
-                for cell in &row.cells {
-                    let origin = cell_origin(bounds.origin, cell.col, row_idx, cell_w, cell_h);
-                    let key = ShapedCellKey::new(
-                        SharedString::from(cell.text.clone()),
-                        cell.style,
+                for run_group in group_row_shaping_runs(&row.cells, ligatures) {
+                    let origin =
+                        cell_origin(bounds.origin, run_group.start_col, row_idx, cell_w, cell_h);
+                    let run_ligatures = ligatures && run_group.col_len > 1;
+                    let key = ShapedCellKey::with_ligatures(
+                        SharedString::from(run_group.text.clone()),
+                        run_group.style,
                         prepaint.metrics.font_id,
                         prepaint.metrics.font_size_px,
                         prepaint.metrics.scale_factor,
+                        run_ligatures,
                     );
                     let shaped = cache.get_or_insert_with(key, || {
-                        let run =
-                            build_cell_text_run(&prepaint.base_font, cell.style, cell.text.len());
+                        let run = build_cell_text_run_with_ligatures(
+                            &prepaint.base_font,
+                            run_group.style,
+                            run_group.text.len(),
+                            run_ligatures,
+                        );
                         window.text_system().shape_line(
-                            SharedString::from(cell.text.clone()),
+                            SharedString::from(run_group.text.clone()),
                             font_size,
                             &[run],
                             None,
@@ -3024,5 +3148,56 @@ mod tests {
             edge_drag_scroll_delta(f32::NAN, 20.0, 320.0, 16.0, false),
             0
         );
+    }
+
+    #[test]
+    fn ligature_run_grouping_coalesces_same_style_operators_and_locks_wide_columns() {
+        let mut pane = TerminalPaneState::new(4, 40, false, Some(200));
+        pane.feed("=> != -> === 👨‍👩‍👧‍👦 => 世 !=\x1b[32m->\x1b[0m".as_bytes());
+        let snap = pane.styled_viewport_snapshot();
+        let cells = &snap.rows[0].cells;
+
+        // With ligatures disabled (default), every cell is shaped in isolation.
+        let off_runs = group_row_shaping_runs(cells, false);
+        assert_eq!(off_runs.len(), cells.len());
+        assert!(off_runs.iter().all(|r| r.text == "👨‍👩‍👧‍👦" || r.col_len <= 2));
+
+        // With ligatures enabled, contiguous same-style ASCII operator runs are grouped
+        // while wide ZWJ emoji, CJK, spaces, and style changes anchor exact start columns.
+        let on_runs = group_row_shaping_runs(cells, true);
+        let summary: Vec<(usize, usize, &str, bool)> = on_runs
+            .iter()
+            .map(|r| (r.start_col, r.col_len, r.text.as_str(), r.is_wide))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, 2, "=>", false),
+                (3, 2, "!=", false),
+                (6, 2, "->", false),
+                (9, 3, "===", false),
+                (13, 2, "👨‍👩‍👧‍👦", true),
+                (16, 2, "=>", false),
+                (19, 2, "世", true),
+                (22, 2, "!=", false),
+                (24, 2, "->", false),
+            ]
+        );
+
+        // Verify OpenType `calt` and `liga` features on build_cell_text_run_with_ligatures.
+        let font_off = TerminalFontConfig::default();
+        assert!(!font_off.ligatures);
+        let run_off = build_cell_text_run(&font_off.to_gpui_font(), cells[0].style, 2);
+        assert_eq!(run_off.font.features.is_calt_enabled(), Some(false));
+
+        let font_on = TerminalFontConfig::default().with_ligatures(true);
+        let run_on = build_cell_text_run(&font_on.to_gpui_font(), cells[0].style, 2);
+        assert_eq!(run_on.font.features.is_calt_enabled(), Some(true));
+        assert!(run_on
+            .font
+            .features
+            .tag_value_list()
+            .iter()
+            .any(|(tag, val)| tag == "liga" && *val == 1));
     }
 }

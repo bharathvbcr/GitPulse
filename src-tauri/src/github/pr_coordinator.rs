@@ -22,9 +22,11 @@ use super::pr_order::{
     order_snapshot_entries_with_coordinator, ListedPrs, PrConflictPair, PrOrderReport,
     PrSnapshotEntry, PrSnapshotOptions,
 };
-use super::pr_preflight::{preflight_against, preflight_pull_request, PrPreflightReport};
+use super::pr_preflight::{
+    preflight_against, preflight_pull_request, BaseSource, PrPreflightReport,
+};
 use super::{
-    bounded_error, capture_gh_api, discover_github_remote, gh_api_error_message,
+    bounded_error, capture_gh_api_text, discover_github_remote, gh_api_error_message,
     gh_unavailable_reason, probe_gh_cli, sanitize_gh_body,
 };
 use crate::engine::git_cli::validate_repo;
@@ -53,6 +55,15 @@ const MAX_FAILED_STEPS: usize = 20;
 /// Maximum error lines retained per failed step.
 const MAX_ERROR_LINES_PER_STEP: usize = 15;
 
+/// Maximum structured steps retained from a single job log.
+const MAX_LOG_STEPS: usize = 64;
+
+/// Maximum lines retained per structured step.
+const MAX_LINES_PER_STEP: usize = 200;
+
+/// Maximum bytes retained for a single structured step line.
+const MAX_STEP_LINE_BYTES: usize = 1024;
+
 /// Maximum characters retained for an override reason.
 const MAX_OVERRIDE_REASON_CHARS: usize = 512;
 
@@ -67,6 +78,9 @@ const MAX_PR_FILES_CACHE_ENTRIES: usize = 256;
 
 /// Cap on in-memory override audit entries per repo.
 const MAX_OVERRIDE_AUDIT_ENTRIES: usize = 100;
+
+/// How a preflight blocker about unmet required checks begins.
+pub(crate) const REQUIRED_CHECKS_UNMET: &str = "Required status check(s) not passing";
 
 fn default_true() -> bool {
     true
@@ -91,12 +105,22 @@ pub struct PrGatePolicy {
     /// Block create/merge when a local `ci_local` verification note recorded a failure.
     #[serde(default = "default_true")]
     pub block_on_failed_ci_local: bool,
+    /// Block merge when GitHub branch protection (`BLOCKED`/`BEHIND`), review
+    /// decision (`REVIEW_REQUIRED`/`CHANGES_REQUESTED`), required approvals,
+    /// CODEOWNERS, or unresolved review threads are not satisfied.
+    #[serde(default = "default_true")]
+    pub block_on_branch_protection: bool,
     /// Optional per-repo relaxation: allow draft PR creation in advisory mode.
     #[serde(default)]
     pub allow_draft_pr_bypass: bool,
     /// Optional per-repo relaxation: downgrade failed `ci_local` notes to advisory warnings.
     #[serde(default)]
     pub advisory_ci_local: bool,
+    /// Lets a person turn GitHub auto-merge on for a pull request. Off unless
+    /// the repository's policy file says otherwise: from then on GitHub
+    /// decides when the merge happens.
+    #[serde(default)]
+    pub allow_auto_merge: bool,
 }
 
 impl Default for PrGatePolicy {
@@ -106,8 +130,10 @@ impl Default for PrGatePolicy {
             block_on_merge_conflict: true,
             block_on_failing_checks: true,
             block_on_failed_ci_local: true,
+            block_on_branch_protection: true,
             allow_draft_pr_bypass: false,
             advisory_ci_local: false,
+            allow_auto_merge: false,
         }
     }
 }
@@ -123,6 +149,18 @@ pub enum PrGateAction {
         number: u64,
         expected_head_oid: String,
     },
+}
+
+/// The pull request [`PrCoordinator::enforce_create_gate`] is asked about.
+#[derive(Debug, Clone, Copy)]
+pub struct PrCreateGate<'a> {
+    /// The local branch it opens from; `None` is the checked-out branch.
+    pub head_ref: Option<&'a str>,
+    pub base_ref: &'a str,
+    pub base_source: BaseSource<'a>,
+    pub is_draft: bool,
+    pub override_preflight: bool,
+    pub override_reason: Option<&'a str>,
 }
 
 /// Result of evaluating a preflight report against [`PrGatePolicy`].
@@ -156,6 +194,18 @@ pub struct FailedCheckStep {
     pub error_lines: Vec<String>,
 }
 
+/// One step of a job log: its `##[group]` heading and everything printed until
+/// the next step starts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckLogStep {
+    pub name: String,
+    pub has_error: bool,
+    pub lines: Vec<String>,
+    /// Lines were left out; the last ones and the errors are kept.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// Bounded diagnostic log report for a GitHub Actions Check Run / job.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckRunLogsReport {
@@ -164,6 +214,11 @@ pub struct CheckRunLogsReport {
     pub head_oid: String,
     pub cached: bool,
     pub failed_steps: Vec<FailedCheckStep>,
+    #[serde(default)]
+    pub steps: Vec<CheckLogStep>,
+    /// Steps left out of `steps` because the log had more than are kept.
+    #[serde(default)]
+    pub steps_omitted: usize,
     pub log_tail: String,
     pub truncated: bool,
     pub total_bytes: usize,
@@ -182,6 +237,8 @@ impl CheckRunLogsReport {
             head_oid: head_oid.into(),
             cached: false,
             failed_steps: Vec::new(),
+            steps: Vec::new(),
+            steps_omitted: 0,
             log_tail: String::new(),
             truncated: false,
             total_bytes: 0,
@@ -375,13 +432,93 @@ pub fn evaluate_preflight_gate(
         }
     }
 
+    // 4b. Branch protection, review decision, CODEOWNERS, and unresolved review threads (merge only).
+    if matches!(action, PrGateAction::Merge { .. }) {
+        let mut bp_issues: Vec<String> = Vec::new();
+        match report.merge_state.trim().to_ascii_uppercase().as_str() {
+            "BLOCKED" => {
+                bp_issues
+                    .push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+            }
+            "BEHIND" => {
+                bp_issues.push(
+                    "pull request branch is behind its base branch (merge state: BEHIND)".into(),
+                );
+            }
+            _ => {}
+        }
+        match report.review_decision.trim().to_ascii_uppercase().as_str() {
+            "REVIEW_REQUIRED" => {
+                bp_issues.push(
+                    "required approving review is missing (review decision: REVIEW_REQUIRED)"
+                        .into(),
+                );
+            }
+            "CHANGES_REQUESTED" => {
+                bp_issues
+                    .push("reviewer requested changes (review decision: CHANGES_REQUESTED)".into());
+            }
+            _ => {}
+        }
+        if let Some(ref bp) = report.branch_protection {
+            if let Some(required) = bp.required_approving_review_count {
+                if required > 0 && bp.approving_review_count < required {
+                    bp_issues.push(format!(
+                        "branch protection requires {required} approving review(s) ({} approved)",
+                        bp.approving_review_count
+                    ));
+                }
+            }
+            if bp.requires_code_owner_reviews == Some(true)
+                && bp.code_owner_approval_satisfied != Some(true)
+            {
+                bp_issues.push("CODEOWNERS review approval is required before merging".into());
+            }
+            if bp.unresolved_threads_block() {
+                let plus = if bp.unresolved_threads_truncated {
+                    "+"
+                } else {
+                    ""
+                };
+                bp_issues.push(format!(
+                    "{}{plus} unresolved review thread(s) must be resolved before merging",
+                    bp.unresolved_thread_count
+                ));
+            }
+        }
+        // Only the preflight knew every check, so its finding is taken over.
+        bp_issues.extend(
+            report
+                .blockers
+                .iter()
+                .filter(|b| b.contains(REQUIRED_CHECKS_UNMET))
+                .cloned(),
+        );
+        for msg in bp_issues {
+            if policy.block_on_branch_protection {
+                blockers.push(msg);
+            } else {
+                downgraded_to_advisory = true;
+                warnings.push(format!("Advisory branch protection: {msg}"));
+            }
+        }
+    }
+
     // 5. Structural blockers (detached HEAD, head == base, PR not OPEN, draft merge).
     let mut structural_blockers = Vec::new();
     for b in &report.blockers {
         let already_classified = b.contains("check run(s) failed")
             || b.contains("ci_local verification note")
             || b.contains("conflicting path")
-            || b.contains("GitHub reports merge conflicts");
+            || b.contains("GitHub reports merge conflicts")
+            || b.contains("merge state: BLOCKED")
+            || b.contains("merge state: BEHIND")
+            || b.contains("review decision: REVIEW_REQUIRED")
+            || b.contains("review decision: CHANGES_REQUESTED")
+            || b.contains("approving review(s)")
+            || b.contains("CODEOWNERS review approval")
+            || b.contains("unresolved review thread(s)")
+            || b.contains(REQUIRED_CHECKS_UNMET);
         if !already_classified {
             structural_blockers.push(b.clone());
         }
@@ -730,33 +867,47 @@ impl PrCoordinator {
         load_repo_gate_policy(&self.repo_root)
     }
 
-    /// Runs fresh local preflight and enforces [`PrGatePolicy`] before `gh pr create`.
-    pub fn enforce_create_gate(
+    /// Runs fresh local preflight of the branch `create` opens from against
+    /// [`PrGatePolicy`], and records nothing: what is asked before a push.
+    pub fn check_create_gate(
         &self,
         repo_path: &str,
-        base_ref: &str,
-        base_remote: Option<&str>,
-        is_draft: bool,
-        override_preflight: bool,
-        override_reason: Option<&str>,
+        create: &PrCreateGate<'_>,
     ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
-        let report = preflight_against(repo_path, None, Some(base_ref), base_remote)?;
+        let report = preflight_against(
+            repo_path,
+            None,
+            Some(create.base_ref),
+            create.base_source,
+            create.head_ref,
+        )?;
         let policy = self.gate_policy();
         let action = PrGateAction::Create {
-            base_ref: base_ref.to_string(),
-            is_draft,
+            base_ref: create.base_ref.to_string(),
+            is_draft: create.is_draft,
         };
         let eval = evaluate_preflight_gate(
             &report,
             &policy,
             &action,
-            override_preflight,
-            override_reason,
+            create.override_preflight,
+            create.override_reason,
         )?;
+        Ok((report, eval))
+    }
+
+    /// [`Self::check_create_gate`] just before `gh pr create`, with an override
+    /// written to the audit record.
+    pub fn enforce_create_gate(
+        &self,
+        repo_path: &str,
+        create: &PrCreateGate<'_>,
+    ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
+        let (report, eval) = self.check_create_gate(repo_path, create)?;
         if eval.overridden {
             self.record_override(
                 "create",
-                base_ref,
+                create.base_ref,
                 &report.head_oid,
                 &eval.blockers,
                 eval.override_reason.as_deref(),
@@ -806,6 +957,32 @@ impl PrCoordinator {
             );
         }
         Ok((report, eval))
+    }
+
+    /// [`Self::enforce_merge_gate`] for turning auto-merge on, where the
+    /// repository's policy allows that at all. The gate is the same because gh
+    /// merges on the spot when GitHub's own requirements are already met.
+    pub fn enforce_auto_merge_gate(
+        &self,
+        repo_path: &str,
+        number: u64,
+        expected_head_oid: &str,
+        override_preflight: bool,
+        override_reason: Option<&str>,
+    ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
+        if !self.gate_policy().allow_auto_merge {
+            return Err(
+                "Auto-merge is off for this repository, so nothing was sent. Set \"allow_auto_merge\": true in .gitpulse/pr-gate-policy.json to allow it."
+                    .into(),
+            );
+        }
+        self.enforce_merge_gate(
+            repo_path,
+            number,
+            expected_head_oid,
+            override_preflight,
+            override_reason,
+        )
     }
 
     /// Returns recorded override justifications for this repository.
@@ -1199,12 +1376,24 @@ impl PrCoordinator {
     }
 
     /// Fetches or serves from cache the bounded Actions job log for `(check_run_id, head_oid)`.
+    ///
+    /// When `is_actions_job` is `false`, returns an explicit unavailable report
+    /// without invoking `gh api` so non-Actions external check runs never emit
+    /// HTTP 404 requests to `/actions/jobs/{id}/logs`.
     pub fn fetch_check_run_logs(
         &self,
         repo_path: &str,
         check_run_id: u64,
         head_oid: &str,
+        is_actions_job: bool,
     ) -> CheckRunLogsReport {
+        if !is_actions_job {
+            return CheckRunLogsReport::unavailable(
+                check_run_id,
+                head_oid,
+                "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
+            );
+        }
         if check_run_id == 0 {
             return CheckRunLogsReport::unavailable(
                 0,
@@ -1238,7 +1427,7 @@ impl PrCoordinator {
             "repos/{}/{}/actions/jobs/{check_run_id}/logs",
             remote.owner, remote.name
         );
-        let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
+        let output = match capture_gh_api_text(&remote, &endpoint, Duration::from_secs(30)) {
             Ok(out) => out,
             Err(err) => {
                 return CheckRunLogsReport::unavailable(check_run_id, head_oid, err.into_message())
@@ -1271,15 +1460,14 @@ pub fn fetch_check_run_logs_cached(
     repo_path: &str,
     check_run_id: u64,
     head_oid: &str,
+    is_actions_job: bool,
 ) -> CheckRunLogsReport {
-    if check_run_id == 0 {
-        return CheckRunLogsReport::unavailable(
-            0,
-            head_oid,
-            "Check lacks a GitHub Actions job ID for log retrieval",
-        );
-    }
-    PrCoordinator::for_repo(repo_path).fetch_check_run_logs(repo_path, check_run_id, head_oid)
+    PrCoordinator::for_repo(repo_path).fetch_check_run_logs(
+        repo_path,
+        check_run_id,
+        head_oid,
+        is_actions_job,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,9 +1523,77 @@ fn is_error_signal_line(line: &str) -> bool {
         || line.contains("panicked at ")
 }
 
-/// Parses a raw GitHub Actions job log, extracting failed step headers from
-/// `##[group]` markers alongside error lines, and retaining a bounded tail of
-/// at most [`MAX_JOB_LOG_BYTES`] bytes.
+fn truncate_step_line(line: &str) -> String {
+    if line.len() <= MAX_STEP_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = MAX_STEP_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
+/// The runner's own line before the cleanup of the actions a job used. It is
+/// the one step heading that is not a group.
+const POST_JOB_HEADING: &str = "Post job cleanup.";
+
+/// Steps read from a job log, bounded in number and in lines per step.
+#[derive(Default)]
+struct LogSteps {
+    kept: Vec<CheckLogStep>,
+    omitted: usize,
+    /// The current step is one the runner started, so a group is part of it.
+    in_run_step: bool,
+}
+
+impl LogSteps {
+    fn start(&mut self, name: String, in_run_step: bool) {
+        if self.kept.len() == MAX_LOG_STEPS {
+            // A step that failed is what the reader came for.
+            let oldest = self.kept.iter().position(|s| !s.has_error).unwrap_or(0);
+            self.kept.remove(oldest);
+            self.omitted += 1;
+        }
+        self.kept.push(CheckLogStep {
+            name,
+            has_error: false,
+            lines: Vec::new(),
+            truncated: false,
+        });
+        self.in_run_step = in_run_step;
+    }
+
+    /// Adds a printed line to the current step. A long step keeps its end and
+    /// its errors: a failure is printed last.
+    fn push(&mut self, line: &str, is_error: bool) {
+        let Some(step) = self.kept.last_mut() else {
+            return;
+        };
+        step.has_error |= is_error;
+        if line.trim().is_empty() {
+            return;
+        }
+        if step.lines.len() == MAX_LINES_PER_STEP {
+            let oldest = step
+                .lines
+                .iter()
+                .position(|l| !is_error_signal_line(l.trim()))
+                .unwrap_or(0);
+            step.lines.remove(oldest);
+            step.truncated = true;
+        }
+        step.lines.push(truncate_step_line(line));
+    }
+}
+
+/// Parses a raw GitHub Actions job log into its steps, the errors of each, and
+/// a tail of at most [`MAX_JOB_LOG_BYTES`] bytes.
+///
+/// The runner prints `##[group]Run …` with a step's command and inputs, then
+/// `##[endgroup]`, and only then what the step printed. A step therefore lasts
+/// until the next one starts, not until its group ends, and a group that an
+/// action opens in between (`Fetching the repository`) belongs to that step.
 pub fn parse_actions_job_log(
     check_run_id: u64,
     head_oid: &str,
@@ -1347,9 +1603,10 @@ pub fn parse_actions_job_log(
     let truncated = total_bytes > MAX_JOB_LOG_BYTES;
 
     let text = String::from_utf8_lossy(raw_bytes);
-    let mut current_group: Option<String> = None;
+    let mut steps = LogSteps::default();
     let mut failed_steps: Vec<FailedCheckStep> = Vec::new();
-    let mut step_index: HashMap<String, usize> = HashMap::new();
+    // Where the current step's errors go once it has one. Steps can share a name.
+    let mut failed_step: Option<usize> = None;
 
     for raw_line in text.lines() {
         let stripped_ansi = strip_ansi(raw_line);
@@ -1358,44 +1615,51 @@ pub fn parse_actions_job_log(
 
         if let Some(group_name) = trimmed.strip_prefix("##[group]") {
             let name = sanitize_gh_body(group_name.trim());
-            if !name.is_empty() {
-                current_group = Some(name);
+            let runs = name.starts_with("Run ");
+            if steps.in_run_step && !runs {
+                steps.push(&name, false);
+            } else if !name.is_empty() {
+                steps.start(name, runs);
+                failed_step = None;
             }
             continue;
         }
         if trimmed.starts_with("##[endgroup]") {
-            current_group = None;
+            continue;
+        }
+        if trimmed == POST_JOB_HEADING {
+            steps.start(POST_JOB_HEADING.trim_end_matches('.').to_string(), true);
+            failed_step = None;
             continue;
         }
 
-        if is_error_signal_line(trimmed) {
-            let cleaned_err = trimmed
-                .strip_prefix("##[error]")
-                .unwrap_or(trimmed)
-                .trim()
-                .to_string();
-            let cleaned_err = sanitize_gh_body(&cleaned_err);
-            if cleaned_err.is_empty() {
-                continue;
-            }
-            let step_name = current_group
-                .clone()
-                .unwrap_or_else(|| "Job output".to_string());
-            if let Some(&idx) = step_index.get(&step_name) {
-                let step = &mut failed_steps[idx];
-                if step.error_lines.len() < MAX_ERROR_LINES_PER_STEP
-                    && !step.error_lines.iter().any(|l| l == &cleaned_err)
-                {
-                    step.error_lines.push(cleaned_err);
+        let is_err = is_error_signal_line(trimmed);
+        steps.push(&sanitize_gh_body(line), is_err);
+        if !is_err {
+            continue;
+        }
+        let error = sanitize_gh_body(trimmed.strip_prefix("##[error]").unwrap_or(trimmed).trim());
+        if error.is_empty() {
+            continue;
+        }
+        match failed_step {
+            Some(idx) => {
+                let lines = &mut failed_steps[idx].error_lines;
+                if lines.len() < MAX_ERROR_LINES_PER_STEP && !lines.contains(&error) {
+                    lines.push(error);
                 }
-            } else if failed_steps.len() < MAX_FAILED_STEPS {
-                let idx = failed_steps.len();
-                step_index.insert(step_name.clone(), idx);
+            }
+            None if failed_steps.len() < MAX_FAILED_STEPS => {
+                failed_step = Some(failed_steps.len());
                 failed_steps.push(FailedCheckStep {
-                    name: step_name,
-                    error_lines: vec![cleaned_err],
+                    name: steps
+                        .kept
+                        .last()
+                        .map_or_else(|| "Job output".to_string(), |step| step.name.clone()),
+                    error_lines: vec![error],
                 });
             }
+            None => {}
         }
     }
 
@@ -1421,6 +1685,8 @@ pub fn parse_actions_job_log(
         head_oid: head_oid.to_string(),
         cached: false,
         failed_steps,
+        steps: steps.kept,
+        steps_omitted: steps.omitted,
         log_tail,
         truncated,
         total_bytes,
@@ -1480,9 +1746,98 @@ mod tests {
             ci_status: "success".into(),
             failing_checks: Vec::new(),
             pending_checks: Vec::new(),
+            merge_state: "CLEAN".into(),
+            review_decision: "APPROVED".into(),
+            branch_protection: None,
+            auto_merge_allowed: false,
+            merge_gate_passes: false,
             warnings: Vec::new(),
             blockers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn default_gate_policy_blocks_branch_protection_review_decision_and_unresolved_threads() {
+        let policy = PrGatePolicy::default();
+        let mut report = sample_preflight();
+        report.merge_state = "BLOCKED".into();
+        report.review_decision = "REVIEW_REQUIRED".into();
+        report.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+            available: true,
+            required_checks: Vec::new(),
+            required_approving_review_count: Some(1),
+            approving_review_count: 0,
+            requires_code_owner_reviews: Some(true),
+            code_owner_approval_satisfied: Some(false),
+            requires_conversation_resolution: Some(true),
+            unresolved_thread_count: 1,
+            unresolved_threads_truncated: false,
+            fallback_notice: None,
+        });
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: report.head_oid.clone(),
+        };
+
+        let err = evaluate_preflight_gate(&report, &policy, &action, false, None).unwrap_err();
+        let msg = err.into_message();
+        assert!(msg.contains("BLOCKED"), "expected BLOCKED blocker: {msg}");
+        assert!(
+            msg.contains("REVIEW_REQUIRED"),
+            "expected REVIEW_REQUIRED blocker: {msg}"
+        );
+        assert!(
+            msg.contains("CODEOWNERS"),
+            "expected CODEOWNERS blocker: {msg}"
+        );
+        assert!(
+            msg.contains("1 unresolved review thread"),
+            "expected unresolved thread blocker: {msg}"
+        );
+
+        let eval =
+            evaluate_preflight_gate(&report, &policy, &action, true, Some("Maintainer override"))
+                .unwrap();
+        assert!(eval.allowed);
+        assert!(eval.overridden);
+        assert_eq!(eval.override_reason.as_deref(), Some("Maintainer override"));
+    }
+
+    /// An open bot comment on an unprotected repository does not hold a merge
+    /// back, and the policy switch covers required checks like the rest.
+    #[test]
+    fn branch_protection_blocks_only_what_the_repository_requires() {
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: sample_preflight().head_oid,
+        };
+        let mut report = sample_preflight();
+        report.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+            available: true,
+            unresolved_thread_count: 1,
+            ..Default::default()
+        });
+        let strict = PrGatePolicy::default();
+        assert!(
+            evaluate_preflight_gate(&report, &strict, &action, false, None)
+                .unwrap()
+                .allowed
+        );
+
+        report.verdict = "blocked".into();
+        report
+            .blockers
+            .push(format!("{REQUIRED_CHECKS_UNMET}: lint"));
+        assert!(evaluate_preflight_gate(&report, &strict, &action, false, None).is_err());
+        let advisory = PrGatePolicy {
+            block_on_branch_protection: false,
+            ..PrGatePolicy::default()
+        };
+        assert!(
+            evaluate_preflight_gate(&report, &advisory, &action, false, None)
+                .unwrap()
+                .allowed
+        );
     }
 
     #[test]
@@ -1502,6 +1857,8 @@ mod tests {
             status: "COMPLETED".into(),
             conclusion: "FAILURE".into(),
             check_run_id: Some(9001),
+            workflow_run_id: Some(1),
+            is_actions_job: true,
             details_url: "https://github.com/o/r/actions/runs/1/job/9001".into(),
             workflow_name: "CI".into(),
             bucket: "fail".into(),
@@ -1693,6 +2050,8 @@ mod tests {
                 status: "COMPLETED".into(),
                 conclusion: "FAILURE".into(),
                 check_run_id: Some(12),
+                workflow_run_id: None,
+                is_actions_job: false,
                 details_url: String::new(),
                 workflow_name: "CI".into(),
                 bucket: "fail".into(),
@@ -1758,6 +2117,145 @@ mod tests {
         assert!(bounded.truncated);
         assert!(bounded.log_tail.len() <= MAX_JOB_LOG_BYTES);
         assert!(bounded.log_tail.contains("tail failure"));
+    }
+
+    #[test]
+    fn fetch_check_run_logs_skips_gh_api_for_non_actions_check_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord =
+            PrCoordinator::with_cache_dir(dir.path().to_path_buf(), dir.path().join("cache"), 4096);
+        let report = coord.fetch_check_run_logs(
+            "/nonexistent/path/must/not/be/inspected",
+            9001,
+            "head-sha",
+            false,
+        );
+        assert!(!report.available);
+        assert_eq!(report.check_run_id, 9001);
+        assert!(report.steps.is_empty());
+        assert!(report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("GitHub Actions"));
+    }
+
+    /// The shape of a real failed job: a step's output, and so its error, comes
+    /// after `##[endgroup]`, and an action opens groups of its own.
+    #[test]
+    fn a_step_holds_the_output_printed_after_its_group_ends() {
+        let raw = concat!(
+            "2026-12-28T21:55:17.3307380Z ##[group]Operating System\n",
+            "2026-12-28T21:55:17.3313107Z Ubuntu\n",
+            "2026-12-28T21:55:17.3315058Z ##[endgroup]\n",
+            "2026-12-28T21:55:17.4315058Z Prepare all required actions\n",
+            "2026-12-28T21:55:18.2061155Z ##[group]Run actions/checkout@v6\n",
+            "2026-12-28T21:55:18.2061255Z with:\n",
+            "2026-12-28T21:55:18.2072233Z ##[endgroup]\n",
+            "2026-12-28T21:55:18.4645374Z ##[group]Fetching the repository\n",
+            "2026-12-28T21:55:31.3182404Z * [new ref] main\n",
+            "2026-12-28T21:55:31.3192404Z ##[endgroup]\n",
+            "2026-12-28T21:55:34.0368438Z ##[group]Run set -euo pipefail\n",
+            "2026-12-28T21:55:34.0368538Z bun run check\n",
+            "2026-12-28T21:55:34.0413584Z ##[endgroup]\n",
+            "2026-12-28T21:55:34.4413584Z checking 12 files\n",
+            "2026-12-28T21:55:34.5068952Z ##[error]Process completed with exit code 1.\n",
+            "2026-12-28T21:55:34.5189366Z Post job cleanup.\n",
+            "2026-12-28T21:55:34.7156716Z Cleaning up orphan processes\n",
+        );
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+        let shape: Vec<(&str, bool, Vec<&str>)> = report
+            .steps
+            .iter()
+            .map(|s| {
+                let lines = s.lines.iter().map(|l| l.trim()).collect();
+                (s.name.as_str(), s.has_error, lines)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (
+                    "Operating System",
+                    false,
+                    vec!["Ubuntu", "Prepare all required actions"]
+                ),
+                (
+                    "Run actions/checkout@v6",
+                    false,
+                    vec!["with:", "Fetching the repository", "* [new ref] main"]
+                ),
+                (
+                    "Run set -euo pipefail",
+                    true,
+                    vec![
+                        "bun run check",
+                        "checking 12 files",
+                        "##[error]Process completed with exit code 1."
+                    ]
+                ),
+                (
+                    "Post job cleanup",
+                    false,
+                    vec!["Cleaning up orphan processes"]
+                ),
+            ]
+        );
+        assert_eq!(report.failed_steps.len(), 1);
+        assert_eq!(report.failed_steps[0].name, "Run set -euo pipefail");
+        assert_eq!(report.steps_omitted, 0);
+    }
+
+    #[test]
+    fn a_long_log_keeps_the_end_of_a_step_and_the_steps_that_failed() {
+        let mut raw = String::from("##[group]Run first\n##[endgroup]\n##[error]early\n");
+        for i in 0..MAX_LINES_PER_STEP + 50 {
+            raw.push_str(&format!("line {i}\n"));
+        }
+        raw.push_str("##[error]Process completed with exit code 1.\n");
+        for i in 0..MAX_LOG_STEPS + 4 {
+            raw.push_str(&format!("##[group]Run step {i}\n##[endgroup]\nok\n"));
+        }
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+
+        assert_eq!(report.steps.len(), MAX_LOG_STEPS);
+        assert_eq!(report.steps_omitted, 5);
+        let first = &report.steps[0];
+        assert_eq!(first.name, "Run first");
+        assert!(first.has_error && first.truncated);
+        assert_eq!(first.lines.len(), MAX_LINES_PER_STEP);
+        assert_eq!(first.lines[0], "##[error]early");
+        assert_eq!(
+            first.lines.last().unwrap(),
+            "##[error]Process completed with exit code 1."
+        );
+        assert_eq!(
+            report.steps.last().unwrap().name,
+            format!("Run step {}", MAX_LOG_STEPS + 3)
+        );
+    }
+
+    #[test]
+    fn parse_actions_job_log_populates_structured_steps_from_groups() {
+        let raw = concat!(
+            "2026-03-01T12:00:00.0000000Z ##[group]Checkout\n",
+            "2026-03-01T12:00:01.0000000Z \x1b[32mFetching repo\x1b[0m\n",
+            "2026-03-01T12:00:02.0000000Z ##[endgroup]\n",
+            "2026-03-01T12:00:03.0000000Z ##[group]Run cargo test\n",
+            "2026-03-01T12:00:04.0000000Z running 1 test\n",
+            "2026-03-01T12:00:05.0000000Z ##[error]Process completed with exit code 101.\n",
+            "2026-03-01T12:00:06.0000000Z ##[endgroup]\n",
+        );
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+        assert!(report.available);
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[0].name, "Checkout");
+        assert!(!report.steps[0].has_error);
+        assert_eq!(report.steps[0].lines, vec!["Fetching repo"]);
+        assert_eq!(report.steps[1].name, "Run cargo test");
+        assert!(report.steps[1].has_error);
+        assert_eq!(report.steps[1].lines.len(), 2);
+        assert!(report.steps[1].lines[1].contains("exit code 101"));
     }
 
     #[test]

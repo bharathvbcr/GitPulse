@@ -65,6 +65,17 @@ describe("SessionNotificationBridge branding and compilation", () => {
     expect(source).toContain("void bindDetachedSessions(listen, unlisted, { familyOf:");
   });
 
+  it("opens the thread a CI result names, and leaves every other key as it is", () => {
+    const strip = /key\.replace\((\/.+\/), ""\)/.exec(source)?.[1] ?? "";
+    const pattern = new RegExp(strip.slice(1, -1));
+    // The key `mavi/alerts.rs` builds for a CI result.
+    expect(read("src-tauri", "src", "mavi", "alerts.rs")).toContain("hook-ci-");
+    expect("hook-ci-failed-mavi-7".replace(pattern, "")).toBe("mavi-7");
+    for (const key of ["mavi-7", "term-hook-ci-x", "hook-ci-failed-term-1"]) {
+      expect(key.replace(pattern, "")).toBe(key);
+    }
+  });
+
   it("renders nothing when no notice is active", () => {
     const { body } = render(SessionNotificationBridge);
     expect(body).not.toContain("session-activation");

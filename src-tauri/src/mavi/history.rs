@@ -28,7 +28,7 @@
 
 use super::wire;
 use crate::workbench::conversation::{
-    claude_config_dirs, claude_project_dir_name, locate_claude_transcript_in,
+    claude_config_dirs, claude_project_dir_name, locate_claude_transcript_in, ClaudeConfigDirs,
     ClaudeTranscriptLocation,
 };
 use serde_json::{json, Value};
@@ -103,7 +103,18 @@ pub(crate) fn check(root: &Path, conversation: &str) -> MaviConversationCheck {
 
 /// Reads and converts the transcript of `conversation` saved for `root`.
 pub(crate) fn load(root: &Path, conversation: &str) -> Result<History, String> {
-    let path = match locate_claude_transcript_in(&claude_config_dirs(), conversation, Some(root)) {
+    let (text, cut) = read_in(&claude_config_dirs(), root, conversation)?;
+    Ok(convert(&text, cut))
+}
+
+/// The tail of the transcript of `conversation` saved for `root`, as it is on
+/// disk, and whether it was cut.
+pub(super) fn read_in(
+    dirs: &ClaudeConfigDirs,
+    root: &Path,
+    conversation: &str,
+) -> Result<(String, bool), String> {
+    let path = match locate_claude_transcript_in(dirs, conversation, Some(root)) {
         ClaudeTranscriptLocation::Found {
             path,
             in_checkout_project: true,
@@ -118,9 +129,7 @@ pub(crate) fn load(root: &Path, conversation: &str) -> Result<History, String> {
             return Err(format!("Couldn't look for the transcript: {why}"))
         }
     };
-    let (text, cut) = read_tail(&path, MAX_READ_BYTES)
-        .map_err(|e| format!("Couldn't read the transcript: {e}"))?;
-    Ok(convert(&text, cut))
+    read_tail(&path, MAX_READ_BYTES).map_err(|e| format!("Couldn't read the transcript: {e}"))
 }
 
 /// The last `max` bytes of `path`, starting at a line boundary when cut.
@@ -239,13 +248,19 @@ const REMOTE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// `host`: one ssh read to find it, one to read its tail (at most
 /// [`MAX_READ_BYTES`], as a local read). An error is a reason to show; the
 /// resume itself goes on.
-pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<RemoteLoad, String> {
+pub(crate) fn load_remote(
+    host: &str,
+    runner_id: Option<&str>,
+    dir: &str,
+    conversation: &str,
+) -> Result<RemoteLoad, String> {
     use super::ssh;
     if !ssh::is_uuid(conversation) {
         return Err("A conversation id is a UUID.".into());
     }
     let (ok, bytes, _) = ssh::run_remote(
         host,
+        runner_id,
         &ssh::in_sh(&ssh::remote_transcript_find_script(dir, conversation)),
         REMOTE_READ_DEADLINE,
         64 * 1024,
@@ -260,6 +275,7 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
     };
     let (ok, bytes, over) = ssh::run_remote(
         host,
+        runner_id,
         &ssh::in_sh(&ssh::remote_tail_script(&path, MAX_READ_BYTES)),
         REMOTE_READ_DEADLINE,
         MAX_READ_BYTES as usize + 64,

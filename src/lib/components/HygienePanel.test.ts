@@ -33,8 +33,9 @@ describe("HygienePanel failure reporting", () => {
 });
 
 describe("HygienePanel profile backups", () => {
-  it("previews a confirm-only entry under the backup target, never as a cache", () => {
-    expect(source).toContain('preview(`${entry.confirm_only ? "backup" : "cache"}:${entry.id}`)');
+  // What target an entry gets is tested in storage/hygiene/cacheTarget.test.ts.
+  it("previews an entry under the target made for it", () => {
+    expect(source).toContain("preview(hygieneTarget(entry))");
   });
 
   it("shows the age of an entry that has one", () => {

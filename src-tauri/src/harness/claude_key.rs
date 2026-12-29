@@ -22,6 +22,11 @@
 //! the person opted in (spec 004 T-54) is kept the same way: its own app-owned
 //! item, under its own service and account, so it can never be read as, or
 //! delete, the API key. Secrets read here are wiped from memory when dropped.
+//!
+//! On a Linux desktop the API key, and only that, can be kept in the keyring
+//! ([`crate::secret_tool`]). That is a weaker place than the Keychain: any
+//! process of the same user can read it without a prompt, which the page says
+//! beside the button that saves one.
 
 use crate::ipc_error::CommandError;
 use crate::secitem::GenericPasswords;
@@ -265,9 +270,66 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain (macOS) or the headless FD /
-/// sealed-file store, or `None` when unavailable. Windows has neither: its FD and
-/// sealed-file readers refuse, so no headless source is ever found there.
+/// What the saved key's usual place on this system is called in a message.
+pub(crate) const STORE_NAME: &str = if cfg!(target_os = "linux") {
+    "keyring"
+} else {
+    "Keychain"
+};
+
+/// Why a sign-in token has no store here. The keyring keeps the API key only,
+/// so what a missing `secret-tool` says does not apply.
+const NO_SETUP_TOKEN_STORE: &str = "Saving or loading a Claude sign-in token requires the macOS Keychain or a provisioned headless credential source (WAYLODE_CREDENTIAL_FD / WAYLODE_CREDENTIALS_FILE).";
+
+/// Why there is no backend for a process that may have one.
+fn no_backend(cap: u8) -> &'static str {
+    if cap == OWNER_DESKTOP && cfg!(windows) {
+        return "Waylode can't save a Claude key on Windows yet: it has no safe way to hand the key to Manvi there.";
+    }
+    if cap == OWNER_DESKTOP && cfg!(all(unix, not(target_os = "macos"))) {
+        return "Saving a key needs secret-tool. Install it (the libsecret-tools package on Debian and Ubuntu).";
+    }
+    "Saving or loading a Claude API key requires the macOS Keychain or a provisioned headless credential source (WAYLODE_CREDENTIAL_FD / WAYLODE_CREDENTIALS_FILE)."
+}
+
+/// `why` as [`Keychain::system`] said it, unless it is about the API key's store.
+fn setup_token_refusal(cap: u8, why: String) -> String {
+    if why == no_backend(cap) {
+        NO_SETUP_TOKEN_STORE.into()
+    } else {
+        why
+    }
+}
+
+/// The Linux backend: a provisioned headless source wins, and the keyring is
+/// only for the desktop app. `wayloded`, `waylode-mcp` and the helpers never
+/// reach it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_backend(
+    cap: u8,
+    headless: bool,
+    secret_tool: impl FnOnce() -> Option<String>,
+) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
+    if headless {
+        return Some((
+            None,
+            Arc::new(crate::headless_credentials::HeadlessGenericPasswords),
+        ));
+    }
+    if cap != OWNER_DESKTOP {
+        return None;
+    }
+    let tool = secret_tool()?;
+    Some((
+        None,
+        Arc::new(crate::secret_tool::SecretToolItems::new(tool)),
+    ))
+}
+
+/// The program and item store of the login Keychain (macOS), the headless FD /
+/// sealed-file store or the keyring (Linux), or `None` when unavailable. Windows
+/// has none: its FD and sealed-file readers refuse, so no headless source is
+/// ever found there.
 fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -286,17 +348,22 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_backend(
+            cap,
+            crate::headless_credentials::has_headless_claude_source(),
+            crate::secret_tool::find,
+        )
+    }
+    #[cfg(not(unix))]
     {
         let _ = cap;
-        if crate::headless_credentials::has_headless_claude_source() {
-            Some((
-                None,
-                Arc::new(crate::headless_credentials::HeadlessGenericPasswords),
-            ))
-        } else {
-            None
-        }
+        crate::headless_credentials::has_headless_claude_source().then(|| {
+            let items: Arc<dyn GenericPasswords> =
+                Arc::new(crate::headless_credentials::HeadlessGenericPasswords);
+            (None, items)
+        })
     }
 }
 
@@ -370,6 +437,12 @@ impl Keychain {
         Ok(keychain)
     }
 
+    /// [`Self::system`] for a caller after a sign-in token, which must not be
+    /// told how to get a store that keeps only the API key.
+    pub(crate) fn system_for_setup_tokens() -> Result<Self, String> {
+        Self::system().map_err(|why| setup_token_refusal(key_owner_capability(), why))
+    }
+
     fn system_broker(
         authorized: bool,
         client: crate::cred_broker::BrokerClient,
@@ -403,9 +476,7 @@ impl Keychain {
                 ));
             }
         }
-        let (program, items) = backend().ok_or(
-            "Saving or loading a Claude API key requires the macOS Keychain or a provisioned headless credential source (WAYLODE_CREDENTIAL_FD / WAYLODE_CREDENTIALS_FILE).",
-        )?;
+        let (program, items) = backend().ok_or_else(|| no_backend(cap))?;
         Ok(Self {
             program,
             items,
@@ -519,20 +590,19 @@ impl Keychain {
     }
 
     /// Writes `secret` as `item`'s app-owned item and confirms it by reading
-    /// it back. An existing item is deleted and re-added, never updated: an
-    /// update keeps the item's access list, and only an item this app created
-    /// trusts this app alone.
+    /// it back. In the Keychain an existing item is deleted and re-added, never
+    /// updated: an update keeps the item's access list, and only an item this
+    /// app created trusts this app alone. The Linux keyring has no such list
+    /// and replaces in one step, so a refusal there keeps the earlier key.
     fn store(&self, item: Item<'_>, secret: &str) -> Result<(), CommandError> {
+        let store = self.items.store_name();
         self.items
-            .delete(item.service, item.account)
-            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
-        self.items
-            .add(item.service, item.account, secret.as_bytes())
-            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
+            .replace(item.service, item.account, secret.as_bytes())
+            .map_err(|e| format!("The {store} refused the {}: {e}", item.what))?;
         match self.load_service(item, item.service)? {
             Some(stored) if stored.as_str() == secret => Ok(()),
             _ => Err(format!(
-                "The Keychain did not keep the {}: reading it back found a different value or none.",
+                "The {store} did not keep the {}: reading it back found a different value or none.",
                 item.what
             )
             .into()),
@@ -601,50 +671,54 @@ impl Keychain {
         item: Item<'_>,
         service: &str,
     ) -> Result<Option<Zeroizing<String>>, CommandError> {
-        let stdout =
-            if service == item.service {
-                match self.items.read(service, item.account).map_err(|e| {
-                    format!("Could not read the {} from the Keychain: {e}", item.what)
-                })? {
-                    Some(mut bytes) => {
-                        let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
-                        bytes.zeroize();
-                        text
-                    }
-                    None => return Ok(None),
+        let stdout = if service == item.service {
+            match self.items.read(service, item.account).map_err(|e| {
+                format!(
+                    "Could not read the {} from the {}: {e}",
+                    item.what,
+                    self.items.store_name()
+                )
+            })? {
+                Some(mut bytes) => {
+                    let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+                    bytes.zeroize();
+                    text
                 }
-            } else {
-                if self.known_absent(item, service) {
-                    return Ok(None);
-                }
-                let (ok, stdout, stderr, code) = self.run_with_code(
-                    &[
-                        "find-generic-password",
-                        "-s",
-                        service,
-                        "-a",
-                        item.account,
-                        "-w",
-                    ],
-                    None,
-                    "",
-                )?;
-                if code == NOT_FOUND {
-                    self.note_absent(item, service);
-                    return Ok(None);
-                }
-                if !ok {
-                    return Err(format!(
-                        "Could not read the {} from the Keychain: {stderr}",
-                        item.what
-                    )
-                    .into());
-                }
-                stdout
-            };
+                None => return Ok(None),
+            }
+        } else {
+            if self.known_absent(item, service) {
+                return Ok(None);
+            }
+            let (ok, stdout, stderr, code) = self.run_with_code(
+                &[
+                    "find-generic-password",
+                    "-s",
+                    service,
+                    "-a",
+                    item.account,
+                    "-w",
+                ],
+                None,
+                "",
+            )?;
+            if code == NOT_FOUND {
+                self.note_absent(item, service);
+                return Ok(None);
+            }
+            if !ok {
+                return Err(format!(
+                    "Could not read the {} from the Keychain: {stderr}",
+                    item.what
+                )
+                .into());
+            }
+            stdout
+        };
         let secret = (item.validate)(&stdout).map_err(|_| {
             format!(
-                "The Keychain item for the {} does not hold a valid key; save it again.",
+                "The {} item for the {} does not hold a valid key; save it again.",
+                self.items.store_name(),
                 item.what
             )
         })?;
@@ -694,7 +768,12 @@ impl Keychain {
     fn item_exists_in(&self, item: Item<'_>, service: &str) -> Result<bool, CommandError> {
         if service == item.service {
             return self.items.exists(service, item.account).map_err(|e| {
-                format!("Could not check the {} in the Keychain: {e}", item.what).into()
+                format!(
+                    "Could not check the {} in the {}: {e}",
+                    item.what,
+                    self.items.store_name()
+                )
+                .into()
             });
         }
         if self.known_absent(item, service) {
@@ -753,7 +832,12 @@ impl Keychain {
     fn remove(&self, item: Item<'_>, service: &str) -> Result<(), CommandError> {
         if service == item.service {
             return self.items.delete(service, item.account).map_err(|e| {
-                format!("Could not remove the {} from the Keychain: {e}", item.what).into()
+                format!(
+                    "Could not remove the {} from the {}: {e}",
+                    item.what,
+                    self.items.store_name()
+                )
+                .into()
             });
         }
         // A remove always asks `security`, whatever the memo says: a person
@@ -779,12 +863,16 @@ impl Keychain {
     /// the unnamed one (`None`), and for a named one an app-owned item of its
     /// own. Named accounts came after the move to app-owned items, so they have
     /// no `security`-made items to read, move or remove. A name that is not
-    /// one is refused before either backend is asked.
+    /// one is refused before either backend is asked, and so is every name when
+    /// the store is one that keeps the API key only.
     fn with_setup_token<T>(
         &self,
         account: Option<&str>,
         f: impl FnOnce(Item<'_>) -> Result<T, CommandError>,
     ) -> Result<T, CommandError> {
+        if self.broker.is_none() && !self.items.keeps_setup_tokens() {
+            return Err(NO_SETUP_TOKEN_STORE.into());
+        }
         match account {
             None => f(SETUP_TOKEN),
             Some(name) => {
@@ -1080,6 +1168,93 @@ exit 2
             .err()
             .expect("the login Keychain must not be asked under a foreign HOME");
         assert!(error.contains("not the account's home"), "{error}");
+    }
+
+    /// Who gets the keyring: the desktop app, when no headless source was
+    /// provisioned and `secret-tool` is there. Nobody else, and the tool is not
+    /// even looked for on their behalf.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_the_desktop_app_is_given_the_keyring() {
+        let name = |cap, headless| {
+            linux_backend(cap, headless, || Some("/usr/bin/secret-tool".into()))
+                .map(|(program, items)| (program, items.store_name()))
+        };
+        assert_eq!(name(OWNER_DESKTOP, false), Some((None, "keyring")));
+        assert_eq!(name(OWNER_DESKTOP, true), Some((None, "Keychain")));
+        assert_eq!(name(OWNER_HEADLESS, true), Some((None, "Keychain")));
+        for cap in [OWNER_HEADLESS, OWNER_NONE] {
+            assert!(linux_backend(cap, false, || panic!("looked for the keyring")).is_none());
+        }
+        assert!(linux_backend(OWNER_DESKTOP, false, || None).is_none());
+
+        let missing = Keychain::system_as(OWNER_DESKTOP, || None).err().unwrap();
+        assert!(missing.contains("Install it"), "{missing}");
+        let headless = Keychain::system_as(OWNER_HEADLESS, || None).err().unwrap();
+        assert!(headless.contains("WAYLODE_CREDENTIAL_FD"), "{headless}");
+
+        // The keyring would not take a sign-in token, so nobody is sent to install it for one.
+        assert_eq!(
+            setup_token_refusal(OWNER_DESKTOP, missing),
+            NO_SETUP_TOKEN_STORE
+        );
+        assert_eq!(setup_token_refusal(OWNER_NONE, NOT_OWNER.into()), NOT_OWNER);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_keyring_keeps_the_api_key_and_a_refused_save_leaves_the_earlier_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let items: Arc<dyn GenericPasswords> =
+            Arc::new(crate::secret_tool::fake_keyring(dir.path()));
+        let keychain = Keychain::system_as(OWNER_DESKTOP, || Some((None, items))).unwrap();
+        assert_eq!(keychain.item_exists(), Ok(false));
+        assert!(keychain.load().unwrap().is_none());
+        keychain.save(KEY).unwrap();
+        assert_eq!(keychain.item_exists(), Ok(true));
+        assert!(keychain.load().unwrap().as_deref() == Some(KEY));
+
+        let newer = KEY.replace("Test", "Newer");
+        let newer = newer.as_str();
+        keychain.save(newer).unwrap();
+        assert!(
+            !argv(dir.path()).contains("clear "),
+            "replacing must not remove the earlier key first"
+        );
+        std::fs::write(dir.path().join("fail"), "The keyring is locked").unwrap();
+        let refused = keychain.save(KEY).unwrap_err();
+        assert!(refused
+            .message()
+            .ends_with("keyring refused the Claude API key: The keyring is locked"));
+        assert!(
+            keychain.item_exists().is_err(),
+            "a store that can't answer is not one without a key"
+        );
+        std::fs::remove_file(dir.path().join("fail")).unwrap();
+        assert!(keychain.load().unwrap().as_deref() == Some(newer));
+
+        keychain.delete().unwrap();
+        assert_eq!(keychain.item_exists(), Ok(false));
+        assert!(!argv(dir.path()).contains("sk-ant-"), "a key was on argv");
+    }
+
+    /// The setup token goes to remote hosts and was never offered here.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_keyring_is_never_asked_about_a_setup_token() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let items: Arc<dyn GenericPasswords> =
+            Arc::new(crate::secret_tool::fake_keyring(dir.path()));
+        let keychain = Keychain::system_as(OWNER_DESKTOP, || Some((None, items))).unwrap();
+        for account in [None, Some("work")] {
+            assert!(keychain
+                .save_setup_token(account, SETUP_TOKEN_VALUE)
+                .is_err());
+            assert!(keychain.load_setup_token(account).is_err());
+            assert!(keychain.setup_token_present(account).is_err());
+            assert!(keychain.delete_setup_token(account).is_err());
+        }
+        assert_eq!(argv(dir.path()), "");
     }
 
     #[test]

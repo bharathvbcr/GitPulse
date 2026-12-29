@@ -185,8 +185,7 @@ fn read_log(repo: &Path, args: &[&str], log: &mut LogReader) -> Result<(), Comma
         if run.cancelled {
             return Err("File history unavailable: the read was stopped".into());
         }
-        let run = run.require_complete("File history unavailable: git log")?;
-        log.output(OutputStream::Stdout, &run.stdout);
+        run.require_complete("File history unavailable: git log")?;
         log.finish();
     }
     match &log.failure {

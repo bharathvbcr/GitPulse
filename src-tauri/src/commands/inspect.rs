@@ -16,11 +16,19 @@ use crate::ipc_error::CommandError;
 /// longer starving the runtime that every other command's future runs on. Not
 /// [`off_thread`]: a dialog waits on a person, not on a resource, so it is no
 /// work for the admission budget to shed or defer.
+///
+/// `any_folder` only words the title for a picker whose folder need not be a
+/// repository. It picks between two fixed titles, so the page cannot write one.
 #[tauri::command(async)]
-pub async fn cmd_pick_folder() -> Result<Option<String>, String> {
-    crate::logging::on_blocking_pool(|| {
+pub async fn cmd_pick_folder(any_folder: Option<bool>) -> Result<Option<String>, String> {
+    let title = if any_folder.unwrap_or(false) {
+        "Open Folder"
+    } else {
+        "Select Git Repository Directory"
+    };
+    crate::logging::on_blocking_pool(move || {
         rfd::FileDialog::new()
-            .set_title("Select Git Repository Directory")
+            .set_title(title)
             .pick_folder()
             .map(|p| p.to_string_lossy().to_string())
     })
@@ -380,6 +388,10 @@ pub async fn cmd_get_file_blob(
 /// `overwrite` is the conflict banner's Overwrite: the buffer replaces a disk
 /// file the editor could not round-trip (invalid UTF-8, mixed line endings)
 /// byte-exactly instead of being refused. Leaving it out is an ordinary save.
+///
+/// `outside_text` says that the change is text somebody else wrote, such as a
+/// suggestion in a pull request: one that adds a character nobody can see is
+/// refused. Leaving it out is a person's own edit, which may hold any text.
 #[tauri::command(async)]
 pub async fn cmd_write_file_content(
     repo_path: String,
@@ -387,12 +399,16 @@ pub async fn cmd_write_file_content(
     content: String,
     expected_base: Option<String>,
     overwrite: Option<bool>,
+    outside_text: Option<bool>,
 ) -> Result<Guarded<SavedFile>, FileWriteError> {
     super::payload::check_content("file content", &content, super::payload::MAX_CONTENT_BYTES)
         .map_err(|e| FileWriteError::from(e.to_string()))?;
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
         Ok((|| {
+            if outside_text == Some(true) {
+                refuse_unseen_change(&repo_path, &file_path, &content, expected_base.as_deref())?;
+            }
             let done = save_file(
                 &repo_path,
                 &file_path,
@@ -541,6 +557,47 @@ pub async fn cmd_get_folder_file_blob(
         )
     })
     .await
+}
+
+/// Asks the person, in an OS dialog, to let the editor save files in a browsed
+/// folder until Waylode quits. `false` is their no. See
+/// [`crate::engine::folder_write`].
+#[tauri::command(async)]
+pub async fn cmd_allow_folder_edits(folder_path: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        crate::engine::folder_write::allow_folder_edits(
+            &folder_path,
+            &crate::desktop::confirm::native,
+        )
+    })
+    .await
+}
+
+/// [`cmd_write_file_content`] for a file of a browsed folder the person allowed
+/// edits in. It never stands in for the repository save, nor that for it: a
+/// repository, or a file of one, is refused here.
+#[tauri::command(async)]
+pub async fn cmd_write_folder_file(
+    folder_path: String,
+    file_path: String,
+    content: String,
+    expected_base: Option<String>,
+    overwrite: Option<bool>,
+) -> Result<SavedFile, FileWriteError> {
+    super::payload::check_content("file content", &content, super::payload::MAX_CONTENT_BYTES)
+        .map_err(|e| FileWriteError::from(e.to_string()))?;
+    // The pool carries `String` errors; the typed one rides inside the `Ok`.
+    off_thread(move || {
+        Ok(crate::engine::folder_write::save_folder_file(
+            &folder_path,
+            &file_path,
+            &content,
+            expected_base.as_deref(),
+            overwrite.unwrap_or(false),
+        ))
+    })
+    .await
+    .map_err(|e| e.message)?
 }
 
 #[tauri::command(async)]

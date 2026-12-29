@@ -16,7 +16,7 @@ import { wrapSavedBriefForAgent } from "./taskCompose";
 import { openAttemptCheckout } from "./taskTerminal";
 
 /** What the button that does this says on hover. */
-export const MAVI_HINT = "Opens a new Mavi thread in this checkout with the saved task as its first message. Nothing is sent until you send it, and it is not listed as a run here.";
+export const MAVI_HINT = "Opens a new Manvi thread in this checkout with the saved task as its first message. Nothing is sent until you send it, and it is not listed as a run here.";
 
 /**
  * True once Mavi is open with the task. False when `wanted` says the person

@@ -82,6 +82,7 @@
     clearExplorerBrowseFolder,
     explorerBrowseFolder,
     isExplorerBrowseFolder,
+    isWritableBrowseFolder,
     syncBrowseFolderWithRepo,
   } from "../files/explorerFolder";
   import { htmlViewModeRequest, matchHtmlViewMode } from "../files/htmlPreview";
@@ -174,6 +175,7 @@
   const activeTabPath = $derived(activeTab?.path ?? null);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
+  const browseFolderWritable = $derived($explorerBrowseFolder?.writable === true);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
   /** Whether `path` carries a draft, from the store as it is now: a state transition must not wait for a render. */
   function isDirtyHere(path: string): boolean {
@@ -203,7 +205,8 @@
   let paneLayout = $derived(resolveFilePaneLayout({
     containerWidth: fileViewWidth,
     explorerRequested: effectiveExplorerOpen,
-    dashboardRequested: dashboardOpen,
+    // It is about a repository, so a folder opened with none has no such column.
+    dashboardRequested: dashboardOpen && Boolean($currentRepoPath),
     preferredPane: preferredSidePane,
     compactPane,
   }));
@@ -552,12 +555,13 @@
     // when it settles.
     const repo = hydratedRepo;
     if (!repo || !path) throw new Error("No active file to save");
-    if (isExplorerBrowseFolder(repo)) {
-      throw new Error("Browsed folders are read-only");
+    const inFolder = isExplorerBrowseFolder(repo);
+    if (inFolder && !isWritableBrowseFolder(repo)) {
+      throw new Error("This folder is read-only. Choose Allow editing in the Explorer to save files in it.");
     }
     const repositoryChanged = () => {
-      if ($repoStore.currentPath !== repo) {
-        throw new Error("Repository changed before save; the editor draft was kept");
+      if (inFolder ? !isExplorerBrowseFolder(repo) : $repoStore.currentPath !== repo) {
+        throw new Error(`${inFolder ? "Folder" : "Repository"} changed before save; the editor draft was kept`);
       }
     };
     repositoryChanged();
@@ -706,6 +710,7 @@
   }
 
   function toggleSidePane(pane: FileSidePane) {
+    if (pane === "dashboard" && !$currentRepoPath) return;
     const requested = pane === "explorer" ? effectiveExplorerOpen : dashboardOpen;
     const visible = pane === "explorer"
       ? paneLayout.explorerVisible
@@ -1094,10 +1099,12 @@
     // A checkout or pull can replace a file whose status stays clean.
     const head = isBrowseFolder ? "" : $currentHeadTip;
     const codes = statusByPath;
+    const editable = !isBrowseFolder || browseFolderWritable;
     for (const path of [...loadKeys.keys()]) if (!paths.has(path)) loadKeys.delete(path);
     if (!repo) return;
     for (const path of paths) {
-      const key = `${repo}\u0000${codes.get(path)?.status_code ?? ""}\u0000${head}`;
+      // Allowing edits in a browsed folder reads its files again, with the version a save is judged against.
+      const key = `${repo}\u0000${editable}\u0000${codes.get(path)?.status_code ?? ""}\u0000${head}`;
       if (loadKeys.get(path) === key) continue;
       loadKeys.set(path, key);
       // Forced: an open file is read again on every activation, status change
@@ -1246,7 +1253,7 @@
     <div class="flex h-9 shrink-0 items-center gap-1.5 px-1.5" data-file-view-bar>
       {@render explorerToggle()}
       <span class="flex-1"></span>
-      {@render livePulseButton()}
+      {#if $currentRepoPath}{@render livePulseButton()}{/if}
     </div>
   {/if}
 
@@ -1315,7 +1322,7 @@
               hiddenGroups={editorGroups.groups.length - visibleGroups.length}
               actions={groupActions}
               leading={index === 0 ? explorerToggle : undefined}
-              trailing={isLast ? livePulseButton : undefined}
+              trailing={isLast && $currentRepoPath ? livePulseButton : undefined}
             />
             {#if !isLast}
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

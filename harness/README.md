@@ -619,16 +619,16 @@ loss the engine forced, with the pane it hit, and the idle pane's final renderer
 (under 30), and run it with the page otherwise idle and with steady output into the shown dock. `--phases 2:16`
 is a smoke run.
 
-## Mavi: delegating and handing over
+## Manvi: delegating and handing over
 
-`harness/mavi.html` draws the real Mavi view over a simulated host
+`harness/mavi.html` draws the real Manvi view over a simulated host
 (`maviFixture.ts`); `?scenario=` picks what it shows. `?check=1` runs
 `maviChecks.ts` over the "delegations" scenario: where the keyboard lands after
 `/delegate`, `/continue` and `/end`, which agents can be chosen, that "Delegate
 anyway" sends only what was refused, what Remove, End and Continue say while
 delegated threads run or their list cannot be read, and that a hand-over ends
 one agent and starts the other with a recap that is not sent. The Agents window
-part mounts only its Mavi table, not the whole window.
+part mounts only its Manvi table, not the whole window.
 
 ```bash
 node scripts/browser-regressions.mjs --harness mavi

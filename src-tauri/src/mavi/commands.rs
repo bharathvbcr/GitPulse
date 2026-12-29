@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The commands and skills a repository keeps for Claude Code, for the
-//! composer's `/` menu before an agent has said what it offers.
+//! The commands and skills a repository keeps for Claude Code, and the ones in
+//! the home folder when the person asked for them, for the composer's `/` menu
+//! before an agent has said what it offers.
 //!
 //! Read straight from `.claude/skills/<name>/SKILL.md` and
 //! `.claude/commands/**/*.md`; nothing is run. The files are the repository's,
@@ -36,11 +37,36 @@ pub struct MaviProjectCommand {
     /// The file's own words; empty when it has none.
     pub description: String,
     pub skill: bool,
+    /// Where it is kept: `"repo"` or `"user"`.
+    pub source: String,
 }
 
-/// What `root` keeps, skills first, each name once. Claude Code runs a skill
-/// before a command of the same name.
-pub(crate) fn list(root: &Path) -> Vec<MaviProjectCommand> {
+/// The home folder, whose `.claude` holds a person's own commands and skills.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// What `root` keeps, and `home` when one is given, skills first, each name
+/// once.
+///
+/// Only the folders Claude Code runs these from under these names. It runs a
+/// skill before a command of the same name, and a person's own before the
+/// repository's, so that one's description is the one shown.
+pub(crate) fn list(root: &Path, home: Option<&Path>) -> Vec<MaviProjectCommand> {
+    let mut found = home.map(|home| kept_in(home, "user")).unwrap_or_default();
+    found.extend(kept_in(root, "repo"));
+    found.sort_by_key(|entry| !entry.skill);
+    let mut seen = HashSet::new();
+    found.retain(|entry| seen.insert(entry.name.clone()));
+    found
+}
+
+/// The skills and commands under `root`'s `.claude`, with bounds of its own,
+/// so that a full folder in one place never hides another's.
+fn kept_in(root: &Path, source: &str) -> Vec<MaviProjectCommand> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let Ok(root) = std::fs::canonicalize(root) else {
@@ -52,13 +78,14 @@ pub(crate) fn list(root: &Path) -> Vec<MaviProjectCommand> {
         let Some(file) = inside(&root, &dir.join("SKILL.md")) else {
             continue;
         };
-        add(&mut found, &mut seen, name, &file, true);
+        add(&mut found, &mut seen, name, &file, true, source);
     }
     commands_in(
         &root,
         &claude.join("commands"),
         "",
         MAX_DEPTH,
+        source,
         &mut left,
         &mut found,
         &mut seen,
@@ -66,11 +93,13 @@ pub(crate) fn list(root: &Path) -> Vec<MaviProjectCommand> {
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commands_in(
     root: &Path,
     dir: &Path,
     prefix: &str,
     depth: usize,
+    source: &str,
     left: &mut usize,
     found: &mut Vec<MaviProjectCommand>,
     seen: &mut HashSet<String>,
@@ -86,13 +115,14 @@ fn commands_in(
                     &path,
                     &format!("{prefix}{entry}:"),
                     depth - 1,
+                    source,
                     left,
                     found,
                     seen,
                 );
             }
         } else if let Some(stem) = entry.strip_suffix(".md") {
-            add(found, seen, format!("{prefix}{stem}"), &path, false);
+            add(found, seen, format!("{prefix}{stem}"), &path, false, source);
         }
     }
 }
@@ -103,6 +133,7 @@ fn add(
     name: String,
     file: &Path,
     skill: bool,
+    source: &str,
 ) {
     if found.len() >= MAX_LISTED || !valid_name(&name) || !file.is_file() {
         return;
@@ -118,6 +149,7 @@ fn add(
         name,
         description: about.description,
         skill,
+        source: source.to_owned(),
     });
 }
 
@@ -271,14 +303,14 @@ mod tests {
     }
 
     fn names(root: &Path) -> Vec<String> {
-        list(root).into_iter().map(|c| c.name).collect()
+        list(root, None).into_iter().map(|c| c.name).collect()
     }
 
     #[test]
     fn lists_skills_then_commands_with_their_descriptions() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert!(list(root).is_empty(), "a repository with no .claude");
+        assert!(list(root, None).is_empty(), "a repository with no .claude");
         write(
             root,
             ".claude/skills/deploy/SKILL.md",
@@ -304,22 +336,25 @@ mod tests {
         write(root, ".claude/commands/readme.txt", "not a command");
         write(root, ".claude/commands/two words.md", "not a name");
         assert_eq!(
-            list(root),
+            list(root, None),
             [
                 MaviProjectCommand {
                     name: "deploy".into(),
                     description: "Ship to \"staging\"".into(),
                     skill: true,
+                    source: "repo".into(),
                 },
                 MaviProjectCommand {
                     name: "ops:rollback".into(),
                     description: "Roll back the release".into(),
                     skill: false,
+                    source: "repo".into(),
                 },
                 MaviProjectCommand {
                     name: "plain".into(),
                     description: "Check the tree".into(),
                     skill: false,
+                    source: "repo".into(),
                 },
             ]
         );
@@ -347,7 +382,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let big = "x".repeat(MAX_FILE_BYTES + 1);
         write(dir.path(), ".claude/commands/big.md", &big);
-        let found = list(dir.path());
+        let found = list(dir.path(), None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "big");
         assert_eq!(found[0].description, "");
@@ -397,6 +432,7 @@ mod tests {
             &commands,
             "",
             MAX_DEPTH,
+            "repo",
             &mut left,
             &mut Vec::new(),
             &mut HashSet::new(),
@@ -431,5 +467,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(root), ["shared"]);
+    }
+
+    #[test]
+    fn the_home_folder_is_listed_only_when_it_is_given_and_its_own_come_first() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (repo, home) = (repo.path(), home.path());
+        write(
+            repo,
+            ".claude/skills/shared/SKILL.md",
+            "From the repository",
+        );
+        write(
+            repo,
+            ".claude/skills/repo-only/SKILL.md",
+            "Repository skill",
+        );
+        write(repo, ".claude/commands/ship.md", "Repository command");
+        write(home, ".claude/skills/shared/SKILL.md", "From home");
+        write(
+            home,
+            ".claude/commands/repo-only.md",
+            "A command under a skill's name",
+        );
+        write(home, ".claude/commands/mine.md", "Home command");
+        // Claude Code does not run these under these names.
+        write(
+            repo,
+            ".agents/skills/other-agent/SKILL.md",
+            "Another agent's",
+        );
+        write(home, ".claude/plugins/p/skills/bare/SKILL.md", "A plugin's");
+
+        assert_eq!(names(repo), ["repo-only", "shared", "ship"]);
+        let found = list(repo, Some(home));
+        let shown: Vec<_> = found
+            .iter()
+            .map(|c| (&*c.name, &*c.description, &*c.source, c.skill))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("shared", "From home", "user", true),
+                ("repo-only", "Repository skill", "repo", true),
+                ("mine", "Home command", "user", false),
+                ("ship", "Repository command", "repo", false),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_link_that_leads_out_of_home_is_skipped() {
+        use std::os::unix::fs::symlink;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "escape/SKILL.md", "escaped");
+        std::fs::create_dir_all(home_dir.path().join(".claude/skills")).unwrap();
+        symlink(
+            outside.path().join("escape"),
+            home_dir.path().join(".claude/skills/escape"),
+        )
+        .unwrap();
+        assert!(list(repo_dir.path(), Some(home_dir.path())).is_empty());
     }
 }

@@ -2349,7 +2349,7 @@ Not measured: a repository where auto-maintenance keeps the graph fresh (this re
 A/B ran.** The owner approved `@xterm/addon-webgl` "if it's better", and the
 win rule below decides "better"; that run is still owed. Until it meets the
 rule, the renderer ships unmeasured, on by default, with Settings ›
-Appearance › GPU terminal rendering as the way off. If a run misses the
+Terminal › GPU terminal rendering as the way off. If a run misses the
 rule, the renderer and the dependency are removed.
 
 ### What the branch carries
@@ -2378,7 +2378,7 @@ rule, the renderer and the dependency are removed.
   * The session is then marked `lost` (`data-renderer="lost"` on its
     container) and is never attached again. A context that cannot be created
     (no WebGL2) is final in the same way.
-* Settings › Appearance › **GPU terminal rendering**, on by default. It is
+* Settings › Terminal › **GPU terminal rendering**, on by default. It is
   the escape hatch for a driver that draws wrongly, and it is how the A/B
   switches arms on one build.
 
@@ -2676,7 +2676,7 @@ The glide is on only while the current gesture is a wheel notch, so xterm's own 
 
 - `isWheelNotch` judges one event: `deltaMode` lines, or `wheelDeltaY` a non-zero multiple of 120 (xterm divides it by 120); sub-pixel deltas (under 1 px) are never a notch; with no `wheelDeltaY` (Gecko) a whole-number `deltaY`. A gesture is the events within 250 ms of each other; the first decides its class and any later non-notch event ends the notch class for the rest of it (`createGestureClassifier`). The duration is written only when the class changes, at the first event of a gesture or on a switch of device, not per event.
 - The guard fires only for a notch, so a trackpad's resting jitter (`deltaY` -0.1) never moves a row.
-- **Settings → Appearance → Smooth mouse-wheel scrolling in terminals** (`terminalSmoothWheel`, on by default, applies to open terminals at once). The system's `prefers-reduced-motion: reduce` turns the glide off whatever the setting says, follows changes live, and its listener is removed when the terminal is torn down.
+- **Settings → Terminal → Smooth mouse-wheel scrolling in terminals** (`terminalSmoothWheel`, on by default, applies to open terminals at once). The system's `prefers-reduced-motion: reduce` turns the glide off whatever the setting says, follows changes live, and its listener is removed when the terminal is torn down.
 - **Diagnostic, opt-in:** `localStorage.setItem("gitpulse.debug.wheel", "1")`, then open a terminal. The last 50 wheel events (`deltaY`, `wheelDeltaY`, `deltaMode`, the event's verdict and the gesture's) are readable as `__gitpulseWheelLog()` in the Web Inspector console and each is written to `console.debug("[gitpulse-terminal]", "wheel", ...)` (Verbose level). See docs/TERMINAL.md for how to read it. This is the 2-minute check for whether a real mouse and trackpad are classified as the table assumes.
 
 ### Before and after (N = 5 rounds per cell)
@@ -3610,3 +3610,71 @@ Every new line also raises xterm's scroll event, for the longer range or for fol
 Now against before: 5.5 ms less in the median round, less in 13 of 13.
 
 **Not measured:** a release build, this engine with the setting off, which is the default, a display at 60 Hz, a real trackpad or keyboard (the events are made by the bench), programs that send the answer to a key in several pieces (the first is then drawn alone; zsh, bash and vim were seen to send one), and any system but macOS.
+
+## 2026-12-27: what the nightly benches found on `main`
+
+Benches run [52105169632](https://github.com/bharathvbcr/GitPulse/actions/runs/52105169632)
+at `0430734b` was the first scheduled run to reach the comparison with the
+`linux-x86_64` baseline, mostly seeded at `1e09a65e`. It failed on 14 lines.
+
+**Two were delays in the app, and are fixed.** Their baselines are taken again from
+the first run with the fixes,
+[52146784483](https://github.com/bharathvbcr/GitPulse/actions/runs/52146784483).
+
+| row | baseline | run | cause |
+| --- | --- | --- | --- |
+| `commit_graph_history` / history_page_deep 5k graph-on, graph+bloom | 7.74 ms, 7.85 ms | 17.57 ms, 17.74 ms | git's pipes close just before it can be reaped. A poll in that gap had no pipe left to wake it and slept a whole 15 ms step. The wait is older than both runs and comes and goes. These two values are older than the rest of the file: `be4d773e` kept them from a slower run at `20ffb148`, because the run at `1e09a65e` already showed the wait. |
+| `mcp_protocol` / tools/call rejected argument | 48.4 us | 826.3 us | `9e9f1be4` moved the call inspector to a shared SQLite file and opened and closed it on every call, with a checkpoint and a sync at each close. |
+
+**That run's machine was slow.** Plain git, which runs none of our code, took 1.94
+times its baseline, and the median of 311 rows was 1.47 times. So 108 rows failed on
+time, and none on a counter. Only the rows of the two fixes were taken from it:
+
+| row | old baseline | new baseline |
+| --- | --- | --- |
+| history_page_first 5k graph-on, graph+bloom | 8.11 ms, 8.40 ms | 4.94 ms, 4.74 ms |
+| history_page_deep 5k graph-on, graph+bloom | 7.74 ms, 7.85 ms | 4.76 ms, 4.60 ms |
+| history_page_first 50k graph-on, graph+bloom | 22.88 ms, 22.97 ms | 15.00 ms, 14.46 ms |
+| history_page_deep 50k graph-on, graph+bloom | 23.78 ms, 23.36 ms | 15.65 ms, 15.09 ms |
+| tools/call rejected argument | 48.4 us | 231.6 us |
+
+They are upper bounds: a normal machine is faster still. The other 107 rows keep their
+baselines, so the job fails again whenever it lands on a machine this slow.
+
+**Counters that moved for a reason, taken into the baseline.** Landing a branch
+now scans it for secrets (`cd3b9029`, one scan per batch since `e930fdcf`), and a
+push scan reads commit messages too (`8f95df33`).
+
+| bench / row | counter | before | after |
+| --- | --- | --- | --- |
+| `worktree_teardown` / both merge_and_teardown rows | git_processes | 36 | **40** |
+| `fleet_coordination` / waylode 10, 50, 100 branches | git_processes | 122, 477, 917 | **126, 481, 924** |
+| `leak_scan` / push range 20 commits, and its null pair | lines, bytes | 1,000, 91,895 | **1,060, 92,066** |
+| `leak_scan` / push range 500 commits | lines, bytes | 25,000, 2,327,945 | **26,500, 2,332,837** |
+
+- **Processes:** a clean scan of N text commits starts 1 + 3 x ceil(N / 64): one
+  `rev-list`, then a patch, a raw and a message `git log` for each 64 commits.
+  That is 4 for up to 64 commits and 7 for 100.
+- **Lines and bytes:** each fixture message, `change N`, counts as three lines (the
+  text, git's own newline and the empty tail) and as its own length in bytes.
+
+The same run's `macos-latest` job showed the same causes. Its baseline takes the
+`leak_scan` figures above, `worktree_teardown` 46 to **50** and `waylode_10_branches`
+122 to **126**.
+
+**The process count for 50 and 100 branches varied on macOS** (484, 494 and 492 for 50
+in three runs). The bench gave the branches 2 ms to join one landing batch, and a slow
+host split them. Each extra batch starts more git processes: 23 in a local build on
+Linux. The bench now allows 5 s. That adds no delay, since the batch closes when the
+last branch joins, and in that build it gave the same counts in both runs.
+Benches run 52146784483, the first with this change, measured 481 and 924 on
+`macos-latest`, the same as on Linux, and its baseline now holds them (484 and 941 before).
+
+**What a rejected tool call still costs** (local build without LTO, caches warm): about
+190 us. About 140 us is the record of the call: some 80 us masks secrets in the error
+text, twice since `e0fed5eb`, and some 45 us saves it. The remaining 50 us is the call
+itself. The old baseline comes from a commit that masked the text once and kept the
+record in memory.
+
+`dedicated-macos-aarch64` is not changed: it has not run since, and its counts are
+taken from its own runs.

@@ -487,10 +487,11 @@ fn a_listing_never_passes_a_capped_sample_off_as_the_whole_store() {
 
 #[test]
 fn approvals_are_not_grantable_from_mcp() {
-    let serial = crate::test_support::env::env_serial();
-    let guard = crate::test_support::env::bind_env(&serial);
     // The widest catalogue the server can list: legacy aliases included.
-    let _on = guard.set(crate::mcp::EXPOSE_LEGACY_ENV, "1");
+    let _on = crate::mcp::listing_flags_for_test(crate::mcp::ListingFlags {
+        expose_legacy: true,
+        no_devmap: false,
+    });
     let names: Vec<String> = crate::mcp::tools()
         .iter()
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))

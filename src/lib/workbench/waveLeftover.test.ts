@@ -22,6 +22,8 @@ vi.mock("./client", async (importOriginal) => ({
 vi.mock("./verification", () => ({ getVerification: io.getVerification, runVerification: io.runVerification }));
 vi.mock("./taskTerminal", () => ({ startPreparedAttempt: io.startPreparedAttempt }));
 vi.mock("../ipc/invoke", () => ({ invoke: io.invoke }));
+// Automatic checks are allowed here; `waveChecks.test.ts` covers when they are not.
+vi.mock("./autoVerify", () => ({ autoVerifyStatus: async () => ({ answer: true, state: "send", ask: false }) }));
 vi.mock("./attemptWorktree", () => ({ mergeVerifiedAttempt: io.mergeVerifiedAttempt, mergeVerifiedAttemptBatch: io.mergeVerifiedAttemptBatch }));
 vi.mock("./taskHandoff", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./taskHandoff")>()),

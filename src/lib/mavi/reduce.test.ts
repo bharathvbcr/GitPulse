@@ -65,6 +65,18 @@ describe("an allowed edit, then a background command (live stream)", () => {
 });
 
 describe("what the agent says it offers", () => {
+  it("keeps the MCP servers an init lists, and only well-formed ones", () => {
+    const thread = emptyThread();
+    expect(thread.mcpServers).toEqual([]);
+    const init = (servers: unknown) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", mcp_servers: servers }));
+    init([{ name: "devmap", status: "connected" }, { name: "x" }, null, "y"]);
+    expect(thread.mcpServers).toEqual([{ name: "devmap", status: "connected" }]);
+    applyLine(thread, JSON.stringify({ type: "system", subtype: "init" }));
+    expect(thread.mcpServers).toHaveLength(1);
+    init([]);
+    expect(thread.mcpServers).toEqual([]);
+  });
+
   it("keeps the names from its last turn, and only names", () => {
     const thread = emptyThread();
     const init = (extra: object) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", ...extra }));
@@ -118,6 +130,18 @@ describe("replay without deltas", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_notice", text: "Not enforced here." }), 1);
     expect(state.items).toMatchObject([{ kind: "notice", tone: "warn", text: "Not enforced here." }]);
+  });
+
+  it("shows a turn refused at the spend caps as an error, and what wasn't checked as a warning", () => {
+    const state = emptyThread();
+    const line = { type: "mavi_guardrail_refusal", kind: "spend_breaker" };
+    applyLine(state, JSON.stringify({ ...line, reason: "Cap reached.", advisory: false }), 1);
+    applyLine(state, JSON.stringify({ ...line, reason: "Not checked.", advisory: true }), 2);
+    applyLine(state, JSON.stringify(line), 3);
+    expect(state.items).toMatchObject([
+      { kind: "notice", tone: "error", text: "Cap reached." },
+      { kind: "notice", tone: "warn", text: "Not checked." },
+    ]);
   });
 
   it("skips lines at or below the last sequence number", () => {
@@ -185,6 +209,20 @@ describe("approvals and live changes", () => {
     const cancelled = withOpenEdit();
     applyLine(cancelled, JSON.stringify({ type: "control_cancel_request", request_id: "r1" }));
     expect(openApprovals(cancelled)).toHaveLength(0);
+  });
+
+  it("keeps what a request says beside its input, and nothing the host never uses", () => {
+    const state = emptyThread();
+    const ask = (request: Record<string, unknown>) =>
+      applyLine(state, JSON.stringify({ type: "control_request", request_id: `r-${String(request.tool_use_id)}`, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" }, ...request } }));
+    ask({ tool_use_id: "a", description: "List it", decision_reason: "Outside the folder", blocked_path: "/etc", permission_suggestions: [{ type: "addRules" }] });
+    ask({ tool_use_id: "b", decision_reason: "Asked by a rule", permission_suggestions: [], blocked_path: null });
+    const approvals = state.items.flatMap((item) => (item.kind === "tool" && item.approval ? [item.approval] : []));
+    expect(approvals[0]).toMatchObject({ reason: "List it", beside: { decision_reason: "Outside the folder", blocked_path: "/etc" } });
+    expect(approvals[0]!.beside).not.toHaveProperty("permission_suggestions");
+    // Shown as the reason already, so it is not said twice.
+    expect(approvals[1]!.reason).toBe("Asked by a rule");
+    expect(approvals[1]!.beside).toBeUndefined();
   });
 
   it("marks a request whose input the host withheld, without inventing one", () => {
@@ -305,9 +343,9 @@ describe("rows", () => {
     expect(group.editedFiles).toEqual(["a.ts"]);
   });
 
-  it("names unknown tools without their MCP prefix", () => {
+  it("names unknown MCP tools as server:tool", () => {
     const tool = { name: "mcp__github__create_issue", input: {} } as unknown as ToolItem;
-    expect(summarize([tool])).toBe("Used create_issue");
+    expect(summarize([tool])).toBe("Used github:create_issue");
   });
 });
 
@@ -319,6 +357,7 @@ describe("changes helpers", () => {
     expect(hunksFromInput({ name: "Read", input: {} })).toEqual([]);
     const kept = hunksFromInput({ name: "Edit", input: { old_string: "a\nb\nz\n", new_string: "a\nB\nC\nz\n" } });
     expect(kept[0]!.lines).toEqual([" a", "-b", "+B", "+C", " z"]);
+    expect(kept[0]).not.toHaveProperty("endBreak");
   });
 
   it("describes porcelain codes in words", () => {
@@ -370,7 +409,7 @@ describe("history from a real transcript", () => {
 
   it("renders earlier turns as a live run would, between two markers", () => {
     expect(state.items[0]).toMatchObject({ kind: "notice", text: expect.stringContaining("3 turns from Claude Code's transcript") });
-    expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: "Continues in Mavi from here." });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: "Continues in Manvi from here." });
     expect(state.items.filter((i) => i.kind === "user").map((i) => (i.kind === "user" ? i.text : ""))).toEqual([
       "Use the Edit tool to append a line 'world' to a.txt, then reply done.",
       "Now run `sleep 30` with Bash.",
@@ -713,5 +752,175 @@ describe("an SSH connection that drops and comes back", () => {
     apply(state, { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " late" } } });
     apply(state, { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Back" }] } });
     expect(state.items.flatMap((i) => (i.kind === "assistant" ? [i.text] : []))).toEqual(["Working", "Back"]);
+  });
+});
+
+describe("session allowlist rules and previews", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  it("attaches host-derived rulePreview on open requests and ignores it on hidden input or questions", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "control_request",
+      request_id: "r1",
+      mavi_ask: 1,
+      mavi_rule_preview: {
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow `cargo test` with ordinary options in this workspace",
+      },
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "cargo test" } },
+    });
+    expect(openApprovals(state)[0]!.approval!.rulePreview).toEqual({
+      tool: "Bash",
+      kind: "bash_prefix",
+      pattern: "cargo test",
+      label: "Allow `cargo test` with ordinary options in this workspace",
+    });
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r2",
+      mavi_ask: 2,
+      mavi_rule_preview: {
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow `cargo test` with ordinary options in this workspace",
+      },
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        tool_use_id: "t2",
+        input: { mavi_input_hidden: "too_large", bytes: 500_000 },
+      },
+    });
+    expect(openApprovals(state)[1]!.approval!.rulePreview).toBeUndefined();
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r3",
+      mavi_ask: 3,
+      mavi_rule_preview: {
+        tool: "AskUserQuestion",
+        kind: "bash_prefix",
+        pattern: "x",
+        label: "x",
+      },
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "t3", input: { questions: [] } },
+    });
+    expect(openApprovals(state)[2]!.approval!.rulePreview).toBeUndefined();
+  });
+
+  it("records audited notice on session_rule auto-approval and updates active sessionRules on add, revoke, and exit", () => {
+    const state = emptyThread();
+    const rule = {
+      id: "rule-1",
+      tool: "Edit",
+      kind: "path_prefix",
+      pattern: "src/lib/mavi/",
+      label: "Allow Edit under src/lib/mavi/",
+    };
+    apply(state, { type: "mavi_rules", rules: [rule] });
+    expect(state.sessionRules).toEqual([rule]);
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r2",
+      mavi_ask: 2,
+      request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t2", input: { file_path: "src/lib/mavi/reduce.ts" } },
+    });
+    apply(state, {
+      type: "mavi_answered",
+      request_id: "r2",
+      ask: 2,
+      decision: "allow",
+      source: "session_rule",
+      rule_id: "rule-1",
+      rule_label: rule.label,
+    });
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(tools(state)[0]!.approval).toMatchObject({
+      state: "allowed",
+      source: "session_rule",
+      ruleId: "rule-1",
+      ruleLabel: rule.label,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Auto-allowed by session rule (Allow Edit under src/lib/mavi/).",
+    });
+
+    // Revoking removes it from active session rules.
+    apply(state, { type: "mavi_rules", rules: [] });
+    expect(state.sessionRules).toEqual([]);
+
+    // Re-adding and exiting clears sessionRules.
+    apply(state, { type: "mavi_rules", rules: [rule] });
+    expect(state.sessionRules).toHaveLength(1);
+    apply(state, { type: "mavi_exit", exit: "exited with code 0", ok: true, stderr: [] });
+    expect(state.sessionRules).toEqual([]);
+  });
+});
+
+describe("system/init extensibility catalog and mavi_mcp_update", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  it("populates all 5 extensibility fields from system/init and preserves them across deduplicated repeats", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      session_id: "sess-1",
+      model: "claude-sonnet-4-6",
+      slash_commands: ["compact", "review"],
+      terminal_slash_commands: ["mcp", "plugin"],
+      skills: ["simplify", "playwright:browse"],
+      plugins: [{ name: "playwright", source: "plugin", version: "1.0.0" }],
+      mcp_servers: [
+        { name: "github", status: "connected", source: "user" },
+        { name: "linear", status: "needs-auth", source: "plugin" },
+      ],
+    });
+
+    expect(state.slashCommands).toEqual(["compact", "review"]);
+    expect(state.terminalSlashCommands).toEqual(["mcp", "plugin"]);
+    expect(state.skills).toEqual(["simplify", "playwright:browse"]);
+    expect(state.plugins).toEqual([{ name: "playwright", source: "plugin", version: "1.0.0" }]);
+    expect(state.mcpServers).toEqual([
+      { name: "github", status: "connected", source: "user" },
+      { name: "linear", status: "needs-auth", source: "plugin" },
+    ]);
+
+    // Deduplicated repeat init omits the unchanged catalog keys; existing state must stay intact.
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      session_id: "sess-1",
+      model: "claude-opus-4-6",
+    });
+    expect(state.model).toBe("claude-opus-4-6");
+    expect(state.skills).toEqual(["simplify", "playwright:browse"]);
+    expect(state.mcpServers).toHaveLength(2);
+  });
+
+  it("updates mcpServers and skills live on mavi_mcp_update without restarting", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      mcp_servers: [{ name: "github", status: "failed", error: "connection refused" }],
+    });
+    expect(state.mcpServers[0]?.status).toBe("failed");
+
+    apply(state, {
+      type: "mavi_mcp_update",
+      mcp_servers: [{ name: "github", status: "connected", source: "workspace" }],
+      skills: ["new-skill"],
+    });
+    expect(state.mcpServers).toEqual([{ name: "github", status: "connected", source: "workspace" }]);
+    expect(state.skills).toEqual(["new-skill"]);
   });
 });

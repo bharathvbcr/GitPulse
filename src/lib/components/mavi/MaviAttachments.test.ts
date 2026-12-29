@@ -9,6 +9,7 @@ import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
 import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
 import MaviTimeline from "./MaviTimeline.svelte";
+import { runsOverSsh } from "../../mavi/providers";
 import { emptyThread } from "../../mavi/reduce";
 import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../../stores/composerDraftStore";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
@@ -327,11 +328,30 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),");
   });
 
-  it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
-    expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
+  it("brings a Manvi draft back as Manvi, and reads its model then", () => {
+    expect(newThreadSource).toContain('agent === "codex" || agent === "acp" || agent === "manvi") newThreadProviders.set(');
+    expect(newThreadSource).toContain('if (agent === "manvi") untrack(readManviStatus);');
+  });
+
+  it("starts nothing when Antigravity's model could not be saved as asked", () => {
+    const from = newThreadSource.indexOf('if (chosen.agent === "agy") {');
+    const branch = newThreadSource.slice(from, newThreadSource.indexOf("// Before anything is made", from));
+    const save = branch.indexOf('await saveAgyModelDefault(chosen.model ?? "");');
+    expect(save).toBeGreaterThan(-1);
+    // Nothing between the save and the form's own handler takes the refusal,
+    // and nothing is made before it.
+    expect(branch).not.toMatch(/\btry\b|\bcatch\b/);
+    expect(branch.indexOf("createWorktree(")).toBeGreaterThan(save);
+    expect(branch.indexOf("terminalLaunchRequests.request(")).toBeGreaterThan(save);
+    expect(newThreadSource).toMatch(/catch \(e\) \{\n\s+refusedByPressure[^\n]*\n\s+error = e instanceof Error/);
+  });
+
+  it("holds the others to what the host accepts: where it runs them, text only, and no Manvi mode for ACP", () => {
+    expect((["claude", "codex", "acp", "manvi", "agy"] as const).filter(runsOverSsh)).toEqual(["claude", "codex", "acp"]);
+    expect(newThreadSource).toContain("let supportsSsh = $derived(runsOverSsh(agent));");
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
-    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex");');
-    expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
+    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
+    expect(newThreadSource).toContain('if (!runsOverSsh(nextAgent)) where = "local";');
     expect(newThreadSource).toContain("disabled={!supportsSsh}");
     expect(newThreadSource).toContain("disabled={!supportsAttachments}");
     expect(newThreadSource).toContain("(supportsAttachments || attachments.length === 0) &&");

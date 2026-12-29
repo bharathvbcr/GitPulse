@@ -121,6 +121,64 @@ struct RingState {
     capacity: usize,
     total_recorded: usize,
     entries: VecDeque<McpCallRecord>,
+    /// The shared store, kept open between calls. See [`HeldStore`].
+    store: Option<HeldStore>,
+}
+
+/// The write connection to the shared store, with the files it was opened on.
+///
+/// Every tool response waits for its record. Opened per call, the connection
+/// was also the file's last one each time, and closing the last connection
+/// checkpoints the WAL, syncs and deletes it: about 0.8 ms a call, against
+/// about 10 us for an insert on a connection that stays open.
+///
+/// To clear the store by hand, remove the database with its `-wal` and `-shm`.
+/// With the database alone gone, SQLite refuses the new one for as long as
+/// another process holds the old `-shm`, and records stay in memory. They are
+/// not cleaned up here: two processes creating the store at once would each
+/// remove the files the other had just made.
+#[derive(Debug)]
+struct HeldStore {
+    conn: Connection,
+    files: StoreFiles,
+}
+
+/// What the state directory, the database, its `-wal` and its `-shm` were when
+/// the store was opened. A held connection is used only while all four are
+/// unchanged; anything else (removed, replaced, made a link, given to someone
+/// else or opened up to other users) goes through the full checks of
+/// [`open_inspector_db_rw`] again, as every call did before.
+#[derive(Debug, PartialEq, Eq)]
+struct StoreFiles([FileKey; 4]);
+
+/// Device, inode, owner and the whole mode, file type included.
+#[cfg(unix)]
+type FileKey = (u64, u64, u32, u32);
+/// Whether it is a plain file or directory and not a link. SQLite opens its
+/// files without delete sharing, so a held one cannot be replaced on Windows.
+#[cfg(not(unix))]
+type FileKey = (bool, bool);
+
+impl StoreFiles {
+    /// `None` when one of the four is missing or cannot be read.
+    fn read(db_path: &Path) -> Option<Self> {
+        let key = |path: &Path| -> Option<FileKey> {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino(), meta.uid(), meta.mode()))
+            }
+            #[cfg(not(unix))]
+            Some((meta.is_file(), meta.is_dir()))
+        };
+        Some(Self([
+            key(db_path.parent()?)?,
+            key(db_path)?,
+            key(&with_suffix(db_path, "-wal"))?,
+            key(&with_suffix(db_path, "-shm"))?,
+        ]))
+    }
 }
 
 impl RingState {
@@ -130,7 +188,32 @@ impl RingState {
             capacity: cap,
             total_recorded: 0,
             entries: VecDeque::with_capacity(cap),
+            store: None,
         }
+    }
+
+    /// Writes `record` to the shared store at `db_path` and returns its number.
+    ///
+    /// Any failure drops the connection, so the next call opens and checks the
+    /// store afresh.
+    fn persist(&mut self, db_path: &Path, record: &McpCallRecord) -> Result<u64, String> {
+        // Taken out first: whatever goes wrong below, a connection that is not
+        // put back is closed, and before `open_inspector_db_rw` closes a
+        // descriptor of its own on the same file.
+        let held = self
+            .store
+            .take()
+            .filter(|held| StoreFiles::read(db_path).as_ref() == Some(&held.files));
+        if let Some(mut held) = held {
+            let seq = insert_and_prune_sqlite(&mut held.conn, self.capacity, record)?;
+            self.store = Some(held);
+            return Ok(seq);
+        }
+        let mut conn = open_inspector_db_rw(db_path)?;
+        let seq = insert_and_prune_sqlite(&mut conn, self.capacity, record)?;
+        // Read after the insert, which is what creates the `-wal` and `-shm`.
+        self.store = StoreFiles::read(db_path).map(|files| HeldStore { conn, files });
+        Ok(seq)
     }
 
     fn push(&mut self, record: McpCallRecord) {
@@ -151,7 +234,6 @@ impl RingState {
 pub struct McpCallInspector {
     seq: AtomicU64,
     db_path: Option<PathBuf>,
-    capacity: usize,
     state: Mutex<RingState>,
 }
 
@@ -162,7 +244,6 @@ impl McpCallInspector {
         Self {
             seq: AtomicU64::new(1),
             db_path: None,
-            capacity: cap,
             state: Mutex::new(RingState::new(cap)),
         }
     }
@@ -186,7 +267,6 @@ impl McpCallInspector {
         Self {
             seq: AtomicU64::new(1),
             db_path: Some(db_path.into()),
-            capacity: cap,
             state: Mutex::new(RingState::new(cap)),
         }
     }
@@ -235,14 +315,16 @@ impl McpCallInspector {
 
         // Hold the in-process lock across SQLite operations so
         // `precreate_private_file` never closes an fd on `db_path` while
-        // another thread in this process holds an open SQLite connection.
+        // this inspector holds an open SQLite connection: closing one drops
+        // every POSIX lock the process has on the file. The running program
+        // has one inspector per path, [`Self::global`].
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if let Some(ref db_path) = self.db_path {
-            match insert_and_prune_sqlite(db_path, self.capacity, &record) {
+            match guard.persist(db_path, &record) {
                 Ok(seq) => {
                     record.seq = seq;
                     return record;
@@ -352,6 +434,12 @@ fn default_inspector_db_path() -> Option<PathBuf> {
     }
 }
 
+fn with_suffix(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 fn validate_inspector_db_paths(db_path: &Path) -> Result<(), String> {
     if let Some(parent) = db_path.parent() {
         match std::fs::symlink_metadata(parent) {
@@ -369,9 +457,7 @@ fn validate_inspector_db_paths(db_path: &Path) -> Result<(), String> {
         }
     }
     for suffix in ["", "-wal", "-shm"] {
-        let mut os = db_path.as_os_str().to_os_string();
-        os.push(suffix);
-        let candidate = PathBuf::from(os);
+        let candidate = with_suffix(db_path, suffix);
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(format!(
@@ -497,14 +583,23 @@ fn has_records_table(conn: &Connection) -> Result<bool, String> {
 }
 
 fn insert_and_prune_sqlite(
-    db_path: &Path,
+    conn: &mut Connection,
     capacity: usize,
     record: &McpCallRecord,
 ) -> Result<u64, String> {
-    let mut conn = open_inspector_db_rw(db_path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("inspector insert transaction: {e}"))?;
+    // Read under the write lock on every insert: a newer Waylode may have
+    // changed the schema since this connection was opened.
+    let stamped: i64 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| format!("inspector user_version pragma: {e}"))?;
+    if stamped != INSPECTOR_SCHEMA_VERSION {
+        return Err(format!(
+            "the inspector store has schema version {stamped}, not {INSPECTOR_SCHEMA_VERSION}"
+        ));
+    }
 
     let latency_ms = i64::try_from(record.latency_ms).unwrap_or(i64::MAX);
     let payload_bytes = i64::try_from(record.payload_bytes).unwrap_or(i64::MAX);
@@ -1233,6 +1328,120 @@ mod tests {
         let shared = McpCallInspector::with_sqlite_path(&db_path).snapshot(None, None);
         assert_eq!(shared.total_recorded, 1);
         assert_eq!(shared.entries[0].tool_name, "waylode_status");
+    }
+
+    fn record_ok(insp: &McpCallInspector, tool: &str) -> McpCallRecord {
+        let at = Duration::from_millis(1);
+        insp.record(tool, None, at, 8, true, None, false, false, false)
+    }
+
+    /// Puts a table only this connection can see on the held connection.
+    fn mark_held(insp: &McpCallInspector) {
+        let guard = insp.state.lock().unwrap();
+        let held = guard.store.as_ref().expect("the store is held");
+        held.conn
+            .execute_batch("CREATE TEMP TABLE held_mark(x);")
+            .unwrap();
+    }
+
+    /// Whether the held connection is the one [`mark_held`] marked.
+    fn still_marked(insp: &McpCallInspector) -> bool {
+        let guard = insp.state.lock().unwrap();
+        guard.store.as_ref().is_some_and(|held| {
+            held.conn
+                .query_row("SELECT COUNT(*) FROM temp.held_mark", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .is_ok()
+        })
+    }
+
+    #[test]
+    fn sqlite_store_stays_open_between_calls_and_other_readers_see_each_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp_inspector.sqlite");
+        let insp = McpCallInspector::with_sqlite_path(&db_path);
+        assert_eq!(record_ok(&insp, "waylode_status").seq, 1);
+        mark_held(&insp);
+        for expected in 2..=5 {
+            assert_eq!(record_ok(&insp, "waylode_status").seq, expected);
+            let other = McpCallInspector::with_sqlite_path(&db_path).snapshot(None, None);
+            assert_eq!(other.total_recorded as u64, expected);
+        }
+        assert!(still_marked(&insp), "a call reopened the store");
+    }
+
+    #[test]
+    fn sqlite_store_changed_by_a_newer_version_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp_inspector.sqlite");
+        let insp = McpCallInspector::with_sqlite_path(&db_path);
+        record_ok(&insp, "waylode_status");
+        let newer = Connection::open(&db_path).unwrap();
+        newer
+            .pragma_update(None, "user_version", INSPECTOR_SCHEMA_VERSION + 1)
+            .unwrap();
+        // Refused on the held connection, and again by the open that follows.
+        record_ok(&insp, "waylode_insights");
+        record_ok(&insp, "waylode_insights");
+        let rows: i64 = newer
+            .query_row("SELECT COUNT(*) FROM mcp_call_records", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(insp.state.lock().unwrap().total_recorded, 2);
+    }
+
+    /// Each of these was checked on every call while the store was opened per
+    /// call, so a held connection must not outlive any of them.
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_store_is_checked_again_when_its_files_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open_up = |path: &Path, to: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(to)).unwrap()
+        };
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("state").join("mcp_inspector.sqlite");
+            let insp = McpCallInspector::with_sqlite_path(&db_path);
+            record_ok(&insp, "waylode_status");
+            mark_held(&insp);
+            (dir, db_path, insp)
+        };
+
+        // Opened up to other users: made private again.
+        let (_dir, db_path, insp) = fresh();
+        open_up(&db_path, 0o644);
+        assert_eq!(record_ok(&insp, "waylode_status").seq, 2);
+        assert_eq!(mode(&db_path), 0o600);
+        assert!(!still_marked(&insp));
+
+        let (_dir, db_path, insp) = fresh();
+        open_up(db_path.parent().unwrap(), 0o755);
+        assert_eq!(record_ok(&insp, "waylode_status").seq, 2);
+        assert_eq!(mode(db_path.parent().unwrap()), 0o700);
+
+        // Removed: recorded in a new store, not in the unlinked one.
+        let (_dir, db_path, insp) = fresh();
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(with_suffix(&db_path, suffix)).unwrap();
+        }
+        assert_eq!(record_ok(&insp, "waylode_insights").seq, 1);
+        let shared = McpCallInspector::with_sqlite_path(&db_path).snapshot(None, None);
+        assert_eq!(shared.entries.len(), 1);
+        assert_eq!(shared.entries[0].tool_name, "waylode_insights");
+
+        // Replaced by a link: refused, and the target is left alone.
+        let (dir, db_path, insp) = fresh();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"not the store").unwrap();
+        std::fs::remove_file(&db_path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &db_path).unwrap();
+        record_ok(&insp, "waylode_insights");
+        assert_eq!(insp.state.lock().unwrap().total_recorded, 1);
+        assert!(insp.state.lock().unwrap().store.is_none());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"not the store");
     }
 
     #[cfg(unix)]

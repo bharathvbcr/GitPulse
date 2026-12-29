@@ -61,6 +61,8 @@
   import { followsConsoleOutput } from "../terminal/consoleHistory";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { PolicyVerdict } from "../stores/harnessStore";
+  import { overlapScanIncomplete, sharedScanIncomplete } from "../insights/collisionScan";
+  import { dockStatus, dockStatusDetail } from "../terminal/dockSections";
   import type { CollisionRisk } from "../insights/types";
   import { LAYERS } from "../ui/layers";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -321,6 +323,14 @@
   const collisionCount = $derived(
     (collision?.overlapping_files ?? 0) + (collision?.shared_worktree_files ?? 0),
   );
+  const collisionCountIsFloor = $derived(
+    collision ? overlapScanIncomplete(collision) || sharedScanIncomplete(collision) : false,
+  );
+  /** The header's own rule, so the two never disagree about a scan that could not tell. */
+  const collisionUnverified = $derived.by(() => {
+    const { primary } = dockStatus({ conflictedCount: 0, collision });
+    return primary?.kind === "unverified" ? { label: primary.label, detail: dockStatusDetail(primary, collision) } : null;
+  });
   const dirtyCount = $derived(
     context?.git.ok
       ? context.git.staged + context.git.unstaged + context.git.untracked
@@ -501,9 +511,19 @@
     </span>
   {/if}
 
-  {#if collisionCount > 0}
+  {#if collisionUnverified}
+    <span
+      class="gp-chip shrink-0"
+      data-tone="neutral"
+      data-kind="label"
+      title={collisionUnverified.detail}
+      data-testid="dock-console-ctx-collision-unverified"
+    >
+      {collisionUnverified.label}
+    </span>
+  {:else if collisionCount > 0}
     <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-console-ctx-collision">
-      {collisionCount} overlapping
+      {collisionCount}{collisionCountIsFloor ? "+" : ""} overlapping
     </span>
   {/if}
 
@@ -1021,7 +1041,7 @@
                 onclick={() => onAskMavi(buildMaviDiagnosticPrompt(entry, analysis))}
               >
                 <MessagesSquare size={10} aria-hidden="true" />
-                <span>Ask Mavi</span>
+                <span>Ask in Manvi chat</span>
               </button>
             {/if}
 

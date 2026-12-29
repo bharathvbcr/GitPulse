@@ -27,11 +27,15 @@ struct Fixture {
 }
 
 fn fixture(serial: &SidecarTestGuard) -> Fixture {
+    fixture_of(serial, FAKE_SH)
+}
+
+fn fixture_of(serial: &SidecarTestGuard, script: &str) -> Fixture {
     use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::TempDir::new().unwrap();
     let root = tempfile::TempDir::new().unwrap();
     let binary = bin.path().join("holding-sidecar");
-    std::fs::write(&binary, FAKE_SH).unwrap();
+    std::fs::write(&binary, script).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let bound = bind_test_binary(serial, binary.to_str().unwrap());
     let scratch = bind_test_scratch_root(serial, root.path());
@@ -262,6 +266,53 @@ fn stall_counting_edges() {
     reset = Stall::default();
     let (count, quiet) = reset.count_timeout(at(10_000), at(10_100));
     assert_eq!((count, quiet), (1, Duration::ZERO));
+}
+
+/// A Mavi thread lives on the Manvi that started it: that one is not replaced
+/// while it does, and no other is started to ask about it.
+#[test]
+fn a_mavi_thread_is_asked_about_only_on_the_manvi_that_started_it() {
+    let serial = test_serial();
+    let script = r#"#!/bin/sh
+reply() { printf '{"id":"%s","ok":true,"result":%s}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*) reply "$id" '{"protocol":1,"ops":["hello","work.mavi.start","work.mavi.poll"],"posture":"host"}' ;;
+    *'"op":"work.mavi.start"'*) reply "$id" '{"session_id":"s"}' ;;
+    *'"after_seq":9'*) reply "$id" '{"events":null,"ended":true}' ;;
+    *) reply "$id" '{"events":null,"ended":false}' ;;
+  esac
+done
+"#;
+    let fixture = fixture_of(&serial, script);
+    let connection =
+        ProfileConnection::new(fixture.root.path().join("profile.sqlite"), None).unwrap();
+    let poll = |after: u64| {
+        connection.call_mavi(
+            OP_MAVI_POLL,
+            "s",
+            serde_json::json!({"session_id": "s", "after_seq": after}),
+        )
+    };
+    let gone =
+        |outcome: Result<Value, HarnessError>| matches!(outcome, Err(HarnessError::Unavailable(_)));
+    assert!(gone(poll(0)));
+    assert!(
+        relock(&connection.slot).sidecar.is_none(),
+        "asking started a Manvi"
+    );
+
+    connection
+        .call(OP_MAVI_START, serde_json::json!({"session_id": "s"}))
+        .unwrap();
+    assert!(connection.would_end_runs());
+    assert_eq!(poll(0).unwrap()["ended"], false);
+    assert!(connection.would_end_runs());
+    assert_eq!(poll(9).unwrap()["ended"], true);
+    assert!(!connection.would_end_runs(), "it is over");
+    assert!(gone(poll(0)));
+    connection.shutdown();
 }
 
 #[test]

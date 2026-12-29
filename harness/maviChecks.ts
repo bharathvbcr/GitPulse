@@ -11,6 +11,7 @@
  */
 import { mount, unmount } from "svelte";
 import MaviAgentsTable from "../src/lib/components/mavi/MaviAgentsTable.svelte";
+import MaviApproval from "../src/lib/components/mavi/MaviApproval.svelte";
 import { createChecks } from "./checks.ts";
 import { maviStore } from "../src/lib/mavi/store.svelte.ts";
 import { repoStore } from "../src/lib/stores/repoStore.ts";
@@ -91,7 +92,7 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     const rows = maviAgentRows(maviStore.records, (r) => maviStore.summaryOf(r), (r) => maviStore.status(r), { filter: "all", scope: null, sameRepo: (a, b) => a === b });
     const table = mount(MaviAgentsTable, { target, props: { rows, columnVisible: () => true } });
     try {
-      button(await until(() => target.querySelector(`[data-thread="${key}"]`), `the row of “${title}”`), `End Mavi thread ${title}`)!.click();
+      button(await until(() => target.querySelector(`[data-thread="${key}"]`), `the row of “${title}”`), `End Manvi thread ${title}`)!.click();
       await then();
     } finally {
       await unmount(table);
@@ -277,6 +278,93 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     await sleep(50);
     const started = await start();
     check("Switching repositories never starts Codex with the other one's model", () => started.backend === "codex" && started.model === "codex-model");
+
+    // ---- MaviApproval ARIA structure and live-region announcements ------------
+    {
+      const target = document.body.appendChild(document.createElement("div"));
+      const approval = mount(MaviApproval, {
+        target,
+        props: {
+          tool: {
+            kind: "tool",
+            id: "t-a11y",
+            turn: 1,
+            name: "Bash",
+            input: { command: "npm test" },
+            partialInput: "",
+            status: "running",
+            result: "",
+            patch: null,
+            parentId: null,
+            approval: { requestId: "req-a11y", ask: 1, state: "open", reason: null },
+            background: false,
+            startedAt: null,
+          },
+          root: ROOT,
+          onAnswer: async () => {},
+        },
+      });
+      try {
+        await sleep(30);
+        const region = target.querySelector<HTMLElement>("section.mavi-approval");
+        const headingId = region?.getAttribute("aria-labelledby");
+        const heading = headingId ? document.getElementById(headingId) : null;
+        const allowBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Allow Bash"]');
+        const denyBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Deny Bash"]');
+        const keycapsHidden = [...target.querySelectorAll(".gp-keycap")].every((el) => el.getAttribute("aria-hidden") === "true");
+        check("MaviApproval links its region to an h3 heading with tool-scoped Allow/Deny labels and hidden keycaps", () =>
+          Boolean(region && heading?.tagName === "H3" && allowBtn?.type === "button" && denyBtn?.type === "button" && keycapsHidden));
+        denyBtn?.click();
+        await sleep(30);
+        const confirmDenyBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Confirm deny Bash"]');
+        check("MaviApproval deny confirmation exposes a tool-scoped button label", () => confirmDenyBtn?.type === "button");
+      } finally {
+        await unmount(approval);
+        target.remove();
+      }
+      const wideTarget = document.body.appendChild(document.createElement("div"));
+      const wide = mount(MaviApproval, {
+        target: wideTarget,
+        props: {
+          tool: {
+            kind: "tool",
+            id: "t-wide",
+            turn: 1,
+            name: "Bash",
+            input: { command: "npm test", dangerouslyDisableSandbox: true, extra: `${"x".repeat(3000)}TAIL` },
+            partialInput: "",
+            status: "running",
+            result: "",
+            patch: null,
+            parentId: null,
+            approval: { requestId: "req-wide", ask: 1, state: "open", reason: null },
+            background: false,
+            startedAt: null,
+          },
+          root: ROOT,
+          onAnswer: async () => {},
+        },
+      });
+      try {
+        await sleep(30);
+        const text = () => wideTarget.textContent ?? "";
+        check("MaviApproval says in words that a request widens access", () =>
+          wideTarget.querySelector("[data-widens]")?.getAttribute("role") === "note" && text().includes("asks for more access"));
+        const whole = wideTarget.querySelector<HTMLButtonElement>("[data-whole-request]");
+        check("MaviApproval cuts a long field until the whole request is asked for", () =>
+          Boolean(whole) && whole!.getAttribute("aria-expanded") === "false" && !text().includes("TAIL"));
+        whole?.click();
+        await sleep(30);
+        check("MaviApproval shows the whole request on request", () =>
+          whole?.getAttribute("aria-expanded") === "true" && text().includes("TAIL"));
+      } finally {
+        await unmount(wide);
+        wideTarget.remove();
+      }
+      const politeRegion = document.querySelector('[data-testid="sr-announcer-polite"]');
+      check("Manvi screen reader polite live region is mounted", () => politeRegion?.getAttribute("aria-live") === "polite");
+    }
+
     check(`No browser runtime errors${calls.errors.length ? ` (${calls.errors.join(" | ")})` : ""}`, () => calls.errors.length === 0);
   } catch (error) {
     stopped(error);

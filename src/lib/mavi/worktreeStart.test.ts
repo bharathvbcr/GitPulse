@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { planWorktree, slugFromMessage } from "./worktreeStart";
 
-describe("Mavi worktree plans", () => {
+describe("Manvi worktree plans", () => {
   it("names a sibling worktree on a mavi/ branch", () => {
     expect(planWorktree("/Users/me/code/app/", "fix-retry-ab12")).toEqual({
       path: "/Users/me/code/app.wt-fix-retry-ab12",

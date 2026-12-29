@@ -25,6 +25,7 @@
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
   import Pencil from "@lucide/svelte/icons/pencil";
+  import Eye from "@lucide/svelte/icons/eye";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
@@ -38,6 +39,7 @@
   let {
     thread,
     root,
+    onPreviewRemote,
     threadKey = null,
     sessionId,
     focus = $bindable(null),
@@ -46,6 +48,8 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    /** Shows a file as it is on the ssh host; absent for a thread on this computer. */
+    onPreviewRemote?: (path: string) => void;
     /** The thread shown, so review comments made in Diff can come back to it. */
     threadKey?: string | null;
     sessionId: string | null;
@@ -319,6 +323,19 @@
                     onclick={() => void openChangeInEditor(change)}
                   >
                     <Pencil size={11} aria-hidden="true" /> Open in editor
+                  </button>
+                </div>
+              {:else if onPreviewRemote}
+                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-preview-remote"
+                    onclick={() => onPreviewRemote(change.path)}
+                  >
+                    <Eye size={11} aria-hidden="true" /> Preview remote file
                   </button>
                 </div>
               {/if}

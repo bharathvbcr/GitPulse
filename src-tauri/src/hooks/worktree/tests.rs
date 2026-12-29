@@ -446,6 +446,11 @@ fn caches_and_the_include_are_copied_as_for_an_app_created_worktree() {
 #[cfg(unix)]
 const HOOKS: &str = r#"{"worktree":{"post_create":["printf '%s:%s' \"$WAYLODE_WORKTREE_PATH\" \"$GITPULSE_WORKTREE_PATH\" > hooked.txt"]}}"#;
 
+/// Leaves a file in the worktree when it is made, and one beside it when it goes.
+#[cfg(unix)]
+const BOTH: &str =
+    r#"{"worktree":{"post_create":["touch hooked.txt"],"pre_remove":["touch ../torn-down.txt"]}}"#;
+
 #[cfg(unix)]
 fn with_hooks(hooks: &'static str) -> Fixture {
     let fixture = fixture_with(|root| {
@@ -473,6 +478,88 @@ fn approved_post_create_hooks_run_with_the_gitpulse_environment() {
     );
 }
 
+/// A worktree Claude Code asks for is an agent's request: outside the native
+/// level it is made as before, but the repository's hooks stay out. An approved
+/// `pre_remove` that may not run keeps it, until its removal is forced.
+#[cfg(unix)]
+#[test]
+fn hooks_stay_out_of_claude_codes_worktrees_outside_the_native_level() {
+    let fixture = with_hooks(BOTH);
+    crate::engine::approve_worktree_hooks(&fixture.root, BOTH).expect("approved");
+    let torn_down = fixture.root.join(".gitpulse/worktrees/torn-down.txt");
+
+    let native = created(&fixture, "native");
+    assert!(native.join("hooked.txt").is_file());
+    let (finished, _) = removing(&native, false);
+    assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert!(torn_down.is_file(), "{finished:?}");
+    fs::remove_file(&torn_down).unwrap();
+
+    let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+    let gate = Recorder::answering(PolicyStatus::Allowed);
+    let finished = create(
+        &input_for_create(&fixture.root, "contained"),
+        &|r, a| gate.judge(r, a),
+        &progress(),
+    );
+    assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    let path = PathBuf::from(finished.path.clone().unwrap());
+    assert!(path.join(".git").is_file());
+    assert!(!path.join("hooked.txt").exists(), "{finished:?}");
+    let says = |finished: &Finished, hook: &str| {
+        finished
+            .notes
+            .iter()
+            .any(|n| n.contains(hook) && n.contains("contained"))
+    };
+    assert!(says(&finished, "post_create"), "{finished:?}");
+    // The session sees none of the notes when the hook succeeds, so its own
+    // brief has to say it.
+    let brief = super::super::run_session_brief(&HookInput {
+        hook_event_name: "SessionStart".into(),
+        cwd: path.to_string_lossy().into_owned(),
+        source: "startup".into(),
+        ..HookInput::default()
+    });
+    let context = brief
+        .hook_specific_output
+        .and_then(|o| o.additional_context)
+        .expect("a brief");
+    assert!(
+        context.starts_with("WARNING: this worktree's setup did not run"),
+        "{context}"
+    );
+
+    let (finished, _) = removing(&path, false);
+    assert_eq!(finished.exit_code, EXIT_FAILED, "{finished:?}");
+    assert!(path.join(".git").is_file(), "{finished:?}");
+    assert!(!torn_down.exists(), "{finished:?}");
+    assert!(says(&finished, "pre_remove"), "{finished:?}");
+    assert!(
+        finished
+            .notes
+            .iter()
+            .any(|n| n.starts_with("The worktree was kept") && n.contains("A person can remove it")),
+        "{finished:?}"
+    );
+    git_in(
+        &fixture.root,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/heads/worktree-contained",
+        ],
+    );
+
+    // Claude Code says that what is in it may go: the removal is forced.
+    let (finished, _) = removing(&path, true);
+    assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert!(!path.exists());
+    assert!(!torn_down.exists(), "{finished:?}");
+    assert!(says(&finished, "pre_remove"), "{finished:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unapproved_hooks_file_runs_nothing_and_says_so() {
@@ -495,6 +582,34 @@ fn an_unapproved_hooks_file_runs_nothing_and_says_so() {
             .any(|n| n.contains("post_create hooks did not run")),
         "{finished:?}"
     );
+}
+
+/// Hooks nobody has approved are advice for the person, on stderr. They are no
+/// warning for each session that starts there, at any isolation level.
+#[cfg(unix)]
+#[test]
+fn hooks_nobody_approved_do_not_warn_the_session() {
+    let fixture = with_hooks(HOOKS);
+    let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+    let gate = Recorder::answering(PolicyStatus::Allowed);
+
+    let finished = create(
+        &input_for_create(&fixture.root, "quiet"),
+        &|r, a| gate.judge(r, a),
+        &progress(),
+    );
+
+    assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert!(
+        finished
+            .notes
+            .iter()
+            .any(|n| n.contains("post_create hooks did not run") && n.contains("not been approved")),
+        "{finished:?}"
+    );
+    let path = PathBuf::from(finished.path.expect("a path"));
+    assert!(!path.join("hooked.txt").exists());
+    assert_eq!(setup_failure(&path), None);
 }
 
 #[cfg(unix)]
@@ -561,6 +676,23 @@ fn a_failed_post_create_hook_keeps_the_worktree_and_says_so() {
 
     // And a worktree whose setup finished says nothing of the kind.
     assert_eq!(setup_failure(&fixture.root), None);
+}
+
+/// What a worktree remembers about its setup stays small, whatever a hook said,
+/// and is never cut inside a character.
+#[test]
+fn a_note_about_the_setup_is_bounded_and_whole_characters() {
+    let fixture = fixture();
+    let read = || read_setup_note(&fixture.root, "note-test");
+    assert_eq!(read(), None);
+    write_setup_note(&fixture.root, "note-test", "short").unwrap();
+    assert_eq!(read().as_deref(), Some("short"));
+    // One byte, then two-byte characters: the bound falls inside one.
+    let long = format!("a{}", "é".repeat(MAX_SETUP_NOTE_BYTES));
+    write_setup_note(&fixture.root, "note-test", &long).unwrap();
+    let kept = read().expect("a note");
+    let whole = kept.strip_suffix('…').expect("the cut is marked");
+    assert!(whole.len() <= MAX_SETUP_NOTE_BYTES && long.starts_with(whole));
 }
 
 #[test]

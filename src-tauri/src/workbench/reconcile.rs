@@ -839,7 +839,8 @@ pub(super) fn prepared_in(
 /// claimed (see `agent_worktree::reclaim`). The run rows are left as they
 /// are: an expired preparation already holds nothing, and the store keeps
 /// its history. Returns how many worktrees were removed; one that cannot be
-/// removed is logged with the reason and tried again next time.
+/// removed is logged with the reason and tried again next time. A person finds
+/// it, and a hook that did not run, in the repository's activity.
 pub(super) fn reclaim_expired(state: &WorkbenchState) -> usize {
     let now = now_secs();
     let mut expired = Vec::new();
@@ -866,6 +867,7 @@ pub(super) fn reclaim_expired(state: &WorkbenchState) -> usize {
             &open_files,
         ) {
             log::info!(target: "workbench", "expired attempt {id}: {}", outcome.describe());
+            outcome.tell_unwatched(&run);
             removed += usize::from(outcome.removed());
         }
     }

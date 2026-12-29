@@ -797,6 +797,7 @@ export async function runHostLoadChecks(ctx) {
       manvi_mode: "cloud",
       manvi_model: "claude-sonnet-4-6",
       manvi_detail: "Claude API via Manvi",
+      claude_by_default: false,
       running: false,
       critical_throttle_active: true,
       throttled_count: 2,

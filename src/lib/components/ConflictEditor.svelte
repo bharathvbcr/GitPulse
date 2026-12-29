@@ -603,6 +603,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { repoScope } from "../repos/repoScope.svelte";
   import { formatError } from "../ui/formatError";
+  import { announcePolite } from "../ui/announcer";
   import { reportPanelError } from "../diagnostics/report";
   import {
     conflictSessions,
@@ -1097,6 +1098,7 @@
       if (!canFinalizeConflictSave(saveRevision, editRevision)) { saveError = "A newer draft remains in memory. Review the current repository state before another save."; return; }
       if (outcome.staged) {
         if (document) clearCustomDraftsForDocument(customDrafts, repo, file, document);
+        announcePolite(`Saved conflict resolution for ${file}`);
       } else {
         const pending = conflictSessions.get(repo, file); if (pending) applyDraft(pending);
         saveError = outcome.message + (outcome.recovery_path ? ` Original retained at ${outcome.recovery_path}` : "");
@@ -1190,6 +1192,7 @@
       await repoStore.refresh(repo);
       if (outcome.resolved.length > 0) {
         bulkNotice = `Resolved ${outcome.resolved.length} file${outcome.resolved.length === 1 ? "" : "s"} as ${side}. Undo snapshot recorded at ${outcome.op_snapshot_ref}.`;
+        announcePolite(`Resolved ${outcome.resolved.length} conflicted ${outcome.resolved.length === 1 ? "file" : "files"} as ${side}`);
       }
       if (outcome.failed.length > 0) {
         bulkError = outcome.failed.map(item => `${item.path}: ${item.error}`).join(" · ");
@@ -2017,13 +2020,13 @@
                 onclick={() => selectedFile = file.path}>
                 <FileCode2 size={15} />
                 <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
-                {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
+                {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-hidden="true"></span><span class="sr-only">Unmerged</span>{/if}
               </button>
             </div>
           {/each}
           {#if visibleFiles.length === 0}<p class="rail-empty">No matching files.<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => fileFilter = ""}>Clear filter</button></p>{/if}
         </nav>
-        <div class="rail-bulk-actions" aria-label="Bulk conflict resolution">
+        <div class="rail-bulk-actions" role="group" aria-label="Bulk conflict resolution">
           <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="bulk-selected-ours"
             disabled={selectedBulkCount === 0 || isSaving || isBulkResolving}
             onclick={() => void runBulkResolve(selectedBulkPaths, "Ours")}>Resolve selected as Ours</button>
@@ -2039,7 +2042,7 @@
         </div>
         <p class="rail-note">Drafts survive view changes. {platformChord("⌘S", "Ctrl+S", $hostPlatform.os)} saves; Alt ↑/↓ navigates. Add Shift to skip resolved blocks.</p>
       </aside>
-      <main class="editor-main">
+      <section class="editor-main" aria-label="Conflict resolution editor">
         <div class="file-toolbar">
           <div class="file-title"><FileCode2 size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
           <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
@@ -2232,7 +2235,7 @@
             </section>
           </div>
         {/if}
-      </main>
+      </section>
     </div>
   {/if}
   {:else if proposalSnapshot}
@@ -2269,7 +2272,7 @@
         </nav>
         <p class="rail-note">Pure-ODB mode: edits stay in memory and never modify your working tree or index. Alt ↑/↓ navigates hunks.</p>
       </aside>
-      <main class="editor-main">
+      <section class="editor-main" aria-label="Proposal conflict resolution editor">
         {#if activeProposalFile && activeProposalState && activeProposalStatus}
           <div class="file-toolbar" data-testid="proposal-file-toolbar">
             <div class="file-title">
@@ -2489,7 +2492,7 @@
         {:else}
           <EmptyState icon={Check} title="No files in proposal" hint="This parked proposal does not list any conflicted files." />
         {/if}
-      </main>
+      </section>
     </div>
   {/if}
 </div>

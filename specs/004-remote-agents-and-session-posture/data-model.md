@@ -39,7 +39,7 @@
 
 ## Permission-mode table (owner: `src-tauri/src/workbench/terminal_command.rs`; gains a placement input)
 
-| mode | Local | Ssh user host (claude, agy, Mavi) | Ssh + Container{disposable} |
+| mode | Local | Ssh user host (claude, agy, Manvi) | Ssh + Container{disposable} |
 | --- | --- | --- | --- |
 | inspect, ask, edit | today's `policy()` | allow, approved folder only | allow |
 | auto_review, preapproved | today's `policy()` | refuse | refuse in this version |
@@ -60,7 +60,7 @@
 | Field | Notes |
 | --- | --- |
 | `runner_id` | |
-| `host_key_set` | Pinned in the single host-key store (the runner's). Mavi migrates to it. |
+| `host_key_set` | Pinned in the single host-key store (the runner's). Manvi migrates to it. |
 | `resolved_target_hash` | As above. |
 | `remote_path` | Canonical. |
 | `tier` | `host` (plain shell only) or `folder` (agents in inspect/ask/edit). |

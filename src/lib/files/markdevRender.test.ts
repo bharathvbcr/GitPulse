@@ -62,6 +62,9 @@ describe("markdevRender IPC", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_markdown_render", { text: "# Hello", repoPath: null, filePath: null });
     await renderMarkDevMarkdown("# Hello", null, true);
     expect(invoke).toHaveBeenLastCalledWith("cmd_markdown_render", { text: "# Hello", repoPath: null, filePath: null, githubText: true });
+    // Asked for only when the setting is on; nothing is sent when it is off.
+    await renderMarkDevMarkdown("$x$", null, false, true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_markdown_render", { text: "$x$", repoPath: null, filePath: null, typesetMath: true });
     expect(rendered).toEqual(answer);
   });
 

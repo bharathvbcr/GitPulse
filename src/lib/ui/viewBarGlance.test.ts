@@ -123,10 +123,12 @@ describe("overlapGlance", () => {
   });
 
   it("is a floor when the scan was capped, skipped worktrees or lost one", () => {
-    for (const partial of [{ truncated: true }, { unscanned_worktrees: 1 }, { failed_worktrees: 1 }]) {
+    for (const partial of [{ truncated: true, truncated_worktrees: ["/w/huge"] }, { unscanned_worktrees: 1 }, { failed_worktrees: 1 }]) {
       const glance = overlapGlance(collisions({ overlapping_files: 1, worktrees_involved: 2, ...partial }), NOW, NOW);
       expect(glance?.text).toBe("1+");
       expect(glance?.label).toMatch(/^At least 1 file /);
     }
+    // Only the list of overlaps was cut, after all of them were counted.
+    expect(overlapGlance(collisions({ overlapping_files: 300, worktrees_involved: 2, truncated: true }), NOW, NOW)?.text).toBe("300");
   });
 });

@@ -18,6 +18,12 @@
  * so a nightly user moves onto a beta or stable that passes them, and a stable
  * user is never offered a pre-release.
  *
+ * A Labs build is offered only from a repository GitHub confirms is private.
+ * Anywhere else it cannot be published, resumed or widened, and it is never
+ * picked as a channel's head. `halt` and `withdraw` work everywhere: they only
+ * stop a build from being served. `halt` alone needs no answer from GitHub about
+ * the repository's visibility.
+ *
  * Every channel is RECOMPUTED, on every run, as the highest published,
  * signature-valid, non-withdrawn release eligible for it; the files already
  * there are not trusted as a source. "Valid" means: the update metadata and
@@ -44,6 +50,8 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS_WRITTEN, channelOf, compareReleaseVersions, parseLabsTag, parseNightlyTag, parseReleaseVersion, parseTag, tagForVersion } from "./check-release-version.mjs";
@@ -421,10 +429,11 @@ export function listReleases(gh, repo, sleep) {
  *   gh: Gh, repo: string, pubkey: string, sleep: (ms: number) => void,
  *   readChangelog: (tag: string) => string | null,
  *   readAnnotation: (tag: string) => { rollout: number | null },
- * }} Context
+ *   labsAllowed?: boolean,
+ * }} Context `labsAllowed` is true only for a repository confirmed private.
  * @typedef {{
  *   tag: string, version: string, kind: "stable" | "beta" | "labs" | "nightly", publishedAt: string, notes: string,
- *   metaText: string, metaSig: string, channels: string[], signatures: Record<string, string>, defaultPercent: number,
+ *   metaText: string, metaSig: string, labsBuild: boolean, channels: string[], signatures: Record<string, string>, defaultPercent: number,
  * }} LoadedRelease
  */
 
@@ -498,9 +507,11 @@ export function loadRelease(context, tag, expectedVersion) {
   const { notes } = verified(`notes of ${tag}`, () => notesFor({ version, changelog: context.readChangelog(tag), body: release.body ?? null }));
   if (createHash("sha256").update(notes, "utf8").digest("hex") !== meta.notes_sha256) throw new ReleaseRejected(`notes of ${tag} do not match the signed notes_sha256`);
   const rollout = kind === "stable" ? context.readAnnotation(tag).rollout : null;
+  // The signed metadata decides, not only the tag: any edition it names other than oss counts.
+  const labsBuild = kind === "labs" || (meta.edition !== undefined && meta.edition !== "oss");
   return {
     tag, version, kind, publishedAt: typeof release.published_at === "string" ? release.published_at : "", notes,
-    metaText, metaSig, channels: meta.channels, signatures, defaultPercent: rollout ?? 100,
+    metaText, metaSig, labsBuild, channels: meta.channels, signatures, defaultPercent: rollout ?? 100,
   };
 }
 
@@ -542,8 +553,35 @@ function candidateTags(releases, withdrawn) {
 }
 
 /**
+ * Whether GitHub says the repository is private. A lookup that fails throws: it
+ * is neither answer, and either guess could change what a channel serves.
+ *
+ * @param {Gh} gh
+ * @param {string} repo
+ * @param {(ms: number) => void} sleep
+ */
+function isConfirmedPrivate(gh, repo, sleep) {
+  const res = withRetry(() => gh("GET", `repos/${repo}`), { what: `read visibility of ${repo}`, sleep });
+  const doc = JSON.parse(res.body);
+  const answers = /** @type {Record<string, boolean>} */ ({ public: false, internal: true, private: true });
+  if (typeof doc?.private !== "boolean" || answers[doc.visibility] !== doc.private) throw new Error(`read visibility of ${repo}: the reply does not say whether it is private`);
+  return doc.visibility === "private";
+}
+
+/**
+ * @param {Context} context
+ * @param {LoadedRelease} release
+ * @param {string} action
+ */
+function assertMayServe(context, release, action) {
+  if (release.labsBuild && context.labsAllowed !== true) {
+    throw new Error(`${action}: ${release.tag} is a Labs build and ${context.repo} is not confirmed private; Labs builds are never offered from a public repository`);
+  }
+}
+
+/**
  * Each channel's head: the highest valid candidate whose signed metadata lists
- * the channel. Releases that fail verification are skipped and reported.
+ * the channel, Labs builds only where they may be served. Releases that fail verification are skipped and reported.
  * Nightly tags are visited newest date first and only the newest valid one is
  * considered: their versions rise with their date.
  *
@@ -585,7 +623,7 @@ export function recomputeHeads(context, releases, withdrawn, cache) {
   /** @type {Record<string, LoadedRelease | null>} */
   const heads = {};
   for (const channel of CHANNELS) {
-    const eligible = (/** @type {LoadedRelease} */ r) => r.channels.includes(channel);
+    const eligible = (/** @type {LoadedRelease} */ r) => r.channels.includes(channel) && (context.labsAllowed === true || !r.labsBuild);
     const best = firstValid(versioned, eligible);
     const night = channel === "nightly" ? firstValid(nightlies, eligible) : null;
     heads[channel] = best && night ? (compareReleaseVersions(night.version, best.version) > 0 ? night : best) : best ?? night;
@@ -644,6 +682,11 @@ function channelFloor(gh, repo, existing, channel, sleep) {
  * update", not an error). A stray staging asset from a failed earlier run is
  * removed first, and a rerun heals an interruption at any point.
  *
+ * The upload's body goes to `gh` as a file, never over stdin: the upload host
+ * answers a piped body, which has no Content-Length, with `400 Bad
+ * Content-Length` (see `upload` in release-state.mjs). The file sits alone in a
+ * directory only this user can read and is removed on every exit path.
+ *
  * @param {{ gh: Gh, repo: string, rolling: { id: number, upload_url: string }, name: string, body: string, sleep: (ms: number) => void }} input
  */
 function writeAsset({ gh, repo, rolling, name, body, sleep }) {
@@ -653,7 +696,15 @@ function writeAsset({ gh, repo, rolling, name, body, sleep }) {
   for (const stray of listAssets(gh, repo, rolling.id, sleep).filter((asset) => asset.name === staging)) {
     withRetry(() => gh("DELETE", `repos/${repo}/releases/assets/${stray.id}`), { what: `delete stray ${staging}`, ok: [204], sleep });
   }
-  const upload = withRetry(() => gh("POST", `${prefix}?name=${encodeURIComponent(staging)}`, { headers: ["Content-Type: application/json"], input: body }), { what: `upload ${staging}`, sleep });
+  const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-channel-upload-"));
+  let upload;
+  try {
+    const bodyFile = path.join(bodyDir, "body");
+    writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+    upload = withRetry(() => gh("POST", `${prefix}?name=${encodeURIComponent(staging)}`, { headers: ["Content-Type: application/json"], inputFile: bodyFile }), { what: `upload ${staging}`, sleep });
+  } finally {
+    rmSync(bodyDir, { recursive: true, force: true });
+  }
   const staged = /** @type {Asset} */ (JSON.parse(upload.body));
   for (const old of listAssets(gh, repo, rolling.id, sleep).filter((asset) => asset.name === name)) {
     withRetry(() => gh("DELETE", `repos/${repo}/releases/assets/${old.id}`), { what: `delete old ${name}`, ok: [204], sleep });
@@ -732,6 +783,9 @@ export function publishChannelManifests(options) {
   const percent = action === "set-rollout" ? parseRolloutPercent(rolloutPercent) : null;
   if (action === "withdraw" && reason !== undefined && reason !== "") parseHaltReason(reason);
 
+  // Asked once, before any write. Halting never waits on it: stopping a build must work when little else does.
+  if (action !== "halt") context.labsAllowed = isConfirmedPrivate(gh, repo, sleep);
+
   // The rolling release: absent only on first creation. It is created AFTER the
   // requested release verifies, so a refused publish leaves nothing behind.
   const rollingRes = withRetry(() => gh("GET", `repos/${repo}/releases/tags/${ROLLING_TAG}`), { what: `read release ${ROLLING_TAG}`, ok: [200, 404], sleep });
@@ -758,32 +812,68 @@ export function publishChannelManifests(options) {
   if (action === "halt" || action === "resume" || action === "set-rollout") {
     const chan = /** @type {string} */ (normalizeChannelArg(/** @type {string} */ (channel)));
     const canonicalChan = /** @type {Record<string, string>} */ (CHANNEL_TO_CANONICAL)[chan];
-    const { current } = channelFloor(gh, repo, existing, chan, sleep);
-    if (current === null) throw new Error(`${chan}.json does not exist; there is nothing to ${action}`);
-    const currentTag = /** @type {string} */ (tagForVersion(current.version));
-    if (tag !== undefined && tag !== currentTag) throw new Error(`${chan} holds ${current.version} (${currentTag}), not ${tag}`);
-    if (withdrawn.some((entry) => entry.tag === currentTag)) throw new Error(`${currentTag} is withdrawn; run withdraw again to recompute ${chan}`);
-    // Same version only, and only when the release still produces byte-identical platforms and meta.
-    const release = loadRelease(context, currentTag, current.version);
-    const rebuilt = manifestFor(release, chan, undefined, repo);
-    if (JSON.stringify(rebuilt.platforms) !== JSON.stringify(current.platforms) || rebuilt.waylode.meta !== current.waylode.meta || rebuilt.waylode.meta_sig !== current.waylode.meta_sig) {
-      throw new Error(`${chan}.json no longer matches release ${currentTag} (platforms or meta differ); refusing to change it in place`);
+    /** @type {string[]} */
+    const unhalted = [];
+    /**
+     * One file that cannot be halted must not keep the other from being: the run
+     * halts what it can and then fails. Every other action stops at the first problem.
+     *
+     * @template T
+     * @param {string} name
+     * @param {() => T} step
+     * @returns {T | null}
+     */
+    const perFile = (name, step) => {
+      if (action !== "halt") return step();
+      try {
+        return step();
+      } catch (err) {
+        unhalted.push(`${name}.json (${/** @type {Error} */ (err).message})`);
+        return null;
+      }
+    };
+    const files = [chan, canonicalChan].map((name) => ({
+      name,
+      current: perFile(name, () => {
+        const raw = readJsonAsset(gh, repo, existing, `${name}.json`, sleep);
+        return raw === null ? null : validateManifest(raw, repo);
+      }),
+    }));
+    // An interrupted write can leave either file alone; halting must still reach the one that is served.
+    const lead = files[0].current ?? (action === "halt" ? files[1].current : null);
+    if (lead === null) throw new Error(unhalted.length > 0 ? `not halted: ${unhalted.join("; ")}` : `${chan}.json does not exist; there is nothing to ${action}`);
+    const leadTag = /** @type {string} */ (tagForVersion(lead.version));
+    if (tag !== undefined && tag !== leadTag) throw new Error(`${chan} holds ${lead.version} (${leadTag}), not ${tag}`);
+    /** @type {{ name: string, body: string }[]} */
+    const edits = [];
+    for (const { name, current } of files) perFile(name, () => {
+      // Halting changes each file at the version it holds and creates neither: a new file would offer the build in a new place.
+      const from = action === "halt" ? current : lead;
+      if (from === null) return;
+      const fromTag = /** @type {string} */ (tagForVersion(from.version));
+      if (withdrawn.some((entry) => entry.tag === fromTag)) throw new Error(`${fromTag} is withdrawn; run withdraw again to recompute ${chan}`);
+      // Same version only, and only when the release still produces byte-identical platforms and meta.
+      const release = cache.get(fromTag) ?? loadRelease(context, fromTag, from.version);
+      cache.set(fromTag, release);
+      if (action !== "halt") assertMayServe(context, release, action);
+      const rebuilt = manifestFor(release, name, undefined, repo);
+      if (JSON.stringify(rebuilt.platforms) !== JSON.stringify(from.platforms) || rebuilt.waylode.meta !== from.waylode.meta || rebuilt.waylode.meta_sig !== from.waylode.meta_sig) {
+        throw new Error(`${name}.json no longer matches release ${fromTag} (platforms or meta differ); refusing to change it in place`);
+      }
+      const next = /** @type {Manifest} */ (structuredClone(from));
+      next.waylode.channel = name;
+      if (action === "halt") { next.waylode.halted = true; next.waylode.halt_reason = haltReason; }
+      else if (action === "resume") { next.waylode.halted = false; next.waylode.halt_reason = ""; }
+      else next.waylode.rollout = { percent: /** @type {number} */ (percent) };
+      validateManifest(next, repo);
+      const body = `${JSON.stringify(next, null, 2)}\n`;
+      if (current === null || body !== `${JSON.stringify(current, null, 2)}\n`) edits.push({ name: `${name}.json`, body });
+    });
+    result.plan.push({ channel: chan, write: edits.length > 0, reason: edits.length > 0 ? `${action} at ${lead.version}` : `${chan} already has this ${action}`, version: lead.version });
+    if (!dryRun && rolling) {
+      for (const { name, body } of edits) writeAsset({ gh, repo, rolling, name, body, sleep });
     }
-    const next = /** @type {Manifest} */ (structuredClone(current));
-    if (action === "halt") { next.waylode.halted = true; next.waylode.halt_reason = haltReason; }
-    else if (action === "resume") { next.waylode.halted = false; next.waylode.halt_reason = ""; }
-    else next.waylode.rollout = { percent: /** @type {number} */ (percent) };
-    validateManifest(next, repo);
-    const body = `${JSON.stringify(next, null, 2)}\n`;
-    const same = body === `${JSON.stringify(current, null, 2)}\n`;
-    result.plan.push({ channel: chan, write: !same, reason: same ? `${chan} already has this ${action}` : `${action} at ${current.version}`, version: current.version });
-    if (!same && !dryRun && rolling) {
-      writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
-      const canonicalNext = /** @type {Manifest} */ (structuredClone(next));
-      canonicalNext.waylode.channel = canonicalChan;
-      validateManifest(canonicalNext, repo);
-      writeAsset({ gh, repo, rolling, name: `${canonicalChan}.json`, body: `${JSON.stringify(canonicalNext, null, 2)}\n`, sleep });
-    }
+    if (unhalted.length > 0) throw new Error(`not halted: ${unhalted.join("; ")}`);
     return result;
   }
 
@@ -797,7 +887,9 @@ export function publishChannelManifests(options) {
   } else {
     if (withdrawn.some((item) => item.tag === tag)) throw new Error(`${tag} is withdrawn; publish refuses a withdrawn tag`);
     // The requested release must verify before anything is written: a bogus one is an error, never a skip.
-    cache.set(/** @type {string} */ (tag), loadRelease(context, /** @type {string} */ (tag), expectedVersion));
+    const requested = loadRelease(context, /** @type {string} */ (tag), expectedVersion);
+    assertMayServe(context, requested, action);
+    cache.set(requested.tag, requested);
     ensureRolling();
   }
 
@@ -809,6 +901,9 @@ export function publishChannelManifests(options) {
   const canonicalWrites = [];
   /** @type {string[]} */
   const canonicalDeletes = [];
+  // Every channel is decided before any is written, so a refusal leaves none half updated.
+  /** @type {(() => void)[]} */
+  const work = [];
   for (const chan of CHANNELS) {
     const canonicalChan = /** @type {Record<string, string>} */ (CHANNEL_TO_CANONICAL)[chan];
     const { current, floor } = channelFloor(gh, repo, existing, chan, sleep);
@@ -817,20 +912,25 @@ export function publishChannelManifests(options) {
     if (head === null) {
       // Nothing eligible is left (every candidate withdrawn or invalid): the file goes, and a client treats its absence as "no update".
       if (action !== "withdraw") {
+        const left = readJsonAsset(gh, repo, existing, `${canonicalChan}.json`, sleep);
+        if (left !== null && floor === null) {
+          const { version } = validateManifest(left, repo);
+          throw new Error(`${chan}: no eligible release, but ${canonicalChan}.json holds ${version}; run withdraw on ${tagForVersion(version)} to remove it`);
+        }
         if (current === null && floor === null) { result.plan.push({ channel: chan, write: false, reason: "no eligible release" }); continue; }
-        throw new Error(`${chan}: no eligible release, but ${chan}.json holds ${floor}; only withdraw may lower a channel`);
+        throw new Error(`${chan}: no eligible release, but ${chan}.json holds ${floor}; only withdraw may lower a channel (withdraw ${tagForVersion(floor ?? "")})`);
       }
       result.plan.push({ channel: chan, write: current !== null, reason: "no eligible release: removing the channel file" });
       if (!dryRun) {
         for (const asset of existing.filter((candidate) => candidate.name === `${chan}.json` || candidate.name === `${chan}.json.next`)) {
-          deleteAsset(gh, repo, asset, sleep);
+          work.push(() => deleteAsset(gh, repo, asset, sleep));
         }
         canonicalDeletes.push(canonicalChan);
       }
       continue;
     }
     if (action !== "withdraw" && floor !== null && compareReleaseVersions(head.version, floor) < 0) {
-      throw new Error(`${chan}: the highest valid release is ${head.version} but the channel (or its interrupted write) holds ${floor}; only withdraw may lower a channel`);
+      throw new Error(`${chan}: the highest valid release is ${head.version} but the channel (or its interrupted write) holds ${floor}; only withdraw may lower a channel (withdraw ${tagForVersion(floor)})`);
     }
     let state = undefined;
     if (current !== null && current.version === head.version) {
@@ -849,19 +949,21 @@ export function publishChannelManifests(options) {
     const canonicalUpToDate = currentCanonicalRaw !== null && canonicalBody === `${JSON.stringify(currentCanonicalRaw, null, 2)}\n`;
     if (legacyUpToDate && canonicalUpToDate) {
       result.plan.push({ channel: chan, write: false, reason: `already at ${head.version}`, version: head.version });
-      if (stray && !dryRun) deleteAsset(gh, repo, stray, sleep);
+      if (stray && !dryRun) work.push(() => deleteAsset(gh, repo, stray, sleep));
       continue;
     }
     result.plan.push({ channel: chan, write: true, reason: current === null ? "absent" : `${current.version} -> ${head.version}`, version: head.version });
     if (!dryRun && rolling) {
+      const target = rolling;
       if (!legacyUpToDate) {
-        writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
+        work.push(() => writeAsset({ gh, repo, rolling: target, name: `${chan}.json`, body, sleep }));
       }
       if (!canonicalUpToDate) {
         canonicalWrites.push({ name: `${canonicalChan}.json`, body: canonicalBody });
       }
     }
   }
+  for (const step of work) step();
   if (!dryRun && rolling) {
     for (const canonicalChan of canonicalDeletes) {
       for (const asset of existing.filter((candidate) => candidate.name === `${canonicalChan}.json` || candidate.name === `${canonicalChan}.json.next`)) {

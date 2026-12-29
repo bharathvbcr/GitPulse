@@ -62,6 +62,8 @@ struct Shared {
     spawn_ok: AtomicBool,
     /// The hello does not say that the host's shells report their prompt.
     older_shells: AtomicBool,
+    /// The hello does not say that the host withholds credentials.
+    older_env: AtomicBool,
     /// The last spawn asked for carried a prompt key.
     spawn_had_key: AtomicBool,
     /// A spawn is refused, this long after it is asked.
@@ -240,6 +242,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     sessions: shared.sessions.lock().unwrap().len(),
                     encrypts_saved_output: true,
                     reports_prompts: !shared.older_shells.load(Ordering::Acquire),
+                    withholds_env: !shared.older_env.load(Ordering::Acquire),
                 })
                 .unwrap())
             }
@@ -1019,6 +1022,88 @@ fn a_host_that_does_not_say_its_shells_report_a_prompt_gets_no_key() {
         assert_eq!(started.reports_prompts, reports);
         assert_eq!(fake.shared.spawn_had_key.load(Ordering::Acquire), reports);
     }
+}
+
+/// A request for a session of `owner`'s, with the person's choice to keep
+/// their tokens from Claude, Codex and Antigravity as `on`.
+fn scrubbed_request(session: &str, posture: &str, owner: &str, on: bool) -> SpawnRequest {
+    let mut request = spawn_request(session);
+    request.isolation = Some(
+        serde_json::from_value(serde_json::json!({
+            "posture": posture,
+            "owner": owner,
+            "scrub_agent_credentials": on,
+        }))
+        .unwrap(),
+    );
+    request
+}
+
+/// The defect: a host kept through an update drops `scrub_agent_credentials`
+/// unread, so the agent started with every token while the switch showed on.
+/// The start is refused before the host is asked. Sessions the switch does not
+/// reach still start there.
+#[test]
+fn a_host_that_does_not_say_it_withholds_credentials_is_not_asked_to() {
+    let fake = FakeHost::start(&[("term-9-held", None)]);
+    fake.shared.spawn_ok.store(true, Ordering::Release);
+    fake.shared.older_env.store(true, Ordering::Release);
+    let app = fixture(fake.config());
+    let host = the_client(&app);
+    let start = |request| {
+        host.spawn(Arc::new(NullEvents), request, nowhere(), None)
+            .map(|_| ())
+    };
+    let holds = |session: &str| {
+        fake.shared
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == session)
+    };
+
+    let refused = start(scrubbed_request(
+        "term-9-on",
+        "contained",
+        "provider_claude",
+        true,
+    ))
+    .expect_err("started with the tokens it was to be kept from");
+    assert_eq!(refused, TOKENS_WOULD_PASS);
+    assert!(!holds("term-9-on"), "the host was asked to start it");
+    assert_eq!(fake.accepts(), 1, "the held terminal lost its connection");
+
+    for (session, posture, owner, on) in [
+        ("term-9-off", "contained", "provider_claude", false),
+        ("term-9-box", "container", "oci_container", true),
+    ] {
+        assert_eq!(start(scrubbed_request(session, posture, owner, on)), Ok(()));
+        assert!(holds(session), "{session}");
+    }
+}
+
+/// What the refusal tells the person to do works while the app stays open:
+/// once the older host holds nothing, the app connects again (which replaces
+/// an idle older host) and starts the session on the host it then finds.
+#[test]
+fn a_start_that_withholds_credentials_leaves_an_older_host_that_holds_nothing() {
+    let fake = FakeHost::start(&[("term-9-held", None)]);
+    fake.shared.spawn_ok.store(true, Ordering::Release);
+    fake.shared.older_env.store(true, Ordering::Release);
+    let app = fixture(fake.config());
+    app.sessions.connect_host().unwrap();
+
+    fake.end("term-9-held");
+    fake.set_sessions(&[]);
+    // The host the next connection finds is this build's own.
+    fake.shared.older_env.store(false, Ordering::Release);
+    let request = scrubbed_request("term-9-on", "contained", "provider_claude", true);
+    let started = the_client(&app)
+        .spawn(Arc::new(NullEvents), request, nowhere(), None)
+        .map(|_| ());
+    assert_eq!(started, Ok(()));
+    assert_eq!(fake.accepts(), 2);
 }
 
 /// Session events that keep the ids of the exits they were handed.

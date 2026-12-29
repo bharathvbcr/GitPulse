@@ -44,7 +44,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "full-agentic",
     name: "Full Agentic",
-    summary: "Every view, surface, Mavi, DevMap, Manvi, and live background worker enabled.",
+    summary: "Every view, surface, Manvi chat, DevMap, Manvi policy, and live background worker enabled.",
     disabledFeatures: [],
     prefsPatch: {
       hiddenViews: [],

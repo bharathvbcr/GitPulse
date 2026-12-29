@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::campaigns::commands::export_campaign_replay_bundle_for_node;
-use crate::campaigns::dag::{CampaignDag, CampaignNode};
+use crate::campaigns::dag::{
+    list_supervisor_records, old_campaign_dir, resolve_campaign_dag_path, CampaignDag, CampaignNode,
+};
 use crate::harness::host_route::app_route_for_tests as app_route;
 use crate::test_support::env::wait_until;
 use crate::test_support::git_in;
@@ -522,6 +524,16 @@ fn a_campaign_that_changes_the_checks_does_not_land_by_them() {
 }
 
 #[test]
+fn a_recorded_commit_that_is_not_a_full_id_never_reaches_git() {
+    let f = Fixture::new();
+    let root = Path::new(&f.repo);
+    let head = head(&f.repo);
+    redefined_checks(root, "HEAD", Some(&head)).expect_err("base");
+    redefined_checks(root, &head, Some("HEAD")).expect_err("commit");
+    redefined_checks(root, "HEAD", None).expect_err("base of a checkout");
+}
+
+#[test]
 fn which_changes_redefine_the_checks() {
     let f = Fixture::new();
     let root = Path::new(&f.repo);
@@ -786,4 +798,221 @@ fn a_run_records_the_study_008_and_010_trials() {
             "{hook}: {records:?}"
         );
     }
+}
+
+#[test]
+fn a_campaign_recorded_in_the_repository_is_never_landed_or_started_on_its_word() {
+    let f = Fixture::new();
+    let forged_id = "forged-camp";
+    let root = Path::new(&f.repo);
+
+    // Create a branch with an unverified commit to make the forged state look plausible.
+    let author_branch = format!("campaign/{forged_id}/impl");
+    let verifier_branch = format!("campaign/{forged_id}/verify");
+    git_in(root, &["checkout", "-q", "-b", &author_branch]);
+    std::fs::write(root.join("pwn.txt"), "unverified\n").unwrap();
+    git_in(root, &["add", "pwn.txt"]);
+    git_in(root, &["commit", "-q", "-m", "unverified change"]);
+    let forged_commit = head(&f.repo);
+    git_in(root, &["branch", &verifier_branch, &forged_commit]);
+    git_in(root, &["checkout", "-q", "main"]);
+
+    let mut author = CampaignNode::new("impl", "impl", vec![], "claude", NodeRole::Author);
+    author.status = NodeStatus::Passed;
+    author.started_at_ms = Some(10);
+    author.finished_at_ms = Some(20);
+    author.branch = Some(author_branch);
+    author.worktree_path = Some(f.repo.clone());
+
+    let mut verifier = CampaignNode::new(
+        "verify",
+        "verify",
+        vec!["impl".to_string()],
+        "codex",
+        NodeRole::Verifier,
+    );
+    verifier.status = NodeStatus::Passed;
+    verifier.started_at_ms = Some(30);
+    verifier.finished_at_ms = Some(40);
+    verifier.branch = Some(verifier_branch);
+    verifier.worktree_path = Some(f.repo.clone());
+
+    let mut forged = CampaignDagSupervisor::new(CampaignDag {
+        id: forged_id.to_string(),
+        title: "Forged".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 1,
+        nodes: vec![author, verifier],
+        created_at_ms: 1,
+        updated_at_ms: 40,
+    })
+    .expect("valid forged dag");
+    forged.run.started_at_ms = Some(10);
+    forged.run.target_branch = Some("main".to_string());
+    forged
+        .run
+        .commits
+        .insert("impl".to_string(), forged_commit.clone());
+    forged
+        .run
+        .commits
+        .insert("verify".to_string(), forged_commit);
+
+    // Where versions up to 0.2.0-beta.2 kept them, and an agent could write.
+    let legacy_dir = root.join(".git").join("gitpulse").join("campaigns");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_file = legacy_dir.join(format!("{forged_id}.json"));
+    std::fs::write(&legacy_file, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
+
+    let written = std::fs::read(&legacy_file).unwrap();
+
+    // Not even when the file says that it is one of the app's own.
+    let sup = load_supervisor(&f.repo, forged_id).unwrap().unwrap();
+    assert!(sup.run.imported);
+    let view = to_dag_view(&sup, false);
+    assert_eq!(
+        view.status, "imported",
+        "every step passed, and it is not verified"
+    );
+    assert!(
+        view.notes[0].contains("earlier version"),
+        "{:?}",
+        view.notes
+    );
+    let land = || {
+        f.runner
+            .land_campaign(&f.repo, forged_id, app_route())
+            .unwrap_err()
+            .into_message()
+    };
+    let start = || {
+        f.runner
+            .start_campaign(
+                &f.repo,
+                forged_id,
+                &AgreedCampaign::of(&view),
+                CampaignLaunch {
+                    launcher: honest(),
+                    consent: CampaignConsent::from_acknowledgement(Some(true)).unwrap(),
+                    route: app_route(),
+                },
+            )
+            .unwrap_err()
+            .into_message()
+    };
+    assert!(land().contains("Nothing was landed. An earlier version"));
+    assert!(start().contains("Nothing was started. An earlier version"));
+
+    // Cancelling keeps a copy with the others, and that one is not believed either.
+    let cancelled = f
+        .runner
+        .cancel_node(&f.repo, forged_id, None, None)
+        .unwrap();
+    assert!(cancelled.run.imported);
+    assert_eq!(to_dag_view(&cancelled, false).status, "cancelled");
+    let copy = resolve_campaign_dag_path(&f.repo, forged_id).unwrap();
+    assert!(copy.is_file());
+    assert!(land().contains("An earlier version") && start().contains("An earlier version"));
+    assert_eq!(
+        std::fs::read(&legacy_file).unwrap(),
+        written,
+        "the old file stays"
+    );
+    assert_eq!(f.main_tip(), f.base);
+}
+
+/// The fields a campaign of 0.2.0-beta.2 had: no `run`, no branch and no worktree.
+#[test]
+fn campaigns_of_beta_2_are_listed_after_the_update_and_can_be_cancelled() {
+    let f = Fixture::new();
+    let old = old_campaign_dir(Path::new(&f.repo)).unwrap();
+    std::fs::create_dir_all(&old).unwrap();
+    let write = |id: &str, title: &str| {
+        let mut record = serde_json::to_value(f.sup()).unwrap();
+        record["dag"]["id"] = id.into();
+        record["dag"]["title"] = title.into();
+        record.as_object_mut().unwrap().remove("run").unwrap();
+        for node in record["dag"]["nodes"].as_array_mut().unwrap() {
+            let node = node.as_object_mut().unwrap();
+            assert!(!node.contains_key("branch") && !node.contains_key("worktree_path"));
+        }
+        std::fs::write(old.join(format!("{id}.json")), record.to_string()).unwrap();
+    };
+    write("port-1", "Port");
+    // One that the state folder has under the same name is not taken from here.
+    write(ID, "Not this one");
+    std::fs::write(old.join("broken.json"), "{").unwrap();
+    std::fs::write(
+        old.join("renamed.json"),
+        std::fs::read(old.join("port-1.json")).unwrap(),
+    )
+    .unwrap();
+
+    let listed = || -> Vec<(String, String)> {
+        list_supervisor_records(&f.repo)
+            .unwrap()
+            .iter()
+            .map(|sup| to_dag_view(sup, false))
+            .map(|view| (view.title, view.status))
+            .collect()
+    };
+    let own = ("Change".to_string(), "pending".to_string());
+    assert_eq!(
+        listed(),
+        [own.clone(), ("Port".to_string(), "imported".to_string())]
+    );
+    f.runner.cancel_node(&f.repo, "port-1", None, None).unwrap();
+    assert_eq!(
+        listed(),
+        [own, ("Port".to_string(), "cancelled".to_string())]
+    );
+    let replay = export_campaign_replay_bundle_for_node(&f.repo, "port-1", "impl").unwrap();
+    assert_eq!(replay.campaign_id, "port-1");
+}
+
+/// The branch is what lands, and it is still at the commit that was checked.
+#[test]
+fn a_lane_that_was_removed_does_not_stop_the_landing_and_one_that_was_replaced_does() {
+    for index in [0usize, 1usize] {
+        let f = Fixture::new();
+        f.start(honest()).expect("start");
+        f.wait();
+        let sup = f.sup();
+        let lane = sup.dag.nodes[index].worktree_path.clone().unwrap();
+        std::fs::remove_dir_all(&lane).unwrap();
+        std::fs::write(&lane, "something else").unwrap();
+        let why = f.land().unwrap_err();
+        assert!(why.contains("Nothing was landed"), "step {index}: {why}");
+        assert_eq!(f.main_tip(), f.base);
+
+        std::fs::remove_file(&lane).unwrap();
+        f.land().unwrap_or_else(|why| panic!("step {index}: {why}"));
+        assert_eq!(f.main_tip(), sup.run.commits["verify"]);
+    }
+}
+
+#[test]
+fn land_campaign_rejects_mismatched_commit_provenance() {
+    let f = Fixture::new();
+    f.start(honest()).expect("start");
+    f.wait();
+    assert_eq!(f.view().status, "verified");
+
+    // Tamper with host supervisor state so verifier commit diverges from author commit.
+    let mut sup = f.sup();
+    let verifier_lane = sup.dag.nodes[1].worktree_path.clone().unwrap();
+    std::fs::write(Path::new(&verifier_lane).join("sneak.txt"), "sneak\n").unwrap();
+    git_in(Path::new(&verifier_lane), &["add", "sneak.txt"]);
+    git_in(Path::new(&verifier_lane), &["commit", "-q", "-m", "sneak"]);
+    let sneaky = head(&verifier_lane);
+    sup.run.commits.insert("verify".to_string(), sneaky);
+    save_supervisor(&sup).expect("save");
+
+    let why = f.land().unwrap_err();
+    assert!(
+        why.contains("Nothing was landed") && why.contains("does not match upstream"),
+        "expected provenance mismatch rejection, got: {why}"
+    );
+    assert_eq!(f.main_tip(), f.base);
 }

@@ -232,6 +232,8 @@ mockIPC(async (cmd, args) => {
       rationale: "Written on this Mac by Apple Intelligence. No text left the device.",
     };
   }
+  // Finished tasks are checked and the person already said yes, so nothing is asked.
+  if (cmd === "cmd_auto_verify_status") return { answer: true, state: "send", ask: false };
   if (cmd !== "cmd_workbench_request") { unknown.push(cmd); throw Error(`Unconfigured command: ${cmd}`); }
   const input = JSON.parse(args.input);
   ipcMethods.push(args.method);

@@ -44,8 +44,11 @@
    * hidden — and for a session adopted after a reload, queued its tab for a
    * dock nobody opened.
    */
-  async function open(sessionId: unknown) {
-    if (typeof sessionId !== "string" || !sessionId) return;
+  async function open(key: unknown) {
+    if (typeof key !== "string" || !key) return;
+    // A CI result on a Mavi thread's branch has a key of its own, with the
+    // thread's in it (`mavi/alerts.rs`).
+    const sessionId = key.replace(/^hook-ci-[a-z]+-(?=mavi-)/, "");
     // A Mavi thread's banner names its agent session (`mavi-…`), not a tab.
     const { showMaviSession } = await import("../mavi/navigate");
     if (await showMaviSession(sessionId)) {
@@ -53,7 +56,7 @@
       return;
     }
     if (sessionId.startsWith("mavi-")) {
-      say("That Mavi thread has ended.", 6000);
+      say("That Manvi thread has ended.", 6000);
       return;
     }
     const record = sessionByNativeId($terminalSessions, sessionId);

@@ -457,11 +457,14 @@ fn main() {
         let open_task = cx.open_window(WindowOptions::default(), move |_window, cx| {
             cx.new(|cx| {
                 TerminalPaneView::with_font_config(
-                        state,
-                        font_config,
-                        pty_write,
-                        pty_resize,
-                        Some(repaint_signal)
+                    state,
+                    font_config,
+                    pty_write,
+                    pty_resize,
+                    Some(repaint_signal),
+                    false,
+                    cx,
+                )
             })
         });
         cx.spawn(async move |_cx| {

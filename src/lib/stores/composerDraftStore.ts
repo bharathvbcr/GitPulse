@@ -69,6 +69,11 @@ export interface PullRequestCreateDraft {
   readonly body: string;
   readonly base: string;
   readonly draft: boolean;
+  readonly head?: string;
+  readonly reviewers?: readonly string[];
+  readonly labels?: readonly string[];
+  readonly assignees?: readonly string[];
+  readonly pushIfMissing?: boolean;
 }
 
 export interface PullRequestReviewDraft {
@@ -273,12 +278,21 @@ function parseDraft(raw: unknown): ComposerDraft | null {
       ) {
         return null;
       }
+      const strList = (v: unknown): string[] | undefined =>
+        Array.isArray(v)
+          ? v.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          : undefined;
       return {
         kind: "pr-create",
         title: obj.title,
         body: obj.body,
         base: obj.base,
         draft: obj.draft,
+        ...(typeof obj.head === "string" ? { head: obj.head } : {}),
+        ...(strList(obj.reviewers)?.length ? { reviewers: strList(obj.reviewers) } : {}),
+        ...(strList(obj.labels)?.length ? { labels: strList(obj.labels) } : {}),
+        ...(strList(obj.assignees)?.length ? { assignees: strList(obj.assignees) } : {}),
+        ...(typeof obj.pushIfMissing === "boolean" ? { pushIfMissing: obj.pushIfMissing } : {}),
       };
     }
     case "pr-review": {

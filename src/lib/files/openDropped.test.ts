@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it, vi } from "vitest";
-import type { ResolvedPathTarget } from "./explorerFolder";
-import { MAX_DROPPED, openDroppedPaths, type DropOpeners } from "./openDropped";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
+
+vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "../ipc/invoke";
+import { toastStore } from "../stores/toastStore";
+import { clearExplorerBrowseFolder, explorerBrowseFolder, type ResolvedPathTarget } from "./explorerFolder";
+import { MAX_DROPPED, openDroppedPaths, pickAndOpenFolder, type DropOpeners } from "./openDropped";
 
 const target = (over: Partial<ResolvedPathTarget>): ResolvedPathTarget => ({
   exists: true,
@@ -36,7 +42,7 @@ function openers(over: Partial<DropOpeners> = {}) {
     browsing: vi.fn((): string | null => null),
     openBrowsed: vi.fn(),
     ...over,
-    openFolder: over.openFolder === null ? null : openFolder,
+    openFolder,
     folders: openFolder,
     report,
   };
@@ -70,9 +76,14 @@ describe("openDroppedPaths", () => {
     await openDroppedPaths(["/notes/n.md"], open);
     await openDroppedPaths(["/notes"], open);
     expect(open.folders.mock.calls).toEqual([["/notes", "n.md"], ["/notes", null]]);
-    const closed = openers({ openFolder: null });
-    await openDroppedPaths(["/notes"], closed);
-    expect(closed.report).toHaveBeenCalledWith(expect.stringContaining("not in a Git repository"));
+    expect(open.report).not.toHaveBeenCalled();
+    // A disk's root has no folder to browse.
+    const root = openers({ resolve: async () => target({ targetKind: "directory" }) });
+    await openDroppedPaths(["/"], root);
+    expect(root.folders).not.toHaveBeenCalled();
+    expect(root.report).toHaveBeenCalledTimes(1);
+    // Nor has a file directly in it, which is not itself the root.
+    expect(root.report.mock.calls[0][0]).toContain("at the root of a disk");
   });
 
   it("opens the rest when one fails, and says what failed", async () => {
@@ -98,5 +109,38 @@ describe("openDroppedPaths", () => {
     await openDroppedPaths(Array.from({ length: MAX_DROPPED + 3 }, () => "/r/a.ts"), open);
     expect(open.openFile).toHaveBeenCalledTimes(MAX_DROPPED);
     expect(open.report).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("pickAndOpenFolder", () => {
+  const invokeMock = vi.mocked(invoke);
+  beforeEach(() => {
+    invokeMock.mockReset();
+    clearExplorerBrowseFolder();
+  });
+
+  it("browses a plain folder with no repository open", async () => {
+    invokeMock.mockImplementation((async (cmd: string) => {
+      if (cmd === "cmd_pick_folder") return "/notes";
+      if (cmd === "cmd_resolve_path_target") return DISK["/notes"];
+      if (cmd === "cmd_list_folder_files") return { folderPath: "/notes", files: ["n.md"], truncated: false };
+      throw new Error(`unexpected ${cmd}`);
+    }) as typeof invoke);
+    await pickAndOpenFolder();
+    expect(invokeMock).toHaveBeenCalledWith("cmd_pick_folder", { anyFolder: true });
+    expect(get(explorerBrowseFolder)).toEqual({ folderPath: "/notes", sourceRepoPath: null, truncated: false });
+  });
+
+  it("does nothing on a cancelled picker and reports one that failed", async () => {
+    const error = vi.spyOn(toastStore, "error").mockImplementation(() => "");
+    invokeMock.mockResolvedValueOnce(null);
+    await pickAndOpenFolder();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    invokeMock.mockRejectedValueOnce("The folder picker stopped unexpectedly: x");
+    await pickAndOpenFolder();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("stopped unexpectedly"));
+    expect(get(explorerBrowseFolder)).toBeNull();
+    error.mockRestore();
   });
 });

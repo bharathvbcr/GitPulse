@@ -38,7 +38,9 @@ fn stored(path: &Path) -> Value {
 }
 
 /// A `tools.json` in which every value of [`sample`] is a change.
-const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true},"mcp":{"delegation":true}}"#;
+const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true},"mcp":{"delegation":true},
+    "manvi_pr_review":true,
+    "ai_review_ended_runs":{"/repo/.git":{"provider":"anthropic","model":"m","destination":"d"}}}"#;
 
 /// A valid value for each setting that differs from the one in [`OWN`].
 fn sample(path: &str) -> Value {
@@ -46,7 +48,9 @@ fn sample(path: &str) -> Value {
         "features.disabled" => json!(["view:health"]),
         "shared_checkout_guard" | "cross_worktree_claim_guard" => json!("enforce"),
         "land_queue.post_land_restack" => json!("off"),
-        "lappi.record_caller_data" => json!(false),
+        "lappi.record_caller_data" | "manvi_pr_review" | "ai_review_ended_runs" => json!(false),
+        // On unless the file says otherwise, so the change is turning it off.
+        "agent_starts.hold_to_caller" => json!(false),
         // This family starts off, and a change to it here is turning it on.
         on if on.starts_with("mcp.") && on != "mcp.awake" => json!(false),
         _ => json!(true),
@@ -89,6 +93,77 @@ fn every_lockable_setting_is_enforced_and_never_saved() {
             );
         });
     }
+}
+
+/// A block nobody could read counts as on. A policy may turn it off, and the
+/// person's own block is as it was once the policy is gone.
+#[test]
+fn a_lock_leaves_an_unreadable_agent_starts_block_as_it_was() {
+    let file = r#"{"version":1,"agent_starts":{"hold_to_caller":"yes"}}"#;
+    let lock = policy(json!({ "agent_starts": { "hold_to_caller": false } }));
+    with_file(file, |path| {
+        assert!(config::agent_starts().holds_to_caller());
+        with_policy(&lock, || {
+            assert!(!config::agent_starts().holds_to_caller());
+            config::set_disabled(crate::tool_install::ExternalTool::Devmap, true).unwrap();
+        });
+        assert_eq!(stored(path)["agent_starts"]["hold_to_caller"], json!("yes"));
+        assert!(config::agent_starts().holds_to_caller());
+    });
+}
+
+/// The two switches that send code to a model: off under the lock whatever the
+/// file says, not turned on by any save, and the person's own afterwards.
+#[test]
+fn a_policy_forces_the_ai_reviews_off_and_no_save_turns_them_on() {
+    let lock = policy(json!({ "manvi_pr_review": false, "ai_review_ended_runs": false }));
+    let route = || {
+        Some(config::AiReviewRoute {
+            provider: "anthropic".into(),
+            model: "m".into(),
+            destination: "d".into(),
+        })
+    };
+    with_file(OWN, |path| {
+        with_policy(&lock, || {
+            assert!(!config::manvi_pr_review());
+            assert!(!config::any_ai_review_ended_runs());
+            assert_eq!(config::ai_review_ended_runs("/repo/.git"), Ok(None));
+        });
+        assert!(config::manvi_pr_review() && config::any_ai_review_ended_runs());
+        std::fs::write(path, r#"{"version":1}"#).unwrap();
+        config::invalidate_cache();
+        with_policy(&lock, || {
+            let refused = config::set_ai_review_ended_runs("/repo/.git", route()).unwrap_err();
+            assert!(
+                refused.contains("managed by your organization"),
+                "{refused}"
+            );
+            // The page saves this one as part of a whole config.
+            let base = config::load().unwrap();
+            let mut next = base.clone();
+            next.manvi_pr_review = true;
+            config::save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!config::manvi_pr_review());
+        });
+        assert!(stored(path).get("manvi_pr_review").is_none());
+        assert!(stored(path).get("ai_review_ended_runs").is_none());
+        // Another setting locked, or none, leaves both to the person.
+        with_policy(&policy(json!({ "cursor_command_gate": true })), || {
+            config::set_ai_review_ended_runs("/repo/.git", route()).unwrap();
+            assert!(config::any_ai_review_ended_runs());
+        });
+    });
+}
+
+#[test]
+fn a_policy_cannot_choose_to_send_code_to_a_model() {
+    let locks = ActiveLocks::from_outcome(&policy(
+        json!({ "manvi_pr_review": true, "ai_review_ended_runs": true }),
+    ));
+    assert_eq!(locks.problems.len(), 2, "{:?}", locks.problems);
+    assert!(!locks.is_locked("manvi_pr_review") && !locks.is_locked("ai_review_ended_runs"));
+    assert_eq!(locks.blocked(), None);
 }
 
 #[test]
@@ -212,6 +287,9 @@ fn locked_features_add_to_the_persons_own_choice() {
             with_policy(
                 &policy(json!({"features":{"disabled":["surface:fleet"]}})),
                 || {
+                    let view = config::features_view();
+                    assert_eq!(view.managed, ["surface:fleet"], "{:?}", view.disabled);
+                    assert!(view.disabled.contains(&"view:health".to_owned()));
                     assert!(!config::feature_enabled("view:health"));
                     assert!(!config::feature_enabled("surface:fleet"));
                     config::set_features(vec!["surface:fleet".into(), "surface:tasks".into()])

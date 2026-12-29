@@ -1071,6 +1071,14 @@ impl Serialize for OrderedJson {
     }
 }
 
+/// `text` as one JSON value, refused when an object in it names a key twice.
+pub(crate) fn json_without_duplicate_keys(
+    text: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str::<OrderedJson>(text)?;
+    serde_json::from_str(text)
+}
+
 /// Parses `text` only when writing it back gives the same bytes. Anything else
 /// (inline arrays, unusual number or escape spellings, uneven indentation) would
 /// be reformatted by a merge.

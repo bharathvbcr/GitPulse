@@ -1749,13 +1749,44 @@ fn checked_state_file_metadata_with(
     const LOOKS: usize = 64;
     const AT_ONCE: usize = 8;
     const BETWEEN_LOOKS: std::time::Duration = std::time::Duration::from_millis(1);
-    for look in 0..LOOKS {
-        if look >= AT_ONCE {
-            std::thread::sleep(BETWEEN_LOOKS);
-        }
+    // A denial that may be a deletion under way (`may_be_deleting`) does not count
+    // as a look. It lasts until whoever has the file open lets go or gets to run
+    // again, which is up to the machine, so it is given time instead: this much in
+    // all, however often it comes back, and as many looks as well, because a machine
+    // that stalls can use the time up between two of them. One that is still there
+    // then is refused with its own error. Callers hold their locks meanwhile.
+    // Where somebody waits for the answer only until a set time (`answer_due`), half
+    // of what is left of it is the most: the refusal has to reach them, and what they
+    // read next can meet a denial too.
+    const DENIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+    const BETWEEN_DENIALS: std::time::Duration = std::time::Duration::from_millis(5);
+    let mut denied = None;
+    let (mut looks, mut tries) = (0, 0);
+    while looks < LOOKS {
         match look_at_state_file(path, allowed_root, &mut resolve)? {
             StateFileLook::Seen(metadata) => return Ok(metadata),
-            StateFileLook::Vanished => {}
+            StateFileLook::Vanished => {
+                looks += 1;
+                if looks >= AT_ONCE {
+                    std::thread::sleep(BETWEEN_LOOKS);
+                }
+            }
+            StateFileLook::Denied(refusal) => {
+                let (since, at_most) = denied.get_or_insert_with(|| {
+                    let left = crate::deadline::time_to_answer();
+                    (std::time::Instant::now(), left.map(|left| left / 2))
+                });
+                let waited = since.elapsed();
+                tries += 1;
+                if (tries > LOOKS && waited >= DENIED_FOR)
+                    || at_most.is_some_and(|at_most| waited >= at_most)
+                {
+                    return Err(refusal);
+                }
+                if tries >= AT_ONCE {
+                    std::thread::sleep(BETWEEN_DENIALS);
+                }
+            }
         }
     }
     Err(LedgerError::new(
@@ -1769,6 +1800,33 @@ enum StateFileLook {
     Seen(Option<std::fs::Metadata>),
     /// It was there, and was gone before it could be resolved.
     Vanished,
+    /// Access was denied, which may only mean that it is being deleted. The
+    /// error is the refusal for one that keeps saying it.
+    Denied(LedgerError),
+}
+
+/// Windows answers ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING for a file whose
+/// deletion has begun and not ended: the name is still there and nothing can open
+/// it. Elsewhere a denial means what it says.
+fn may_be_deleting(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 303))
+}
+
+/// What a look makes of a file it could not `inspect` or `resolve`.
+fn unreadable_state_file(
+    doing: &str,
+    path: &Path,
+    error: std::io::Error,
+) -> Result<StateFileLook, LedgerError> {
+    let refusal = LedgerError::new(
+        "state_path_unreadable",
+        format!("{doing} {}: {error}", path.display()),
+    );
+    if may_be_deleting(&error) {
+        Ok(StateFileLook::Denied(refusal))
+    } else {
+        Err(refusal)
+    }
 }
 
 fn look_at_state_file(
@@ -1791,12 +1849,7 @@ fn look_at_state_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(StateFileLook::Seen(None))
         }
-        Err(error) => {
-            return Err(LedgerError::new(
-                "state_path_unreadable",
-                format!("inspect {}: {error}", path.display()),
-            ))
-        }
+        Err(error) => return unreadable_state_file("inspect", path, error),
     };
     if metadata.file_type().is_symlink() {
         return Err(LedgerError::new(
@@ -1822,12 +1875,7 @@ fn look_at_state_file(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(StateFileLook::Vanished)
             }
-            Err(error) => {
-                return Err(LedgerError::new(
-                    "state_path_unreadable",
-                    format!("resolve {}: {error}", path.display()),
-                ))
-            }
+            Err(error) => return unreadable_state_file("resolve", path, error),
         };
         if deleted_while_resolved(&resolved) {
             return Ok(StateFileLook::Vanished);

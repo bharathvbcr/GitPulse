@@ -576,6 +576,7 @@ fn worktree_removal_cannot_execute_an_unapproved_targets_configuration() {
         main.path().to_str().unwrap(),
         stranger.to_str().unwrap(),
         false,
+        waylode_lib::engine::HookCaller::Person,
     );
     assert!(
         !marker.exists(),
@@ -594,6 +595,7 @@ fn worktree_removal_cannot_execute_an_unapproved_targets_configuration() {
         main.path().to_str().unwrap(),
         linked.to_str().unwrap(),
         false,
+        waylode_lib::engine::HookCaller::Person,
     )
     .unwrap();
     assert!(!linked.exists());

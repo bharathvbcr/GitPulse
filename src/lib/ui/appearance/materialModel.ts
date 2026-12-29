@@ -30,6 +30,12 @@ export interface Layer {
 export interface MaterialStack {
   /** `--mac-shell-veil`: `--c-bg` over the desktop. Not tuned by intensity. */
   readonly veil: number;
+  /** The title, view and status bars: clear unless their contrast is held, then `--c-bg` over the shell. */
+  readonly chrome: Layer;
+  /** `.gp-sidebar`: `--mac-glass-fill` in dark, `--c-surface-hover` in light. */
+  readonly sidebar: Layer;
+  /** `--mac-glass-fill`: menus, cards and other glass, directly on the shell. */
+  readonly glass: Layer;
   /** `--mac-plate-fill`: the workspace plate. */
   readonly plate: Layer;
   /** `--mac-fill-surface`: panels, cards, rows. */
@@ -40,6 +46,8 @@ export interface MaterialStack {
   readonly fillBg: Layer;
   /** Largest alpha any hue-field blob reaches (its centre), at full gain. */
   readonly blobAlpha: number;
+  /** Each blob's own centre alpha, in `blobs` order (`--mac-hue-a` to `-d`), at full gain. */
+  readonly blobAlphas: readonly number[];
   /** `--mac-hue-gain`. */
   readonly gain: number;
   /** The four hue-field colours. */
@@ -48,15 +56,22 @@ export interface MaterialStack {
 
 const L = SHIPPED_LADDER;
 
+/** `.gp-shell`'s gradients, in `--mac-hue-a` to `-d` order. */
+const BLOB_ALPHAS: readonly number[] = [0.5, 0.38, 0.42, 0.3];
+
 /** Transcribed from app.css `html.macos` and `html.macos.light`. */
 export const SHIPPED_STACK: Readonly<Record<Appearance, MaterialStack>> = {
   dark: {
     veil: 0.55,
+    chrome: { color: L.dark.bg, alpha: 0 },
+    sidebar: { color: L.dark.surface, alpha: 0.4 },
+    glass: { color: L.dark.surface, alpha: 0.4 },
     plate: { color: L.dark.bg, alpha: 0.46 },
     surface: { color: L.dark.surface, alpha: 0.5 },
     hover: { color: L.dark.surfaceHover, alpha: 0.78 },
     fillBg: { color: L.dark.bg, alpha: 0.42 },
     blobAlpha: 0.5,
+    blobAlphas: BLOB_ALPHAS,
     gain: 1,
     blobs: [
       [52, 78, 200],
@@ -67,11 +82,15 @@ export const SHIPPED_STACK: Readonly<Record<Appearance, MaterialStack>> = {
   },
   light: {
     veil: 0.62,
+    chrome: { color: L.light.bg, alpha: 0 },
+    sidebar: { color: L.light.surfaceHover, alpha: 0.6 },
+    glass: { color: [255, 255, 255], alpha: 0.58 },
     plate: { color: [255, 255, 255], alpha: 0.6 },
     surface: { color: L.light.surface, alpha: 0.6 },
     hover: { color: L.light.surfaceHover, alpha: 0.82 },
     fillBg: { color: L.light.bg, alpha: 0.52 },
     blobAlpha: 0.5,
+    blobAlphas: BLOB_ALPHAS,
     gain: 0.5,
     blobs: [
       [120, 152, 255],
@@ -121,8 +140,8 @@ function triplet(value: string): Rgb {
 
 /**
  * The stack a derived palette draws, with the shipped alphas. Light mode's plate
- * stays white because app.css spells `--mac-plate-fill` as white there, not as
- * `--c-bg`; every other layer follows the palette.
+ * and glass stay white because app.css spells `--mac-plate-fill` and
+ * `--mac-glass-fill` as white there; every other layer follows the palette.
  */
 export function derivedPalette(
   appearance: Appearance,
@@ -131,12 +150,17 @@ export function derivedPalette(
 ): Palette {
   const shipped = SHIPPED_STACK[appearance];
   const bg = triplet(tokens["--c-bg"]);
+  const surface = triplet(tokens["--c-surface"]);
+  const surfaceHover = triplet(tokens["--c-surface-hover"]);
   return {
     stack: {
       ...shipped,
+      chrome: { color: bg, alpha: shipped.chrome.alpha },
+      sidebar: { color: appearance === "dark" ? surface : surfaceHover, alpha: shipped.sidebar.alpha },
+      glass: { color: appearance === "dark" ? surface : shipped.glass.color, alpha: shipped.glass.alpha },
       plate: { color: appearance === "dark" ? bg : shipped.plate.color, alpha: shipped.plate.alpha },
-      surface: { color: triplet(tokens["--c-surface"]), alpha: shipped.surface.alpha },
-      hover: { color: triplet(tokens["--c-surface-hover"]), alpha: shipped.hover.alpha },
+      surface: { color: surface, alpha: shipped.surface.alpha },
+      hover: { color: surfaceHover, alpha: shipped.hover.alpha },
       fillBg: { color: bg, alpha: shipped.fillBg.alpha },
       blobs: field.blobs,
       gain: field.gain,
@@ -272,4 +296,69 @@ export function measureFloor(
 /** The lowest intensity the slider may reach: the larger of the two themes' floors. */
 export function materialIntensityFloor(): number {
   return Math.max(measureFloor("dark").floor, measureFloor("light").floor);
+}
+
+// --- held chrome ------------------------------------------------------------
+//
+// `measureFloor` above covers the workspace only: it is the slider's minimum and
+// what the presets are checked against, so it keeps its own meaning. With "Hold
+// title and status bar contrast" on, the thinner surfaces around the workspace
+// are measured too, each on its own, so a clear title bar never forces the
+// workspace panes opaque.
+
+export type MaterialTier = "chrome" | "sidebar" | "glass" | "plate" | "workspace";
+
+/** One material intensity per tier: what the `--gp-material-*` inputs carry. */
+export type TierFloors = Readonly<Record<MaterialTier, number>>;
+
+export const MATERIAL_TIERS: readonly MaterialTier[] = ["chrome", "sidebar", "glass", "plate", "workspace"];
+
+/** Every ground `tier` puts under text at the given intensities, over both desktops and every blob. */
+export function tierGrounds(tier: MaterialTier, t: TierFloors, palette: Palette): Rgb[] {
+  const { stack } = palette;
+  const layer = (part: Layer, intensity: number, under: Rgb) =>
+    over(part.color, thicken(part.alpha, intensity), under);
+  const out: Rgb[] = [];
+  for (const desktop of Object.values(DESKTOPS)) {
+    const shell = over(palette.shell, stack.veil, desktop);
+    const fields = [
+      shell,
+      ...stack.blobs.map((blob, index) =>
+        over(blob, (stack.blobAlphas[index] ?? stack.blobAlpha) * stack.gain, shell),
+      ),
+    ];
+    for (const field of fields) {
+      if (tier !== "workspace") {
+        out.push(layer(stack[tier], t[tier], field));
+        continue;
+      }
+      const plate = layer(stack.plate, t.plate, field);
+      const panel = layer(stack.surface, t.workspace, plate);
+      out.push(panel, layer(stack.fillBg, t.workspace, plate), layer(stack.hover, t.workspace, panel));
+    }
+  }
+  return out;
+}
+
+/** The lowest contrast either ink reaches on `tier` at the given intensities. */
+export function tierContrast(tier: MaterialTier, t: TierFloors, palette: Palette): number {
+  return Math.min(
+    ...tierGrounds(tier, t, palette).map((ground) =>
+      Math.min(contrastRatio(palette.text, ground), contrastRatio(palette.textMuted, ground)),
+    ),
+  );
+}
+
+/**
+ * The least intensity per tier at which text and muted text both reach 4.5:1.
+ * The workspace is measured last, over the plate as its own floor holds it.
+ */
+export function measureTierFloors(palette: Palette): TierFloors {
+  const floors: Record<MaterialTier, number> = { chrome: 0, sidebar: 0, glass: 0, plate: 0, workspace: 0 };
+  for (const tier of MATERIAL_TIERS) {
+    while (floors[tier] < 1 && tierContrast(tier, floors, palette) < TEXT_MIN) {
+      floors[tier] = Math.round((floors[tier] + INTENSITY_STEP) * 100) / 100;
+    }
+  }
+  return floors;
 }

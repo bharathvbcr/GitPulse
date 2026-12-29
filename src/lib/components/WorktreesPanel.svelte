@@ -73,6 +73,7 @@
     describeLeftOut,
     describeRestacks,
     describeUndo,
+    hasNewTip,
     RESTACK_MODE_EXPLAINED,
     restacksToShow,
     withRestacked,
@@ -1954,16 +1955,18 @@
             : `Last ${record.by_hand ? "" : "automatic "}restack, onto ${record.target_branch}`}
         </span>
         <span class="flex items-center gap-1">
-          <button
-            type="button"
-            class="gp-btn px-1.5! text-micro"
-            data-size="sm"
-            data-variant="ghost"
-            disabled={restackBusy !== null}
-            onclick={() => void undoRestack(record.id)}
-          >
-            {restackBusy === record.id ? "Undoing…" : "Undo restack"}
-          </button>
+          {#if hasNewTip(record)}
+            <button
+              type="button"
+              class="gp-btn px-1.5! text-micro"
+              data-size="sm"
+              data-variant="ghost"
+              disabled={restackBusy !== null}
+              onclick={() => void undoRestack(record.id)}
+            >
+              {restackBusy === record.id ? "Undoing…" : "Undo restack"}
+            </button>
+          {/if}
           {#if record.interrupted}
             <button
               type="button"

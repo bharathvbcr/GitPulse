@@ -13,6 +13,7 @@
     path,
     error,
     draft,
+    canSaveAs = true,
     onSaved,
   }: {
     repo: string;
@@ -20,6 +21,8 @@
     /** Why the file could not be read. */
     error: string;
     draft: string;
+    /** False in a plain folder, where the editor makes no files. */
+    canSaveAs?: boolean;
     /** The draft was written to `as`. */
     onSaved: (as: string) => void;
   } = $props();
@@ -65,9 +68,11 @@
       {path} can't be read: {error}. Your unsaved text is kept here and nothing was written.
     </span>
     <button type="button" class="gp-btn" data-size="sm" onclick={() => void copy()}>Copy</button>
-    <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void saveAs()}>
-      Save as new file
-    </button>
+    {#if canSaveAs}
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void saveAs()}>
+        Save as new file
+      </button>
+    {/if}
   </div>
   {#if said}
     <p class="mt-1 text-textMuted" role="status">{said}</p>

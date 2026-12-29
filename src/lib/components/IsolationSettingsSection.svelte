@@ -8,6 +8,7 @@
   import Shield from "@lucide/svelte/icons/shield";
   import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ContainedEnvSettings from "./ContainedEnvSettings.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import SigningSettings from "./SigningSettings.svelte";
   import { postureLabel } from "../enterprise/types";
@@ -324,6 +325,10 @@
           </label>
         {/if}
       </div>
+    {/if}
+
+    {#if view.policy.posture === "contained"}
+      <ContainedEnvSettings {active} {repoPath} />
     {/if}
 
     {#if view.policy.posture === "container"}

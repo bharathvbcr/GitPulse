@@ -38,7 +38,7 @@ It is a native Rust and Tauri 2 app, free and open source.
   editing a file that another worktree has changed.
 - **Shows what an edit could break.** With the separate `devmap` CLI installed, you and your agents can look
   up callers, blast radius and affected tests.
-- **Limits the damage.** Commands from Claude Code pass through a policy gate, and commits and pushes made in
+- **Limits the damage.** Commands from Claude Code (and Cursor, if you turn that on) pass through a policy gate, and commits and pushes made in
   Waylode are scanned for secrets.
 - **Keeps the machine usable.** Terminal and task agent launches are refused when memory or disk runs low, and heavy builds
   wait their turn.
@@ -85,7 +85,7 @@ Waylode has 5 views. **Fleet**, **Tasks**, **Agents** and the terminal dock are 
 | View | What you do there |
 | --- | --- |
 | **Work** | Track work in flight, resolve conflicts, manage worktrees and tasks |
-| **Mavi** *(from beta.2)* | Talk to a coding agent (Claude Code, Codex or your own ACP agent), approve its tool calls, review each turn's changes and delegate work to other agents |
+| **Manvi** *(from beta.2)* | Talk to a coding agent (Claude Code, Codex or your own ACP agent), approve its tool calls, review each turn's changes and delegate work to other agents |
 | **Code** | Browse, search and blame files; explore the code map |
 | **History** | Follow commits, review diffs, find recovery points |
 | **Insights** | Check activity, coverage, dependencies, secrets and disk use |

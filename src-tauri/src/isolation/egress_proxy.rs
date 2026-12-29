@@ -20,6 +20,8 @@
 //!   local reverse-proxy) origins: HTTPS `CONNECT` tunnels pass end-to-end encrypted
 //!   without MITM header injection (so HTTPS provider auth inside containers requires
 //!   a TLS reverse-proxy route or container-side login).
+//! - A forwarded plain HTTP request names the checked address in `Host`, whatever the
+//!   client wrote there.
 //! - Every decision is recorded in a bounded ring buffer (`EgressAuditLog`) with
 //!   secrets redacted.
 
@@ -812,6 +814,26 @@ async fn read_bounded_line<S: AsyncRead + Unpin>(
     }
 }
 
+/// `line` without the one line end it was read up to. Anything more in front of it is
+/// left for [`unclear_head`] to refuse.
+fn without_line_end(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Why a request head could be read in more than one way, if it could: a CR that ends
+/// no line, which some readers take for a line end, or a header line without a colon.
+fn unclear_head(head_lines: &[String]) -> Option<&'static str> {
+    if head_lines.iter().any(|line| line.contains('\r')) {
+        return Some("stray CR in the request head");
+    }
+    head_lines
+        .iter()
+        .skip(1)
+        .any(|line| !line.contains(':'))
+        .then_some("header line without a colon")
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1002,6 +1024,64 @@ where
     }
 }
 
+/// The request head sent to the destination: what the client sent for `url`, without
+/// what was meant for the proxy, and with the credentials bound to that address. `Host`
+/// is always that address, as [`canonical_origin`] spells it for the bindings.
+fn forwarded_head(
+    method: &str,
+    url: &Url,
+    version: &str,
+    headers: &[String],
+    upgrade: bool,
+    injected: &[(String, String)],
+) -> String {
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let mut head = format!("{method} {path_and_query} {version}\r\n");
+
+    let injected_names: Vec<String> = injected
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    for header in headers {
+        // A lone CR is not a line end here, so it may not be one for the destination.
+        let header = header.replace('\r', " ");
+        if let Some((name, _)) = header.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("host")
+                || trimmed_name.eq_ignore_ascii_case("proxy-connection")
+                || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
+                || trimmed_name.eq_ignore_ascii_case("connection")
+                || trimmed_name.eq_ignore_ascii_case("keep-alive")
+            {
+                continue;
+            }
+            if injected_names.contains(&trimmed_name.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        head.push_str(&header);
+        head.push_str("\r\n");
+    }
+    let origin = canonical_origin(url.as_str()).unwrap_or_default();
+    let address = origin.split_once("://").map_or("", |(_, address)| address);
+    head.push_str(&format!("Host: {address}\r\n"));
+    // One request per connection. The next one would carry this proxy's credential in
+    // a head that is never read here, and might be meant for another destination.
+    head.push_str(if upgrade {
+        "Connection: Upgrade\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
+    for (name, val) in injected {
+        head.push_str(&format!("{name}: {val}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
 async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     policy: Arc<EgressPolicy>,
@@ -1027,7 +1107,7 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
                     if line == "\r\n" || line == "\n" {
                         return Ok(true);
                     }
-                    head_lines.push(line.trim_end_matches(&['\r', '\n'][..]).to_owned());
+                    head_lines.push(without_line_end(&line).to_owned());
                 }
             }
         }
@@ -1082,6 +1162,20 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
             "Proxy authentication required",
         )
         .await;
+        return Ok(());
+    }
+
+    if let Some(detail) = unclear_head(&head_lines) {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method,
+            target_host: String::new(),
+            target_origin: String::new(),
+            decision: EgressDecision::BlockedInvalidTarget,
+            credential_injected: false,
+            detail: detail.into(),
+        });
+        let _ = write_error_response(&mut client, 400, "Bad Request", detail).await;
         return Ok(());
     }
 
@@ -1274,44 +1368,14 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("HTTP upstream connect failed: {e}"))?;
 
-    let path_and_query = match parsed_url.query() {
-        Some(q) => format!("{}?{q}", parsed_url.path()),
-        None => parsed_url.path().to_owned(),
-    };
-    let mut outbound_req = format!("{method} {path_and_query} {version}\r\n");
-
-    let injected_names: Vec<String> = injected_headers
-        .iter()
-        .map(|(k, _)| k.to_ascii_lowercase())
-        .collect();
-    for header in head_lines.iter().skip(1) {
-        if let Some((name, _)) = header.split_once(':') {
-            let trimmed_name = name.trim();
-            if trimmed_name.eq_ignore_ascii_case("proxy-connection")
-                || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
-                || trimmed_name.eq_ignore_ascii_case("connection")
-                || trimmed_name.eq_ignore_ascii_case("keep-alive")
-            {
-                continue;
-            }
-            if injected_names.contains(&trimmed_name.to_ascii_lowercase()) {
-                continue;
-            }
-        }
-        outbound_req.push_str(header);
-        outbound_req.push_str("\r\n");
-    }
-    // One request per connection. The next one would carry this proxy's credential in
-    // a head that is never read here, and might be meant for another destination.
-    outbound_req.push_str(if upgrade {
-        "Connection: Upgrade\r\n"
-    } else {
-        "Connection: close\r\n"
-    });
-    for (name, val) in &injected_headers {
-        outbound_req.push_str(&format!("{name}: {val}\r\n"));
-    }
-    outbound_req.push_str("\r\n");
+    let outbound_req = forwarded_head(
+        &method,
+        &parsed_url,
+        &version,
+        &head_lines[1..],
+        upgrade,
+        &injected_headers,
+    );
 
     upstream
         .write_all(outbound_req.as_bytes())
@@ -1972,6 +2036,195 @@ pub(crate) mod tests {
             assert!(reply.starts_with("HTTP/1.1 400 "), "{headers:?}: {reply}");
             proxy.shutdown();
         }
+    }
+
+    /// Where a head ends, and what its lines are, is the same for every reader of it.
+    #[tokio::test]
+    async fn a_head_two_readers_could_disagree_on_is_refused() {
+        for lines in [
+            "\r\r\n",
+            "X-Note: a\r\r\n",
+            "X-Note: a\r\r\r\n",
+            "X-Note: a\rX-Other: b\r\n",
+            "\rX-Note: a\r\n",
+            "\r\r\nGET /second HTTP/1.1\r\nHost: other.example\r\n",
+            "no colon here\r\n",
+            " \r\n",
+            "X-Note: a\r\n continued\r\n",
+        ] {
+            for start in [
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\n",
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n",
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let start = start.replace("{port}", &port.to_string());
+                let proxy = token_proxy().await;
+                let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+                client
+                    .write_all(
+                        format!("{start}Proxy-Authorization: Bearer test-marker-token\r\n{lines}\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let reply = answer(&mut client).await;
+                assert!(
+                    reply.starts_with("HTTP/1.1 400 "),
+                    "{start:?} {lines:?}: {reply}"
+                );
+                let reached =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                assert!(reached.is_err(), "{start:?} {lines:?} reached it");
+                proxy.shutdown();
+            }
+        }
+    }
+
+    /// A request line with a CR in it is refused as well.
+    #[tokio::test]
+    async fn a_request_line_with_a_stray_cr_is_refused() {
+        for start in [
+            "GET http://127.0.0.1:9/ HTTP/1.1\r\r\n",
+            "GET http://127.0.0.1:9/ HTTP/1.1\rX-Note: a\r\n",
+        ] {
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client
+                .write_all(
+                    format!("{start}Proxy-Authorization: Bearer test-marker-token\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let reply = answer(&mut client).await;
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{start:?}: {reply}");
+            proxy.shutdown();
+        }
+    }
+
+    /// An ordinary request keeps its header lines as they were written, with either
+    /// line end.
+    #[tokio::test]
+    async fn an_ordinary_head_is_forwarded_as_it_was_written() {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        for end in ["\r\n", "\n"] {
+            let (port, seen) = recording_upstream(b"\r\n\r\n", OK).await;
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            let request = [
+                &format!("GET http://127.0.0.1:{port}/v1?q=a HTTP/1.1"),
+                "Proxy-Authorization: Bearer test-marker-token",
+                "Accept: text/html, */*;q=0.8",
+                "X-Empty:",
+                "X-Time: 12:30:00 ",
+                "",
+                "",
+            ]
+            .join(end);
+            client.write_all(request.as_bytes()).await.unwrap();
+            let got = seen.await.unwrap();
+            assert_eq!(
+                got,
+                format!("GET /v1?q=a HTTP/1.1\r\nAccept: text/html, */*;q=0.8\r\nX-Empty:\r\nX-Time: 12:30:00 \r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                "{end:?}"
+            );
+            assert!(answer(&mut client).await.ends_with("ok"));
+            proxy.shutdown();
+        }
+    }
+
+    /// A destination chooses the site by `Host`, so it names the address the policy
+    /// was asked about, once, whatever the client wrote there.
+    #[test]
+    fn a_forwarded_request_names_the_address_that_was_checked() {
+        const CLIENT_HEADERS: &[&[&str]] = &[
+            &[],
+            &["Host: api.example.com"],
+            &["Host: other.example"],
+            &["Host: other.example", "hOST: third.example"],
+            &["Host : other.example", " Host: other.example"],
+            &["X-Note: a\rHost: other.example"],
+        ];
+        for (target, expected) in [
+            ("http://api.example.com/v1", "api.example.com"),
+            ("http://api.example.com:80/v1", "api.example.com"),
+            ("http://api.example.com:8080/v1", "api.example.com:8080"),
+            ("http://someone@API.Example.com./v1", "api.example.com"),
+            ("http://192.0.2.7:8080/v1", "192.0.2.7:8080"),
+            ("http://[2001:DB8::1]/v1", "[2001:db8::1]"),
+            ("http://[2001:db8::1]:8080/v1", "[2001:db8::1]:8080"),
+        ] {
+            let url = Url::parse(target).unwrap();
+            for client in CLIENT_HEADERS {
+                for upgrade in [false, true] {
+                    let mut headers: Vec<String> =
+                        client.iter().map(|line| (*line).to_owned()).collect();
+                    headers.push("X-Kept: yes".to_owned());
+                    let bound = [("x-api-key".to_owned(), "bound".to_owned())];
+                    let head = forwarded_head("GET", &url, "HTTP/1.1", &headers, upgrade, &bound);
+                    // Some servers end a line at a lone CR as well.
+                    let named: Vec<&str> = head
+                        .split(['\r', '\n'])
+                        .filter_map(|line| line.split_once(':'))
+                        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+                        .map(|(_, value)| value.trim())
+                        .collect();
+                    assert_eq!(named, [expected], "{target} {client:?}: {head:?}");
+                    assert!(head.starts_with("GET /v1 HTTP/1.1\r\n"), "{head:?}");
+                    assert!(head.contains("\r\nX-Kept: yes\r\n"), "{head:?}");
+                    assert!(head.contains("\r\nx-api-key: bound\r\n"), "{head:?}");
+                    assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+                }
+            }
+        }
+    }
+
+    /// The same through the proxy: a credential goes out only under the name of the
+    /// address it is bound to.
+    #[tokio::test]
+    async fn a_bound_credential_is_sent_only_under_its_own_host() {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (port, seen) = recording_upstream(b"\r\n\r\n", OK).await;
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            credential_bindings: vec![CredentialBinding {
+                env_var: "BOUND_API_KEY".into(),
+                allowed_origins: vec![format!("http://127.0.0.1:{port}")],
+                header_name: "x-api-key".into(),
+                header_prefix: None,
+            }],
+            ..Default::default()
+        };
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("BOUND_API_KEY".into(), "bound-value".into());
+        let proxy = start_egress_proxy_for_test(policy, secrets, None)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: other.example\r\nHost: third.example\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let reply = answer(&mut client).await;
+        assert!(reply.ends_with("ok"), "{reply}");
+        let got = seen.await.unwrap();
+        assert!(got.contains("\r\nx-api-key: bound-value\r\n"), "{got}");
+        assert!(
+            got.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")),
+            "{got}"
+        );
+        assert!(!got.contains(".example"), "{got}");
+        proxy.shutdown();
     }
 
     /// A plain-HTTP WebSocket still opens, and only once the destination agrees.

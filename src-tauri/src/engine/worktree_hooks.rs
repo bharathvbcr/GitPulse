@@ -13,23 +13,28 @@
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
-//! branch, a compromised agent) can write it. Three things stand between that
+//! branch, a compromised agent) can write it. Four things stand between that
 //! and a shell:
 //! 1. **Consent.** Nothing runs until a person has approved the exact file
 //!    content for this repository ([`approve_worktree_hooks`]); any change to
 //!    the file is a different file and asks again. The approval stores the
 //!    content itself and compares it byte for byte, so there is no digest to
 //!    collide.
-//! 2. **The command gate.** Every command is judged by the harness and
+//! 2. **The isolation level.** Consent covers the text of the file, not the
+//!    scripts it calls. Hooks run on the host, so an agent's request runs them
+//!    only at the native level, as with a command the agent hands to a tool. A
+//!    person's own request is not held to it ([`HookCaller`]).
+//! 3. **The command gate.** Every command is judged by the harness and
 //!    recorded in the ledger before it runs, like a git line.
-//! 3. **Repository trust and a deadline.** Untrusted checkouts refuse, and a
+//! 4. **Repository trust and a deadline.** Untrusted checkouts refuse, and a
 //!    hook that hangs is killed with its process tree.
 //!
 //! The only way to run a hook is [`run_repo_hooks`]; the loader and runner
-//! below it are private so no caller can skip the three steps.
+//! below it are private so no caller can skip the four steps.
 
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
+use crate::isolation::policy::can_execute_host_mutation;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -84,13 +89,27 @@ pub struct HookExecutionResult {
     pub duration_ms: u64,
 }
 
+/// Who asked for the worktree action that hooks go with. [`run_repo_hooks`] has
+/// no default for it, so every caller says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookCaller {
+    /// A person in the app, or the app doing what a person set it to do.
+    Person,
+    /// An agent, a caller that cannot tell whether it is one, or a cleanup, whose
+    /// single removals nobody asks for even when a person started it.
+    Agent,
+}
+
 /// What [`run_repo_hooks`] did. `skipped` says why nothing ran when the file
-/// lists commands for this hook that were not approved; it is never set when
-/// there was nothing to run.
+/// lists commands for this hook that were not approved, or that an agent's
+/// request may not run here; it is never set when there was nothing to run.
+/// `held_by_level` tells the two apart: the commands are approved, and only the
+/// isolation level kept them from running.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HookOutcome {
     pub results: Vec<HookExecutionResult>,
     pub skipped: Option<String>,
+    pub held_by_level: bool,
 }
 
 /// The hooks file as read once: its exact text and what it says. Everything
@@ -423,6 +442,88 @@ pub(crate) fn lists_hook(repo_root: &Path, hook_name: &str) -> Result<bool, Comm
     Ok(commands.iter().any(|c| !c.trim().is_empty()))
 }
 
+/// How [`HookOutcome::skipped`] begins when the isolation level kept the hooks
+/// from running for an [`HookCaller::Agent`], and only then. A setup note on disk
+/// is known by it too, so a new wording keeps this beginning.
+pub(crate) const SKIPPED_FOR_AGENT: &str = "Hooks skipped, because no person ";
+
+/// Why hooks do not run for `caller` on this host, or `None` when they may. A
+/// damaged file for the level is not the native one; with no saved level, the default counts.
+fn held_for(caller: HookCaller, file: &str, hook_name: &str) -> Option<String> {
+    if caller == HookCaller::Person {
+        return None;
+    }
+    let level = match crate::isolation::effective::host_isolation_policy() {
+        Ok(policy) if can_execute_host_mutation(policy.posture) => return None,
+        Ok(policy) => format!("the level here is {}", policy.posture.as_str()),
+        Err(why) => format!("the level here could not be read ({why})"),
+    };
+    Some(format!(
+        "{SKIPPED_FOR_AGENT}asked for this worktree action itself in the app: {file} lists \
+         {hook_name} commands, which run on the host outside any sandbox. An agent's request or a \
+         cleanup, also one started by hand, runs them only at the native isolation level, and \
+         {level}. A person who asks for the action itself in the Waylode app runs them."
+    ))
+}
+
+/// Where the `hook_name` commands of a repository stand for one caller, asked
+/// without running any.
+enum HookStanding {
+    /// No file, or nothing listed for the hook.
+    Nothing,
+    /// The file as it is now was never approved.
+    Unapproved(LoadedHooks),
+    /// Approved, but the isolation level keeps them from running for this
+    /// caller; the text says why.
+    Held(String),
+    /// They may run.
+    Ready(LoadedHooks),
+}
+
+/// The one place that decides [`HookStanding`]: [`run_repo_hooks`] goes by it,
+/// and [`approved_hook_held`] only asks.
+fn hook_standing(
+    store: &Path,
+    repo_root: &Path,
+    hook_name: &str,
+    caller: HookCaller,
+) -> Result<HookStanding, CommandError> {
+    let Some(loaded) = read_hooks_file(repo_root)? else {
+        return Ok(HookStanding::Nothing);
+    };
+    let commands = loaded.config.commands(hook_name)?;
+    if commands.iter().all(|c| c.trim().is_empty()) {
+        return Ok(HookStanding::Nothing);
+    }
+    // Security Gate: Untrusted repositories must NEVER execute hooks.
+    crate::repository_trust::require(repo_root)?;
+    // Consent first: a file nobody approved is said to be that, whoever asks and
+    // at every level. Neither answer runs anything.
+    if !is_approved(store, repo_root, &loaded)? {
+        return Ok(HookStanding::Unapproved(loaded));
+    }
+    Ok(match held_for(caller, loaded.file, hook_name) {
+        Some(why) => HookStanding::Held(why),
+        None => HookStanding::Ready(loaded),
+    })
+}
+
+/// Why this repository's approved `hook_name` commands may not run for `caller`
+/// now, or `None` when that is not what stands in their way. Runs nothing. The
+/// answer can change before the hook's turn, so [`run_repo_hooks`] decides again.
+pub(crate) fn approved_hook_held(
+    repo_root: &Path,
+    hook_name: &str,
+    caller: HookCaller,
+) -> Result<Option<String>, CommandError> {
+    Ok(
+        match hook_standing(&approval_store()?, repo_root, hook_name, caller)? {
+            HookStanding::Held(why) => Some(why),
+            _ => None,
+        },
+    )
+}
+
 /// The command gate as hooks are handed it: the repository and the argv
 /// (program first), like [`crate::engine::worktree`]'s teardown gate.
 type HookGate<'a> = &'a dyn Fn(&str, &GateArgv<'_>) -> Result<(), String>;
@@ -434,7 +535,9 @@ type HookGate<'a> = &'a dyn Fn(&str, &GateArgv<'_>) -> Result<(), String>;
 /// * A file that does not parse: an error. Never a fallback.
 /// * Not approved (never, or the file changed since): nothing runs and
 ///   `skipped` says so.
-/// * Approved: each command is judged by the harness gate and recorded in the
+/// * Approved, but an agent asks and the isolation level is not native, or
+///   cannot be read: nothing runs and `skipped` says so.
+/// * Otherwise: each command is judged by the harness gate and recorded in the
 ///   ledger as `sh -c <command>`, then run under a deadline. A refusal stops
 ///   the list.
 pub fn run_repo_hooks(
@@ -442,6 +545,7 @@ pub fn run_repo_hooks(
     worktree_dir: &Path,
     hook_name: &str,
     extra_env: &[(&str, &str)],
+    caller: HookCaller,
 ) -> Result<HookOutcome, CommandError> {
     run_repo_hooks_with(
         &approval_store()?,
@@ -449,39 +553,46 @@ pub fn run_repo_hooks(
         worktree_dir,
         hook_name,
         extra_env,
+        caller,
         &|repo, argv| crate::harness::guard_argv(repo, argv).map(|_| ()),
         HOOK_TIMEOUT,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_repo_hooks_with(
     store: &Path,
     repo_root: &Path,
     worktree_dir: &Path,
     hook_name: &str,
     extra_env: &[(&str, &str)],
+    caller: HookCaller,
     gate: HookGate<'_>,
     timeout: std::time::Duration,
 ) -> Result<HookOutcome, CommandError> {
-    let Some(loaded) = read_hooks_file(repo_root)? else {
-        return Ok(HookOutcome::default());
+    let loaded = match hook_standing(store, repo_root, hook_name, caller)? {
+        HookStanding::Nothing => return Ok(HookOutcome::default()),
+        HookStanding::Unapproved(loaded) => {
+            return Ok(HookOutcome {
+                results: Vec::new(),
+                skipped: Some(format!(
+                    "{} lists {hook_name} commands that have not been approved, so none ran. \
+                     Review and approve the file in the worktree options.",
+                    loaded.file
+                )),
+                held_by_level: false,
+            })
+        }
+        HookStanding::Held(why) => {
+            return Ok(HookOutcome {
+                results: Vec::new(),
+                skipped: Some(why),
+                held_by_level: true,
+            })
+        }
+        HookStanding::Ready(loaded) => loaded,
     };
     let commands = loaded.config.commands(hook_name)?;
-    if commands.iter().all(|c| c.trim().is_empty()) {
-        return Ok(HookOutcome::default());
-    }
-    // Security Gate: Untrusted repositories must NEVER execute hooks.
-    crate::repository_trust::require(repo_root)?;
-    if !is_approved(store, repo_root, &loaded)? {
-        return Ok(HookOutcome {
-            results: Vec::new(),
-            skipped: Some(format!(
-                "{} lists {hook_name} commands that have not been approved, so none ran. \
-                 Review and approve the file in the worktree options.",
-                loaded.file
-            )),
-        });
-    }
     let repo_text = repo_root
         .to_str()
         .ok_or("Repository path is not UTF-8")?
@@ -509,6 +620,7 @@ fn run_repo_hooks_with(
     Ok(HookOutcome {
         results,
         skipped: None,
+        held_by_level: false,
     })
 }
 
@@ -689,12 +801,22 @@ mod tests {
     }
 
     fn run(store: &Path, repo: &Path, gate: HookGate<'_>) -> Result<HookOutcome, CommandError> {
+        run_as(HookCaller::Person, store, repo, gate)
+    }
+
+    fn run_as(
+        caller: HookCaller,
+        store: &Path,
+        repo: &Path,
+        gate: HookGate<'_>,
+    ) -> Result<HookOutcome, CommandError> {
         run_repo_hooks_with(
             store,
             repo,
             repo,
             "post_create",
             &[],
+            caller,
             gate,
             std::time::Duration::from_secs(30),
         )
@@ -718,6 +840,92 @@ mod tests {
         let preview = preview_in(store.path(), repo.path()).unwrap().unwrap();
         assert!(!preview.approved);
         assert_eq!(preview.config.post_create, vec!["touch ran.marker"]);
+    }
+
+    /// What approval covers is the text of the hooks file, not the scripts it
+    /// calls, so an agent's request runs none outside the native level. A person
+    /// is not held to that.
+    #[cfg(unix)]
+    #[test]
+    fn an_agents_request_runs_approved_hooks_only_at_the_native_level() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        write_hooks(repo.path(), "hooks.json", TOUCH);
+        approve_in(store.path(), repo.path(), TOUCH).unwrap();
+        let ran = repo.path().join("ran.marker");
+        for (policy, why) in [
+            (r#"{"posture":"contained"}"#, "contained"),
+            (r#"{"posture":"container"}"#, "container"),
+            ("{not-json", "could not be read"),
+        ] {
+            let _policy = SavedPolicyForTest::text(policy);
+            let judged = std::cell::Cell::new(false);
+            let gate = |_: &str, _: &GateArgv<'_>| -> Result<(), String> {
+                judged.set(true);
+                Ok(())
+            };
+            let outcome = run_as(HookCaller::Agent, store.path(), repo.path(), &gate).unwrap();
+            assert!(!ran.exists() && !judged.get(), "{policy}: {outcome:?}");
+            assert!(outcome.results.is_empty(), "{policy}: {outcome:?}");
+            assert!(outcome.held_by_level, "{policy}: {outcome:?}");
+            let said = outcome.skipped.expect("the skip is reported");
+            assert!(
+                said.contains(why) && said.contains("agent") && said.contains("post_create"),
+                "{said}"
+            );
+
+            let outcome = run_as(HookCaller::Person, store.path(), repo.path(), &allow).unwrap();
+            assert_eq!(outcome.skipped, None, "{policy}");
+            fs::remove_file(&ran).expect("a person's request runs them");
+        }
+        let _policy = SavedPolicyForTest::posture("native");
+        let outcome = run_as(HookCaller::Agent, store.path(), repo.path(), &allow).unwrap();
+        assert_eq!(outcome.skipped, None);
+        assert!(ran.exists());
+    }
+
+    /// While nobody has approved the file, that is what there is to say about it:
+    /// an agent reads the same advice as a person, at every level.
+    #[test]
+    fn an_unapproved_file_is_reported_as_unapproved_to_an_agent_at_every_level() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        write_hooks(repo.path(), "hooks.json", TOUCH);
+        for policy in [
+            r#"{"posture":"native"}"#,
+            r#"{"posture":"contained"}"#,
+            "{not-json",
+        ] {
+            let _policy = SavedPolicyForTest::text(policy);
+            let ask = |caller| run_as(caller, store.path(), repo.path(), &allow).unwrap();
+            let outcome = ask(HookCaller::Agent);
+            assert_eq!(outcome, ask(HookCaller::Person), "{policy}");
+            assert!(!outcome.held_by_level, "{policy}");
+            let said = outcome.skipped.expect("the skip is reported");
+            assert!(
+                said.contains("not been approved") && said.contains("Review and approve"),
+                "{policy}: {said}"
+            );
+            assert!(!repo.path().join("ran.marker").exists(), "{policy}");
+        }
+    }
+
+    /// With nothing to run there is nothing to say, whoever asks.
+    #[test]
+    fn an_agents_request_without_hooks_says_nothing_about_the_level() {
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let ask = || run_as(HookCaller::Agent, store.path(), repo.path(), &allow).unwrap();
+        assert_eq!(ask(), HookOutcome::default());
+        write_hooks(
+            repo.path(),
+            "hooks.json",
+            r#"{"worktree":{"pre_merge":["echo hi"]}}"#,
+        );
+        assert_eq!(ask(), HookOutcome::default());
     }
 
     /// Approval is for the exact file: once approved the hooks run, and any

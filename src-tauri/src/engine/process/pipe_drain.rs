@@ -80,6 +80,11 @@ impl<'a> InputFeed<'a> {
         self.pipe = None;
     }
 
+    /// No pipe is left that could end a wait.
+    pub(super) fn is_closed(&self) -> bool {
+        self.pipe.is_none()
+    }
+
     pub(super) fn finish(self) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
@@ -201,6 +206,11 @@ impl OutputDrains {
         self.stderr.drain_ready();
     }
 
+    /// Both pipes ended (or broke), so neither can end a wait any more.
+    pub(super) fn at_eof(&self) -> bool {
+        self.stdout.pipe.is_none() && self.stderr.pipe.is_none()
+    }
+
     pub(super) fn wait(&self, duration: Duration) -> io::Result<()> {
         self.wait_with_input(duration, None)
     }
@@ -210,6 +220,12 @@ impl OutputDrains {
         duration: Duration,
         input: Option<&InputFeed<'_>>,
     ) -> io::Result<()> {
+        // Nothing to wake for. poll counts whole milliseconds, which would
+        // stretch the first steps of a ramp that starts below one.
+        if self.at_eof() && input.is_none_or(InputFeed::is_closed) {
+            std::thread::sleep(duration);
+            return Ok(());
+        }
         let mut descriptors = [
             self.stdout.descriptor(),
             self.stderr.descriptor(),

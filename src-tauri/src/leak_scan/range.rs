@@ -124,6 +124,13 @@ pub enum PushRefs<'a> {
     Branch(Option<&'a str>),
     /// One tag, `refs/tags/<name>`.
     Tag(&'a str),
+    /// The notes commit `commit`, for a remote whose own notes ref is at
+    /// `remote_has`. Notes are tracked outside `refs/remotes/`, so the caller
+    /// says what the remote has.
+    Notes {
+        commit: &'a str,
+        remote_has: Option<&'a str>,
+    },
 }
 
 /// What a push would send, by object id: the commits reachable from
@@ -279,6 +286,46 @@ fn refspec_commits(
     }
 }
 
+/// Where `remote`'s tracking refs point: what this repository knows the remote
+/// to have. Without the refs of another remote whose name nests under this
+/// one's (`team` and `team/fork`).
+pub(crate) fn tracking_tips(repo: &Path, remote: &str) -> Result<Vec<String>, ScanFailure> {
+    let names =
+        git(repo, &["remote"]).map_err(|_| ScanFailure("git could not list the remotes".into()))?;
+    let nested: Vec<String> = String::from_utf8_lossy(&names)
+        .lines()
+        .map(str::trim)
+        .filter(|other| other.starts_with(&format!("{remote}/")))
+        .map(|other| format!("refs/remotes/{other}/"))
+        .collect();
+    let tracking = format!("refs/remotes/{remote}/");
+    let out = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            &tracking,
+        ],
+    )
+    .map_err(|_| ScanFailure("git could not list what the remote already has".into()))?;
+    let mut tips = Vec::new();
+    for line in out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let line = String::from_utf8_lossy(line);
+        let Some((name, oid)) = line.split_once('\0') else {
+            return Err(ScanFailure(
+                "git listed the remote's refs in an unexpected form".into(),
+            ));
+        };
+        if !nested
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_str()))
+        {
+            tips.push(oid.to_string());
+        }
+    }
+    Ok(tips)
+}
+
 /// Resolve what a push of `refs` to `remote` (or the remote git would push
 /// to) sends. See the module documentation for the rules.
 pub fn resolve_push(
@@ -320,6 +367,12 @@ pub fn resolve_push(
         PushRefs::Tag(tag) => {
             let pattern = format!("refs/tags/{tag}");
             ref_commits(repo, &[&pattern], &mut include, &mut non_commits, &mut tags)?;
+        }
+        PushRefs::Notes { commit, .. } => {
+            named_commit(repo, commit, &mut include, &mut non_commits, &mut tags)?;
+            if include.is_empty() {
+                return Err(ScanFailure("git has no such commit of notes".into()));
+            }
         }
         PushRefs::Branch(Some(branch)) => {
             named_commit(repo, branch, &mut include, &mut non_commits, &mut tags)?;
@@ -366,40 +419,13 @@ pub fn resolve_push(
     }
     // A push of refs that do not exist sends nothing; git says so itself.
 
-    // The remote's tracking refs, without those of another remote whose name
-    // nests under this one's (`team` and `team/fork`).
-    let names =
-        git(repo, &["remote"]).map_err(|_| ScanFailure("git could not list the remotes".into()))?;
-    let nested: Vec<String> = String::from_utf8_lossy(&names)
-        .lines()
-        .map(str::trim)
-        .filter(|other| other.starts_with(&format!("{remote}/")))
-        .map(|other| format!("refs/remotes/{other}/"))
-        .collect();
-    let tracking = format!("refs/remotes/{remote}/");
-    let out = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            &tracking,
-        ],
-    )
-    .map_err(|_| ScanFailure("git could not list what the remote already has".into()))?;
-    let mut exclude = Vec::new();
-    for line in out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let line = String::from_utf8_lossy(line);
-        let Some((name, oid)) = line.split_once('\0') else {
-            return Err(ScanFailure(
-                "git listed the remote's refs in an unexpected form".into(),
-            ));
-        };
-        if !nested
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
-        {
-            exclude.push(oid.to_string());
-        }
+    let mut exclude = tracking_tips(repo, &remote)?;
+    if let PushRefs::Notes {
+        remote_has: Some(has),
+        ..
+    } = refs
+    {
+        exclude.push(has.to_string());
     }
     Ok(PushRange {
         remote,

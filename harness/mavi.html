@@ -1,5 +1,5 @@
 <!doctype html>
-<html class="dark"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Mavi verification</title>
+<html class="dark"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Manvi verification</title>
 <script>
   try {
     const isLight = new URLSearchParams(location.search).get("theme") === "light";
@@ -18,6 +18,7 @@
   import { mount } from "svelte";
   import MaviView from "../src/lib/components/mavi/MaviView.svelte";
   import PromptModal from "../src/lib/components/PromptModal.svelte";
+  import ScreenReaderAnnouncer from "../src/lib/components/ScreenReaderAnnouncer.svelte";
   import { mainLines, doneLines, summary, MAIN_SESSION, DONE_SESSION, SNAPSHOT_PATCH, ROOT, delegationList, childWaitingLines, deliveredResultsLine } from "./maviFixture.ts";
   import historyText from "../src/lib/mavi/__fixtures__/history-allow-edit.jsonl?raw";
 
@@ -335,6 +336,13 @@
           warnings: [],
         };
       }
+      // The real command never answers null. Conversation index off, as by default.
+      case "cmd_tool_config_get":
+        return {
+          config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: true }, mavi_conversation_index: false },
+          path: "/fixture/tools.json",
+          stale: [],
+        };
       case "cmd_agent_defaults":
         return agentDefaultsView();
       case "cmd_agent_defaults_save":
@@ -349,12 +357,19 @@
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":
         return { kind: "ok", message: "Ready.", root: "/home/me/ingest", millis: 182 };
+      case "cmd_mavi_list_remote_files":
+        return { files: ["src/main.rs", "README.md"], truncated: false };
+      case "cmd_mavi_read_remote_file":
+        return { content: "// remote preview\n", truncated: false, binary: false, bytes: 18 };
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
         return { patch: SNAPSHOT_PATCH, truncated: false };
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
         return null;
+      case "cmd_mavi_revoke_rule":
+      case "cmd_mavi_clear_rules":
+        return [];
       case "cmd_mavi_set_mode": {
         const id = args?.id;
         const mode = typeof args?.mode === "string" ? args.mode.trim() : "";
@@ -427,7 +442,7 @@
           "src/lib/components/mavi/MaviTimeline.svelte",
           "README.md",
           "package.json",
-          "docs/MAVI.md",
+          "docs/MANVI_CHAT.md",
         ];
       case "cmd_agent_models": {
         if (args?.launcher === "codex") throw new Error("codex has no model list Waylode can read.");
@@ -482,6 +497,7 @@
   mount(MaviView, { target: document.getElementById("app") });
   // The app shell mounts this once; without it a question such as Remove's is never shown.
   mount(PromptModal, { target: document.body });
+  mount(ScreenReaderAnnouncer, { target: document.body });
   if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
     await maviStore.init();

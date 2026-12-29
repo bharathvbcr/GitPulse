@@ -402,6 +402,56 @@ fn worker_writes_initial_snapshot_debounced_updates_and_removes_on_exit() {
     assert!(!path.exists(), "clean worker shutdown removes snapshot");
 }
 
+struct NoSnapshotHost;
+
+impl Host for NoSnapshotHost {
+    fn submit(&self, _: &str, _: &str, _: &str, _: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn attended(&self, _key: &str) -> bool {
+        false
+    }
+}
+
+/// Every pass writes `standing`, so a list emptied here that stays empty means
+/// the worker is waiting for the next notice.
+#[test]
+fn a_worker_with_nowhere_to_save_its_state_rests_after_a_notice() {
+    let (tx, rx) = mpsc::channel();
+    let standing = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&standing);
+    let handle = std::thread::spawn(move || {
+        run(
+            rx,
+            Arc::new(LowGate::default()),
+            Arc::new(NoSnapshotHost),
+            Arc::new(Counters::default()),
+            Arc::new(Mutex::new(None)),
+            standing,
+        );
+    });
+    tx.send(hook_notice(
+        "term-asks",
+        Some("permission_prompt"),
+        Some("sid-asks"),
+        None,
+    ))
+    .unwrap();
+    let asked = crate::test_support::wait_until(Duration::from_secs(5), || {
+        !seen.lock().unwrap().is_empty()
+    });
+    // The banner and its announcement still wake it a few times first.
+    let rests = crate::test_support::wait_until(Duration::from_secs(20), || {
+        seen.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_millis(300));
+        seen.lock().unwrap().is_empty()
+    });
+    drop(tx);
+    handle.join().unwrap();
+    assert!(asked, "the notice must be standing, or nothing was tested");
+    assert!(rests, "the worker kept running with nothing to do");
+}
+
 #[test]
 fn hub_session_state_projects_subagents_and_fully_idle_with_backward_compatible_serde() {
     // Legacy JSON without `active_subagents` / `fully_idle` still deserializes cleanly.

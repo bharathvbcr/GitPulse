@@ -81,7 +81,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "profiles",
     label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
+    summary: "Switch workspace presets, sync settings through a folder, or export and import them.",
   },
   {
     id: "graph",

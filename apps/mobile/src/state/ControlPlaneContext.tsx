@@ -21,6 +21,8 @@ import {
 import {
   ControlPlaneClient,
   type ControlPlaneState,
+  type MaviFileDiffResult,
+  type MaviStartParams,
 } from "../client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
@@ -29,7 +31,10 @@ import {
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
+  type MaviThreadSummary,
+  type MaviWireEntry,
   type SessionSnapshot,
+  type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -62,6 +67,10 @@ const UNCONFIGURED_STATE: ControlPlaneState = {
   pairedDevices: [],
   banners: [],
   undeliveredDecisions: [],
+  maviChatEnabled: false,
+  maviThreads: [],
+  maviTranscripts: {},
+  maviCursors: {},
 };
 
 const UNCONFIGURED_ERROR =
@@ -107,9 +116,62 @@ export interface ControlPlaneContextValue {
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
+  readonly listMaviThreads: () => Promise<MaviThreadSummary[]>;
+  readonly startMaviThread: (params: MaviStartParams) => Promise<MaviThreadSummary>;
+  readonly replayMaviEvents: (threadId: string, afterSeq?: number) => Promise<MaviWireEntry[]>;
+  readonly sendMaviTurn: (
+    threadId: string,
+    text: string,
+  ) => Promise<{ ok: boolean; seq?: number; error?: string }>;
+  readonly interruptMaviTurn: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
+  readonly answerMaviPermission: (
+    threadId: string,
+    permissionRequestId: string,
+    signedDecision: SignedApprovalDecision,
+    message?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  readonly fetchMaviFileDiff: (threadId: string, path: string) => Promise<MaviFileDiffResult>;
 }
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
+
+type MaviActions = Pick<
+  ControlPlaneContextValue,
+  | "listMaviThreads"
+  | "startMaviThread"
+  | "replayMaviEvents"
+  | "sendMaviTurn"
+  | "interruptMaviTurn"
+  | "answerMaviPermission"
+  | "fetchMaviFileDiff"
+>;
+
+function maviActions(client: ControlPlaneClient | null): MaviActions {
+  return {
+    listMaviThreads: () =>
+      client ? client.listMaviThreads() : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    startMaviThread: (params) =>
+      client ? client.startMaviThread(params) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    replayMaviEvents: (threadId, afterSeq) =>
+      client
+        ? client.replayMaviEvents(threadId, afterSeq)
+        : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    sendMaviTurn: (threadId, text) =>
+      client ? client.sendMaviTurn(threadId, text) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    interruptMaviTurn: (threadId) =>
+      client
+        ? client.interruptMaviTurn(threadId)
+        : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    answerMaviPermission: (threadId, permissionRequestId, signedDecision, message) =>
+      client
+        ? client.answerMaviPermission(threadId, permissionRequestId, signedDecision, message)
+        : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+    fetchMaviFileDiff: (threadId, path) =>
+      client
+        ? client.fetchMaviFileDiff(threadId, path)
+        : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+  };
+}
 
 export function ControlPlaneProvider({
   relayWsBaseUrl,
@@ -295,6 +357,10 @@ export function ControlPlaneProvider({
     };
   }, [denials]);
 
+  // Kept apart from `state`: screens call these from effects, and an answer
+  // changes the state, so functions renewed with it would ask again forever.
+  const mavi = useMemo(() => maviActions(client), [client]);
+
   const value = useMemo<ControlPlaneContextValue>(
     () => ({
       state,
@@ -381,8 +447,9 @@ export function ControlPlaneProvider({
       resyncNow: () => {
         client?.requestInboxSnapshot();
       },
+      ...mavi,
     }),
-    [state, deviceKeys, configuredRelayUrl, configureRelayUrl, client],
+    [state, deviceKeys, configuredRelayUrl, configureRelayUrl, client, mavi],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

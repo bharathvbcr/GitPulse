@@ -16,9 +16,11 @@
 //! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
-    EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, expand_protected_home_paths, protected_record_dirs,
+    resolve_git_toplevel, EgressMode, EgressPolicy, IsolationPolicy, IsolationPosture,
+    IsolationSpawnSpec, SandboxOwner,
 };
+use crate::isolation::repo_env;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -100,6 +102,7 @@ fn collect_deny_write(
     let included = crate::isolation::git_guard::named_by_settings(repo_root, &writable)?;
     let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
         .into_iter()
+        .chain(protected_record_dirs(Some(repo_root), git_common_dir))
         .chain(included.files)
         .chain(included.hooks)
         .map(|p| p.to_string_lossy().into_owned())
@@ -266,11 +269,42 @@ fn windows_rule_path(path: &str) -> Result<String, String> {
     }
 }
 
+/// `dir` as the start of a Claude Code rule's path: `Read(/x)` meant from `dir`
+/// is `Read(<this>/x)`.
+///
+/// An `Err` says why no rule can name the folder. A character that is part of
+/// the pattern syntax would make the rule name something else.
+pub(crate) fn claude_rule_folder(dir: &Path) -> Result<String, String> {
+    let unusable = |why: &str| format!("the folder {} {why}", dir.display());
+    let text = dir
+        .to_str()
+        .ok_or_else(|| unusable("has a name that is not Unicode text"))?;
+    let path = claude_rule_path(text)?;
+    if text.trim() != text
+        || path.contains(['*', '?', '[', '\\'])
+        || path.contains(char::is_control)
+    {
+        return Err(unusable(
+            "has a character in its name that means something else in a Claude Code rule",
+        ));
+    }
+    let pattern = claude_permission_path_pattern(&path);
+    // The root itself: the rule's own `/` makes the second one.
+    Ok(if pattern.is_empty() {
+        "/".to_owned()
+    } else {
+        pattern
+    })
+}
+
 /// Whether a deny rule also names `norm` itself (a file), not only what is
 /// under it. `norm` is the rule's spelling; `native` is the path as the host
 /// spells it, the one a filesystem check can open.
 fn looks_like_file_path(norm: &str, native: &str) -> bool {
-    norm.ends_with("/config")
+    norm.rsplit('/')
+        .next()
+        .is_some_and(repo_env::is_protected_dotenv_name)
+        || norm.ends_with("/config")
         || norm.ends_with("/.git")
         || norm.ends_with("/commondir")
         || norm.ends_with("/config.worktree")
@@ -491,6 +525,11 @@ pub fn resolve_contained_strategy(
     let repo_root = effective_root.as_path();
     let repo_str = repo_root.to_string_lossy().into_owned();
     let common_str = git_common_dir.map(|p| p.to_string_lossy().into_owned());
+    let env_gap = if repo_env::applies(policy, git_common_dir) {
+        repo_env::NOT_HIDDEN_BY_PROVIDER
+    } else {
+        ""
+    };
 
     match norm.as_str() {
         "codex" => {
@@ -499,10 +538,9 @@ pub fn resolve_contained_strategy(
             } else {
                 vec!["--sandbox".into(), "workspace-write".into()]
             };
-            let degraded = Some(
-                "codex --sandbox enforces workspace-write containment only; custom deny_read and egress domain allowlists are not enforced by codex"
-                    .to_owned(),
-            );
+            let degraded = Some(format!(
+                "codex --sandbox enforces workspace-write containment only; custom deny_read and egress domain allowlists are not enforced by codex{env_gap}"
+            ));
             Ok(ContainedStrategy {
                 owner: SandboxOwner::ProviderCodex,
                 extra_args,
@@ -535,6 +573,7 @@ pub fn resolve_contained_strategy(
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
                     signing_broker_endpoint: None,
+                    scrub_agent_credentials: policy.scrub_agent_credentials,
                 },
             })
         }
@@ -544,10 +583,9 @@ pub fn resolve_contained_strategy(
             } else {
                 vec!["--sandbox".into()]
             };
-            let degraded = Some(
-                "agy --sandbox enforces terminal restrictions only; filesystem deny_read/deny_write and egress domain allowlists are not enforced by agy"
-                    .to_owned(),
-            );
+            let degraded = Some(format!(
+                "agy --sandbox enforces terminal restrictions only; filesystem deny_read/deny_write and egress domain allowlists are not enforced by agy{env_gap}"
+            ));
             Ok(ContainedStrategy {
                 owner: SandboxOwner::ProviderAgy,
                 extra_args,
@@ -580,10 +618,13 @@ pub fn resolve_contained_strategy(
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
                     signing_broker_endpoint: None,
+                    scrub_agent_credentials: policy.scrub_agent_credentials,
                 },
             })
         }
         name if is_claude_provider(name, cfg!(windows)) => {
+            let (hidden, env_note) = repo_env::with_hidden_env(policy, repo_root, git_common_dir);
+            let policy = hidden.as_ref();
             let deny_read = collect_deny_read(policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
@@ -603,7 +644,7 @@ pub fn resolve_contained_strategy(
                 claude_sandbox_value: Some(sandbox_value),
                 claude_permissions_value: Some(permissions_value),
                 needs_os_sandbox: false,
-                degraded_reason: None,
+                degraded_reason: env_note.clone(),
                 spawn_spec: IsolationSpawnSpec {
                     posture: IsolationPosture::Contained,
                     owner: SandboxOwner::ProviderClaude,
@@ -621,15 +662,18 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     egress_proxy_bridge_socket: None,
-                    degraded_reason: None,
+                    degraded_reason: env_note,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
                     signing_broker_endpoint: None,
+                    scrub_agent_credentials: policy.scrub_agent_credentials,
                 },
             })
         }
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
+            let (hidden, env_note) = repo_env::with_hidden_env(policy, repo_root, git_common_dir);
+            let policy = hidden.as_ref();
             let deny_read = collect_deny_read(policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
@@ -641,7 +685,7 @@ pub fn resolve_contained_strategy(
                 claude_sandbox_value: None,
                 claude_permissions_value: None,
                 needs_os_sandbox: true,
-                degraded_reason: None,
+                degraded_reason: env_note.clone(),
                 spawn_spec: IsolationSpawnSpec {
                     posture: IsolationPosture::Contained,
                     owner: os_owner,
@@ -659,10 +703,11 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     egress_proxy_bridge_socket: None,
-                    degraded_reason: None,
+                    degraded_reason: env_note,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
                     signing_broker_endpoint: None,
+                    scrub_agent_credentials: policy.scrub_agent_credentials,
                 },
             })
         }
@@ -1252,6 +1297,70 @@ mod tests {
             assert_eq!(claude_rule_path(path).unwrap(), path);
         }
         assert_eq!(claude_rule_path("  /tmp/x  ").unwrap(), "/tmp/x");
+    }
+
+    /// `.env` files reach every rule list only when the switch is on, and a
+    /// provider that cannot hide them says so.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn dotenv_files_are_hidden_only_when_asked_and_the_gap_is_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("api/.env.local"), "A=1\n").unwrap();
+        let common = repo.join(".git");
+        let resolve = |provider: &str, policy: &IsolationPolicy| {
+            resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                &repo,
+                Some(&common),
+                policy,
+                Some(tmp.path()),
+            )
+            .unwrap()
+        };
+        let off = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let on = IsolationPolicy {
+            protect_repo_env: true,
+            scrub_agent_credentials: true,
+            ..off.clone()
+        };
+        let excepted = IsolationPolicy {
+            repo_env_readable: vec![common.to_string_lossy().into_owned()],
+            ..on.clone()
+        };
+        // The first is not there yet, and still has a rule.
+        let files = [repo.join(".env"), repo.join("api/.env.local")];
+        for (policy, hidden) in [(&off, false), (&on, true), (&excepted, false)] {
+            let claude = resolve("claude", policy);
+            let settings: Value =
+                serde_json::from_str(claude.claude_settings_json.as_deref().unwrap()).unwrap();
+            let has = |list: &Value, item: &str| list.as_array().unwrap().iter().any(|v| v == item);
+            let grok = resolve("grok", policy).spawn_spec;
+            for file in &files {
+                let file = file.to_string_lossy().into_owned();
+                let denied = &settings["sandbox"]["filesystem"]["denyRead"];
+                assert_eq!(has(denied, &file), hidden, "{file}");
+                let rules = &settings["permissions"]["deny"];
+                assert_eq!(has(rules, &format!("Read(/{file})")), hidden, "{file}");
+                assert_eq!(grok.deny_read.contains(&file), hidden, "{file}");
+            }
+            for provider in ["codex", "agy"] {
+                let strategy = resolve(provider, policy);
+                let said = strategy.degraded_reason.unwrap();
+                assert_eq!(said.contains(".env"), hidden, "{said}");
+                assert_eq!(
+                    strategy.spawn_spec.scrub_agent_credentials,
+                    policy.scrub_agent_credentials
+                );
+            }
+            assert_eq!(claude.degraded_reason, None);
+        }
     }
 
     #[test]

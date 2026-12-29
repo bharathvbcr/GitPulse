@@ -7,6 +7,7 @@ import {
   LINUX_PREREQ_REMEDIATION,
   PREREQ_REMEDIATION,
   PUBLIC_DEVCOUNCIL_GIT,
+  RUNG_LABELS,
   WINDOWS_PREREQ_REMEDIATION,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
@@ -244,5 +245,17 @@ describe("prerequisite remediation", () => {
     expect(prereqRemediationFor("linux")).toBe(LINUX_PREREQ_REMEDIATION);
     expect(prereqRemediationFor("unknown")).toBe(PREREQ_REMEDIATION);
     expect(WINDOWS_PREREQ_REMEDIATION.c_compiler?.installHint).toContain("Visual Studio Build Tools");
+  });
+});
+
+describe("install rung labels", () => {
+  it("says what to do when no source folder is set for a local build", () => {
+    const { detail } = RUNG_LABELS.local_checkout;
+    expect(detail).toContain("Source step");
+    expect(detail).toContain("WAYLODE_DEVCOUNCIL_ROOT");
+    expect(detail).toContain("WAYLODE_MANVI_ROOT");
+    expect(detail).toContain("Waylode itself has to see the variable");
+    expect(detail).toContain("Dock");
+    expect(detail).not.toContain("sibling");
   });
 });

@@ -6,9 +6,10 @@
 
 #[cfg(unix)]
 use super::codex_app_server::{
-    refuse_remote_policy_change, reject_remote_policy_overrides, CodexAppServerClient,
-    CodexApprovalPolicy, CodexError, CodexLaunchConfig, CodexSandboxMode,
+    refuse_remote_policy_change, reject_remote_policy_overrides, CodexApprovalPolicy, CodexError,
+    CodexSandboxMode,
 };
+use super::codex_app_server::{CodexAppServerClient, CodexLaunchConfig};
 use super::config::{
     acquire_relay_lock, discover_trusted_repositories, relay_running, RemoteControlConfig, Tier,
     EXIT_CODE_FREE_OR_DISABLED, REMOTE_CONFIG_FILE, REMOTE_CONFIG_SCHEMA_VERSION,
@@ -287,6 +288,19 @@ fn a_codex_app_servers_builds_take_leases() {
     let command = CodexAppServerClient::launch_command(&config);
     let path = crate::test_support::command_path(&command).unwrap();
     assert_eq!(path, [bin, "/own/bin".into()]);
+}
+
+#[test]
+fn a_codex_over_ssh_gets_only_what_ssh_needs() {
+    let mut config = CodexLaunchConfig::default_for_repo("/srv/app");
+    config.env.push(("SECRET".into(), "x".into()));
+    config.confine_ssh_env = true;
+    let command = CodexAppServerClient::launch_command(&config);
+    assert_eq!(command.get_current_dir(), None, "a folder of the host");
+    for (name, value) in command.get_envs() {
+        let kept = crate::runner::ssh::kept_env_names().any(|kept| name == kept);
+        assert!(kept && value.is_some(), "{name:?} reaches ssh");
+    }
 }
 
 #[test]

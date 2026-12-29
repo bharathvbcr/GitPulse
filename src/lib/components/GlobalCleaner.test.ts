@@ -70,6 +70,13 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
     expect(source).toContain("scopesOf(draft)");
     expect(source).toContain("[7, 14, 30, 90]");
   });
+  it("offers wider worktree-cache cleaning as its own box, unavailable while its parent is off, with a shorter idle period only once ticked", () => {
+    const box = source.slice(source.indexOf('ariaLabel="Also clean caches in worktrees with uncommitted work"'));
+    expect(box.slice(0, box.indexOf("/>"))).toContain("checked={scopes.dirty_worktree_caches} disabled={!scopes.worktree_caches}");
+    expect(source).toContain("This doesn't run until you inspect saved roots again.");
+    expect(source).toMatch(/\{#if scopes\.worktree_caches && scopes\.dirty_worktree_caches\}<label>Cache idle period <select aria-label="Worktree cache idle days"/);
+    expect(source).toContain("const CACHE_IDLE_DAY_CHOICES = [1, 2, 3, 7, 14, 30, 90];");
+  });
   it("shows the evidence for each agent scratch candidate, what was left alone, and temp directories it only lists", () => {
     for (const marker of ["candidate-evidence", "kept-items", "leaked-temp", "never removed"]) expect(source).toContain(marker);
     expect(source).toContain("row.evidence");

@@ -63,7 +63,7 @@ export async function openFileInCode(at: CodeLocation): Promise<boolean> {
   return true;
 }
 
-/** Opens a plain folder read-only in the Explorer, on `path` when one is named. */
+/** Opens a plain folder in the Explorer, on `path` when one is named. It needs no repository beside it. */
 export async function openFolderInCode(folder: string, path: string | null, line: number | null = null): Promise<void> {
   const listing = await listFolderFiles(folder);
   repoStore.selectFilePath(null);
@@ -88,7 +88,8 @@ export function openFileInBrowsedFolder(path: string): void {
 }
 
 function land(at: CodeLocation, root: string): void {
-  if (at.keep) requestPin(root, at.path);
+  // With no repository there is no selection to follow: a pin reaches the editor, mounted or not yet.
+  if (at.keep || !get(currentRepoPath)) requestPin(root, at.path);
   if (at.line) requestReveal(at.path, at.line, at.column ?? null);
   repoStore.selectFilePath(at.path);
   showExplorerPage();

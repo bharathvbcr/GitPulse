@@ -87,7 +87,7 @@
     bind:this={triggerEl}
     aria-expanded={open}
     aria-haspopup="dialog"
-    aria-label="Customize Mavi"
+    aria-label="Customize Manvi"
     title="Customize layout and behavior"
     data-testid="mavi-customize-btn"
     onclick={() => {
@@ -108,7 +108,7 @@
       class="mavi-customize-panel fixed gp-menu w-80"
       style:z-index={LAYERS.MENU}
       role="dialog"
-      aria-label="Customize Mavi"
+      aria-label="Customize Manvi"
     >
       <div class="p-2.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2">
@@ -120,7 +120,7 @@
             data-size="sm"
             data-testid="mavi-customize-reset"
             onclick={() => maviPrefs.reset()}
-            title="Restore all Mavi layout and display defaults"
+            title="Restore all Manvi layout and display defaults"
           >
             <RotateCcw size={11} aria-hidden="true" />
             <span>Reset defaults</span>
@@ -263,6 +263,11 @@
               label="Show turn duration & cost"
               checked={maviPrefs.showTurnMeta}
               onchange={(next) => (maviPrefs.showTurnMeta = next)}
+            />
+            <Toggle
+              label="Show MCP server status"
+              checked={maviPrefs.showMcpStatus}
+              onchange={(next) => (maviPrefs.showMcpStatus = next)}
             />
             <Toggle
               label="Summarize work on end"

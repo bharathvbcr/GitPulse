@@ -39,6 +39,7 @@
 
 use super::{held_cards, target_of, verification_base, Backend, Driver, Report, SWEEP_PERIOD};
 use crate::ipc_error::CommandError;
+use crate::workbench::auto_verify::{Permit, StartedBy};
 use crate::workbench::verification_gate as gate;
 use crate::workbench::WorkbenchError;
 use dc_store::Store;
@@ -58,9 +59,15 @@ struct Measured {
 }
 
 impl Backend for Measured {
-    fn start(&self, _params: Value) -> Result<Value, WorkbenchError> {
+    fn start(&self, _params: Value, _by: StartedBy) -> Result<Value, WorkbenchError> {
         self.starts.set(self.starts.get() + 1);
         Ok(json!({"ok": true, "stub": "measure"}))
+    }
+    fn permit(&self) -> Permit {
+        Permit::Send
+    }
+    fn waiting(&self, _: &str) -> Option<&'static str> {
+        None
     }
     fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
         self.heads.set(self.heads.get() + 1);

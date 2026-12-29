@@ -4,7 +4,7 @@
 
 ## 1. Problem Statement & Motivation
 
-Waylode can **hide** a view but cannot **turn one off**. `hiddenViews` removes the header tab and nothing else: the command palette (`src/lib/palette/catalog.ts:185`), the native View menu and its chords (`src-tauri/src/desktop/menu.rs:52-69`), restored sessions and about fifty in-app links still open the view. That is deliberate, because hiding "is about noise, never about capability" (`src/lib/views/viewVisibility.ts:7-10`). It also means that a user who never uses Mavi, the code map or coverage cannot remove them.
+Waylode can **hide** a view but cannot **turn one off**. `hiddenViews` removes the header tab and nothing else: the command palette (`src/lib/palette/catalog.ts:185`), the native View menu and its chords (`src-tauri/src/desktop/menu.rs:52-69`), restored sessions and about fifty in-app links still open the view. That is deliberate, because hiding "is about noise, never about capability" (`src/lib/views/viewVisibility.ts:7-10`). It also means that a user who never uses Manvi, the code map or coverage cannot remove them.
 
 Background work has the same gap:
 
@@ -38,7 +38,7 @@ So that the app only shows what I use.
 - **Scenario 1: Every door closes**
   - **Given** `view:mavi` is disabled
   - **When** I look at the header, the command palette, the native View menu, the shortcut list and the product tour
-  - **Then** Mavi is absent from the header and the shortcut list, is shown disabled with the reason "Turned off in Settings → Features" in the palette, its `tab-mavi` menu item is disabled, and its accelerator does nothing.
+  - **Then** Manvi is absent from the header and the shortcut list, is shown disabled with the reason "Turned off in Settings → Features" in the palette, its `tab-mavi` menu item is disabled, and its accelerator does nothing.
 - **Scenario 2: A link into a disabled view is refused visibly**
   - **Given** `view:history` is disabled
   - **When** an in-app link (terminal file link, "inspect in diff", a tray action) asks for History

@@ -30,17 +30,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::agent_bus::restack_hold;
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
-use crate::engine::git_writer::{repo_mutation_lock, BranchMoves, BranchReplay, OpAsk};
+use crate::engine::git_writer::{
+    is_full_oid, repo_mutation_lock, validate_ref_name, validate_short_ref_name, BranchMoves,
+    BranchReplay, OpAsk, OP_REF_PREFIX,
+};
 use crate::engine::land_queue::PostLandRestackMode;
 use crate::engine::restack_facts;
 use crate::engine::stack_restack::{marks_the_same, stacked_on};
 use crate::engine::GitWriter;
+use crate::fs_entry::{ensure_private_dir, read_bounded_nofollow};
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
+use crate::path_layout::{repo_records_dir, RESTACK_RECORDS};
 use crate::stack::StackedBranchNode;
 
-const RECORDS_DIR: &str = "gitpulse/restacks";
-const RECORD_CAP_BYTES: u64 = 4 * 1024 * 1024;
+/// Under the shared Git directory, where records were before they moved to the state folder.
+/// A contained agent could write there, so nothing in it is acted on.
+const OLD_RECORDS_DIR: &str = "gitpulse/restacks";
+const MAX_RECORD_ID_LEN: usize = 128;
+const RECORD_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// Finished records kept per repository.
 const MAX_RECORDS: usize = 20;
 
@@ -969,12 +977,19 @@ pub(crate) fn undo(
     id: &str,
     checks: &Checks<'_>,
 ) -> Result<RestackRecord, CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut records = store.read_all()?;
-    let at = records
-        .iter()
-        .position(|record| record.id == id)
-        .ok_or("That restack is no longer recorded")?;
+    let Some(at) = records.iter().position(|record| record.id == id) else {
+        if store.old_unfinished().iter().any(|record| record.id == id) {
+            return Err("That restack was recorded in the repository by an earlier version of \
+                        Waylode, where an agent could have changed the record, so Waylode does not \
+                        move branches by it. Compare each branch with the commit listed for it, and \
+                        choose \"Keep as it is\" when you are done."
+                .into());
+        }
+        return Err("That restack is no longer recorded".into());
+    };
     let mut record = records.swap_remove(at);
     if !record.finished && !record.interrupted {
         return Err("That restack is still running".into());
@@ -1255,6 +1270,9 @@ fn require_unpushed(repo: &Path, step: &PostLandRestackStep) -> Result<(), Stopp
 /// Whether the checkout at `path` shows `commit` as far as the two commits `between`
 /// differ. Whatever else is staged there says nothing about which one it is on.
 fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
+    require_full_oid("between.0", between.0)?;
+    require_full_oid("between.1", between.1)?;
     let names = |args: &[&str]| -> Result<HashSet<String>, CommandError> {
         let run = git_captured(Path::new(path), args)?.require_complete("git diff")?;
         if !run.success {
@@ -1278,6 +1296,7 @@ fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, Comman
 
 /// Whether exactly the files of `commit` are staged in the checkout at `path`.
 fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
     let run = git_captured(
         Path::new(path),
         &["diff-index", "--cached", "--quiet", commit, "--"],
@@ -1292,6 +1311,7 @@ fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
 /// Marks an interrupted restack as seen, so it is not reported again. Changes no
 /// branch, and it can still be undone.
 pub(crate) fn acknowledge(repo: &Path, id: &str) -> Result<(), CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut record = records(repo)?
         .into_iter()
@@ -1308,7 +1328,8 @@ pub(crate) fn acknowledge(repo: &Path, id: &str) -> Result<(), CommandError> {
 /// The recorded restacks, newest first. One that a crash cut short says for each
 /// branch whether it was done; nothing is ever continued from here.
 pub(crate) fn records(repo: &Path) -> Result<Vec<RestackRecord>, CommandError> {
-    let mut records = Store::open(repo)?.read_all()?;
+    let store = Store::open(repo)?;
+    let mut records = store.read_all()?;
     for record in records.iter_mut().filter(|record| record.interrupted) {
         for step in &mut record.steps {
             let tip = branch_tip(repo, &step.branch).ok();
@@ -1335,6 +1356,8 @@ pub(crate) fn records(repo: &Path) -> Result<Vec<RestackRecord>, CommandError> {
             }
         }
     }
+    records.extend(store.old_unfinished());
+    records.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(records)
 }
 
@@ -1423,9 +1446,11 @@ impl ByHand {
 /// The undo snapshots that a record still needs: they keep the commits that its undo
 /// goes back to. An error means that this cannot be told, and then none may go.
 pub(crate) fn needed_snapshots(repo: &Path) -> Result<HashSet<String>, CommandError> {
-    let records = Store::open(repo)?.read_all()?;
-    Ok(records
+    let store = Store::open(repo)?;
+    Ok(store
+        .read_all()?
         .into_iter()
+        .chain(store.old_unfinished())
         .filter(|record| !record.undone)
         .filter(|record| !record.finished || record.steps.iter().any(|s| s.new_tip.is_some()))
         .map(|record| record.snapshot_ref)
@@ -1453,21 +1478,75 @@ impl RestackRecord {
     }
 }
 
-/// The records of one repository, a file each, beside its other Waylode state.
+/// A record's id is one file name, so a record is only ever read, written or
+/// removed inside its store.
+pub(crate) fn validate_record_id(id: &str) -> Result<(), CommandError> {
+    if id.is_empty()
+        || id.len() > MAX_RECORD_ID_LEN
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid restack record id".into());
+    }
+    Ok(())
+}
+
+/// Only a full commit id goes to Git from a record.
+fn require_full_oid(field: &str, oid: &str) -> Result<(), CommandError> {
+    if !is_full_oid(oid) {
+        return Err(format!("Invalid {field}: expected a full commit OID").into());
+    }
+    Ok(())
+}
+
+/// Every name and commit of a record, checked before it is written and after it is read.
+fn validate_record(record: &RestackRecord) -> Result<(), CommandError> {
+    validate_record_id(&record.id)?;
+    validate_short_ref_name(&record.target_branch)?;
+    validate_ref_name(&record.snapshot_ref)?;
+    if !record.snapshot_ref.starts_with(OP_REF_PREFIX) {
+        return Err(format!("Invalid snapshot_ref: must start with '{OP_REF_PREFIX}'").into());
+    }
+    for step in &record.steps {
+        validate_short_ref_name(&step.branch)?;
+        validate_short_ref_name(&step.onto)?;
+        require_full_oid("step.fork_point", &step.fork_point)?;
+        require_full_oid("step.old_tip", &step.old_tip)?;
+        if let Some(new_tip) = &step.new_tip {
+            require_full_oid("step.new_tip", new_tip)?;
+        }
+    }
+    for entry in &record.stack_before {
+        validate_short_ref_name(&entry.branch)?;
+        validate_short_ref_name(&entry.parent)?;
+        if let Some(base) = &entry.base {
+            require_full_oid("stack_before.base", base)?;
+        }
+    }
+    Ok(())
+}
+
+/// The records of one repository, a file each, in Waylode's own state folder
+/// (`<state_dir>/restacks/<repository key>/`), which no contained agent can write.
 struct Store {
     dir: PathBuf,
+    /// [`OLD_RECORDS_DIR`] of this repository.
+    old: PathBuf,
 }
 
 impl Store {
     fn open(repo: &Path) -> Result<Self, CommandError> {
+        let common = resolve_git_common_dir(repo)?;
         Ok(Self {
-            dir: resolve_git_common_dir(repo)?.join(RECORDS_DIR),
+            dir: repo_records_dir(RESTACK_RECORDS, &common)?,
+            old: common.join(OLD_RECORDS_DIR),
         })
     }
 
     fn write(&self, record: &RestackRecord) -> Result<(), CommandError> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        validate_record(record)?;
+        ensure_private_dir(&self.dir)?;
         let pid = std::process::id();
         let stamp = crate::workbench::process_birth::stamp(pid);
         let bytes = serde_json::to_vec_pretty(&Stored {
@@ -1494,6 +1573,10 @@ impl Store {
     }
 
     fn remove(&self, id: &str) {
+        if let Err(error) = validate_record_id(id) {
+            log::warn!(target: "restack", "not removing a record: {}", error.message());
+            return;
+        }
         let path = self.dir.join(format!("{id}.json"));
         if let Err(error) = std::fs::remove_file(&path) {
             log::warn!(target: "restack", "cannot remove {}: {error}", path.display());
@@ -1505,18 +1588,52 @@ impl Store {
         self.files()?.iter().map(|path| read_record(path)).collect()
     }
 
+    /// The restacks that a crash cut short in a version that kept its records in the
+    /// repository, newest first, for the person to see and put aside. Anything an agent may
+    /// have written counts for nothing here: no new tip is taken over, so there is nothing
+    /// to undo, and a file that is no valid record is passed over.
+    fn old_unfinished(&self) -> Vec<RestackRecord> {
+        let files = json_files(&self.old).unwrap_or_else(|error| {
+            log::warn!(target: "restack", "{}", error.message());
+            Vec::new()
+        });
+        if files.len() > MAX_RECORDS {
+            log::warn!(
+                target: "restack",
+                "looking at the newest {MAX_RECORDS} of {} records in {}",
+                files.len(),
+                self.old.display()
+            );
+        }
+        files
+            .iter()
+            .take(MAX_RECORDS)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| !self.dir.join(name).exists())
+            })
+            .filter_map(|path| {
+                read_record(path)
+                    .map_err(|error| log::warn!(target: "restack", "{}", error.message()))
+                    .ok()
+            })
+            .filter(|record| record.interrupted)
+            .map(|mut record| {
+                for step in &mut record.steps {
+                    step.new_tip = None;
+                    step.note = Some(format!(
+                        "recorded in the repository, where an agent could have changed it, so it \
+                         cannot be undone here; the record says this branch was at {} before",
+                        &step.old_tip[..12]
+                    ));
+                }
+                record
+            })
+            .collect()
+    }
+
     fn files(&self) -> Result<Vec<PathBuf>, CommandError> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(format!("cannot read {}: {e}", self.dir.display()).into()),
-        };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .collect();
-        files.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(files)
+        json_files(&self.dir)
     }
 
     /// Drops the oldest records past [`MAX_RECORDS`], and with each the reason to keep
@@ -1536,19 +1653,34 @@ impl Store {
     }
 }
 
+/// The records in `dir`, newest first. A folder that is not there has none.
+fn json_files(dir: &Path) -> Result<Vec<PathBuf>, CommandError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display()).into()),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+
 fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {
     let unreadable = |why: String| format!("cannot read {}: {why}", path.display());
-    let size = std::fs::metadata(path)
-        .map_err(|e| unreadable(e.to_string()))?
-        .len();
-    if size > RECORD_CAP_BYTES {
-        return Err(unreadable(format!("it is {size} bytes long")).into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| unreadable(e.to_string()))?;
+    let bytes =
+        read_bounded_nofollow(path, RECORD_CAP_BYTES).map_err(|e| unreadable(e.to_string()))?;
     let mut stored: Stored =
         serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
     stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
     stored.record.stack_before = stored.stack_before;
+    validate_record(&stored.record).map_err(|e| unreadable(e.message().to_string()))?;
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    if stem != Some(stored.record.id.as_str()) {
+        return Err(unreadable("record id does not match filename".to_string()).into());
+    }
     Ok(stored.record)
 }
 

@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The REUSE CLI that ci.yml's reuse-lint job runs. After editing this pin,
+# regenerate reuse.txt from the repository root; its header has the command.
+reuse==6.3.0

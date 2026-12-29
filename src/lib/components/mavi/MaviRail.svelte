@@ -11,7 +11,8 @@
    * Each thread can be renamed in place (the pencil, or a double-click on its
    * title) and removed after a confirmation that says what removal ends.
    */
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Columns2 from "@lucide/svelte/icons/columns-2";
   import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import Plus from "@lucide/svelte/icons/plus";
@@ -28,25 +29,56 @@
   import { DELEGATION_STATUS_LABEL, DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { conversationKeptBy, providerLabel } from "../../mavi/providers";
-  import { railGroups } from "../../mavi/rail";
+  import { groupDiscoveredSessions, railGroups } from "../../mavi/rail";
   import { backendOf, STATUS_LABEL, statusTone, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
+  import type { MaviDiscoveredSession } from "../../mavi/types";
   import { formatAge } from "../../storage/format";
+  import { currentRepoPath } from "../../stores/repoStore";
+  import { getToolConfig } from "../../tools/externalTools";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import MaviMessageSearch from "./MaviMessageSearch.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
 
   let {
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+    onOpenHit,
+  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void; onOpenHit?: (key: string, query: string) => void } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
 
   let query = $state("");
+  let messageSearch: ReturnType<typeof MaviMessageSearch> | undefined = $state();
 
   let groups = $derived(railGroups(maviStore.records, (record) => maviStore.status(record), query));
+
+  // The filter is worth its row with six threads, or with saved sessions to look in.
+  let searchable = $derived(maviStore.records.length >= 6 || maviStore.conversationIndex);
+
+  // Only the setting: no conversation is read before the person opens the list below.
+  onMount(() => {
+    getToolConfig().then(
+      (view) => maviStore.setConversationIndex(view.config?.mavi_conversation_index === true),
+      () => {},
+    );
+  });
+
+  let savedOpen = $derived(!!$currentRepoPath && maviStore.savedFor === $currentRepoPath);
+  let savedGroups = $derived(groupDiscoveredSessions(maviStore.savedSessions, maviStore.records, query));
+
+  function toggleSaved() {
+    if (savedOpen) maviStore.closeSaved();
+    else if ($currentRepoPath) void maviStore.listSaved($currentRepoPath);
+  }
+
+  /** Shows a saved conversation. Its agent starts only with the thread's own Resume. */
+  function openSaved(session: MaviDiscoveredSession) {
+    const key = maviStore.threadForSaved(session);
+    if (key) onOpen(key);
+  }
 
   let renaming = $state<string | null>(null);
   let draftTitle = $state("");
@@ -119,7 +151,7 @@
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
-        `Removes “${record.title}” from Mavi's list` +
+        `Removes “${record.title}” from Manvi's list` +
         (live ? " and ends its agent" : "") +
         ". " +
         (delegated > 0
@@ -151,7 +183,7 @@
 <nav
   bind:this={navEl}
   class="mavi-rail flex flex-col min-h-0 h-full"
-  aria-label="Mavi threads"
+  aria-label="Manvi threads"
   onkeydown={handleRailKeydown}
 >
   <div class="mavi-rail-head flex items-center gap-2">
@@ -163,7 +195,7 @@
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
-  {#if maviStore.records.length >= 6}
+  {#if searchable}
     <div class="mavi-rail-search">
       <div class="relative flex items-center">
         <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
@@ -175,6 +207,11 @@
           data-size="sm"
           placeholder="Filter threads…"
           aria-label="Filter threads"
+          onkeydown={(event) => {
+            if (event.key !== "Enter" || event.isComposing) return;
+            event.preventDefault();
+            void messageSearch?.run();
+          }}
         />
         {#if query.length > 0}
           <span class="mavi-search-clear">
@@ -306,6 +343,63 @@
         {/each}
       </ul>
     {/each}
+    {#if onOpenHit && searchable}
+      <MaviMessageSearch bind:this={messageSearch} {query} {onOpenHit} />
+    {/if}
+    {#if maviStore.conversationIndex && $currentRepoPath}
+      <section class="mavi-discovered-section" data-testid="mavi-discovered-sessions" aria-label="Saved sessions">
+        <button
+          type="button"
+          class="mavi-thread-row rounded-lg flex items-center gap-1.5 w-full text-left text-xs text-textMuted"
+          aria-expanded={savedOpen}
+          title="Claude Code and Codex conversations saved for this repository, those started outside Waylode included"
+          onclick={toggleSaved}
+        >
+          <ChevronRight size={11} class="shrink-0 {savedOpen ? 'rotate-90' : ''}" aria-hidden="true" />
+          Saved sessions
+        </button>
+        {#if savedOpen}
+          <div role="status" class="mavi-saved-note text-meta text-textMuted">
+            {#if maviStore.savedState === "reading"}
+              Reading saved conversations…
+            {:else if maviStore.savedState === "failed"}
+              <span class="text-danger">Couldn't list them: {maviStore.savedError}</span>
+            {:else if savedGroups.length === 0}
+              {maviStore.savedSessions.length === 0 ? "None found." : query.trim() ? "None match the filter." : "All of them are threads already."}
+            {/if}
+            {#if maviStore.savedState === "partial"}
+              Not every conversation was read yet. Open this list again to go on.
+            {/if}
+          </div>
+          {#each savedGroups as group (group.repoRoot ?? "")}
+            <ul>
+              {#each group.sessions as session (session.sourcePath)}
+                <li class="mavi-thread">
+                  <button
+                    type="button"
+                    class="mavi-thread-row rounded-lg flex items-start gap-2 w-full text-left"
+                    data-testid="mavi-discovered-item"
+                    title="Open this conversation. No agent starts until you resume it."
+                    onclick={() => openSaved(session)}
+                  >
+                    <span class="mavi-dot mt-1.5" aria-hidden="true"></span>
+                    <span class="min-w-0 flex-1">
+                      <span class="flex items-center gap-1.5 text-xs text-textPrimary min-w-0">
+                        <span class="truncate min-w-0">{session.title}</span>
+                        <MaviProviderIcon backend={session.backend} size={11} label={providerLabel(session.backend, null, acpLaunchers.profiles)} />
+                      </span>
+                      <span class="block text-micro text-textMuted">
+                        {session.turnCount} {session.turnCount === 1 ? "turn" : "turns"}{session.updatedAtMs ? ` · ${age(session.updatedAtMs)}` : ""}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/each}
+        {/if}
+      </section>
+    {/if}
   </div>
 </nav>
 
@@ -337,6 +431,14 @@
   }
   .mavi-group-label {
     padding: 10px 12px 4px;
+  }
+  .mavi-discovered-section {
+    margin-top: 6px;
+    padding: 6px;
+    border-top: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-saved-note {
+    padding: 2px 10px;
   }
   .mavi-thread {
     position: relative;

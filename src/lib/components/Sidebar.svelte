@@ -973,12 +973,14 @@
                 rowHeight={CHANGE_ROW_HEIGHT}
                 bind:scrollTop={stagedScroll}
                 key={(_, i) => stagedKeys[i]}
+                listRole="list"
+                listLabel="Staged changes"
                 class="h-full"
               >
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                    <div role="listitem" class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
@@ -1003,8 +1005,8 @@
                             e.stopPropagation();
                             void repoStore.unstageFile(f.path);
                           }}
-                          title="Unstage file"
-                          aria-label="Unstage file"
+                          title="Unstage {f.path}"
+                          aria-label="Unstage {f.path}"
                           class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
                         >
                           <Minus size={12} />
@@ -1068,12 +1070,14 @@
                 rowHeight={CHANGE_ROW_HEIGHT}
                 bind:scrollTop={unstagedScroll}
                 key={(_, i) => unstagedKeys[i]}
+                listRole="list"
+                listLabel="Unstaged changes"
                 class="h-full"
               >
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                    <div role="listitem" class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
@@ -1098,8 +1102,8 @@
                             e.stopPropagation();
                             void repoStore.stageFile(f.path);
                           }}
-                          title="Stage file"
-                          aria-label="Stage file"
+                          title="Stage {f.path}"
+                          aria-label="Stage {f.path}"
                           class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-ok shrink-0"
                         >
                           <Plus size={12} />

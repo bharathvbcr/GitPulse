@@ -39,7 +39,7 @@ export function maviQuitRisks(
           ? ` (${queued} queued ${queued === 1 ? "message" : "messages"}, kept as a draft)`
           : "";
       return {
-        label: `Mavi: ${record.title}${note}`,
+        label: `Manvi: ${record.title}${note}`,
         repoPath:
           record.target.kind === "local"
             ? record.target.root

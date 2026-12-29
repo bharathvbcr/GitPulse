@@ -6,7 +6,7 @@ import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
-import { canonicalChordKey, chordToTauriAccelerator, findActionSpec, parseChord, resolveKeymap } from "../keyboard/keymap";
+import { nativeAccelerators } from "../keyboard/nativeAccelerators";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
@@ -749,27 +749,7 @@ export function buildMenuState(
   const agentsInformational = agentState
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
-  const accelerators: Record<string, string> = {};
-  // Only overrides the keymap accepts reach the native menu: a refused chord
-  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  if (globalKeys) {
-    const overrides: Record<string, string> = {};
-    for (const [chord, actionId] of Object.entries(globalKeys)) {
-      const spec = findActionSpec(actionId);
-      if (!spec || !spec.nativeMenuId) continue;
-      const defaultParsed = parseChord(os === "macos" ? spec.defaultMac : spec.defaultOther, os);
-      const boundParsed = parseChord(chord, os);
-      if (!boundParsed) continue;
-      if (!defaultParsed || canonicalChordKey(boundParsed) !== canonicalChordKey(defaultParsed)) {
-        overrides[spec.legacyId ?? spec.id] = chord;
-      }
-    }
-    for (const binding of resolveKeymap(overrides, os)) {
-      if (!binding.nativeMenuId || !binding.overridden) continue;
-      const accel = chordToTauriAccelerator(binding.chord, os);
-      if (accel) accelerators[binding.nativeMenuId] = accel;
-    }
-  }
+  const accelerators = globalKeys ? nativeAccelerators(globalKeys, os, MENU_LIMITS.accelerators) : {};
   return {
     // Every list is capped on the way out. The counts below sit well inside
     // their ceilings today, but the ceilings belong to state.rs, and a payload

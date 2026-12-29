@@ -27,7 +27,7 @@ export function spendSummaryFixture(repoPath: string, periodYm = "2026-12"): Spe
     total_cache_read_tokens: 0,
     total_cache_creation_tokens: 0,
     sessions: [],
-    breakers: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5 },
+    breakers: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5, enforce: false },
     breaker_status: { armed: true, tripped: false, daily_tripped: false, tripped_sessions: [] },
   };
 }

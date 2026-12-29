@@ -371,6 +371,9 @@ impl SolvedGraph {
 
 /// The column the mainline is pinned to for the whole window.
 pub const MAINLINE_COLUMN: u32 = 0;
+/// The column HEAD's own commits are pinned to under a [`LanePolicy`] that names
+/// a HEAD off the mainline.
+pub const HEAD_COLUMN: u32 = 1;
 /// The palette slot the mainline always paints in, so `main` looks the
 /// same in every repository and on every reload.
 pub const MAINLINE_COLOR: u32 = 0;
@@ -399,6 +402,53 @@ pub const MAINLINE_COLOR: u32 = 0;
 pub struct MainlineHint {
     pub branch_tips: Vec<String>,
     pub fallback_tip: Option<String>,
+}
+
+/// Where the graph's branches are placed beside the mainline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneLayout {
+    /// As few columns and crossings as the solver can find, kept across reloads.
+    #[default]
+    Compact,
+    /// HEAD's own commits in [`HEAD_COLUMN`], then local branches, then the
+    /// rest: a [`LanePolicy`].
+    HeadBesideMain,
+}
+
+/// What kind of ref names a branch, best first: the order a [`LanePolicy`]
+/// hands out columns in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RefPriority {
+    Local,
+    Remote,
+    Tag,
+    Other,
+    /// No ref points at the branch: merged history.
+    #[default]
+    Unlabeled,
+}
+
+/// Placement by what a branch is rather than by what draws fewest crossings.
+///
+/// The default (empty) policy is no policy: the solver places branches as it
+/// does without one. A policy pins HEAD's first-parent chain, down to where it
+/// meets the mainline, to [`HEAD_COLUMN`] for the whole window (nothing is
+/// pinned when HEAD is unborn, outside the window or on the mainline), and
+/// gives every other branch the lowest column free for its whole life, taking
+/// them by [`RefPriority`], then newest first. Prior lanes are not consulted,
+/// so a page is laid out the same however it was reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct LanePolicy {
+    pub head_tip: Option<String>,
+    /// The best priority of the refs on each commit.
+    pub tip_priorities: BTreeMap<String, RefPriority>,
+}
+
+impl LanePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.head_tip.is_none() && self.tip_priorities.is_empty()
+    }
 }
 
 /// Prior column and palette color for a commit from a previous solve, used to
@@ -512,6 +562,7 @@ impl LaneHintLookup for FxHashMap<&str, LaneHint> {
 /// column: no repacking layer is needed or wanted.
 pub struct LaneSolver {
     palette_size: u32,
+    policy: LanePolicy,
 }
 
 /// Index of the mainline segment; it is always created first.
@@ -537,9 +588,9 @@ struct Segment {
     /// protrudes into the row below; pad the reservation so a later tip
     /// cannot be drawn under the stub.
     dangling_tail: bool,
-    /// The mainline: its column is reserved for the whole window, so no
-    /// other branch is ever drawn on it — above the mainline's tip, below
-    /// its root, or in any hole between its commits.
+    /// The mainline, or HEAD's chain under a [`LanePolicy`]: its column is
+    /// reserved for the whole window, so no other branch is ever drawn on it —
+    /// above its tip, below its root, or in any hole between its commits.
     pinned: bool,
     /// Segment that spawned this segment from a merge row (if any).
     spawn_from: Option<usize>,
@@ -551,6 +602,10 @@ struct Segment {
     /// Deterministic segment-local seed derived from the segment's first commit
     /// ID, used for stateless non-mainline coloring when the palette saturates.
     color_seed: u64,
+    /// Best ref priority and newest commit time of the segment's own commits.
+    /// Read, and kept up to date, only under a [`LanePolicy`].
+    priority: RefPriority,
+    newest: i64,
     column: u32,
     color: u32,
 }
@@ -568,6 +623,8 @@ impl Segment {
             close_into: None,
             hint: None,
             color_seed: 0,
+            priority: RefPriority::Unlabeled,
+            newest: i64::MIN,
             column: 0,
             color: 0,
         }
@@ -674,6 +731,99 @@ fn mainline_chain(
     first_parent_chain(commits, row_of, tip)
 }
 
+/// Rows of HEAD's first-parent chain above the mainline, tip first: what a
+/// [`LanePolicy`] pins to [`HEAD_COLUMN`]. Empty when HEAD is not named, not in
+/// the window or on the mainline. `on_mainline` answers by row.
+fn head_chain(
+    commits: &[RawCommitNode],
+    row_of: &FxHashMap<&str, usize>,
+    head_tip: Option<&str>,
+    on_mainline: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let Some(&head) = head_tip
+        .filter(|id| !id.is_empty())
+        .and_then(|id| row_of.get(id))
+    else {
+        return Vec::new();
+    };
+    let mut chain = first_parent_chain(commits, row_of, head);
+    if let Some(meets) = chain.iter().position(|&row| on_mainline(row)) {
+        chain.truncate(meets);
+    }
+    chain
+}
+
+/// The ids of HEAD's chain a [`LanePolicy`] pins for `commits`, tip first.
+///
+/// For the same caller as [`mainline_chain_ids`], and for the same reason: a
+/// filter that drops HEAD's tip moves the pin to the first commit it kept.
+pub fn head_chain_ids(
+    commits: &[RawCommitNode],
+    hint: &MainlineHint,
+    head_tip: Option<&str>,
+) -> Vec<String> {
+    if commits.is_empty() || head_tip.is_none() {
+        return Vec::new();
+    }
+    let mut row_of: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(commits.len(), Default::default());
+    for (i, commit) in commits.iter().enumerate() {
+        row_of.entry(commit.id.as_str()).or_insert(i);
+    }
+    let mut on_mainline = vec![false; commits.len()];
+    for row in mainline_chain(commits, &row_of, hint) {
+        on_mainline[row] = true;
+    }
+    head_chain(commits, &row_of, head_tip, |row| on_mainline[row])
+        .into_iter()
+        .map(|row| commits[row].id.clone())
+        .collect()
+}
+
+/// Places every segment for a [`LanePolicy`] and returns the graph's width.
+///
+/// Pinned segments come first and take the first columns, in creation order
+/// (the mainline, then HEAD). The others take the lowest column nothing holds
+/// at any point of their life, best priority first, newest first within one.
+fn place_by_priority(segments: &mut [Segment], window_end: usize) -> u32 {
+    // Per column, the `alloc_from -> alloc_until` spans it holds: disjoint, so
+    // only the last one starting at or above a segment's end can overlap it.
+    let mut columns: Vec<BTreeMap<usize, usize>> = Vec::new();
+    let mut loose: Vec<usize> = Vec::new();
+    for (idx, seg) in segments.iter_mut().enumerate() {
+        if seg.pinned {
+            seg.column = columns.len() as u32;
+            columns.push(BTreeMap::from([(
+                seg.alloc_from,
+                seg.alloc_until(window_end),
+            )]));
+        } else {
+            loose.push(idx);
+        }
+    }
+    loose.sort_unstable_by_key(|&idx| {
+        let seg = &segments[idx];
+        (seg.priority, Reverse(seg.newest), seg.alloc_from, idx)
+    });
+    for idx in loose {
+        let start = segments[idx].alloc_from;
+        let until = segments[idx].alloc_until(window_end);
+        let free = columns.iter().position(|spans| {
+            spans
+                .range(..=until)
+                .next_back()
+                .is_none_or(|(_, &held_until)| held_until < start)
+        });
+        let column = free.unwrap_or_else(|| {
+            columns.push(BTreeMap::new());
+            columns.len() - 1
+        });
+        columns[column].insert(start, until);
+        segments[idx].column = column as u32;
+    }
+    columns.len() as u32
+}
+
 /// The ids of the chain [`LaneSolver::solve_with_mainline`] pins for
 /// `commits` under `hint`, tip first (empty for an empty window).
 ///
@@ -699,7 +849,14 @@ impl LaneSolver {
     pub fn new(palette_size: u32) -> Self {
         Self {
             palette_size: if palette_size > 0 { palette_size } else { 12 },
+            policy: LanePolicy::default(),
         }
+    }
+
+    /// Places branches by `policy`; see [`LanePolicy`].
+    pub fn with_policy(mut self, policy: LanePolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Solves the visual DAG layout for a topologically sorted list of
@@ -842,6 +999,8 @@ impl LaneSolver {
         }
         let window_end = n - 1;
         const NONE_SEG: usize = usize::MAX;
+        let policy = (!self.policy.is_empty()).then_some(&self.policy);
+        let use_prior_lanes = policy.is_none() && !lane_hints.is_empty();
 
         // ---- Pass 0 & Pass 1 (scoped so `row_of` releases its borrow on `commits`).
         let mut segments: Vec<Segment> = Vec::new();
@@ -887,6 +1046,24 @@ impl LaneSolver {
                     pending[row] = MAINLINE_SEGMENT;
                 }
             }
+            if let Some(policy) = policy {
+                // HEAD's own commits are claimed the same way, second, so the
+                // mainline keeps every commit the two share.
+                let chain = head_chain(&commits, &row_of, policy.head_tip.as_deref(), |row| {
+                    pending[row] != NONE_SEG
+                });
+                if let Some(&tip) = chain.first() {
+                    let mut head =
+                        Segment::new(0, tip, tip).with_color_seed(commits[tip].id.as_str());
+                    head.pinned = true;
+                    segments.push(head);
+                    let head_segment = segments.len() - 1;
+                    for &row in &chain {
+                        pending[row] = head_segment;
+                        pending_count += 1;
+                    }
+                }
+            }
 
             // ---- Pass 1: build segments and flat connection specs. ------
             for (i, commit) in commits.iter().enumerate() {
@@ -901,9 +1078,14 @@ impl LaneSolver {
                 };
                 seg_of_row[i] = seg_id;
                 segments[seg_id].last_row = i;
-                if seg_id != MAINLINE_SEGMENT
-                    && segments[seg_id].hint.is_none()
-                    && !lane_hints.is_empty()
+                if let Some(policy) = policy {
+                    let seg = &mut segments[seg_id];
+                    seg.newest = seg.newest.max(commit.timestamp);
+                    if let Some(&priority) = policy.tip_priorities.get(commit.id.as_str()) {
+                        seg.priority = seg.priority.min(priority);
+                    }
+                }
+                if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() && use_prior_lanes
                 {
                     if let Some(prior) = lane_hints.get_hint(commit.id.as_str()) {
                         segments[seg_id].hint = Some(prior);
@@ -915,8 +1097,9 @@ impl LaneSolver {
                 // parent is dead (empty / ghost / malformed), the first unowned
                 // merged-in parent inherits the column instead, so a merge whose
                 // mainline left the window still draws compactly straight down.
-                // The mainline itself never inherits: its rail means "main's own
-                // first-parent history", so it ends with a stub instead.
+                // A pinned segment (the mainline, a pinned HEAD) never inherits: its
+                // rail means "this branch's own first-parent history", so it ends
+                // with a stub instead.
                 let mut continues_below = false;
 
                 for (k, parent_id) in commit.parent_ids.iter().enumerate() {
@@ -971,7 +1154,7 @@ impl LaneSolver {
                             segment: pending[parent_row],
                             target_row: parent_row,
                         });
-                    } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                    } else if !continues_below && !segments[seg_id].pinned {
                         // Dead first parent: this live merged-in parent continues
                         // the segment in place, straight down the same column.
                         pending[parent_row] = seg_id;
@@ -1035,8 +1218,12 @@ impl LaneSolver {
         // only from `free` (expanding `width` only when `free` is empty),
         // preserving optimal interval-graph peak width while minimizing
         // horizontal edge crossings.
+        //
+        // A `LanePolicy` places by priority instead: see `place_by_priority`.
         let mut width: u32 = 1;
-        {
+        if policy.is_some() {
+            width = place_by_priority(&mut segments, window_end);
+        } else {
             let seg_count = segments.len();
             let mut allocated = vec![false; seg_count];
             // Mainline is always pinned to MAINLINE_COLUMN for the whole window.
@@ -1175,113 +1362,14 @@ impl LaneSolver {
             // target was unallocated at birth. Only relocates into existing
             // free columns in `1..width` (preserving optimal peak width) and
             // never moves Phase 2a hinted segments or overlaps `placed_cols`.
-            if !deferred_close.is_empty() {
-                const MAX_REFINEMENT_PASSES: usize = 2;
-                for _pass in 0..MAX_REFINEMENT_PASSES {
-                    let mut moved_any = false;
-                    for &s in &deferred_close {
-                        let cur_col = segments[s].column;
-                        let start = segments[s].alloc_from;
-                        let until = segments[s].alloc_until(window_end);
-
-                        let mut anchors = [(0u32, 0usize); 2];
-                        let mut anchor_len = 0usize;
-                        if let Some(p) = segments[s].spawn_from {
-                            anchors[anchor_len] = (segments[p].column, start);
-                            anchor_len += 1;
-                        }
-                        if let Some(t) = segments[s].close_into {
-                            let close_row =
-                                segments[s].close_target.unwrap_or(segments[s].last_row);
-                            anchors[anchor_len] = (segments[t].column, close_row);
-                            anchor_len += 1;
-                        }
-                        if anchor_len == 0 {
-                            continue;
-                        }
-                        let anchors = &anchors[..anchor_len];
-
-                        let cur_cost = crossing_cost_at_rows(
-                            cur_col,
-                            anchors,
-                            &placed_cols,
-                            &segments,
-                            |s| segments[s].alloc_until(window_end),
-                            |s| segments[s].last_row,
-                        );
-                        if cur_cost == 0 {
-                            continue;
-                        }
-
-                        let mut best: Option<(usize, u32)> = None;
-                        let mut consider = |cand: u32| {
-                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
-                                return;
-                            }
-                            if col_overlaps(
-                                &placed_cols[cand as usize],
-                                &segments,
-                                |s| segments[s].alloc_until(window_end),
-                                start,
-                                until,
-                            ) {
-                                return;
-                            }
-                            let cost = crossing_cost_at_rows(
-                                cand,
-                                anchors,
-                                &placed_cols,
-                                &segments,
-                                |s| segments[s].alloc_until(window_end),
-                                |s| segments[s].last_row,
-                            );
-                            if cost < cur_cost {
-                                match best {
-                                    None => best = Some((cost, cand)),
-                                    Some((best_cost, best_col))
-                                        if cost < best_cost
-                                            || (cost == best_cost && cand < best_col) =>
-                                    {
-                                        best = Some((cost, cand));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        };
-
-                        if width <= 64 {
-                            for cand in 1..width {
-                                consider(cand);
-                            }
-                        } else {
-                            for cand in 1..64.min(width) {
-                                consider(cand);
-                            }
-                            for &(anchor_col, _) in anchors {
-                                let lo = anchor_col.saturating_sub(16).max(1);
-                                let hi = anchor_col.saturating_add(16).min(width - 1);
-                                for cand in lo..=hi {
-                                    consider(cand);
-                                }
-                            }
-                        }
-
-                        if let Some((_, best_col)) = best {
-                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
-                            insert_placed_segment(
-                                &mut placed_cols[best_col as usize],
-                                s,
-                                &segments,
-                            );
-                            segments[s].column = best_col;
-                            moved_any = true;
-                        }
-                    }
-                    if !moved_any {
-                        break;
-                    }
-                }
-            }
+            refine_deferred_close_segments(
+                &deferred_close,
+                width,
+                &mut placed_cols,
+                &mut segments,
+                |_s, seg| seg.alloc_until(window_end),
+                |_s, seg| seg.last_row,
+            );
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
 
@@ -1305,7 +1393,7 @@ impl LaneSolver {
             let mainline_color = MAINLINE_COLOR % self.palette_size;
             let mut hinted_color_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); palette];
             let mut color_reserved = vec![false; segments.len()];
-            if !lane_hints.is_empty() {
+            if use_prior_lanes {
                 for (s, seg) in segments.iter_mut().enumerate().skip(1) {
                     let Some(prior) = seg.hint else {
                         continue;
@@ -1328,9 +1416,15 @@ impl LaneSolver {
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             let mut cursor: usize = MAINLINE_COLOR as usize;
             // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
+            // Allocation order is start order, so this IS the predecessor. A
+            // policy hands out columns in another order, so there the segments
+            // are taken by start, inner column first.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for s in 0..segments.len() {
+            let mut sweep: Vec<usize> = (0..segments.len()).collect();
+            if policy.is_some() {
+                sweep.sort_by_key(|&s| (segments[s].alloc_from, segments[s].column));
+            }
+            for s in sweep {
                 let start = segments[s].alloc_from;
                 let until = segments[s].alloc_until(window_end);
                 while let Some(&Reverse((exp_until, color))) = expiry.peek() {
@@ -1614,6 +1708,11 @@ impl LaneSolver {
         old_mainline_id: Option<&str>,
         frontier: Option<&SolverFrontier>,
     ) -> Option<PrefixSolveResult> {
+        // A policy places by priority over the whole window; a prefix alone
+        // cannot tell where its branches go.
+        if !self.policy.is_empty() {
+            return None;
+        }
         let k = prefix.len();
         let m = cached.len();
         if k == 0 || m == 0 || max_commits == 0 || k >= max_commits {
@@ -2257,113 +2356,14 @@ impl LaneSolver {
                 busy.push(Reverse((until, column)));
             }
 
-            if !deferred_close.is_empty() {
-                const MAX_REFINEMENT_PASSES: usize = 2;
-                for _pass in 0..MAX_REFINEMENT_PASSES {
-                    let mut moved_any = false;
-                    for &s in &deferred_close {
-                        let cur_col = segments[s].column;
-                        let start = segments[s].alloc_from;
-                        let until = effective_until(s, &segments[s]);
-
-                        let mut anchors = [(0u32, 0usize); 2];
-                        let mut anchor_len = 0usize;
-                        if let Some(p) = segments[s].spawn_from {
-                            anchors[anchor_len] = (segments[p].column, start);
-                            anchor_len += 1;
-                        }
-                        if let Some(t) = segments[s].close_into {
-                            let close_row =
-                                segments[s].close_target.unwrap_or(segments[s].last_row);
-                            anchors[anchor_len] = (segments[t].column, close_row);
-                            anchor_len += 1;
-                        }
-                        if anchor_len == 0 {
-                            continue;
-                        }
-                        let anchors = &anchors[..anchor_len];
-
-                        let cur_cost = crossing_cost_at_rows(
-                            cur_col,
-                            anchors,
-                            &placed_cols,
-                            &segments,
-                            |s| effective_until(s, &segments[s]),
-                            |s| effective_visual_end(s, &segments[s]),
-                        );
-                        if cur_cost == 0 {
-                            continue;
-                        }
-
-                        let mut best: Option<(usize, u32)> = None;
-                        let mut consider = |cand: u32| {
-                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
-                                return;
-                            }
-                            if col_overlaps(
-                                &placed_cols[cand as usize],
-                                &segments,
-                                |s| effective_until(s, &segments[s]),
-                                start,
-                                until,
-                            ) {
-                                return;
-                            }
-                            let cost = crossing_cost_at_rows(
-                                cand,
-                                anchors,
-                                &placed_cols,
-                                &segments,
-                                |s| effective_until(s, &segments[s]),
-                                |s| effective_visual_end(s, &segments[s]),
-                            );
-                            if cost < cur_cost {
-                                match best {
-                                    None => best = Some((cost, cand)),
-                                    Some((best_cost, best_col))
-                                        if cost < best_cost
-                                            || (cost == best_cost && cand < best_col) =>
-                                    {
-                                        best = Some((cost, cand));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        };
-
-                        if width <= 64 {
-                            for cand in 1..width {
-                                consider(cand);
-                            }
-                        } else {
-                            for cand in 1..64.min(width) {
-                                consider(cand);
-                            }
-                            for &(anchor_col, _) in anchors {
-                                let lo = anchor_col.saturating_sub(16).max(1);
-                                let hi = anchor_col.saturating_add(16).min(width - 1);
-                                for cand in lo..=hi {
-                                    consider(cand);
-                                }
-                            }
-                        }
-
-                        if let Some((_, best_col)) = best {
-                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
-                            insert_placed_segment(
-                                &mut placed_cols[best_col as usize],
-                                s,
-                                &segments,
-                            );
-                            segments[s].column = best_col;
-                            moved_any = true;
-                        }
-                    }
-                    if !moved_any {
-                        break;
-                    }
-                }
-            }
+            refine_deferred_close_segments(
+                &deferred_close,
+                width,
+                &mut placed_cols,
+                &mut segments,
+                effective_until,
+                effective_visual_end,
+            );
             #[cfg(test)]
             {
                 placed_cols_check = placed_cols;
@@ -2956,6 +2956,7 @@ fn col_active_at(
 /// Counts horizontal crossings for placing a segment on `col` across all
 /// `(anchor_col, check_row)` pairs using exact visual occupancy at each
 /// anchor's own row.
+#[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
 #[inline]
 fn crossing_cost_at_rows(
     col: u32,
@@ -2979,6 +2980,395 @@ fn crossing_cost_at_rows(
         }
     }
     cost
+}
+
+/// Builds a direct prefix-sum array of length `placed_cols.len() + 1` where
+/// `prefix[c + 1] - prefix[c]` is `1` iff column `c` is visually active on
+/// `row`. Used as the bounded-memory fallback when the Fenwick cache cap is
+/// reached and for wide (`width > 128`) `choose_free_column` queries.
+fn build_row_occupancy_prefix(
+    row: usize,
+    placed_cols: &[Vec<usize>],
+    segments: &[Segment],
+    alloc_end: impl Fn(usize) -> usize,
+    visual_end: impl Fn(usize) -> usize,
+) -> Vec<u32> {
+    let mut prefix = Vec::with_capacity(placed_cols.len() + 1);
+    prefix.push(0);
+    let mut acc = 0u32;
+    for col_segs in placed_cols {
+        if col_active_at(col_segs, segments, &alloc_end, &visual_end, row) {
+            acc += 1;
+        }
+        prefix.push(acc);
+    }
+    prefix
+}
+
+/// Mutable 1-indexed Fenwick tree (Binary Indexed Tree) storing exact binary
+/// visual occupancy (`0` or `1`) across columns `0..width` at a single row.
+///
+/// Built in `O(W log N)` from `placed_cols`, queried for range sums in
+/// `O(log W)`, and updated in place in `O(log W)` whenever a segment relocates.
+struct RowOccupancyFenwick {
+    width: usize,
+    tree: Vec<i32>,
+}
+
+impl RowOccupancyFenwick {
+    fn from_placed_cols(
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) -> Self {
+        let width = placed_cols.len();
+        let mut tree = vec![0i32; width + 1];
+        for (c, col_segs) in placed_cols.iter().enumerate() {
+            if col_active_at(col_segs, segments, &alloc_end, &visual_end, row) {
+                tree[c + 1] = 1;
+            }
+        }
+        // Linear-time Fenwick tree construction from leaf occupancy counts.
+        for i in 1..=width {
+            let parent = i + i.isolate_lowest_one();
+            if parent <= width {
+                tree[parent] += tree[i];
+            }
+        }
+        Self { width, tree }
+    }
+
+    #[inline]
+    fn add(&mut self, col: usize, delta: i32) {
+        debug_assert!(col < self.width);
+        let mut i = col + 1;
+        while i <= self.width {
+            self.tree[i] += delta;
+            i += i.isolate_lowest_one();
+        }
+    }
+
+    #[inline]
+    fn prefix_sum(&self, count: usize) -> usize {
+        let mut sum = 0i32;
+        let mut i = count.min(self.width);
+        while i > 0 {
+            sum += self.tree[i];
+            i &= i - 1;
+        }
+        debug_assert!(sum >= 0, "Fenwick occupancy prefix sum underflowed: {sum}");
+        sum as usize
+    }
+
+    /// Returns the number of visually active columns in `start..end`.
+    #[inline]
+    fn range_sum(&self, start: usize, end: usize) -> usize {
+        let end = end.min(self.width);
+        if start >= end {
+            return 0;
+        }
+        self.prefix_sum(end) - self.prefix_sum(start)
+    }
+}
+
+/// Hard cap on cached anchor rows in [`RowOccupancyCache`].
+const MAX_ROW_OCCUPANCY_CACHE_ENTRIES: usize = 1024;
+/// Hard cap on heap memory (bytes) held by [`RowOccupancyCache`] across a
+/// deferred-close refinement pass.
+const MAX_ROW_OCCUPANCY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// On-demand, memory-bounded cache of per-row [`RowOccupancyFenwick`] trees
+/// keyed by row index in a [`BTreeMap`] so segment relocations update only the
+/// cached rows intersecting `[visual_from, visual_end]` in `O(log C + K log W)`.
+struct RowOccupancyCache {
+    width: usize,
+    max_entries: usize,
+    rows: BTreeMap<usize, RowOccupancyFenwick>,
+}
+
+/// Occupancy lookup source for one anchor row during a single segment's
+/// candidate evaluation: either a cached Fenwick tree or a temporary
+/// per-segment prefix sum when the cache cap is reached.
+enum AnchorOccupancy<'a> {
+    Cached(&'a RowOccupancyFenwick),
+    Prefix(Vec<u32>),
+}
+
+impl AnchorOccupancy<'_> {
+    #[inline]
+    fn range_sum(&self, start: usize, end: usize) -> usize {
+        match self {
+            Self::Cached(tree) => tree.range_sum(start, end),
+            Self::Prefix(prefix) => {
+                let end = end.min(prefix.len().saturating_sub(1));
+                if start >= end {
+                    0
+                } else {
+                    (prefix[end] - prefix[start]) as usize
+                }
+            }
+        }
+    }
+}
+
+impl RowOccupancyCache {
+    fn new(width: usize) -> Self {
+        let bytes_per_row = width
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i32>())
+            .max(1);
+        let max_entries =
+            (MAX_ROW_OCCUPANCY_CACHE_BYTES / bytes_per_row).min(MAX_ROW_OCCUPANCY_CACHE_ENTRIES);
+        Self::with_max_entries(width, max_entries)
+    }
+
+    fn with_max_entries(width: usize, max_entries: usize) -> Self {
+        Self {
+            width,
+            max_entries,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Populates `row` in the cache if it is not already present and the cache
+    /// has remaining capacity.
+    fn ensure_row(
+        &mut self,
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) {
+        if self.rows.len() >= self.max_entries || self.rows.contains_key(&row) {
+            return;
+        }
+        let tree = RowOccupancyFenwick::from_placed_cols(
+            row,
+            placed_cols,
+            segments,
+            alloc_end,
+            visual_end,
+        );
+        self.rows.insert(row, tree);
+    }
+
+    /// Resolves occupancy for `row`, borrowing the cached Fenwick tree when
+    /// present or falling back to a direct per-segment prefix sum when the
+    /// cache cap has been reached.
+    fn anchor_occupancy(
+        &self,
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) -> AnchorOccupancy<'_> {
+        if let Some(tree) = self.rows.get(&row) {
+            AnchorOccupancy::Cached(tree)
+        } else {
+            AnchorOccupancy::Prefix(build_row_occupancy_prefix(
+                row,
+                placed_cols,
+                segments,
+                alloc_end,
+                visual_end,
+            ))
+        }
+    }
+
+    /// Updates all cached rows intersecting a relocated segment's visual span
+    /// `[vis_from, vis_end]` in place from `old_col` to `new_col`.
+    fn relocate_segment(&mut self, vis_from: usize, vis_end: usize, old_col: u32, new_col: u32) {
+        if vis_from > vis_end || old_col == new_col || self.rows.is_empty() {
+            return;
+        }
+        let old_col = old_col as usize;
+        let new_col = new_col as usize;
+        debug_assert!(old_col < self.width && new_col < self.width);
+        for tree in self.rows.range_mut(vis_from..=vis_end).map(|(_, t)| t) {
+            tree.add(old_col, -1);
+            tree.add(new_col, 1);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+/// Evaluates horizontal crossings for placing a segment on `col` against
+/// pre-resolved `(anchor_col, AnchorOccupancy)` pairs.
+#[inline]
+fn crossing_cost_with_occupancy(
+    col: u32,
+    anchors: &[Option<(u32, AnchorOccupancy<'_>)>],
+    width: usize,
+) -> usize {
+    let mut cost = 0usize;
+    for anchor in anchors.iter().flatten() {
+        let (anchor_col, occupancy) = anchor;
+        let lo = col.min(*anchor_col) as usize;
+        let hi = (col.max(*anchor_col) as usize).min(width);
+        if lo + 1 < hi {
+            cost += occupancy.range_sum(lo + 1, hi);
+        }
+    }
+    cost
+}
+
+/// Shared bounded, deterministic deferred-close refinement used by both
+/// `solve_sparse_internal` and `try_solve_prefix_at`.
+///
+/// Only relocates segments in `deferred_close` into existing non-overlapping
+/// columns in `1..width` (preserving peak width and leaving Phase 2a hinted
+/// segments untouched), evaluating candidate crossing costs through a shared
+/// [`RowOccupancyCache`] kept synchronized on every relocation.
+fn refine_deferred_close_segments(
+    deferred_close: &[usize],
+    width: u32,
+    placed_cols: &mut [Vec<usize>],
+    segments: &mut [Segment],
+    alloc_end: impl Fn(usize, &Segment) -> usize,
+    visual_end: impl Fn(usize, &Segment) -> usize,
+) {
+    if deferred_close.is_empty() || width <= 2 {
+        return;
+    }
+    const MAX_REFINEMENT_PASSES: usize = 2;
+    let width_usize = width as usize;
+    let mut occupancy_cache = RowOccupancyCache::new(width_usize);
+
+    for _pass in 0..MAX_REFINEMENT_PASSES {
+        let mut moved_any = false;
+        for &s in deferred_close {
+            let cur_col = segments[s].column;
+            let start = segments[s].alloc_from;
+            let until = alloc_end(s, &segments[s]);
+
+            let mut anchors = [(0u32, 0usize); 2];
+            let mut anchor_len = 0usize;
+            if let Some(p) = segments[s].spawn_from {
+                anchors[anchor_len] = (segments[p].column, start);
+                anchor_len += 1;
+            }
+            if let Some(t) = segments[s].close_into {
+                let close_row = segments[s].close_target.unwrap_or(segments[s].last_row);
+                anchors[anchor_len] = (segments[t].column, close_row);
+                anchor_len += 1;
+            }
+            if anchor_len == 0 {
+                continue;
+            }
+            let anchors = &anchors[..anchor_len];
+
+            for &(_, check_row) in anchors {
+                occupancy_cache.ensure_row(
+                    check_row,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+            }
+
+            let mut resolved_anchors: [Option<(u32, AnchorOccupancy<'_>)>; 2] = [None, None];
+            for (slot, &(anchor_col, check_row)) in anchors.iter().enumerate() {
+                let occ = occupancy_cache.anchor_occupancy(
+                    check_row,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+                resolved_anchors[slot] = Some((anchor_col, occ));
+            }
+            let resolved_slice = &resolved_anchors[..anchor_len];
+
+            let cur_cost = crossing_cost_with_occupancy(cur_col, resolved_slice, width_usize);
+            #[cfg(debug_assertions)]
+            {
+                let direct_cost = crossing_cost_at_rows(
+                    cur_col,
+                    anchors,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+                debug_assert_eq!(
+                    cur_cost, direct_cost,
+                    "RowOccupancyCache mismatch vs crossing_cost_at_rows for segment {s} at col {cur_col}"
+                );
+            }
+            if cur_cost == 0 {
+                continue;
+            }
+
+            let mut best: Option<(usize, u32)> = None;
+            let mut consider = |cand: u32| {
+                if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
+                    return;
+                }
+                if col_overlaps(
+                    &placed_cols[cand as usize],
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    start,
+                    until,
+                ) {
+                    return;
+                }
+                let cost = crossing_cost_with_occupancy(cand, resolved_slice, width_usize);
+                if cost < cur_cost {
+                    match best {
+                        None => best = Some((cost, cand)),
+                        Some((best_cost, best_col))
+                            if cost < best_cost || (cost == best_cost && cand < best_col) =>
+                        {
+                            best = Some((cost, cand));
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            if width <= 64 {
+                for cand in 1..width {
+                    consider(cand);
+                }
+            } else {
+                for cand in 1..64.min(width) {
+                    consider(cand);
+                }
+                for &(anchor_col, _) in anchors {
+                    let lo = anchor_col.saturating_sub(16).max(1);
+                    let hi = anchor_col.saturating_add(16).min(width - 1);
+                    for cand in lo..=hi {
+                        consider(cand);
+                    }
+                }
+            }
+
+            drop(resolved_anchors);
+
+            if let Some((_, best_col)) = best {
+                let vis_from = segments[s].visual_from;
+                let vis_end = visual_end(s, &segments[s]);
+                remove_placed_segment(&mut placed_cols[cur_col as usize], s);
+                insert_placed_segment(&mut placed_cols[best_col as usize], s, segments);
+                segments[s].column = best_col;
+                occupancy_cache.relocate_segment(vis_from, vis_end, cur_col, best_col);
+                moved_any = true;
+            }
+        }
+        if !moved_any {
+            break;
+        }
+    }
 }
 
 /// Computes a deterministic 64-bit FNV-1a seed from a segment's first commit ID
@@ -3091,13 +3481,16 @@ fn choose_free_column(
     }
 
     // For typical widths (<= 128), precompute per-anchor active-column prefix
-    // sums on the stack so evaluating every free candidate is O(1).
+    // sums on the stack so evaluating every free candidate is O(1). For wider
+    // graphs (> 128), build heap prefix sums once per anchor so wide candidate
+    // scans never fall back to quadratic per-candidate column rescans.
     let width = placed_cols.len();
-    let use_prefix = width <= 128;
-    let mut prefix = [[0u32; 129]; 2];
-    if use_prefix {
+    let use_stack_prefix = width <= 128;
+    let mut stack_prefix = [[0u32; 129]; 2];
+    let mut heap_prefix: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    if use_stack_prefix {
         for (a_idx, &(_, check_row)) in anchors.iter().enumerate() {
-            let row_prefix = &mut prefix[a_idx];
+            let row_prefix = &mut stack_prefix[a_idx];
             let mut acc = 0u32;
             row_prefix[0] = 0;
             for (c, col_segs) in placed_cols.iter().enumerate() {
@@ -3107,22 +3500,32 @@ fn choose_free_column(
                 row_prefix[c + 1] = acc;
             }
         }
+    } else {
+        for (a_idx, &(_, check_row)) in anchors.iter().enumerate() {
+            heap_prefix[a_idx] = build_row_occupancy_prefix(
+                check_row,
+                placed_cols,
+                segments,
+                &alloc_end,
+                &visual_end,
+            );
+        }
     }
 
     let crossing_cost = |col: u32| -> usize {
-        if use_prefix {
-            let mut cost = 0usize;
-            for (a_idx, &(anchor_col, _)) in anchors.iter().enumerate() {
-                let lo = col.min(anchor_col) as usize;
-                let hi = (col.max(anchor_col) as usize).min(width);
-                if lo + 1 < hi {
-                    cost += (prefix[a_idx][hi] - prefix[a_idx][lo + 1]) as usize;
+        let mut cost = 0usize;
+        for (a_idx, &(anchor_col, _)) in anchors.iter().enumerate() {
+            let lo = col.min(anchor_col) as usize;
+            let hi = (col.max(anchor_col) as usize).min(width);
+            if lo + 1 < hi {
+                if use_stack_prefix {
+                    cost += (stack_prefix[a_idx][hi] - stack_prefix[a_idx][lo + 1]) as usize;
+                } else {
+                    cost += (heap_prefix[a_idx][hi] - heap_prefix[a_idx][lo + 1]) as usize;
                 }
             }
-            cost
-        } else {
-            crossing_cost_at_rows(col, anchors, placed_cols, segments, &alloc_end, &visual_end)
         }
+        cost
     };
 
     let mut best: Option<(usize, u32)> = None;
@@ -4338,5 +4741,180 @@ mod tests {
             boundary_past_last_row_cases >= 50,
             "expected substantial visual_active_at_end coverage, got {boundary_past_last_row_cases}"
         );
+    }
+
+    #[test]
+    fn fenwick_row_occupancy_cache_matches_crossing_cost_at_rows_after_relocations() {
+        // Build a wide (>128) segment layout with overlapping and disjoint spans,
+        // populate cached rows, relocate segments multiple times, and assert that
+        // every queried crossing cost matches `crossing_cost_at_rows` identically.
+        let width: usize = 160;
+        let window_end: usize = 40;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new(); width];
+
+        // Mainline pinned across the whole window on column 0.
+        let mut ml = Segment::new(0, 0, window_end);
+        ml.pinned = true;
+        ml.column = 0;
+        segments.push(ml);
+        placed_cols[0].push(0);
+
+        // Populate every third column with 2 disjoint segments spanning different rows.
+        for col in (1..width).step_by(3) {
+            let s1_idx = segments.len();
+            let mut s1 = Segment::new(2, 3, 18);
+            s1.close_target = Some(20);
+            s1.column = col as u32;
+            segments.push(s1);
+            insert_placed_segment(&mut placed_cols[col], s1_idx, &segments);
+
+            let s2_idx = segments.len();
+            let mut s2 = Segment::new(22, 22, 35);
+            s2.column = col as u32;
+            segments.push(s2);
+            insert_placed_segment(&mut placed_cols[col], s2_idx, &segments);
+        }
+
+        let probe_rows = [0usize, 2, 3, 10, 18, 20, 22, 30, 35, 40];
+        let mut cache = RowOccupancyCache::new(width);
+        for &r in &probe_rows {
+            cache.ensure_row(
+                r,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+        }
+        assert_eq!(cache.len(), probe_rows.len());
+
+        let assert_exact_parity =
+            |cache: &RowOccupancyCache, placed_cols: &[Vec<usize>], segments: &[Segment]| {
+                for &r1 in &probe_rows {
+                    for &r2 in &[3usize, 18, 22, 35] {
+                        let anchors = [(12u32, r1), (145u32, r2)];
+                        let resolved = [
+                            Some((
+                                anchors[0].0,
+                                cache.anchor_occupancy(
+                                    anchors[0].1,
+                                    placed_cols,
+                                    segments,
+                                    |idx| segments[idx].alloc_until(window_end),
+                                    |idx| segments[idx].last_row,
+                                ),
+                            )),
+                            Some((
+                                anchors[1].0,
+                                cache.anchor_occupancy(
+                                    anchors[1].1,
+                                    placed_cols,
+                                    segments,
+                                    |idx| segments[idx].alloc_until(window_end),
+                                    |idx| segments[idx].last_row,
+                                ),
+                            )),
+                        ];
+                        for cand in [0u32, 1, 12, 50, 127, 128, 129, 145, 159] {
+                            let cached_cost = crossing_cost_with_occupancy(cand, &resolved, width);
+                            let direct_cost = crossing_cost_at_rows(
+                                cand,
+                                &anchors,
+                                placed_cols,
+                                segments,
+                                |idx| segments[idx].alloc_until(window_end),
+                                |idx| segments[idx].last_row,
+                            );
+                            assert_eq!(
+                                cached_cost, direct_cost,
+                                "mismatch at cand={cand} anchors={anchors:?}"
+                            );
+                        }
+                    }
+                }
+            };
+
+        assert_exact_parity(&cache, &placed_cols, &segments);
+
+        // Relocate several segments to empty columns and verify exact parity after each move.
+        for move_idx in 0..10usize {
+            let seg_idx = 1 + move_idx * 2;
+            let old_col = segments[seg_idx].column;
+            let new_col = (old_col + 1) % (width as u32);
+            assert!(
+                !col_overlaps(
+                    &placed_cols[new_col as usize],
+                    &segments,
+                    |idx| segments[idx].alloc_until(window_end),
+                    segments[seg_idx].alloc_from,
+                    segments[seg_idx].alloc_until(window_end),
+                ),
+                "target column must be free for test relocation"
+            );
+            let vis_from = segments[seg_idx].visual_from;
+            let vis_end = segments[seg_idx].last_row;
+            remove_placed_segment(&mut placed_cols[old_col as usize], seg_idx);
+            insert_placed_segment(&mut placed_cols[new_col as usize], seg_idx, &segments);
+            segments[seg_idx].column = new_col;
+            cache.relocate_segment(vis_from, vis_end, old_col, new_col);
+            assert_exact_parity(&cache, &placed_cols, &segments);
+        }
+    }
+
+    #[test]
+    fn row_occupancy_cache_bounds_memory_and_falls_back_to_prefix_sums() {
+        let width: usize = 64;
+        let window_end: usize = 30;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new(); width];
+        for (col, col_segs) in placed_cols.iter_mut().enumerate() {
+            let idx = segments.len();
+            let mut seg = Segment::new(0, col % 5, 25);
+            seg.column = col as u32;
+            segments.push(seg);
+            col_segs.push(idx);
+        }
+
+        // Cap at 2 entries: rows beyond the cap must not grow cache len and must
+        // fall back to direct prefix sums with identical crossing costs.
+        let mut capped = RowOccupancyCache::with_max_entries(width, 2);
+        for row in 0..10usize {
+            capped.ensure_row(
+                row,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+            assert!(
+                capped.len() <= 2,
+                "cache exceeded configured cap: {}",
+                capped.len()
+            );
+            let occ = capped.anchor_occupancy(
+                row,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+            let resolved = [Some((50u32, occ))];
+            for cand in [1u32, 10, 32, 63] {
+                let got = crossing_cost_with_occupancy(cand, &resolved, width);
+                let expected = crossing_cost_at_rows(
+                    cand,
+                    &[(50u32, row)],
+                    &placed_cols,
+                    &segments,
+                    |idx| segments[idx].alloc_until(window_end),
+                    |idx| segments[idx].last_row,
+                );
+                assert_eq!(
+                    got, expected,
+                    "cap fallback mismatch at row={row} cand={cand}"
+                );
+            }
+        }
     }
 }

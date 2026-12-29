@@ -128,7 +128,7 @@ export function maviHeadline(rows: readonly MaviAgentRow[]): string {
   if (rows.length === 0) return "";
   const live = rows.filter((r) => r.live).length;
   const waiting = rows.filter((r) => r.status === "needs_you").length;
-  const parts = [`${rows.length} Mavi ${rows.length === 1 ? "thread" : "threads"}`];
+  const parts = [`${rows.length} Manvi ${rows.length === 1 ? "thread" : "threads"}`];
   if (live > 0) parts.push(`${live} running`);
   if (waiting > 0) parts.push(`${waiting} waiting for you`);
   return parts.join(", ");
