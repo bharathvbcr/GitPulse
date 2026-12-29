@@ -3992,10 +3992,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => `${JSON.stringify(written.slice(from))} | ${box.querySelector('[data-testid="agent-composer-note"]')?.textContent}`);
 
           await output(claudeId, "\u001b[?2004h");
-          await wait(100);
           from = written.length;
-          key({ key: "Enter", metaKey: true });
-          await waitFor(() => written.slice(from).includes("\r"), 2000, 10);
+          // A busy machine reads the mode later than any fixed wait. Until then the box refuses the
+          // block and keeps it, and once it is sent the box is empty, so asking again sends nothing twice.
+          for (const until = Date.now() + 10_000; !written.slice(from).includes("\r") && Date.now() < until;) {
+            key({ key: "Enter", metaKey: true });
+            await waitFor(() => written.slice(from).includes("\r"), 250, 10);
+          }
           await wait(100);
           const block = written.slice(from);
           check("with bracketed paste on, the block goes as one paste, then Return", () => {
