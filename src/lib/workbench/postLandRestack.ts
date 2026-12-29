@@ -3,6 +3,7 @@
 
 /** What became of the branches stacked on one that landed. */
 
+import type { AutoResolvedFile } from "../branches/types";
 import type { PostLandRestackMode } from "../tools/externalTools";
 
 export type RestackStatus =
@@ -24,6 +25,8 @@ export interface PostLandRestackStep {
   new_tip: string | null;
   status: RestackStatus;
   note: string | null;
+  /** The files on `new_tip` that a rule settled. `note` names them as well. */
+  settled?: AutoResolvedFile[];
 }
 
 /** One restack, kept so it can be undone. */

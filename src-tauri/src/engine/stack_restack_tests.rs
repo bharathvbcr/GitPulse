@@ -1444,3 +1444,53 @@ fn a_conflict_no_rule_settles_moves_no_branch_of_the_stack() {
     assert!(said.contains("src.rs"), "{said}");
     assert_eq!((repo.tip("feat/x"), repo.tip("feat/y")), before);
 }
+
+/// What the rules settled is said as well when something fails after the branches have
+/// moved, by a crash or because the checkout cannot follow and they cannot go back.
+#[cfg(unix)]
+#[test]
+fn branches_left_on_settled_files_still_name_them() {
+    use super::super::post_land_restack::{records, tests::wrapped_git};
+    let named = "src.rs (added imports)";
+    let (repo, base) = conflicting(false);
+    let shown = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    crate::engine::git_writer::CRASH_AFTER_REFS.set(true);
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply(repo.arg(), repo.path(), &shown, &BY_RULE)
+    }));
+    assert!(crash.is_err());
+    let found = records(repo.path()).unwrap().remove(0);
+    let notes: Vec<&str> = found
+        .steps
+        .iter()
+        .map(|step| step.note.as_deref().unwrap())
+        .collect();
+    assert!(notes.iter().all(|note| note.contains("may still show")));
+    assert!(notes[0].contains(named), "{notes:?}");
+    assert!(!notes[1].contains(named), "{notes:?}");
+
+    let (repo, base) = conflicting(false);
+    repo.worktree("feat/y");
+    let shown = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let (_dir, path) = wrapped_git(
+        r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+    );
+    let told = crate::engine::git_cli::with_test_git_path(&path, || {
+        apply(repo.arg(), repo.path(), &shown, &BY_RULE).unwrap_err()
+    });
+    let told = told.message();
+    assert!(told.contains("all the same: feat/x, feat/y."), "{told}");
+    assert!(
+        told.contains("'feat/x': ") && told.contains(named),
+        "{told}"
+    );
+    let found = records(repo.path()).unwrap().remove(0);
+    let note = found.steps[0].note.as_deref().unwrap();
+    assert!(
+        note.contains(named) && note.contains("rollback was incomplete"),
+        "{note}"
+    );
+}
