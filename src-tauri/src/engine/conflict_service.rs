@@ -59,6 +59,11 @@ const AUTO_RESOLVE_TIME: Duration = Duration::from_secs(60);
 /// Most conflicted files of a checkout that are looked at in one call.
 pub(crate) const MAX_CHECKOUT_CONFLICTS: usize = 512;
 const MAX_CHECKOUT_BYTES: usize = 128 * 1024 * 1024;
+/// How a command line and an MCP tool are judged when they settle conflicts in a
+/// checkout: as the agent's own commands. Neither is on the owner's list of tools
+/// whose commands are marked, and Manvi lets nobody unmarked write past `git add`.
+pub(crate) const CHECKOUT_ROUTE: HostRoute =
+    HostRoute::PersonsOwn("Settle the conflicts in the Waylode app instead.");
 /// Files named in a note. The structured list has all of them.
 const NAMED_IN_NOTE: usize = 10;
 

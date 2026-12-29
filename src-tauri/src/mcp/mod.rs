@@ -6107,7 +6107,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_resolve_conflicts",
             "Preview or apply deterministic Tier 1 / Tier 2 conflict resolution",
-            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating. A file edited since the merge, a binary, deleted or submodule conflict, and a file with a merge driver of its own are left alone, each with its reason.",
+            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating. A file edited since the merge, a binary, deleted or submodule conflict, and a file with a merge driver of its own are left alone, each with its reason. Where Manvi is installed it refuses apply mode, and the person settles the file in the app.",
             ResolveConflictsArgs::properties(),
             &ResolveConflictsArgs::required(),
             json!({
@@ -11260,12 +11260,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
     use crate::engine::conflict_service::{
         auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
+        CHECKOUT_ROUTE,
     };
 
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let apply = a.apply.unwrap_or(false);
-    let route = HostRoute::tool(McpTool::ResolveConflicts, false);
     let req = AutoResolveAllRequest {
         apply,
         expected_revisions: a
@@ -11283,7 +11283,7 @@ fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
         &req,
         a.file_path.as_deref(),
         |file, op| crate::harness::guard_file(&a.repo_path, file, op),
-        |argv| route.guard(&a.repo_path, argv),
+        |argv| CHECKOUT_ROUTE.guard(&a.repo_path, argv),
     )
     .map_err(CommandError::into_message)?;
 
@@ -12938,6 +12938,7 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
+                            | "waylode_resolve_conflicts"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -13051,6 +13052,45 @@ mod tests {
         }
     }
 
+    /// Holds the arguments under `properties` to a bound, those of an object in it
+    /// included.
+    fn assert_bounded(name: &str, properties: &serde_json::Map<String, Value>) {
+        for (argument, schema) in properties {
+            match schema["type"].as_str() {
+                // An unbounded integer argument is how `limit: 4294967295`
+                // becomes a single unbounded read.
+                Some("integer" | "number") => {
+                    assert!(
+                        schema["minimum"].is_number() && schema["maximum"].is_number(),
+                        "{name}.{argument} is numeric with no bounds"
+                    );
+                }
+                Some("string") => {
+                    assert!(
+                        schema["maxLength"].is_number(),
+                        "{name}.{argument} is a string with no maxLength"
+                    );
+                }
+                Some("array") => {
+                    assert!(
+                        schema["maxItems"].is_number(),
+                        "{name}.{argument} is an array with no maxItems"
+                    );
+                }
+                Some("object") => {
+                    assert_eq!(
+                        schema["additionalProperties"], false,
+                        "{name}.{argument} takes any property"
+                    );
+                    let inner = schema["properties"].as_object().unwrap();
+                    assert_bounded(&format!("{name}.{argument}"), inner);
+                }
+                Some("boolean") => {}
+                other => panic!("{name}.{argument} has unexpected type {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn every_tool_declares_an_output_schema_and_bounds_every_numeric_argument() {
         for tool in tools() {
@@ -13059,33 +13099,7 @@ mod tests {
                 tool["outputSchema"]["type"], "object",
                 "{name} declares no outputSchema"
             );
-            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
-            for (argument, schema) in properties {
-                match schema["type"].as_str() {
-                    // An unbounded integer argument is how `limit: 4294967295`
-                    // becomes a single unbounded read.
-                    Some("integer" | "number") => {
-                        assert!(
-                            schema["minimum"].is_number() && schema["maximum"].is_number(),
-                            "{name}.{argument} is numeric with no bounds"
-                        );
-                    }
-                    Some("string") => {
-                        assert!(
-                            schema["maxLength"].is_number(),
-                            "{name}.{argument} is a string with no maxLength"
-                        );
-                    }
-                    Some("array") => {
-                        assert!(
-                            schema["maxItems"].is_number(),
-                            "{name}.{argument} is an array with no maxItems"
-                        );
-                    }
-                    Some("boolean") => {}
-                    other => panic!("{name}.{argument} has unexpected type {other:?}"),
-                }
-            }
+            assert_bounded(name, tool["inputSchema"]["properties"].as_object().unwrap());
         }
     }
 
@@ -13848,10 +13862,6 @@ mod tests {
             "one worktree switch receipt, no list",
         ),
         (
-            "waylode_worktree_merge",
-            "one merge pipeline receipt, no list",
-        ),
-        (
             "waylode_worktree_release",
             "one lane release receipt, no list",
         ),
@@ -13966,6 +13976,14 @@ mod tests {
         (
             "waylode_turn_checkpoints",
             "no fixture worktree holds a checkpoint; the list and patch bounds are held by the turn_checkpoint engine tests",
+        ),
+        (
+            "waylode_worktree_merge",
+            "no fixture merge conflicts, and at most 64 files are settled by rule in one",
+        ),
+        (
+            "waylode_resolve_conflicts",
+            "no fixture checkout is in a conflict; at most 512 files are looked at",
         ),
         (
             "waylode_land_proposals",
@@ -15261,6 +15279,11 @@ mod tests {
                 }],
                 "remove_worktrees": true
             }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_resolve_conflicts",
+            json!({ "repo_path": wt_repo }),
             &mut validated,
         );
         call_writer(
@@ -18317,6 +18340,7 @@ mod tests {
                     "waylode_land_proposals",
                     json!({ "repo_path": repo, "action": "list" }),
                 ),
+                ("waylode_resolve_conflicts", json!({ "repo_path": repo })),
                 (
                     "waylode_stack_restack",
                     json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
@@ -24923,6 +24947,16 @@ done
             }),
         )
         .expect("apply should succeed");
+        // Manvi, where there is one, judges the tool as the agent that called it.
+        let writes = ["git", "hash-object", "-w", "--stdin"];
+        if crate::harness::guard_command(&repo_str, &writes).is_err() {
+            assert_eq!(applied["ok"], false, "{applied}");
+            let why = applied["error"].as_str().unwrap();
+            assert!(why.contains("in the Waylode app"), "{why}");
+            let on_disk = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+            assert_eq!(on_disk, still_conflicted);
+            return;
+        }
         assert_eq!(applied["ok"], true, "{applied}");
         assert_eq!(applied["applied_count"], 1, "{applied}");
         assert_eq!(applied["files"][0]["applied"], true, "{applied}");
