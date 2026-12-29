@@ -373,6 +373,47 @@ fn start_inner_accepts_non_claude_backends_over_ssh() {
     }
 }
 
+/// Codex on a host asks before each edit in the one mode there that lets it
+/// write. The modes that only read are what they are on this computer.
+#[test]
+fn codex_on_a_host_asks_before_it_edits() {
+    for (mode, approval, sandbox) in [
+        ("inspect", "never", "read-only"),
+        ("ask", "on-request", "read-only"),
+        ("edit", "untrusted", "workspace-write"),
+    ] {
+        let host = Host::new();
+        host.install("codex", &codex_script("", ""));
+        host.settings(json!({"version": 1, "mavi_remote_agents": true}));
+        let state = MaviState::default();
+        let request = over_ssh(json!({"backend": "codex", "mode": mode}));
+        let id = start(&state, request).unwrap().id;
+        assert!(
+            wait_until(LIMIT, || state
+                .summary(&id)
+                .unwrap()
+                .conversation_id
+                .is_some()),
+            "{mode}: {:?}",
+            state.summary(&id)
+        );
+        let asked = host.read("home/.local/bin/asked");
+        let start = asked
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|call| call["method"] == "thread/start")
+            .expect("thread/start");
+        let params = &start["params"];
+        assert_eq!(params["approvalPolicy"], approval, "{mode}");
+        assert_eq!(params["sandbox"], sandbox, "{mode}");
+        assert_eq!(params["approvalsReviewer"], "user", "{mode}");
+        state.get(&id).unwrap().stop();
+        assert!(wait_until(LIMIT, || {
+            state.summary(&id).unwrap().phase == MaviPhase::Ended
+        }));
+    }
+}
+
 /// No agent runs unattended on a host, whichever it is: Waylode's command gate
 /// is not there. Nothing is asked of the host first.
 #[test]

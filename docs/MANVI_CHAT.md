@@ -112,6 +112,10 @@ What the permission modes mean to Codex:
 | Preapproved | on request | workspace-write | you |
 | Bypass | never asks | full access | nobody |
 
+On an SSH host, Edit uses the approval policy `untrusted` instead: Codex asks you
+before each edit, and before every command it does not already trust or its rules
+on the host allow.
+
 In every mode but Auto review, Waylode names you as the reviewer of Codex's
 approvals. In Auto review your Codex configuration picks the reviewer, which may
 be Codex's classifier. Your configuration file is not changed. So between Codex
@@ -657,7 +661,10 @@ agent starts there, also after a dropped connection. If it does not reach the ho
 the agent does not start and the thread says why.
 
 **Codex and custom agents.** Off by default: **Settings → Agents → Run Codex and
-custom agents on SSH hosts**. The agent must be installed on the host. The
+custom agents on SSH hosts**. The agent must be installed on the host. Codex
+follows [the table above](#agents-you-can-run), with the stricter Edit for SSH. A
+custom agent is not told the thread's mode there: it decides itself what it asks
+you. The
 variables saved with a custom launcher are not sent there. If the connection
 drops, the thread ends; it does not reconnect.
 

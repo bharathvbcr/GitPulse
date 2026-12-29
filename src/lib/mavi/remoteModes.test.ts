@@ -22,6 +22,7 @@ describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () 
       expect(MAVI_SSH_MODES).not.toContain(unattended);
     }
     expect(MAVI_SSH_MODE_NOTE).toMatch(/command gate does not run on this host/);
+    expect(MAVI_SSH_MODE_NOTE).toMatch(/Codex asks before each edit there, also in Edit files/);
   });
 
   it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {
