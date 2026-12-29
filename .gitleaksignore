@@ -32,3 +32,6 @@ fd0533ec125ead8824070391b8ff12c1905009ad:src-tauri/src/mcp/mod.rs:generic-api-ke
 6dd9d362ca461a6e1a3d52f40ec0c52711634ee2:src/lib/workbench/runs.test.ts:generic-api-key:71
 # A made-up pool token in the test that probes every tool, not a key.
 25ebf3a284857ff26c1ae7e6bc29ec573413d2b7:src-tauri/src/mcp/mod.rs:generic-api-key:17511
+
+# A made-up thread key in the kickoff claim tests, not a key.
+a4f745b8fa141b747169a84045353aaaacda9d7d:src-tauri/src/mcp/a2a_identity_tests.rs:generic-api-key:970
