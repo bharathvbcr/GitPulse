@@ -36,10 +36,11 @@ pub(crate) fn sh_quote(path: &Path) -> String {
 /// their sessions, which do not belong in a log.
 #[cfg(test)]
 pub(crate) fn refusal_code(refusal: &str) -> &'static str {
-    const CODES: [&str; 39] = [
+    const CODES: [&str; 40] = [
         "agent_at_work",
         "ambiguous_host",
         "ambiguous_peer",
+        "ask_ended",
         "ask_not_found",
         "ask_not_yours",
         "bus_file_full",

@@ -4382,6 +4382,22 @@ fn append_bus_message_in_lock(
             )));
         }
     }
+    // A copy stored after its ask has ended would open the ask again, and nobody would end it.
+    if let Some(key) = prepared
+        .t_key
+        .as_ref()
+        .filter(|_| prepared.msg_kind == "ask" && !copies.is_empty())
+    {
+        let open = asks::open_asks(state.messages.iter().filter(|m| thread_of(m) == *key));
+        if !copies
+            .iter()
+            .all(|copy| open.iter().any(|ask| ask.seq == copy.seq))
+        {
+            return Err(CommandError::from(format!(
+                "ask_ended: the ask on thread '{key}' was answered, withdrawn or replaced before this copy was stored, so it was not sent; to ask again, send a new ask"
+            )));
+        }
+    }
     // One send is one turn, however many it reaches: each copy after the first takes its hop.
     let turn = copies
         .iter()

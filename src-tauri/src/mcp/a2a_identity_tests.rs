@@ -476,6 +476,44 @@ fn a_send_to_seven_agents_reaches_each_and_its_answer_reaches_the_asker() {
     assert_eq!(asker.pending(), 1, "{answer}");
 }
 
+/// A copy that could not be stored at first and is sent again once the ask was answered: its agent
+/// is not asked, and the sender is told which one that is.
+#[test]
+fn a_copy_of_an_answered_ask_is_refused_for_the_agent_it_was_for() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000033-0000-4000-8000-000000000001", json!({}));
+    let helpers = helpers(&repo, "1d000033-0000-4000-9000", 2);
+    let send = |to: &[Agent]| {
+        let ids: Vec<&str> = to.iter().map(|h| h.peer_id.as_str()).collect();
+        asker.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": asker.peer_id, "to_peers": ids,
+                   "msg_id": "where", "kind": "ask", "thread_key": "t", "body": "Where is it?"}),
+        )
+    };
+    assert_eq!(send(&helpers[..1])["ok"], true);
+    helpers[0].call(
+        "waylode_inbox_answer",
+        json!({"repo_path": repo, "from_agent": helpers[0].peer_id, "thread_key": "t",
+               "body": "Here."}),
+    );
+
+    let again = send(&helpers);
+    assert_eq!(again["ok"], false, "{again}");
+    let late = &again["deliveries"][1];
+    assert_eq!(late["to_peer"], helpers[1].peer_id.as_str(), "{again}");
+    let error = late["error"].as_str().expect("why");
+    assert_eq!(refusal_code(error), "ask_ended", "{again}");
+    assert_eq!(helpers[1].pending(), 0, "{again}");
+    let withdrawn = asker.try_call(
+        "waylode_inbox_withdraw",
+        json!({"repo_path": repo, "from_agent": asker.peer_id, "thread_key": "t",
+               "reason": "found it"}),
+    );
+    let refused = withdrawn.expect_err("nothing is open");
+    assert_eq!(refusal_code(&refused), "ask_not_found");
+}
+
 /// Sharing a hop is no way past the limit: neither for a send on a thread that has used up its
 /// hops, nor for one repeated under the `msg_id` of a turn from before that.
 #[test]

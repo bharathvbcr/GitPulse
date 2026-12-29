@@ -2008,6 +2008,35 @@ fn an_answer_from_one_recipient_ends_every_copy_of_an_ask() {
     assert_eq!(thread_status(&bus, "t"), "answered");
 }
 
+/// The copies are stored one by one, so an answer, a withdrawal or the next ask can come before
+/// the last of them.
+#[test]
+fn a_copy_that_comes_after_its_ask_has_ended_is_refused() {
+    let bus = Bus::new();
+    let refused = |send: &str| {
+        let refused = ask_copy(&bus, send, "claude:late").unwrap_err();
+        assert!(refused.message().starts_with("ask_ended:"));
+    };
+    ask_three(&bus, "one.1");
+    answer_on(&bus, "claude:a", "t");
+    refused("one.1");
+    refused("one.2");
+    assert!(open_askers(&bus, "t").is_empty());
+    assert_eq!(thread_status(&bus, "t"), "answered");
+
+    ask_three(&bus, "two.1");
+    withdraw_on(&bus, MessageOrigin::Agent, "claude:lead", "t");
+    refused("two.1");
+    assert!(open_askers(&bus, "t").is_empty());
+    assert_eq!(thread_status(&bus, "t"), "withdrawn");
+
+    ask_three(&bus, "three.1");
+    ask_three(&bus, "four.1");
+    refused("three.1");
+    assert_eq!(open_askers(&bus, "t").len(), 3, "the newer ask stays");
+    ask_copy(&bus, "four.1", "claude:late").expect("its ask is open");
+}
+
 /// The copies of one call are one turn. A repeat of the call, another sender and another thread
 /// each take the hop they are due, whatever the id says.
 #[test]
