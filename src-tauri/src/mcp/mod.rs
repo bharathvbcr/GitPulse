@@ -13775,6 +13775,9 @@ mod tests {
     /// typed here.
     #[test]
     fn every_advertised_tool_result_matches_its_declared_output_schema() {
+        // The calls start Git by name, and other tests move `PATH`. Held for the calls only:
+        // checking what they answered takes a minute or more, and many tests wait for this.
+        let env = crate::test_support::env::env_serial();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -13862,8 +13865,7 @@ mod tests {
         crate::test_support::trust_repo(indexed_dir.path());
 
         let mut validated = std::collections::BTreeSet::new();
-        let mut probed = std::collections::BTreeSet::<String>::new();
-        let mut strings_probed = std::collections::BTreeSet::<String>::new();
+        let mut answers = Vec::<(String, String, Value, Value)>::new();
         let mut errors: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         let mut check =
             |name: &str,
@@ -13885,26 +13887,9 @@ mod tests {
                         return;
                     }
                 };
-                let violations: Vec<String> = validate::validate(&payload, schema)
-                    .iter()
-                    .map(validate::Violation::render)
-                    .collect();
-                assert!(
-                violations.is_empty(),
-                "{name} on {label} violates its outputSchema: {violations:?}\npayload: {payload}"
-            );
-                let nulls = nulls_the_schema_does_not_allow(&payload, schema, "");
-                assert!(
-                    nulls.is_empty(),
-                    "{name} on {label} returns null where its outputSchema forbids it: {nulls:?}"
-                );
+                // Checked below, once every tool has been called.
                 validated.insert(name.to_string());
-                if probe_under_a_small_budget(name, label, schema, &payload) {
-                    probed.insert(name.to_string());
-                }
-                if probe_a_long_string(name, label, schema, &payload) {
-                    strings_probed.insert(name.to_string());
-                }
+                answers.push((name.into(), label.into(), schema.clone(), payload));
             };
         for repo in [&healthy, &broken, &untrusted, &ledgered, &missing, &indexed] {
             for tool in tools() {
@@ -15078,6 +15063,35 @@ mod tests {
                 &mut validated,
             );
         }
+
+        drop(env);
+
+        let mut probed = std::collections::BTreeSet::<String>::new();
+        let mut strings_probed = std::collections::BTreeSet::<String>::new();
+        for (name, label, schema, payload) in &answers {
+            let violations: Vec<String> = validate::validate(payload, schema)
+                .iter()
+                .map(validate::Violation::render)
+                .collect();
+            assert!(
+                violations.is_empty(),
+                "{name} on {label} violates its outputSchema: {violations:?}\npayload: {payload}"
+            );
+            let nulls = nulls_the_schema_does_not_allow(payload, schema, "");
+            assert!(
+                nulls.is_empty(),
+                "{name} on {label} returns null where its outputSchema forbids it: {nulls:?}"
+            );
+            if probe_under_a_small_budget(name, label, schema, payload) {
+                probed.insert(name.clone());
+            }
+            if probe_a_long_string(name, label, schema, payload) {
+                strings_probed.insert(name.clone());
+            }
+        }
+
+        // A few more calls follow.
+        let _env = crate::test_support::env::env_serial();
 
         // The budget probe ran on real payloads, not only on the shapes this
         // test invented: a tool with no list in its payload cannot be probed,
