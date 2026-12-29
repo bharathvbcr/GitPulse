@@ -189,7 +189,8 @@ fn coordination(
     });
 
     // Mail, handoffs and what other hosts sent are read only for a repository a
-    // person approved. An inert one is still a whole answer about the rest.
+    // person approved. An inert one is still a whole answer about the rest. No
+    // repository is inert on Windows, where the peers above were refused already.
     if crate::repository_trust::require(Path::new(repo)).is_err() {
         section["needs_approval"] = json!(
             "handoffs, unread mail and remote peers are read only in a repository a person approved"

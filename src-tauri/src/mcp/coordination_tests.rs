@@ -177,7 +177,9 @@ fn past_the_snapshots_deadline_both_sections_say_they_were_not_read() {
 }
 
 /// A plain clone nobody approved is read as far as Git goes. Its section must
-/// neither fail for that nor claim there is no mail.
+/// neither fail for that nor claim there is no mail. Only Unix can tell that a
+/// repository is inert (`repository_trust::inert`), so elsewhere the section is
+/// refused, and no part of it reads as empty.
 #[test]
 fn a_repository_nobody_approved_is_answered_without_its_mail() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,10 +190,24 @@ fn a_repository_nobody_approved_is_answered_without_its_mail() {
     let document = handle_tool_call("waylode_insights", &json!({"repo_path": repo})).unwrap();
 
     let section = &document["coordination"];
-    assert_eq!(section["ok"], true, "{section}");
-    assert!(section["needs_approval"].is_string(), "{section}");
     for part in ["open_handoffs", "unread", "remote_peers"] {
         assert!(section[part].is_null(), "{part}: {section}");
+    }
+    if cfg!(unix) {
+        assert_eq!(section["ok"], true, "{section}");
+        assert!(section["needs_approval"].is_string(), "{section}");
+    } else {
+        assert_eq!(section["ok"], false, "{section}");
+        assert!(
+            section["error"]
+                .as_str()
+                .expect("no repository is inert on this platform")
+                .contains("REPOSITORY_TRUST_REQUIRED"),
+            "{section}"
+        );
+        for part in ["peers", "jobs"] {
+            assert!(section[part].is_null(), "{part}: {section}");
+        }
     }
 }
 
