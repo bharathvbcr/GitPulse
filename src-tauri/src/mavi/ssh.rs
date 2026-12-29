@@ -24,7 +24,7 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use crate::runner::service::RunnerService;
+use crate::runner::service::{platform_supported, RunnerService};
 pub(crate) use crate::runner::ssh::confine_env;
 #[cfg(test)]
 pub(crate) use crate::runner::ssh::kept_env_names;
@@ -1212,7 +1212,11 @@ pub(crate) fn classify_probe(
             );
         }
         if err.contains("permission denied") || err.contains("too many authentication failures") {
-            return (MaviProbeKind::AuthFailed, SIGNIN_REFUSED.into(), None);
+            return (
+                MaviProbeKind::AuthFailed,
+                signin_refused(platform_supported()),
+                None,
+            );
         }
         if [
             "could not resolve",
@@ -1282,9 +1286,18 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
-/// What to do about a host that lets nobody in without a prompt. A runner is
-/// named by an ssh config alias, so `user@host` cannot be saved as one.
-const SIGNIN_REFUSED: &str = "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config. If the host asks for a password or a second factor, save it under Runners by its alias in ~/.ssh/config (not as user@host), then choose Sign in there.";
+/// What to do about a host that lets nobody in without a prompt. The sign-in
+/// under Runners is named only where this OS has runners. One is named by an ssh
+/// config alias, so `user@host` cannot be saved as one.
+fn signin_refused(runners: bool) -> String {
+    let mut said =
+        "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config."
+            .to_owned();
+    if runners {
+        said.push_str(" If the host asks for a password or a second factor, save it under Runners by its alias in ~/.ssh/config (not as user@host), then choose Sign in there.");
+    }
+    said
+}
 
 /// What to do about a key other than the one a saved runner was pinned to. That
 /// pin is Waylode's own file: connecting from a terminal does not change it.
@@ -1933,7 +1946,7 @@ mod tests {
             MaviProbeKind::AuthFailed
         );
         // The ways in: a key, or a sign-in under Runners, which takes an alias.
-        let refused = classify_probe(Some(255), "", "Permission denied.", "Claude Code").1;
+        let refused = signin_refused(true);
         for way in [
             "ssh-agent",
             "save it under Runners by its alias in ~/.ssh/config",
@@ -1942,6 +1955,14 @@ mod tests {
         ] {
             assert!(refused.contains(way), "{refused}");
         }
+        // Where this OS has no runners, only the key is a way in.
+        let no_runners = signin_refused(false);
+        assert!(no_runners.contains("ssh-agent"), "{no_runners}");
+        assert!(!no_runners.contains("Runners"), "{no_runners}");
+        assert_eq!(
+            classify_probe(Some(255), "", "Permission denied.", "Claude Code").1,
+            signin_refused(platform_supported())
+        );
         assert_eq!(
             k(Some(255), "", "ssh: Could not resolve hostname nope"),
             MaviProbeKind::Unreachable
