@@ -6571,12 +6571,16 @@ fn tmuxless_waylode_ptyd_runner_delivers_mac_token_via_pipe() {
         .start(repo.path(), &runner, &spawner)
         .expect("start with Mac token pipe succeeds on waylode-ptyd runner");
 
+    // The shell makes the file before it writes the line, so the line is waited for.
     let check_path = w.home("headless").join("claude.token_check");
+    let mut got = String::new();
     assert!(
-        crate::test_support::wait_until(Duration::from_secs(10), || check_path.exists()),
-        "fake-claude did not receive token via pipe"
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            got = std::fs::read_to_string(&check_path).unwrap_or_default();
+            got.ends_with('\n')
+        }),
+        "fake-claude did not receive token via pipe: {got:?}"
     );
-    let got = std::fs::read_to_string(&check_path).unwrap();
     assert_eq!(got.trim(), token_proof(FAKE_TOKEN));
 
     // Token never landed on disk or in ssh.log.
