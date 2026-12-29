@@ -262,7 +262,7 @@ fn lease_lines(
     availability: &Availability,
     g: &Gathered,
 ) -> Vec<String> {
-    if !heavy.row.lease {
+    if !heavy.leased {
         return Vec::new();
     }
     let facts = match &g.lease {

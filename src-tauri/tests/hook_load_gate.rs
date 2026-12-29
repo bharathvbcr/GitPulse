@@ -426,7 +426,12 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
 fn session_brief_writes_lease_path_to_claude_env_file() {
     let world = World::new();
     let config = state_dir(&world.home);
-    waylode_lib::sysload::lease::ensure_links(&config, Path::new(HOOK)).unwrap();
+    waylode_lib::sysload::lease::ensure_links(
+        &config,
+        Path::new(HOOK),
+        &std::env::var_os("PATH").unwrap(),
+    )
+    .unwrap();
     let repo = world.home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     assert!(Command::new("git")

@@ -65,9 +65,10 @@ pub(super) struct Row {
     scripts: &'static [&'static str],
     when: Cond,
     pub kind: Kind,
-    /// Whether a build the row matches takes a build slot (`sysload::lease`).
-    /// Only a program the lease wrapper is installed in front of (`cargo`,
-    /// `go`) can: a package script or a test runner has no slot to take.
+    /// Whether a build the row matches takes a build slot (`sysload::lease`),
+    /// unless [`takes_slot`] exempts the call. Only `cargo` and `go`, whose
+    /// links are always made: what the wrapper does for the other programs it
+    /// can stand in front of is `lease_wrapper::is_leased_command`'s to say.
     pub lease: bool,
     /// How to run it smaller, when there is a documented way.
     pub cap: Option<&'static str>,
@@ -368,6 +369,9 @@ pub(super) struct Hit {
     pub row: &'static Row,
     /// The program and its verb, as in `cargo test`: never the whole line.
     pub label: String,
+    /// Whether this call takes a build slot: what the lease wrapper does, and
+    /// so what the command gate may say about a slot.
+    pub leased: bool,
 }
 
 #[derive(Debug, Default)]
@@ -435,7 +439,6 @@ pub(super) fn classify_argv(program: &str, args: &[String]) -> Classified {
 /// program. `run` can start a server that never exits and would hold its slot
 /// for good; the rest build nothing. A verb added to a row above that belongs
 /// here too is still refused a slot: this list is read first.
-#[cfg(any(unix, test))]
 const NEVER_LEASED: &[(&str, &[&str])] = &[
     (
         "cargo",
@@ -445,10 +448,17 @@ const NEVER_LEASED: &[(&str, &[&str])] = &[
 ];
 
 /// Whether `program args` is a build that takes a slot: heavy by the table, on
-/// a row that leases, and not a verb that never does.
+/// a row that leases, and not a call that never does.
 #[cfg(any(unix, test))]
 pub(super) fn leased(program: &str, args: &[String]) -> bool {
-    let name = base_name(program);
+    classify_argv(base_name(program), args)
+        .heavy
+        .is_some_and(|hit| hit.leased)
+}
+
+/// Whether a call on a row that leases takes a slot. One that builds nothing
+/// or may never end does not.
+fn takes_slot(program: &str, args: &[String], value_flags: &[&str]) -> bool {
     // A call that only prints help builds nothing. After `--` the words belong
     // to the program being run, so `cargo test -- --help` still builds.
     if args
@@ -458,35 +468,65 @@ pub(super) fn leased(program: &str, args: &[String]) -> bool {
     {
         return false;
     }
-    // `cargo llvm-cov clean`, `report` and `show-env` build nothing, and
-    // cleaning has to work on a full disk: the owner's shim exempts them too.
-    if name == "cargo" {
-        let value_flags = ROWS
-            .iter()
-            .find(|row| row.programs.contains(&"cargo"))
-            .map_or(NONE, |row| row.value_flags);
-        if let Some(at) = first_operand(args, value_flags) {
-            if args[at] == "llvm-cov"
-                && args
-                    .get(at + 1)
-                    .is_some_and(|sub| matches!(sub.as_str(), "clean" | "report" | "show-env"))
-            {
-                return false;
-            }
+    let Some(at) = first_operand(args, value_flags) else {
+        return true;
+    };
+    let verb = args[at].as_str();
+    let never = NEVER_LEASED
+        .iter()
+        .any(|(name, verbs)| *name == program && verbs.contains(&verb));
+    !never && !may_never_end(program, verb, &args[at + 1..])
+}
+
+/// Whether a call runs until someone stops it: a program run under miri or
+/// coverage, as `cargo run` may, or a fuzz run that was given no limit.
+fn may_never_end(program: &str, verb: &str, rest: &[String]) -> bool {
+    let sub = rest.first().map(String::as_str);
+    match (program, verb) {
+        ("cargo", "miri") => matches!(sub, Some("run" | "r")),
+        ("cargo", "llvm-cov") => matches!(llvm_cov_reading(rest), LlvmCov::Runs),
+        ("cargo", "fuzz") => sub == Some("run") && !rest.iter().any(|word| limits_libfuzzer(word)),
+        ("go", "test") => {
+            go_test_flag(rest, "fuzz").is_some_and(|name| !name.is_empty())
+                // `0s` and `0x` are Go's "no limit".
+                && go_test_flag(rest, "fuzztime")
+                    .is_none_or(|limit| !limit.contains(|c: char| matches!(c, '1'..='9')))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `word` is a libFuzzer option that ends the run: `-runs=N` (`-1` is
+/// no limit) or `-max_total_time=SECONDS` (`0` is no limit).
+fn limits_libfuzzer(word: &str) -> bool {
+    let number = |name: &str| {
+        word.strip_prefix(name)
+            .and_then(|value| value.parse::<i64>().ok())
+    };
+    number("-runs=").is_some_and(|n| n >= 0) || number("-max_total_time=").is_some_and(|n| n > 0)
+}
+
+/// The value `go test` is given for `name`, in any of the spellings it takes:
+/// `-name=v`, `-name v`, with two dashes, or as `-test.name`. What follows
+/// `-args` is for the test binary.
+fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let mut words = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|word| !matches!(*word, "-args" | "--args"));
+    while let Some(word) = words.next() {
+        let Some(flag) = word.strip_prefix('-') else {
+            continue;
+        };
+        let flag = flag.strip_prefix('-').unwrap_or(flag);
+        let flag = flag.strip_prefix("test.").unwrap_or(flag);
+        match flag.split_once('=') {
+            Some((have, value)) if have == name => return Some(value),
+            None if flag == name => return words.next(),
+            _ => {}
         }
     }
-    if let Some((_, verbs)) = NEVER_LEASED.iter().find(|(p, _)| *p == name) {
-        let value_flags = ROWS
-            .iter()
-            .find(|row| row.programs.contains(&name))
-            .map_or(NONE, |row| row.value_flags);
-        if first_operand(args, value_flags).is_some_and(|at| verbs.contains(&args[at].as_str())) {
-            return false;
-        }
-    }
-    classify_argv(name, args)
-        .heavy
-        .is_some_and(|hit| hit.row.lease)
+    None
 }
 
 /// A cheap read of the raw line: whether any program the table knows appears at
@@ -696,6 +736,7 @@ fn classify_words(words: &[String], depth: usize, out: &mut Classified) {
         let hit = Hit {
             row,
             label: label_of(program, args, row),
+            leased: row.lease && takes_slot(program, args, row.value_flags),
         };
         out.coverage_build |=
             coverage == Some(true) || (instrumented && builds_code(program, args, row));
@@ -837,6 +878,8 @@ enum LlvmCov {
     /// A subcommand that reads or removes output (`clean`, `report`,
     /// `show-env`), or `--help` / `--version`: it compiles nothing.
     Reads,
+    /// `run`: it compiles, then runs a program that may never exit.
+    Runs,
     /// Anything else, including every line this cannot read with certainty.
     Builds,
 }
@@ -858,7 +901,7 @@ fn llvm_cov(program: &str, args: &[String], row: &Row) -> Option<bool> {
     if args[at] != "llvm-cov" {
         return None;
     }
-    Some(matches!(llvm_cov_reading(&args[at + 1..]), LlvmCov::Builds))
+    Some(!matches!(llvm_cov_reading(&args[at + 1..]), LlvmCov::Reads))
 }
 
 fn llvm_cov_reading(words: &[String]) -> LlvmCov {
@@ -872,10 +915,10 @@ fn llvm_cov_reading(words: &[String]) -> LlvmCov {
             return LlvmCov::Reads;
         }
         if !word.starts_with('-') || word == "-" {
-            return if LLVM_COV_NON_BUILDING.contains(&word.as_str()) {
-                LlvmCov::Reads
-            } else {
-                LlvmCov::Builds
+            return match word.as_str() {
+                "run" | "r" => LlvmCov::Runs,
+                sub if LLVM_COV_NON_BUILDING.contains(&sub) => LlvmCov::Reads,
+                _ => LlvmCov::Builds,
             };
         }
         // A cluster of plain short flags (`-vv`, `-qv`) is flags and nothing else.

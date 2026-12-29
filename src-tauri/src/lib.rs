@@ -414,8 +414,8 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// Makes the `cargo` and `go` links an agent's PATH starts with
-/// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
-/// executable. A failure is logged and shown by Health ("not gated"); the
+/// (`sysload::lease::bin_dir`), each only when that tool is installed, pointing
+/// at the `waylode-hook` beside this executable. A failure is logged and shown by Health ("not gated"); the
 /// builds then run unleased, never blocked.
 #[cfg(feature = "gui")]
 #[cfg(unix)]
@@ -434,7 +434,9 @@ fn install_lease_links() {
             return;
         }
     };
-    if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
+    if let Err(error) =
+        sysload::lease::ensure_links(&config, &hook, &sysload::lease::installed_path())
+    {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
     // Links for more programs are made as an agent is launched; ones left from

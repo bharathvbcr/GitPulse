@@ -11,6 +11,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Fixed
+
+- **A build tool you haven't installed no longer looks installed to an agent.** On a
+  computer without Go or Rust, `command -v go` or `command -v cargo` succeeded in an
+  agent's session and running the tool then failed with exit code 127. Waylode now puts
+  its build queue only in front of tools it finds. One you install later joins the queue
+  from the next agent you start.
+- **Runs that go on until you stop them no longer hold a build slot.** Fuzzing without a
+  time or run limit (`go test -fuzz`, `cargo fuzz run`), `cargo miri run` and
+  `cargo llvm-cov run` start at once and leave the slots to other sessions' builds. With
+  the `shell_shim` setting on, a script run through npm, pnpm or bun takes a slot only
+  when its name says it is a build or a test, such as `build` or `test:unit`, so dev
+  servers and MCP servers don't wait for one.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
