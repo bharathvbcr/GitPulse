@@ -2,7 +2,6 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from "svelte";
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Save from "@lucide/svelte/icons/save";
@@ -50,11 +49,8 @@
   }
 
   $effect(() => {
-    if (active && !loaded && !loading) void load();
-  });
-
-  onMount(() => {
-    if (active && !loaded && !loading) void load();
+    // A failed read waits for Reload: retrying on every rejection would loop forever.
+    if (active && !loaded && !loading && !error) void load();
   });
 
   function handleAddProfile(event: SubmitEvent) {
@@ -126,7 +122,14 @@
       </p>
     </div>
     <div class="flex items-center gap-1.5">
-      <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void load()}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={loading}
+        onclick={() => void load()}
+        data-testid="custom-launchers-reload-btn"
+      >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
         <span>Reload</span>
       </button>
@@ -152,7 +155,11 @@
     <div class="gp-notice text-micro" data-tone="ok" role="status">{notice}</div>
   {/if}
 
-  {#if profiles.length > 0}
+  {#if loading}
+    <p class="text-micro text-textMuted" role="status" data-testid="custom-launchers-loading">
+      Loading custom CLI launchers…
+    </p>
+  {:else if profiles.length > 0}
     <ul class="flex flex-col gap-1.5">
       {#each profiles as p (p.id)}
         <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="custom-launcher-row">
@@ -176,7 +183,7 @@
         </li>
       {/each}
     </ul>
-  {:else}
+  {:else if !error}
     <p class="text-micro text-textMuted">No custom CLI launchers configured.</p>
   {/if}
 
