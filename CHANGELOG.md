@@ -93,8 +93,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   while Claude Code's own session list shows what its process runs. A session that ended in
   another way is over, even if its process runs on for others. Only the process that runs a
   session now speaks for it, in whichever repository that is, and the session of another
-  running Claude Code process, or the process of another running peer, is refused in a
-  registration. A peer that gave no session id has no such protection: any agent can
+  running Claude Code process, or the process of a running peer that cannot share it, is
+  refused in a registration. A peer that gave no session id has no such protection: any agent can
   still remove its record.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session

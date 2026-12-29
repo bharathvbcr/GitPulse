@@ -1289,9 +1289,12 @@ fn refuse_peer_takeover(
                 && held.terminal_session_id == tid
                 && agent_bus::providers_match(&held.provider, &provider));
         // A second record on a running peer's process would hide that peer from the listing, and
-        // with it that its session is taken.
+        // with it that its session is taken. Not between two of a host whose process holds several
+        // sessions at once: both are there.
+        let may_share =
+            provider != "claude" && agent_bus::providers_match(&held.provider, &provider);
         let on_its_process =
-            update.pid.is_some() && peer.process().map(|(pid, _)| pid) == update.pid;
+            !may_share && update.pid.is_some() && peer.process().map(|(pid, _)| pid) == update.pid;
         let bound = held.provider_session_id.is_some() || held.pid.is_some();
         if !(matched || on_its_process)
             || !bound
@@ -7054,6 +7057,37 @@ mod unit_tests {
         let err = register(json!({ "peer_id": "claude:mine", "provider_session_id": sid }))
             .expect_err("a running agent's session");
         assert!(err.contains("peer_takeover_refused"), "{err}");
+    }
+
+    /// A process of the other hosts holds several sessions, each an agent of its own. One of
+    /// another host is not among them.
+    #[test]
+    fn two_sessions_of_a_host_that_holds_several_share_its_process() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555558{n:02}");
+        for (n, host) in ["agy", "codex", "cursor"].into_iter().enumerate() {
+            let n = u8::try_from(n).unwrap() * 3;
+            let shared = StandInProcess::spawn();
+            let register = |provider: &str, n: u8| {
+                let args = json!({ "repo_path": repo_str, "provider": provider,
+                    "provider_session_id": sid(n), "pid": shared.pid() });
+                super::super::handle_tool_call("waylode_agent_register", &args)
+            };
+            register(host, n).expect(host);
+            register(host, n + 1).expect(host);
+            let err = register("claude", n + 2).expect_err(host);
+            assert!(err.contains("peer_takeover_refused"), "{host}: {err}");
+            let there = agent_bus::list_reconciled_peers(&repo_str).unwrap();
+            for n in [n, n + 1] {
+                let peer = there
+                    .iter()
+                    .find(|p| p.record.provider_session_id == Some(sid(n)))
+                    .unwrap_or_else(|| panic!("{host}: {there:?}"));
+                assert_eq!(peer.liveness, "live", "{host}: {peer:?}");
+            }
+        }
     }
 
     /// Saying that one has a new session is not a way to another agent's: neither its session
