@@ -178,6 +178,17 @@ describe("what GitPulse sends is declared by the contract", () => {
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });
 
+  // The build turns tickets on when the contract declares them, so a new Manvi pin alone would
+  // do it. Beta 2 ships with them off: turning them on is a decision, not a pin update.
+  it("approval tickets stay off until the owner turns them on", () => {
+    const raw = read("packages", "shared-contracts", "serve.ops.schema.json");
+    expect(
+      raw.includes("approval_ticket"),
+      "The pinned Manvi contract declares approval_ticket, so this build would sign and send approval tickets. " +
+        "That needs the owner's yes. With it, remove this test in the same change.",
+    ).toBe(false);
+  });
+
   it("an approval ticket is signed and sent only when the contract declares it", () => {
     const ask = block(policyRs, /\nfn ask_command\(/);
     expect(ask).toMatch(/Extra::ApprovalTicket\(ticket\)\) => \{\s*attach_ticket\(&mut params, ticket\);/);
