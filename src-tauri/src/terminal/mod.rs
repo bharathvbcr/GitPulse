@@ -7526,6 +7526,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // When `buf` last went from empty to holding output.
             #[cfg_attr(not(unix), allow(unused_assignments, unused_variables))]
             let mut gathering_since = Instant::now();
+            // The session's own process is known to have exited.
+            #[cfg(unix)]
+            let mut exited = false;
             // Logged once per run of failures, not once per chunk.
             let mut emit_failing = false;
             // Sends `data` to the view as one message. A reservation that fails
@@ -7899,10 +7902,19 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         // Not while a close is under way: only the closer reaps
                         // the shell until it is done (see `ClosingGuard`), and
                         // the hint is kept for the pass after.
+                        //
+                        // What it printed after the read that found the terminal
+                        // dry and before it exited is still unread, so an exit
+                        // sends the reader round once more. The next time the
+                        // terminal is dry the session is over.
+                        if exited {
+                            break;
+                        }
                         let closing = thread_closing.load(Ordering::SeqCst) > 0;
                         if !closing && readiness.take_exit_hint() && child_has_exited(&thread_child)
                         {
-                            break;
+                            exited = true;
+                            continue;
                         }
                         // thread_master owns reader_fd until this thread exits.
                         // The kernel wakes this thread for output or for the
@@ -10511,6 +10523,8 @@ mod tests {
     mod gather;
     #[cfg(unix)]
     mod hidden_stall;
+    #[cfg(unix)]
+    mod last_output;
     #[cfg(unix)]
     mod nudge;
     #[cfg(unix)]
