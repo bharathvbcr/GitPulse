@@ -431,8 +431,10 @@ fn only_a_verified_message_of_the_person_reads_as_the_persons() {
         hop: 1,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: desk.repo.clone(),
+        to_provider: String::new(),
     };
     let full = mailbox
         .deposit_peer_or_overflow(&desk.session, "one-more", "x", one_more, SystemTime::now())

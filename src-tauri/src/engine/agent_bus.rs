@@ -5616,11 +5616,20 @@ pub(crate) fn mailbox_addressee(repo_path: &str, peer_id: &str, sid: Option<&str
     if sid.is_none_or(crate::workbench::terminal_command::is_canonical_uuid) {
         return String::new();
     }
-    list_stored_peers(repo_path)
-        .unwrap_or_default()
-        .iter()
-        .find(|p| p.peer_id == peer_id)
-        .map_or_else(String::new, addressed_provider)
+    match list_stored_peers(repo_path) {
+        Ok(peers) => peers
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .map_or_else(String::new, addressed_provider),
+        Err(why) => {
+            log::warn!(
+                target: "agent_bus",
+                "a message is left without its provider, the peers could not be read: {}",
+                why.message()
+            );
+            String::new()
+        }
+    }
 }
 
 /// [`mailbox_addressee`] of a record at hand.
