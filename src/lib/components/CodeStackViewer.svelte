@@ -52,14 +52,14 @@
   import Check from "@lucide/svelte/icons/check";
   import X from "@lucide/svelte/icons/x";
   import {
-    buildStackNavigationTable,
     createdPullRequest,
     fillStackTables,
     planStackPrChain,
     describeStackForcePush,
+    stackCreateAction,
+    stackPushRemotes,
     stackSyncRefusal,
     stackReadNote,
-    upsertStackNavigationBody,
     type StackPrPlan,
     type StackPrPlanItem,
   } from "../stack/submitStack";
@@ -232,18 +232,6 @@
     }
   }
 
-  /** The pull request a "create" item of the plan opens. */
-  function createActionFor(plan: StackPrPlan, item: StackPrPlanItem, created: typeof stackPrCreated): Extract<PrAction, { kind: "create" }> {
-    return {
-      kind: "create",
-      title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
-      body: upsertStackNavigationBody("", buildStackNavigationTable(plan, item.branch, created)),
-      base: item.baseBranch,
-      head: item.branch,
-      draft: stackPrDraft,
-    };
-  }
-
   async function executeSubmitStack() {
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
@@ -273,18 +261,23 @@
 
     try {
       // One branch that would be refused refuses the sync, before any is pushed.
-      for (const { branch } of plan.items.filter((item) => push && item.needsPush && !item.rewrites)) {
-        await readPushDestination(repoPath, branch, true);
-      }
+      const pushedTo = push
+        ? await stackPushRemotes(plan, (branch) => readPushDestination(repoPath, branch, true))
+        : new Map<string, string>();
+      const createAction = (item: StackPrPlanItem) =>
+        stackCreateAction(plan, item, created, {
+          title: stackPrTitles[item.branch],
+          draft: stackPrDraft,
+          pushedTo: pushedTo.get(item.branch),
+        });
       const forcePush = push ? describeStackForcePush(plan) : null;
       if (forcePush && !(await askConfirm(forcePush))) return;
       // Every pull request is checked before the first push, so a refusal
       // leaves none of the stack published.
-      const pushedHere = new Set(plan.items.filter((item) => push && item.needsPush).map((item) => item.branch));
       for (const item of plan.items) {
         if (item.action !== "create" || created.has(item.branch)) continue;
         submitProgress = `Checking ${item.branch} → ${item.baseBranch}…`;
-        await checkPullRequestCreate(repoPath, repository, createActionFor(plan, item, created), pushedHere.has(item.baseBranch));
+        await checkPullRequestCreate(repoPath, repository, createAction(item), pushedTo.has(item.baseBranch));
       }
       for (const item of plan.items) {
         if (push && item.needsPush) {
@@ -300,8 +293,8 @@
         }
         if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          const action = createActionFor(plan, item, created);
-          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes));
+          const action = createAction(item);
+          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes, action.head_remote));
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;
@@ -922,7 +915,7 @@
           <div class="gp-notice" data-tone="info" role="status">{submitNotice}</div>
         {/if}
         {#if submitError}
-          <div class="gp-notice" data-tone="danger" role="alert">{submitError}</div>
+          <div class="gp-notice whitespace-pre-line" data-tone="danger" role="alert">{submitError}</div>
         {/if}
 
         {#if elsewhereNotice(stackPrTarget)}

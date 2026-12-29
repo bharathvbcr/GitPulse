@@ -252,15 +252,14 @@ describe("CodeStackViewer stack sync", () => {
     expect(run.indexOf("askConfirm(forcePush)")).toBeLessThan(run.indexOf("repoStore.push("));
     expect(source).toContain("let allowForcePush = $state(false);");
     expect(run).not.toContain("checkoutBranch");
-    expect(source).toContain("head: item.branch,");
   });
 
   it("asks where every plain push goes before the first push", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    const asked = run.indexOf("await readPushDestination(repoPath, branch, true);");
+    const asked = run.indexOf("await stackPushRemotes(plan, (branch) => readPushDestination(repoPath, branch, true))");
     expect(asked).toBeGreaterThan(run.indexOf("try {"));
     expect(asked).toBeLessThan(run.indexOf("repoStore.push("));
-    expect(run).toContain("plan.items.filter((item) => push && item.needsPush && !item.rewrites)");
+    expect(run).toContain("const pushedTo = push\n");
   });
 
   it("checks every pull request before the first push", () => {
@@ -270,7 +269,20 @@ describe("CodeStackViewer stack sync", () => {
     expect(checked).toBeLessThan(run.indexOf("repoStore.push("));
     expect(run.slice(0, run.indexOf("repoStore.push(")).match(/for \(const item of plan\.items\)/g)).toHaveLength(2);
     // A base that is pushed in the same run is not on the remote yet.
-    expect(run).toContain("pushedHere.has(item.baseBranch)");
+    expect(run).toContain("pushedTo.has(item.baseBranch)");
+  });
+
+  it("names the remote a branch is pushed to in the check before the push and in what is sent", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(run).toContain("pushedTo: pushedTo.get(item.branch),");
+    const checked = run.indexOf("await checkPullRequestCreate(repoPath, repository, createAction(item), ");
+    const pushed = run.indexOf("repoStore.push(");
+    const sent = run.indexOf("const action = createAction(item);");
+    expect(run.indexOf("await stackPushRemotes(")).toBeGreaterThan(-1);
+    expect(checked).toBeGreaterThan(run.indexOf("await stackPushRemotes("));
+    expect(pushed).toBeGreaterThan(checked);
+    expect(sent).toBeGreaterThan(pushed);
+    expect(run).toContain("await sendPrAction(repoPath, repository, action, ");
   });
 });
 
