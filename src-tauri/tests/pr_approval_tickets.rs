@@ -6,8 +6,10 @@
 //!   across all 5 action types (`create`, `review`, `api_mutation`, `merge`, `close`).
 //! - Mandatory `head_oid` pinning on `merge` and `close`.
 //! - End-to-end Rust -> `manvi serve --posture host --approval-public-key` verification
-//!   with the compiled `manvi` that `MANVI_TEST_BIN` names. It is an ignored test:
+//!   with the compiled `manvi` that `WAYLODE_TEST_MANVI_BIN` names. It is an ignored test:
 //!   run it with `--ignored`.
+
+mod common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Command, Stdio};
@@ -23,6 +25,7 @@ use waylode_lib::procguard::LockedSpawn as _;
 
 #[test]
 fn cross_language_parity_matches_go_golden_vectors_for_all_five_actions() {
+    common::unmetered_spawns();
     let repo = "acme/gitpulse";
     let oid = "0123456789abcdef0123456789abcdef01234567";
     let other_oid = "fedcba9876543210fedcba9876543210fedcba98";
@@ -109,6 +112,7 @@ key_id=0123456789abcdef\n"
 
 #[test]
 fn compute_plan_digest_requires_head_oid_for_merge_and_close_and_verifies_signature() {
+    common::unmetered_spawns();
     let key = SigningKey::from_bytes(&[7u8; 32]);
     assert_eq!(
         key_id_for_public_key(&key.verifying_key().to_bytes()).len(),
@@ -168,9 +172,10 @@ fn compute_plan_digest_requires_head_oid_for_merge_and_close_and_verifies_signat
 }
 
 #[test]
-#[ignore = "needs MANVI_TEST_BIN=/path/to/a manvi that takes approval tickets"]
+#[ignore = "needs WAYLODE_TEST_MANVI_BIN=/path/to/a manvi that takes approval tickets"]
 fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
-    let manvi_bin = std::env::var("MANVI_TEST_BIN").expect("MANVI_TEST_BIN");
+    common::unmetered_spawns();
+    let manvi_bin = std::env::var("WAYLODE_TEST_MANVI_BIN").expect("WAYLODE_TEST_MANVI_BIN");
 
     let dir = tempfile::TempDir::new().expect("tempdir");
     let repo_dir = dir.path().join("repo");
