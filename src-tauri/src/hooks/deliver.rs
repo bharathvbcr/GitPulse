@@ -237,6 +237,8 @@ pub(crate) fn render_message(
             truncated_in_bus,
             repo_root: prov_repo_root,
             labels,
+            withdrawal: _,
+            to_provider: _,
         } => {
             let mut body = envelope.claim.text.clone();
             if *truncated_in_bus {
@@ -269,6 +271,7 @@ pub(crate) fn render_message(
             repo_root: prov_repo_root,
             truncated_in_bus,
             labels,
+            to_provider: _,
         } => {
             // Only a message this clone imported has a bus copy, and an id that means one here.
             // Any other's id was chosen by its sender, and could name somebody else's message.
@@ -656,7 +659,9 @@ pub(super) fn run_in_pool(
     }
     let provider = super::peer_provider_and_surface(input).0;
     let fallback_reader = format!("{provider}:{sid_key}");
-    match mailbox.wait_in_pool_filtered(&sid_key, wait, pool, wake_filter) {
+    match mailbox.wait_in_pool_filtered(&sid_key, wait, pool, |prov| {
+        wake_filter(prov) && prov.is_for(provider)
+    }) {
         Ok(EnvelopeWait::Message(envelope)) => {
             let _ = mailbox.bump_turn_epoch(&sid_key);
             // The reader's registered peer id, when the hook can name it, is the one the

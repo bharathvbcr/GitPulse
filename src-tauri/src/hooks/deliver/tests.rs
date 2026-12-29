@@ -464,8 +464,10 @@ fn peer_agent_messages_render_untrusted_xml_framing_and_pause_auto_wake_at_max_h
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: String::new(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -500,8 +502,10 @@ fn peer_agent_messages_render_untrusted_xml_framing_and_pause_auto_wake_at_max_h
                 hop: 6,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: String::new(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -706,8 +710,10 @@ fn a_peer_message_names_the_readers_own_peer_id_and_tells_it_to_reply_as_that_pe
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: String::new(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -828,8 +834,10 @@ fn an_antigravity_stop_claim_is_acknowledged_by_the_agy_peer_not_a_claude_one() 
                 hop: posted.hop.unwrap(),
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: repo_path.clone(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -882,6 +890,7 @@ fn teammate_peer_agent_renders_escaped_untrusted_xml_and_respects_allow_auto_wak
                 repo_root: String::new(),
                 truncated_in_bus: false,
                 labels: Default::default(),
+                to_provider: String::new(),
             },
             now,
         )
@@ -937,6 +946,7 @@ fn teammate_peer_agent_renders_escaped_untrusted_xml_and_respects_allow_auto_wak
                 repo_root: String::new(),
                 truncated_in_bus: false,
                 labels: Default::default(),
+                to_provider: String::new(),
             },
             now + Duration::from_secs(1),
         )
@@ -1000,8 +1010,10 @@ fn trusted_bus_root_prefers_prov_repo_root_for_cross_repo_hydration_and_ack() {
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: true,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: repo_b_str.clone(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -1085,8 +1097,10 @@ fn the_real_wait_leaves_messages_that_may_not_wake_an_idle_session() {
         hop: 6,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: String::new(),
+        to_provider: String::new(),
     };
     let from_the_steward = EnvelopeProvenance::SystemSteward {
         msg_id: "no-wake".into(),
@@ -1113,6 +1127,7 @@ fn the_real_wait_leaves_messages_that_may_not_wake_an_idle_session() {
         repo_root: String::new(),
         truncated_in_bus: false,
         labels: Default::default(),
+        to_provider: String::new(),
     };
     for (what, provenance, wakes) in [
         ("a peer at the hop limit", at_the_hop_limit, false),

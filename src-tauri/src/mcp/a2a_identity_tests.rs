@@ -7,6 +7,7 @@
 use super::a2a::{StandInProcess, TestAncestor};
 use super::a2a_tests::{pending_for, send_json, trusted_git_repo};
 use super::handle_tool_call;
+use crate::engine::agent_bus;
 use crate::test_support::refusal_code;
 use serde_json::{json, Value};
 
@@ -444,6 +445,23 @@ fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
         assert_eq!(rows[0]["kind"], "withdraw", "{page}");
     }
 
+    // The mailbox still holds it when the bus has let go of it.
+    let bus = std::path::Path::new(&repo).join(".git/gitpulse/lanes/messages.json");
+    let held = std::fs::read(&bus).expect("the bus");
+    let mut state: Value = serde_json::from_slice(&held).expect("json");
+    let rows = state["messages"].as_array_mut().expect("rows");
+    let before = rows.len();
+    rows.retain(|m| m["kind"] != "withdraw");
+    assert_eq!(rows.len() + 1, before);
+    std::fs::write(&bus, serde_json::to_vec(&state).unwrap()).unwrap();
+    for job in ["build", "docs"] {
+        let page = read(job, false);
+        let rows = page["messages"].as_array().expect("messages");
+        assert_eq!(rows.len(), 1, "{page}");
+        assert_eq!(rows[0]["kind"], "withdraw", "{page}");
+    }
+    std::fs::write(&bus, held).unwrap();
+
     // The withdrawal of an ask about no job is nothing to a reader of one.
     let asker = Agent::join(&repo, "1d000022-0000-4000-8000-000000000013", json!({}));
     ask(&repo, &asker, Some(&helper.peer_id), "u", "no job");
@@ -459,6 +477,95 @@ fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
     assert_eq!(done.withdrawn.len(), 1);
     let page = read("build", false);
     assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+}
+
+/// A session id that is no UUID is only unique with its provider, and a mailbox goes by the id. So
+/// an agent of another provider gets neither the session nor what is in its mailbox.
+#[test]
+fn a_session_id_of_another_providers_agent_opens_none_of_its_mail() {
+    let (_dir, repo) = trusted_git_repo();
+    let codex = Agent::join(&repo, "shared", json!({"provider": "codex"}));
+    let sender = Agent::join(&repo, "1d000023-0000-4000-8000-000000000001", json!({}));
+    let sent = sender.call(
+        "waylode_agent_send",
+        json!({"repo_path": repo, "from_peer": sender.peer_id, "to_peer": codex.peer_id,
+               "body": "for codex"}),
+    );
+    assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+
+    let cursor = Agent::join(
+        &repo,
+        "own",
+        json!({"provider": "cursor", "callsign": "front"}),
+    );
+    let taken = cursor
+        .try_call(
+            "waylode_agent_register",
+            json!({"repo_path": repo, "provider": "cursor", "surface": "terminal",
+                   "provider_session_id": "shared"}),
+        )
+        .expect_err("the session is codex's");
+    assert!(taken.contains("peer_takeover_refused"), "{taken}");
+    let read = |who: &Agent, name: &str| -> Vec<String> {
+        let page = who.call(
+            "waylode_agent_inbox",
+            json!({"repo_path": repo, "for_peer": name, "provider_session_id": "shared",
+                   "ack": false}),
+        );
+        bodies(&page).into_iter().map(str::to_string).collect()
+    };
+    for name in ["cursor:shared", cursor.peer_id.as_str(), "front"] {
+        assert!(read(&cursor, name).is_empty(), "{name}");
+    }
+    // Two hosts can still come up with one id, and their hooks register both.
+    agent_bus::upsert_peer_with_meta(
+        &repo,
+        agent_bus::PeerRichUpsert {
+            base: agent_bus::PeerUpsert {
+                provider: "cursor".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some("shared".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(read(&cursor, "cursor:shared").is_empty());
+    assert_eq!(read(&codex, &codex.peer_id), ["for codex"]);
+}
+
+/// The hook of a host that Waylode does not know registers the session as "claude", with the
+/// process that started it. The agent can still say who it is.
+#[test]
+fn an_agent_registers_the_session_its_own_hook_could_not_name() {
+    let (_dir, repo) = trusted_git_repo();
+    let host = StandInProcess::spawn();
+    let hook = |provider: &str, sid: &str| agent_bus::PeerRichUpsert {
+        base: agent_bus::PeerUpsert {
+            provider: provider.into(),
+            surface: "external_cli".into(),
+            provider_session_id: Some(sid.into()),
+            pid: Some(host.pid()),
+            proc_start_ns: crate::workbench::process_birth::started_unix_nanos(host.pid()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (provider, sid) in [("claude", "ses_x"), ("codex", "ses_y")] {
+        agent_bus::upsert_peer_with_meta(&repo, hook(provider, sid)).unwrap();
+    }
+    let register = |sid: &str| {
+        handle_tool_call(
+            "waylode_agent_register",
+            &json!({"repo_path": repo, "provider": "grok", "surface": "terminal",
+                    "provider_session_id": sid}),
+        )
+    };
+    let own = register("ses_x").expect("its own session");
+    assert_eq!(own["peer"]["provider"], "grok", "{own}");
+    let taken = register("ses_y").expect_err("the session is codex's");
+    assert!(taken.contains("peer_takeover_refused"), "{taken}");
 }
 
 #[test]

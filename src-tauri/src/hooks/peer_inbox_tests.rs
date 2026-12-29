@@ -225,8 +225,10 @@ fn a_peer_message_is_marked_read_on_the_bus_only_when_it_is_delivered() {
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: repo_root.clone(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )

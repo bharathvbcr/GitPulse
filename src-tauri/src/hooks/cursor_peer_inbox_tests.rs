@@ -150,6 +150,80 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
     );
 }
 
+/// A mailbox goes by the session id alone, so the hooks of another provider's agent that has the
+/// same id leave it closed.
+#[test]
+fn no_hook_opens_the_mailbox_of_another_providers_agent() {
+    use crate::agent_mailbox::{EnvelopeProvenance, WaitPool};
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    for made in [&home, &repo] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    git_in(&repo, &["init", "-b", "main"]);
+    let mailbox = Mailbox::new(dir.path().join("mail"));
+    let input = HookInput {
+        hook_event_name: "PostToolUse".into(),
+        session_id: "shared".into(),
+        cwd: repo.to_string_lossy().into_owned(),
+        ..HookInput::default()
+    };
+    let as_agent = |kind: &str, run: &dyn Fn() -> bool| {
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"))
+            .set(AGENT_KIND_ENV, kind)
+            .remove(crate::alerts::bridge::SESSION_ENV)
+            .remove(crate::alerts::bridge::LEGACY_SESSION_ENV);
+        run()
+    };
+    let inbox = || {
+        let said = peer_inbox_in(&mailbox, &input).render_for_host_kind(input.host, "PostToolUse");
+        said.is_some_and(|text| text.contains("for codex"))
+    };
+    let stopped = || {
+        let limit = Duration::from_millis(50);
+        let ended = deliver::run_in_pool(&mailbox, &input, limit, WaitPool::Hosted, Some(&repo));
+        matches!(ended, Err(HookError::Wake(text)) if text.contains("for codex"))
+    };
+    let leave = |id: &str| {
+        mailbox
+            .deposit_with_provenance(
+                "shared",
+                id,
+                "for codex",
+                EnvelopeProvenance::PeerAgent {
+                    msg_id: id.into(),
+                    from_peer: "claude:lead".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: id.into(),
+                    hop: 1,
+                    max_hops: 6,
+                    truncated_in_bus: false,
+                    withdrawal: false,
+                    labels: Default::default(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    to_provider: "codex".into(),
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+    };
+
+    assert!(!as_agent("codex", &inbox), "nothing waits yet");
+    let hooks: [(&str, &dyn Fn() -> bool); 2] = [("msg-inbox", &inbox), ("msg-stop", &stopped)];
+    for (id, hook) in hooks {
+        leave(id);
+        assert!(!as_agent("cursor", hook), "{id}: not cursor's");
+        assert_eq!(mailbox.pending("shared"), 1, "{id}");
+        assert!(as_agent("codex", hook), "{id}: codex reads its own");
+        assert_eq!(mailbox.pending("shared"), 0, "{id}");
+    }
+}
+
 /// A session id that is no UUID belongs to its provider. Only a hook that cannot tell its host, and
 /// says "claude", goes by the record that has the id.
 #[test]
