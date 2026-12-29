@@ -6204,6 +6204,9 @@ mod tests {
             "session_id": "sess-resolver-cli",
             "actor_kind": "codex"
         });
+        // Manvi, where there is one, judges a command line as the agent's that typed it.
+        let moves_main = ["git", "update-ref", "refs/heads/main"];
+        let gated = waylode_lib::harness::guard_command(&repo_str, &moves_main).is_err();
         let land_out = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
             repo: repo_str.clone(),
             action: "land".to_string(),
@@ -6213,8 +6216,23 @@ mod tests {
             session_json: Some(session.to_string()),
             resolver_session_json: Some(resolver_session.to_string()),
             ..Default::default()
-        })))
-        .expect("proposals land");
+        })));
+        if gated {
+            let drop_out = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
+                repo: repo_str.clone(),
+                action: "drop".to_string(),
+                ref_name: Some(summary.ref_name.clone()),
+                ..Default::default()
+            })));
+            for refused in [land_out, drop_out] {
+                let why = refused.expect_err("a ref moved past the gate");
+                assert!(why.contains("waylode_land_proposals"), "{why}");
+            }
+            assert_eq!(run_git(repo, &["rev-parse", "refs/heads/main"]), main_oid);
+            assert!(!run_git(repo, &["for-each-ref", &summary.ref_name]).is_empty());
+            return;
+        }
+        let land_out = land_out.expect("proposals land");
         assert_eq!(land_out["ok"], json!(true));
         let landed_oid = land_out["landed"]["landed_oid"]
             .as_str()
