@@ -133,6 +133,8 @@ pub use qos::QosTier;
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use read_cancel::CANCELLED_MESSAGE;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use runner::run_observed_with;
 pub use runner::{
     byte_tail, capture_command, found_but_failed_detail, is_spawn_not_found, run_captured,
     run_command, run_command_in, run_command_in_env, run_person_launch, CapturedOutput,
@@ -151,9 +153,8 @@ pub(crate) use runner::{
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use runner::{
     forced_failure_active, forced_failure_matches_arg, forced_failure_matches_substr,
-    run_observed_with, run_with_gate, run_with_gate_options, spawn_labels_during,
-    with_forced_deferral, with_forced_spawn_failure, with_forced_spawn_failure_of,
-    with_forced_spawn_failure_then,
+    run_with_gate, run_with_gate_options, spawn_labels_during, with_forced_deferral,
+    with_forced_spawn_failure, with_forced_spawn_failure_of, with_forced_spawn_failure_then,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]

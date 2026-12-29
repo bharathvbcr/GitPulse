@@ -1811,8 +1811,15 @@ mod tests {
             // `.local/bin` is where the agent's PATH looks first.
             let write = |name: &str, body: String| {
                 let path = bin.join(name);
-                std::fs::write(&path, body).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // Written with no process being created meanwhile: a child
+                // another test thread forks keeps the file open for writing
+                // until its exec, and the shell's own start of the program then
+                // fails with "Text file busy".
+                crate::procguard::with_inheritance_lock(|| {
+                    std::fs::write(&path, body)?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                })
+                .unwrap();
             };
             write(
                 "agent",
@@ -1845,7 +1852,7 @@ mod tests {
         /// Starts an agent and returns the pid it printed, and what came
         /// before it.
         fn start(&mut self, agent: &RemoteAgent<'_>, announce: bool) -> (i32, Vec<String>) {
-            use std::io::BufRead;
+            use std::io::{BufRead, Read};
             let dir = self.base.path().to_str().unwrap().to_owned();
             let mut command =
                 self.command(&remote_agent_command(&dir, "agent", &[], agent, announce));
@@ -1863,7 +1870,11 @@ mod tests {
                 }
                 before.push(line);
             }
-            panic!("the agent did not start: {before:?}");
+            let child = self.children.last_mut().unwrap();
+            let status = child.wait().unwrap();
+            let mut said = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut said);
+            panic!("the agent did not start ({status}): {before:?}\n{said}");
         }
 
         /// Whether the `nth` agent started has ended.
