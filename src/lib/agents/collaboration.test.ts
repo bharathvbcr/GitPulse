@@ -950,6 +950,17 @@ describe("undeliveredNote", () => {
     expect(note).toContain("peer_not_found: no peer");
   });
 
+  it("says that a post to an agent on another host stays here, and who can send it", () => {
+    const why = "not_an_agent: only an agent's message goes to another host";
+    const note = undeliveredNote(
+      receipt("remote:0123456789abcdef:claude:bob", { delivery_outcome: "bus_only", note: why })
+    );
+    expect(note).toContain("not sent to the agent on the other host");
+    expect(note).toContain("Ask an agent here to send it");
+    expect(note).toContain(why);
+    expect(note).not.toContain("stays in the inbox");
+  });
+
   it("is silent for a delivered post and for one that named nobody", () => {
     expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "queued_for_hook_boundary" }))).toBe("");
     expect(undeliveredNote(receipt(null, { delivery_outcome: "bus_only" }))).toBe("");

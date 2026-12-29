@@ -1508,7 +1508,8 @@ pub struct InboxMessageReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_outcome: Option<String>,
     /// What the person should know about it, when there is something: that the recipient's name
-    /// reaches nobody, or that the answered thread had no open ask.
+    /// reaches nobody, why the message does not go to another host, or that the answered thread
+    /// had no open ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -1522,14 +1523,23 @@ fn posted_receipt(
     message: crate::engine::agent_bus::AgentBusMessage,
 ) -> InboxMessageReceipt {
     let delivery = crate::mcp::a2a::deliver_to_recipient(repo_path, recipient, &message);
+    let outcome = delivery["delivery_outcome"].as_str();
+    let on_another_host = delivery["to_peer"]
+        .as_str()
+        .is_some_and(crate::engine::agent_bus::remote::is_remote_peer_id);
+    // An agent of another host is found, so nothing is unresolved: why the message stays here is
+    // said of its mailbox.
+    let why = if on_another_host && outcome == Some("bus_only") {
+        &delivery["mailbox"]["detail"]
+    } else {
+        &delivery["unresolved_target"]["detail"]
+    };
     InboxMessageReceipt {
         ok: true,
         thread_key,
         message,
-        delivery_outcome: delivery["delivery_outcome"].as_str().map(str::to_string),
-        note: delivery["unresolved_target"]["detail"]
-            .as_str()
-            .map(str::to_string),
+        delivery_outcome: outcome.map(str::to_string),
+        note: why.as_str().map(str::to_string),
     }
 }
 
@@ -2028,6 +2038,45 @@ mod tests {
             "{everything:?}"
         );
         assert_eq!(everything.len(), all.len());
+    }
+
+    #[test]
+    fn a_persons_reply_to_an_agent_of_another_host_says_why_it_stays_here() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(dir.path());
+        let lanes = dir.path().join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        // What an imported packet leaves: the other host and the agent on it.
+        let known = serde_json::json!({ "hosts": [{
+            "host_id": "0123456789abcdef", "label": "laptop",
+            "last_seen_ms": crate::engine::agent_bus::now_epoch_ms(),
+            "peers": [{ "peer_id": "claude:bob", "provider": "claude", "callsign": "bob" }],
+        }]});
+        std::fs::write(lanes.join("remote_peers.json"), known.to_string()).unwrap();
+
+        for to in ["remote:0123456789abcdef:claude:bob", "bob@laptop"] {
+            let recipient = crate::mcp::a2a::recipient_of(repo, Some(to));
+            let message = crate::engine::agent_bus::post_thread_message(
+                repo,
+                crate::engine::agent_bus::MessageOrigin::Person,
+                "developer",
+                recipient.stored.as_deref(),
+                Some("plan"),
+                "reply",
+                "use 8080",
+                None,
+            )
+            .unwrap();
+            let receipt = posted_receipt(repo, message.thread_key.clone(), &recipient, message);
+            assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
+            assert_eq!(
+                receipt.message.to_agent.as_deref(),
+                Some("remote:0123456789abcdef:claude:bob")
+            );
+            let note = receipt.note.expect("the reason");
+            assert!(note.starts_with("not_an_agent:"), "{note}");
+        }
     }
 
     #[test]
