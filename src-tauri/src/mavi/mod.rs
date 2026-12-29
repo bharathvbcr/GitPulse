@@ -914,6 +914,14 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
     if request.worktree_edits && mode == "preapproved" && !remote {
         args.extend(WORKTREE_EDIT_ARGS.map(str::to_owned));
     }
+    // Pass opted-in imported MCP servers only for local sessions when the
+    // person has turned on MCP actions in Settings → Agents.
+    if !remote && crate::tool_config::mavi_mcp_actions() {
+        if let Some(mcp_json) = mcp::active_imported_mcp_config_json() {
+            args.push("--mcp-config".into());
+            args.push(mcp_json);
+        }
+    }
     Ok(args)
 }
 
@@ -2372,13 +2380,34 @@ fn mcp_action(
             "Reconnecting MCP servers and reloading plugins is off. Turn it on in Settings → Agents.",
         ));
     }
-    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
     let session = state.get(id)?;
     // A repository can declare servers and plugins of its own, and its trust
     // may have been withdrawn since the thread started.
     if let MaviTarget::Local { root } = session.summary().target {
         crate::repository_trust::require(Path::new(&root))?;
     }
+    match action.trim() {
+        "enable_imported" | "disable_imported" => {
+            let enable = action.trim() == "enable_imported";
+            let name = server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CommandError::plain("An imported MCP server name is required."))?;
+            crate::workspace::importers::set_saved_mcp_server_enabled(name, enable)
+                .map_err(CommandError::plain)?;
+            let verb = if enable { "Enabled" } else { "Disabled" };
+            return Ok(session::MaviMcpActionResult {
+                ok: true,
+                requires_restart: true,
+                message: format!(
+                    "{verb} imported MCP server “{name}”. Restart the agent to apply."
+                ),
+            });
+        }
+        _ => {}
+    }
+    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
     session
         .mcp_action(action, server_name)
         .map_err(CommandError::plain)
@@ -2399,6 +2428,7 @@ pub async fn cmd_mavi_mcp_context(
         Ok(mcp::MaviMcpContext {
             actions_allowed: crate::tool_config::mavi_mcp_actions(),
             workspace_servers,
+            imported_servers: mcp::imported_servers_from_config(),
         })
     })
     .await

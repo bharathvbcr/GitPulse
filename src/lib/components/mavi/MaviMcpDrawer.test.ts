@@ -121,4 +121,25 @@ describe("MaviMcpDrawer", () => {
     expect(html).toContain('data-testid="mavi-mcp-server-remote-mcp"');
     expect(html).not.toContain("Declared by this repository");
   });
+
+  it("renders imported MCP servers with opt-in controls gated by actionsAllowed", () => {
+    const importedServers = [
+      { name: "orca-mcp", source: "orca", command: "npx", args: ["-y", "orca-mcp"], enabled: false },
+      { name: "cursor-db", source: "cursor", command: "node", args: ["db.js"], enabled: true },
+    ];
+
+    const off = show({ actionsAllowed: false, workspaceServers: [], importedServers });
+    expect(off).toContain('data-testid="mavi-mcp-imported-section"');
+    expect(off).toContain('data-testid="mavi-mcp-imported-orca-mcp"');
+    expect(off).toContain('data-testid="mavi-mcp-imported-cursor-db"');
+    expect(button(off, "mavi-mcp-toggle-imported-orca-mcp")).toContain("disabled");
+    expect(button(off, "mavi-mcp-toggle-imported-cursor-db")).toContain("disabled");
+    expect(off).not.toMatch(/authorized|trusted/i);
+
+    const on = show({ actionsAllowed: true, workspaceServers: [], importedServers });
+    expect(button(on, "mavi-mcp-toggle-imported-orca-mcp")).not.toContain("disabled");
+    expect(button(on, "mavi-mcp-toggle-imported-cursor-db")).not.toContain("disabled");
+    expect(on).toContain("Disabled");
+    expect(on).toContain("Enabled");
+  });
 });
