@@ -4394,7 +4394,7 @@ fn append_bus_message_in_lock(
             .all(|copy| open.iter().any(|ask| ask.seq == copy.seq))
         {
             return Err(CommandError::from(format!(
-                "ask_ended: the ask on thread '{key}' was answered, withdrawn or replaced before this copy was stored, so it was not sent; to ask again, send a new ask"
+                "ask_ended: the ask on thread '{key}' was answered, withdrawn or replaced before this copy was stored, so it was not sent; to ask again, send it with a new msg_id"
             )));
         }
     }

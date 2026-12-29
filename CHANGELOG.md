@@ -34,7 +34,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `remote_peers`, and a message goes to `<callsign>@<host>`. A send says it is queued
   until a packet is written, and read only when the other clone's receipt comes back.
   Imported messages are shown as untrusted, are delivered once, and never wake an idle
-  agent. See [Agents](docs/AGENTS_GUIDE.md).
+  agent. A packet writes this machine's checkout and home paths as `.` and `~`. See [Agents](docs/AGENTS_GUIDE.md).
 - **A message can say what its sender changed.** With `include_change_brief: true`,
   `waylode_agent_send` and `waylode_agent_handoff` have the server read the sender's
   checkout and store the head, branch, changed files, DevMap impact and freshness,
@@ -48,9 +48,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Pushed branches count in conflict checks.** `waylode_merge_conflicts` compares
   worktrees with recent remote-tracking branches too, as last fetched, and says how
   long ago that was. It never fetches.
-- **Inbox rows say whom to trust.** `waylode_agent_inbox`, `waylode_agent_peek` and
-  `waylode_agent_wait` mark each message as a person's, the steward's, an agent's of
-  this repository, or from another host.
+- **Inbox rows say whom to trust.** Every tool and resource that shows an agent stored
+  messages marks each one as a person's, the steward's, an agent's of this repository,
+  or from another host. Only a message verified as yours reads as yours.
+- **An ask to several agents is one ask.** Sent on a thread, it reaches up to 32 agents
+  as one turn. The first answer ends it, and withdrawing it takes back every unread copy
+  and tells each agent that has read one.
 - **The agent inbox names agents.** An agent with a callsign is shown by it, with the
   role and job it claims beside it and its id still on screen. A job, chosen from the
   toolbar or by clicking its chip, filters threads, peers and handoffs together. The
@@ -82,7 +85,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   host key and, where you approved it, your Mac's Claude sign-in. Two settings under
   **Settings → Agents**, both off by default, let Codex and custom agents run on SSH hosts,
   and let chats list and preview the files there. Turning either on asks you in a system
-  dialog. A chat reads files only below its own folder, and `@` names them from there. If a
+  dialog. Codex asks before each edit there; a custom agent decides itself what it asks.
+  A chat reads files only below its own folder, and `@` names them from there. If a
   saved runner is removed or added again, its chats go on: over your own ssh settings,
   without the Mac's sign-in, while the host is not saved. See
   [Manvi](docs/MANVI_CHAT.md#ssh).
@@ -958,7 +962,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The merge box and a pull request with conflicts.** It no longer says that Waylode does
   not hold the merge back while a conflict still does.
 - **Saving an ssh host whose first check fails.** The form no longer offers to save a host
-  that is already saved.
+  that is already saved, or where saving is always refused. A changed host key and a
+  refused sign-in now say what to do for that host.
 - **A worktree's code map written by a newer DevMap is left as it is.** Seeding a
   worktree replaced any map this version could not open, including an intact one
   from a newer DevMap. A map is replaced now only when it is missing, holds no
