@@ -3618,12 +3618,28 @@ at `0430734b` was the first scheduled run to reach the comparison with the
 `linux-x86_64` baseline, mostly seeded at `1e09a65e`. It failed on 14 lines.
 
 **Two were delays in the app, and are fixed.** Their baselines are taken again from
-the first run with the fixes.
+the first run with the fixes,
+[52146784483](https://github.com/bharathvbcr/GitPulse/actions/runs/52146784483).
 
 | row | baseline | run | cause |
 | --- | --- | --- | --- |
 | `commit_graph_history` / history_page_deep 5k graph-on, graph+bloom | 7.74 ms, 7.85 ms | 17.57 ms, 17.74 ms | git's pipes close just before it can be reaped. A poll in that gap had no pipe left to wake it and slept a whole 15 ms step. The wait is older than both runs and comes and goes. These two values are older than the rest of the file: `be4d773e` kept them from a slower run at `20ffb148`, because the run at `1e09a65e` already showed the wait. |
 | `mcp_protocol` / tools/call rejected argument | 48.4 us | 826.3 us | `9e9f1be4` moved the call inspector to a shared SQLite file and opened and closed it on every call, with a checkpoint and a sync at each close. |
+
+**That run's machine was slow.** Plain git, which runs none of our code, took 1.94
+times its baseline, and the median of 311 rows was 1.47 times. So 108 rows failed on
+time, and none on a counter. Only the rows of the two fixes were taken from it:
+
+| row | old baseline | new baseline |
+| --- | --- | --- |
+| history_page_first 5k graph-on, graph+bloom | 8.11 ms, 8.40 ms | 4.94 ms, 4.74 ms |
+| history_page_deep 5k graph-on, graph+bloom | 7.74 ms, 7.85 ms | 4.76 ms, 4.60 ms |
+| history_page_first 50k graph-on, graph+bloom | 22.88 ms, 22.97 ms | 15.00 ms, 14.46 ms |
+| history_page_deep 50k graph-on, graph+bloom | 23.78 ms, 23.36 ms | 15.65 ms, 15.09 ms |
+| tools/call rejected argument | 48.4 us | 231.6 us |
+
+They are upper bounds: a normal machine is faster still. The other 107 rows keep their
+baselines, so the job fails again whenever it lands on a machine this slow.
 
 **Counters that moved for a reason, taken into the baseline.** Landing a branch
 now scans it for secrets (`cd3b9029`, one scan per batch since `e930fdcf`), and a

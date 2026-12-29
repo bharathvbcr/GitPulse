@@ -36,6 +36,16 @@ and it does not repair folders: if others can change one that is there already, 
 users cannot open it, it stops without changing it. `wl` is part of the command line
 tools in the `waylode-cli` archive of a release; the desktop app does not install it.
 
+On Windows, a program that has the installed `policy.json` open, of any user, can
+prevent that it is replaced. The command then fails, or waits for that program, and the
+file stays as it was: close the program or restart the machine, and run it again.
+
+If `ProgramData` itself is a link, because it was moved to another drive, the command
+refuses it, since others may be able to change where the link leads. Waylode does read a
+policy there. To put one in place yourself, first make sure that only administrators can
+change or rename the link, the folder it leads to and the folder above that. Then give
+the folders and the file the permissions above, and look at `wl policy status`.
+
 ## `policy.json`
 
 ```json
