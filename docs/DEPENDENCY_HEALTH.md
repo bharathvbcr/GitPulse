@@ -12,11 +12,9 @@ RustSec advisory is ignored or filtered out.
 
 ## Code scanning
 
-CodeQL runs from `.github/workflows/codeql.yml`. [CODEQL_SETUP.md](CODEQL_SETUP.md)
-says what it covers and how to switch from GitHub's default setup, which ran
-before it. The framework ports stay in the scan, because they ship. An earlier
-version of `.github/codeql/codeql-config.yml` excluded them, but default setup
-never read that file.
+CodeQL runs from GitHub's default setup. [CODEQL_SETUP.md](CODEQL_SETUP.md) says
+what it covers. The framework ports are in the scan, because they ship. A config
+file here once excluded them, but default setup never read it.
 
 `vendor:check` (the upstream-drift half of `scripts/vendor-crates.mjs`) is not
 a CI gate: no upstream checkout exists on a runner, and drift is a refresh
@@ -322,6 +320,6 @@ one GLib (0.22.9) and one GTK (0.19.0), and neither `proc-macro-error` crate.
 
 Default setup was `configured` (weekly, last updated 2026-09-22) and had **0**
 open alerts on 2026-10-08. The config file could not be attached to it, because
-the custom-property endpoint returns 404 for this personal repository. The
-committed workflow described in [CODEQL_SETUP.md](CODEQL_SETUP.md) replaces it.
+the custom-property endpoint returns 404 for this personal repository. A committed
+workflow was tried instead and removed; see [CODEQL_SETUP.md](CODEQL_SETUP.md).
 
