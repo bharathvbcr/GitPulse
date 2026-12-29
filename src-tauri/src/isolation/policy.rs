@@ -2208,7 +2208,7 @@ mod tests {
     #[test]
     fn only_the_record_folders_of_the_shared_git_directory_are_protected() {
         let tmp = tempfile::tempdir().unwrap();
-        // Spelled as git names it, so that Windows has one spelling per folder.
+        // As the folders are given: on Windows not behind `\\?\`, which would name each twice.
         let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
         let (main, linked) = (root.join("main"), root.join("linked"));
         std::fs::create_dir(&main).unwrap();

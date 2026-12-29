@@ -4938,6 +4938,7 @@ fn runner_service_pins_host_key_and_resolves_ssh_env_for_mavi() {
 
 /// A thread runs through plain ssh, so a container runner, or another host than
 /// the runner's, is refused rather than reached around.
+#[cfg(unix)]
 #[test]
 fn a_chat_thread_never_reaches_the_machine_around_a_container() {
     use super::provision::RunnerTransport;
