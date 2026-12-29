@@ -9,6 +9,7 @@
    * poll. A failed refresh keeps the rows already on screen and says why.
    */
   import { onMount } from "svelte";
+  import { get } from "svelte/store";
   import CircleCheck from "@lucide/svelte/icons/circle-check";
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
@@ -17,15 +18,26 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { openExternal } from "../desktop/openExternal";
   import { reportPanelError } from "../diagnostics/report";
-  import { filterReviewRequests, groupReviewRequests } from "../github/inboxModel";
+  import {
+    checkoutForReviewRequest,
+    filterReviewRequests,
+    groupReviewRequests,
+    openCheckoutPaths,
+    openReviewRequest,
+  } from "../github/inboxModel";
+  import { checkoutsByRepository } from "../github/localCheckout";
+  import { openPullRequest } from "../github/openPullRequest";
   import { relativeAge } from "../github/remoteFilter";
   import type { ReviewRequest, ReviewRequestInbox } from "../github/types";
   import { invoke } from "../ipc/invoke";
+  import { repoStore } from "../stores/repoStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
 
   let inbox = $state<ReviewRequestInbox | null>(null);
+  /** The open repositories a review request can be opened in, by lowercase GitHub repository slug. */
+  let checkouts = $state.raw<ReadonlyMap<string, string>>(new Map());
   let loading = $state(false);
   let error = $state<string | null>(null);
   let query = $state("");
@@ -46,6 +58,9 @@
       if (!guard.isLive()) return;
       inbox = next;
       readAt = Date.now();
+      const { currentPath, openTabs } = get(repoStore);
+      const resolved = await checkoutsByRepository(openCheckoutPaths(currentPath, openTabs));
+      if (guard.isLive()) checkouts = resolved;
     } catch (cause) {
       if (!guard.isLive()) return;
       const copy = describeFailure({ verb: "read", object: "your review requests" }, cause);
@@ -56,6 +71,14 @@
   }
 
   async function open(row: ReviewRequest) {
+    try {
+      await openReviewRequest(row, checkouts, { openPullRequest, openExternal });
+    } catch (cause) {
+      error = reportPanelError("github", cause);
+    }
+  }
+
+  async function openOnGitHub(row: ReviewRequest) {
     try {
       await openExternal(row.url);
     } catch (cause) {
@@ -135,6 +158,7 @@
           <h4 class="mb-1 font-mono text-meta text-textMuted">{group.repoSlug}</h4>
           <ul class="space-y-1">
             {#each group.rows as row (row.number)}
+              {@const localPath = checkoutForReviewRequest(row, checkouts)}
               <li class="gp-card flex items-center gap-2 px-3 py-2">
                 <GitPullRequest size={14} class="shrink-0 text-accent" />
                 <div class="min-w-0 flex-1">
@@ -149,15 +173,29 @@
                     {#if relativeAge(row.updated_at, readAt)}<span class="ml-2">updated {relativeAge(row.updated_at, readAt)}</span>{/if}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  class="gp-icon-btn shrink-0"
-                  title="Open on GitHub"
-                  aria-label={`Open ${row.repo_slug} #${row.number} on GitHub`}
-                  onclick={() => void open(row)}
-                >
-                  <ExternalLink size={14} />
-                </button>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if localPath}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-inbox-open-local"
+                      title={`Open ${row.repo_slug} #${row.number} in Waylode`}
+                      onclick={() => void open(row)}
+                    >
+                      Open in repository
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    title="Open on GitHub"
+                    aria-label={`Open ${row.repo_slug} #${row.number} on GitHub`}
+                    onclick={() => void openOnGitHub(row)}
+                  >
+                    <ExternalLink size={14} />
+                  </button>
+                </div>
               </li>
             {/each}
           </ul>
