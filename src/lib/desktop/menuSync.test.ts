@@ -99,7 +99,7 @@ describe("serialized native menu updates", () => {
 function nativeLacking(unknown: ReadonlySet<string>) {
   const applied: MenuState[] = [];
   const send = vi.fn(async (sent: MenuState) => {
-    const id = [...sent.enabled, ...sent.checked, ...sent.labels.map((l) => l.id), sent.traySummary.id]
+    const id = [...sent.enabled, ...sent.checked, ...sent.labels.map((l) => l.id), sent.traySummary.id, ...Object.keys(sent.accelerators ?? {})]
       .find((candidate) => unknown.has(candidate));
     if (id !== undefined) throw refusal(id);
     applied.push(sent);
@@ -135,6 +135,24 @@ describe("a native refusal of one id costs that entry, not the menu", () => {
     expect(native.send).toHaveBeenCalledTimes(3);
     expect(refused).toHaveBeenCalledTimes(1);
     expect(native.applied[1].enabled).not.toContain(drifted);
+  });
+
+  it.each([
+    ["a label", { labels: [{ id: "drifted", text: "Drifted" }, { id: "fetch", text: "Fetch" }] }, { labels: [{ id: "fetch", text: "Fetch" }] }],
+    ["a shortcut", { accelerators: { drifted: "Cmd+9", fetch: "Cmd+F" } }, { accelerators: { fetch: "Cmd+F" } }],
+  ])("strips an id that only %s names", async (_name, extra, kept) => {
+    const native = nativeLacking(new Set(["drifted"]));
+    const refused = vi.fn();
+    await dropRefusedActions(native.send, refused)({ ...state(), ...extra });
+    expect(refused.mock.calls.map(([id]) => id)).toEqual(["drifted"]);
+    expect(native.applied[0]).toMatchObject(kept);
+  });
+
+  it("does not add a shortcuts list to a payload that had none", async () => {
+    const native = nativeLacking(new Set(["drifted"]));
+    const { accelerators: _none, ...base } = state();
+    await dropRefusedActions(native.send, vi.fn())({ ...base, enabled: ["open", "drifted"] });
+    expect(native.applied[0]).not.toHaveProperty("accelerators");
   });
 
   it("falls a refused tray summary back to open", async () => {

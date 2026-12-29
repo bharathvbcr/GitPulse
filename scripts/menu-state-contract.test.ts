@@ -281,6 +281,16 @@ describe("the frontend mirror matches MenuState::validate", () => {
     expect(broken((draft) => (draft.traySummary.id = "fetch"))).toBe(
       "Native menu state contains an unknown action: fetch",
     );
+    // Labels are sent for disabled items too, so an id can be unknown there alone.
+    expect(broken((draft) => draft.labels.push({ id: "not-an-action", text: "a" }))).toBe(
+      "Native menu state contains an unknown action: not-an-action",
+    );
+    expect(broken((draft) => (draft.accelerators = { "z-unknown": "Cmd+Z", "a-unknown": "Cmd+A" }))).toBe(
+      "Native menu state contains an unknown action: a-unknown",
+    );
+    expect(broken((draft) => (draft.accelerators = { fetch: "" }))).toBe(
+      "Native menu accelerator override is invalid",
+    );
     expect(broken((draft) => draft.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" }))).toBe(
       "Native menu state contains an invalid label",
     );

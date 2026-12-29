@@ -265,7 +265,9 @@ pub const MAX_REFUSED_ID_DETAIL_BYTES: usize = 1024;
 impl MenuState {
     /// The first id the native menu cannot act on, in the order `validate`
     /// checks them: `enabled`, then `checked` (unknown or not checkable), then
-    /// the tray summary.
+    /// the tray summary, `labels` and `accelerators`. Every list that carries
+    /// action ids is here: labels are also sent for disabled items, so an id
+    /// can be unknown in one list alone.
     pub fn unknown_action(&self) -> Option<&str> {
         self.enabled
             .iter()
@@ -285,6 +287,13 @@ impl MenuState {
                         | "section:history:graph"
                 ))
                 .then_some(self.tray_summary.id.as_str())
+            })
+            .or_else(|| {
+                self.labels
+                    .iter()
+                    .map(|label| label.id.as_str())
+                    .chain(self.accelerators.keys().map(String::as_str))
+                    .find(|id| !known_action(id))
             })
     }
 
@@ -362,7 +371,6 @@ impl MenuState {
         {
             return Err("Native menu state exceeds its entry limit".into());
         }
-        let known = known_action;
         if let Some(id) = self.unknown_action() {
             return Err(format!(
                 "{UNKNOWN_ACTION_ERROR}: {}",
@@ -371,7 +379,7 @@ impl MenuState {
         }
         let mut labels = HashSet::new();
         for label in &self.labels {
-            if !known(&label.id) || label.text.len() > 2048 || !labels.insert(&label.id) {
+            if label.text.len() > 2048 || !labels.insert(&label.id) {
                 return Err("Native menu state contains an invalid label".into());
             }
         }
@@ -458,12 +466,8 @@ impl MenuState {
         if self.accelerators.len() > 64 {
             return Err("Native menu overrides exceed their entry limit".into());
         }
-        for (id, accel) in &self.accelerators {
-            if !known(id)
-                || accel.is_empty()
-                || accel.len() > 64
-                || accel.chars().any(char::is_control)
-            {
+        for accel in self.accelerators.values() {
+            if accel.is_empty() || accel.len() > 64 || accel.chars().any(char::is_control) {
                 return Err("Native menu accelerator override is invalid".into());
             }
         }

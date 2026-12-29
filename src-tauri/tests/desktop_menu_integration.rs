@@ -359,7 +359,8 @@ mod event_delivery {
 fn an_unknown_action_refusal_names_the_id_it_refused() {
     use waylode_lib::desktop::actions;
     use waylode_lib::desktop::state::{
-        MenuState, MAX_REFUSED_ID_DETAIL_BYTES, REFUSED_ID_MAX_CHARS, UNKNOWN_ACTION_ERROR,
+        MenuLabel, MenuState, MAX_REFUSED_ID_DETAIL_BYTES, REFUSED_ID_MAX_CHARS,
+        UNKNOWN_ACTION_ERROR,
     };
     use waylode_lib::ipc_error::IpcErrorKind;
 
@@ -383,6 +384,24 @@ fn an_unknown_action_refusal_names_the_id_it_refused() {
             &|s: &mut MenuState| s.tray_summary.id = actions::FETCH.into(),
             "fetch",
         ),
+        // Labels are sent for disabled items too, and shortcuts for every
+        // rebound one, so either can be the only list that names the id.
+        (
+            &|s: &mut MenuState| {
+                s.labels.push(MenuLabel {
+                    id: "retired-label".into(),
+                    text: "Retired".into(),
+                })
+            },
+            "retired-label",
+        ),
+        (
+            &|s: &mut MenuState| {
+                s.accelerators
+                    .insert("retired-shortcut".into(), "Cmd+9".into());
+            },
+            "retired-shortcut",
+        ),
     ] {
         let error = refusal(mutate);
         assert_eq!(error.kind, IpcErrorKind::MenuActionRefused, "{id}");
@@ -404,6 +423,13 @@ fn an_unknown_action_refusal_names_the_id_it_refused() {
     assert!(hostile.len() > MAX_REFUSED_ID_DETAIL_BYTES);
     assert_eq!(error.kind, IpcErrorKind::Unclassified);
     assert_eq!(error.detail, None);
+
+    // A known id with a bad value is not an unknown id: nothing to strip.
+    let error = refusal(&|s: &mut MenuState| {
+        s.accelerators.insert(actions::FETCH.into(), String::new());
+    });
+    assert_eq!(error.kind, IpcErrorKind::Unclassified);
+    assert_eq!(error.message, "Native menu accelerator override is invalid");
 
     // Any other refusal stays unclassified, even when an unknown id is also present.
     let error = refusal(&|s: &mut MenuState| {

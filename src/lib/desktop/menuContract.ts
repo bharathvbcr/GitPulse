@@ -186,9 +186,11 @@ export function withoutRefusedActions(state: MenuState, refused: ReadonlySet<str
     enabled: state.enabled.filter(keep),
     checked: state.checked.filter(keep),
     labels: state.labels.filter((label) => keep(label.id)),
-    accelerators: Object.fromEntries(
-      Object.entries(state.accelerators ?? {}).filter(([id]) => keep(id)),
-    ),
+    ...(state.accelerators && {
+      accelerators: Object.fromEntries(
+        Object.entries(state.accelerators).filter(([id]) => keep(id)),
+      ),
+    }),
     traySummary: keep(state.traySummary.id)
       ? state.traySummary
       : { ...state.traySummary, id: "open" },
@@ -233,13 +235,16 @@ export function menuStateProblem(state: MenuState): string | null {
     state.checked.find((id) => !isKnownAction(id) || !isCheckable(id)) ??
     ((TRAY_SUMMARY_IDS as readonly string[]).includes(state.traySummary.id)
       ? undefined
-      : state.traySummary.id);
+      : state.traySummary.id) ??
+    state.labels.find((label) => !isKnownAction(label.id))?.id ??
+    // Rust keeps these in a BTreeMap, so it meets them in sorted order.
+    Object.keys(state.accelerators ?? {}).sort().find((id) => !isKnownAction(id));
   if (unknown !== undefined) {
     return `${UNKNOWN_ACTION_ERROR}: ${refusedIdDisplay(unknown)}`;
   }
   const labelIds = new Set<string>();
   for (const label of state.labels) {
-    if (!isKnownAction(label.id) || over(label.text) || labelIds.has(label.id)) {
+    if (over(label.text) || labelIds.has(label.id)) {
       return "Native menu state contains an invalid label";
     }
     labelIds.add(label.id);
@@ -312,8 +317,8 @@ export function menuStateProblem(state: MenuState): string | null {
   if (accelerators.length > MENU_LIMITS.accelerators) {
     return "Native menu overrides exceed their entry limit";
   }
-  for (const [id, accel] of accelerators) {
-    if (!isKnownAction(id) || !accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
+  for (const [, accel] of accelerators) {
+    if (!accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
       return "Native menu accelerator override is invalid";
     }
   }
