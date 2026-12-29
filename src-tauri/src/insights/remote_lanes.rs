@@ -12,7 +12,8 @@
 //! They are committed work, not uncommitted files, so
 //! `waylode_collision_risk` does not read them.
 
-use crate::engine::git_cli::{git_text, resolve_git_common_dir};
+use crate::engine::agent_bus::identity::has_unseen_character;
+use crate::engine::git_cli::{git_captured_with_stdin_timeout, resolve_git_common_dir};
 use crate::engine::git_reader::{configured_remote_names, default_base, is_remote_head};
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::gix_refs::{for_each_ref_oids, GixRead};
@@ -22,7 +23,7 @@ use crate::ipc_error::CommandError;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Most remote branches one answer carries, newest first.
 pub(crate) const MAX_REMOTE_BRANCHES: usize = 32;
@@ -31,13 +32,19 @@ pub(crate) const MAX_REMOTE_BRANCHES: usize = 32;
 /// counted in `left_out_old`, never dropped in silence.
 const MAX_TIP_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+/// Longest one answer is worked on. It is asked for beside other reads, so it is
+/// given up, and says so, rather than hold them.
+pub(crate) const READ_BUDGET: Duration = Duration::from_secs(5);
+
 /// Linked worktrees whose own `FETCH_HEAD` is looked at.
 const MAX_FETCH_HEADS: usize = 1024;
 
 /// One branch as last fetched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteBranch {
-    /// The full ref name, `refs/remotes/<remote>/<branch>`.
+    /// The full ref name, `refs/remotes/<remote>/<branch>`. Another host chose
+    /// it, so a character a reader would not see is written as an escape, which
+    /// no ref name can hold itself.
     pub ref_name: String,
     pub head: String,
     /// Age of its newest commit by committer date, which the pushing host set.
@@ -135,16 +142,30 @@ impl RemoteBranches {
 ///
 /// Left out without being counted, because another lane already stands for
 /// them: the default branch and whatever it contains, the upstream of a branch
-/// checked out in `lanes`, a commit some lane is on or has in its history, a
-/// fetched pull request ref, and a remote's own `HEAD` pointer.
-pub(crate) fn remote_branches(repo: &Path, lanes: &[Lane<'_>], room: usize) -> RemoteBranches {
-    match read(repo, lanes, room.min(MAX_REMOTE_BRANCHES)) {
+/// checked out in `lanes`, or the branch it pushes to under its own name, a
+/// commit some lane is on or has in its history, a fetched pull request ref, and
+/// a remote's own `HEAD` pointer.
+///
+/// It takes at most `within`, and never longer than [`READ_BUDGET`].
+pub(crate) fn remote_branches(
+    repo: &Path,
+    lanes: &[Lane<'_>],
+    room: usize,
+    within: Duration,
+) -> RemoteBranches {
+    let until = Instant::now() + within.min(READ_BUDGET);
+    match read(repo, lanes, room.min(MAX_REMOTE_BRANCHES), until) {
         Ok(found) => found,
         Err(error) => RemoteBranches::failed(error.into_message()),
     }
 }
 
-fn read(repo: &Path, lanes: &[Lane<'_>], room: usize) -> Result<RemoteBranches, CommandError> {
+fn read(
+    repo: &Path,
+    lanes: &[Lane<'_>],
+    room: usize,
+    until: Instant,
+) -> Result<RemoteBranches, CommandError> {
     let now = super::claims::now_ms();
     let mut found = RemoteBranches {
         ok: true,
@@ -169,17 +190,20 @@ fn read(repo: &Path, lanes: &[Lane<'_>], room: usize) -> Result<RemoteBranches, 
         .iter()
         .map(|lane| lane.head)
         .filter(|oid| is_full_oid(oid));
-    let contained: BTreeSet<&str> = heads
+    let tips: BTreeSet<&str> = heads
         .chain(base)
         .chain(default.remote_head.as_deref())
         .collect();
-    let raw = unmerged(repo, &contained)
-        // A head or a remote HEAD that no longer resolves must not hide every
-        // branch another clone pushed.
-        .or_else(|_| unmerged(repo, &base.into_iter().collect()))?;
+    let raw = unmerged(repo, &commits_among(repo, &tips, until)?, until)?;
 
-    let upstreams = upstreams_of(repo, lanes)?;
     let remotes = configured_remote_names(repo);
+    let mut own = upstreams_of(repo, lanes, until)?;
+    // `git push` without `-u` records no upstream. Once the checkout amends or
+    // rebases, what it pushed is no ancestor of it either, and would be another
+    // clone's work in conflict with itself.
+    for branch in lanes.iter().filter_map(|lane| lane.branch) {
+        own.extend(remotes.iter().map(|r| format!("refs/remotes/{r}/{branch}")));
+    }
     for line in raw.lines() {
         let mut fields = line.split('\0');
         let (Some(name), Some(oid), Some(date), Some(symref)) =
@@ -191,7 +215,7 @@ fn read(repo: &Path, lanes: &[Lane<'_>], room: usize) -> Result<RemoteBranches, 
             || is_remote_head(&remotes, name)
             || name.starts_with(LEGACY_PR_REF_PREFIX)
             || Some(name) == default_ref.as_deref()
-            || upstreams.contains(name)
+            || own.contains(name)
         {
             continue;
         }
@@ -204,7 +228,7 @@ fn read(repo: &Path, lanes: &[Lane<'_>], room: usize) -> Result<RemoteBranches, 
             found.left_out_cap += 1;
         } else {
             found.items.push(RemoteBranch {
-                ref_name: name.to_string(),
+                ref_name: shown(name),
                 head: oid.to_string(),
                 tip_age_ms,
             });
@@ -213,9 +237,75 @@ fn read(repo: &Path, lanes: &[Lane<'_>], room: usize) -> Result<RemoteBranches, 
     Ok(found)
 }
 
+/// `name` with the characters a reader would not see written out.
+fn shown(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if has_unseen_character(c.encode_utf8(&mut [0; 4])) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `git args` ended at `until`, and never asked twice: what did not answer in
+/// time once will not the second time.
+fn git_until(
+    repo: &Path,
+    args: &[&str],
+    stdin: &str,
+    until: Instant,
+) -> Result<String, CommandError> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(CommandError::from(
+            "not read in time: the branches other clones pushed took too long to look up",
+        ));
+    }
+    let ran = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), left)?;
+    if !ran.success || ran.incomplete.is_some() {
+        return Err(CommandError::from(format!(
+            "git {} gave no whole answer: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&ran.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
+}
+
+/// The commits `names` stand for. A checkout with no commit yet has a head of
+/// zeros, and a remote `HEAD` can point at a branch that is gone: one of those
+/// would make git refuse the question the rest are part of.
+fn commits_among(
+    repo: &Path,
+    names: &BTreeSet<&str>,
+    until: Instant,
+) -> Result<BTreeSet<String>, CommandError> {
+    let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
+    let raw = git_until(repo, &["cat-file", "--batch-check"], &asked, until)?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let oid = fields.next().filter(|oid| is_full_oid(oid))?;
+            (fields.next() == Some("commit")).then(|| oid.to_string())
+        })
+        .collect())
+}
+
 /// The remote-tracking refs no commit of `contained` has in its history,
 /// newest first, one `refname NUL oid NUL date NUL symref` line each.
-fn unmerged(repo: &Path, contained: &BTreeSet<&str>) -> Result<String, CommandError> {
+fn unmerged(
+    repo: &Path,
+    contained: &BTreeSet<String>,
+    until: Instant,
+) -> Result<String, CommandError> {
     let not_merged: Vec<String> = contained
         .iter()
         .map(|tip| format!("--no-merged={tip}"))
@@ -227,19 +317,25 @@ fn unmerged(repo: &Path, contained: &BTreeSet<&str>) -> Result<String, CommandEr
     ];
     args.extend(not_merged.iter().map(String::as_str));
     args.push("refs/remotes/");
-    git_text(repo, &args)
+    git_until(repo, &args, "", until)
 }
 
 /// The full upstream refs of the branches checked out in `lanes`.
-fn upstreams_of(repo: &Path, lanes: &[Lane<'_>]) -> Result<HashSet<String>, CommandError> {
+fn upstreams_of(
+    repo: &Path,
+    lanes: &[Lane<'_>],
+    until: Instant,
+) -> Result<HashSet<String>, CommandError> {
     let checked_out: HashSet<&str> = lanes.iter().filter_map(|lane| lane.branch).collect();
-    let raw = git_text(
+    let raw = git_until(
         repo,
         &[
             "for-each-ref",
             "--format=%(refname:lstrip=2)%00%(upstream)",
             "refs/heads/",
         ],
+        "",
+        until,
     )?;
     Ok(raw
         .lines()

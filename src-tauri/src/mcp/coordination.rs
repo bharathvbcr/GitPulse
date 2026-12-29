@@ -18,6 +18,7 @@ use crate::insights::remote_lanes::{self, Lane, RemoteBranches};
 use crate::insights::{InsightsSnapshot, WorktreeFacet, SNAPSHOT_DEADLINE};
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -39,15 +40,21 @@ fn beside_within(
 ) -> Value {
     let began = Instant::now();
     let late = || started.elapsed() >= deadline;
-    let coordination = coordination(snapshot, &late);
+    // One listing for both sections, made at most once.
+    let listed = OnceCell::new();
+    let checkouts = |repo: &str| {
+        listed
+            .get_or_init(|| listed_worktrees(&snapshot.worktrees, repo))
+            .clone()
+    };
+    let coordination = coordination(snapshot, &checkouts, &late);
     let remote = if late() {
         RemoteBranches::failed(LATE.to_string())
     } else {
-        let lanes: Vec<Lane<'_>> = snapshot.worktrees.items.iter().map(Lane::from).collect();
-        remote_lanes::remote_branches(
-            Path::new(&snapshot.repo_path),
-            &lanes,
-            remote_lanes::MAX_REMOTE_BRANCHES,
+        remote_section(
+            &snapshot.repo_path,
+            checkouts(&snapshot.repo_path),
+            deadline.saturating_sub(started.elapsed()),
         )
     };
     let spent = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -56,6 +63,32 @@ fn beside_within(
     document["stages_ms"]["coordination"] = json!(spent);
     document["duration_ms"] = json!(snapshot.duration_ms.saturating_add(spent));
     document
+}
+
+/// The branches other clones pushed, beside the checkouts in `listed`. Without
+/// every checkout a branch of this clone would read as another's, so a listing
+/// that failed is this section's failure too.
+fn remote_section(
+    repo: &str,
+    listed: Result<Vec<WorktreeInfo>, CommandError>,
+    within: Duration,
+) -> RemoteBranches {
+    let checkouts = match listed {
+        Ok(checkouts) => checkouts,
+        Err(error) => {
+            return RemoteBranches::failed(format!(
+                "the checkouts here could not be listed, so which branches are another clone's is not known: {}",
+                error.message()
+            ))
+        }
+    };
+    let lanes: Vec<Lane<'_>> = checkouts.iter().map(Lane::from).collect();
+    remote_lanes::remote_branches(
+        Path::new(repo),
+        &lanes,
+        remote_lanes::MAX_REMOTE_BRANCHES,
+        within,
+    )
 }
 
 const LATE: &str = "not read: the snapshot had used all its time";
@@ -95,7 +128,11 @@ fn listed_worktrees(facet: &WorktreeFacet, repo: &str) -> Result<Vec<WorktreeInf
 
 /// Each part that could not be read is `null` and named in `error`: an empty
 /// list is only ever "looked, and there is none".
-fn coordination(snapshot: &InsightsSnapshot, late: &dyn Fn() -> bool) -> Value {
+fn coordination(
+    snapshot: &InsightsSnapshot,
+    checkouts: &dyn Fn(&str) -> Result<Vec<WorktreeInfo>, CommandError>,
+    late: &dyn Fn() -> bool,
+) -> Value {
     let repo = snapshot.repo_path.as_str();
     let mut section = json!({
         "peers": null, "jobs": null, "open_handoffs": null, "unread": null, "remote_peers": null,
@@ -114,9 +151,7 @@ fn coordination(snapshot: &InsightsSnapshot, late: &dyn Fn() -> bool) -> Value {
     if late() {
         return finished(section, vec![LATE.to_string()]);
     }
-    let listing = agent_bus::list_reconciled_peers_beside(repo, observation, &|repo| {
-        listed_worktrees(&snapshot.worktrees, repo)
-    });
+    let listing = agent_bus::list_reconciled_peers_beside(repo, observation, checkouts);
     let peers = match listing {
         Ok(listing) => {
             let completeness = a2a::peer_completeness(&listing);
@@ -256,7 +291,8 @@ fn peer_row(peer: &ReconciledPeer) -> Value {
     })
 }
 
-/// Every job a visible peer or an open handoff names, with who is on it.
+/// Every job a visible peer or an open handoff names, with who is on it, and how
+/// many there are.
 fn jobs(peers: &[ReconciledPeer], handoffs: &[agent_bus::AgentWorkHandoff]) -> Value {
     let mut jobs: BTreeMap<String, (Vec<&str>, usize)> = BTreeMap::new();
     for peer in peers {
@@ -269,10 +305,11 @@ fn jobs(peers: &[ReconciledPeer], handoffs: &[agent_bus::AgentWorkHandoff]) -> V
             jobs.entry(job.clone()).or_default().1 += 1;
         }
     }
+    let total = jobs.len();
     let rows = jobs.into_iter().take(MAX_ROWS).map(|(job_id, (peers, open))| {
         json!({ "job_id": job_id, "peers": peers, "open_handoffs": open })
     });
-    Value::Array(rows.collect())
+    json!({ "total": total, "items": rows.collect::<Vec<_>>() })
 }
 
 #[cfg(test)]

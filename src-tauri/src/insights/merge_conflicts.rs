@@ -227,12 +227,21 @@ pub(crate) fn merge_conflicts_within(
         max_pairs,
     );
     let lanes: Vec<Lane<'_>> = listing.iter().map(Lane::from).collect();
-    let remote = remote_lanes::remote_branches(&repo, &lanes, room);
+    let remote = remote_lanes::remote_branches(&repo, &lanes, room, budget);
     listing.extend(remote.items.iter().map(RemoteBranch::as_lane));
     let refs: Vec<&WorktreeInfo> = listing.iter().collect();
     let mut read = merge_conflicts_from_lanes(&repo, &refs, None, max_pairs, budget);
     read.remote_branches = Some(remote);
     read
+}
+
+/// Whether `lane` is a branch another clone pushed ([`remote_lanes`]), and not a
+/// checkout or a pull request here.
+fn is_remote_lane(lane: &WorktreeInfo) -> bool {
+    lane.path.starts_with("refs/remotes/")
+        && !lane
+            .path
+            .starts_with(crate::github::orchestrate::LEGACY_PR_REF_PREFIX)
 }
 
 /// How many more lanes fit beside `lanes` without passing the lane cap or
@@ -294,6 +303,8 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
 /// Prioritizes pairs with the highest changed-file overlap ahead of
 /// `(default_base, lane_i)` pairs and active/dirty lanes, with deterministic
 /// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first.
+/// Pairs with a branch another clone pushed come after every other, and what those
+/// branches hold never decides whether the filter works for the rest.
 /// Lanes that exceed `MAX_DIFF_PATHS_PER_LANE`, do not share the verified
 /// common base (for example, stacked or rebased branches), or whose `diff-tree`
 /// fails/times out are conservatively marked unfilterable and checked. Skipped-due-to-cap pairs are never marked `Clean`;
@@ -364,12 +375,24 @@ pub fn merge_conflicts_from_lanes(
     }
 
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
-    let heads: Vec<(&str, &str)> = selected
+    // Answered on their own: a pair with a branch another clone pushed gets the
+    // time the pairs of this clone leave.
+    let here = selected
         .iter()
-        .map(|&(a, b)| (valid_lanes[a].head.as_str(), valid_lanes[b].head.as_str()))
-        .collect();
-    for (&(a, b), verdict) in selected.iter().zip(verdicts(repo, &heads, overall)) {
-        record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
+        .take_while(|&&(a, b)| !is_remote_lane(valid_lanes[a]) && !is_remote_lane(valid_lanes[b]))
+        .count();
+    let (here, elsewhere) = selected.split_at(here);
+    for part in [here, elsewhere] {
+        if part.is_empty() {
+            continue;
+        }
+        let heads: Vec<(&str, &str)> = part
+            .iter()
+            .map(|&(a, b)| (valid_lanes[a].head.as_str(), valid_lanes[b].head.as_str()))
+            .collect();
+        for (&(a, b), verdict) in part.iter().zip(verdicts(repo, &heads, overall)) {
+            record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
+        }
     }
     out.pairs_checked = out.clean + out.conflict + out.unknown;
     let capped = (out.pairs_checked as usize) < candidate_total;
@@ -823,14 +846,33 @@ fn build_candidate_pairs(
         return (all_distinct_pairs(), HashMap::new());
     };
 
-    let Some(verified_heads) = verify_common_base_lanes(repo, lanes, base_oid, overall) else {
+    let (remote, local): (Vec<&WorktreeInfo>, Vec<&WorktreeInfo>) =
+        lanes.iter().copied().partition(|lane| is_remote_lane(lane));
+    let Some(mut verified_heads) = verify_common_base_lanes(repo, &local, base_oid, overall) else {
         return (all_distinct_pairs(), HashMap::new());
     };
 
-    let Some(changed_by_head) = collect_diff_tree_paths(repo, lanes, Some(base_oid), overall)
+    let Some(mut changed_by_head) = collect_diff_tree_paths(repo, &local, Some(base_oid), overall)
     else {
         return (all_distinct_pairs(), HashMap::new());
     };
+    // A long or huge pushed branch can pass a bound of either read. Then only the
+    // pushed branches go unfiltered. One stacked on a checkout shares commits with
+    // it, so it is not verified here and pairs with every lane.
+    if !remote.is_empty() {
+        let read = verify_common_base_lanes(repo, lanes, base_oid, overall).zip(
+            collect_diff_tree_paths(repo, &remote, Some(base_oid), overall),
+        );
+        if let Some((verified, changed)) = read {
+            verified_heads.extend(
+                remote
+                    .iter()
+                    .filter(|lane| verified.contains(&lane.head))
+                    .map(|lane| lane.head.clone()),
+            );
+            changed_by_head.extend(changed);
+        }
+    }
 
     let mut unfilterable: Vec<usize> = Vec::new();
     let mut file_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -1099,6 +1141,7 @@ fn prioritize_pairs(
             _ => 0,
         };
         (
+            is_remote_lane(lanes[i]) || is_remote_lane(lanes[j]),
             usize::MAX - overlap,
             u8::from(!involves_default),
             2u8.saturating_sub(active_count),
@@ -2127,6 +2170,75 @@ mod stream_tests {
             report.conflict, 1,
             "expected conflict pair checked: {report:?}"
         );
+    }
+
+    /// However much a branch another clone pushed has in common with a checkout,
+    /// and however long it is, the checkouts here are answered first and as if it
+    /// were not there.
+    #[test]
+    fn a_pushed_branch_neither_outranks_nor_unfilters_the_checkouts() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        for file in ["shared.txt", "x.txt", "y.txt", "other.txt"] {
+            write(&root, file, "base\n");
+        }
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let oid = |rev: &str| {
+            crate::engine::git_cli::git_text(&root, &["rev-parse", rev])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let base = oid("HEAD");
+        let lane = |name: &str, files: &[&str]| {
+            git_in(&root, &["checkout", "-q", "--detach", &base]);
+            for file in files {
+                write(&root, file, &format!("{name}\n"));
+            }
+            git_in(&root, &["commit", "-q", "-a", "-m", name]);
+            make_synthetic_wt(&root, name, oid("HEAD"), false)
+        };
+        let a = lane("a", &["shared.txt", "x.txt", "y.txt"]);
+        let b = lane("b", &["other.txt"]);
+        let c = lane("c", &["shared.txt"]);
+        let mut far = lane("far", &["shared.txt", "x.txt", "y.txt"]);
+        far.path = "refs/remotes/origin/far".into();
+
+        let refs = [&far, &a, &b, &c];
+        let one = merge_conflicts_from_lanes(&root, &refs, None, 1, TOTAL_BUDGET);
+        assert_eq!((one.pairs_checked, one.conflict), (1, 1), "{one:?}");
+        assert!(one.truncated, "{one:?}");
+        let paths = [&one.items[0].a_path, &one.items[0].b_path];
+        assert!(!paths.contains(&&far.path), "{one:?}");
+
+        // Past what one walk follows, only the pushed branch loses the filter.
+        let mut stream = String::new();
+        for n in 1..=MAX_REV_LIST_COMMITS + 1 {
+            stream.push_str("commit refs/heads/long\ncommitter a <a@b.test> 1700000000 +0000\n");
+            stream.push_str(&format!(
+                "data 1\n.\n{}",
+                if n == 1 {
+                    format!("from {base}\n")
+                } else {
+                    String::new()
+                }
+            ));
+            stream.push('\n');
+        }
+        let ran = crate::engine::git_cli::git_captured_with_stdin(
+            &root,
+            &["fast-import", "--quiet"],
+            stream.as_bytes(),
+        )
+        .unwrap();
+        assert!(ran.success, "{}", String::from_utf8_lossy(&ran.stderr));
+        far.head = oid("refs/heads/long");
+        let refs = [&a, &b, &c, &far];
+        let long = merge_conflicts_from_lanes(&root, &refs, None, 10, TOTAL_BUDGET);
+        assert!(long.ok, "{long:?}");
+        assert_eq!(long.disjoint_skipped, 2, "a and c with b: {long:?}");
+        assert_eq!(long.pairs_checked, 4, "{long:?}");
     }
 
     fn make_synthetic_wt(root: &Path, name: &str, head: String, is_main: bool) -> WorktreeInfo {

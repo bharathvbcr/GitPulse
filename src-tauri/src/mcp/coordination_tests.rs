@@ -43,7 +43,8 @@ fn the_insights_document_says_who_is_at_work_and_what_waits_for_the_caller() {
     assert_eq!(section["ok"], true, "{section}");
     assert_eq!(section["error"], "");
     assert_eq!(section["peers"]["live"], 2, "{section}");
-    let jobs = &section["jobs"][0];
+    assert_eq!(section["jobs"]["total"], 1, "{section}");
+    let jobs = &section["jobs"]["items"][0];
     assert_eq!(jobs["job_id"], "gp-7", "{section}");
     assert_eq!(jobs["peers"].as_array().unwrap().len(), 2, "{section}");
     assert_eq!(jobs["open_handoffs"], 1, "{section}");
@@ -115,6 +116,44 @@ fn the_section_stands_on_the_snapshots_own_scan() {
         "{section}"
     );
     assert!(document["stages_ms"]["coordination"].is_u64());
+}
+
+/// Without every checkout, a branch pushed from the one that is missing would
+/// be listed as another clone's.
+#[test]
+fn branches_are_not_judged_by_a_listing_that_failed() {
+    let (_dir, repo) = trusted_git_repo();
+    let failed = Err(CommandError::from("git worktree list was refused"));
+    let found = remote_section(&repo, failed, Duration::from_secs(5));
+    assert!(!found.ok, "{found:?}");
+    assert!(found.error.contains("was refused"), "{found:?}");
+
+    // A listing the snapshot cut is made again, for both sections at once.
+    let mut snapshot = crate::insights::snapshot(&repo);
+    let whole = snapshot.worktrees.items.len();
+    snapshot.worktrees.items.clear();
+    snapshot.worktrees.truncated = true;
+    assert_eq!(
+        listed_worktrees(&snapshot.worktrees, &repo).unwrap().len(),
+        whole
+    );
+}
+
+#[test]
+fn jobs_past_the_room_are_counted() {
+    let peers: Vec<ReconciledPeer> = (0..MAX_ROWS + 5)
+        .map(|n| {
+            serde_json::from_value(json!({
+                "peer_id": format!("claude:{n}"), "provider": "claude", "surface": "terminal",
+                "worktree_path": "/r", "turn_state": "running", "updated_at_ms": 1,
+                "job_id": format!("gp-{n:02}"), "liveness": "live",
+            }))
+            .unwrap()
+        })
+        .collect();
+    let found = jobs(&peers, &[]);
+    assert_eq!(found["total"], MAX_ROWS + 5);
+    assert_eq!(found["items"].as_array().unwrap().len(), MAX_ROWS);
 }
 
 #[test]

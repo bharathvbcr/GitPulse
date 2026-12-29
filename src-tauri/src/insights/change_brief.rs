@@ -389,12 +389,13 @@ impl ChangeBrief {
         out.fitted(MAX_CHANGE_BRIEF_BYTES).ok()
     }
 
-    fn lengths(&self) -> [usize; 4] {
+    fn lengths(&self) -> [usize; 5] {
         [
             self.files.len(),
             self.impact.symbols.len(),
             self.impact.tests.len(),
             self.collisions.files.len(),
+            self.collisions.files.iter().map(|c| c.branches.len()).sum(),
         ]
     }
 
@@ -452,6 +453,16 @@ fn impact_of(
         };
         return (impact, None, false);
     };
+    // Nothing was walked, so no reach was found: to report it as none would call the commits the
+    // sender made harmless.
+    if summary.change == "clean" {
+        let impact = BriefImpact {
+            error: "there is no uncommitted change to measure; committed work is not covered"
+                .into(),
+            ..BriefImpact::default()
+        };
+        return (impact, None, false);
+    }
     let symbols: Vec<BriefSymbol> = summary
         .impacted
         .iter()
@@ -500,24 +511,24 @@ fn collisions_of(
     names: &mut Names,
 ) -> (BriefCollisions, bool) {
     let own = context.worktree.path.as_str();
+    let mut cut = risk.truncated;
     let rows: Vec<BriefCollision> = risk
         .items
         .iter()
         .filter_map(|item| {
-            let others = item
+            let path = names.keep(&item.path)?;
+            let mut branches: Vec<String> = item
                 .worktrees
                 .iter()
-                .filter(|party| !same_path(&party.path, own));
-            Some(BriefCollision {
-                path: names.keep(&item.path)?,
-                branches: others
-                    .take(MAX_COLLISIONS)
-                    .map(|party| party.branch.clone().unwrap_or_else(|| "detached".into()))
-                    .collect(),
-            })
+                .filter(|party| !same_path(&party.path, own))
+                .map(|party| party.branch.clone().unwrap_or_else(|| "detached".into()))
+                .collect();
+            cut |= branches.len() > MAX_COLLISIONS;
+            branches.truncate(MAX_COLLISIONS);
+            Some(BriefCollision { path, branches })
         })
         .collect();
-    let cut = risk.truncated || rows.len() > MAX_COLLISIONS;
+    cut |= rows.len() > MAX_COLLISIONS;
     let collisions = BriefCollisions {
         ok: risk.ok,
         error: reason(&risk.error),

@@ -3802,7 +3802,7 @@ fn build_tools() -> Vec<Value> {
                     "coordination": ok_error_output(
                         json!({
                             "peers": { "type": ["object", "null"] },
-                            "jobs": { "type": ["array", "null"] },
+                            "jobs": { "type": ["object", "null"] },
                             "open_handoffs": { "type": ["object", "null"] },
                             "unread": { "type": ["object", "null"] },
                             "unread_note": { "type": "string" },
@@ -6838,10 +6838,13 @@ fn workbench_message(error: crate::workbench::WorkbenchError) -> String {
 /// (`the_retry_is_bounded_and_respects_the_deadline`). So the worst case is a
 /// first pass that ends just inside the window, the delay, and a second pass of
 /// up to 12 s: [`WORST_CASE_DEFERRED_READ`] (5 s + 2 x 12 s = 29 s as a ceiling
-/// that counts both passes at their maximum), under the 60 s
-/// `DEFAULT_CALL_BUDGET` (pinned by a test in `gitpulse-mcp`). The retry itself
-/// is owned by [`crate::engine::process::deferral_retry`], which the policy
-/// gate's binding lookup shares.
+/// that counts both passes at their maximum), plus, for each pass, the read of
+/// the branches other clones pushed (`remote_lanes::READ_BUDGET`, 5 s): it ends
+/// with the snapshot's clock, but the lookups before its first git child do not.
+/// That makes 39 s, under the 60 s `DEFAULT_CALL_BUDGET` (pinned by a test in
+/// `gitpulse-mcp`). The retry itself is owned by
+/// [`crate::engine::process::deferral_retry`], which the policy gate's binding
+/// lookup shares.
 pub(crate) use crate::engine::process::deferral_retry::{retry_once_on_deferral, DeferralRetry};
 
 /// Longest a read may run, counted from the start of the request, and still be
@@ -6850,12 +6853,14 @@ pub(crate) use crate::engine::process::deferral_retry::{retry_once_on_deferral, 
 const DEFERRAL_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A ceiling on one insights read that was deferred and retried: the retry
-/// window, plus two passes each at the snapshot's soft deadline and one spawn's
-/// wait for budget. `gitpulse-mcp` asserts it stays under its per-call budget.
+/// window, plus two passes each at the snapshot's soft deadline, one spawn's
+/// wait for budget and the look at pushed branches. `gitpulse-mcp` asserts it
+/// stays under its per-call budget.
 pub const WORST_CASE_DEFERRED_READ: std::time::Duration = std::time::Duration::from_secs(
     DEFERRAL_RETRY_WINDOW.as_secs()
         + 2 * (insights::SNAPSHOT_DEADLINE.as_secs()
-            + crate::engine::process::SPAWN_QUEUE_BUDGET.as_secs()),
+            + crate::engine::process::SPAWN_QUEUE_BUDGET.as_secs()
+            + insights::remote_lanes::READ_BUDGET.as_secs()),
 );
 
 /// [`retry_once_on_deferral`] for an insights payload: marks every deferred

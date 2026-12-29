@@ -74,6 +74,47 @@ fn an_index_that_answered_gives_the_reach_and_its_freshness() {
     assert_eq!(freshness.indexed_head.as_deref(), Some(c2.as_str()));
 }
 
+/// With no uncommitted change nothing is walked. Reported as an impact of none,
+/// it would call every commit the sender made harmless.
+#[test]
+fn a_clean_checkout_says_its_impact_was_not_measured() {
+    let (dir, _c1, _c2) = crate::codeintel::blast::tests::indexed_blast_fixture();
+    write(dir.path(), ".git/info/exclude", ".devmap/\n");
+    let brief = brief(&dir);
+    assert_eq!(brief.files_total, 0, "{brief:?}");
+    assert!(!brief.impact.ok, "{brief:?}");
+    assert!(!brief.impact.complete);
+    assert!(
+        brief.impact.error.contains("committed work is not covered"),
+        "{brief:?}"
+    );
+    assert!(
+        brief.headline().contains("impact not known"),
+        "{}",
+        brief.headline()
+    );
+}
+
+#[test]
+fn branches_of_a_shared_file_past_the_room_are_said_to_be_cut() {
+    let (main, _parent, linked) = crate::test_support::repo_with_worktrees(MAX_COLLISIONS + 1);
+    for root in linked.iter().map(|p| p.as_path()).chain([main.path()]) {
+        write(root, "seed.txt", &format!("{}", root.display()));
+    }
+    let whole = brief(&main);
+    assert_eq!(whole.collisions.files.len(), 1, "{whole:?}");
+    assert_eq!(whole.collisions.files[0].branches.len(), MAX_COLLISIONS);
+    assert!(whole.truncated, "{whole:?}");
+
+    // So is a list another host sent too long.
+    let mut sent = whole;
+    sent.truncated = false;
+    let kept = sent.received(1).expect("kept");
+    assert!(!kept.truncated, "{kept:?}");
+    sent.collisions.files[0].branches.push("one-more".into());
+    assert!(sent.received(1).expect("kept").truncated);
+}
+
 #[test]
 fn a_name_that_looks_like_a_credential_is_counted_and_not_shown() {
     let dir = committed();

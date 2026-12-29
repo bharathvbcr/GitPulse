@@ -5,6 +5,7 @@
 //! holds, and what is left out or unknown is said.
 
 use super::*;
+use crate::engine::git_cli::git_text;
 use crate::insights::merge_conflicts::merge_conflicts;
 use crate::test_support::{git_in, repo_with_worktrees, write};
 use std::path::PathBuf;
@@ -107,6 +108,82 @@ fn a_ref_another_lane_already_stands_for_is_not_a_second_lane() {
     assert_eq!(remote.total, 1);
 }
 
+/// `git push` without `-u` records no upstream, and an amend leaves what was
+/// pushed outside the checkout's history: it is still this clone's own branch.
+#[test]
+fn a_branch_pushed_from_here_and_then_amended_is_no_other_clones_work() {
+    let (_main, _parent, linked, root) = fixture(1);
+    commit_file(&linked[0], "seed.txt", "first try");
+    git_in(
+        &linked[0],
+        &["update-ref", "refs/remotes/origin/agent/00", "HEAD"],
+    );
+    write(&linked[0], "seed.txt", "second try");
+    git_in(
+        &linked[0],
+        &["commit", "-q", "-a", "--amend", "-m", "again"],
+    );
+    pushed(&root, "other", "other.txt", "x");
+
+    let read = merge_conflicts(root.to_str().unwrap());
+
+    assert_eq!(read.conflict, 0, "{read:?}");
+    let remote = read.remote_branches.expect("reported");
+    assert!(remote.ok, "{remote:?}");
+    assert_eq!(names(&remote), ["refs/remotes/origin/other"]);
+}
+
+/// A checkout with no commit yet, and a remote `HEAD` whose branch is gone, are
+/// no commits: git refuses a question that names one.
+#[test]
+fn a_head_that_is_no_commit_costs_no_other_lane_its_exclusion() {
+    let (_main, _parent, linked, root) = fixture(1);
+    commit_file(&linked[0], "one.txt", "1");
+    git_in(
+        &linked[0],
+        &["update-ref", "refs/remotes/origin/pushed", "HEAD"],
+    );
+    commit_file(&linked[0], "two.txt", "2");
+    pushed(&root, "other", "other.txt", "x");
+    git_in(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+        ],
+    );
+    let head = git_text(&linked[0], &["rev-parse", "HEAD"]).unwrap();
+    let (none, missing) = ("0".repeat(40), "9".repeat(40));
+    let lanes: Vec<Lane<'_>> = [head.trim(), &none, &missing]
+        .into_iter()
+        .map(|head| Lane { head, branch: None })
+        .collect();
+
+    let found = remote_branches(&root, &lanes, 8, READ_BUDGET);
+
+    assert!(found.ok, "{found:?}");
+    assert_eq!(names(&found), ["refs/remotes/origin/other"]);
+}
+
+#[test]
+fn a_character_nobody_sees_is_written_out_in_a_name() {
+    let (_main, _parent, _linked, root) = fixture(0);
+    pushed(&root, "fix\u{200b}ed", "a.txt", "x");
+    let found = remote_branches(&root, &[], 8, READ_BUDGET);
+    assert_eq!(names(&found), ["refs/remotes/origin/fix\\u{200b}ed"]);
+}
+
+#[test]
+fn a_look_that_has_no_time_left_says_so() {
+    let (_main, _parent, _linked, root) = fixture(0);
+    pushed(&root, "other", "other.txt", "x");
+    let found = remote_branches(&root, &[], 8, Duration::ZERO);
+    assert!(!found.ok, "{found:?}");
+    assert!(found.error.contains("not read in time"), "{found:?}");
+    assert!(found.items.is_empty());
+}
+
 #[test]
 fn an_old_branch_and_one_past_the_room_are_counted_not_dropped() {
     let (_main, _parent, _linked, root) = fixture(0);
@@ -135,7 +212,7 @@ fn an_old_branch_and_one_past_the_room_are_counted_not_dropped() {
     git_in(&root, &["update-ref", "refs/remotes/origin/old", "HEAD"]);
     git_in(&root, &["switch", "-q", "main"]);
 
-    let found = remote_branches(&root, &[], 2);
+    let found = remote_branches(&root, &[], 2, READ_BUDGET);
 
     assert!(found.ok, "{found:?}");
     assert_eq!(found.items.len(), 2, "{found:?}");
@@ -187,19 +264,23 @@ fn the_age_of_the_last_fetch_is_the_newest_of_any_worktree() {
         .unwrap()
         .set_modified(hour_ago)
         .unwrap();
-    let old = remote_branches(&root, &[], 8).last_fetch_age_ms.unwrap();
+    let old = remote_branches(&root, &[], 8, READ_BUDGET)
+        .last_fetch_age_ms
+        .unwrap();
     assert!((3_600_000..3_700_000).contains(&old), "{old}");
 
     let private = git_text(&linked[0], &["rev-parse", "--git-path", "FETCH_HEAD"]).unwrap();
     std::fs::write(linked[0].join(private.trim()), "").unwrap();
-    let recent = remote_branches(&root, &[], 8).last_fetch_age_ms.unwrap();
+    let recent = remote_branches(&root, &[], 8, READ_BUDGET)
+        .last_fetch_age_ms
+        .unwrap();
     assert!(recent < 600_000, "{recent}");
 }
 
 #[test]
 fn refs_that_cannot_be_read_are_a_failed_read_not_an_empty_one() {
     let dir = tempfile::tempdir().unwrap();
-    let found = remote_branches(dir.path(), &[], 8);
+    let found = remote_branches(dir.path(), &[], 8, READ_BUDGET);
     assert!(!found.ok);
     assert!(!found.error.is_empty());
 }
