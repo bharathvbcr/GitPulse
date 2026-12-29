@@ -3116,9 +3116,28 @@ impl ApprovalTicketArgs {
 
 fn approval_ticket_spec() -> Spec {
     Spec::Obj {
-        desc: "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)",
+        desc: if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+            "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)"
+        } else {
+            "Do not send. The Manvi this build is made for takes no approval tickets, so a call with one is refused"
+        },
         schema: ApprovalTicketArgs::object_schema,
     }
+}
+
+/// The ticket a call came with. One that could not be passed on is refused here,
+/// so its caller does not read Manvi's refusal as a verdict on the ticket.
+fn given_ticket(
+    ticket: Option<Box<ApprovalTicketArgs>>,
+) -> Result<Option<crate::harness::approval_ticket::ApprovalTicket>, String> {
+    if ticket.is_some() && !crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+        return Err(
+            "This build's Manvi takes no approval tickets, so `approval_ticket` cannot allow \
+             this. Nothing was sent to GitHub. Ask a person to do it in Waylode."
+                .into(),
+        );
+    }
+    Ok(ticket.map(|t| t.into_ticket()))
 }
 
 tool_args! {
@@ -9533,6 +9552,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_create" => {
             let a: PrCreateArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9580,7 +9600,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let ticket = a.approval_ticket.map(|t| t.into_ticket());
             let policy = match ticket.as_ref() {
                 Some(ticket) => {
                     crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
@@ -9598,6 +9617,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_review" => {
             let a: PrReviewArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9631,7 +9651,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::github::ensure_approval_head(&a.repo_path, &remote, &action)
                 .map_err(CommandError::into_message)?;
             let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
-            let ticket = a.approval_ticket.map(|t| t.into_ticket());
             let policy = crate::github::judge_pr_action(&lines, |words| match ticket.as_ref() {
                 Some(ticket) => {
                     crate::harness::guard_command_with_ticket(&a.repo_path, words, ticket)
@@ -9653,6 +9672,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_merge" => {
             let a: PrMergeArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let remote =
@@ -9688,7 +9708,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let ticket = a.approval_ticket.map(|t| t.into_ticket());
             let policy = match ticket.as_ref() {
                 Some(ticket) => {
                     crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
@@ -9796,6 +9815,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_execute_plan" => {
             let a: PrExecutePlanArgs = parse(name, arguments)?;
+            let approval_ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let merge_method = match a.merge_method.as_deref() {
@@ -9822,7 +9842,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 expected_head_shas,
                 rate_limit_delay_ms: a.rate_limit_delay_ms,
                 admin: a.admin.unwrap_or(false),
-                approval_ticket: a.approval_ticket.map(|t| t.into_ticket()),
+                approval_ticket,
             };
             // The command gate, the merge gate and the receipt check all live in
             // `execute_plan`, the one function every surface calls: each merge
@@ -13123,6 +13143,44 @@ mod tests {
             "{name} takes fields it does not name"
         );
         assert_bounded(name, schema["properties"].as_object().unwrap());
+    }
+
+    /// A ticket the pinned Manvi cannot read is refused with that reason, before
+    /// anything is checked or sent. The folder is no repository, so an answer about
+    /// it would show that the call went on.
+    #[test]
+    fn a_ticket_this_build_cannot_pass_on_is_refused_before_anything_runs() {
+        if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = json!({
+            "version": 1, "ticket_id": "tkt_1", "nonce": "n".repeat(32), "repo": "a/b",
+            "plan_digest": "d".repeat(64), "items": [{"number": 1, "action": "merge"}],
+            "issued_at": "2026-12-29T00:00:00Z", "expires_at": "2026-12-29T00:05:00Z",
+            "issued_by": "me", "key_id": "0".repeat(16), "signature": "c2ln",
+        });
+        let head = "a".repeat(40);
+        for (name, more) in [
+            ("waylode_pr_create", json!({"title": "t", "base": "main"})),
+            (
+                "waylode_pr_review",
+                json!({"number": 1, "verdict": "comment", "body": "b"}),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({"number": 1, "method": "merge", "head_oid": head}),
+            ),
+        ] {
+            let mut arguments = more;
+            arguments["repo_path"] = json!(dir.path().to_str().unwrap());
+            arguments["approval_ticket"] = ticket.clone();
+            let refused = handle_tool_call(name, &arguments).unwrap_err();
+            assert!(
+                refused.contains("takes no approval tickets"),
+                "{name}: {refused}"
+            );
+        }
     }
 
     #[test]
