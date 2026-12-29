@@ -31,7 +31,8 @@ function card(name: string, input: Record<string, unknown>, approval: Partial<No
 /** What a person reads: the markup without its tags and comments. */
 const read = (html: string) =>
   html
-    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/<!--[^>]*-->/)
+    .join("")
     .replace(/<[^>]*>/g, " ")
     .replaceAll("&lt;", "<")
     .replaceAll("&quot;", '"')
