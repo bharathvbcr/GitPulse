@@ -733,10 +733,9 @@ on in **Settings → Features**. A thread whose worktree is gone is no longer fo
 
 ## Not yet
 
-Codex or ACP threads on an SSH host, with attachments, or chosen from the
-`&` menu; restoring files to a turn from the conversation, delegations that
-survive a restart of Waylode, and a remote daemon that keeps the agent alive
-across disconnects.
+Attachments in Codex or ACP threads; restoring files to a turn from the
+conversation, delegations that survive a restart of Waylode, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 

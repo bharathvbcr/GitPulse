@@ -44,6 +44,14 @@ describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () 
     expect(read("..", "components", "mavi", "MaviNewThread.svelte")).toMatch(/remote=\{where === "ssh"\}\s+backend=\{agent\}/);
   });
 
+  it("documents Codex and custom agents on SSH hosts as something that works", () => {
+    const docs = (name: string) => read("..", "..", "..", "docs", name).replace(/\s+/g, " ");
+    const notYet = docs("MANVI_CHAT.md").split("## Not yet")[1].split("## ")[0];
+    expect(notYet).toContain("Attachments in Codex or ACP threads");
+    expect(notYet).not.toMatch(/SSH host|`&` menu/);
+    expect(docs("FEATURES.md")).toContain("Codex or a custom ACP agent (both local, and on your SSH hosts once you turn that on in Settings)");
+  });
+
   it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {
     const rust = read("..", "..", "..", "src-tauri", "src", "mavi", "mod.rs");
     const match = rust.match(/pub\(crate\) const SSH_MODES: \[&str; \d+\] = \[([^\]]*)\];/);
