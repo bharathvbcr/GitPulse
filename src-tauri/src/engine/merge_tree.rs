@@ -2290,3 +2290,56 @@ mod cache_policy_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod add_beside_others_tests {
+    use super::*;
+
+    /// Git itself, beside a record that is made and not yet written.
+    #[test]
+    fn an_add_is_tried_again_when_another_worktree_is_being_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let record = repo.join(".git/worktrees/other");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(record.join("gitdir"), "/away/.git\n").unwrap();
+        let common = record.join("commondir");
+        let lane = dir.path().join("lane");
+        let lane = lane.to_str().unwrap();
+        let add = || git_text(&repo, &["worktree", "add", "--detach", lane, "HEAD"]);
+
+        // It is written while the second try is waited for.
+        std::fs::write(&common, "").unwrap();
+        let mut tries = 0;
+        let added = add_beside_others(|| {
+            tries += 1;
+            if tries == 2 {
+                std::fs::write(&common, "../..\n").unwrap();
+            }
+            add()
+        });
+        assert!(added.is_ok(), "{:?}", added.err());
+        assert_eq!(tries, 2);
+        assert!(Path::new(lane).join(".git").exists());
+
+        // One that stays unwritten is told, as is any other error, which is not tried again.
+        std::fs::write(&common, "").unwrap();
+        for (path, expected) in [("again", ADD_ATTEMPTS), ("lane", 1)] {
+            let path = dir.path().join(path);
+            let path = path.to_str().unwrap();
+            if expected == 1 {
+                std::fs::write(&common, "../..\n").unwrap();
+            }
+            let mut tries = 0;
+            let refused = add_beside_others(|| {
+                tries += 1;
+                git_text(&repo, &["worktree", "add", "--detach", path, "HEAD"])
+            });
+            assert!(refused.is_err());
+            assert_eq!(tries, expected, "{}", refused.unwrap_err().message());
+        }
+    }
+}
