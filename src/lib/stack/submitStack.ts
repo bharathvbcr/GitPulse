@@ -25,8 +25,29 @@ export interface StackPrPlan {
   readonly items: readonly StackPrPlanItem[];
 }
 
-export const STACK_NAV_START = "<!-- waylode:stack-nav:start -->";
-export const STACK_NAV_END = "<!-- waylode:stack-nav:end -->";
+export const STACK_NAV_START = "<!-- waylode:stack -->";
+export const STACK_NAV_END = "<!-- /waylode:stack -->";
+export const LEGACY_STACK_NAV_START = "<!-- waylode:stack-nav:start -->";
+export const LEGACY_STACK_NAV_END = "<!-- waylode:stack-nav:end -->";
+
+const STACK_NAV_MARKER_PAIRS: readonly (readonly [string, string])[] = [
+  [STACK_NAV_START, STACK_NAV_END],
+  [LEGACY_STACK_NAV_START, LEGACY_STACK_NAV_END],
+];
+
+function findStackNavBlock(
+  text: string,
+): { start: number; end: number; endMarkerLength: number } | null {
+  for (const [startMarker, endMarker] of STACK_NAV_MARKER_PAIRS) {
+    const start = text.indexOf(startMarker);
+    if (start < 0) continue;
+    const end = text.indexOf(endMarker, start + startMarker.length);
+    if (end > start) {
+      return { start, end, endMarkerLength: endMarker.length };
+    }
+  }
+  return null;
+}
 
 function humanizeBranchTitle(branch: string): string {
   const leaf = branch.split("/").pop() ?? branch;
@@ -168,11 +189,10 @@ export function buildStackNavigationTable(
 /** Inserts or updates the stack navigation block inside an existing PR description. */
 export function upsertStackNavigationBody(existingBody: string, navBlock: string): string {
   const trimmed = existingBody.trim();
-  const startIdx = trimmed.indexOf(STACK_NAV_START);
-  const endIdx = trimmed.indexOf(STACK_NAV_END);
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = trimmed.slice(0, startIdx).trimEnd();
-    const after = trimmed.slice(endIdx + STACK_NAV_END.length).trimStart();
+  const block = findStackNavBlock(trimmed);
+  if (block) {
+    const before = trimmed.slice(0, block.start).trimEnd();
+    const after = trimmed.slice(block.end + block.endMarkerLength).trimStart();
     return [before, navBlock, after].filter(Boolean).join("\n\n");
   }
   return trimmed ? `${trimmed}\n\n${navBlock}` : navBlock;
@@ -180,7 +200,9 @@ export function upsertStackNavigationBody(existingBody: string, navBlock: string
 
 /** The branches a description's stack table lists, bottom first. */
 function listedBranches(body: string): string[] {
-  const table = body.slice(body.indexOf(STACK_NAV_START), body.indexOf(STACK_NAV_END));
+  const block = findStackNavBlock(body);
+  if (!block) return [];
+  const table = body.slice(block.start, block.end);
   // The branch is the first name in backticks of its row; the heading rows have none.
   const rows = table.split("\n").filter((line) => line.startsWith("| "));
   return rows.flatMap((line) => /`([^`]+)`/.exec(line)?.[1] ?? []);
@@ -217,7 +239,7 @@ export async function fillStackTables(
     if (!number) continue;
     try {
       const { body, body_truncated } = await io.read(number);
-      if (body_truncated || !body.includes(STACK_NAV_START) || !body.includes(STACK_NAV_END)) continue;
+      if (body_truncated || !findStackNavBlock(body)) continue;
       const top = listedBranches(body).at(-1);
       if (top !== undefined && !branches.has(top)) continue;
       const next = upsertStackNavigationBody(body, buildStackNavigationTable(plan, item.branch, created));

@@ -111,9 +111,11 @@
   import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
+  import PullRequestStackNavBar from "./PullRequestStackNavBar.svelte";
   import ReviewThreadCard from "./ReviewThreadCard.svelte";
   import AiReviewPanel from "../AiReviewPanel.svelte";
   import ManviReviewSection from "./ManviReviewSection.svelte";
+  import type { PrStackContext } from "../../github/prStackChain";
   import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
@@ -146,6 +148,8 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    stackContext = null,
+    onSelectPr = undefined,
     revision = undefined,
   }: {
     repoPath: string;
@@ -177,6 +181,10 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Ordered stack context when this PR is part of a multi-PR chain. */
+    stackContext?: PrStackContext | null;
+    /** Switches the active expanded pull request when a sibling in the stack is clicked. */
+    onSelectPr?: (number: number) => void;
     /**
      * The listing row's version (its `updated_at` and CI status). When the
      * parent's background refresh sees it move, the detail reloads in place
@@ -1685,6 +1693,13 @@
         {#if updatedAt !== null}<span title={formatDate(updatedAt / 1000)}>updated {formatAge(updatedAt, readAt)}</span>{/if}
         <span>as of {formatSnapshotTime(readAt)}</span>
       </div>
+      {#if stackContext && stackContext.total >= 2}
+        <PullRequestStackNavBar
+          {stackContext}
+          currentNumber={number}
+          {onSelectPr}
+        />
+      {/if}
     </div>
     {#if loadError}
       <div class="gp-notice" data-tone="danger" role="alert">

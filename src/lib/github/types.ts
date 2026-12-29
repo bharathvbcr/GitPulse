@@ -899,7 +899,7 @@ export interface GitHubWriteTarget {
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
-    | {
+  | {
       kind: "create";
       title: string;
       body: string;

@@ -255,26 +255,21 @@
         if (pushBeforeCreate && item.needsPush) {
           submitProgress = `Pushing ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
-          // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          // with the harness, enforces `--force-with-lease --force-if-includes`
+          // for restacked branches, and offers a push past a secret-scan refusal.
+          const pushed = await repoStore.push(undefined, item.branch, true, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
         if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          if ($repoStore.currentBranch !== item.branch) {
-            switched = true;
-            const outcome = await repoStore.checkoutBranch(item.branch);
-            if (!outcome.ok) {
-              throw new Error(`Failed to check out ${item.branch} before opening PR.`);
-            }
-          }
-          const navTable = buildStackNavigationTable(plan, item.branch);
+          const navTable = buildStackNavigationTable(plan, item.branch, created);
           const action: PrAction = {
             kind: "create",
             title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
             body: upsertStackNavigationBody("", navTable),
             base: item.baseBranch,
+            head: item.branch,
             draft: stackPrDraft,
           };
           const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes));
