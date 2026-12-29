@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { overlapScanIncomplete, sharedScanIncomplete } from "../insights/collisionScan";
 import type { CollisionRisk } from "../insights/types";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import type { ConsoleContext, ConsoleScriptSuggestion } from "./consoleContext";
@@ -155,9 +156,10 @@ function addCollisionSuggestions(
   const shared = collision.shared_worktree_files ?? 0;
   if (overlap <= 0 && shared <= 0) return;
 
+  const atLeast = (floor: boolean) => (floor ? "at least " : "");
   const parts: string[] = [];
-  if (overlap > 0) parts.push(`${overlap} overlapping ${overlap === 1 ? "file" : "files"} across worktrees`);
-  if (shared > 0) parts.push(`${shared} dirty ${shared === 1 ? "file" : "files"} in shared worktree`);
+  if (overlap > 0) parts.push(`${atLeast(overlapScanIncomplete(collision))}${overlap} overlapping ${overlap === 1 ? "file" : "files"} across worktrees`);
+  if (shared > 0) parts.push(`${atLeast(sharedScanIncomplete(collision))}${shared} dirty ${shared === 1 ? "file" : "files"} in shared worktree`);
   const reason = parts.join(" · ");
 
   candidates.push(

@@ -32,6 +32,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const sessions = new Map();
       /** Every `cmd_terminal_ack` the view sent, so a painted chunk that never released its credit fails a check. */
       const acks = [];
+      /** The dock's first overlap scan fails; a check reads what it says then, and turns this off. */
+      let overlapScanFails = true;
+      /** How often the page asked the host for an overlap scan. */
+      let overlapScans = 0;
+      const overlapScan = (over) => ({
+        ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
+        failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
+      });
       let written = [];
       /** The session the visible terminal last wrote to. */
       let lastWriteId = "";
@@ -208,6 +216,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_agent_defaults":
             if (!bypassDefaults) throw new Error(`Unimplemented fixture: ${cmd}`);
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
+          case "cmd_collision_risk":
+            overlapScans++;
+            if (overlapScanFails) throw new Error("the overlap scan did not start");
+            return overlapScan();
           case "cmd_terminal_ack":
             acks.push({ sessionId: args.sessionId, bytes: args.bytes });
             if (rings.has(args.sessionId) && detachedIds.has(args.sessionId)) refusedAcks.push(args);
@@ -676,6 +688,32 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           const ackDeadline = performance.now() + 2000;
           while (performance.now() < ackDeadline && !acks.some((row) => row.sessionId === "fixture-1" && Number.isInteger(row.bytes) && row.bytes >= 1 && row.bytes <= 4096)) await wait(20);
+          // The dock, fed the way the app feeds it: by the backend's event.
+          const { emit } = await import("@tauri-apps/api/event");
+          const pushScan = async (over) => {
+            await emit("collision-risk-updated", { repo_path: "/fixture/GitPulse", risk: overlapScan(over) });
+            await wait();
+          };
+          {
+            const chip = () => visible('[data-testid^="terminal-collision-"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
+            const scanned = async (over) => {
+              await pushScan(over);
+              return chip();
+            };
+            const failed = chip();
+            overlapScanFails = false;
+            check("a failed overlap scan does not leave the dock looking clear",
+              () => failed.startsWith("Collisions unverified | Collisions unverified — ") && failed.length > 60, () => failed);
+            const short = { unscanned_worktrees: 12, truncated: true };
+            const clear = [await scanned(short), await scanned({})];
+            const overlap = await scanned({ ...short, overlapping_files: 1, worktrees_involved: 2,
+              items: [{ path: "src/a.ts", worktrees: [{ path: "/w/a", branch: "a", agent_kind: "claude" }, { path: "/w/b", branch: "b", agent_kind: "claude" }] }] });
+            await scanned({});
+            check("an overlap scan that stopped short does not leave the dock looking clear",
+              () => clear[0] === "Collisions unverified | Collisions unverified — 128 of 140 worktrees checked" && clear[1] === "", () => JSON.stringify(clear));
+            check("and an overlap it did find is named, as a minimum",
+              () => overlap === "1+ cross-worktree collisions | 1+ cross-worktree collisions — src/a.ts (128 of 140 worktrees checked)", () => overlap);
+          }
           check("painted output is acknowledged to the PTY", () => {
             const rows = acks.filter((row) => row.sessionId === "fixture-1");
             if (!rows.length) throw new Error(`cmd_terminal_ack was not called; saw ${JSON.stringify(acks.slice(0, 4))}`);
@@ -1882,6 +1920,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => JSON.stringify([visible(".xterm-rows")[0]?.style.outlineColor, getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor]));
           [...document.querySelectorAll('[data-testid="dock-section-console"]')].find((el) => el.getClientRects().length).click(); await wait();
           check("the console command field has an accessible name", () => !!label("Console command"));
+          {
+            const chips = () => visible('[data-testid^="dock-console-ctx-collision"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
+            await pushScan({ unscanned_worktrees: 12, truncated: true });
+            // Growing the dock gives the panel new props. What it was pushed about this repository still stands.
+            const scansBefore = overlapScans;
+            button("Expand the dock").click(); await wait(); button("Restore dock size").click(); await wait();
+            check("resizing the dock asks for no new overlap scan", () => overlapScans === scansBefore, () => `${overlapScans - scansBefore} scans; ${chips()}`);
+            const short = chips();
+            await pushScan({});
+            const clean = chips();
+            check("the Console says so too when an overlap scan stopped short",
+              () => short === "Collisions unverified | 128 of 140 worktrees checked" && clean === "", () => JSON.stringify([short, clean]));
+          }
           {
             // Console has no tabs: a tab chord there belongs to the command
             // field, so it must open nothing and must not be swallowed.

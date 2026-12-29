@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
+import { failedCollisionScan } from "../insights/collisionScan";
 import type { CollisionRisk } from "../insights/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
@@ -105,7 +106,24 @@ describe("DockConsoleSection SSR & contracts", () => {
     expect(body).toContain("3 conflicted");
     expect(body).toContain('data-testid="dock-console-ctx-collision"');
     expect(body).toContain("3 overlapping");
+    // The scan did not read every worktree: the count is a floor, as in the header.
+    const partial = renderSection({ collision: { ...collision, unscanned_worktrees: 4, truncated: true } });
+    expect(partial).toContain("3+ overlapping");
+    expect(partial).toContain("at least 2 overlapping files across worktrees");
     expect(body).toContain("git diff --name-only --diff-filter=U");
+
+    // Nothing found, but not everything read, or nothing at all: not clear either.
+    const none = { ...collision, overlapping_files: 0, shared_worktree_files: 0 };
+    const chip = 'data-testid="dock-console-ctx-collision-unverified"';
+    const short = renderSection({ collision: { ...none, unscanned_worktrees: 4, truncated: true } });
+    expect(short).toContain(chip);
+    expect(short).toContain("Collisions unverified");
+    expect(short).toContain("worktrees checked");
+    const failed = renderSection({ collision: failedCollisionScan("the scan did not start") });
+    expect(failed).toContain(chip);
+    expect(failed).toContain("the scan did not start");
+    expect(renderSection({ collision: none })).not.toContain("dock-console-ctx-collision");
+    expect(partial).not.toContain(chip);
   });
 
   it("preserves exact execution card copy, status chips, truncation reasons, and renders post-run next strip", () => {

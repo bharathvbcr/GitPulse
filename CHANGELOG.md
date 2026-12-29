@@ -579,7 +579,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Landing several branches keeps a worktree that somebody works in by then.** It was
   only looked at before the landing in the app, and only for agents through MCP.
 - **The DevMap store moves one way to schema 48.** Waylode now reads and expects
-  the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
+  the DevMap at DevCouncil `0f40db7d`. A repository's index is rebuilt once. The
   reader floor stays 30, so a build that reads schema 30 or later still reads the new
   index (beta.1 does not), but an earlier `devmap` refuses to write it: update a
   separately installed `devmap` with the app. Manvi moves to the version that expects the same DevMap.
@@ -771,6 +771,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   could stop the whole window, and one line of output was enough. The xterm terminal
   now prints at most a screen of repeats for each sequence, and cuts scroll, line and
   tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
+- **The terminal dock no longer looks clear after an overlap check that stopped short.**
+  With more than 128 worktrees, or more than 2,048 changed files in one, the check
+  leaves some out. With no overlap found, the dock and its Console now say
+  "Collisions unverified" and the tooltip says what was left out. They say so too
+  when the check itself failed. An overlap it did find shows as a minimum,
+  such as "3+ cross-worktree collisions".
 - **The privacy notice names every known use of the network that is on by default.** It listed
   two things and left out four: the pull requests, issues, workflow runs and releases
   the Work view reads from GitHub; the dependency audit that starts when Health is

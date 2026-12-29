@@ -53,7 +53,7 @@
   import { consoleLaunchRequests, consumeConsoleLaunch } from "../terminal/consoleLaunches";
   import { boundedCommand, retainCommand, retainExecutions } from "../terminal/consoleHistory";
   import { harnessStore } from "../stores/harnessStore";
-  import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
+  import { dockSection, dockSectionForChord, dockStatus, dockStatusDetail, type DockSection } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import Check from "@lucide/svelte/icons/check";
@@ -194,6 +194,7 @@
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import { subscribeCollisionRisk } from "../insights/collisionEvents";
+  import { failedCollisionScan } from "../insights/collisionScan";
   import type { CollisionRisk } from "../insights/types";
   import {
     adjacentPane,
@@ -1910,17 +1911,7 @@
   const dockStatusSummary = $derived(
     dockStatus({ conflictedCount: checkoutInfo?.conflictedCount ?? 0, collision: collisionSummary }),
   );
-  const statusDetail = $derived.by(() => {
-    const kind = dockStatusSummary.primary?.kind;
-    if (kind === "unverified") return collisionSummary?.error || "Cross-worktree collision check unavailable";
-    if (kind === "collision") {
-      return (
-        collisionSummary?.items.slice(0, 6).map((item) => item.path).join(", ") ||
-        "Concurrent dirty files across worktrees or live sessions"
-      );
-    }
-    return null;
-  });
+  const statusDetail = $derived(dockStatusDetail(dockStatusSummary.primary, collisionSummary));
   const contextTitle = $derived.by(() => {
     if (!repoPath) return "No repository";
     if (!checkoutInfo) return repoPath;
@@ -2089,22 +2080,29 @@
     if (session) void goToSession(session);
   }
 
+  /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
+  const scannedRepo = $derived(visible ? repoPath : null);
   $effect(() => {
-    const here = repoPath;
-    if (!visible || !here) {
+    const here = scannedRepo;
+    if (!here) {
       collisionSummary = null;
       return;
     }
     let cancelled = false;
+    let pushed = false;
     void getCollisionRisk(here)
       .then((risk) => {
-        if (!cancelled) collisionSummary = risk;
+        // What was pushed meanwhile is newer than what this asked for.
+        if (!cancelled && !pushed) collisionSummary = risk;
       })
-      .catch(() => {
-        if (!cancelled) collisionSummary = null;
+      .catch((error: unknown) => {
+        // A scan that was pushed meanwhile did succeed; the failure says nothing about it.
+        if (!cancelled && !pushed) collisionSummary = failedCollisionScan(describeError(error, "terminal"));
       });
     const unsubscribe = subscribeCollisionRisk(here, (risk) => {
-      if (!cancelled) collisionSummary = risk;
+      if (cancelled) return;
+      pushed = true;
+      collisionSummary = risk;
     });
     return () => {
       cancelled = true;
