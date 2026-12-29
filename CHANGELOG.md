@@ -13,6 +13,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
+  waiting messages for another clone and `wl a2a import` reads one, through `ssh`, a
+  file or any other channel you have. Waylode opens no connection for it. After a
+  first packet, `waylode_agent_peers` lists the other clone's agents under
+  `remote_peers`, and a message goes to `<callsign>@<host>`. A send says it is queued
+  until a packet is written, and read only when the other clone's receipt comes back.
+  Imported messages are shown as untrusted, are delivered once, and never wake an idle
+  agent. See [Agents](docs/AGENTS_GUIDE.md).
+- **Inbox rows say whom to trust.** `waylode_agent_inbox`, `waylode_agent_peek` and
+  `waylode_agent_wait` mark each message as a person's, the steward's, an agent's of
+  this repository, or from another host.
 - **The agent inbox names agents.** An agent with a callsign is shown by it, with the
   role and job it claims beside it and its id still on screen. A job, chosen from the
   toolbar or by clicking its chip, filters threads, peers and handoffs together, and
@@ -538,6 +549,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A message from outside can no longer mark a local one as read.** A teammate message
+  kept the id its sender chose, and reading one whose id matched a local message showed
+  and acknowledged that message instead. It now has an id no local message can have.
 - **An automatic fetch no longer opens a password window.** With the terminal question
   off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
   that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
