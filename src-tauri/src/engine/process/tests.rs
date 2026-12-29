@@ -6370,18 +6370,30 @@ fn run_options_explicit_qos_tier_overrides_interactive_admission() {
 fn run_options_custom_kill_grace_reaps_sigterm_ignoring_child_promptly() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", r#"trap "" TERM; exec sleep 60"#]);
-    let mut opts = RunOptions::new(Duration::from_millis(40));
+    // A gate of its own: the timeout covers the wait for a slot too, and in the
+    // process-wide gate other tests can hold every slot for that long.
+    let gate = leak_gate(SpawnGate::new(1));
+    let timeout = crate::test_support::coverage_relaxed(Duration::from_millis(200));
+    let mut opts = RunOptions::new(timeout);
     opts.kill_grace = Duration::from_millis(20);
     opts.keep_deadline_prefix = true;
     let started = Instant::now();
-    let run = run_observed_with(&mut cmd, "short-grace-test", opts, None, 1024, &mut ())
-        .expect("keep_deadline_prefix returns BoundedRun");
-    let elapsed = started.elapsed();
+    let run = run_with_gate_options(
+        &mut cmd,
+        "short-grace-test",
+        opts,
+        None,
+        1024,
+        &mut (),
+        gate,
+    )
+    .expect("keep_deadline_prefix returns BoundedRun");
+    let reaping = started.elapsed().saturating_sub(timeout);
     assert!(!run.success);
     assert!(matches!(run.incomplete, Some(Incomplete::Deadline { .. })));
     assert!(
-        elapsed < crate::test_support::coverage_relaxed(DEFAULT_KILL_GRACE),
-        "reaping with 20ms grace took {elapsed:?} (>= default {:?})",
+        reaping < crate::test_support::coverage_relaxed(DEFAULT_KILL_GRACE),
+        "reaping with 20ms grace took {reaping:?} (>= default {:?})",
         DEFAULT_KILL_GRACE
     );
 }

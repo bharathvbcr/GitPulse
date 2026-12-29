@@ -12455,8 +12455,14 @@ case \"$*\" in
 esac
 "
         );
-        std::fs::write(bin.join("gh"), script).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written with no process being created meanwhile: a child another test
+        // thread forks keeps the file open for writing until its exec, and
+        // starting it then fails with "Text file busy".
+        crate::procguard::with_inheritance_lock(|| {
+            std::fs::write(bin.join("gh"), script)?;
+            std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755))
+        })
+        .unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         (fixture, path)
     }
@@ -12474,24 +12480,31 @@ esac
     /// Dependabot has four severity tiers. Asked one after another, a slow
     /// answer from each (45 s each, 4.2 s on average in the field) added up to
     /// the whole of the wait; asked together, up to three at a time, they take
-    /// two rounds. Four tiers of one second each finish in about two seconds,
-    /// where a sequential fetch needs four.
+    /// two rounds. Here a tier answers only once a second one has been asked for,
+    /// so a sequential fetch gets no answer for its first tier. The time it all
+    /// takes says nothing: on a busy machine two rounds can outlast four.
     #[cfg(unix)]
     #[test]
     fn severity_tiers_are_fetched_concurrently_not_one_after_another() {
         let serial = crate::harness::sidecar::test_serial();
-        let (_fixture, path) = fake_alert_gh("  *severity=*) sleep 1; printf '[]';;");
+        let asked = tempfile::tempdir().unwrap();
+        let (_fixture, path) = fake_alert_gh(&format!(
+            "  *severity=*) : > '{0}'/$$; n=0; set -- '{0}'/*
+    while [ $# -lt 2 ]; do n=$((n+1)); [ $n -gt 100 ] && exit 1; sleep 0.2; set -- '{0}'/*; done
+    printf '[]';;",
+            asked.path().display()
+        ));
         let _env = crate::test_support::env::bind_env(&serial).set("PATH", path);
         let repo = github_remote_repo();
 
-        let started = std::time::Instant::now();
         let report = load_dependabot_alerts(repo.path().to_str().unwrap());
-        let elapsed = started.elapsed();
         assert!(report.available, "{:?}", report.error);
         assert!(
-            elapsed < crate::test_support::env::coverage_relaxed(Duration::from_millis(3200)),
-            "four one-second tiers took {elapsed:?}; a sequential fetch needs 4 s"
+            report.partial_tiers.is_empty(),
+            "asked for alone: {:?}",
+            report.partial_tiers
         );
+        assert_eq!(std::fs::read_dir(asked.path()).unwrap().count(), 4);
     }
 
     /// One tier failing (a 502 on `high`) used to discard the tiers already
