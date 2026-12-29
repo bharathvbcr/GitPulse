@@ -1304,9 +1304,20 @@ fn start_inner(
             if let Some(custom) = program_override.as_deref() {
                 ssh_env.ssh = PathBuf::from(custom);
             }
+            // The runner this thread started with was removed. The thread goes on as
+            // one on a host that is not saved, and such a host never gets the
+            // Mac's sign-in, so the account picked for the runner goes too.
+            let runner_gone = resolved_runner_id.is_none()
+                && request
+                    .runner_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty());
+            if runner_gone {
+                notices.push(RUNNER_GONE.into());
+            }
             let sign_in: ssh_launch::SignIn = {
                 let (runner_id, host) = (resolved_runner_id.clone(), host.clone());
-                let account = request.signin_account.clone();
+                let account = request.signin_account.clone().filter(|_| !runner_gone);
                 Box::new(move || {
                     crate::runner::service::RunnerService::global()
                         .mavi_mac_signin_token(runner_id.as_deref(), &host, account.as_deref())
@@ -1696,6 +1707,7 @@ fn start_inner(
     Ok(summary)
 }
 
+const RUNNER_GONE: &str = "This host is no longer a saved runner. The chat goes on over your own ssh settings, with the sign-in the host has.";
 const REMOTE_ELSEWHERE: &str = "Claude Code saved this conversation for another directory on the host; it can only continue there.";
 const REMOTE_ABSENT: &str = "Claude Code saved no conversation with this id on the host.";
 
@@ -2422,8 +2434,8 @@ pub async fn cmd_mavi_ssh_probe(
     .await
 }
 
-/// Lists tracked and untracked files in a remote SSH repository over the
-/// multiplexed `runner::ssh::SshEnv` control socket.
+/// Lists the names of the files below a folder of an ssh host, never what is in
+/// one: the new-thread form asks before there is a thread.
 #[tauri::command(async)]
 pub async fn cmd_mavi_list_remote_files(
     host: String,
@@ -2437,24 +2449,39 @@ pub async fn cmd_mavi_list_remote_files(
     .await
 }
 
-/// Reads a bounded preview of a single file inside a remote SSH repository.
+/// Reads a bounded preview of one file below the folder of thread `id`. The host
+/// and the folder are the thread's own, never the page's.
 #[tauri::command(async)]
 pub async fn cmd_mavi_read_remote_file(
-    host: String,
-    dir: String,
+    state: tauri::State<'_, MaviState>,
+    id: String,
     path: String,
-    runner_id: Option<String>,
 ) -> Result<ssh::MaviRemoteFilePreview, IpcError> {
-    off_thread(move || {
-        require_remote_files()?;
-        Ok(ssh::read_remote_file(
-            &host,
-            runner_id.as_deref(),
-            &dir,
-            &path,
-        )?)
-    })
-    .await
+    let state = state.inner().clone();
+    off_thread(move || read_thread_file(&state, &id, &path)).await
+}
+
+fn read_thread_file(
+    state: &MaviState,
+    id: &str,
+    path: &str,
+) -> Result<ssh::MaviRemoteFilePreview, CommandError> {
+    require_remote_files()?;
+    let session = state.get(id)?;
+    let MaviTarget::Ssh {
+        host,
+        dir,
+        runner_id,
+    } = &session.target
+    else {
+        return Err(CommandError::plain("That chat is not on an ssh host."));
+    };
+    Ok(ssh::read_remote_file(
+        host,
+        runner_id.as_deref(),
+        dir,
+        path,
+    )?)
 }
 
 /// Summarizes a Mavi thread's session work with a small model.

@@ -59,7 +59,7 @@ describe("maviClient", () => {
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.sshProbe("gpu", "~/x", "r1", { backend: "acp", launcherId: "mine" });
     await maviClient.listRemoteFiles("gpu", "~/x");
-    await maviClient.readRemoteFile("gpu", "~/x", "a.ts", "r1");
+    await maviClient.readRemoteFile("s", "a.ts");
     await maviClient.conversationCheck("/r", "c");
     await maviClient.listCommands("/r");
     await maviClient.mcpAction("s", "reload_plugins");
@@ -98,7 +98,7 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x", runnerId: "r1", backend: "acp", launcherId: "mine" }],
       ["cmd_mavi_list_remote_files", { host: "gpu", dir: "~/x", runnerId: null }],
-      ["cmd_mavi_read_remote_file", { host: "gpu", dir: "~/x", path: "a.ts", runnerId: "r1" }],
+      ["cmd_mavi_read_remote_file", { id: "s", path: "a.ts" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
       ["cmd_mavi_list_commands", { repoPath: "/r" }],
       ["cmd_mavi_mcp_action", { id: "s", action: "reload_plugins", serverName: null }],

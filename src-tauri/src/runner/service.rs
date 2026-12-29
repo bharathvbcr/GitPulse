@@ -915,6 +915,10 @@ impl RunnerService {
     /// `runner_id`, or, with none named, the one whose ssh alias is `host`.
     /// `Ok(None)` when none is saved for that host.
     ///
+    /// A thread keeps the id it started with, and that id ends with the runner:
+    /// one added again for the same host gets a new one. So an id that no runner
+    /// has is looked up by `host` as if none were named.
+    ///
     /// Refused when the named runner is not `host`, so its keys and its Mac
     /// sign-in never serve another machine, and when the runner is a container:
     /// a thread runs through plain ssh, which would reach the machine around the
@@ -926,9 +930,9 @@ impl RunnerService {
         host: &str,
     ) -> Result<Option<Runner>, RunnerRefusal> {
         let file = self.load()?;
-        let runner = match runner_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => {
-                let runner = Self::runner_in(&file, id)?;
+        let named = runner_id.and_then(|id| Self::runner_in(&file, id.trim()).ok());
+        let runner = match named {
+            Some(runner) => {
                 if runner.alias != host {
                     return Err(refuse(
                         Code::UnknownRunner,

@@ -1179,6 +1179,12 @@ class MaviStore {
     // The ended session's last lines, before its id is replaced.
     this.#applyWaiting();
     record.sessionId = summary.id;
+    if (summary.target.kind === "ssh") {
+      // Its saved runner may have been removed, or added again under a new id. An
+      // account belongs to a saved runner, so it goes with the runner.
+      record.target = summary.target;
+      if (!summary.target.runner_id) delete record.signinAccount;
+    }
     this.#leaveHistory(key);
     this.summaries[summary.id] = summary;
     // Only Claude Code's transcript is replayed; a Codex thread continues its

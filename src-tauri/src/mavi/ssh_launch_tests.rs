@@ -425,6 +425,64 @@ fn the_probe_looks_for_the_agent_that_was_picked() {
     assert!(ssh::AgentProgram::of(MaviBackend::Manvi, None).is_err());
 }
 
+/// The saved runner a thread started with is gone: the thread goes on over plain
+/// ssh, signed in as the host is, and says so. It is no way to pick an account on
+/// a host that never was a saved runner.
+#[test]
+fn a_thread_whose_runner_was_removed_goes_on_without_the_macs_sign_in() {
+    let host = Host::new();
+    let state = MaviState::default();
+    let id = start(
+        &state,
+        over_ssh(json!({"runnerId": "r-000000000000", "signinAccount": "work"})),
+    )
+    .unwrap()
+    .id;
+    let session = state.get(&id).unwrap();
+    assert!(
+        matches!(
+            &session.target,
+            MaviTarget::Ssh {
+                runner_id: None,
+                ..
+            }
+        ),
+        "{:?}",
+        session.target
+    );
+    assert!(
+        wait_until(LIMIT, || !host.read("home/claude-saw").is_empty()),
+        "the agent did not run"
+    );
+    assert_eq!(host.read("home/claude-saw"), "none 0\n");
+    let said = session.replay(0).0;
+    assert!(
+        said.iter()
+            .any(|entry| entry.line.contains("no longer a saved runner")),
+        "{said:?}"
+    );
+
+    let refused = start(&state, over_ssh(json!({"signinAccount": "work"}))).unwrap_err();
+    assert!(refused.contains("used only on a saved runner"), "{refused}");
+}
+
+/// Only a run that ran out of time is one: an ssh that cannot be started says that.
+#[test]
+fn a_probe_whose_ssh_does_not_start_is_not_a_timeout() {
+    let host = Host::new();
+    let mut env = host.env.clone();
+    env.ssh = host.root.join("broken-ssh");
+    script(&env.ssh, "#!/nowhere/no-such-interpreter\n");
+    let claude = ssh::AgentProgram::of(MaviBackend::Claude, None).unwrap();
+    let probe = ssh::probe_in_env(&env, "devbox", "~/repo", &claude);
+    assert_eq!(probe.kind, ssh::MaviProbeKind::Failed, "{probe:?}");
+    assert!(
+        probe.message.contains("could not be started"),
+        "{}",
+        probe.message
+    );
+}
+
 /// The list and the preview of a host's files are answered only once the person
 /// turned them on.
 #[test]
@@ -437,18 +495,25 @@ fn remote_files_are_read_only_when_turned_on() {
             None,
         ))
     };
-    let read = || {
-        tauri::async_runtime::block_on(cmd_mavi_read_remote_file(
-            "devbox".into(),
-            "~/repo".into(),
-            "a.txt".into(),
-            None,
-        ))
-    };
+    // A file is read by the thread it belongs to: the host and the folder are
+    // that thread's, and there is none to read before one exists.
+    let state = MaviState::default();
+    let id = start(&state, over_ssh(json!({}))).unwrap().id;
+    assert!(wait_until(LIMIT, || {
+        state.summary(&id).unwrap().phase == MaviPhase::Ended
+    }));
+    std::fs::remove_file(host.root.join("ssh-args")).unwrap();
+    let read = |id: &str, path: &str| read_thread_file(&state, id, path);
     std::fs::write(host.root.join("home/repo/a.txt"), "a\n").unwrap();
-    assert!(list().is_err() && read().is_err());
+    std::fs::write(host.root.join("home/other.txt"), "other\n").unwrap();
+    assert!(list().is_err() && read(&id, "a.txt").is_err());
     assert_eq!(host.read("ssh-args"), "", "the host was reached");
     host.settings(json!({"version": 1, "mavi_remote_files": true}));
     assert_eq!(list().unwrap().files, ["a.txt"]);
-    assert_eq!(read().unwrap().content, "a\n");
+    assert_eq!(read(&id, "a.txt").unwrap().content, "a\n");
+    let outside = host.root.join("home/other.txt");
+    assert!(read(&id, outside.to_str().unwrap()).is_err());
+    let _ = std::fs::remove_file(host.root.join("ssh-args"));
+    assert!(read("mavi-no-such-thread", "a.txt").is_err());
+    assert_eq!(host.read("ssh-args"), "", "the host was reached");
 }

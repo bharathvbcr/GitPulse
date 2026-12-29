@@ -789,6 +789,15 @@ fn incomplete_refusal(reason: &crate::engine::process::Incomplete) -> RunnerRefu
     )
 }
 
+/// How a refusal opens when ssh was started and ran past its deadline.
+const SSH_TIMED_OUT: &str = "ssh did not finish in time";
+
+/// Whether `refusal` says that ssh ran out of time, and not that it did not
+/// start or that its answer could not be used.
+pub(crate) fn timed_out(refusal: &RunnerRefusal) -> bool {
+    refusal.message.starts_with(SSH_TIMED_OUT)
+}
+
 /// What [`run`] and [`run_confined`] share: the bounds, and what ssh said.
 fn run_command(
     env: &SshEnv,
@@ -818,9 +827,16 @@ fn run_command(
         ));
     }
     let out = run_bounded_capped(cmd, "ssh", timeout, stdin, stdout_cap).map_err(|error| {
+        use crate::engine::process::RunError;
+        let what = match RunError::classify(error.message()) {
+            RunError::Timeout => SSH_TIMED_OUT,
+            RunError::SpawnNotFound | RunError::SpawnFailed => "ssh could not be started",
+            RunError::Deferred | RunError::SlotWaitTimeout => "ssh was not started",
+            RunError::Other => "ssh did not finish",
+        };
         RunnerRefusal::new(
             Code::RunnerUnreachable,
-            format!("ssh did not finish: {}", error.message()),
+            format!("{what}: {}", error.message()),
         )
     })?;
     Ok((

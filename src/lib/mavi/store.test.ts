@@ -650,6 +650,36 @@ describe("maviStore", () => {
     expect(host.started.at(-1)).toMatchObject({ host: "gpu", runnerId: "r1", signinAccount: "work" });
   });
 
+  it("keeps the runner the host found, and no account once the runner is gone", async () => {
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/app", runnerId: "r1", signinAccount: "work" },
+      mode: "ask",
+      firstMessage: "go",
+    });
+    const answers = (runner_id: string | null) => {
+      const id = `s-${runner_id}`;
+      vi.mocked(maviClient.start).mockImplementationOnce(async (request) => {
+        host.started.push(request);
+        return summary(id, { target: { kind: "ssh", host: "gpu", dir: "~/app", runner_id } });
+      });
+    };
+    // Added again under a new id: that one is sent from now on.
+    answers("r2");
+    await store.resume(key);
+    const again = await freshStore();
+    expect(again.record(key)).toMatchObject({ target: { runner_id: "r2" }, signinAccount: "work" });
+
+    // Removed: neither its id nor its account is asked for again.
+    answers(null);
+    await again.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ runnerId: "r2", signinAccount: "work" });
+    await again.resume(key);
+    expect(host.started.at(-1)).not.toHaveProperty("runnerId");
+    expect(host.started.at(-1)).not.toHaveProperty("signinAccount");
+  });
+
   it("shows a thread's first replay all at once, not a line at a time", async () => {
     const store = await freshStore();
     const record = { target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" } as const;

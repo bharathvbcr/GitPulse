@@ -38,7 +38,8 @@ export interface ThreadRecord {
   readonly key: string;
   sessionId: string | null;
   title: string;
-  readonly target: MaviTarget;
+  /** Where it runs, as the host answered its last start. */
+  target: MaviTarget;
   mode: string;
   model: string | null;
   /** The reasoning effort it starts with; absent for the agent's own default. */
@@ -60,7 +61,7 @@ export interface ThreadRecord {
   /** The custom launcher profile an ACP thread runs; sent again on every start. */
   readonly launcherId?: string | null;
   /** The Mac sign-in account picked for an ssh thread; sent again on every start. */
-  readonly signinAccount?: string;
+  signinAccount?: string;
   /** The thread that delegated this one, and the host's id for that delegation. */
   readonly parentKey?: string | null;
   readonly delegationId?: string | null;

@@ -4975,6 +4975,48 @@ fn a_chat_thread_never_reaches_the_machine_around_a_container() {
     assert!(w.service.ssh_env_for_mavi(None, "mini").is_err());
 }
 
+/// A thread keeps the id of the runner it started with. Once that runner is
+/// removed, or removed and added again under a new id, the thread goes on by its
+/// host's alias, and the refusals of a runner found by its alias still hold.
+#[test]
+fn a_chat_thread_outlives_the_saved_runner_it_started_with() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let gone = Some("r-000000000000");
+    let runner = w.add();
+    assert_ne!(gone, Some(runner.id.as_str()));
+    let (_, found) = w.service.ssh_env_for_mavi(gone, "mini").expect("re-added");
+    assert_eq!(found.as_deref(), Some(runner.id.as_str()), "the new id");
+    let (_, found) = w.service.ssh_env_for_mavi(gone, "devbox").expect("removed");
+    assert_eq!(found, None, "a plain ssh host");
+    // Nor does it get a sign-in that only a saved runner has.
+    let ask = |account| w.service.mavi_mac_signin_token(gone, "devbox", account);
+    assert!(ask(None).unwrap().is_none());
+    assert!(ask(Some("work")).is_err());
+
+    // An id that is known still belongs to its own host only.
+    assert!(w
+        .service
+        .ssh_env_for_mavi(Some(&runner.id), "devbox")
+        .is_err());
+    let mut file = w.registry();
+    file.runners[0].transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: "c".repeat(64),
+        user: Some("waylode".into()),
+        workdir: Some("/home/waylode".into()),
+    };
+    let pin = |name: &str| Some(w.root().join(name).to_str().unwrap().to_owned());
+    file.runners[0].ssh = SshRef {
+        config: None,
+        config_file: pin("r.ssh_config"),
+        known_hosts_file: pin("r.known_hosts"),
+    };
+    registry::save(Some(&w.root().join(registry::FILE_NAME)), &file).unwrap();
+    let refused = w.service.ssh_env_for_mavi(gone, "mini").unwrap_err();
+    assert!(refused.message.contains("container"), "{}", refused.message);
+}
+
 #[cfg(unix)]
 #[test]
 fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {

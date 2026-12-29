@@ -5,7 +5,8 @@
   /**
    * One file of an ssh thread's folder, read only: what it holds on the host
    * now, and how it differs from HEAD there. The host reads both, bounded and
-   * with secrets redacted, and refuses while reading remote files is off.
+   * with secrets redacted, and refuses while reading remote files is off. It reads
+   * for a session it knows, so a thread without one has to be resumed first.
    */
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import { parsePatch } from "../../mavi/changes";
@@ -26,7 +27,7 @@
   }: {
     target: RemoteFileTarget;
     path: string;
-    /** The thread's session, which knows the changes; null leaves out the diff. */
+    /** The thread's session, which the host reads for; null when it has none now. */
     sessionId?: string | null;
     onclose: () => void;
   } = $props();
@@ -49,9 +50,10 @@
     };
   }
 
-  $effect(() =>
-    follow(maviClient.readRemoteFile(target.host, target.dir, path, target.runnerId), (read) => (file = read)),
-  );
+  $effect(() => {
+    if (!sessionId) return;
+    return follow(maviClient.readRemoteFile(sessionId, path), (read) => (file = read));
+  });
 
   $effect(() => {
     if (tab !== "diff" || !sessionId) return;
@@ -99,7 +101,9 @@
       {/if}
     </div>
 
-    {#if tab === "file"}
+    {#if !sessionId}
+      <p class="text-meta text-textMuted" role="status">Resume this chat to read its files on {target.host}.</p>
+    {:else if tab === "file"}
       {#if file.state === "reading"}
         {@render waiting("file")}
       {:else if file.state === "failed"}

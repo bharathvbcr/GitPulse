@@ -214,6 +214,8 @@
   let approvals = $state<ApprovalList | null>(null);
   let selectedRunnerId = $state<string | null>(null);
   let signinAccount = $state("");
+  /** The host the person asked to save, while the form still names it. */
+  let savingHost = $state<string | null>(null);
   let hostPublicKey = $state("");
   let pinningHostKey = $state(false);
   let probe = $state<Probe | null>(null);
@@ -224,6 +226,8 @@
   let signinChoices = $derived(
     matchedRunner ? startSigninChoices(approvals, matchedRunner.id, agent) : [],
   );
+  /** The account sent with a start: only one that the form offers now. */
+  let chosenSigninAccount = $derived(signinChoices.includes(signinAccount) ? signinAccount : "");
   let mode = $state<MaviModeId>(initialDraft?.mode ?? seededMode());
   let acknowledged = $state(false);
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
@@ -831,6 +835,7 @@
       runners = [...runners.filter((r) => r.id !== added.id), added];
       await probeRunner(added.id);
       hostPublicKey = "";
+      savingHost = null;
       await check();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -1001,7 +1006,7 @@
       host: host.trim(),
       dir: dir.trim(),
       runnerId: matchedRunner?.id ?? selectedRunnerId ?? undefined,
-      signinAccount: signinAccount.trim() || undefined,
+      signinAccount: chosenSigninAccount || undefined,
       mode: startMode,
       acknowledged: startMode === "bypass" ? acknowledged : false,
       model: agent === "acp" ? undefined : model.trim() || undefined,
@@ -1694,6 +1699,7 @@
             onchange={(e) => {
               const id = (e.currentTarget as HTMLSelectElement).value;
               selectedRunnerId = id || null;
+              signinAccount = "";
               const picked = runners.find((r) => r.id === id);
               if (picked) host = picked.alias;
             }}
@@ -1715,6 +1721,7 @@
             oninput={() => {
               const found = runners.find((r) => r.alias === host.trim());
               selectedRunnerId = found?.id ?? null;
+              signinAccount = "";
             }}
             placeholder="devbox or me@devbox.lan"
             autocomplete="off"
@@ -1756,10 +1763,21 @@
           </span>
         {/if}
       </div>
-      {#if probe?.kind === "host_key" || (host.trim() && !matchedRunner)}
+      {#if host.trim() && (!matchedRunner || probe?.kind === "host_key") && savingHost !== host.trim()}
+        <button
+          type="button"
+          class="gp-btn self-start"
+          data-variant="ghost"
+          data-size="sm"
+          data-testid="mavi-ssh-save-host"
+          onclick={() => (savingHost = host.trim())}
+        >
+          Save this host…
+        </button>
+      {:else if savingHost !== null && savingHost === host.trim()}
         <div class="rounded-lg border border-border bg-surface/60 p-2.5 flex flex-col gap-2" data-testid="mavi-ssh-hostkey-recovery">
           <p class="text-micro text-textMuted">
-            Scan and confirm this host's <code>SHA256:</code> fingerprint via RunnerService, or paste a public key / <code>@cert-authority</code> line to pin it without TOFU.
+            Waylode shows you the host's key to confirm, then connects only while the host has that key. If you know its public key, paste it here instead. You can chat on a host without saving it.
           </p>
           <div class="flex items-center gap-2">
             <input
@@ -1778,13 +1796,13 @@
               onclick={pinHostKeyAndProbe}
             >
               {#if pinningHostKey}<LoaderCircle size={11} class="animate-spin" aria-hidden="true" />{/if}
-              {hostPublicKey.trim() ? "Pin host key & probe" : "Trust & register runner"}
+              {hostPublicKey.trim() ? "Save with this key" : "Save host"}
             </button>
           </div>
         </div>
       {/if}
       <p class="text-micro text-textMuted leading-relaxed">
-        Uses RunnerService pinned host keys, ssh config, and keys. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
+        Connects with your own ssh settings and keys. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
       </p>
     </div>
   {/if}
