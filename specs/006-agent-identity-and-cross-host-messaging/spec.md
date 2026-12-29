@@ -24,9 +24,9 @@ Agents working on one repository can message each other only when they share one
 | `role` | What the agent does; many may share it | No hidden or control characters |
 | `job_id` | The job it is on | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; a longer task key is shortened with a hash, never cut |
 
-- **Everything here is self-claimed.** It helps an agent choose whom to ask. It never grants the right to move a handoff, take a claim or acknowledge someone else's mail.
+- **Everything here is self-claimed.** It helps an agent choose whom to ask. It never grants the right to move a handoff, take a claim or acknowledge someone else's mail. A role answers only for what was sent to that role, and a terminal or run id for nothing.
 - **Addressing order.** An exact id (peer, session, terminal, run) wins across every liveness and stops the search. Then the callsign, with or without `@`. Then role, branch or provider when exactly one live peer matches.
-- **Reserved words.** `all`, `provider:`, `split:`, `role:`, `job:`, `remote:` and a leading `@` cannot be a peer id, callsign or role. A new role or callsign cannot equal another agent's id, and a new id cannot equal another agent's role or callsign. Hook heartbeats never fail on this: the label is dropped and logged.
+- **Reserved words.** `all`, `provider:`, `split:`, `role:`, `job:`, `remote:` and a leading `@` cannot be a peer id, callsign or role. A new role or callsign cannot equal another agent's id, and a new id cannot equal another agent's role or callsign. Hook heartbeats never fail on this: the label is dropped and logged. A dead peer's name is free 2 hours after its last sign of life, because a process of another container looks dead from here. A session always gets its own id: another agent's role that spells it is cleared.
 - **Group selectors** `role:<name>` and `job:<id>` reach live peers only, never the sender, at most 32, and refuse rather than send to nobody.
 - **The sender is a peer, not a label.** Sending as a role or callsign stores the proven peer id, with `from_role` and `from_callsign` beside it.
 
@@ -39,15 +39,15 @@ ssh cloud-1 'wl a2a export --repo ~/app --to laptop' | wl a2a import --repo ~/ap
 wl a2a export --repo ~/app --to cloud-1 | ssh cloud-1 'wl a2a import --repo ~/app'
 ```
 
-- **Host identity.** Each clone has a random `host_id` and a label the person sets with `wl a2a host --label`. The label is for people. The id is the key. Neither is proof of identity. The machine's hostname is never used, because it may be private.
-- **What a packet holds.** The live peers' public fields, the messages addressed to that host with their change briefs, receipts for messages that came from it, and digests of the repository's remotes and root commits, which say that two clones are one repository without naming it. It never holds absolute paths, process ids, session transcripts or claims. Secrets are redacted from bodies before a packet is written.
+- **Host identity.** Each clone has a random `host_id` and a label the person sets with `wl a2a host --label`. The label is for people. The id is the key: when a label names two hosts, this one included, an address with it is refused as ambiguous. Neither is proof of identity. The machine's hostname is never used, because it may be private.
+- **What a packet holds.** The live peers' public fields, the messages addressed to that host with their change briefs, receipts for messages that came from it, and digests of the repository's remotes and root commits, which say that two clones are one repository without naming it. It never holds process ids, session transcripts or claims. The paths of this host's checkouts and home folder are written as `.` and `~` wherever they stand in a text; a path outside them is sent as written. A peer id nobody chose holds the provider's session id. Secrets are redacted from bodies before a packet is written. A packet lists at most 64 live agents, those in conversation with that host first, and says when it left some out.
 - **What import does.**
-  1. Refuses a packet that is too large, malformed, from a newer version, addressed to another host, from this host itself, or from another repository.
+  1. Refuses a packet that is too large, malformed, from a newer version, addressed to another host, from this host itself, from another repository, or written more than 5 minutes after this host's clock.
   2. Records each message in a replay ledger before it posts it, so a packet read twice delivers once, even after the original row left the bus.
   3. Gives every message a new local id. A remote id is never used to look up or acknowledge a local row.
   4. Posts it from `remote:<host_id>:<peer_id>` and labels it `untrusted_teammate_agent`.
 - **What a remote message can never do.** Wake an idle agent, post as a person, the steward or Waylode, close a local ask, lower a local thread's hop limit, or move a handoff.
-- **Remote peers** live in `remote_peers.json`, apart from local ones, so no process check on this host can judge, prune or hide them. They are `remote` until their lease passes and `remote_stale` after. They are reached by exact address only, never through `all`, `role:` or `job:`.
+- **Remote peers** live in `remote_peers.json`, apart from local ones, so no process check on this host can judge, prune or hide them. They are `remote` until their lease passes and `remote_stale` after. They are reached by exact address only, never through `all`, `role:` or `job:`. One host can neither fill that file nor push another host's messages out of the ledger.
 - **Honest outcome.** A send to a remote peer answers `queued_for_export`, never delivered. It becomes read only when a receipt comes back.
 
 ## Not in this feature

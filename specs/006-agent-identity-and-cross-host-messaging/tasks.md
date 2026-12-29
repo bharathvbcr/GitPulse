@@ -50,6 +50,14 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 - [x] [T-53] The skill and the documents say what reaches which host (CLOUD-10, MCP-12)
 - [x] [T-54] The app shows callsign, role and job
 
+## Phase 7: What a hostile second look found
+- [x] [T-70] No name reaches another peer's mail: pane and run ids, roles, derived ids and former ids pass one guard, agents that are listed and not registered included, and a dead peer's name is held for 2 hours
+- [x] [T-71] A worker told only a peer id registers the session it runs in under it
+- [x] [T-72] An offer the clock closed keeps its work, tells both peers and still takes a result
+- [x] [T-73] Packets: home and checkout paths in flags and URLs, a byte limit for each host's agents and a share of the ledger, a sender's clock that is ahead, a message withdrawn while its packet is written, a label two hosts share, receipts for early and interrupted imports, and lists that were cut
+- [x] [T-74] Pushed branches: this clone's own after an amend, one time limit, checkouts before branches, and a listing that failed is a failure
+- [x] [T-75] The app marks a sender on another host in every place it is named
+
 ## Open
 - [ ] [T-60] A network carrier for this edition (CLOUD-1, CLOUD-3). Needs the owner's decision: see `research.md`
 - [ ] [T-61] Lane claims in a checkout shared across process namespaces, such as a dev container (CLOUD-6)

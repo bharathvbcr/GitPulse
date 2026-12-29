@@ -218,8 +218,10 @@ them.
 - **What Git carries.** Commits, once pushed and fetched. After a fetch,
   `waylode_merge_conflicts` also compares the remote-tracking branches with your
   worktrees and says how old that fetch is.
-- **What stays.** Claims, handoffs, structured asks, uncommitted files, the code
-  graph and running sessions.
+- **What stays.** Claims, handoffs, uncommitted files, the code graph and running
+  sessions. A structured ask to an agent on another host crosses as a message, but
+  whether it is open or answered is known only where it was asked: the answer that
+  comes back does not close it.
 - **A cloud session has neither end of this.** `wl` and `waylode-mcp` are in no
   published Linux build, so there is nothing to export or import with until one
   is published or you build them there from source. Until then, work with it
