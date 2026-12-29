@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot, ReconciledPeer } from "./inboxTypes";
 import { WorkbenchError, type Repository, type Task, type TaskCard, type TaskRun } from "../workbench/client";
@@ -270,6 +271,29 @@ describe("Agent collaboration & batch inbox triage", () => {
     });
     expect(offline.resolvedKeys).toEqual(["open-local"]);
     expect(offline.updatedThreads[0].status).toBe("answered");
+    expect([res.notes, offline.notes]).toEqual([[], []]);
+  });
+
+  it("says which agents a resolution note did not reach", async () => {
+    const message = { ...makeThread("lost-1", "open").messages[0], to_agent: "claude:gone" };
+    const receipts: Record<string, InboxMessageReceipt> = {
+      "lost-1": { ok: true, thread_key: "lost-1", message, delivery_outcome: "bus_only", note: "no such agent" },
+      "part-1": { ok: true, thread_key: "part-1", message, note: "Not delivered to claude:two." },
+    };
+    const res = await batchResolveThreadsWithNote(
+      {
+        repoPath: "/workspace/gitpulse",
+        threads: [makeThread("lost-1", "open"), makeThread("part-1", "open")],
+        selectedKeys: new Set(["lost-1", "part-1"]),
+        note: "Done",
+      },
+      { invoke: vi.fn(async (_cmd: string, args?: Record<string, unknown>) => receipts[String(args?.threadKey)]) as never }
+    );
+    expect(res.resolvedKeys).toEqual(["lost-1", "part-1"]);
+    expect(res.notes[0]).toContain("lost-1: Posted, but not delivered to claude:gone");
+    expect(res.notes[1]).toBe("part-1: Not delivered to claude:two.");
+    const inbox = readFileSync(new URL("../components/AgentInbox.svelte", import.meta.url), "utf8");
+    expect(inbox).toContain("[notice, ...res.notes]");
   });
 
   it("kicks off real Managed (warm multi-turn) and Terminal worktree sessions for a board task", async () => {

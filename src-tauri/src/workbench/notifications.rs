@@ -1036,14 +1036,16 @@ fn extract_ask_summary(body: &str) -> String {
 
 /// Forwards new Agent Inbox structured asks to Graft's local notification socket
 /// and retracts the held copy when a thread's last open ask ends. `waiting` is the
-/// newest ask that `msg` left open on its thread, if any.
+/// newest ask of an agent that `msg` left open on its thread, if any, and whether `msg`
+/// ended a newer one.
 ///
 /// A thread has one copy, of its newest ask. When that one ended and an older one
-/// still waits, the older one takes its place without a sound.
+/// still waits, the older one takes its place without a sound. A person's own ask is
+/// none to tell that person about.
 #[cfg_attr(all(test, not(unix)), allow(dead_code))]
 pub(crate) fn sync_graft_inbox_message(
     msg: &crate::engine::agent_bus::AgentBusMessage,
-    waiting: Option<&crate::engine::agent_bus::AgentBusMessage>,
+    waiting: Option<(&crate::engine::agent_bus::AgentBusMessage, bool)>,
 ) {
     let Some(thread_key) = msg
         .thread_key
@@ -1060,15 +1062,13 @@ pub(crate) fn sync_graft_inbox_message(
         graft::post(&key, &heading, &summary, sound);
     };
     match (msg.kind.as_str(), waiting) {
+        ("ask", _) if crate::engine::agent_bus::is_reserved_person_name(&msg.from_agent) => {}
         ("ask", _) => offer(msg, true),
         ("reply" | "answer" | "result" | "withdraw" | "withdrawn", None) => {
             graft::remove(std::slice::from_ref(&key));
         }
-        ("reply" | "answer" | "result" | "withdraw" | "withdrawn", Some(ask)) => {
-            let ended_newest = msg.closes.iter().flatten().any(|seq| *seq > ask.seq);
-            if ended_newest {
-                offer(ask, false);
-            }
+        ("reply" | "answer" | "result" | "withdraw" | "withdrawn", Some((ask, true))) => {
+            offer(ask, false);
         }
         _ => {}
     }
@@ -1940,10 +1940,13 @@ mod tests {
         let older = row(1, "ask", "claude:one", "older?", None);
         let newer = row(2, "ask", "claude:two", "newer?", None);
 
+        // The person's own ask takes nothing's place: the next request is the one for a row below.
+        let own = row(3, "ask", "developer", "and you?", None);
+        sync_graft_inbox_message(&own, None);
         // The copy shows the newer ask, so ending the older one changes nothing: the next request
         // is the one for the row after it.
         let ends_older = row(3, "reply", "developer", "yes", Some(vec![1]));
-        sync_graft_inbox_message(&ends_older, Some(&newer));
+        sync_graft_inbox_message(&ends_older, Some((&newer, false)));
         // Ending the newer one leaves the older to show.
         let ends_newer = row(
             3,
@@ -1952,7 +1955,7 @@ mod tests {
             "no longer needed",
             Some(vec![2]),
         );
-        sync_graft_inbox_message(&ends_newer, Some(&older));
+        sync_graft_inbox_message(&ends_newer, Some((&older, true)));
         let shown = next();
         assert_eq!(shown["op"], "post");
         assert_eq!(shown["key"], inbox_graft_key("t-two"));

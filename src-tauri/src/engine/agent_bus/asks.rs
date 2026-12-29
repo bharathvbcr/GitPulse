@@ -8,14 +8,15 @@
 //! the bus lock, in the same step that writes the answer, so an ask that arrives or is withdrawn
 //! meanwhile is not answered by mistake.
 
-use super::identity::{answers_for_role, is_sender, peer_of_its_own_name, role_sender_note};
+use super::identity::{
+    answers_for_role, is_sender, peer_named, peer_of_its_own_name, role_sender_note,
+};
 use super::*;
 
-/// What [`answer_open_ask`] wrote.
+/// What [`answer_open_ask`] or [`post_persons_reply`] wrote.
 #[derive(Debug, Clone)]
 pub struct AskAnswer {
-    /// The answer, once for each agent it answers. Several rows when several agents have an ask
-    /// open on the thread.
+    /// The answer, once for each agent that gets it.
     pub messages: Vec<AgentBusMessage>,
     /// Whether the thread had an open ask. Without one the answer is still posted, to the last
     /// agent that asked there when there is one, since a thread may be followed up after its
@@ -60,10 +61,13 @@ pub(super) fn open_asks<'a>(
 }
 
 /// The newest ask of an agent that still waits on the thread of `row`, which was just stored and may
-/// have ended others. `None` for a row that ends no ask, and when the bus cannot be read. A
-/// person's own ask is none to tell that person about.
+/// have ended others, and whether that row ended a newer one of an agent. `None` for a row that ends
+/// no ask, and when the bus cannot be read. A person's own ask is none to tell that person about.
 #[cfg(any(test, feature = "gui"))]
-pub(super) fn still_waiting(lanes_dir: &Path, row: &AgentBusMessage) -> Option<AgentBusMessage> {
+pub(super) fn still_waiting(
+    lanes_dir: &Path,
+    row: &AgentBusMessage,
+) -> Option<(AgentBusMessage, bool)> {
     if !closes_open_ask(&row.kind) {
         return None;
     }
@@ -71,36 +75,14 @@ pub(super) fn still_waiting(lanes_dir: &Path, row: &AgentBusMessage) -> Option<A
     let state = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE)).ok()?;
     let thread = thread_of(row);
     let open = open_asks(state.messages.iter().filter(|m| thread_of(m) == thread));
-    let newest = open
-        .into_iter()
-        .rfind(|ask| !is_reserved_person_name(&ask.from_agent));
-    newest.cloned()
-}
-
-/// The agent that `rows` of one thread were last from, or last to, if any: whom a person writes to
-/// there who names no other agent.
-fn last_agent<'a>(rows: impl DoubleEndedIterator<Item = &'a AgentBusMessage>) -> Option<String> {
-    let is_agent = |name: &&String| {
-        !is_reserved_person_name(name)
-            && !is_reserved_steward_name(name)
-            && !is_reserved_gitpulse_name(name)
-    };
-    rows.rev()
-        .find_map(|row| {
-            Some(&row.from_agent)
-                .filter(is_agent)
-                .or_else(|| row.to_agent.as_ref().filter(is_agent))
-        })
-        .cloned()
-}
-
-/// The agent that last wrote on thread `thread_key`, or that a person last wrote to there. `None`
-/// when there is none, and when the bus cannot be read.
-pub fn last_agent_on(repo_path: &str, thread_key: &str) -> Option<String> {
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path).ok()?;
-    let state = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE)).ok()?;
-    let thread_key = thread_key.trim();
-    last_agent(state.messages.iter().filter(|m| thread_of(m) == thread_key))
+    let of_an_agent = |ask: &AgentBusMessage| !is_reserved_person_name(&ask.from_agent);
+    let newest = open.into_iter().rfind(|ask| of_an_agent(ask))?;
+    let ended = row.closes.as_deref().unwrap_or_default();
+    let ended_newer = state
+        .messages
+        .iter()
+        .any(|m| m.seq > newest.seq && ended.contains(&m.seq) && of_an_agent(m));
+    Some((newest.clone(), ended_newer))
 }
 
 /// What [`AgentBusMessage::closes`] is to say on the row `prepared` becomes, on a thread with
@@ -108,8 +90,8 @@ pub fn last_agent_on(repo_path: &str, thread_key: &str) -> Option<String> {
 ///
 /// An ask replaces the one its asker had open. A reply names whose ask it answers, and ends that
 /// one; one with no recipient ends them all. A result does the same, and ends the ask of its own
-/// sender too: that is how a delegator calls off what it asked for, and so does a person's reply
-/// that settles the thread. Who a withdrawal ends the asks of is [`withdraws`].
+/// sender too: that is how a delegator calls off what it asked for. Who a withdrawal ends the asks
+/// of is [`withdraws`]. A person's reply says itself what it ends: see [`persons_rows`].
 pub(super) fn closed_by<'a>(
     rows: impl Iterator<Item = &'a AgentBusMessage>,
     peers: &[PeerRecord],
@@ -131,8 +113,7 @@ pub(super) fn closed_by<'a>(
             (_, None) => true,
             (_, Some(to)) => {
                 answered(&ask.from_agent, to)
-                    || ((kind == crate::engine::handoff::RESULT_KIND || prepared.ends_own_ask)
-                        && same(&ask.from_agent, from))
+                    || (kind == crate::engine::handoff::RESULT_KIND && same(&ask.from_agent, from))
             }
         })
         .map(|ask| ask.seq)
@@ -148,6 +129,44 @@ fn withdraws(
     ask: &AgentBusMessage,
 ) -> bool {
     origin == MessageOrigin::Person || is_sender(peers, &ask.from_agent, from)
+}
+
+/// One row of an answer that is about to be stored.
+#[derive(Debug, PartialEq, Eq)]
+struct AnswerRow {
+    to: Option<String>,
+    /// The job of the ask it answers.
+    job_id: Option<String>,
+    /// The asks it ends. `None` leaves that to [`closed_by`].
+    closes: Option<Vec<u64>>,
+}
+
+impl AnswerRow {
+    fn to(to: Option<String>, job_id: Option<String>) -> Self {
+        Self {
+            to,
+            job_id,
+            closes: None,
+        }
+    }
+}
+
+/// The row of `rows` that goes to whoever asked `ask`, added when there is none.
+fn row_for_asker<'r>(
+    rows: &'r mut Vec<AnswerRow>,
+    peers: &[PeerRecord],
+    ask: &AgentBusMessage,
+) -> &'r mut AnswerRow {
+    let asker = peer_of_its_own_name(peers, &ask.from_agent)
+        .map_or_else(|| ask.from_agent.clone(), |p| p.peer_id.clone());
+    let known = rows
+        .iter()
+        .position(|row| row.to.as_deref() == Some(asker.as_str()));
+    let at = known.unwrap_or_else(|| {
+        rows.push(AnswerRow::to(Some(asker), ask.job_id.clone()));
+        rows.len() - 1
+    });
+    &mut rows[at]
 }
 
 /// Posts an answer to the ask open on `thread_key` and names the asker as its recipient.
@@ -166,160 +185,253 @@ pub fn answer_open_ask(
     answer_body: &str,
     labels: MessageLabels,
 ) -> Result<AskAnswer, CommandError> {
-    post_answer(
-        repo_path,
+    let post = AnswerPost {
         origin,
         from_agent,
         thread_key,
-        answer_body,
-        None,
+        kind: "reply",
+        body: answer_body,
+        branch: None,
         labels,
-        None,
-    )?
-    .ok_or_else(|| CommandError::from("the answer was not stored"))
+    };
+    store_answer(repo_path, post, |thread, peers, from| {
+        let own = |ask: &AgentBusMessage| is_sender(peers, &ask.from_agent, from);
+        let open = open_asks(thread.iter().copied());
+        let last_ask = thread
+            .iter()
+            .copied()
+            .rfind(|m| m.kind == "ask" && !own(m))
+            .filter(|_| open.is_empty());
+        let mut rows = Vec::new();
+        for ask in open.into_iter().filter(|ask| !own(ask)).chain(last_ask) {
+            row_for_asker(&mut rows, peers, ask);
+        }
+        if rows.is_empty() {
+            rows.push(AnswerRow::to(None, None));
+        }
+        rows
+    })
+}
+
+/// Which asks open on its thread a person's reply ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplyEnds {
+    /// Those that wait for a person: an agent put them to a person or to nobody in particular.
+    #[default]
+    WaitingForAPerson,
+    /// Every ask of somebody else, also one that an agent put to another agent: the person used
+    /// the answer form of an ask.
+    AskedByOthers,
+    /// Every ask, the person's own too: the person is done with the thread.
+    All,
 }
 
 /// How a person's reply on a thread is meant.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PersonsReply<'a> {
-    /// Whom the app addressed it to: the thread's first sender, who need not be the one that waits.
-    /// An agent named here gets the reply too.
+    /// Whom the app addressed it to: the thread's first sender, who need not be the one that waits
+    /// and may be the person. `None` or a person's name addresses the thread.
     pub to: Option<&'a str>,
-    /// The person is done with the thread: the reply ends every ask on it, also one that an agent
-    /// put to another agent and the person's own.
-    pub settle: bool,
+    pub ends: ReplyEnds,
 }
 
-/// [`answer_open_ask`] for a person's reply that need not be an answer. It answers the asks that
-/// were put to nobody in particular or to a person; one agent's question to another is left to
-/// that agent. `None`, with nothing posted, when no such ask is open: the reply is then an ordinary
-/// message and goes where it was addressed.
-pub fn answer_if_asked(
+/// The one rule for what a person's reply (or note, which ends nothing) ends and who gets it.
+/// `thread` holds the thread's rows, oldest first.
+///
+/// | Ask open on the thread               | [`WaitingForAPerson`] | [`AskedByOthers`] | [`All`] |
+/// |--------------------------------------|-----------------------|-------------------|---------|
+/// | an agent's, to a person or to nobody | ended                 | ended             | ended   |
+/// | an agent's, to another agent         | left open             | ended             | ended   |
+/// | the person's own, whoever it was to  | left open             | left open         | ended   |
+///
+/// An ask of an earlier build, or one stored under a role, is read the same way. One addressed to a
+/// group, such as `all`, was handed to no agent and is one to nobody.
+///
+/// The reply goes to whoever asked an ask it ends, to whom an ended ask of the person's own was put,
+/// and to the agent it names. If that is nobody, it goes to the agent that last wrote on the thread
+/// or that a person last wrote to there. An answer form sent after the ask ended goes to whoever
+/// asked last, as an agent's answer does. With no agent on the thread the row names nobody.
+///
+/// [`WaitingForAPerson`]: ReplyEnds::WaitingForAPerson
+/// [`AskedByOthers`]: ReplyEnds::AskedByOthers
+/// [`All`]: ReplyEnds::All
+fn persons_rows(
+    thread: &[&AgentBusMessage],
+    peers: &[PeerRecord],
+    from: &str,
+    kind: &str,
+    reply: PersonsReply<'_>,
+) -> Vec<AnswerRow> {
+    let same = |a: &str, b: &str| is_sender(peers, a, b) || is_sender(peers, b, a);
+    let is_person = |name: &str| is_reserved_person_name(name) || same(name, from);
+    let is_group = |name: &str| is_group_selector(name) || split_groups::is_split_selector(name);
+    let open = open_asks(thread.iter().copied());
+    let ends = |ask: &AgentBusMessage| match reply.ends {
+        ReplyEnds::All => true,
+        ReplyEnds::AskedByOthers => !is_person(&ask.from_agent),
+        ReplyEnds::WaitingForAPerson => {
+            let to = ask.to_agent.as_deref();
+            !is_person(&ask.from_agent) && to.is_none_or(|to| is_person(to) || is_group(to))
+        }
+    };
+    let (own, others): (Vec<&AgentBusMessage>, Vec<&AgentBusMessage>) = open
+        .iter()
+        .copied()
+        .filter(|ask| closes_open_ask(kind) && ends(ask))
+        .partition(|ask| is_person(&ask.from_agent));
+
+    let mut rows: Vec<AnswerRow> = Vec::new();
+    for ask in others {
+        let row = row_for_asker(&mut rows, peers, ask);
+        row.closes.get_or_insert_with(Vec::new).push(ask.seq);
+    }
+    if reply.ends == ReplyEnds::AskedByOthers && rows.is_empty() {
+        let mut asks = thread.iter().copied().filter(|m| m.kind == "ask");
+        if let Some(ask) = asks.rfind(|ask| !is_person(&ask.from_agent)) {
+            row_for_asker(&mut rows, peers, ask);
+        }
+    }
+
+    // One agent gets one copy, also when a row has it by a role that is only its own.
+    let reader = |name: &str| peer_named(peers, name).map(|p| p.peer_id.as_str());
+    let add = |rows: &mut Vec<AnswerRow>, name: &str, job_id: Option<String>| {
+        let has_it =
+            |to: &str| same(to, name) || (reader(to).is_some() && reader(to) == reader(name));
+        if !rows
+            .iter()
+            .any(|row| row.to.as_deref().is_some_and(&has_it))
+        {
+            let to = peer_of_its_own_name(peers, name)
+                .map_or_else(|| name.to_string(), |p| p.peer_id.clone());
+            rows.push(AnswerRow::to(Some(to), job_id));
+        }
+    };
+    let agent = |name: Option<&str>| -> Option<String> {
+        name.map(str::trim)
+            .filter(|name| !name.is_empty() && !is_person(name))
+            .map(str::to_string)
+    };
+    for ask in &own {
+        if let Some(asked) = agent(ask.to_agent.as_deref()).filter(|name| !is_group(name)) {
+            add(&mut rows, &asked, ask.job_id.clone());
+        }
+    }
+    if let Some(named) = agent(reply.to) {
+        add(&mut rows, &named, None);
+    }
+    if rows.is_empty() {
+        let last = |name: Option<&str>| {
+            agent(name)
+                .filter(|name| !is_reserved_steward_name(name) && !is_reserved_gitpulse_name(name))
+                .filter(|name| !is_group(name))
+        };
+        let last_agent = thread.iter().rev().find_map(|m| {
+            last(Some(m.from_agent.as_str())).or_else(|| last(m.to_agent.as_deref()))
+        });
+        match last_agent {
+            Some(name) => add(&mut rows, &name, None),
+            None => rows.push(AnswerRow::to(None, None)),
+        }
+    }
+    if closes_open_ask(kind) {
+        for row in &mut rows {
+            row.closes.get_or_insert_with(Vec::new);
+        }
+        // With the last copy, so that the thread is not settled before everyone has theirs.
+        if let Some(closes) = rows.last_mut().and_then(|row| row.closes.as_mut()) {
+            closes.extend(own.iter().map(|ask| ask.seq));
+        }
+    }
+    rows
+}
+
+/// Posts a person's reply on a thread, or a note there: see [`persons_rows`].
+pub fn post_persons_reply(
     repo_path: &str,
     from_agent: &str,
     thread_key: &str,
-    answer_body: &str,
+    kind: &str,
+    body: &str,
     branch: Option<&str>,
     reply: PersonsReply<'_>,
-) -> Result<Option<AskAnswer>, CommandError> {
-    post_answer(
-        repo_path,
-        MessageOrigin::Person,
+) -> Result<AskAnswer, CommandError> {
+    let post = AnswerPost {
+        origin: MessageOrigin::Person,
         from_agent,
         thread_key,
-        answer_body,
+        kind,
+        body,
         branch,
-        MessageLabels::default(),
-        Some(reply),
-    )
+        labels: MessageLabels::default(),
+    };
+    store_answer(repo_path, post, |thread, peers, from| {
+        persons_rows(thread, peers, from, kind, reply)
+    })
 }
 
-/// The one writer of answers. `None` only for a `reply` that answers nothing.
-#[allow(clippy::too_many_arguments)]
-fn post_answer(
-    repo_path: &str,
+/// What every row of an answer has in common.
+struct AnswerPost<'a> {
     origin: MessageOrigin,
-    from_agent: &str,
-    thread_key: &str,
-    answer_body: &str,
-    branch: Option<&str>,
+    from_agent: &'a str,
+    thread_key: &'a str,
+    kind: &'a str,
+    body: &'a str,
+    branch: Option<&'a str>,
     labels: MessageLabels,
-    reply: Option<PersonsReply<'_>>,
-) -> Result<Option<AskAnswer>, CommandError> {
-    let clean_thread_key = sanitize_token("thread_key", thread_key, 80)?;
+}
+
+/// The one writer of answers. `rows_for` is given the thread, the registry and the sender as they
+/// are under the bus lock, and says which rows to store: at least one.
+fn store_answer(
+    repo_path: &str,
+    post: AnswerPost<'_>,
+    rows_for: impl FnOnce(&[&AgentBusMessage], &[PeerRecord], &str) -> Vec<AnswerRow>,
+) -> Result<AskAnswer, CommandError> {
+    let clean_thread_key = sanitize_token("thread_key", post.thread_key, 80)?;
     let mut prepared = prepare_bus_message(
-        origin,
-        from_agent,
+        post.origin,
+        post.from_agent,
         None,
         Some(&clean_thread_key),
-        "reply",
-        answer_body,
-        branch,
+        post.kind,
+        post.body,
+        post.branch,
         None,
         None,
         1,
         DEFAULT_MAX_HOPS,
         true,
         false,
-        labels,
+        post.labels,
     )?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let answer = with_bus_lock(&lanes_dir, true, || {
         let state = load_messages_for_write(&lanes_dir, &lanes_dir.join(MESSAGES_FILE))?;
         let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
-        let rows = || {
-            state
-                .messages
-                .iter()
-                .filter(|m| thread_of(m) == clean_thread_key)
-        };
-        let from = prepared.from.clone();
-        let own = |ask: &AgentBusMessage| is_sender(&peers.peers, &ask.from_agent, &from);
-        let open = open_asks(rows());
-        let settle = reply.is_some_and(|reply| reply.settle);
-        let mut waiting: Vec<&AgentBusMessage> =
-            open.iter().copied().filter(|ask| !own(ask)).collect();
-        if reply.is_some() && !settle {
-            waiting.retain(|ask| ask.to_agent.as_deref().is_none_or(is_reserved_person_name));
-        }
-        let nothing_to_end = if settle {
-            open.is_empty()
-        } else {
-            waiting.is_empty()
-        };
-        if reply.is_some() && nothing_to_end {
-            return Ok(None);
-        }
-        prepared.ends_own_ask = settle;
-        let mut askers: Vec<(String, Option<String>)> = Vec::new();
-        let last_asker = || {
-            rows()
-                .rfind(|m| m.kind == "ask" && !own(m))
-                .filter(|_| open.is_empty())
-        };
-        for ask in waiting.into_iter().chain(last_asker()) {
-            let asker = peer_of_its_own_name(&peers.peers, &ask.from_agent)
-                .map_or_else(|| ask.from_agent.clone(), |p| p.peer_id.clone());
-            if !askers.iter().any(|(known, _)| *known == asker) {
-                askers.push((asker, ask.job_id.clone()));
-            }
-        }
-        let same =
-            |a: &str, b: &str| is_sender(&peers.peers, a, b) || is_sender(&peers.peers, b, a);
-        let addressed = reply
-            .and_then(|reply| reply.to)
-            .map(str::trim)
-            .filter(|to| !to.is_empty() && !is_reserved_person_name(to) && !same(to, &from))
-            .map(str::to_string)
-            // Only the person's own ask is settled: the agent it was put to is told.
-            .or_else(|| last_agent(rows()).filter(|_| settle && askers.is_empty()));
-        if let Some(to) = addressed.filter(|to| !askers.iter().any(|(asker, _)| same(asker, to))) {
-            askers.push((to, None));
-        }
-        let recipients: Vec<(Option<String>, Option<String>)> = if askers.is_empty() {
-            vec![(None, None)]
-        } else {
-            askers
-                .into_iter()
-                .map(|(asker, job)| (Some(asker), job))
-                .collect()
-        };
+        let thread: Vec<&AgentBusMessage> = state
+            .messages
+            .iter()
+            .filter(|m| thread_of(m) == clean_thread_key)
+            .collect();
+        let open_ask = !open_asks(thread.iter().copied()).is_empty();
         let mut messages: Vec<AgentBusMessage> = Vec::new();
         let mut incomplete = None;
-        for (to, asked_for) in recipients {
+        let rows = rows_for(&thread, &peers.peers, &prepared.from);
+        for row in rows {
             // One answer is one turn, however many it reaches: the copies take its hop.
             if let Some(first) = messages.first() {
                 prepared.derive_hops = false;
                 prepared.hop = first.hop.unwrap_or(prepared.hop);
             }
-            let mut row = PreparedBusMessage {
-                to,
+            let mut stored = PreparedBusMessage {
+                to: row.to,
+                closes: row.closes,
                 ..prepared.clone()
             };
-            if asked_for.is_some() {
-                row.labels.job_id = asked_for;
+            if row.job_id.is_some() {
+                stored.labels.job_id = row.job_id;
             }
-            match append_bus_message_in_lock(&lanes_dir, row) {
+            match append_bus_message_in_lock(&lanes_dir, stored) {
                 Ok(message) => messages.push(message),
                 Err(error) if messages.is_empty() => return Err(error),
                 Err(error) => {
@@ -328,13 +440,13 @@ fn post_answer(
                 }
             }
         }
-        Ok(Some(AskAnswer {
+        Ok(AskAnswer {
             messages,
-            open_ask: !open.is_empty(),
+            open_ask,
             incomplete,
-        }))
+        })
     })?;
-    for message in answer.iter().flat_map(|answer| &answer.messages) {
+    for message in &answer.messages {
         show_in_app_inbox(&lanes_dir, message);
     }
     Ok(answer)

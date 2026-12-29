@@ -992,6 +992,46 @@ fn a_post_or_an_answer_from_the_app_reaches_the_agent() {
     assert_eq!(worker.pending(), 2);
 }
 
+/// A reply that goes to several agents says of each one that it could not be handed to.
+#[test]
+fn a_reply_from_the_app_names_every_agent_it_did_not_reach() {
+    let (_dir, repo) = trusted_git_repo();
+    let worker = Agent::join(&repo, "1d000013-0000-4000-8000-000000000001", json!({}));
+    let reply = |to: &str| {
+        tauri::async_runtime::block_on(crate::commands::cmd_worktree_send_message(
+            repo.clone(),
+            "developer".into(),
+            Some(to.into()),
+            Some("t-several".into()),
+            Some("reply".into()),
+            "Yes.".into(),
+            None,
+            None,
+        ))
+        .expect("reply")
+    };
+    ask(&repo, &worker, None, "t-several", "May I?");
+    let sent = reply("nobody-here");
+    assert_eq!(
+        sent.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    assert_ne!(sent.delivery_outcome.as_deref(), Some("bus_only"));
+    let note = sent.note.unwrap_or_default();
+    assert!(note.contains("Not delivered to nobody-here"));
+    assert!(note.contains("peer_not_found"));
+    assert_eq!(worker.pending(), 1);
+
+    // The only recipient, and it cannot be reached.
+    let lost = reply("nobody-here");
+    assert_eq!(lost.delivery_outcome.as_deref(), Some("bus_only"));
+    assert!(lost.note.is_some_and(|n| n.contains("peer_not_found")));
+
+    let reached = reply(&worker.peer_id);
+    assert_eq!(reached.note, None);
+    assert_eq!(worker.pending(), 2);
+}
+
 /// MCP-2: the server reads what the sender changed; the message, the hook text and the status all
 /// say so, and reading it does not make an inbox answer incomplete.
 #[test]

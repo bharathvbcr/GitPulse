@@ -52,8 +52,8 @@ pub(crate) mod run_siblings;
 pub mod split_groups;
 
 pub use asks::{
-    answer_if_asked, answer_open_ask, last_agent_on, withdraw_open_ask, AskAnswer, AskWithdrawal,
-    PersonsReply,
+    answer_open_ask, post_persons_reply, withdraw_open_ask, AskAnswer, AskWithdrawal, PersonsReply,
+    ReplyEnds,
 };
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
@@ -4045,8 +4045,8 @@ struct PreparedBusMessage {
     change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
-    /// Set by [`asks`] after the checks here: the row also ends the sender's own open ask.
-    ends_own_ask: bool,
+    /// The asks the row ends, when [`asks`] has settled that. Else [`asks::closed_by`] says.
+    closes: Option<Vec<u64>>,
 }
 
 /// Bytes of a message body as the file stores it: escaped, without its two quotes.
@@ -4196,7 +4196,7 @@ fn prepare_bus_message(
         labels,
         change_brief: None,
         remote: None,
-        ends_own_ask: false,
+        closes: None,
     })
 }
 
@@ -4375,8 +4375,9 @@ fn append_bus_message_in_lock(
     };
 
     let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
-    let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
-    let closes = closes.and_then(|key| {
+    let thread_key = prepared.t_key.as_deref().filter(|_| ends_or_opens);
+    let closes = prepared.closes.clone().or_else(|| {
+        let key = thread_key?;
         // Without the registry a name is only itself.
         let peers: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
@@ -4482,7 +4483,9 @@ fn show_in_app_inbox(lanes_dir: &Path, persisted: &AgentBusMessage) {
     #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(
         persisted,
-        asks::still_waiting(lanes_dir, persisted).as_ref(),
+        asks::still_waiting(lanes_dir, persisted)
+            .as_ref()
+            .map(|(ask, ended_newer)| (ask, *ended_newer)),
     );
     #[cfg(any(test, not(feature = "gui")))]
     let _ = (lanes_dir, persisted);
