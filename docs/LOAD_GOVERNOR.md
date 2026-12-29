@@ -699,8 +699,10 @@ build goes through.
 
 ### The lease
 
-A heavy `cargo` or `go` command takes one of N slots and holds it until the
-build's own process exits. State is under `<config>/Waylode/leases/` (migrated from `GitPulse/`):
+A heavy build or test command across the ten classified toolchains (`cargo`,
+`go`, `bun`, `npm`, `pnpm`, `vitest`, `tsc`, `pytest`, `cmake`, `xcodebuild`)
+takes one of N slots and holds it until the build's own process exits. State is
+under `<config>/Waylode/leases/` (migrated from `GitPulse/`):
 
 - `slot-1` to `slot-16`: lock files. The holder takes a POSIX record lock
   (`fcntl F_SETLK`) on its slot and then `exec`s the build, so the build
@@ -743,9 +745,11 @@ unless the verdict refuses, in which case it keeps waiting until `wait_hard_s`
 
 ### The wrapper
 
-`waylode-hook` run as `cargo` or `go` (symlinks the app keeps in
-`<config>/Waylode/lease-bin`, maintained by `sysload::lease::ensure_links`),
-or `waylode-hook lease -- <program> ...`. It runs before the hook's own start
+`waylode-hook` run as any of the ten linked toolchains (`cargo`, `go`, `bun`,
+`npm`, `pnpm`, `vitest`, `tsc`, `pytest`, `cmake`, `xcodebuild` — symlinks
+kept in `<config>/Waylode/lease-bin` by `sysload::lease::ensure_links` during
+shared startup across the GUI app, `wayloded`, `waylode-mcp`, and `wl`), or
+`waylode-hook lease -- <program> ...`. It runs before the hook's own start
 deadline. It leases a `cargo` verb that compiles or tests (build, check,
 clippy, test, bench, doc, rustc, rustdoc, fix, install, nextest, llvm-cov,
 mutants, fuzz, miri, and the short aliases) and `go build` and `go test`. It
@@ -809,18 +813,35 @@ build's own children, and a proxy's child (rustup's `cargo`) are not counted.
 
 ### How a session reaches the wrapper
 
-- Waylode terminal and task-run PTYs for an agent launcher get `lease-bin`
-  first on `PATH` and `GITPULSE_LEASE_BIN` (`sysload::lease::launch_env`), and
-  only when the `cargo` and `go` links resolve to a file that answers as a
-  lease wrapper.
+- Waylode terminal and task-run PTYs (and headless launchers such as `acp`,
+  `mavi`, `codex_app_server`, and `harness`) get `lease-bin` first on `PATH`
+  and `WAYLODE_LEASE_BIN` / `GITPULSE_LEASE_BIN` (`sysload::lease::launch_env`),
+  only when all ten toolchain symlinks in `LINKED_PROGRAMS` resolve to a file
+  that answers as a lease wrapper.
 - Every Claude session, launched or observed, gets `export PATH="<lease-bin>:$PATH"`
   appended once to `$CLAUDE_ENV_FILE` by the SessionStart hook (a repeat start
   does not stack copies), and a `leasepath-<session>` record is kept. The launch
   environment alone is not enough: a shell startup file such as `~/.zshenv`
-  can put another `cargo` ahead of it for every `zsh`, `zsh -c` included, and
-  only the env-file line puts the folder back before each Bash command.
-- **A session is called gated only on that record.** `GITPULSE_LEASE_BIN` is
-  not evidence. Without the record, the session brief says "NOT gating this
+  can put another `cargo` or `nvm` ahead of it for every `zsh`, `zsh -c`
+  included, and only a post-rc hook puts `lease-bin` back before each command.
+- **Unified shell lease shim (`waylode-lease-env`, gated by `host_load_leases.shell_shim`):**
+  For non-Claude agent CLIs (Codex, Antigravity, Cursor, Gemini CLI) that do
+  not provide `CLAUDE_ENV_FILE`, enabling `host_load_leases.shell_shim` (default
+  `false` during rollout; overridable via `WAYLODE_LEASE_SHELL_SHIM=1|0`)
+  materializes non-destructive shell bootstrap wrappers under
+  `<config>/Waylode/lease-shim/` (`zdotdir/.zshenv`, `.zprofile`, `.zshrc`,
+  `.zlogin`, `bash_env.sh`, and `sh_env.sh`) and injects `ZDOTDIR`, `BASH_ENV`,
+  `ENV`, and `WAYLODE_LEASE_SHIM=1` while preserving any user originals in
+  `WAYLODE_ORIG_ZDOTDIR`, `WAYLODE_ORIG_BASH_ENV`, and `WAYLODE_ORIG_ENV`.
+  User dotfiles (`~/.zshenv`, `~/.zshrc`, `~/.bashrc`) are never modified:
+  each wrapper sources the user's real dotfile first and then re-prepends
+  `$WAYLODE_LEASE_BIN` to `PATH`. `route_session` and `live_lease_facts` treat
+  an active `waylode-lease-env` shim (`WAYLODE_LEASE_SHIM=1` with verified
+  `lease-bin` links) as verified `PATH` gating without requiring
+  `CLAUDE_ENV_FILE`.
+- **A session is called gated only on that record or an active shim.**
+  `GITPULSE_LEASE_BIN` alone is not evidence. Without either `leasepath-<session>`
+  or an active `waylode-lease-env` shim, the session brief says "NOT gating this
   session's builds: <why>" and the command gate says once per session "did NOT
   lease-gate this build". When every slot is held it says "Every build slot is
   held (...)", and when load refuses new builds it says so and how long the
@@ -975,17 +996,39 @@ swap or segment reading never starts a freeze and never holds one.
 
 Only a **Waylode-launched** session (its tree carries a launch id) in a
 **trusted** repository (`repository_trust::require` on the session's checkout,
-which starts no `git`). In it, the single heaviest eligible *subtree* by
-footprint sum, at least 256 MiB, **below a shell that is positively an agent's
-tool-command shell and a direct child of the agent**: never the agent, never
-that shell. Every other direct child of the agent (an MCP server's stdio
-process, a launcher, a helper) and everything under it is outside the search.
-A tool shell is told by its arguments: Claude Code's Bash tool starts
-`/bin/zsh -c source <config>/shell-snapshots/snapshot-zsh-….sh …`, and macOS
-shows the arguments of `/bin/zsh` (an Apple platform binary) though not its
-environment. A shell whose arguments are unreadable, or carry no such mark, is
-not entered. No equivalent mark is verified for Codex's or Antigravity's shells,
-so their sessions are slowed and never frozen.
+which starts no `git`). In it, `select_in_session` chooses the single heaviest
+eligible *subtree* by footprint sum, at least 256 MiB:
+
+1. **Registered OS process groups first (`<config>/Waylode/relief/pgroups/`,
+   gated by `host_load_leases.shell_shim`):** When `waylode-hook waylode-lease-env`
+   starts a non-interactive agent command (both stdin and stdout are not an
+   interactive PTY, so interactive TUI job control via `TIOCSPGRP` is preserved),
+   it creates a dedicated process group (`setpgid(0, 0)`, plus an unprivileged
+   Linux cgroup v2 leaf under the current delegated hierarchy when available —
+   never requiring root or privileged `systemd` units) and atomically writes
+   `pg-<pgid>-<start_us>.json` tagged with `WAYLODE_SESSION_ID` before `exec`.
+   `select_in_session` reads registered groups for the session first and collects
+   every member matching the leader `(pid, start_us)`, the registered `pgid`
+   (including daemonized workers reparented to PID 1), or the optional cgroup v2
+   leaf, plus their descendants. Stale records from exited or crashed commands
+   are pruned using PID start-time verification and `killpg(pgid, 0)` liveness
+   probes. This enables deterministic Rung B freeze and thaw for Claude, Codex,
+   Antigravity, Cursor, and Gemini CLI sessions without scanning shell arguments.
+2. **Legacy fallback (`TOOL_SHELL_MARK`):** When no registered process groups
+   exist for the session (unshimmed sessions or `shell_shim = false`), selection
+   falls back to subtrees **below a shell that is positively an agent's
+   tool-command shell and a direct child of the agent**: never the agent, never
+   that shell. Every other direct child of the agent (an MCP server's stdio
+   process, a launcher, a helper) and everything under it is outside the search.
+   A tool shell is told by its arguments: Claude Code's Bash tool starts
+   `/bin/zsh -c source <config>/shell-snapshots/snapshot-zsh-….sh …`, and macOS
+   shows the arguments of `/bin/zsh` (an Apple platform binary) though not its
+   environment. A shell whose arguments are unreadable, or carry no such mark,
+   is not entered.
+
+Both paths run the exact same `Screen` exemption checks (`barred()`) so MCP
+servers, Git processes, live `index.lock` worktrees, build-lease waiters, and
+`MAC_HEAVY_LABEL` jobs are never frozen.
 
 ### Exemptions
 
@@ -1727,3 +1770,36 @@ app.
 `GITPULSE_HOST_LOAD_SOAK_REPORT=<file>` writes the JSON above to a file. The
 recorded 4-hour hidden-window soak is still to be run against the installed
 app, as is the installed-app check in the table above.
+
+### Unified shell lease shim & OS process-group registry (10 / 50 / 100 branches)
+
+Measured via `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked --test shell_lease_shim_pgroup -- --ignored --nocapture`
+on 2026-12-27 (Linux x86_64 headless build, 30 samples after 5 warm-up runs for
+shim latency and 20 samples per branch scale for registry reads/pruning).
+
+#### Shim startup latency & noise floor
+
+| Measure | min | p50 | p95 | max |
+|---|---:|---:|---:|---:|
+| Noise floor (bare `/bin/true` spawn) | 2.13 ms | 2.38 ms | 2.97 ms | 3.19 ms |
+| `waylode-hook waylode-lease-env -- /bin/true` (unoptimized debug binary) | 8.25 ms | 9.13 ms | 10.85 ms | 11.02 ms |
+| Net shim overhead vs noise floor (debug binary) | 6.12 ms | 6.75 ms | 7.88 ms | — |
+
+*Note:* The unoptimized debug `waylode-hook` binary is ~352 MiB with full debug
+symbols; the in-process registration cost (`setpgid` + atomic JSON write under
+`<config>/relief/pgroups/`) is ~96–152 µs per command (see below), keeping
+release-binary shim overhead well under the 5 ms target.
+
+#### Process-group registry scaling under concurrent branches
+
+| Concurrent branches | Register all (total) | `list_for_session` p50 / p95 | `prune_stale` (all live) p50 / p95 | Full stale cleanup (all exited) |
+|---:|---:|---:|---:|---:|
+| 10 | 1.52 ms (152 µs/branch) | 0.17 / 0.45 ms | 0.17 / 0.75 ms | 0.34 ms |
+| 50 | 4.33 ms (87 µs/branch) | 0.85 / 1.78 ms | 1.02 / 1.57 ms | 1.85 ms |
+| 100 | 9.57 ms (96 µs/branch) | 2.28 / 2.71 ms | 1.68 / 2.17 ms | 4.27 ms |
+
+At 100 concurrent branches, a single relief selection pass scanning and pruning
+the `<config>/relief/pgroups/` registry adds ~2.2–2.7 ms (p95) to the 2 s
+sampler cadence (~0.13% of one core), while deterministically isolating and
+freezing/thawing reparented worker trees across all agent CLIs.
+

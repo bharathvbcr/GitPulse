@@ -401,15 +401,37 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
         "{none:?}"
     );
     assert!(!session_has_path(&config, "sess-3"));
-    // A launched session with no env file is NOT verified as gated: a shell
-    // startup file can put another cargo ahead of the lease folder, and only
-    // the env file line puts it back.
-    let launched_alone = route_session("sess-4", None, Some(&config), true);
+    // A launched session with no env file is NOT verified as gated without the
+    // shell shim: a shell startup file can put another cargo ahead of the lease
+    // folder, and only the env file line or the shim puts it back.
+    let launched_alone = route_session_with_shim("sess-4", None, Some(&config), true, false);
     assert!(
         matches!(&launched_alone, Route::Skipped(w) if w.contains("cannot be verified")),
         "{launched_alone:?}"
     );
     assert!(!session_has_path(&config, "sess-4"));
+
+    // With the unified waylode-lease-env shell shim active, non-Claude CLIs
+    // (Codex, Cursor, Antigravity, Gemini CLI) are verified as gated without
+    // CLAUDE_ENV_FILE.
+    for sess in [
+        "sess-codex",
+        "sess-cursor",
+        "sess-antigravity",
+        "sess-gemini",
+    ] {
+        let shimmed = route_session_with_shim(sess, None, Some(&config), true, true);
+        assert_eq!(shimmed, Route::Shim, "{sess} must be verified via shim");
+        assert!(
+            shimmed.describe().contains("waylode-lease-env"),
+            "{}",
+            shimmed.describe()
+        );
+        assert!(
+            session_has_path(&config, sess),
+            "{sess} path record must be written"
+        );
+    }
     // A folder that cannot be quoted safely is refused, not escaped.
     let hostile = temp.path().join("we\"ird$dir");
     lease::ensure_links(&hostile, &hook).unwrap();

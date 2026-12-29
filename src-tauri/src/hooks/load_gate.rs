@@ -199,15 +199,18 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
     if !on {
         return LeaseFacts::default();
     }
-    // Gated means verified: the session-start hook wrote the PATH line to
-    // CLAUDE_ENV_FILE and recorded that it did. GITPULSE_LEASE_BIN alone says
-    // only how the process was started, and a shell startup file can still put
-    // another cargo ahead of the lease folder.
-    let gated = config
-        .as_deref()
-        .is_some_and(|c| super::lease_wrapper::session_has_path(c, &input.session_id));
+    // Gated means verified: either the session-start hook recorded PATH routing
+    // (via CLAUDE_ENV_FILE or waylode-lease-env), OR the waylode-lease-env
+    // shell shim is actively enforcing lease-bin precedence in this session's
+    // environment (covering Codex, Cursor, Antigravity, and Gemini CLI without
+    // CLAUDE_ENV_FILE). WAYLODE_LEASE_BIN alone without the shim says only how
+    // the process was started, and a shell startup file could still shadow it.
+    let gated = config.as_deref().is_some_and(|c| {
+        super::lease_wrapper::session_has_path(c, &input.session_id)
+            || super::lease_wrapper::shim_active_for(c)
+    });
     let not_gated = (!gated).then(|| {
-        "the session-start hook has not confirmed that this session's PATH starts with GitPulse's lease folder (it records that when it writes the folder to CLAUDE_ENV_FILE); a shell startup file may also put another cargo ahead of it. Keep GitPulse's session-start hook enabled".to_string()
+        "the session-start hook has not confirmed that this session's PATH starts with Waylode's lease folder (via CLAUDE_ENV_FILE or an active waylode-lease-env shell shim); a shell startup file may put another toolchain ahead of it. Keep Waylode's session-start hook or shell shim enabled".to_string()
     });
     let load = match availability {
         Availability::Verdict { verdict, .. } => Load::Verdict(*verdict),

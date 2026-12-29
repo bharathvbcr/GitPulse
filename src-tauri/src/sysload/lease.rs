@@ -504,8 +504,21 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
         .map(LeaseRecord::bounded)
 }
 
-/// The programs the app links into [`bin_dir`].
-pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+/// The programs Waylode links into [`bin_dir`], matching
+/// `hooks::lease_wrapper::PROGRAMS` so all ten classified toolchains are
+/// routed through `waylode-hook` on `PATH`.
+pub const LINKED_PROGRAMS: [&str; 10] = [
+    "cargo",
+    "go",
+    "bun",
+    "npm",
+    "pnpm",
+    "vitest",
+    "tsc",
+    "pytest",
+    "cmake",
+    "xcodebuild",
+];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a
@@ -764,9 +777,9 @@ pub fn path_with_bin_first(bin: &Path, existing: Option<&std::ffi::OsStr>) -> st
     std::env::join_paths(&entries).unwrap_or_else(|_| bin.as_os_str().to_os_string())
 }
 
-/// What a session GitPulse launches is given so its builds go through the
-/// wrapper: `PATH` led by [`bin_dir`] and `GITPULSE_LEASE_BIN`. `None` for a
-/// value means "remove it": a stale one inherited from a parent GitPulse must
+/// What a session Waylode launches is given so its builds go through the
+/// wrapper: `PATH` led by [`bin_dir`] and `WAYLODE_LEASE_BIN`. `None` for a
+/// value means "remove it": a stale one inherited from a parent Waylode must
 /// not claim a gate this session does not have. Nothing is added unless the
 /// links exist, so a session is never pointed at a folder with nothing in it.
 pub fn launch_env(
@@ -774,26 +787,67 @@ pub fn launch_env(
     existing_path: Option<&std::ffi::OsStr>,
     enabled: bool,
 ) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    launch_env_with_shim(config_dir, existing_path, enabled, false, None, None, None)
+}
+
+/// [`launch_env`] extended with the `waylode-lease-env` shell shim bootstrap
+/// hooks (`ZDOTDIR`, `BASH_ENV`, `ENV`, `WAYLODE_LEASE_SHIM`) when
+/// `shim_enabled` is true.
+pub fn launch_env_with_shim(
+    config_dir: Option<&Path>,
+    existing_path: Option<&std::ffi::OsStr>,
+    enabled: bool,
+    shim_enabled: bool,
+    existing_zdotdir: Option<&std::ffi::OsStr>,
+    existing_bash_env: Option<&std::ffi::OsStr>,
+    existing_env: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
     let bin = config_dir.map(bin_dir);
     let usable = enabled
         && bin
             .as_deref()
             .is_some_and(|bin| links_problem(bin, None).is_none());
-    match (usable, bin) {
-        (true, Some(bin)) => vec![
-            ("PATH", Some(path_with_bin_first(&bin, existing_path))),
-            (
-                crate::hooks::lease_env::BIN_ENV,
-                Some(bin.clone().into_os_string()),
-            ),
-            (
-                crate::hooks::lease_env::LEGACY_BIN_ENV,
-                Some(bin.into_os_string()),
-            ),
-        ],
+    match (usable, config_dir, bin) {
+        (true, Some(config), Some(bin)) => {
+            let mut vars = vec![
+                ("PATH", Some(path_with_bin_first(&bin, existing_path))),
+                (
+                    crate::hooks::lease_env::BIN_ENV,
+                    Some(bin.clone().into_os_string()),
+                ),
+                (
+                    crate::hooks::lease_env::LEGACY_BIN_ENV,
+                    Some(bin.into_os_string()),
+                ),
+            ];
+            #[cfg(unix)]
+            if shim_enabled {
+                vars.extend(crate::hooks::lease_shim::shim_launch_env(
+                    config,
+                    existing_zdotdir,
+                    existing_bash_env,
+                    existing_env,
+                ));
+            } else {
+                vars.push((crate::hooks::lease_env::SHIM_ACTIVE_ENV, None));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (
+                    config,
+                    shim_enabled,
+                    existing_zdotdir,
+                    existing_bash_env,
+                    existing_env,
+                );
+                vars.push((crate::hooks::lease_env::SHIM_ACTIVE_ENV, None));
+            }
+            vars
+        }
         _ => vec![
             (crate::hooks::lease_env::BIN_ENV, None),
             (crate::hooks::lease_env::LEGACY_BIN_ENV, None),
+            (crate::hooks::lease_env::SHIM_ACTIVE_ENV, None),
         ],
     }
 }
@@ -825,7 +879,19 @@ pub fn agent_launch_env(
     #[cfg(not(unix))]
     let enabled = false;
     let config = crate::path_layout::state_dir();
-    launch_env(config.as_deref(), existing_path, enabled)
+    let shim_enabled = enabled && crate::tool_config::lease_shell_shim_enabled();
+    let existing_zdotdir = std::env::var_os("ZDOTDIR");
+    let existing_bash_env = std::env::var_os("BASH_ENV");
+    let existing_env = std::env::var_os("ENV");
+    launch_env_with_shim(
+        config.as_deref(),
+        existing_path,
+        enabled,
+        shim_enabled,
+        existing_zdotdir.as_deref(),
+        existing_bash_env.as_deref(),
+        existing_env.as_deref(),
+    )
 }
 
 /// [`agent_launch_env`] put on `command`, whose own `PATH` (else the one it
@@ -926,6 +992,60 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+/// Resolves `waylode-hook` (or legacy `gitpulse-hook`) beside `exe` and ensures
+/// all ten [`LINKED_PROGRAMS`] symlinks exist in `<config>/lease-bin`.
+///
+/// Shared across GUI and headless binaries (`wayloded`, `waylode-mcp`, `wl`)
+/// so headless hosts populate `lease-bin` without invoking GUI code.
+#[cfg(unix)]
+pub fn install_links_beside_exe(config: &Path, exe: &Path) -> Result<(), String> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("cannot determine parent directory of {}", exe.display()))?;
+    let primary = dir.join("waylode-hook");
+    let hook = if primary.exists() {
+        primary
+    } else {
+        let legacy = dir.join("gitpulse-hook");
+        if legacy.exists() {
+            legacy
+        } else {
+            primary
+        }
+    };
+    if crate::desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if crate::desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        return Err(format!(
+            "skipping build lease links: {} runs from {kind}",
+            hook.display()
+        ));
+    }
+    ensure_links(config, &hook)
+}
+
+/// Best-effort shared startup hook that populates `<config>/lease-bin` with
+/// symlinks for all ten [`LINKED_PROGRAMS`] pointing at the sibling
+/// `waylode-hook` binary. Safe to call from GUI, `wayloded`, `waylode-mcp`,
+/// and `wl`. Failures are logged and never block startup.
+#[cfg(unix)]
+pub fn install_default_links() {
+    let Some(config) = crate::path_layout::state_dir() else {
+        log::warn!(target: "leases", "no per-user config directory; build leases have no links");
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        log::warn!(target: "leases", "cannot locate current executable; build leases have no links");
+        return;
+    };
+    if let Err(error) = install_links_beside_exe(&config, &exe) {
+        log::warn!(target: "leases", "build lease links not installed: {error}");
+    }
 }
 
 #[cfg(unix)]
