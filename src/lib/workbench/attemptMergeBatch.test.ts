@@ -75,7 +75,7 @@ describe("settledByRule", () => {
   it("names ten files and counts the rest", () => {
     expect(settledByRule(undefined)).toBeNull();
     expect(settledByRule([])).toBeNull();
-    const said = settledByRule(Array.from({ length: 12 }, (_, i) => `f${i}.rs`));
+    const said = settledByRule(Array.from({ length: 12 }, (_, i) => ({ path: `f${i}.rs`, tier: "Tier1Imports" as const })));
     expect(said).toContain("f9.rs, and 2 more.");
     expect(said).not.toContain("f10.rs");
   });
@@ -122,7 +122,7 @@ describe("mergeVerifiedAttemptBatch", () => {
               conflict_paths: [],
               held_reason: null,
               scan_note: "The secret scan could not read 1 input of this landing.",
-              auto_resolved_paths: ["src.rs"],
+              auto_resolved: [{ path: "src.rs", tier: "Tier1Imports" }],
             },
             {
               branch: "gitpulse/b",

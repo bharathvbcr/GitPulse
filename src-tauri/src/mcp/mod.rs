@@ -6029,7 +6029,7 @@ fn build_tools() -> Vec<Value> {
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
                                 "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
-                                "auto_resolved_paths": { "type": "array", "items": { "type": "string" }, "description": "Conflicted files of the branch that were settled by rule. The checks passed with them, but nobody has read them: read each" },
+                                "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files of the branch that were settled by rule, each with its path and tier. The checks passed with them, but nobody has read them: read each" },
                                 "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                                 "error": { "type": ["string", "null"] },
                                 "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
@@ -10883,7 +10883,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
                         "scan_note": landed.scan_note,
-                        "auto_resolved_paths": landed.auto_resolved_paths,
+                        "auto_resolved": landed.auto_resolved,
                         "hook_notice": hook_notice,
                         "error": note,
                     })
