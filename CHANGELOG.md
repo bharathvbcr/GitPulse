@@ -20,12 +20,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   left over, nothing is merged. Every file it settles is named in the result.
 - **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
   the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
-  file you have edited since the merge is left alone.
+  file you have edited since the merge is left alone. Where Manvi is installed both only
+  preview: it refuses the write, and you settle the file in the app.
 - **`waylode proposals`** lists, reads, lands and drops parked conflict proposals.
   `waylode_land_proposals` and `waylode-worktree proposals` now take your own text or a
   choice per conflict as well, and record the sessions that wrote and resolved it. Where
-  Manvi is installed it refuses to land, drop or apply from a command line, as it does
-  other Git plumbing there; use the app or the MCP tools.
+  Manvi is installed it refuses to land or drop from a command line, as it does other
+  Git plumbing there; use the app or the MCP tool.
 - **`wl pr plan --auto-resolve`** and `auto_resolve` in `waylode_pr_plan_dry_run` say which
   conflicting pull requests the rules would settle. The plan and its hash stay the same.
 
