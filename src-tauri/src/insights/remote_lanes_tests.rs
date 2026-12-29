@@ -284,3 +284,36 @@ fn refs_that_cannot_be_read_are_a_failed_read_not_an_empty_one() {
     assert!(!found.ok);
     assert!(!found.error.is_empty());
 }
+
+/// Reading what other clones pushed comes before the first merge, so its time has to be given
+/// back: two checkouts here are answered for as if nobody had pushed anything.
+#[test]
+fn reading_the_remote_lanes_takes_no_time_from_the_checkouts() {
+    let (_main, _parent, linked, root) = fixture(2);
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, "seed.txt", &format!("lane {n}"));
+    }
+    pushed(&root, "far", "seed.txt", "from another host");
+    let budget = std::time::Duration::from_secs(20);
+    let read = crate::insights::merge_conflicts::while_reading_elsewhere_takes(budget, || {
+        crate::insights::merge_conflicts::merge_conflicts_within(
+            root.to_str().unwrap(),
+            100,
+            budget,
+        )
+    });
+    let here: Vec<_> = read
+        .items
+        .iter()
+        .filter(|p| !p.b_path.starts_with("refs/remotes/"))
+        .collect();
+    assert_eq!(here.len(), 1, "{read:?}");
+    assert!(
+        matches!(
+            here[0].verdict,
+            crate::engine::object_quarantine::MergeCandidate::Conflict { .. }
+        ),
+        "{read:?}"
+    );
+    assert!(read.not_tried > 0, "the pushed branch waits: {read:?}");
+}

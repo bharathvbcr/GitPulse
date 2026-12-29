@@ -2089,6 +2089,19 @@ impl OrchestrationRegistry {
                         rec.hook_seen = false;
                         if from_session(&rec.owner, notice) {
                             rec.owner = None;
+                            // Interrupted, it reported no end of its turn: an agent that is gone
+                            // is not at work. How a turn that did end went is still news.
+                            let (lock, cvar) = &*rec.telemetry;
+                            let mut tel = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state)) {
+                                crate::terminal::apply_telemetry_events(
+                                    &mut tel,
+                                    vec![crate::alerts::scan::TelemetryEvent::Osc7501Clear],
+                                );
+                                cvar.notify_all();
+                            }
                         }
                     }
                     // A dialog whose session is not known was read off the
@@ -3719,12 +3732,12 @@ fn busy_unmarked(state: &TerminalSessions, session_id: &str, launcher: &str) -> 
 /// Whether an agent's own output says it is at work: it reports itself working
 /// or blocked, or a dialog of its waits for an answer.
 fn agent_reports_work(tel: &crate::terminal::SessionTelemetry) -> bool {
+    tel.agent_prompt.is_some() || tel.herdr_status.as_ref().is_some_and(|h| at_work(h.state))
+}
+
+fn at_work(state: crate::alerts::scan::HerdrState) -> bool {
     use crate::alerts::scan::HerdrState;
-    tel.agent_prompt.is_some()
-        || matches!(
-            tel.herdr_status.as_ref().map(|h| h.state),
-            Some(HerdrState::Working | HerdrState::Blocked)
-        )
+    matches!(state, HerdrState::Working | HerdrState::Blocked)
 }
 
 /// The terminals of the repository that a running agent is in and not known to
@@ -10965,6 +10978,47 @@ pub(crate) mod tests {
         // One that has ended is at work no more, whatever was last heard of it.
         state.orchestration.mark_ended(working, None);
         close_repo_session(&state, &ui, &repo, working, None, None, false).expect("it has ended");
+    }
+
+    /// Interrupted, an agent reports no end of its turn. Once its session is over the shell it
+    /// left is idle, and only that session says so.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_ended_keeps_its_terminal_open_no_longer() {
+        use crate::alerts::scan::HerdrState;
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let id = "term-93100-1";
+        register_idle_child(&state, &repo, id, "claude");
+        let report = |event: &'static str, session: &str| {
+            let mut notice = hook_report(id, event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let telemetry = inner.sessions[id].telemetry.0.lock().unwrap();
+            telemetry.herdr_status.as_ref().map(|s| s.state)
+        };
+        let close = || close_repo_session(&state, &ui, &repo, id, None, None, false);
+
+        // How a turn ended is news to whoever waits for it, also after the session.
+        for event in ["session_start", "prompt_submitted", "turn_finished"] {
+            report(event, "own");
+        }
+        report("session_ended", "own");
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        report("session_start", "own");
+        report("prompt_submitted", "own");
+        report("session_ended", "another");
+        assert_eq!(status(), Some(HerdrState::Working));
+        let err = close().unwrap_err();
+        assert!(err.contains("agent_at_work"), "{err}");
+        report("session_ended", "own");
+        assert_eq!(status(), None);
+        close().expect("nobody works there");
     }
 
     /// An agent that registered without a hook to report for it: its record names no terminal, or

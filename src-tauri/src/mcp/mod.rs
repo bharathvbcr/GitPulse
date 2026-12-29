@@ -6842,9 +6842,12 @@ fn workbench_message(error: crate::workbench::WorkbenchError) -> String {
 /// the branches other clones pushed (`remote_lanes::READ_BUDGET`, 5 s): it ends
 /// with the snapshot's clock, but the lookups before its first git child do not.
 /// That makes 39 s, under the 60 s `DEFAULT_CALL_BUDGET` (pinned by a test in
-/// `gitpulse-mcp`). The retry itself is owned by
-/// [`crate::engine::process::deferral_retry`], which the policy gate's binding
-/// lookup shares.
+/// `gitpulse-mcp`). It holds where gix answers those lookups (the refs, the
+/// default branch and the remotes) in this process. A repository gix cannot
+/// read, with reftable refs for one, asks git for them, each under git's
+/// ordinary timeout, and the call budget is then what ends the wait. The retry
+/// itself is owned by [`crate::engine::process::deferral_retry`], which the
+/// policy gate's binding lookup shares.
 pub(crate) use crate::engine::process::deferral_retry::{retry_once_on_deferral, DeferralRetry};
 
 /// Longest a read may run, counted from the start of the request, and still be

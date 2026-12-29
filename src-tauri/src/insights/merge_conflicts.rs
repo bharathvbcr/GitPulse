@@ -356,15 +356,22 @@ pub fn merge_conflicts_from_lanes(
             .map(|w| w.head.as_str())
     });
 
-    let (mut pairs, changed_by_head) = if pairs_total > 0 {
+    let Candidates {
+        mut pairs,
+        changed_by_head,
+        spent_elsewhere,
+    } = if pairs_total > 0 {
         build_candidate_pairs(repo, &valid_lanes, base_oid, overall)
     } else {
-        (Vec::new(), HashMap::new())
+        Candidates::default()
     };
     let candidate_total = pairs.len();
     out.disjoint_skipped = out.pairs_total.saturating_sub(candidate_total as u32);
 
-    if !pairs.is_empty() && max_pairs > 0 && Instant::now() < overall {
+    // What reading the branches other clones pushed took (at most twice
+    // `DIFF_TREE_HEURISTIC_BUDGET`) is given back to the pairs of this clone.
+    let of_this_clone = overall.checked_add(spent_elsewhere).unwrap_or(overall);
+    if !pairs.is_empty() && max_pairs > 0 && Instant::now() < of_this_clone {
         prioritize_pairs(
             &valid_lanes,
             base.as_ref(),
@@ -382,7 +389,7 @@ pub fn merge_conflicts_from_lanes(
         .take_while(|&&(a, b)| !is_remote_lane(valid_lanes[a]) && !is_remote_lane(valid_lanes[b]))
         .count();
     let (here, elsewhere) = selected.split_at(here);
-    for part in [here, elsewhere] {
+    for (part, until) in [(here, of_this_clone), (elsewhere, overall)] {
         if part.is_empty() {
             continue;
         }
@@ -390,7 +397,7 @@ pub fn merge_conflicts_from_lanes(
             .iter()
             .map(|&(a, b)| (valid_lanes[a].head.as_str(), valid_lanes[b].head.as_str()))
             .collect();
-        for (&(a, b), verdict) in part.iter().zip(verdicts(repo, &heads, overall)) {
+        for (&(a, b), verdict) in part.iter().zip(verdicts(repo, &heads, until)) {
             record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
         }
     }
@@ -806,6 +813,16 @@ struct DiffTreePaths {
     hit_cap: bool,
 }
 
+/// What [`build_candidate_pairs`] found.
+#[derive(Default)]
+struct Candidates {
+    /// The pairs that are not provably disjoint, as indexes of the lanes.
+    pairs: Vec<(usize, usize)>,
+    changed_by_head: HashMap<String, DiffTreePaths>,
+    /// How long the branches other clones pushed took to read.
+    spent_elsewhere: Duration,
+}
+
 /// Builds the ODB candidate pair list using a changed-file inverted index over
 /// a verified common base commit.
 ///
@@ -829,8 +846,8 @@ fn build_candidate_pairs(
     lanes: &[&WorktreeInfo],
     base_oid: Option<&str>,
     overall: Instant,
-) -> (Vec<(usize, usize)>, HashMap<String, DiffTreePaths>) {
-    let all_distinct_pairs = || -> Vec<(usize, usize)> {
+) -> Candidates {
+    let all_distinct_pairs = || -> Candidates {
         let mut pairs = Vec::new();
         for (i, a) in lanes.iter().enumerate() {
             for (offset, b) in lanes[i + 1..].iter().enumerate() {
@@ -839,27 +856,33 @@ fn build_candidate_pairs(
                 }
             }
         }
-        pairs
+        Candidates {
+            pairs,
+            ..Candidates::default()
+        }
     };
 
     let Some(base_oid) = base_oid else {
-        return (all_distinct_pairs(), HashMap::new());
+        return all_distinct_pairs();
     };
 
     let (remote, local): (Vec<&WorktreeInfo>, Vec<&WorktreeInfo>) =
         lanes.iter().copied().partition(|lane| is_remote_lane(lane));
     let Some(mut verified_heads) = verify_common_base_lanes(repo, &local, base_oid, overall) else {
-        return (all_distinct_pairs(), HashMap::new());
+        return all_distinct_pairs();
     };
 
     let Some(mut changed_by_head) = collect_diff_tree_paths(repo, &local, Some(base_oid), overall)
     else {
-        return (all_distinct_pairs(), HashMap::new());
+        return all_distinct_pairs();
     };
     // A long or huge pushed branch can pass a bound of either read. Then only the
     // pushed branches go unfiltered. One stacked on a checkout shares commits with
     // it, so it is not verified here and pairs with every lane.
+    let began = Instant::now();
     if !remote.is_empty() {
+        #[cfg(test)]
+        std::thread::sleep(READING_ELSEWHERE_TAKES.get());
         let read = verify_common_base_lanes(repo, lanes, base_oid, overall).zip(
             collect_diff_tree_paths(repo, &remote, Some(base_oid), overall),
         );
@@ -873,6 +896,7 @@ fn build_candidate_pairs(
             changed_by_head.extend(changed);
         }
     }
+    let spent_elsewhere = began.elapsed();
 
     let mut unfilterable: Vec<usize> = Vec::new();
     let mut file_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -975,7 +999,27 @@ fn build_candidate_pairs(
 
     let mut pairs: Vec<(usize, usize)> = seen.into_iter().collect();
     pairs.sort_unstable();
-    (pairs, changed_by_head)
+    Candidates {
+        pairs,
+        changed_by_head,
+        spent_elsewhere,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How much longer the branches other clones pushed take to read on this thread.
+    static READING_ELSEWHERE_TAKES: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Runs `body` with the branches other clones pushed taking `extra` longer to read.
+#[cfg(test)]
+pub(super) fn while_reading_elsewhere_takes<T>(extra: Duration, body: impl FnOnce() -> T) -> T {
+    READING_ELSEWHERE_TAKES.set(extra);
+    let out = body();
+    READING_ELSEWHERE_TAKES.set(Duration::ZERO);
+    out
 }
 
 /// Verifies in one batched `git rev-list --parents` call which distinct lane

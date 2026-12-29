@@ -2138,24 +2138,30 @@ fn unattended_ssh_command(repo: &Path) -> Option<String> {
     batch_mode_ssh(command.as_deref(), variant.as_deref())
 }
 
-/// `command` (OpenSSH when none is configured) with `BatchMode` on, when it is OpenSSH.
+/// `command` (OpenSSH when none is configured) with `BatchMode` on, when it is OpenSSH. Of an
+/// option given twice ssh keeps the first, so this one goes before the person's own. Only a
+/// wrapper gets it at the end: what may follow its name is not known.
 fn batch_mode_ssh(command: Option<&str>, variant: Option<&str>) -> Option<String> {
-    let command = command.unwrap_or("ssh");
+    let command = command.unwrap_or("ssh").trim_start();
+    // The program as written, its quotes included, and its name.
+    let written = match command.chars().next() {
+        Some(quote @ ('"' | '\'')) => command[1..]
+            .find(quote)
+            .map_or(command, |end| &command[..end + 2]),
+        _ => command.split_whitespace().next().unwrap_or_default(),
+    };
+    let program = written.trim_matches(['"', '\'']);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let is_ssh = name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe");
     // Git reads the variant from the program's name when it is not told it.
     let is_openssh = match variant.map(str::to_ascii_lowercase).as_deref() {
         Some("ssh") => true,
-        None | Some("auto") => {
-            let program = command
-                .strip_prefix(['"', '\''])
-                .and_then(|rest| rest.split(['"', '\'']).next())
-                .or_else(|| command.split_whitespace().next())
-                .unwrap_or_default();
-            let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-            name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe")
-        }
+        None | Some("auto") => is_ssh,
         Some(_) => false,
     };
-    is_openssh.then(|| format!("{command} -o BatchMode=yes"))
+    let at = if is_ssh { written.len() } else { command.len() };
+    let (before, after) = command.split_at(at);
+    is_openssh.then(|| format!("{before} -o BatchMode=yes{after}"))
 }
 
 /// Detects transient git lock contention (a background agent or terminal
@@ -4509,17 +4515,33 @@ mod tests {
             (
                 Some("ssh -i ~/.ssh/work"),
                 None,
-                Some("ssh -i ~/.ssh/work -o BatchMode=yes"),
+                Some("ssh -o BatchMode=yes -i ~/.ssh/work"),
+            ),
+            // Ssh keeps the first of two, so the person's own must not come before it.
+            (
+                Some("ssh -o BatchMode=no"),
+                None,
+                Some("ssh -o BatchMode=yes -o BatchMode=no"),
+            ),
+            (
+                Some("/usr/bin/ssh -o BatchMode=no"),
+                Some("ssh"),
+                Some("/usr/bin/ssh -o BatchMode=yes -o BatchMode=no"),
             ),
             (
                 Some("\"C:/Program Files/OpenSSH/ssh.exe\" -v"),
                 Some("auto"),
-                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -v -o BatchMode=yes"),
+                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -o BatchMode=yes -v"),
             ),
             (
                 Some("my-wrapper"),
                 Some("ssh"),
                 Some("my-wrapper -o BatchMode=yes"),
+            ),
+            (
+                Some("env LANG=C ssh -v"),
+                Some("ssh"),
+                Some("env LANG=C ssh -v -o BatchMode=yes"),
             ),
             // Not OpenSSH, or nobody can say: an option it does not know would break the fetch.
             (Some("my-wrapper"), None, None),

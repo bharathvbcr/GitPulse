@@ -241,10 +241,10 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    proceeding.
 6. **Predict the merge.** `waylode_merge_conflicts` reports whether the committed work of each pair of worktrees on different commits would merge (up to every pair of 128; needs git 2.38+),
    in an object quarantine that is deleted afterwards. `items` lists only the pairs that conflict or are unknown; `clean` counts the rest, so a pair that is
-   missing from `items` is not proof of a clean merge while `truncated` is true. After the
-   fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase or tree, meaning the content is already present). Work pushed from other
+   missing from `items` is not proof of a clean merge while `truncated` is true. Work pushed from other
    clones counts too: `remote_branches` lists the remote-tracking branches it compared (tips under 30 days old, at most 32), how many it left out, and the age of the last fetch.
-   It never fetches, so fetch first when that is old.
+   It never fetches, so fetch first when that is old. After the
+   fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase or tree, meaning the content is already present).
 
 An empty overlap list is not proof of no collision when `unscanned_worktrees` is non-zero or `sessions_ok`
 is false: check each facet's `ok` field. Two sessions in the same checkout never show in `overlapping_files`,

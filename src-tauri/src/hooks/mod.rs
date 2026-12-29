@@ -222,8 +222,10 @@ fn read_input_within(
 /// an unknown event is an error whatever the payload, and a state or a
 /// resolution outside a GitPulse terminal is refused by the socket. Those
 /// read nothing (an empty input), and the host, finding the pipe closed,
-/// stops writing. What `notify` does read, it reads once, bounded, and keeps
-/// only the fields it uses ([`notify_input::read_notify_input`]).
+/// stops writing. The end of a session is read wherever it runs: the bus
+/// records that its agent is gone, and why. What `notify` does read, it reads
+/// once, bounded, and keeps only the fields it uses
+/// ([`notify_input::read_notify_input`]).
 ///
 /// Every other subcommand judges the call from the whole payload and reads it
 /// whole, within [`MAX_INPUT_BYTES`].
@@ -263,7 +265,11 @@ pub fn read_for(
 fn notify_wants_input(argument: Option<&str>) -> bool {
     match argument.and_then(crate::alerts::bridge::event) {
         None => false,
-        Some(event) => event.role == crate::alerts::bridge::Role::Banner || session_env().is_some(),
+        Some(event) => {
+            event.role == crate::alerts::bridge::Role::Banner
+                || event.name == "session_ended"
+                || session_env().is_some()
+        }
     }
 }
 
@@ -17235,9 +17241,9 @@ done
                 for (key, value) in extra.as_object().unwrap() {
                     payload[key] = value.clone();
                 }
-                // As the `notify` subcommand reads it.
+                // As the hook reads it, in a terminal that is not Waylode's.
                 let bytes = std::io::Cursor::new(payload.to_string().into_bytes());
-                notify_input::read_notify_input(bytes, notify_input::MAX_READ_BYTES).unwrap()
+                read_for("notify", Some("session_ended"), bytes).unwrap()
             };
             let stored = || {
                 crate::engine::agent_bus::list_stored_peers(&repo.to_string_lossy())

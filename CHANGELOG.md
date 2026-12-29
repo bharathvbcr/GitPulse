@@ -104,6 +104,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   for a prompt can be closed, also after `/clear` or an interrupted turn, and of two tabs
   with the same session each is judged for itself. An agent of another kind that was
   interrupted, or never says it is idle, is left open.
+- **An agent you started outside Waylode is recorded as ended when it ends.** The
+  `SessionEnd` hook read nothing in a terminal that is not Waylode's, so the end and its
+  reason reached the agent list only for sessions Waylode had opened.
 - **Claims that do not fit are refused.** Many agents with long lists of claims could write
   a claims file larger than any reader takes, and every later claim, release and transfer
   then failed. Such a write now fails with `bus_file_full`, and the file stays as it was.
