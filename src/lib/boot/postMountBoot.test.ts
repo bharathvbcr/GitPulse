@@ -35,7 +35,7 @@ vi.mock("../updates/updaterClient", async (importOriginal) => ({
 const { openExternal } = await import("../desktop/openExternal");
 const { installWindowStatePersistence } = await import("../desktop/windowState");
 const { checkForAppUpdate } = await import("../updates/updateCheck");
-const { getUpdaterChannelStatus } = await import("../updates/updaterClient");
+const { getUpdaterChannelStatus, resetUpdaterStateForTests, updaterChannelStatus } = await import("../updates/updaterClient");
 const { interfaceStore } = await import("../stores/interfaceStore");
 const { toastStore } = await import("../stores/toastStore");
 const { startPostMountBoot } = await import("./postMountBoot");
@@ -76,6 +76,7 @@ describe("startPostMountBoot updater notifications", () => {
     openMock.mockReset();
     checkMock.mockReset();
     channelStatusMock.mockReset();
+    resetUpdaterStateForTests();
     interfaceStore.reset();
     interfaceStore.setCheckForUpdates(true);
     interfaceStore.markUpdateChecked(0);
@@ -101,6 +102,7 @@ describe("startPostMountBoot updater notifications", () => {
       ptyd_preserves_terminals: true,
       install_kind: "linux_headless_suite",
       self_swap_supported: true,
+      rollback_available: false,
     });
 
     startPostMountBoot({
@@ -135,6 +137,7 @@ describe("startPostMountBoot updater notifications", () => {
       ptyd_preserves_terminals: true,
       install_kind: "package_managed_deb",
       self_swap_supported: false,
+      rollback_available: false,
     });
 
     startPostMountBoot({
@@ -168,6 +171,7 @@ describe("startPostMountBoot updater notifications", () => {
       ptyd_preserves_terminals: true,
       install_kind,
       self_swap_supported,
+      rollback_available: false,
     });
     interfaceStore.setCheckForUpdates(false);
 
@@ -214,5 +218,34 @@ describe("startPostMountBoot updater notifications", () => {
       onFlushBeforeHibernate: () => {},
     });
     expect(vi.mocked(installWindowStatePersistence).mock.calls[0]![3]).toBe(kind);
+  });
+
+  it("hydrates updaterChannelStatus on boot and syncs interfaceStore.includeBetaUpdates from Rust", async () => {
+    const { get } = await import("svelte/store");
+    interfaceStore.setCheckForUpdates(true);
+    interfaceStore.setIncludeBetaUpdates(false);
+    checkMock.mockResolvedValue({ ...sampleUpdate(), updateAvailable: false, channel: "oss-beta" });
+    channelStatusMock.mockResolvedValue({
+      current_version: "1.0.0",
+      channel: "oss-beta",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+      rollback_available: false,
+    });
+
+    startPostMountBoot({
+      track: (fn) => disposers.push(fn),
+      isDisposed: () => disposed,
+      hasOpenModal: () => false,
+      onFlushBeforeHibernate: () => {},
+    });
+    await flush();
+
+    expect(get(updaterChannelStatus)?.channel).toBe("oss-beta");
+    expect(get(interfaceStore).includeBetaUpdates).toBe(true);
+    expect(checkMock).toHaveBeenCalledTimes(1);
   });
 });

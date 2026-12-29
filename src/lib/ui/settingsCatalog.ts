@@ -877,6 +877,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "update manual check release version now",
   },
   {
+    id: "update-oss-updater",
+    section: "updates",
+    label: "Release channel & signed updater",
+    keywords: "update updater channel oss-stable oss-beta stable beta minisign signed verify stage staged apply readiness restart rollback swap backup ptyd headless",
+  },
+  {
     id: "licences",
     section: "updates",
     label: "Open-source licences",

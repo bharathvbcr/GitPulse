@@ -164,7 +164,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
-  { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  {
+    section: "updates",
+    label: "Releases",
+    settings: ["update-check", "update-betas", "update-now", "update-oss-updater"],
+  },
   { section: "updates", label: "About", settings: ["licences"] },
 ];
 
