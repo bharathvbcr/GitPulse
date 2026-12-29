@@ -10,6 +10,7 @@ import {
 import { SessionCapacityError, type createSessionRegistry } from "./sessionRegistry";
 import { TASK_TERMINAL_STARTING } from "./sessionMessages";
 import type { LauncherKind } from "./tabs";
+import type { SessionEnding } from "./sessionContext";
 import { describeError } from "../ui/copy/describeFailure";
 import { protectedSkipOf, type KillOrigin } from "./killOrigin";
 import { readIpcError } from "../ipc/invoke";
@@ -126,8 +127,8 @@ export function createSessionLifecycle(options: {
   adopting?: () => boolean;
   /** Panel-owned "bring this tab on screen"; see `TerminalSessionRecord.reveal`. */
   reveal?: () => void;
-  /** Panel-owned question before a close; see `TerminalSessionRecord.confirmClose`. */
-  confirmClose?: () => Promise<boolean>;
+  /** Panel-owned question before a close, and before a restart that ends a live process; see `TerminalSessionRecord.confirmClose`. */
+  confirmClose?: (ending?: SessionEnding) => Promise<boolean>;
   /** See `TerminalSessionRecord.title`, `.taskRunId` and `.continuesRunId`. */
   title?: string;
   taskRunId?: string;
@@ -599,9 +600,11 @@ export function createSessionLifecycle(options: {
       sentSize = { rows, cols };
     },
     /**
-     * Ends the current process (if any) and starts a new one. Never rejects:
+     * Ends the current process (if any) and starts a new one. A process still
+     * held is asked about first, as a close is (`confirmClose`), whichever
+     * button led here; with none there is nothing to ask. Never rejects:
      * resolves with what the start did, so a caller counting relaunches counts
-     * only real ones.
+     * only real ones. A declined question started nothing and is "failed".
      */
     restart(): Promise<LaunchOutcome> {
       if (restarting) return restarting;
@@ -610,6 +613,14 @@ export function createSessionLifecycle(options: {
         if (disposed) return "failed";
         lastLaunch = "failed";
         if (options.singleAttempt) { await start(true); return lastLaunch; }
+        const asked = id;
+        if (asked && options.confirmClose) {
+          if (!(await options.confirmClose("restart"))) return "failed";
+          // The host may have been showing the session again meanwhile.
+          if (starting) await starting;
+          // The answer was about that process: it may have ended, but no other is ended for it.
+          if (disposed || (id && id !== asked)) return "failed";
+        }
         await closeCurrent();
         await terminalDeadline(Promise.resolve(hooks.reset()), RENDERER_DRAIN_MS, "Draining terminal renderer", { clock: options.clock, pauseWhileHidden: true });
         await start();

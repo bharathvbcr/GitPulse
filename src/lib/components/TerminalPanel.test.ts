@@ -887,6 +887,15 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(body).toContain("await adoptedRecordFor(id)?.close(origin);");
     expect(body.indexOf("await confirmClose(id)")).toBeLessThan(body.indexOf("adoptedRecordFor(id)?.close(origin)"));
   });
+  it("asks a restart the close's question, through the session's own lifecycle", () => {
+    const session = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"), "utf8");
+    expect(source.includes("confirmCloseSelf={(ending) => confirmClose(tab.id, ending)}")).toBe(true);
+    expect(source.includes('running: ending === "restart" || status === "starting"')).toBe(true);
+    expect(source.includes('confirmLabel: ending === "restart" ? "Restart" : "Close"')).toBe(true);
+    expect(session.includes("confirmClose: confirmCloseSelf,")).toBe(true);
+    // A taken-over tab says only `shell`, whatever its program is.
+    expect(session.includes('launcher === "shell" && attachSessionId && !isShellProgram(program) ? busyWithOwnProgram(read, program) : read')).toBe(true);
+  });
   it("mounts a restored background tab's session only when it is first shown", () => {
     expect(source).toContain("{:else if !deferredTabs.has(tab.id)}");
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
