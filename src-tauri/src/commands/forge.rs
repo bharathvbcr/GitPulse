@@ -800,16 +800,16 @@ pub async fn cmd_github_pr_action(
         let desktop_proof = app_action();
         let policy = crate::github::judge_pr_action(&lines, |words| {
             if let Some(item) = desktop_ticket_item_for_pr_action(&action, words) {
-                let ticket = crate::harness::approval_ticket::mint_desktop_ticket(
+                if let Some(ticket) = crate::harness::approval_ticket::mint_desktop_ticket(
                     desktop_proof,
                     &repo_slug,
                     vec![item],
                     None,
-                )?;
-                guard_with_ticket(&repo_path, words, &ticket)
-            } else {
-                guard(&repo_path, words)
+                )? {
+                    return guard_with_ticket(&repo_path, words, &ticket);
+                }
             }
+            guard(&repo_path, words)
         })?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);

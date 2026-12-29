@@ -474,6 +474,13 @@ enum Extra<'a> {
     ApprovalTicket(&'a super::approval_ticket::ApprovalTicket),
 }
 
+/// Adds the ticket when the contract this build was made with declares one.
+fn attach_ticket(params: &mut serde_json::Value, ticket: &super::approval_ticket::ApprovalTicket) {
+    if super::protocol::CONTRACT_TAKES_TICKETS {
+        params["approval_ticket"] = serde_json::to_value(ticket).unwrap_or_default();
+    }
+}
+
 fn ask_command(
     lane: Lane,
     root: &str,
@@ -502,8 +509,7 @@ fn ask_command(
             params["enforce_allowlist"] = serde_json::Value::Bool(true);
         }
         Some(Extra::ApprovalTicket(ticket)) => {
-            params["approval_ticket"] =
-                serde_json::to_value(ticket).unwrap_or(serde_json::Value::Null);
+            attach_ticket(&mut params, ticket);
         }
         None => {}
     }

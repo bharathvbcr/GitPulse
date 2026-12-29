@@ -1283,92 +1283,6 @@
           "required": false,
           "omitempty": true
         },
-        "approval_ticket": {
-          "type": "object",
-          "required": false,
-          "omitempty": true,
-          "nullable": true,
-          "fields": {
-            "expires_at": {
-              "type": "string",
-              "required": true
-            },
-            "issued_at": {
-              "type": "string",
-              "required": true
-            },
-            "issued_by": {
-              "type": "string",
-              "required": true
-            },
-            "items": {
-              "type": "array",
-              "required": true,
-              "nullable": true,
-              "items": {
-                "type": "object",
-                "required": false,
-                "fields": {
-                  "action": {
-                    "type": "string",
-                    "required": true
-                  },
-                  "comment": {
-                    "type": "string",
-                    "required": false,
-                    "omitempty": true
-                  },
-                  "delete_branch": {
-                    "type": "boolean",
-                    "required": false,
-                    "omitempty": true
-                  },
-                  "head_oid": {
-                    "type": "string",
-                    "required": true
-                  },
-                  "method": {
-                    "type": "string",
-                    "required": false,
-                    "omitempty": true
-                  },
-                  "number": {
-                    "type": "integer",
-                    "required": true
-                  }
-                }
-              }
-            },
-            "key_id": {
-              "type": "string",
-              "required": true
-            },
-            "nonce": {
-              "type": "string",
-              "required": true
-            },
-            "plan_digest": {
-              "type": "string",
-              "required": true
-            },
-            "repo": {
-              "type": "string",
-              "required": true
-            },
-            "signature": {
-              "type": "string",
-              "required": true
-            },
-            "ticket_id": {
-              "type": "string",
-              "required": true
-            },
-            "version": {
-              "type": "integer",
-              "required": true
-            }
-          }
-        },
         "command": {
           "type": "string",
           "required": true
@@ -9798,11 +9712,6 @@
           "required": false,
           "omitempty": true
         },
-        "key_id": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
         "reason": {
           "type": "string",
           "required": true
@@ -9826,11 +9735,6 @@
           "required": true
         },
         "task_id": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
-        "ticket_id": {
           "type": "string",
           "required": false,
           "omitempty": true

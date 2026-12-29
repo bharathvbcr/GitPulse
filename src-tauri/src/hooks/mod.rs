@@ -19523,6 +19523,8 @@ mod unified_guard_parity_tests {
                 task_id: String::new(),
                 detail: String::new(),
                 detail_code: String::new(),
+                ticket_id: String::new(),
+                key_id: String::new(),
             },
         }
     }

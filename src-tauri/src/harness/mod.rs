@@ -171,7 +171,17 @@ pub(crate) fn guard_command_naming_rule(
     repo_path: &str,
     argv: &[&str],
 ) -> Result<PolicyVerdict, CommandError> {
-    let verdict = judge_marked(repo_path, repo_path, argv, &[], None)?;
+    guard_ticketed_command_naming_rule(repo_path, argv, None)
+}
+
+/// [`guard_command_naming_rule`] with the approval ticket signed for the action,
+/// when there is one. Every local check runs as it does without a ticket.
+pub(crate) fn guard_ticketed_command_naming_rule(
+    repo_path: &str,
+    argv: &[&str],
+    ticket: Option<&approval_ticket::ApprovalTicket>,
+) -> Result<PolicyVerdict, CommandError> {
+    let verdict = judge_marked_with_ticket(repo_path, repo_path, argv, &[], None, ticket)?;
     if verdict.checked && verdict.blocks() && is_github_change_rule(&verdict.rule) {
         return Err(CommandError::typed_with_detail(
             crate::ipc_error::IpcErrorKind::Unclassified,
@@ -4308,22 +4318,14 @@ mod ledger_seam_tests {
         let events = crate::ledger::tail(repo, before, 10).expect("tail");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outcome, "ok");
-        let detail: serde_json::Value = serde_json::from_str(
-            events[0]
-                .detail_json
-                .as_deref()
-                .expect("detail_json"),
-        )
-        .expect("parse detail_json");
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail_json.as_deref().expect("detail_json"))
+                .expect("parse detail_json");
         assert_eq!(detail["ticket_id"], "tkt_audit123");
         assert_eq!(detail["key_id"], "deadbeef01234567");
-        let verdict_json: serde_json::Value = serde_json::from_str(
-            events[0]
-                .verdict_json
-                .as_deref()
-                .expect("verdict_json"),
-        )
-        .expect("parse verdict_json");
+        let verdict_json: serde_json::Value =
+            serde_json::from_str(events[0].verdict_json.as_deref().expect("verdict_json"))
+                .expect("parse verdict_json");
         assert_eq!(verdict_json["ticket_id"], "tkt_audit123");
         assert_eq!(verdict_json["key_id"], "deadbeef01234567");
     }

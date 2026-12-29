@@ -13082,6 +13082,49 @@ mod tests {
         }
     }
 
+    /// Every argument under `properties` has a bound, at any depth.
+    fn assert_bounded(name: &str, properties: &serde_json::Map<String, Value>) {
+        for (argument, schema) in properties {
+            match schema["type"].as_str() {
+                // An unbounded integer argument is how `limit: 4294967295`
+                // becomes a single unbounded read.
+                Some("integer" | "number") => {
+                    assert!(
+                        schema["minimum"].is_number() && schema["maximum"].is_number(),
+                        "{name}.{argument} is numeric with no bounds"
+                    );
+                }
+                Some("string") => {
+                    assert!(
+                        schema["maxLength"].is_number(),
+                        "{name}.{argument} is a string with no maxLength"
+                    );
+                }
+                Some("array") => {
+                    assert!(
+                        schema["maxItems"].is_number(),
+                        "{name}.{argument} is an array with no maxItems"
+                    );
+                    if schema["items"]["type"] == "object" {
+                        assert_closed_object(&format!("{name}.{argument}[]"), &schema["items"]);
+                    }
+                }
+                Some("object") => assert_closed_object(&format!("{name}.{argument}"), schema),
+                Some("boolean") => {}
+                other => panic!("{name}.{argument} has unexpected type {other:?}"),
+            }
+        }
+    }
+
+    /// An object argument takes only the fields it names, each with a bound.
+    fn assert_closed_object(name: &str, schema: &Value) {
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "{name} takes fields it does not name"
+        );
+        assert_bounded(name, schema["properties"].as_object().unwrap());
+    }
+
     #[test]
     fn every_tool_declares_an_output_schema_and_bounds_every_numeric_argument() {
         for tool in tools() {
@@ -13090,33 +13133,7 @@ mod tests {
                 tool["outputSchema"]["type"], "object",
                 "{name} declares no outputSchema"
             );
-            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
-            for (argument, schema) in properties {
-                match schema["type"].as_str() {
-                    // An unbounded integer argument is how `limit: 4294967295`
-                    // becomes a single unbounded read.
-                    Some("integer" | "number") => {
-                        assert!(
-                            schema["minimum"].is_number() && schema["maximum"].is_number(),
-                            "{name}.{argument} is numeric with no bounds"
-                        );
-                    }
-                    Some("string") => {
-                        assert!(
-                            schema["maxLength"].is_number(),
-                            "{name}.{argument} is a string with no maxLength"
-                        );
-                    }
-                    Some("array") => {
-                        assert!(
-                            schema["maxItems"].is_number(),
-                            "{name}.{argument} is an array with no maxItems"
-                        );
-                    }
-                    Some("boolean") => {}
-                    other => panic!("{name}.{argument} has unexpected type {other:?}"),
-                }
-            }
+            assert_bounded(name, tool["inputSchema"]["properties"].as_object().unwrap());
         }
     }
 

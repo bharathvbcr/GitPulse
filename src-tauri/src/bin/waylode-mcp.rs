@@ -1317,6 +1317,7 @@ fn main() {
         log::error!(target: "mcp", "failed to claim headless credentials: {err}");
         exit_reaping(1);
     }
+    waylode_lib::harness::approval_ticket::declare_ticket_forwarder();
 
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));

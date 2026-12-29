@@ -8,17 +8,29 @@
 //! so tickets signed by the desktop Waylode app verify cleanly in `manvi serve`.
 //!
 //! Security boundary:
-//! - The Ed25519 private signing key is generated/loaded strictly in the local
-//!   desktop app key store with owner-only file permissions (`0o600` on Unix).
-//! - Only the 32-byte public key is ever passed to `manvi serve` via
-//!   `--approval-public-key`.
-//! - Agent subprocesses and MCP clients never receive the private key and
-//!   cannot mint tickets.
+//! - Only the desktop app makes the Ed25519 signing key and signs with it. The
+//!   key is a file in the app's config folder with owner-only permissions
+//!   (`0o600` on Unix). Waylode's sandbox keeps that folder from the agents it
+//!   confines. Any other program running as the same user can read the file, so
+//!   a ticket is not proof against an agent that runs without the sandbox.
+//! - Only the 32-byte public key is passed to `manvi serve`, via
+//!   `--approval-public-key`, and only by a process that has a use for tickets.
+//! - Waylode checks no ticket itself. The signature, the expiry and the single
+//!   use are Manvi's to check, so a Manvi without the key admits none.
+//! - No ticket is signed or sent unless the pinned serve contract declares one
+//!   ([`super::protocol::CONTRACT_TAKES_TICKETS`]). The copy of the contract in
+//!   `packages/shared-contracts` has to be the running Manvi's: when the two
+//!   digests differ, every command is refused.
+//!
+//! What a ticket names is the repository, the pull request, the action, the head
+//! commit, the merge method and whether the branch goes. It does not name the
+//! exact command line: a title, a body or a close comment is not covered.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -197,6 +209,15 @@ pub fn sign_approval_ticket(
     if issued_by.is_empty() {
         return Err("issued_by is required".to_string());
     }
+    // Both are written on lines of their own in what is signed.
+    if repo
+        .trim()
+        .chars()
+        .chain(issued_by.chars())
+        .any(char::is_control)
+    {
+        return Err("a ticket's repository and issuer must be plain text on one line".to_string());
+    }
     let digest = compute_plan_digest(repo, &items)?;
     let mut nonce_bytes = [0u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate ticket nonce: {e}"))?;
@@ -230,13 +251,17 @@ pub fn sign_approval_ticket(
 
 /// Signs a short-lived single-use approval ticket using the desktop-scoped
 /// Ed25519 keypair. Only desktop-confirmed routes (`AppAction`) may call this.
+/// `None` when the pinned contract has no tickets.
 #[cfg(feature = "gui")]
 pub(crate) fn mint_desktop_ticket(
-    _app: crate::AppAction,
+    _app: crate::commands::AppAction,
     repo: &str,
     items: Vec<BulkPlanItem>,
     issued_by: Option<&str>,
-) -> Result<ApprovalTicket, String> {
+) -> Result<Option<ApprovalTicket>, String> {
+    if !super::protocol::CONTRACT_TAKES_TICKETS {
+        return Ok(None);
+    }
     let key = desktop_signing_key()?;
     let issuer = issued_by
         .map(str::trim)
@@ -250,31 +275,74 @@ pub(crate) fn mint_desktop_ticket(
         SystemTime::now(),
         DEFAULT_DESKTOP_TICKET_TTL,
     )
+    .map(Some)
 }
 
-/// Returns the base64-encoded 32-byte Ed25519 public key for the desktop-scoped
-/// approval signing keypair. Passed to `manvi serve --approval-public-key`.
-pub(crate) fn desktop_public_key_base64() -> Result<String, String> {
-    let key = desktop_signing_key()?;
-    let pub_bytes = key.verifying_key().to_bytes();
-    Ok(base64::engine::general_purpose::STANDARD.encode(pub_bytes))
+static FORWARDS_TICKETS: AtomicBool = AtomicBool::new(false);
+
+/// Says that this process passes on tickets its callers hand it, which only the
+/// MCP server does. Without this, and outside the app, Manvi is started without
+/// a key and so admits no ticket.
+pub fn declare_ticket_forwarder() {
+    FORWARDS_TICKETS.store(true, Ordering::SeqCst);
 }
 
-static DESKTOP_KEY: OnceLock<Result<SigningKey, String>> = OnceLock::new();
+/// The base64 public key this process gives `manvi serve`, or `None` when it has
+/// no use for one. The app makes the key pair if there is none; the MCP server
+/// uses only a pair the app already made. A hook has no use for one.
+pub(crate) fn public_key_for_manvi() -> Option<String> {
+    if !super::protocol::CONTRACT_TAKES_TICKETS {
+        return None;
+    }
+    let key = if super::claude_key::is_desktop_app() {
+        #[cfg(feature = "gui")]
+        let made = desktop_signing_key().cloned();
+        #[cfg(not(feature = "gui"))]
+        let made = Err("only the desktop app signs tickets".to_string());
+        made
+    } else if FORWARDS_TICKETS.load(Ordering::SeqCst) {
+        match default_desktop_key_path() {
+            Ok(path) if !path.exists() => return None,
+            path => path.and_then(|path| read_signing_key(&path)),
+        }
+    } else {
+        return None;
+    };
+    match key {
+        Ok(key) => Some(public_key_base64(&key)),
+        Err(why) => {
+            log::warn!(target: "harness", "Manvi is started without the approval key: {why}");
+            None
+        }
+    }
+}
 
+fn public_key_base64(key: &SigningKey) -> String {
+    base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes())
+}
+
+/// The app's key, read or made once. A failure is not remembered.
+#[cfg(feature = "gui")]
 fn desktop_signing_key() -> Result<&'static SigningKey, String> {
-    DESKTOP_KEY
-        .get_or_init(|| {
-            let path = default_desktop_key_path()?;
-            load_or_create_signing_key(&path)
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+    static DESKTOP_KEY: OnceLock<SigningKey> = OnceLock::new();
+    if let Some(key) = DESKTOP_KEY.get() {
+        return Ok(key);
+    }
+    let key = load_or_create_signing_key(&default_desktop_key_path()?)?;
+    Ok(DESKTOP_KEY.get_or_init(|| key))
+}
+
+fn read_signing_key(path: &Path) -> Result<SigningKey, String> {
+    enforce_owner_only_permissions(path)?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("read desktop approval signing key: {e}"))?;
+    Ok(SigningKey::from_bytes(&decode_seed_hex(raw.trim())?))
 }
 
 fn default_desktop_key_path() -> Result<PathBuf, String> {
-    let base = crate::path_layout::config_dir()
-        .ok_or_else(|| "could not determine desktop config directory for approval key".to_string())?;
+    let base = crate::path_layout::config_dir().ok_or_else(|| {
+        "could not determine desktop config directory for approval key".to_string()
+    })?;
     Ok(base.join("keys").join("pr_approval_ed25519.key"))
 }
 
@@ -282,15 +350,10 @@ fn default_desktop_key_path() -> Result<PathBuf, String> {
 /// persists a fresh one with owner-only file permissions (`0o600` on Unix).
 pub(crate) fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
     if path.exists() {
-        enforce_owner_only_permissions(path)?;
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("read desktop approval signing key: {e}"))?;
-        let seed = decode_seed_hex(raw.trim())?;
-        return Ok(SigningKey::from_bytes(&seed));
+        return read_signing_key(path);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create desktop approval key dir: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("create desktop approval key dir: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -320,11 +383,7 @@ pub(crate) fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, Stri
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Concurrent initialization: read the persisted key instead.
-            enforce_owner_only_permissions(path)?;
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("read desktop approval signing key: {e}"))?;
-            let existing = decode_seed_hex(raw.trim())?;
-            Ok(SigningKey::from_bytes(&existing))
+            read_signing_key(path)
         }
         Err(e) => Err(format!("create desktop approval signing key: {e}")),
     }
@@ -334,8 +393,8 @@ fn enforce_owner_only_permissions(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("stat desktop approval signing key: {e}"))?;
+        let meta =
+            fs::metadata(path).map_err(|e| format!("stat desktop approval signing key: {e}"))?;
         if meta.permissions().mode() & 0o077 != 0 {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("tighten desktop approval signing key permissions: {e}"))?;
@@ -353,10 +412,8 @@ fn decode_seed_hex(s: &str) -> Result<[u8; 32], String> {
         return Err("desktop approval signing key must be 64 hex characters".to_string());
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[i] = (hi << 4) | lo;
+    for (byte, [hi, lo]) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+        *byte = (hex_nibble(*hi)? << 4) | hex_nibble(*lo)?;
     }
     Ok(out)
 }
@@ -507,7 +564,10 @@ key_id=0123456789abcdef\n"
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "private key must have owner-only 0o600 permissions");
+            assert_eq!(
+                mode, 0o600,
+                "private key must have owner-only 0o600 permissions"
+            );
         }
 
         let ticket = sign_approval_ticket(
@@ -534,6 +594,36 @@ key_id=0123456789abcdef\n"
         key1.verifying_key()
             .verify(&ticket.canonical_signing_message(), &sig)
             .expect("verify Ed25519 signature");
+    }
+
+    #[test]
+    fn a_line_break_cannot_add_a_line_to_what_is_signed() {
+        let item = BulkPlanItem {
+            number: 0,
+            action: "create".into(),
+            head_oid: String::new(),
+            method: String::new(),
+            delete_branch: false,
+            comment: String::new(),
+        };
+        let sign = |repo: &str, issued_by: &str| {
+            sign_approval_ticket(
+                &SigningKey::from_bytes(&[3u8; 32]),
+                repo,
+                vec![item.clone()],
+                issued_by,
+                SystemTime::now(),
+                DEFAULT_DESKTOP_TICKET_TTL,
+            )
+        };
+        assert!(sign("acme/gitpulse", "human:someone").is_ok());
+        assert!(sign("acme/gitpulse", "human:someone\nkey_id=0").is_err());
+        assert!(sign("acme/gitpulse\nitem=1:merge", "human:someone").is_err());
+    }
+
+    #[test]
+    fn a_process_that_neither_signs_nor_forwards_gives_manvi_no_key() {
+        assert_eq!(public_key_for_manvi(), None);
     }
 
     #[test]
@@ -573,6 +663,7 @@ key_id=0123456789abcdef\n"
         if !Path::new(&manvi_bin).exists() {
             return;
         }
+        use crate::procguard::LockedSpawn as _;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::process::{Command, Stdio};
 
@@ -583,18 +674,24 @@ key_id=0123456789abcdef\n"
         fs::create_dir_all(&state_dir).expect("mkdir state");
 
         let key = load_or_create_signing_key(&dir.path().join("desktop.key")).expect("key");
-        let pub_b64 = base64::engine::general_purpose::STANDARD
-            .encode(key.verifying_key().to_bytes());
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
 
         let mut child = Command::new(&manvi_bin)
-            .args(["serve", "--posture", "host", "--approval-public-key", &pub_b64])
+            .args([
+                "serve",
+                "--posture",
+                "host",
+                "--approval-public-key",
+                &pub_b64,
+            ])
             .current_dir(dir.path())
             .env("MANVI_HARNESS_INIT_ENABLED", "false")
             .env("MANVI_STATE_DIR", &state_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn manvi serve");
 
         let mut stdin = child.stdin.take().expect("stdin");
@@ -684,8 +781,14 @@ key_id=0123456789abcdef\n"
                 "policy.check.command",
                 serde_json::json!({ "root": repo_root, "command": cmd }),
             );
-            assert_eq!(denied["result"]["action"], "deny", "{label} ticketless must deny");
-            assert_eq!(denied["result"]["severity"], "hard", "{label} ticketless must be hard");
+            assert_eq!(
+                denied["result"]["action"], "deny",
+                "{label} ticketless must deny"
+            );
+            assert_eq!(
+                denied["result"]["severity"], "hard",
+                "{label} ticketless must be hard"
+            );
 
             // Signed ticket admits once and records ticket_id + key_id.
             let ticket = sign_approval_ticket(
@@ -705,7 +808,10 @@ key_id=0123456789abcdef\n"
                     "approval_ticket": ticket,
                 }),
             );
-            assert_eq!(allowed["result"]["action"], "allow", "{label} signed must allow: {allowed}");
+            assert_eq!(
+                allowed["result"]["action"], "allow",
+                "{label} signed must allow: {allowed}"
+            );
             assert_eq!(allowed["result"]["ticket_id"], ticket.ticket_id);
             assert_eq!(allowed["result"]["key_id"], ticket.key_id);
 
@@ -718,7 +824,10 @@ key_id=0123456789abcdef\n"
                     "approval_ticket": ticket,
                 }),
             );
-            assert_eq!(replay["result"]["action"], "deny", "{label} replay must deny");
+            assert_eq!(
+                replay["result"]["action"], "deny",
+                "{label} replay must deny"
+            );
         }
 
         // 2. Multi-item bulk execute_plan ticket authorizes merge + close once each.
@@ -760,7 +869,10 @@ key_id=0123456789abcdef\n"
                     "approval_ticket": bulk_ticket,
                 }),
             );
-            assert_eq!(res["result"]["action"], "allow", "bulk item must allow: {res}");
+            assert_eq!(
+                res["result"]["action"], "allow",
+                "bulk item must allow: {res}"
+            );
             assert_eq!(res["result"]["ticket_id"], bulk_ticket.ticket_id);
         }
         // Replay of bulk item must deny.
@@ -772,7 +884,10 @@ key_id=0123456789abcdef\n"
                 "approval_ticket": bulk_ticket,
             }),
         );
-        assert_eq!(bulk_replay["result"]["action"], "deny", "bulk replay must deny");
+        assert_eq!(
+            bulk_replay["result"]["action"], "deny",
+            "bulk replay must deny"
+        );
 
         // 3. Unknown key must deny.
         let rogue_key = load_or_create_signing_key(&dir.path().join("rogue.key")).expect("rogue");
@@ -800,7 +915,10 @@ key_id=0123456789abcdef\n"
                 "approval_ticket": rogue_ticket,
             }),
         );
-        assert_eq!(rogue_res["result"]["action"], "deny", "unknown key must deny");
+        assert_eq!(
+            rogue_res["result"]["action"], "deny",
+            "unknown key must deny"
+        );
 
         drop(stdin);
         let _ = child.wait();

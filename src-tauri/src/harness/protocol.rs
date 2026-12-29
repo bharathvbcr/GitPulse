@@ -19,6 +19,12 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// on every `manvi serve` handshake so contract drift fails closed locally.
 pub const COMPILED_CONTRACT_DIGEST: &str = env!("WAYLODE_SERVE_CONTRACT_DIGEST");
 
+/// Whether that contract declares `approval_ticket` on a command check. Without
+/// it no ticket is signed or sent, and a change to GitHub is judged as it always
+/// was. It turns on when the pinned contract moves to a Manvi that has tickets.
+pub const CONTRACT_TAKES_TICKETS: bool =
+    matches!(env!("WAYLODE_SERVE_TAKES_TICKETS").as_bytes(), b"1");
+
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";

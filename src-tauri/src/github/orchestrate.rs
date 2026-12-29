@@ -602,7 +602,7 @@ pub trait PrMutationGates {
         repo_path: &str,
         argv: &[&str],
         _ticket: Option<&crate::harness::approval_ticket::ApprovalTicket>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CommandError> {
         self.guard(repo_path, argv)
     }
 
@@ -641,12 +641,8 @@ impl PrMutationGates for HarnessPrGates {
         repo_path: &str,
         argv: &[&str],
         ticket: Option<&crate::harness::approval_ticket::ApprovalTicket>,
-    ) -> Result<(), String> {
-        match ticket {
-            Some(ticket) => crate::harness::guard_command_with_ticket(repo_path, argv, ticket)
-                .map(|_| ()),
-            None => crate::harness::guard_command(repo_path, argv).map(|_| ()),
-        }
+    ) -> Result<(), CommandError> {
+        crate::harness::guard_ticketed_command_naming_rule(repo_path, argv, ticket).map(|_| ())
     }
 
     fn merge_gate(
@@ -1590,7 +1586,7 @@ pub fn execute_plan(req: &PrExecuteRequest) -> Result<PrExecuteResult, CommandEr
 #[cfg(feature = "gui")]
 pub fn execute_plan_with_desktop_approval(
     req: &PrExecuteRequest,
-    app: crate::AppAction,
+    app: crate::commands::AppAction,
 ) -> Result<PrExecuteResult, CommandError> {
     execute_plan_inner(
         req,
@@ -1659,7 +1655,7 @@ fn execute_plan_inner<E, G, F>(
     executor: &mut E,
     gates: &mut G,
     observe_outcome: &mut F,
-    #[cfg(feature = "gui")] desktop_app: Option<crate::AppAction>,
+    #[cfg(feature = "gui")] desktop_app: Option<crate::commands::AppAction>,
 ) -> Result<PrExecuteResult, CommandError>
 where
     E: RemotePrExecutor,
@@ -1923,15 +1919,13 @@ where
                     _ => unreachable!("mutations contains only Merge and CloseDuplicate"),
                 })
                 .collect();
-            Some(
-                crate::harness::approval_ticket::mint_desktop_ticket(
-                    app,
-                    &target_repo.slug(),
-                    items,
-                    req.approved_by.as_deref(),
-                )
-                .map_err(CommandError::from)?,
+            crate::harness::approval_ticket::mint_desktop_ticket(
+                app,
+                &target_repo.slug(),
+                items,
+                req.approved_by.as_deref(),
             )
+            .map_err(CommandError::from)?
         } else {
             None
         }
@@ -1940,7 +1934,10 @@ where
     };
     #[cfg(not(feature = "gui"))]
     let minted_desktop_ticket: Option<crate::harness::approval_ticket::ApprovalTicket> = None;
-    let effective_ticket = req.approval_ticket.as_ref().or(minted_desktop_ticket.as_ref());
+    let effective_ticket = req
+        .approval_ticket
+        .as_ref()
+        .or(minted_desktop_ticket.as_ref());
 
     // All judged before any runs, so a refused close cannot follow a merge
     // that already landed.

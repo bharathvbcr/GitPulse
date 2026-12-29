@@ -19,6 +19,7 @@ use waylode_lib::harness::approval_ticket::{
     compute_plan_digest, key_id_for_public_key, sign_approval_ticket, ApprovalTicket, BulkPlanItem,
     APPROVAL_TICKET_VERSION, DEFAULT_DESKTOP_TICKET_TTL, DESKTOP_ISSUER,
 };
+use waylode_lib::procguard::LockedSpawn as _;
 
 #[test]
 fn cross_language_parity_matches_go_golden_vectors_for_all_five_actions() {
@@ -109,7 +110,10 @@ key_id=0123456789abcdef\n"
 #[test]
 fn compute_plan_digest_requires_head_oid_for_merge_and_close_and_verifies_signature() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
-    assert_eq!(key_id_for_public_key(&key.verifying_key().to_bytes()).len(), 16);
+    assert_eq!(
+        key_id_for_public_key(&key.verifying_key().to_bytes()).len(),
+        16
+    );
 
     assert!(compute_plan_digest(
         "acme/gitpulse",
@@ -179,18 +183,23 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
     std::fs::create_dir_all(&state_dir).expect("mkdir state");
 
     let key = SigningKey::from_bytes(&[0x42u8; 32]);
-    let pub_b64 = base64::engine::general_purpose::STANDARD
-        .encode(key.verifying_key().to_bytes());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
 
     let mut child = Command::new(&manvi_bin)
-        .args(["serve", "--posture", "host", "--approval-public-key", &pub_b64])
+        .args([
+            "serve",
+            "--posture",
+            "host",
+            "--approval-public-key",
+            &pub_b64,
+        ])
         .current_dir(dir.path())
         .env("MANVI_HARNESS_INIT_ENABLED", "false")
         .env("MANVI_STATE_DIR", &state_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .expect("spawn manvi serve");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -288,8 +297,14 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
                 "policy.check.command",
                 serde_json::json!({ "root": repo_root, "command": cmd }),
             );
-            assert_eq!(denied["result"]["action"], "deny", "run {run} {label} ticketless must deny");
-            assert_eq!(denied["result"]["severity"], "hard", "run {run} {label} ticketless must be hard");
+            assert_eq!(
+                denied["result"]["action"], "deny",
+                "run {run} {label} ticketless must deny"
+            );
+            assert_eq!(
+                denied["result"]["severity"], "hard",
+                "run {run} {label} ticketless must be hard"
+            );
 
             let ticket = sign_approval_ticket(
                 &key,
@@ -308,7 +323,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
                     "approval_ticket": ticket,
                 }),
             );
-            assert_eq!(allowed["result"]["action"], "allow", "run {run} {label} signed must allow: {allowed}");
+            assert_eq!(
+                allowed["result"]["action"], "allow",
+                "run {run} {label} signed must allow: {allowed}"
+            );
             assert_eq!(allowed["result"]["ticket_id"], ticket.ticket_id);
             assert_eq!(allowed["result"]["key_id"], ticket.key_id);
 
@@ -320,8 +338,14 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
                     "approval_ticket": ticket,
                 }),
             );
-            assert_eq!(replay["result"]["action"], "deny", "run {run} {label} replay must deny");
-            assert_eq!(replay["result"]["severity"], "hard", "run {run} {label} replay must be hard");
+            assert_eq!(
+                replay["result"]["action"], "deny",
+                "run {run} {label} replay must deny"
+            );
+            assert_eq!(
+                replay["result"]["severity"], "hard",
+                "run {run} {label} replay must be hard"
+            );
         }
     }
 
@@ -364,7 +388,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
                 "approval_ticket": bulk_ticket,
             }),
         );
-        assert_eq!(res["result"]["action"], "allow", "bulk item must allow: {res}");
+        assert_eq!(
+            res["result"]["action"], "allow",
+            "bulk item must allow: {res}"
+        );
         assert_eq!(res["result"]["ticket_id"], bulk_ticket.ticket_id);
     }
     let bulk_replay = call(
@@ -375,7 +402,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": bulk_ticket,
         }),
     );
-    assert_eq!(bulk_replay["result"]["action"], "deny", "bulk replay must deny");
+    assert_eq!(
+        bulk_replay["result"]["action"], "deny",
+        "bulk replay must deny"
+    );
     assert_eq!(bulk_replay["result"]["severity"], "hard");
 
     // 3. Negative security cases: expired, wrong head_oid, wrong PR number, unknown key, branch-pinned auto-fix.
@@ -396,7 +426,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": expired_ticket,
         }),
     );
-    assert_eq!(exp_res["result"]["action"], "deny", "expired ticket must deny");
+    assert_eq!(
+        exp_res["result"]["action"], "deny",
+        "expired ticket must deny"
+    );
     assert_eq!(exp_res["result"]["severity"], "hard");
 
     let wrong_head_ticket = sign_approval_ticket(
@@ -423,7 +456,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": wrong_head_ticket,
         }),
     );
-    assert_eq!(wh_res["result"]["action"], "deny", "wrong head_oid must deny");
+    assert_eq!(
+        wh_res["result"]["action"], "deny",
+        "wrong head_oid must deny"
+    );
     assert_eq!(wh_res["result"]["severity"], "hard");
 
     let wrong_pr_ticket = sign_approval_ticket(
@@ -450,7 +486,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": wrong_pr_ticket,
         }),
     );
-    assert_eq!(wp_res["result"]["action"], "deny", "wrong PR number must deny");
+    assert_eq!(
+        wp_res["result"]["action"], "deny",
+        "wrong PR number must deny"
+    );
     assert_eq!(wp_res["result"]["severity"], "hard");
 
     let rogue_key = SigningKey::from_bytes(&[0x99u8; 32]);
@@ -471,7 +510,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": rogue_ticket,
         }),
     );
-    assert_eq!(rogue_res["result"]["action"], "deny", "unknown signing key must deny");
+    assert_eq!(
+        rogue_res["result"]["action"], "deny",
+        "unknown signing key must deny"
+    );
     assert_eq!(rogue_res["result"]["severity"], "hard");
 
     let valid_merge_ticket = sign_approval_ticket(
@@ -492,7 +534,10 @@ fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
             "approval_ticket": valid_merge_ticket,
         }),
     );
-    assert_eq!(autofix_res["result"]["action"], "deny", "branch-pinned auto-fix must stay hard-denied even with valid ticket");
+    assert_eq!(
+        autofix_res["result"]["action"], "deny",
+        "branch-pinned auto-fix must stay hard-denied even with valid ticket"
+    );
     assert_eq!(autofix_res["result"]["severity"], "hard");
 
     drop(stdin);

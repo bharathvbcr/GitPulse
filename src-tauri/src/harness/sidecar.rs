@@ -2014,11 +2014,8 @@ fn sidecar_command(
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         command.env(name, value);
     }
-    command.args(["serve", "--posture", "host"]);
-    if let Ok(pubkey_b64) = super::approval_ticket::desktop_public_key_base64() {
-        command.args(["--approval-public-key", &pubkey_b64]);
-    }
     command
+        .args(["serve", "--posture", "host"])
         .current_dir(dir)
         // Both of these keep the harness out of the working tree: the first
         // stops it preparing a repository at all, the second keeps its state
@@ -2247,6 +2244,41 @@ fn serve_command(
     Ok(command)
 }
 
+const APPROVAL_KEY_FLAG: &str = "--approval-public-key";
+
+/// Gives Manvi the public key the app signs approval tickets with, when this
+/// process has a use for one ([`super::approval_ticket::public_key_for_manvi`]).
+fn attach_approval_key(command: &mut Command, binary: &str) {
+    let key = super::approval_ticket::public_key_for_manvi();
+    pass_approval_key(command, key.as_deref(), || {
+        serve_usage(binary, Duration::from_secs(3))
+    });
+}
+
+/// `usage` is asked only when there is a key. A Manvi that does not know the
+/// flag would refuse to start, and then nothing could be judged, so it is started
+/// without the key: it admits no ticket and judges as it always did.
+fn pass_approval_key(
+    command: &mut Command,
+    key: Option<&str>,
+    usage: impl FnOnce() -> Result<String, String>,
+) {
+    let Some(key) = key else { return };
+    match usage() {
+        Ok(usage) if usage.contains(APPROVAL_KEY_FLAG.trim_start_matches('-')) => {
+            command.args([APPROVAL_KEY_FLAG, key]);
+        }
+        Ok(_) => log::warn!(
+            target: "harness",
+            "the installed Manvi takes no approval tickets; update Manvi"
+        ),
+        Err(why) => log::warn!(
+            target: "harness",
+            "Manvi is started without the approval key: {why}"
+        ),
+    }
+}
+
 /// Point `manvi serve` at the profile workbench.
 ///
 /// Manvi opens the profile through whichever `dcstore` it resolves:
@@ -2297,6 +2329,7 @@ fn spawn_with_profile(
             return Err(e);
         }
     };
+    attach_approval_key(&mut command, &binary);
     if let Some(profile) = profile {
         let store = crate::tool_install::components::verified_store_binary();
         attach_workbench(&mut command, &dir, profile, store.as_deref());
@@ -2473,7 +2506,6 @@ fn handshake_sidecar(
 /// What `binary serve --help` prints, for the capability probe: run bounded,
 /// from the temp directory, under the same environment allowlist every other
 /// call of `manvi` gets. Starting nothing and creating nothing.
-#[cfg(unix)]
 pub(crate) fn serve_usage(binary: &str, deadline: Duration) -> Result<String, String> {
     let mut command = Command::new(binary);
     command.args(["serve", "--help"]).env_clear();
@@ -2687,6 +2719,7 @@ fn spawn_hosted(
                     caps.as_ref(),
                 )
                 .map_err(|e| HostedFailure::Fallback(e.message()))?;
+                attach_approval_key(&mut command, &binary);
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -5979,39 +6012,37 @@ done
     }
 
     #[test]
-    fn sidecar_command_passes_approval_public_key_and_never_private_key() {
-        use base64::Engine as _;
+    fn the_approval_key_is_passed_only_to_a_manvi_that_knows_it() {
         let dir = tempfile::TempDir::new().unwrap();
-        let command = sidecar_command("/opt/bin/manvi", dir.path(), None, None);
-        let args: Vec<String> = command
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let flag_idx = args
-            .iter()
-            .position(|a| a == "--approval-public-key")
-            .expect("sidecar_command must pass --approval-public-key");
-        let pub_b64 = args
-            .get(flag_idx + 1)
-            .expect("--approval-public-key must have a value");
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(pub_b64)
-            .expect("public key must be valid base64");
-        assert_eq!(decoded.len(), 32, "Ed25519 public key must be 32 bytes");
-        for (name, value) in command.get_envs() {
-            let upper = name.to_string_lossy().to_ascii_uppercase();
-            assert!(
-                !upper.contains("APPROVAL_PRIVATE") && !upper.contains("SIGNING_KEY"),
-                "sidecar env must never contain private signing key: {upper}"
-            );
-            if let Some(v) = value {
-                let vs = v.to_string_lossy();
-                assert!(
-                    !vs.contains("pr_approval_ed25519.key"),
-                    "sidecar env must never reference private key path: {upper}"
-                );
-            }
-        }
+        let args = |key: Option<&str>, usage: Result<String, String>| {
+            let mut command = sidecar_command("/opt/bin/manvi", dir.path(), None, None);
+            pass_approval_key(&mut command, key, || usage);
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = ["serve", "--posture", "host"];
+        let knows = || Ok("  --approval-public-key string".to_string());
+        assert_eq!(
+            args(Some("cHVi"), knows()),
+            [
+                "serve",
+                "--posture",
+                "host",
+                "--approval-public-key",
+                "cHVi"
+            ]
+        );
+        assert_eq!(args(Some("cHVi"), Ok("  --listen string".into())), plain);
+        assert_eq!(args(Some("cHVi"), Err("no answer".into())), plain);
+        assert_eq!(args(None, knows()), plain);
+    }
+
+    #[test]
+    fn manvi_is_not_asked_about_the_approval_key_when_there_is_none() {
+        let mut command = Command::new("/opt/bin/manvi");
+        pass_approval_key(&mut command, None, || panic!("asked"));
     }
 
     #[test]
