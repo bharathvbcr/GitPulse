@@ -495,6 +495,12 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
         "toolu_3",
     );
     assert!(out.contains("did NOT lease-gate this build"), "{out}");
+    // A tool that has no link, as one installed after the session started, runs
+    // past the wrapper: that is said, and no queue is.
+    std::fs::remove_file(config.join("lease-bin/cargo")).unwrap();
+    let (_, out) = world.ask("cargo build", "default", "toolu_4");
+    assert!(out.contains("no lease link for cargo"), "{out}");
+    assert!(!out.contains("build slot"), "{out}");
 }
 
 #[test]

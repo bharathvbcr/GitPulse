@@ -780,13 +780,14 @@ a person's own, and a thread on an ssh host builds on that host.
 
 **Only an installed tool has a link.** `cargo` and `go` are each linked only
 when they are found on `PATH`: when the app starts, on its own `PATH` with the
-usual tool folders added, and the login shell's if it has answered by then. A link to a tool that is not
-there would make `command -v go` succeed and `go` exit 127. A tool installed
-later gets its link when the next agent is launched, or the next Claude session
-starts, with it on `PATH`; a session already running finds the real tool and
-runs it without a slot. A link is taken away when the app starts and the tool is
-gone. The folder also holds `.waylode-hook`, a link nobody runs that says which
-`waylode-hook` the others point at, so it is ready where neither tool is.
+login shell's (which it waits for) and the usual tool folders added. A link to a
+tool that is not there would make `command -v go` succeed and `go` exit 127. A
+tool installed later gets its link when the next agent is launched, or the next
+Claude session starts, with it on `PATH`; a session already running finds the
+real tool and runs it without a slot, and the command gate says that it has no
+link. A link is taken away when the app starts and the tool is gone. The folder
+also holds `.waylode-hook`, a link nobody runs that says which `waylode-hook` the
+others point at, so it is ready where neither tool is.
 
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links
@@ -805,7 +806,8 @@ is made or removed on it; it is asked again next time. A definite answer is
 remembered per file (device, inode, size, mtime). The app makes the links on a
 thread of their own at launch, so a slow probe never holds startup. With
 `shell_shim` on (below), `wayloded` and a serving `waylode-mcp` do the same,
-only where there are no links, one is broken, or an installed tool has none;
+only where there are no links, one is broken, an installed tool has none, or an
+older version made them without looking whether the tool was installed;
 one-shot commands never make links.
 
 A leased build gets `WAYLODE_LEASE_HELD=<slot>` (plus legacy `GITPULSE_LEASE_HELD`), `CARGO_SLOT_HELD=gitpulse-lease`
