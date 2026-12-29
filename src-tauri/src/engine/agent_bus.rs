@@ -3105,9 +3105,27 @@ fn lane_matches_peer(
     false
 }
 
-/// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`.
+/// A claim transfer that was checked and not written yet.
+struct PlannedClaimTransfer {
+    claims_path: PathBuf,
+    bytes: Vec<u8>,
+    outcome: BusClaimTransferOutcome,
+}
+
+impl PlannedClaimTransfer {
+    /// Moves the claims, inside the same `.bus.lock` the transfer was planned in.
+    fn write(self) -> Result<BusClaimTransferOutcome, CommandError> {
+        write_durable_atomic_0600(&self.claims_path, &self.bytes).map_err(|e| {
+            CommandError::from(format!("cannot write {}: {e}", self.claims_path.display()))
+        })?;
+        Ok(self.outcome)
+    }
+}
+
+/// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
+/// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
 #[allow(clippy::too_many_arguments)]
-fn transfer_lanes_claims_locked(
+fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
     repo_path: &str,
     from_peer: &str,
@@ -3116,7 +3134,7 @@ fn transfer_lanes_claims_locked(
     symbols_clean: &[String],
     worktree_path: Option<&str>,
     now: u64,
-) -> Result<BusClaimTransferOutcome, CommandError> {
+) -> Result<PlannedClaimTransfer, CommandError> {
     let claims_path = lanes_dir.join(CLAIMS_FILE);
     let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
     let peers_state: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
@@ -3303,16 +3321,17 @@ fn transfer_lanes_claims_locked(
 
     state.lanes.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
     let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
-    write_durable_atomic_0600(&claims_path, &bytes)
-        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", claims_path.display())))?;
-
-    Ok(BusClaimTransferOutcome {
-        from_worktree: from_wt,
-        to_worktree: to_wt,
-        from_holders,
-        to_session_id: to_sid,
-        from_lane_remaining,
-        to_lane,
+    Ok(PlannedClaimTransfer {
+        claims_path,
+        bytes,
+        outcome: BusClaimTransferOutcome {
+            from_worktree: from_wt,
+            to_worktree: to_wt,
+            from_holders,
+            to_session_id: to_sid,
+            from_lane_remaining,
+            to_lane,
+        },
     })
 }
 
@@ -3436,7 +3455,7 @@ pub fn transfer_claims_atomic(
     let now = now_epoch_ms();
     // Step 1: acquire `.bus.lock`, update `lanes/claims.json`, and release `.bus.lock`.
     let bus_outcome = with_bus_lock(&lanes_dir, true, || {
-        transfer_lanes_claims_locked(
+        plan_lanes_claims_transfer_locked(
             &lanes_dir,
             repo_path,
             &from_clean,
@@ -3445,7 +3464,8 @@ pub fn transfer_claims_atomic(
             &symbols_clean,
             worktree_path,
             now,
-        )
+        )?
+        .write()
     })?;
 
     // Steps 2 & 3 (strictly outside `.bus.lock`): dirty-file check + `file-claims.jsonl`.
@@ -3867,6 +3887,11 @@ struct PreparedBusMessage {
     remote: Option<remote::RemoteOrigin>,
 }
 
+/// Bytes of a message body as the file stores it: escaped, without its two quotes.
+fn stored_body_len(body: &str) -> usize {
+    serde_json::to_string(body).map_or(usize::MAX, |json| json.len() - 2)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_bus_message(
     origin: MessageOrigin,
@@ -3947,10 +3972,7 @@ fn prepare_bus_message(
     }
     // The file stores the body JSON-escaped (a quote or backslash is two bytes), so the cap
     // counts the stored form: counting raw bytes let a quote-heavy body double its footprint.
-    let stored_len = serde_json::to_string(trimmed_body)
-        .map_err(|e| CommandError::from(format!("cannot encode message body: {e}")))?
-        .len()
-        .saturating_sub(2);
+    let stored_len = stored_body_len(trimmed_body);
     if stored_len > MAX_MESSAGE_BODY_BYTES {
         return Err(CommandError::from(format!(
             "message body exceeds maximum of {MAX_MESSAGE_BODY_BYTES} bytes: {} bytes raw, {stored_len} bytes as stored (JSON-escaped)",
@@ -8001,7 +8023,7 @@ fn sanitize_optional_list(
     Ok(out)
 }
 
-fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
+fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> serde_json::Value {
     serde_json::json!({
         "handoff_id": handoff.handoff_id,
         "status": handoff.status.as_str(),
@@ -8024,7 +8046,84 @@ fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
         "transfer_claims": handoff.transfer_claims,
         "dirty_files_warning": handoff.dirty_files_warning,
     })
-    .to_string()
+}
+
+/// What a text of an update row ends with when the row could not hold all of it.
+const UPDATE_TEXT_CUT: &str = " [cut here; the handoff record has it in full]";
+
+/// The body of an update row: [`handoff_bus_body`], made to fit one message. The record has every
+/// field in full and an offer may be larger than a message, so a row that repeated all of it could
+/// be refused, and the handoff could then neither be accepted nor ended. Every field stays and
+/// keeps its type. Lists lose entries at their end, `left_out` says how many of which list, and a
+/// text that is cut says so.
+fn handoff_update_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
+    // JSON may hold these as they are, and a message may not.
+    let text_of = |value: &serde_json::Value| -> String {
+        value.to_string().chars().fold(String::new(), |mut out, c| {
+            if c.is_control() {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+            out
+        })
+    };
+    let stored = |value: &serde_json::Value| stored_body_len(&text_of(value));
+    let over = |body: &serde_json::Value| stored(body).saturating_sub(MAX_MESSAGE_BODY_BYTES);
+
+    let mut body = handoff_bus_body(handoff, actor_peer);
+    // The offer's own lists first, and last the one an update may be the only news of.
+    for list in [
+        "verification_commands",
+        "acceptance",
+        "symbols",
+        "files",
+        "dirty_files_warning",
+    ] {
+        let mut left_out = 0usize;
+        loop {
+            let excess = over(&body);
+            let Some(entries) = body[list].as_array_mut().filter(|e| !e.is_empty()) else {
+                break;
+            };
+            if excess == 0 {
+                break;
+            }
+            let mut freed = 0;
+            while freed < excess {
+                let Some(entry) = entries.pop() else {
+                    break;
+                };
+                freed += stored(&entry) + 1;
+                left_out += 1;
+            }
+            body["left_out"][list] = left_out.into();
+        }
+    }
+    for text in ["summary", "result_summary", "worktree_path"] {
+        let excess = over(&body);
+        let Some(whole) = body[text].as_str().map(str::to_string) else {
+            continue;
+        };
+        if excess == 0 || whole.len() <= UPDATE_TEXT_CUT.len() {
+            continue;
+        }
+        let cost = |text: &str| stored(&text.into());
+        let quotes = cost("");
+        let mut room = cost(&whole).saturating_sub(excess + UPDATE_TEXT_CUT.len() + quotes);
+        let mut kept: String = whole
+            .chars()
+            .take_while(|c| {
+                let bytes = cost(c.encode_utf8(&mut [0; 4])) - quotes;
+                let fits = bytes <= room;
+                room = room.saturating_sub(bytes);
+                fits
+            })
+            .collect();
+        kept.push_str(UPDATE_TEXT_CUT);
+        body[text] = kept.into();
+    }
+    text_of(&body)
 }
 
 /// Most lapsed offers one write closes. Each one posts a row, and a file of old offers closed at
@@ -8083,7 +8182,7 @@ fn announce_closed_offers(lanes_dir: &Path, closed: &[AgentWorkHandoff]) {
             Some(peer),
             Some(&handoff.thread_key),
             crate::engine::handoff::HANDOFF_UPDATE_KIND,
-            &handoff_bus_body(handoff, DELIVERY_NOTICE_SENDER),
+            &handoff_update_body(handoff, DELIVERY_NOTICE_SENDER),
             handoff.branch.as_deref(),
             None,
             None,
@@ -8385,7 +8484,7 @@ pub fn create_work_handoff(
         )?;
         let body = envelope_body
             .clone()
-            .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer));
+            .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer).to_string());
         let mut prepared = prepare_bus_message(
             origin,
             &from_peer,
@@ -8526,36 +8625,19 @@ pub fn transition_work_handoff(
             updated.verified = None;
             updated.commits_ahead = None;
         }
-        // Settled before claims move and the update is posted: a refused one leaves nothing behind.
+        // Settled before the update is posted and the claims move: a refused one leaves nothing
+        // behind.
         updated.seq = MAX_JSON_SAFE_SEQ;
         state.handoffs[idx] = updated.clone();
         let closed = close_lapsed_offers(&mut state, now);
         extras::make_handoffs_fit(&handoffs_path, STATE_FILE_CAP, &mut state, &clean_id)?;
-
-        let bus_transfer = if next_status == HandoffStatus::Accepted
-            && updated.transfer_claims
-            && (!updated.files.is_empty() || !updated.symbols.is_empty())
-        {
-            Some(transfer_lanes_claims_locked(
-                &lanes_dir,
-                repo_path,
-                &updated.from_peer,
-                &updated.to_peer,
-                &updated.files,
-                &updated.symbols,
-                updated.worktree_path.as_deref(),
-                now,
-            )?)
-        } else {
-            None
-        };
 
         let to_target = if actor == updated.from_peer {
             updated.to_peer.as_str()
         } else {
             updated.from_peer.as_str()
         };
-        let body = handoff_bus_body(&updated, &actor);
+        let body = handoff_update_body(&updated, &actor);
         let prepared = prepare_bus_message(
             origin,
             &actor,
@@ -8572,7 +8654,29 @@ pub fn transition_work_handoff(
             false,
             handoff_labels(&updated),
         )?;
+        let planned_transfer = if next_status == HandoffStatus::Accepted
+            && updated.transfer_claims
+            && (!updated.files.is_empty() || !updated.symbols.is_empty())
+        {
+            Some(plan_lanes_claims_transfer_locked(
+                &lanes_dir,
+                repo_path,
+                &updated.from_peer,
+                &updated.to_peer,
+                &updated.files,
+                &updated.symbols,
+                updated.worktree_path.as_deref(),
+                now,
+            )?)
+        } else {
+            None
+        };
+        // The row goes first: the bus can still refuse it, and the two files after it are only
+        // written.
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
+        let bus_transfer = planned_transfer
+            .map(PlannedClaimTransfer::write)
+            .transpose()?;
         updated.seq = msg.seq;
         for stored in &mut state.handoffs {
             if stored.handoff_id == clean_id {

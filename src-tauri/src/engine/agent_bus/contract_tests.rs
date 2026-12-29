@@ -1873,3 +1873,202 @@ fn a_file_that_offers_filled_can_still_end_one() {
     bus.offer("h-next", "claude:b", None)
         .expect("one has ended");
 }
+
+/// Offers as much as one message lets an offer say, and more in the fields only its record has.
+fn long_offer(bus: &Bus, id: &str) -> AgentWorkHandoff {
+    let long =
+        |n: usize, tag: &str, len: usize| format!("{tag}/{n:03}/{}", tag[..1].repeat(len - 8));
+    let some = |count: usize, tag: &str, len: usize| -> Vec<String> {
+        (0..count).map(|n| long(n, tag, len)).collect()
+    };
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some(id.into()),
+            title: "title".into(),
+            // Each of these is stored as four bytes.
+            summary: "\"".repeat(4_000),
+            from_peer: "claude:lead".into(),
+            to_peer: "claude:b".into(),
+            files: some(40, "src", 60),
+            symbols: some(64, "sym", 180),
+            verification_commands: some(16, "run", 500),
+            transfer_claims: true,
+            ..Default::default()
+        },
+    )
+    .expect("within the limits of an offer")
+    .0
+}
+
+/// An update repeats the offer, and an offer may be larger than a message. It leaves out what does
+/// not fit and says so, or nobody could take the offer or end it.
+#[test]
+fn an_offer_with_long_lists_can_be_taken_turned_down_and_taken_back() {
+    let bus = Bus::new();
+    crate::test_support::commit_at(bus.dir.path(), "base", 1_700_000_000, "a@b.test");
+    let summary = "\\".repeat(4_096);
+    let to = |id: &str, by: &str, next: HandoffStatus| {
+        transition_work_handoff(
+            bus.repo(),
+            MessageOrigin::Agent,
+            by,
+            id,
+            next,
+            Some(&summary),
+            None,
+        )
+        .expect("the offer can be moved")
+    };
+    for id in ["h-take", "h-no", "h-back"] {
+        long_offer(&bus, id);
+    }
+    let lists = [
+        ("files", 40),
+        ("symbols", 64),
+        ("acceptance", 0),
+        ("verification_commands", 16),
+        ("dirty_files_warning", 0),
+    ];
+    for (id, by, next) in [
+        ("h-take", "claude:b", HandoffStatus::Accepted),
+        ("h-take", "claude:b", HandoffStatus::InProgress),
+        ("h-take", "claude:b", HandoffStatus::Completed),
+        ("h-no", "claude:b", HandoffStatus::Declined),
+        ("h-back", "claude:lead", HandoffStatus::Cancelled),
+    ] {
+        let (record, row) = to(id, by, next);
+        assert_eq!((record.files.len(), record.symbols.len()), (40, 64));
+        assert_eq!(record.result_summary.as_deref(), Some(summary.as_str()));
+        let stored = serde_json::to_string(&row.body).unwrap().len() - 2;
+        assert!(stored <= MAX_MESSAGE_BODY_BYTES, "{stored}");
+        let body: serde_json::Value = serde_json::from_str(&row.body).expect("JSON");
+        assert_eq!(body["handoff_id"], id);
+        assert_eq!(body["status"], next.as_str());
+        assert_eq!(body["from_peer"], "claude:lead");
+        for (list, all) in lists {
+            let shown = body[list].as_array().expect(list).len() as u64;
+            let left_out = body["left_out"][list].as_u64().unwrap_or(0);
+            assert_eq!(shown + left_out, all, "{id}: {list}");
+        }
+        for text in ["summary", "result_summary"] {
+            let text = body[text].as_str().expect(text);
+            assert!(text.ends_with("the handoff record has it in full]"));
+        }
+    }
+}
+
+/// An offer may hold a character that no message may, and its updates repeat the offer.
+#[test]
+fn an_offer_with_a_control_character_can_be_taken() {
+    let bus = Bus::new();
+    crate::test_support::commit_at(bus.dir.path(), "base", 1_700_000_000, "a@b.test");
+    let summary = "one\u{7f}two";
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some("h-1".into()),
+            title: "title".into(),
+            summary: summary.into(),
+            from_peer: "claude:lead".into(),
+            to_peer: "claude:b".into(),
+            ..Default::default()
+        },
+    )
+    .expect("the offer is taken");
+    let (_, row) = transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:b",
+        "h-1",
+        HandoffStatus::Accepted,
+        None,
+        None,
+    )
+    .expect("the offer can be moved");
+    assert!(!row.body.contains('\u{7f}'));
+    let body: serde_json::Value = serde_json::from_str(&row.body).expect("JSON");
+    assert_eq!(body["summary"], summary);
+}
+
+/// An update that fits says everything, and nothing about what is left out.
+#[test]
+fn an_update_that_fits_repeats_the_whole_offer() {
+    let bus = Bus::new();
+    bus.offer("h-1", "claude:b", None).unwrap();
+    let (record, row) = transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:b",
+        "h-1",
+        HandoffStatus::Accepted,
+        None,
+        None,
+    )
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&row.body).unwrap();
+    assert_eq!(body["summary"], record.summary);
+    assert!(body.get("left_out").is_none(), "{body}");
+}
+
+/// The claims an accepted handoff moves are moved only once the bus has taken the row that says so.
+#[test]
+fn an_accept_the_bus_refuses_moves_no_claims() {
+    let bus = Bus::new();
+    register_or_update_lane(
+        bus.repo(),
+        "claude:lead",
+        "main",
+        None,
+        &[],
+        &["src/a.rs".into()],
+        &[],
+    )
+    .unwrap();
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some("h-1".into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: "claude:lead".into(),
+            to_peer: "claude:b".into(),
+            files: vec!["src/a.rs".into()],
+            transfer_claims: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let accept = |origin: MessageOrigin, by: &str| {
+        transition_work_handoff(
+            bus.repo(),
+            origin,
+            by,
+            "h-1",
+            HandoffStatus::Accepted,
+            None,
+            None,
+        )
+    };
+    let files = || [CLAIMS_FILE, HANDOFFS_FILE].map(|f| fs::read(bus.lanes().join(f)).unwrap());
+    let before = files();
+    // The row cannot be made: no message goes out under a name with a hidden character in it.
+    assert!(accept(MessageOrigin::Person, "develo\u{200b}per").is_err());
+    assert!(files() == before, "nothing moved");
+    // The bus does not take it: its file is of another shape than this build knows.
+    let messages = bus.lanes().join(MESSAGES_FILE);
+    let good = fs::read(&messages).unwrap();
+    fs::write(&messages, r#"{"version":1,"messages":"moved"}"#).unwrap();
+    assert!(accept(MessageOrigin::Agent, "claude:b").is_err());
+    assert!(files() == before, "nothing moved");
+
+    fs::write(&messages, good).unwrap();
+    accept(MessageOrigin::Agent, "claude:b").expect("the bus takes it");
+    let lanes = list_lanes(bus.repo()).unwrap();
+    assert_eq!(lanes.len(), 1, "{lanes:?}");
+    assert_eq!(lanes[0].agent_id, "claude:b");
+    assert_eq!(lanes[0].claimed_files, ["src/a.rs"]);
+}

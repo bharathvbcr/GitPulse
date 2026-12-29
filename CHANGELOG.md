@@ -117,6 +117,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Long handoffs that have ended make room for new ones.** When the handoffs file is full,
   a new offer drops the oldest ended ones, and never an open one. An offer or an update
   that still does not fit is refused before anyone is told of it.
+- **A long handoff can be accepted, declined and cancelled.** An offer with many files,
+  symbols or commands could be posted, but its answer did not fit in one message and was
+  refused, sometimes after the claims had moved. The answer now leaves out what does not
+  fit and says how much, and claims move only after it is posted.
 
 ### Security
 
