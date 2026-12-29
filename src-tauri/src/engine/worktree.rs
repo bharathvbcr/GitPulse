@@ -25480,6 +25480,9 @@ mod scan_once_adversarial_tests {
     #[cfg(unix)]
     #[test]
     fn trust_revocation_evicts_gix_pool_and_diff_stamp_across_sibling_worktrees() {
+        // The stamps cover Git's user config, which other tests move through the
+        // environment.
+        let _env = crate::test_support::env::env_serial();
         let clock = ManualClock::install();
         // Its own, so that the entries it expects are not evicted by the other
         // tests of the process, which fill the shared ones or empty them.
