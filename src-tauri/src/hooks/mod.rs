@@ -7525,23 +7525,42 @@ fn upsert_hook_peer_on(
     // Manvi name their sessions with non-UUID ids. `session_key` lowercases.
     let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
     let term_sid = session_env();
-    let existing_peer_id = read_hook_peers(root).and_then(|peers| {
-        peers
-            .into_iter()
-            .find(|p| {
-                !p.peer_id.trim().is_empty()
-                    && ((provider_sid.is_some()
-                        && p.provider_session_id.as_deref().is_some_and(|s| {
-                            Some(&s.to_ascii_lowercase()) == provider_sid.as_ref()
-                        }))
-                        || (term_sid.is_some()
-                            && provider_sid.is_none()
-                            && p.terminal_session_id == term_sid
-                            && crate::engine::agent_bus::canonical_provider(&p.provider)
-                                == provider))
-            })
-            .map(|p| p.peer_id)
+    let peers = read_hook_peers(root).unwrap_or_default();
+    let known = || peers.iter().filter(|p| !p.peer_id.trim().is_empty());
+    let existing = known().find(|p| {
+        provider_sid.as_deref().is_some_and(|sid| {
+            crate::engine::agent_bus::is_same_session(
+                &p.provider,
+                p.provider_session_id.as_deref(),
+                provider,
+                sid,
+            )
+        }) || (term_sid.is_some()
+            && provider_sid.is_none()
+            && p.terminal_session_id == term_sid
+            && crate::engine::agent_bus::canonical_provider(&p.provider) == provider)
     });
+    // A host this hook cannot tell is called "claude", but Claude Code's session ids are UUIDs.
+    // So the one record that has another kind of id knows better who runs it.
+    let better_known = provider_sid
+        .as_deref()
+        .filter(|sid| {
+            existing.is_none()
+                && provider == "claude"
+                && !crate::workbench::terminal_command::is_canonical_uuid(sid)
+        })
+        .and_then(|sid| {
+            let mut holders = known().filter(|p| {
+                !p.provider.trim().is_empty()
+                    && p.provider_session_id
+                        .as_deref()
+                        .is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            });
+            let one = holders.next()?;
+            holders.next().is_none().then_some(one)
+        });
+    let provider = better_known.map_or(provider, |p| p.provider.as_str());
+    let existing_peer_id = existing.or(better_known).map(|p| p.peer_id.clone());
     let artifact_dir =
         (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
     let record = crate::engine::agent_bus::upsert_peer_with_meta(

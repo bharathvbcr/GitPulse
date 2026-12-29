@@ -39,8 +39,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   this repository, or from another host.
 - **The agent inbox names agents.** An agent with a callsign is shown by it, with the
   role and job it claims beside it and its id still on screen. A job, chosen from the
-  toolbar or by clicking its chip, filters threads, peers and handoffs together, and
-  search finds all three. An offer nobody accepted in time now reads as lapsed.
+  toolbar or by clicking its chip, filters threads, peers and handoffs together. The
+  search covers threads, and now also finds one by the callsign, role or job on it. An
+  offer nobody accepted in time now reads as lapsed.
 - **Agents have names, roles and jobs.** `waylode_agent_register` takes a `callsign`,
   `role` and `job_id`, and an empty string clears one. A callsign works wherever a
   peer is named, `role:<name>` and `job:<id>` reach a group, and the lists and
@@ -83,7 +84,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A cloud session is told which `devmap` it has.** The session hook said that a
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
-  does not know no longer stops the session from starting.
+  does not know no longer stops the session from starting, unless you pass `--strict`.
 - **A kickoff no longer gives a worker the claims of its last task.**
   `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
   the name still held, even from another branch. It now keeps what another agent

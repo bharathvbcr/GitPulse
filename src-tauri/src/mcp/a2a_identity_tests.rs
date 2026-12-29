@@ -373,6 +373,94 @@ fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
     assert_eq!(helper.pending(), 0, "{silent}");
 }
 
+/// The agent keeps its record when its session changes; the copy stays where it was put.
+#[test]
+fn a_withdrawn_ask_is_taken_from_the_session_it_was_left_in() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000021-0000-4000-8000-000000000001", json!({}));
+    let helper = Agent::join(&repo, "1d000021-0000-4000-8000-000000000002", json!({}));
+    ask(&repo, &asker, Some(&helper.peer_id), "t", "Where is it?");
+    assert_eq!(helper.pending(), 1);
+
+    let path = std::path::Path::new(&repo).join(".git/gitpulse/lanes/peers.json");
+    let mut peers: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("peers")).expect("json");
+    let record = peers["peers"]
+        .as_array_mut()
+        .expect("peers")
+        .iter_mut()
+        .find(|p| p["peer_id"] == helper.peer_id.as_str())
+        .expect("the helper's record");
+    record["provider_session_id"] = json!("1d000021-0000-4000-8000-000000000003");
+    std::fs::write(&path, serde_json::to_vec(&peers).expect("json")).expect("written");
+
+    let done = asker.call(
+        "waylode_inbox_withdraw",
+        json!({"repo_path": repo, "from_agent": asker.peer_id, "thread_key": "t",
+               "reason": "found it"}),
+    );
+    assert_eq!(done["undelivered_copies_removed"], 1, "{done}");
+    assert_eq!(helper.pending(), 0, "{done}");
+    assert_eq!(done["deliveries"], json!([]), "it was read nowhere: {done}");
+}
+
+/// Two agents ask on one thread for a job each, and a person takes both back. Whoever read them by
+/// job finds the withdrawal under either.
+#[test]
+fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
+    use crate::engine::agent_bus::{withdraw_open_ask, MessageOrigin};
+    let (_dir, repo) = trusted_git_repo();
+    let helper = Agent::join(&repo, "1d000022-0000-4000-8000-000000000001", json!({}));
+    let read = |job: &str, ack: bool| {
+        helper.call(
+            "waylode_agent_inbox",
+            json!({"repo_path": repo, "for_peer": helper.peer_id, "job_id": job, "ack": ack}),
+        )
+    };
+    for (n, job) in ["build", "docs"].into_iter().enumerate() {
+        let asker = Agent::join(
+            &repo,
+            &format!("1d000022-0000-4000-8000-00000000001{n}"),
+            json!({"job_id": job}),
+        );
+        ask(&repo, &asker, Some(&helper.peer_id), "t", job);
+        assert_eq!(bodies(&read(job, true)), [job]);
+    }
+    let done = withdraw_open_ask(
+        &repo,
+        MessageOrigin::Person,
+        "user",
+        "t",
+        "not needed",
+        Default::default(),
+    )
+    .expect("a person may");
+    assert_eq!(done.withdrawn.len(), 2);
+    super::a2a::retract_withdrawn_asks(&repo, &done);
+    for job in ["build", "docs"] {
+        let page = read(job, false);
+        let rows = page["messages"].as_array().expect("messages");
+        assert_eq!(rows.len(), 1, "{page}");
+        assert_eq!(rows[0]["kind"], "withdraw", "{page}");
+    }
+
+    // The withdrawal of an ask about no job is nothing to a reader of one.
+    let asker = Agent::join(&repo, "1d000022-0000-4000-8000-000000000013", json!({}));
+    ask(&repo, &asker, Some(&helper.peer_id), "u", "no job");
+    let done = withdraw_open_ask(
+        &repo,
+        MessageOrigin::Person,
+        "user",
+        "u",
+        "not needed",
+        Default::default(),
+    )
+    .expect("a person may");
+    assert_eq!(done.withdrawn.len(), 1);
+    let page = read("build", false);
+    assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+}
+
 #[test]
 fn a_role_or_job_selector_reaches_its_members_and_never_the_sender() {
     let (_dir, repo) = trusted_git_repo();

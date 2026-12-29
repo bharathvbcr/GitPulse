@@ -940,6 +940,10 @@ pub struct PeerDeliveryReceipt {
     pub delivery_outcome: String,
     #[serde(default)]
     pub mailbox_deposited: bool,
+    /// Every session whose mailbox was given a copy. The recipient's record names only the session
+    /// it has now, and a copy left in an earlier one is still there to be taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailbox_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3302,10 +3306,20 @@ fn plan_lanes_claims_transfer_locked(
     let from_record = find_peer_for_selector(&peers_state.peers, from_peer);
     let to_record = find_peer_for_selector(&peers_state.peers, to_peer);
 
-    let from_idx = state
-        .lanes
-        .iter()
-        .position(|l| lane_matches_peer(l, from_peer, from_record));
+    // A lane can match by its session alone, and an id that is no UUID may be a session of another
+    // provider too: a lane under the id of such a peer is that peer's.
+    let is_anothers = |lane: &AgentLaneClaim, record: Option<&PeerRecord>| {
+        record.is_some_and(|own| {
+            peers_state.peers.iter().any(|p| {
+                p.peer_id == lane.agent_id
+                    && p.peer_id != own.peer_id
+                    && !own
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|sid| is_session_of(p, &own.provider, sid))
+            })
+        })
+    };
 
     let mut from_holders = vec![from_peer.to_string(), format!("lane:{from_peer}")];
     if let Some(sid) = uuid_suffix_if_canonical(from_peer) {
@@ -3330,8 +3344,12 @@ fn plan_lanes_claims_transfer_locked(
         .map(|r| r.worktree_path.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let from_lane_remaining = if let Some(idx) = from_idx {
-        let mut lane = state.lanes[idx].clone();
+    // A renamed peer can have a lane under each of its ids, and any of them may hold the items.
+    let mut remaining: Vec<AgentLaneClaim> = Vec::new();
+    state.lanes.retain_mut(|lane| {
+        if !lane_matches_peer(lane, from_peer, from_record) || is_anothers(lane, from_record) {
+            return true;
+        }
         from_holders.push(lane.agent_id.clone());
         from_holders.push(format!("lane:{}", lane.agent_id));
         if let Some(ref sid) = lane.session_id {
@@ -3356,24 +3374,26 @@ fn plan_lanes_claims_transfer_locked(
         lane.handed_over_symbols
             .retain(|s| !sym_set.contains(s.as_str()));
         lane.updated_at_ms = now;
-        if lane.claimed_files.is_empty()
+        let keeps = !(lane.claimed_files.is_empty()
             && lane.claimed_symbols.is_empty()
-            && lane.sparse_cone.is_empty()
-        {
-            state.lanes.remove(idx);
-            None
-        } else {
-            state.lanes[idx] = lane.clone();
-            Some(lane)
+            && lane.sparse_cone.is_empty());
+        if keeps {
+            remaining.push(lane.clone());
         }
-    } else {
-        None
-    };
+        keeps
+    });
+    // The answer has room for one: the lane under the id the peer has now, when that is left.
+    let from_id = from_record.map_or(from_peer, |r| r.peer_id.as_str());
+    let from_lane_remaining = remaining
+        .iter()
+        .find(|l| l.agent_id == from_id)
+        .or_else(|| remaining.first())
+        .cloned();
 
     let to_idx = state
         .lanes
         .iter()
-        .position(|l| lane_matches_peer(l, to_peer, to_record));
+        .position(|l| lane_matches_peer(l, to_peer, to_record) && !is_anothers(l, to_record));
     let existing_to_wt = to_idx
         .and_then(|i| state.lanes[i].worktree_path.clone())
         .filter(|s| !s.trim().is_empty());
@@ -4348,12 +4368,7 @@ fn append_bus_message_in_lock(
         }
     }
     if let Some(tk) = prepared.t_key.as_ref() {
-        let thread = ThreadHops::of(
-            state
-                .messages
-                .iter()
-                .filter(|m| m.thread_key.as_deref() == Some(tk.as_str())),
-        );
+        let thread = ThreadHops::of(state.messages.iter().filter(|m| thread_of(m) == *tk));
         if prepared.derive_hops {
             hop_floor = hop_floor.max(thread.highest.saturating_add(1));
             ceiling = ceiling.min(thread.ceiling.unwrap_or(ceiling));
@@ -5003,6 +5018,22 @@ pub fn get_message_by_id(
     })
 }
 
+/// Whether one of the rows `seqs` is about `job`, or that cannot be told: a row the bus no longer
+/// holds may have been.
+pub(crate) fn may_be_about_job(repo_path: &str, seqs: &[u64], job: &str) -> bool {
+    let read = || -> Result<bool, CommandError> {
+        let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+        with_bus_lock(&lanes_dir, false, || {
+            let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
+            Ok(seqs.iter().any(|seq| {
+                let row = state.messages.iter().find(|m| m.seq == *seq);
+                row.is_none_or(|m| m.job_id.as_deref() == Some(job))
+            }))
+        })
+    };
+    read().unwrap_or(true)
+}
+
 /// Expands `raw_aliases` across `peer_id`, `provider_session_id`, the ids a renamed peer had
 /// before, and `<provider>:<session>` forms using `peers.json` when available.
 fn expand_peer_aliases(raw_aliases: &[String], peers: &[PeerRecord]) -> BTreeSet<String> {
@@ -5260,6 +5291,11 @@ pub fn record_delivery_receipt(
         {
             existing.delivery_outcome = outcome;
             existing.mailbox_deposited = receipt.mailbox_deposited;
+            for session in receipt.mailbox_sessions {
+                if !existing.mailbox_sessions.contains(&session) {
+                    existing.mailbox_sessions.push(session);
+                }
+            }
             existing.delivered_at_ms = receipt
                 .delivered_at_ms
                 .or(existing.delivered_at_ms)
@@ -5278,6 +5314,7 @@ pub fn record_delivery_receipt(
                 recipient_peer: recipient,
                 delivery_outcome: outcome,
                 mailbox_deposited: receipt.mailbox_deposited,
+                mailbox_sessions: receipt.mailbox_sessions,
                 delivered_at_ms: receipt.delivered_at_ms.or(Some(now)),
                 read_at_ms: receipt.read_at_ms,
                 read_by: receipt.read_by,
@@ -5461,6 +5498,24 @@ pub(crate) fn canonical_surface(raw: &str) -> String {
 
 pub(crate) fn providers_match(record_provider: &str, query_provider: &str) -> bool {
     canonical_provider(record_provider) == canonical_provider(query_provider)
+}
+
+/// Whether `p` is bound to session `sid` of `provider`. See [`is_same_session`].
+fn is_session_of(p: &PeerRecord, provider: &str, sid: &str) -> bool {
+    is_same_session(&p.provider, p.provider_session_id.as_deref(), provider, sid)
+}
+
+/// Whether the session a record holds is session `sid` of `provider`. A UUID is one session
+/// whichever provider is said to run it; another kind of id is only unique under its provider.
+pub(crate) fn is_same_session(
+    record_provider: &str,
+    record_sid: Option<&str>,
+    provider: &str,
+    sid: &str,
+) -> bool {
+    record_sid.is_some_and(|held| held.eq_ignore_ascii_case(sid))
+        && (crate::workbench::terminal_command::is_canonical_uuid(sid)
+            || providers_match(record_provider, provider))
 }
 
 /// Probes whether an Antigravity `<home>/presence/<conversationId>.lock` file is
@@ -6117,14 +6172,22 @@ fn upsert_peer_checked(
                         .is_some_and(|role| names_session(role, &provider, sid))
             })
         };
+        let has_session = |p: &PeerRecord, sid: &Option<String>| {
+            sid.as_deref()
+                .is_some_and(|sid| is_session_of(p, &provider, sid))
+        };
+        // What dead peers lose to these ids. It is part of this write: a record left with the id
+        // would still be found first by it.
+        let mut host_drops: BTreeSet<usize> = BTreeSet::new();
+        let mut host_unnamed: BTreeSet<usize> = BTreeSet::new();
         // Exact ids are resolved first, so a new one a caller names may not spell a name another
         // peer already answers to: it would take that peer's mail. Two peers may give one pane or
         // run, since several agents can run in it. A writer nobody answers has these ids from the
         // host and always keeps them. Otherwise an agent could part a session from its identity by
         // taking that session's id as its own role.
-        let host_id = |field: &'static str,
-                       asked: &Option<String>,
-                       held: &dyn Fn(&PeerRecord) -> Option<&String>|
+        let mut host_id = |field: &'static str,
+                           asked: &Option<String>,
+                           held: &dyn Fn(&PeerRecord) -> Option<&String>|
          -> Result<Option<String>, PeerWriteError> {
             let Some(id) = asked else { return Ok(None) };
             if update.names == NamePolicy::Drop {
@@ -6134,7 +6197,7 @@ fn upsert_peer_checked(
             // pane is not one of them, and its names stay its own.
             let own = |p: &PeerRecord| {
                 asked_id.as_deref() == Some(p.peer_id.as_str())
-                    || (asked_sid.is_some() && p.provider_session_id == asked_sid)
+                    || has_session(p, &asked_sid)
                     || (asked_term.is_some()
                         && asked_sid.is_none()
                         && p.terminal_session_id == asked_term
@@ -6158,7 +6221,10 @@ fn upsert_peer_checked(
                 drops: BTreeSet::new(),
                 unnamed: BTreeSet::new(),
             };
-            guard.admit(field, id, NameUse::Id, 128)
+            let admitted = guard.admit(field, id, NameUse::Id, 128)?;
+            host_drops.extend(guard.drops);
+            host_unnamed.extend(guard.unnamed);
+            Ok(admitted)
         };
         let provider_sid = host_id("provider_session_id", &asked_sid, &|p| {
             p.provider_session_id.as_ref()
@@ -6169,7 +6235,7 @@ fn upsert_peer_checked(
         let run_id = host_id("run_id", &asked_run, &|p| p.run_id.as_ref())?;
 
         let by_binding = |p: &PeerRecord| {
-            (provider_sid.is_some() && p.provider_session_id == provider_sid)
+            has_session(p, &provider_sid)
                 || (term_sid.is_some()
                     && provider_sid.is_none()
                     && p.terminal_session_id == term_sid
@@ -6185,8 +6251,8 @@ fn upsert_peer_checked(
                 .collect(),
             policy: update.names,
             is_dead: gave_up,
-            drops: BTreeSet::new(),
-            unnamed: BTreeSet::new(),
+            drops: host_drops,
+            unnamed: host_unnamed,
         };
         let chosen_id = match asked_id.as_deref() {
             None => None,
@@ -6410,11 +6476,7 @@ fn upsert_peer_checked(
         let twins: Vec<usize> = matched
             .iter()
             .copied()
-            .filter(|&i| {
-                Some(i) != target
-                    && next.provider_session_id.is_some()
-                    && peers[i].provider_session_id == next.provider_session_id
-            })
+            .filter(|&i| Some(i) != target && has_session(&peers[i], &next.provider_session_id))
             .collect();
         next.former_ids = merged_former_ids(&next, twins.iter().map(|&i| &peers[i]).chain(prev));
         guard.drops.extend(twins);
@@ -6703,11 +6765,13 @@ pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandErro
 /// [`DELIVERY_NOTICE_KIND`] from [`DELIVERY_NOTICE_SENDER`] to `to_agent`. Both names are reserved,
 /// so this is the only way such a row gets on the bus. It carries no hop of its own and is
 /// skipped when a thread's hop is derived (it uses none of the thread's budget and cannot reset
-/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored.
+/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored. `job_id` is
+/// the job of the message it is about, so a sender that reads its inbox by job finds it.
 pub fn post_delivery_notice(
     repo_path: &str,
     to_agent: &str,
     thread_key: Option<&str>,
+    job_id: Option<&str>,
     body: &str,
     msg_id: &str,
 ) -> Result<AgentBusMessage, CommandError> {
@@ -6726,7 +6790,10 @@ pub fn post_delivery_notice(
         DEFAULT_MAX_HOPS,
         false,
         true,
-        MessageLabels::default(),
+        MessageLabels {
+            job_id: job_id.map(str::to_string),
+            ..MessageLabels::default()
+        },
         None,
     )
 }
@@ -17969,6 +18036,7 @@ mod tests {
                 recipient_peer: to_peer.clone(),
                 delivery_outcome: "queued_for_hook_boundary".into(),
                 mailbox_deposited: true,
+                mailbox_sessions: Vec::new(),
                 delivered_at_ms: Some(1_000),
                 read_at_ms: None,
                 read_by: None,

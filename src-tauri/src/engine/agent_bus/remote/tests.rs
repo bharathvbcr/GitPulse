@@ -766,6 +766,102 @@ fn nothing_private_to_this_machine_is_in_a_packet() {
     assert!(!text.contains("example.test"), "{text}");
 }
 
+#[test]
+fn a_bearer_token_with_no_header_name_is_masked_in_a_packet() {
+    let (desk, _laptop) = acquainted();
+    let token = ["opaque7token", "8value9x2k4"].concat();
+    desk.send(
+        "bob@laptop",
+        "note",
+        &format!("call it with Bearer {token} and see {}/a.rs", desk.repo()),
+        None,
+    );
+    let text = String::from_utf8(desk.packet("laptop")).expect("UTF-8");
+    assert!(!text.contains(&token), "{text}");
+    let packet: Value = serde_json::from_str(&text).expect("JSON");
+    let body = packet["messages"][0]["body"].as_str().expect("body");
+    assert!(body.starts_with("call it with Bearer "), "{body}");
+    assert!(body.ends_with(" and see ./a.rs"), "{body}");
+}
+
+#[test]
+fn a_message_id_that_looks_like_a_credential_is_not_queued() {
+    let (desk, _laptop) = acquainted();
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let target = resolve_remote_target(desk.repo(), "bob@laptop")
+        .expect("resolves")
+        .expect("a remote address");
+    let row = post_labelled_message(
+        desk.repo(),
+        MessageOrigin::Agent,
+        &desk.agent,
+        Some(&target.peer_id),
+        Some("plan"),
+        "note",
+        "hello",
+        None,
+        Some(&secret),
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+        MessageLabels::default(),
+    )
+    .expect("posts here");
+    let why = queue_for_export(desk.repo(), &target, &row, None)
+        .expect_err("not queued")
+        .into_message();
+    assert!(why.starts_with("msg_id_credential:"));
+    assert!(!why.contains(&secret), "the reason does not repeat it");
+    assert!(outbox_states(desk.repo()).expect("outbox").is_empty());
+
+    // One that an earlier build let go still says what became of it.
+    desk.send("bob@laptop", "note", "hello", None);
+    let mut outbox = desk.state(OUTBOX_FILE);
+    outbox["entries"][0]["message"]["msg_id"] = json!(secret);
+    desk.put(OUTBOX_FILE, &outbox);
+    assert!(queue_for_export(desk.repo(), &target, &row, None).is_err());
+    outbox["entries"][0]["stage"] = json!("read");
+    desk.put(OUTBOX_FILE, &outbox);
+    let held = queue_for_export(desk.repo(), &target, &row, None).expect("known");
+    assert_eq!(held.delivery_outcome, "read_by_remote");
+}
+
+/// Ids an earlier build stored: a message's, the one it answers and one to give a receipt for.
+#[test]
+fn a_stored_id_that_looks_like_a_credential_stays_here_and_the_rest_of_the_packet_goes() {
+    let (desk, laptop) = acquainted();
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    desk.send("bob@laptop", "note", "kept back", None);
+    let sent = desk.send("bob@laptop", "note", "goes over", None);
+    let mut outbox = desk.state(OUTBOX_FILE);
+    outbox["entries"][0]["message"]["msg_id"] = json!(secret);
+    outbox["entries"][1]["message"]["in_reply_to"] =
+        json!({ "host_id": desk.id(), "msg_id": secret });
+    desk.put(OUTBOX_FILE, &outbox);
+    let now = now_epoch_ms();
+    let taken = |msg_id: &str, local_id: &str| {
+        json!({
+            "host_id": laptop.id(), "msg_id": msg_id, "local_id": local_id,
+            "stage": "done", "from_peer": "claude:a", "kind": "note",
+            "created_at_ms": now, "changed_at_ms": now,
+        })
+    };
+    let entries = [taken(&secret, "rmt-a"), taken("m1", "rmt-b")];
+    desk.put(LEDGER_FILE, &json!({ "version": 1, "entries": entries }));
+
+    let export = export_packet(desk.repo(), "laptop").expect("the rest goes");
+    let text = String::from_utf8(export.bytes.clone()).expect("UTF-8");
+    assert!(!text.contains(&secret), "{text}");
+    let packet: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!((export.report.messages, export.report.receipts), (1, 1));
+    assert_eq!(packet["messages"][0]["msg_id"], json!(sent));
+    assert!(packet["messages"][0].get("in_reply_to").is_none());
+    assert_eq!(packet["receipts"][0]["msg_id"], "m1");
+    let note = export.report.note.expect("the person is told");
+    assert!(note.starts_with("1 message(s)"), "{note}");
+    assert_eq!(laptop.import(&export.bytes).messages[0].outcome, "mailbox");
+}
+
 #[cfg(unix)]
 #[test]
 fn the_files_are_private_and_a_link_in_place_of_one_is_refused() {

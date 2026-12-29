@@ -2206,6 +2206,7 @@ fn an_unread_peer_message_that_expires_leaves_one_record_for_its_sender_and_a_hu
             repo_root: "/tmp/repo".into(),
             hop: 2,
             max_hops: 6,
+            job_id: None,
         }]
     );
     // Re-reading does not consume the record; settling it does.

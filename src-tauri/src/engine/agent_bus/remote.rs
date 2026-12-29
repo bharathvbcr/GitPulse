@@ -1000,7 +1000,8 @@ impl Cleaner {
     }
 
     fn text(&self, raw: &str) -> String {
-        let mut out = crate::ledger::redact::text(raw);
+        // The full one: a bare `Bearer <token>` shows only in the whole line.
+        let mut out = crate::ledger::redact::full_text(raw);
         for (path, shown) in &self.paths {
             out = replace_path(&out, path, shown);
         }
@@ -1046,6 +1047,12 @@ impl Cleaner {
             str::to_string,
         )
     }
+}
+
+/// Whether a message id reads as a credential. An id is matched on both hosts, so it cannot be
+/// masked like text: one of these is never put in a packet.
+fn credential_shaped(id: &str) -> bool {
+    crate::ledger::redact::full_text(id) != id
 }
 
 /// Whether an absolute path found after `before` is only the end of a longer relative one, as in
@@ -1496,7 +1503,17 @@ pub fn queue_for_export(
                     "this msg_id already carried a message to another agent of that host; send this one with a new msg_id",
                 ));
             }
-            return Ok(held.into());
+            // An earlier build took such ids. One that has gone says what became of it; one that
+            // still waits never goes, so it is refused below.
+            if !(matches!(held.stage, OutboxStage::Queued) && credential_shaped(&msg_id)) {
+                return Ok(held.into());
+            }
+        }
+        if credential_shaped(&msg_id) {
+            return Err(refusal(
+                "msg_id_credential",
+                "this msg_id looks like a credential, and an id goes to the other host as it is; send this message with a new msg_id",
+            ));
         }
         state.trim(now);
         if state.entries.iter().filter(|e| e.stage.waiting()).count() >= MAX_OUTBOX_WAITING {
@@ -1677,11 +1694,14 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
 
         let mut outbox: OutboxState = read_state(&lanes_dir, OUTBOX_FILE)?;
         outbox.trim(now);
-        let mut waiting: Vec<&OutboxEntry> = outbox
+        // An earlier build queued a message whatever its id. One whose id looks like a credential
+        // stays here, and the rest go.
+        let (kept_back, mut waiting): (Vec<&OutboxEntry>, Vec<&OutboxEntry>) = outbox
             .entries
             .iter()
             .filter(|e| e.stage.waiting() && Some(&e.host_id) == to_host_id.as_ref())
-            .collect();
+            .partition(|e| credential_shaped(&e.message.msg_id));
+        let kept_back = kept_back.len();
         // One that has gone out often waits behind one that never has.
         waiting.sort_by_key(|e| (e.export_count, e.message.created_at_ms));
         let messages: Vec<PacketMessage> = waiting
@@ -1717,6 +1737,8 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
             .entries
             .iter()
             .filter(|e| Some(&e.host_id) == to_host_id.as_ref())
+            // The sender goes without this receipt; the others still get theirs.
+            .filter(|e| !credential_shaped(&e.msg_id))
             .filter_map(|e| e.receipt_state().map(|state| (e, state)))
             .collect();
         // News first, the newest leading. The rest repeats what a lost packet may have said, the
@@ -1768,7 +1790,11 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
         while bytes.len() > MAX_PACKET_BYTES && packet.messages.pop().is_some() {
             bytes = encode(&packet)?;
         }
-        let note = if known.is_none() && packet.messages.is_empty() {
+        let note = if kept_back > 0 {
+            Some(format!(
+                "{kept_back} message(s) for that host are not sent, because their msg_id looks like a credential; send them again with a new msg_id"
+            ))
+        } else if known.is_none() && packet.messages.is_empty() {
             Some(
                 "no packet from that host has been imported here, so this one only introduces this host's agents"
                     .to_string(),
@@ -1859,7 +1885,11 @@ fn wire_message(cleaner: &Cleaner, message: &PacketMessage) -> PacketMessage {
         thread_key: cleaner.option(message.thread_key.as_ref()),
         hop: message.hop,
         job_id: cleaner.option(message.job_id.as_ref()),
-        in_reply_to: message.in_reply_to.clone(),
+        // The message is worth more than the note of what it answers.
+        in_reply_to: message
+            .in_reply_to
+            .clone()
+            .filter(|parent| !credential_shaped(&parent.msg_id)),
         change_brief: message
             .change_brief
             .as_ref()

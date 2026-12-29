@@ -2816,6 +2816,45 @@ fn an_expiry_notice_is_posted_once_however_often_the_inbox_is_read() {
     assert_eq!(notices.len(), 1, "{notices:?}");
 }
 
+/// A sender that reads its inbox by job is told on that job, on the bus and in its mailbox.
+#[test]
+fn an_expiry_notice_is_about_the_job_of_its_message() {
+    let (_dir, repo) = trusted_git_repo();
+    let sender_sid = "cccccccc-cccc-4ccc-8ccd-0000000000a1";
+    let target_sid = "cccccccc-cccc-4ccc-8ccd-0000000000a2";
+    register_inbox_peer(&repo, sender_sid, "jobbed-sender");
+    register_inbox_peer(&repo, target_sid, "jobbed-target");
+    let sender = format!("claude:{sender_sid}");
+    send_json(
+        &repo,
+        json!({ "from_peer": sender, "to_peer": "jobbed-target", "body": "please review",
+                "job_id": "build", "msg_id": "jobbed-msg" }),
+    )
+    .expect("send");
+    expire_pending(target_sid);
+    let inbox = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": sender, "job_id": "build", "ack": false }),
+    )
+    .expect("inbox");
+    let rows = inbox["messages"].as_array().expect("messages");
+    assert_eq!(rows.len(), 1, "{inbox}");
+    assert_eq!(rows[0]["kind"], "delivery_expired", "{inbox}");
+    assert_eq!(rows[0]["job_id"], "build", "{inbox}");
+    assert!(rows[0]["from_role"].is_null(), "{inbox}");
+
+    let kept = Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sender_sid, 16, SystemTime::now())
+        .expect("the sender's mailbox");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(matches!(
+        &kept[0].provenance,
+        crate::agent_mailbox::EnvelopeProvenance::PeerAgent { labels, .. }
+            if labels.job_id.as_deref() == Some("build")
+    ));
+}
+
 #[test]
 fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop() {
     let (_dir, repo) = trusted_git_repo();
@@ -2825,6 +2864,7 @@ fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop()
             &repo,
             &sender,
             Some("idem-thread"),
+            None,
             "notice body",
             "exp-idem-msg",
         )
@@ -3195,6 +3235,7 @@ fn a_delivery_notice_can_neither_reset_nor_lower_the_hop_climb_of_its_thread() {
         &repo,
         "claude:a",
         Some("climb-thread"),
+        None,
         "notice",
         "exp-climb-0",
     )
