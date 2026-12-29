@@ -197,7 +197,7 @@ rayon = "1.12"
 # Pinned to the version already resolved in Cargo.lock (the framework's own
 # `tokio` dependency), so declaring it adds no package: `rt-multi-thread` is
 # the runtime builder, `sync` the semaphore that bounds background commands.
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
 # Outbound TLS uses rustls with the `ring` provider and the OS root store (spec 004 T-26):
 # `rustls` and `rustls-native-certs` are direct so `crate::tls::client_config`
 # can pin the provider explicitly instead of relying on a process-default install.

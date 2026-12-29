@@ -435,7 +435,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2",
     "tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1",
-    "taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2",
+    "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
     "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4",
     "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
