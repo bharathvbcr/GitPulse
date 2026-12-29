@@ -238,7 +238,10 @@ flowchart TD
     asks in a system dialog. The same holds for settling conflicts by rule
     (`land_queue.auto_resolve_conflicts`, off by default): no tool or repository
     turns it on, and once it is on, `waylode_worktree_merge` follows it and names
-    the files it settled. A program that runs as the person can still write that
+    the files it settled. It counts as off while an environment variable names the
+    settings or state folder (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on
+    Linux an `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because
+    whoever starts a command chooses its environment. A program that runs as the person can still write that
     file, as it can any other. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is

@@ -6194,10 +6194,23 @@ pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLan
 }
 
 /// Whether the person turned on that conflicts are settled by rule. Never from a
-/// `tools.json` that an environment variable points at, as above, and never from a
+/// `tools.json` in a folder that an environment variable names, and never from a
 /// repository.
+///
+/// Stricter than [`personal_post_land_restack`], for which `WAYLODE_CONFIG_DIR` and
+/// `WAYLODE_HOME` still name the person's own file: whoever starts `waylode-worktree`
+/// chooses its environment, and a repository stays approved when only the settings
+/// come from elsewhere.
 pub(crate) fn personal_auto_resolve_conflicts() -> bool {
-    !is_redirected() && land_queue().auto_resolve_conflicts
+    auto_resolve_unavailable().is_none() && land_queue().auto_resolve_conflicts
+}
+
+/// Why turning on [`LandQueueSettings::auto_resolve_conflicts`] would do nothing.
+pub(crate) fn auto_resolve_unavailable() -> Option<&'static str> {
+    (is_redirected() || crate::path_layout::folders_moved_by_environment()).then_some(
+        "Conflicts are not settled by rule while an environment variable says where Waylode \
+         keeps its settings or its state. Start Waylode without it to turn this on",
+    )
 }
 
 fn is_redirected() -> bool {
@@ -7970,14 +7983,23 @@ mod tests {
                 .invalidating(invalidate_cache);
             assert!(!personal_auto_resolve_conflicts(), "{variable}");
         }
+        // The person's own file, at the place no variable has named.
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::TempDir::new().unwrap();
-        let _env = crate::test_support::env::bind_env(&serial)
-            .remove(TOOL_CONFIG_ENV)
-            .remove(LEGACY_TOOL_CONFIG_ENV)
-            .set(crate::path_layout::WAYLODE_CONFIG_DIR_ENV, dir.path())
-            .invalidating(invalidate_cache);
+        let own_folder = || {
+            crate::test_support::env::profile_vars(dir.path())
+                .into_iter()
+                .fold(
+                    crate::test_support::env::bind_env(&serial)
+                        .remove(TOOL_CONFIG_ENV)
+                        .remove(LEGACY_TOOL_CONFIG_ENV),
+                    |env, (name, value)| env.set(name, value),
+                )
+        };
+        let env = own_folder().invalidating(invalidate_cache);
         let own = config_path().unwrap();
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        assert!(own.starts_with(dir.path()), "{}", own.display());
         assert!(!personal_auto_resolve_conflicts(), "off without a file");
         for (says, counts) in [
             (on, true),
@@ -7991,6 +8013,27 @@ mod tests {
             write_raw(&own, says);
             invalidate_cache();
             assert_eq!(personal_auto_resolve_conflicts(), counts, "{says}");
+        }
+        drop(env);
+
+        // Waylode's own variables move the settings, or keep the approvals of the
+        // repositories where they are while `HOME` moves the settings.
+        use crate::path_layout::{WAYLODE_CONFIG_DIR_ENV, WAYLODE_HOME_ENV, WAYLODE_STATE_DIR_ENV};
+        for variable in [
+            WAYLODE_CONFIG_DIR_ENV,
+            WAYLODE_HOME_ENV,
+            WAYLODE_STATE_DIR_ENV,
+        ] {
+            let moved = tempfile::TempDir::new().unwrap();
+            let _env = own_folder()
+                .set(variable, moved.path())
+                .invalidating(invalidate_cache);
+            let named = config_path().unwrap();
+            fs::create_dir_all(named.parent().unwrap()).unwrap();
+            write_raw(&named, on);
+            assert!(land_queue().auto_resolve_conflicts, "{variable}");
+            assert!(!personal_auto_resolve_conflicts(), "{variable}");
+            assert!(auto_resolve_unavailable().is_some(), "{variable}");
         }
     }
 
