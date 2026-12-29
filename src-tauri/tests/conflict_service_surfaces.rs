@@ -179,6 +179,21 @@ fn mcp_resolve_conflicts_preview_stale_revision_and_apply() {
             "expected_revisions": [{ "file_path": "src.rs", "revision": rev }],
         }),
     );
+    // Manvi, where there is one, judges the tool as the agent that called it.
+    let writes = ["git", "hash-object", "-w", "--stdin"];
+    let gated = waylode_lib::harness::guard_command(&repo_str, &writes).is_err();
+    if hermetic_env::manvi_under_test().is_some() {
+        assert!(gated, "the Manvi under test lets an agent write objects");
+    }
+    if gated {
+        assert_eq!(applied["applied_count"], 0, "{applied}");
+        let why = applied["error"].as_str().unwrap();
+        assert!(why.contains("in the Waylode app"), "{why}");
+        assert!(std::fs::read_to_string(repo.join("src.rs"))
+            .unwrap()
+            .contains("<<<<<<<"));
+        return;
+    }
     assert!(!apply_err, "{applied}");
     assert_eq!(applied["ok"], true, "{applied}");
     assert_eq!(applied["applied_count"], 1, "{applied}");
@@ -447,7 +462,7 @@ fn unified_cli_conflict_and_proposals_execute_end_to_end() {
         assert_eq!(applied["ok"], false, "{applied}");
         assert_eq!(applied["applied_count"], 0, "{applied}");
         let refused = applied["error"].as_str().unwrap();
-        assert!(refused.contains("waylode_resolve_conflicts"), "{refused}");
+        assert!(refused.contains("in the Waylode app"), "{refused}");
         assert!(on_disk.contains("<<<<<<<"), "{on_disk}");
     } else {
         assert_eq!(applied["ok"], true, "{applied}");

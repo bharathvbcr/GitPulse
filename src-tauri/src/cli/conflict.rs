@@ -12,18 +12,11 @@ use serde_json::json;
 
 use crate::engine::conflict_service::{
     auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
+    CHECKOUT_ROUTE,
 };
-use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
 
 use super::resolve_repo_arg;
-
-/// Judged as an agent's own command line, which Manvi does not let write to the
-/// index past `git add`.
-const BY_COMMAND_LINE: HostRoute = HostRoute::PersonsOwn(
-    "Settle the conflicts in the Waylode app instead, or with the MCP tool \
-     waylode_resolve_conflicts.",
-);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictCommand {
@@ -205,7 +198,7 @@ pub fn execute_json(cmd: &ConflictCommand) -> Result<serde_json::Value, String> 
         },
         file.as_deref(),
         |f, op| crate::harness::guard_file(&repo_path, f, op),
-        |argv| BY_COMMAND_LINE.guard(&repo_path, argv),
+        |argv| CHECKOUT_ROUTE.guard(&repo_path, argv),
     )
     .map_err(CommandError::into_message)?
     .to_answer(&repo_path)

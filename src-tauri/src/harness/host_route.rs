@@ -86,7 +86,6 @@ pub(crate) enum McpTool {
     WorktreeMerge,
     WorktreeMergeBatch,
     LandProposals,
-    ResolveConflicts,
     CheckpointRestore,
     AgentHandoff,
 }
@@ -150,11 +149,6 @@ const TOOLS: &[(McpTool, &str, &[&str])] = &[
             "worktree add *",
             "worktree remove --force",
         ],
-    ),
-    (
-        McpTool::ResolveConflicts,
-        "waylode_resolve_conflicts",
-        &["hash-object -w", "update-index -z --index-info"],
     ),
     (
         McpTool::CheckpointRestore,

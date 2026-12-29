@@ -5074,6 +5074,7 @@ use McpFamily::{Awake, Browser, Delegation, Devmap, Insights, Tasks, Terminal, W
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_resolve_conflicts", &[Worktrees]),
     ("waylode_checkpoint_restore", &[Worktrees]),
     ("waylode_turn_checkpoints", &[Worktrees]),
     ("waylode_stack_restack", &[Worktrees]),
@@ -8863,6 +8864,7 @@ mod tests {
             "waylode_stack_restack",
             "waylode_claim_transfer",
             "waylode_land_proposals",
+            "waylode_resolve_conflicts",
             "waylode_worktree_merge",
         ] {
             assert_eq!(refused(tool, &mcp), Some("worktrees"), "{tool}");
