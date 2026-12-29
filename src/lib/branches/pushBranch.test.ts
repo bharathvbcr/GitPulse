@@ -20,7 +20,7 @@ function host(unconfirmed: boolean, confirmed: boolean) {
   invoke.mockImplementation(async (command: string, args: { unconfirmed: boolean }) => {
     expect(command).toBe("cmd_push_destination");
     if (args.unconfirmed ? unconfirmed : confirmed) return to;
-    throw new Error("refused");
+    throw new Error("`feat` would go to origin, but the checked-out branch `main` pushes to fork.");
   });
 }
 
@@ -47,6 +47,8 @@ describe("pushNamedBranch", () => {
     const running = pushNamedBranch("feat", target);
     await vi.waitFor(() => expect(get(promptState)).not.toBeNull());
     expect(get(promptState)!.options.message).toContain("to origin (https://example.test/me/app.git)");
+    // The other remote too, as the host names it.
+    expect(get(promptState)!.options.message).toContain("`main` pushes to fork.");
     expect(push).not.toHaveBeenCalled();
     completePrompt(true);
     await running;
