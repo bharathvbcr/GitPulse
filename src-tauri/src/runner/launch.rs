@@ -137,6 +137,30 @@ pub const SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
 /// one whose version is not known, is refused.
 pub const MIN_SCRUB_CLAUDE: (u32, u32, u32) = (2, 1, 251);
 
+/// Refuses to hand the Mac's sign-in to a host whose Claude Code is older than
+/// [`MIN_SCRUB_CLAUDE`] or of unknown version.
+pub fn require_scrub(tools: &Tools) -> Result<(), RunnerRefusal> {
+    match tools.claude_at_least(MIN_SCRUB_CLAUDE) {
+        Some(true) => Ok(()),
+        known => {
+            let (a, b, c) = MIN_SCRUB_CLAUDE;
+            let found = match (&tools.claude_version, known) {
+                (Some(version), Some(false)) => format!("it reports {version}"),
+                _ => "its version is not known".to_string(),
+            };
+            Err(refusal(
+                Code::RunnerNotReady,
+                format!(
+                    "The Mac's sign-in needs Claude Code {a}.{b}.{c} or newer on the host: \
+                     that is the first version that can keep the token out of the commands \
+                     the agent runs, and {found}. Update Claude Code there and run the \
+                     runner check again, or turn the Mac's sign-in off for this host."
+                ),
+            ))
+        }
+    }
+}
+
 /// Exported by every `start.sh` just before the agent starts, so a command run
 /// from the agent can tell it runs under one. A dedicated name: the hooks read
 /// `AGENT_KIND_ENV` to choose behaviour, and [`STRIPPED_ENV`] removes it on
@@ -213,25 +237,7 @@ pub fn start_script(
                 "Only Claude takes the Mac's sign-in.",
             ));
         }
-        match tools.claude_at_least(MIN_SCRUB_CLAUDE) {
-            Some(true) => {}
-            known => {
-                let (a, b, c) = MIN_SCRUB_CLAUDE;
-                let found = match (&tools.claude_version, known) {
-                    (Some(version), Some(false)) => format!("it reports {version}"),
-                    _ => "its version is not known".to_string(),
-                };
-                return Err(refusal(
-                    Code::RunnerNotReady,
-                    format!(
-                        "The Mac's sign-in needs Claude Code {a}.{b}.{c} or newer on the host: \
-                         that is the first version that can keep the token out of the commands \
-                         the agent runs, and {found}. Update Claude Code there and run the \
-                         runner check again, or turn the Mac's sign-in off for this host."
-                    ),
-                ));
-            }
-        }
+        require_scrub(tools)?;
         // The token arrives once, on a named pipe Waylode made in this folder
         // and writes over ssh: `read` and `export` are the shell's own, so the
         // value is in no command line, no regular file and no tmux setting. The pipe is

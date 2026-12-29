@@ -39,6 +39,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   are split into steps, with a search and **Next error**.
 - **Check annotations in the pull request diff.** They mark the line they name in
   **Files**, and following one from a check opens the diff at that line.
+- **More on SSH hosts in Manvi.** A chat thread can run on a saved runner, with its pinned
+  host key and, where you approved it, your Mac's Claude sign-in. Two settings under
+  **Settings → Agents**, both off by default, let Codex and custom agents run on SSH hosts,
+  and let chats list and preview the files there. See [Manvi](docs/MANVI_CHAT.md#ssh).
 - **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
   Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
   accessible terminal tree on while VoiceOver runs. Plain shells then also get a

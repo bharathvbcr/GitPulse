@@ -179,6 +179,10 @@ export interface ToolConfigView {
     mavi_conversation_index?: boolean;
     /** Whether Mavi offers threads that Manvi runs; absent is off. */
     mavi_manvi_threads?: boolean;
+    /** Whether Codex and custom agents may run on ssh hosts; absent is off. */
+    mavi_remote_agents?: boolean;
+    /** Whether chats may list and show files of an ssh host's folder; absent is off. */
+    mavi_remote_files?: boolean;
     /** Whether a commit in an agent terminal gets a local session note; absent is off. */
     agent_git_wrapper?: boolean;
     /** Whether Mavi may reconnect MCP servers and reload plugins; absent is off. */

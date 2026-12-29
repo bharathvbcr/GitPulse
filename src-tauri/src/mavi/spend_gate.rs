@@ -65,6 +65,7 @@ mod tests {
         MaviTarget::Ssh {
             host: "box".into(),
             dir: "/srv/app".into(),
+            runner_id: None,
         }
     }
 

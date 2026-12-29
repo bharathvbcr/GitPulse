@@ -9,6 +9,7 @@ import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
 import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
 import MaviTimeline from "./MaviTimeline.svelte";
+import { runsOverSsh } from "../../mavi/providers";
 import { emptyThread } from "../../mavi/reduce";
 import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../../stores/composerDraftStore";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
@@ -345,11 +346,12 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toMatch(/catch \(e\) \{\n\s+refusedByPressure[^\n]*\n\s+error = e instanceof Error/);
   });
 
-  it("holds the others to what the host accepts: local, text only, and no Manvi mode for ACP", () => {
-    expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
+  it("holds the others to what the host accepts: where it runs them, text only, and no Manvi mode for ACP", () => {
+    expect((["claude", "codex", "acp", "manvi", "agy"] as const).filter(runsOverSsh)).toEqual(["claude", "codex", "acp"]);
+    expect(newThreadSource).toContain("let supportsSsh = $derived(runsOverSsh(agent));");
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
     expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
-    expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
+    expect(newThreadSource).toContain('if (!runsOverSsh(nextAgent)) where = "local";');
     expect(newThreadSource).toContain("disabled={!supportsSsh}");
     expect(newThreadSource).toContain("disabled={!supportsAttachments}");
     expect(newThreadSource).toContain("(supportsAttachments || attachments.length === 0) &&");

@@ -19,7 +19,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 
 /// Answers a Codex app-server's handshake; each turn runs `on_turn`, a line of
 /// shell. The ids are the ones the client counts up.
-fn codex_script(on_turn: &str, on_thread: &str) -> String {
+pub(super) fn codex_script(on_turn: &str, on_thread: &str) -> String {
     format!(
         r#"#!/bin/sh
 env > "$(dirname "$0")/env"
@@ -46,7 +46,7 @@ done
     )
 }
 
-fn acp_script(on_prompt: &str, on_session: &str) -> String {
+pub(super) fn acp_script(on_prompt: &str, on_session: &str) -> String {
     format!(
         r#"#!/bin/sh
 env > "$(dirname "$0")/env"

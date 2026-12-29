@@ -36,12 +36,14 @@
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
   import MaviMcpDrawer from "./MaviMcpDrawer.svelte";
+  import MaviRemoteFilePreview from "./MaviRemoteFilePreview.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviContinueDialog from "./MaviContinueDialog.svelte";
   import { canRestartAgent, openShellHere, restartAgent } from "../../mavi/handoff";
   import { canResumeConversation } from "../../mavi/providers";
+  import type { RemoteFileTarget } from "../../mavi/composerTriggers";
   import { backendOf } from "../../mavi/threads";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
 
@@ -287,6 +289,18 @@
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let running = $derived(!!summary && summary.phase !== "ended");
+  let remoteTarget = $derived<RemoteFileTarget | null>(
+    record?.target.kind === "ssh"
+      ? { host: record.target.host, dir: record.target.dir, runnerId: record.target.runner_id ?? null }
+      : null,
+  );
+  /** The file of the thread's ssh host shown beside it. */
+  let previewPath = $state<string | null>(null);
+  $effect(() => {
+    // It belongs to the thread it was opened from.
+    void record?.key;
+    previewPath = null;
+  });
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let endRecord = $derived(endDialogTarget ? maviStore.record(endDialogTarget.key) : undefined);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
@@ -547,6 +561,7 @@
         <MaviChanges
           {thread}
           {root}
+          onPreviewRemote={remoteTarget ? (path) => (previewPath = path) : undefined}
           threadKey={record.key}
           sessionId={record.sessionId}
           bind:focus={focusPath}
@@ -558,6 +573,14 @@
   {/if}
 
 
+  {#if remoteTarget && previewPath !== null}
+    <MaviRemoteFilePreview
+      target={remoteTarget}
+      path={previewPath}
+      sessionId={record?.sessionId ?? null}
+      onclose={() => (previewPath = null)}
+    />
+  {/if}
   <MaviEndSessionDialog
     bind:open={endDialogOpen}
     title={endDialogTarget?.title ?? ""}

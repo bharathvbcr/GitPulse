@@ -59,6 +59,8 @@ export interface ThreadRecord {
   readonly backend?: MaviBackend;
   /** The custom launcher profile an ACP thread runs; sent again on every start. */
   readonly launcherId?: string | null;
+  /** The Mac sign-in account picked for an ssh thread; sent again on every start. */
+  readonly signinAccount?: string;
   /** The thread that delegated this one, and the host's id for that delegation. */
   readonly parentKey?: string | null;
   readonly delegationId?: string | null;
@@ -122,7 +124,13 @@ function isTarget(value: unknown): value is MaviTarget {
   if (!value || typeof value !== "object") return false;
   const t = value as Record<string, unknown>;
   if (t.kind === "local") return typeof t.root === "string" && t.root.length > 0;
-  if (t.kind === "ssh") return typeof t.host === "string" && typeof t.dir === "string";
+  if (t.kind === "ssh") {
+    return (
+      typeof t.host === "string" &&
+      typeof t.dir === "string" &&
+      (t.runner_id === undefined || t.runner_id === null || typeof t.runner_id === "string")
+    );
+  }
   return false;
 }
 
@@ -160,6 +168,9 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
         ...provider,
+        ...(r.target.kind === "ssh" && typeof r.signinAccount === "string" && r.signinAccount
+          ? { signinAccount: r.signinAccount.slice(0, 64) }
+          : {}),
         ...parseLinks(r),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;

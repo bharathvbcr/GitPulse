@@ -761,6 +761,19 @@ export function formatAgentCatalogError(catalogs: {
   return `${CATALOG_AGENT_LABELS[first.launcher]}: ${first.message} · ${CATALOG_AGENT_LABELS[second.launcher]}: ${second.message}`;
 }
 
+export interface RemoteFileTarget {
+  readonly host: string;
+  readonly dir: string;
+  readonly runnerId?: string | null;
+}
+
+/** Stable cache key for a remote SSH repository file list. */
+export function remoteFileTargetKey(target: RemoteFileTarget | null | undefined): string | null {
+  if (!target?.host.trim() || !target.dir.trim()) return null;
+  const rid = target.runnerId?.trim() ?? "";
+  return `ssh:${rid}:${target.host.trim()}:${target.dir.trim()}`;
+}
+
 export interface RepoFileTriggerState {
   readonly files: readonly string[];
   readonly loading: boolean;

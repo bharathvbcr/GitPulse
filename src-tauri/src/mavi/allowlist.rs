@@ -843,6 +843,7 @@ mod tests {
         let remote = MaviTarget::Ssh {
             host: "box".into(),
             dir: "/repo".into(),
+            runner_id: None,
         };
         let line = line("Bash", json!({"command": "cargo test"}));
         assert!(derive_candidate_rule(&line, &remote, false).is_none());

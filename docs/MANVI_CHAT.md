@@ -4,7 +4,7 @@ Manvi is Waylode's chat-first surface for coding agents. Elsewhere in Waylode an
 agent is a terminal; Manvi runs Claude Code, Codex or a custom ACP agent in its
 structured mode and renders what the agent does as a timeline, with permission
 requests answered in place and a live view of what each turn changed. It runs on
-this computer or, for Claude Code, on another machine over SSH. An agent can also
+this computer or on another machine over SSH. An agent can also
 hand work to other agents, each in a worktree of its own.
 
 Two things carry the name. **Manvi** in the header is this view, also called Manvi
@@ -23,7 +23,8 @@ Open **Manvi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   terminals, least authority first; **Ask first** is the default), and the
   first message. The agent pill chooses who runs the thread: Claude Code,
   **Codex** (`codex app-server`), or a custom launcher set to ACP in
-  Settings. A Codex or ACP thread runs only in a local worktree and takes
+  Settings. A Codex or ACP thread runs on an SSH host only once you
+  [turn that on](#ssh), and takes
   text only (no attachments), and its mode is fixed when it starts. An ACP
   launcher is not held to a Manvi mode: it asks through its own permission
   requests, and resuming it starts a new agent rather than continuing the
@@ -94,7 +95,7 @@ Pick the agent in the new-thread form's **Agent and model** menu.
 | | Claude Code | Codex | Custom ACP agent |
 | --- | --- | --- | --- |
 | How it runs | `claude -p` with stream-json | `codex app-server` | the command of a custom launcher in ACP mode (**Settings → Agents**) |
-| Where | this computer or an SSH host | this computer | this computer |
+| Where | this computer or an SSH host | this computer, or an SSH host once turned on | this computer, or an SSH host once turned on |
 | Model | from Claude Code's list | from Codex's list | set by the launcher |
 | Change the permission mode while it runs | yes | no | no |
 | Attach files and images | yes | no, name a file with `@` | no, name a file with `@` |
@@ -634,8 +635,31 @@ in that config and in the files it `Include`s.
   The directory and every argument are single-quoted, and the login shell only
   ever sees `exec sh -c '<script>'`, so fish or csh quoting rules do not apply.
 - **Check connection** returns a typed answer: ready, sign-in failed, host key
-  unknown or changed, unreachable, no such directory, Claude Code missing, not a
+  unknown or changed, unreachable, no such directory, the picked agent missing, not a
   Git repository, or timed out.
+- ssh is given only the variables it needs, so a `SendEnv` in your ssh config
+  cannot send the others there.
+
+**Saved runners.** A host saved under **Runners** is reached with its pinned host
+key and ssh config. A container runner is not offered and is refused: a thread
+there would run on the machine around the container. On a host that asks for a
+password or a second factor, sign in from the Runners panel first: the agent then
+runs over that connection, and ends when it closes.
+
+**The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
+thread under the same approval as a runner session, asked for again each time an
+agent starts there, also after a dropped connection. If it does not reach the host,
+the agent does not start and the thread says why.
+
+**Codex and custom agents.** Off by default: **Settings → Agents → Run Codex and
+custom agents on SSH hosts**. The agent must be installed on the host. The
+variables saved with a custom launcher are not sent there. If the connection
+drops, the thread ends; it does not reconnect.
+
+**Files on the host.** Off by default: **Settings → Agents → Read files from SSH
+hosts in chats**. `@` then lists the files of the thread's folder there, and
+**Preview remote file** in the changes panel opens one, read only, with its diff.
+At most 256 KiB is read, and what looks like a secret is hidden.
 
 **Attachments on an SSH host.** Images go inline, as they do locally. Any other
 file, and an image too large to go inline, is copied over ssh to a directory

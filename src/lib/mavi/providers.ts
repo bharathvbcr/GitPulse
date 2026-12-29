@@ -71,6 +71,14 @@ export function canResumeConversation(backend: MaviBackend): boolean {
   return backend === "claude" || backend === "codex";
 }
 
+/**
+ * Which agents a thread can run on an ssh host. The host refuses Codex and
+ * custom agents there until that is turned on in Settings.
+ */
+export function runsOverSsh(agent: MaviBackend | "agy"): boolean {
+  return agent === "claude" || agent === "codex" || agent === "acp";
+}
+
 /** Only Claude Code takes files and images; the host refuses them for the others. */
 export function takesAttachments(backend: MaviBackend): boolean {
   return backend === "claude";

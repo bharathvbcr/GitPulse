@@ -1030,6 +1030,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_history,
             mavi::cmd_mavi_search_messages,
             mavi::cmd_mavi_file_diff,
+            mavi::cmd_mavi_list_remote_files,
+            mavi::cmd_mavi_read_remote_file,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,

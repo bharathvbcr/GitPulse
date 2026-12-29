@@ -55,12 +55,12 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
-      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
+      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir, runner_id: request.runnerId ?? null };
       return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
@@ -634,6 +634,20 @@ describe("maviStore", () => {
     await store.resume(key, true);
     expect(host.started.at(-1)).toMatchObject({ resume: "c-1", acknowledged: true });
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
+  });
+
+  it("resumes an ssh thread with the runner and the Mac sign-in it was started with", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/app", runnerId: "r1", signinAccount: "work" },
+      mode: "ask",
+      firstMessage: "go",
+    });
+    // After a relaunch too, when only the saved record is left.
+    const again = await freshStore();
+    expect(again.record(key)?.signinAccount).toBe("work");
+    await again.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ host: "gpu", runnerId: "r1", signinAccount: "work" });
   });
 
   it("shows a thread's first replay all at once, not a line at a time", async () => {

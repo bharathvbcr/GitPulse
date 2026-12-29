@@ -290,6 +290,19 @@ fn a_codex_app_servers_builds_take_leases() {
 }
 
 #[test]
+fn a_codex_over_ssh_gets_only_what_ssh_needs() {
+    let mut config = CodexLaunchConfig::default_for_repo("/srv/app");
+    config.env.push(("SECRET".into(), "x".into()));
+    config.confine_ssh_env = true;
+    let command = CodexAppServerClient::launch_command(&config);
+    assert_eq!(command.get_current_dir(), None, "a folder of the host");
+    for (name, value) in command.get_envs() {
+        let kept = crate::runner::ssh::kept_env_names().any(|kept| name == kept);
+        assert!(kept && value.is_some(), "{name:?} reaches ssh");
+    }
+}
+
+#[test]
 fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversized_and_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join(REMOTE_CONFIG_FILE);

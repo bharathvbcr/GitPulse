@@ -136,11 +136,18 @@ pub(crate) struct ThreadTies {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
-    Local { root: String },
-    Ssh { host: String, dir: String },
+    Local {
+        root: String,
+    },
+    Ssh {
+        host: String,
+        dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runner_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -1418,7 +1425,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
-        permit: &crate::launch_guard::LaunchPermit,
+        permit: Option<&crate::launch_guard::LaunchPermit>,
         emit: Emit,
         resumed: Option<String>,
         ties: ThreadTies,
@@ -1440,7 +1447,7 @@ impl Session {
             config,
             model,
             resumed,
-            permit.codex_claim_check(),
+            permit.and_then(|permit| permit.codex_claim_check()),
             msg_tx,
             ctrl_rx,
         )?;
@@ -1457,7 +1464,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
-        _permit: &crate::launch_guard::LaunchPermit,
+        _permit: Option<&crate::launch_guard::LaunchPermit>,
         cwd: String,
         guidance: Option<String>,
         emit: Emit,
@@ -2060,7 +2067,10 @@ impl Session {
     /// Removes what was copied to the host for this thread, once it has ended.
     /// Its own thread: the host may be slow to answer, or gone.
     fn remove_uploads(self: &Arc<Self>) {
-        let MaviTarget::Ssh { host, .. } = &self.target else {
+        let MaviTarget::Ssh {
+            host, runner_id, ..
+        } = &self.target
+        else {
             return;
         };
         // A copy still on its way holds the lock; the thread below waits for it.
@@ -2071,7 +2081,7 @@ impl Session {
         if nothing_copied {
             return;
         }
-        let (me, host) = (Arc::clone(self), host.clone());
+        let (me, host, runner_id) = (Arc::clone(self), host.clone(), runner_id.clone());
         let _ = crate::supervisor::spawn_one_of_many("mavi-uploads", SUBSYSTEM, move || {
             let dir = {
                 let mut uploads = me.uploads.lock().unwrap_or_else(|p| p.into_inner());
@@ -2082,7 +2092,7 @@ impl Session {
                 dir
             };
             let Some(dir) = dir else { return };
-            match super::ssh::remove_uploads(&host, &dir) {
+            match super::ssh::remove_uploads(&host, runner_id.as_deref(), &dir) {
                 Ok(()) => me.note_uploads(None),
                 Err(err) => {
                     log::warn!(target: "mavi", "attachments copied to an ssh host were not removed: {err}")
@@ -2207,7 +2217,9 @@ impl Session {
             MaviTarget::Local { root } => {
                 wire::user_message_with_attachments(&to_agent, attachments, Some(root.as_str()))?
             }
-            MaviTarget::Ssh { host, .. } => {
+            MaviTarget::Ssh {
+                host, runner_id, ..
+            } => {
                 if !attachments.is_empty() {
                     // Before anything is copied for a turn that cannot start.
                     Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
@@ -2216,6 +2228,7 @@ impl Session {
                 wire::user_message_for_host(&to_agent, attachments, &mut |att| {
                     self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
                         host,
+                        runner_id.as_deref(),
                         att.path.as_deref(),
                         &att.name,
                         &mut sent,
@@ -4516,7 +4529,11 @@ fn unbaselined_turn_files(no_repo: bool, turn: u32) -> Option<Value> {
 fn take_fingerprint(target: &MaviTarget) -> Result<Option<Fingerprint>, String> {
     match target {
         MaviTarget::Local { root } => worktree::fingerprint(&PathBuf::from(root)).map(Some),
-        MaviTarget::Ssh { host, dir } => super::ssh::remote_fingerprint(host, dir),
+        MaviTarget::Ssh {
+            host,
+            dir,
+            runner_id,
+        } => super::ssh::remote_fingerprint(host, runner_id.as_deref(), dir),
     }
 }
 
@@ -5088,6 +5105,7 @@ mod tests {
         let remote = MaviTarget::Ssh {
             host: "box".into(),
             dir: "/work/app".into(),
+            runner_id: None,
         };
         for (backend, target) in [(MaviBackend::Claude, local()), (MaviBackend::Codex, remote)] {
             let (session, lines, _answers, _seen) = backend_thread(backend, target, |_, _, _| {
@@ -5887,6 +5905,7 @@ read never
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -5950,6 +5969,7 @@ read hold
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -6262,6 +6282,7 @@ exit 255
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "edit".into(),
             None,
@@ -6316,6 +6337,7 @@ exit 255
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "edit".into(),
             None,
@@ -6836,6 +6858,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "edit".into(),
             None,
@@ -6886,6 +6909,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -6929,6 +6953,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -7012,6 +7037,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -7084,6 +7110,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -7152,6 +7179,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -7284,6 +7312,7 @@ read never
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             None,
@@ -7316,7 +7345,7 @@ read never
                     .uploads
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .copy("devbox", attached.path.as_deref(), "note.txt", &mut 0)
+                    .copy("devbox", None, attached.path.as_deref(), "note.txt", &mut 0)
                     .is_err_and(|why| why.contains("has ended"))
             }
         ));
@@ -7475,6 +7504,7 @@ exit 0
             MaviTarget::Ssh {
                 host: "devbox".into(),
                 dir: "/srv/app".into(),
+                runner_id: None,
             },
             "ask".into(),
             Some("sonnet".into()),
@@ -8434,7 +8464,7 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
-            &permit,
+            Some(&permit),
             emit,
             None,
             ThreadTies::default(),
@@ -8583,7 +8613,7 @@ done
             "ask".into(),
             None,
             cfg,
-            &permit,
+            Some(&permit),
             emit,
             None,
             ThreadTies::default(),
