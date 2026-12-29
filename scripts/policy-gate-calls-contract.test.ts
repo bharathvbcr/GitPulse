@@ -58,6 +58,12 @@ const LIST: Record<string, Row[]> = {
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
+  "cli/conflict.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Writing settled conflicts to the checkout and its index. An agent can run `wl` too, so it is judged as anybody's, and a refusal names the app and the MCP tool."],
+  ],
+  "cli/proposals.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Landing or dropping a parked proposal, judged as anybody's for the same reason."],
+  ],
   "cli/provenance.rs": [
     ["set_config_gated", "HostRoute::PersonsOwn", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's, and a refusal says how a person sets it."],
   ],
