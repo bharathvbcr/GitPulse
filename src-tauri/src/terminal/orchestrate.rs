@@ -11105,6 +11105,66 @@ pub(crate) mod tests {
         close_repo_session(&state, &ui, &repo, &second, None, None, false).expect("it is idle");
     }
 
+    /// The process of the second tab had a session of its own before `/resume` opened the other
+    /// one's there. The record of that session is over, and hides nobody.
+    #[test]
+    fn a_session_resumed_in_a_tab_that_left_another_keeps_that_tab_open() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::{refuse_forced_close, StandInProcess};
+        for reason in [Some("resume"), Some("other"), None] {
+            let (_guard, repo) = init_trusted_repo();
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let [first, second] = [1, 2].map(|n| format!("term-95100-{n}"));
+            let [one, two] = [(); 2].map(|()| StandInProcess::spawn());
+            let [shared, left] = [1, 2].map(|n| format!("55555555-5555-4555-8555-55555555513{n}"));
+            for (sid, tab, process, state) in [
+                (&left, &second, &two, "exited"),
+                (&shared, &first, &one, "working"),
+            ] {
+                crate::engine::agent_bus::upsert_peer_with_meta(
+                    &repo,
+                    crate::engine::agent_bus::PeerRichUpsert {
+                        base: crate::engine::agent_bus::PeerUpsert {
+                            provider: "claude".into(),
+                            surface: "terminal".into(),
+                            provider_session_id: Some(sid.clone()),
+                            terminal_session_id: Some(tab.clone()),
+                            worktree_path: repo.clone(),
+                            turn_state: Some(state.into()),
+                            pid: Some(process.pid()),
+                            proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                                process.pid(),
+                            ),
+                            ..Default::default()
+                        },
+                        end_reason: reason.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            for tab in [&first, &second] {
+                register_idle_child(&state, &repo, tab, "claude");
+            }
+            let session = |tab: &String, process: &StandInProcess, status: &str| {
+                crate::insights::LiveSession {
+                    status: status.into(),
+                    terminal_session_id: Some(tab.clone()),
+                    ..scanned_claude(&repo, &shared, process.pid())
+                }
+            };
+            let _seen = ObservationOverride::set(claude_scan(vec![
+                session(&first, &one, "idle"),
+                session(&second, &two, "busy"),
+            ]));
+            let err =
+                close_repo_session(&state, &ui, &repo, &second, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{reason:?}: {err}");
+            refuse_forced_close(&repo, Some(&second)).expect_err("another agent is in it");
+        }
+    }
+
     /// On real Windows, with a real shell: the process table is what says
     /// whether something is running in it.
     #[cfg(windows)]

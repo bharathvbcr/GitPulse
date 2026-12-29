@@ -341,6 +341,9 @@ pub struct HookInput {
     pub command: String,
     /// SessionStart's `source`: startup, resume, clear, compact or fork.
     pub source: String,
+    /// SessionEnd's `reason`: clear, resume, logout, prompt_input_exit, other. As sent: the peer
+    /// record keeps it only when it is a short word.
+    pub end_reason: String,
     /// Cursor native payloads carry a non-null `cursor_version`. Claude
     /// and Codex do not. The stdout schema splits on this, not on event-name
     /// casing: camelCase `sessionStart` is not a host signal.
@@ -526,6 +529,7 @@ impl HookInput {
             incoming: incoming_edit(value),
             command,
             source: string_at(Some(value), "source"),
+            end_reason: string_at(Some(value), "reason"),
             is_cursor,
             is_agy: host == HostKind::Antigravity,
             artifact_dir: string_at(Some(value), "artifactDirectoryPath"),
@@ -7213,6 +7217,7 @@ fn upsert_hook_peer_on(
             },
             workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
             artifact_dir,
+            end_reason: Some(input.end_reason.clone()),
             ..Default::default()
         },
     )
@@ -17210,6 +17215,74 @@ done
             }
             // A turn that ran out of room goes on after it.
             assert_eq!(after("SessionStart", "compact"), "working");
+        }
+
+        /// The process goes on after a `/clear` and a `/resume`, so what ended is told apart, and
+        /// kept only as long as the session is over.
+        #[test]
+        fn the_end_of_a_session_keeps_the_reason_claude_code_gave() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV);
+            let mailbox = Mailbox::at_default().unwrap();
+            let sid = "8a2f4b10-3c9e-4d12-8b77-112233445598";
+            let payload = |event: &str, extra: serde_json::Value| {
+                let mut payload = json!({ "hook_event_name": event, "session_id": sid,
+                    "cwd": repo.to_string_lossy() });
+                for (key, value) in extra.as_object().unwrap() {
+                    payload[key] = value.clone();
+                }
+                // As the `notify` subcommand reads it.
+                let bytes = std::io::Cursor::new(payload.to_string().into_bytes());
+                notify_input::read_notify_input(bytes, notify_input::MAX_READ_BYTES).unwrap()
+            };
+            let stored = || {
+                crate::engine::agent_bus::list_stored_peers(&repo.to_string_lossy())
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.provider_session_id.as_deref() == Some(sid))
+                    .expect("the hook recorded the session")
+            };
+            for (extra, kept) in [
+                (json!({ "reason": "clear" }), Some("clear")),
+                (json!({ "reason": "resume" }), Some("resume")),
+                (
+                    json!({ "reason": "prompt_input_exit" }),
+                    Some("prompt_input_exit"),
+                ),
+                (json!({}), None),
+                (json!({ "reason": null }), None),
+                (json!({ "reason": "" }), None),
+                (json!({ "reason": ["clear"] }), None),
+                (json!({ "reason": "clear\n" }), None),
+                (json!({ "reason": "clear".repeat(400) }), None),
+            ] {
+                let _ = peer_inbox_in(
+                    &mailbox,
+                    &payload("SessionStart", json!({ "source": "startup" })),
+                );
+                let started = stored();
+                assert_eq!(started.turn_state, "idle", "{extra}");
+                assert_eq!(started.end_reason, None, "{extra}: it is active again");
+                let end = payload("SessionEnd", extra.clone());
+                let _ = run_notify(
+                    Some("session_ended"),
+                    &end,
+                    |_, _| Ok(()),
+                    INJECTED_TRANSPORT,
+                );
+                // The write can land after the call has returned (see above).
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(30), || {
+                        stored().turn_state == "exited"
+                    }),
+                    "{extra}"
+                );
+                assert_eq!(stored().end_reason.as_deref(), kept, "{extra}");
+            }
         }
 
         #[test]

@@ -145,6 +145,7 @@ fn sample_peers() -> Vec<ReconciledPeer> {
                 branch: Some(format!("feat/{id}")),
                 role: Some("worker".to_string()),
                 turn_state: "idle".to_string(),
+                end_reason: None,
                 auto_wake: false,
                 pid: None,
                 proc_start_ns: None,

@@ -49,7 +49,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A post says whether it reached anyone.** Inbox posts, answers, coordination
   messages and kickoffs return a `delivery_outcome`, and a name that reaches nobody
   is reported instead of passing as sent. A broadcast counts only the copies that
-  arrived. The app shows a warning when your own post was not delivered.
+  arrived. The app shows a warning when your own post was not delivered. A message to a
+  session that has exited says `requires_resume`, not that a hook will show it.
 
 ### Changed
 
@@ -84,7 +85,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   session, or a resumed one whose record no Waylode hook updated, was refused as an
   impostor of itself: it could not register, read its inbox or send. It can now, and its
   claims come with it. While its process runs, a kickoff does not replace those claims,
-  also when a hook recorded the cleared session as ended. Only the process that runs a
+  also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
+  names the session the agent has now, and how to free the name. A session that ended in
+  another way is over, even if its process runs on for others. Only the process that runs a
   session now speaks for it, in whichever repository that is, and the session of another
   running Claude Code process, or the process of another running peer, is refused in a
   registration. A peer that gave no session id has no such protection: any agent can

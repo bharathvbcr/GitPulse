@@ -770,7 +770,10 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   itself. A session capability token (`WAYLODE_SESSION_TOKEN`) is verified
   inside the desktop app and is not consulted by this check. Not covered: a
   same-uid process can still spawn under, or ptrace, an agent process and so
-  acquire that agent's ancestry, and an agent registered without a pid has no
+  acquire that agent's ancestry; Claude Code sessions that one `claude`
+  process starts as its own children are all recorded with that process, so
+  while they run one can pass for another, and the only one listed for one that
+  `/clear` ended there; and an agent registered without a pid has no
   process to prove (it is treated as having no evidence, so it can be peeked
   but not acknowledged as itself until it registers with its pid).
   Two limits: an agent that reaches a remote or shared MCP server has no agent process above

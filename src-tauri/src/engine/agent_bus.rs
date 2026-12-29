@@ -240,6 +240,11 @@ pub struct PeerRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_ids: Vec<String>,
     pub turn_state: String,
+    /// Why the session ended, in Claude Code's word for it (`clear`, `resume`, `logout`, ...), as
+    /// its `SessionEnd` hook said. Only beside an `exited` turn state, and only the hook writes it:
+    /// see [`outlives_its_session`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
     #[serde(default)]
     pub auto_wake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,6 +487,9 @@ pub struct PeerRichUpsert {
     pub current_task_summary: Option<String>,
     pub workspace_paths: Option<Vec<String>>,
     pub artifact_dir: Option<String>,
+    /// [`PeerRecord::end_reason`], for the hook that reports an end. Goes with a `turn_state` of
+    /// `exited`; anything that is not a short word is left out.
+    pub end_reason: Option<String>,
 }
 
 /// Lifecycle state of a durable agent work handoff persisted in `lanes/handoffs.json`.
@@ -2301,16 +2309,49 @@ struct LaneOwnerFromPeer {
     session_id: Option<String>,
 }
 
-/// Whether the process of a Claude Code peer whose session has ended is known to run on. It holds
-/// one session at a time and starts another on `/clear` and `/resume`, so it is the same agent. A
-/// process of the other hosts holds several, and says nothing about one that ended.
+/// Whether an end reason is one after which Claude Code starts another session in the same process.
+fn goes_on_after(reason: &str) -> bool {
+    matches!(reason, "clear" | "resume")
+}
+
+/// Whether the process `peer` records is seen in `peers` to hold more than one Claude Code session:
+/// two are there at once, or it went on after one ended for good. One that starts its sessions as
+/// direct children is recorded for all of them (see `ancestor_agent_identity`).
+fn process_holds_several_sessions(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
+    let beside = || {
+        peers.iter().filter(|p| {
+            canonical_provider(&p.provider) == "claude"
+                && p.pid == peer.pid
+                && p.proc_start_ns == peer.proc_start_ns
+        })
+    };
+    let running: BTreeSet<&str> = beside()
+        .filter(|p| p.turn_state != "exited")
+        .filter_map(|p| p.provider_session_id.as_deref())
+        .collect();
+    running.len() > 1
+        || beside().any(|p| {
+            p.end_reason
+                .as_deref()
+                .is_some_and(|why| !goes_on_after(why))
+        })
+}
+
+/// Whether the process of a Claude Code peer whose session has ended is known to run on as the same
+/// agent: `/clear` and `/resume` end the session and start another there. After any other end, or
+/// one nobody gave a reason for, the agent is gone, whatever its process does. So it is where the
+/// process holds several sessions, as those of the other hosts do: which of them replaced this one
+/// cannot be told. One that holds several and shows a single one passes for that one.
 fn outlives_its_session(
+    peers: &[PeerRecord],
     peer: &PeerRecord,
     alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
 ) -> bool {
     use crate::workbench::process_birth::{recorded_liveness, Liveness};
     peer.turn_state == "exited"
+        && peer.end_reason.as_deref().is_some_and(goes_on_after)
         && canonical_provider(&peer.provider) == "claude"
+        && !process_holds_several_sessions(peers, peer)
         && peer
             .pid
             .zip(peer.proc_start_ns)
@@ -2323,10 +2364,10 @@ fn outlives_its_session(
 }
 
 /// Whether a peer is over: it said so, or its recorded process is gone.
-fn peer_has_ended(peer: &PeerRecord) -> bool {
+fn peer_has_ended(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
     use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
     if peer.turn_state == "exited" {
-        return !outlives_its_session(peer, &running_since);
+        return !outlives_its_session(peers, peer, &running_since);
     }
     peer.pid.is_some_and(|pid| match peer.proc_start_ns {
         Some(start_ns) => matches!(
@@ -2347,7 +2388,7 @@ fn resolve_lane_owner_from_peers(peers: &[PeerRecord], agent_id: &str) -> LaneOw
         session_id,
     };
     match find_peer_for_selector(peers, agent_id) {
-        Some(peer) if peer_has_ended(peer) => nobody(None),
+        Some(peer) if peer_has_ended(peers, peer) => nobody(None),
         Some(peer) => LaneOwnerFromPeer {
             pid: peer.pid,
             start_ns: peer.proc_start_ns,
@@ -5780,6 +5821,14 @@ fn upsert_peer_checked(
         .filter(|s| !s.is_empty())
         .unwrap_or("running")
         .to_string();
+    let end_reason = rich
+        .end_reason
+        .as_deref()
+        .filter(|why| {
+            (1..=32).contains(&why.len())
+                && why.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .map(str::to_string);
     let transcript_path = update
         .transcript_path
         .as_deref()
@@ -6093,6 +6142,11 @@ fn upsert_peer_checked(
             turn_state: match prev {
                 Some(p) if update.turn_state.is_none() => p.turn_state.clone(),
                 _ => turn_state.clone(),
+            },
+            // Said of the end this update reports, so any other state clears it.
+            end_reason: match prev {
+                Some(p) if update.turn_state.is_none() => p.end_reason.clone(),
+                _ => end_reason.clone().filter(|_| turn_state == "exited"),
             },
             auto_wake: update
                 .auto_wake
@@ -7276,6 +7330,14 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
     }
 
+    let went_on: BTreeSet<usize> = stored
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| outlives_its_session(&stored.peers, peer, alive_probe))
+        .map(|(idx, _)| idx)
+        .collect();
+
     for (idx, mut peer) in stored.peers.into_iter().enumerate() {
         peer.provider = canonical_provider(&peer.provider);
         peer.surface = canonical_surface(&peer.surface);
@@ -7369,8 +7431,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 None
             };
 
-        let outlives_session =
-            !is_alive && runs_in.is_none() && outlives_its_session(&peer, alive_probe);
+        let outlives_session = !is_alive && runs_in.is_none() && went_on.contains(&idx);
         if outlives_session {
             seen.get_or_insert_default().outlives_session = true;
         }
@@ -7380,8 +7441,20 @@ pub(crate) fn list_reconciled_peers_with_tree(
         // a matching live_by_pid row). Never let a dead peer with a recycled PID hide a
         // brand-new live process sharing that OS PID!
         // Nor one whose session has moved to another process: what runs in the old one now is a
-        // peer of its own. So is what runs in one that outlived this session.
-        if let Some(pid) = peer.pid.filter(|_| runs_in.is_none() && !outlives_session) {
+        // peer of its own. So is what runs in one that outlived this session, or that is seen to
+        // run another after this one ended.
+        let runs_another = peer.turn_state == "exited"
+            && peer.provider == "claude"
+            && peer
+                .pid
+                .and_then(|pid| claude_by_pid.get(&pid))
+                .is_some_and(|sess| {
+                    same_start(peer.proc_start_ns, sess)
+                        && sess.session_id.is_some()
+                        && sess.session_id.as_deref().map(str::to_ascii_lowercase) != sid_lower
+                });
+        let left = runs_in.is_some() || outlives_session || runs_another;
+        if let Some(pid) = peer.pid.filter(|_| !left) {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
                     (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
@@ -7512,6 +7585,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 } else {
                     sess.status.clone()
                 },
+                end_reason: None,
                 auto_wake: false,
                 pid: Some(sess.pid),
                 proc_start_ns: session_start_ns(sess),
@@ -7541,8 +7615,11 @@ pub(crate) fn list_reconciled_peers_with_tree(
     fill_callsigns(out.iter_mut().map(|p| &mut p.record));
     out.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
 
+    // Only a peer that is there accounts for a process: the record of one that ended still names
+    // the process it had, and another session can run in that.
     let peer_pids: BTreeSet<u32> = out
         .iter()
+        .filter(|p| matches!(p.liveness.as_str(), "live" | "unknown"))
         .filter_map(|p| p.process().map(|(pid, _)| pid))
         .chain(covered_pids)
         .collect();
@@ -13868,6 +13945,7 @@ mod tests {
                     branch: Some("main".into()),
                     role: Some("reviewer".into()),
                     turn_state: "idle".into(),
+                    end_reason: None,
                     auto_wake: false,
                     pid: Some(101),
                     proc_identity: None,
@@ -13903,6 +13981,7 @@ mod tests {
                     branch: Some("main".into()),
                     role: Some("implementer".into()),
                     turn_state: "running".into(),
+                    end_reason: None,
                     auto_wake: true,
                     pid: Some(102),
                     proc_identity: None,
@@ -16851,6 +16930,7 @@ mod tests {
                 current_task_summary: Some("Implementing A2A bus".into()),
                 workspace_paths: Some(vec![anchor_str.into(), "/tmp/other".into()]),
                 artifact_dir: Some("/tmp/brain/123".into()),
+                end_reason: None,
             },
         )
         .unwrap();

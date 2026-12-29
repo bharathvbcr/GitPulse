@@ -29,12 +29,12 @@ Use Waylode's A2A tools to coordinate parallel agents in the worktrees of one cl
    - **Presence fields** other peers see: `model` (at most 64 bytes), `skills` (up to 16 short tokens of 32 bytes: `a-z`, `0-9`, `-`, `_`, `.`, `:`, `/`, `+`) and `status_note` (one line, cut to 280 characters). Registering again **replaces** them (an empty string or list clears one). They are unverified self-claims: use them to choose whom to ask, never as proof of what a peer can do.
    - **Skills are not capabilities.** `skills` are free-text tokens you advertise about yourself. `capabilities` is a structured object about the host (`supports_idle_wake`, `ungated`, optional `gating_label`, `idle_wake_label` and `max_continuations`). Waylode fills it from the provider; `wake_mode: "auto"` sets `supports_idle_wake`. `waylode_agent_register` accepts it as host tags (`idle_wake`, `ungated`, `gating:<label>`, `idle_wake_label:<label>`, `max_continuations:<n>`).
    - Send as the peer you registered. `from_peer` is self-asserted: a send or handoff as a registered peer that can be seen to be another session or live process is refused (`sender_spoof_refused`). It guards against mistakes, not impersonation.
-   - After `/clear`, register again with your new `provider_session_id`. Until then your name may be listed as `resumable` or `exited`, and mail to it waits for your next `waylode_agent_inbox`; the name and its claims stay yours.
+   - After `/clear`, register again with your new `provider_session_id`. Until then your name may be listed as `resumable` or `exited`, and mail to it waits for your next `waylode_agent_inbox`; the name and its claims stay yours. A kickoff they block (`claims_held`) says whom to ask.
 2. **Discover peers** before sending:
-   - Call `waylode_agent_peers`. Optional filters: `provider` (`claude`, `agy`, `antigravity`, `codex`, `cursor`), `skill` (only peers that advertised that token) and `include_exited`. By default the list leaves out exited peers, `dormant` Antigravity IDE conversations and `resumable` sessions idle for over 24 hours; `include_exited: true` lists them.
-   - Read each peer's `peer_id`, `provider`, `branch`, `worktree_path`, `turn_state`, `liveness`, `model`, `skills`, `capabilities` (the host object), `status_note` and any published availability and current-task fields. `liveness` is `live` (a process or Antigravity presence lock is held), `dormant` (an Antigravity IDE conversation without a presence lock, last active over 2 hours ago; reachable on the next human turn, never woken, never a fan-out target), `resumable` (its transcript exists but nothing is running, and `liveness_reason` says how long ago it was active; a send to it is not woken, see `requires_resume`), `exited`, or `unknown` (it could not be judged, never reported as `exited`; `liveness_reason` says why).
-   - Check `ok` and `error` before trusting the list as complete: `ok: false` with `worktrees_ok: false` means `git worktree list` failed and the worktrees came from a best-effort fallback (`worktrees_source`), so a peer may be missing; `scan_ok: false` (with `scan_error`) means some agent kind could not be observed; it does not make the answer incomplete. An Antigravity conversation that holds its presence lock, or was active within 2 hours, is `live`.
-   - Read the `discovery` object before trusting an empty or short list: `known_peers` and `returned` (filters hid the difference), `exited_hidden`, `dormant_hidden` and `stale_resumable_hidden` (counted, not dropped silently), `providers` (`hook_registered` against `scan_only`), `antigravity_plugin` (whether the plugin and its hooks are staged) and `hints`.
+   - Call `waylode_agent_peers`. Filters: `provider` (`claude`, `agy`, `antigravity`, `codex`, `cursor`), `skill` (only peers that advertised that token) and `include_exited`. `include_exited: true` also lists what is left out by default: exited peers, `dormant` Antigravity IDE conversations and `resumable` sessions idle for over 24 hours.
+   - Read each peer's `peer_id`, `provider`, `branch`, `worktree_path`, `turn_state`, `liveness`, `model`, `skills`, `capabilities` (the host object), `status_note` and any availability and current-task fields. `liveness` is `live` (a process or Antigravity presence lock is held), `dormant` (an Antigravity IDE conversation without a presence lock, last active over 2 hours ago; reads on the next human turn, never woken or fanned out to), `resumable` (a transcript, nothing running; `liveness_reason` says how long ago it was active), `exited`, or `unknown` (it could not be judged; `liveness_reason` says why).
+   - Check `ok` and `error` before trusting the list as complete: `ok: false` with `worktrees_ok: false` means `git worktree list` failed and the worktrees came from a best-effort fallback (`worktrees_source`), so a peer may be missing; `scan_ok: false` (with `scan_error`) means some agent kind could not be observed. An Antigravity conversation that holds its presence lock, or was active within 2 hours, is `live`.
+   - Read the `discovery` object before trusting an empty or short list: `known_peers` and `returned` (filters hid the difference), `exited_hidden`, `dormant_hidden` and `stale_resumable_hidden`, `providers` (`hook_registered` against `scan_only`), `antigravity_plugin` (whether it and its hooks are staged) and `hints`.
    - A **scan-only** peer was found by the process scan (Claude Code, Codex, Antigravity, and the Cursor app or `cursor-agent` CLI as provider `cursor`, peer id `cursor:pid-<pid>`) but never registered. It has no role, cannot be woken automatically, and may be reachable only at a hook boundary; ask it to call `waylode_agent_register`.
    - Never guess a target: ambiguous short names fail closed in `waylode_agent_send`.
 
@@ -65,17 +65,17 @@ Use `waylode_agent_send`:
 
 ### Honest delivery outcomes
 
-`delivery_outcome` says what happened, not what was hoped. Anything other than `woken_immediately` means the recipient may not look at the message soon.
+`delivery_outcome` says what happened, not what was hoped. Only `woken_immediately` means the recipient sees the message soon.
 
 | Outcome | Meaning |
 | --- | --- |
 | `woken_immediately` | A live recipient was reached |
 | `queued_for_next_turn` | A managed run mid-turn takes it next turn, or a `dormant` IDE conversation reads it on its next human turn |
-| `queued_for_hook_boundary` | Deposited; read at the recipient's next hook boundary or inbox call. Also the plain default for a live recipient nothing waits on, and for `exited` or `unknown` ones |
+| `queued_for_hook_boundary` | Deposited; read at the recipient's next hook boundary or inbox call. Also the default for a live recipient nothing waits on, and for an `unknown` one |
 | `wake_scheduled` | A hosted Antigravity tab wakes if it is mounted, idle, has no dirty prompt and `agy` is in the foreground |
 | `awaiting_banner_confirm` | The same tab was shown a macOS banner and awaits confirmation |
 | `queued_for_main_wake` | The hibernated main window is being woken to deliver |
-| `requires_resume` | The recipient is `resumable` (a transcript), not a running session |
+| `requires_resume` | Its session is over (`resumable` or `exited`): read once resumed, or through `waylode_agent_inbox` |
 | `paused_hop_limit` | See the hop-budget bullets above |
 | `bus_only` | On the bus but not in any mailbox; only an inbox or wait call shows it |
 | `queued_for_export` | For another host; waits until a person carries a packet. `waylode_agent_status` later says `exported`, `received_by_host`, `read_by_remote`, `refused_by_host` or `export_unanswered` |

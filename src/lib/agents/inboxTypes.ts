@@ -48,6 +48,8 @@ export interface ReconciledPeer {
   /** Ids it was registered under before a rename, newest last; mail under one is still its own. */
   former_ids?: string[];
   turn_state: string;
+  /** Why Claude Code ended the session (`clear`, `resume`, `logout`, ...); only when it exited. */
+  end_reason?: string;
   auto_wake: boolean;
   pid?: number;
   proc_start_ns?: number;

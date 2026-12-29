@@ -981,6 +981,8 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         current_task_summary: a.current_task_summary,
         workspace_paths: a.workspace_paths,
         artifact_dir: None,
+        // Only the host's own hook says how a session ended.
+        end_reason: None,
     };
 
     if let Some(why) = unlisted {
@@ -2466,10 +2468,11 @@ fn fanout_msg_id(base: Option<&str>, target_peer: &str) -> Option<String> {
 /// What a deposit to a peer that is not live reports, whichever side (the MCP handler or the
 /// desktop dispatcher) answers: a resumable conversation needs resuming, an IDE conversation
 /// nobody is in right now reads the deposit on its next human turn, and anything else reads it
-/// at its next hook boundary.
+/// at its next hook boundary. A session that has ended has none, not even while its process goes
+/// on with another: its mailbox is read when it is resumed, or by an agent that asks for it.
 pub(crate) fn deposit_outcome_for_liveness(liveness: &str) -> &'static str {
     match liveness {
-        "resumable" => "requires_resume",
+        "resumable" | "exited" => "requires_resume",
         "dormant" => "queued_for_next_turn",
         _ => "queued_for_hook_boundary",
     }
@@ -2689,7 +2692,8 @@ pub(super) fn require_claims_owner(
 /// Refuses to give `agent_id` new claims in place of ones a running peer other than the caller
 /// holds. A kickoff writes the claims of the agent it names, and a claim replaces the one
 /// before it, so this is [`require_claims_owner`] for a name the caller does not speak as.
-/// The claims of a session that has ended, or that another has replaced, are nobody's.
+/// The claims of a session that has ended are nobody's, except where `/clear` or `/resume` ended
+/// it: its agent goes on in the same process.
 pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result<(), String> {
     let name = agent_id.trim();
     let Some(held) = agent_bus::list_lanes(repo_path)
@@ -2734,11 +2738,13 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
         }
         return Ok(());
     };
-    let (state, way_out) = if peer.is_running() {
+    let (state, way_out) = if peer.liveness == "live" {
         (
             "is running",
             "send it a message or a handoff, or kick off another agent".to_string(),
         )
+    } else if peer.is_running() {
+        return Err(claims_of_a_cleared_session(name, peer, &reconciled));
     } else {
         ("may be running", release())
     };
@@ -2746,6 +2752,39 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
         "claims_held: '{name}' already holds claims, and the peer that made them, '{}', {state}; a kickoff would replace them: {way_out}",
         peer.record.peer_id
     ))
+}
+
+/// What a kickoff is told when `peer`, which made the claims under `name`, had its session ended by
+/// `/clear` or `/resume`. A message to it would wait in a mailbox no hook reads: the agent is asked
+/// under the session it has now, when that is one listed peer.
+fn claims_of_a_cleared_session(
+    name: &str,
+    peer: &ReconciledPeer,
+    reconciled: &[ReconciledPeer],
+) -> String {
+    let held_as = &peer.record.peer_id;
+    let pid = peer.process().map(|(pid, _)| pid);
+    let mut goes_on = reconciled
+        .iter()
+        .filter(|p| p.liveness == "live" && p.process().map(|(pid, _)| pid) == pid)
+        .map(|p| p.record.peer_id.as_str());
+    let (goes_on_as, who) = match (goes_on.next(), goes_on.next()) {
+        (Some(now), None) => (format!("as '{now}'"), format!("ask '{now}'")),
+        _ => (
+            "under no peer that can be named".to_string(),
+            "have the agent, or the person at it, choose".to_string(),
+        ),
+    };
+    // Signing off drops the claims made under the same id, and a role's or callsign's stay.
+    let free = if name == held_as {
+        format!("free the name and its claims with waylode_agent_deregister and peer_id \"{name}\"")
+    } else {
+        format!("release them with waylode_worktree_release and agent_id \"{name}\"")
+    };
+    format!(
+        "claims_held: '{name}' already holds claims, and a kickoff would replace them. The session of the peer that made them, '{held_as}', was cleared or left for another, and its process {} goes on {goes_on_as}: {who} to register with peer_id \"{held_as}\" again and go on with them, or to {free}, or kick off another agent. Mail to '{held_as}' is not shown to it before it registers",
+        pid.unwrap_or_default(),
+    )
 }
 
 /// Whether the process a claim records may still be running.
@@ -6231,13 +6270,13 @@ mod unit_tests {
         check(&call, &repo_str);
     }
 
-    /// What the hooks record when a `/clear` ends session `from` of `process` and starts `to`: the
-    /// one is over, the other waits for its prompt.
-    fn hooks_record_a_clear(repo_str: &str, process: u32, from: &str, to: &str) {
-        for (sid, state) in [(from, "exited"), (to, "idle")] {
-            agent_bus::upsert_peer(
-                repo_str,
-                PeerUpsert {
+    /// What a hook records of session `sid` in `process`: a turn state, and for an end the reason
+    /// Claude Code gave.
+    fn hook_records(repo_str: &str, process: u32, sid: &str, state: &str, reason: Option<&str>) {
+        agent_bus::upsert_peer_with_meta(
+            repo_str,
+            PeerRichUpsert {
+                base: PeerUpsert {
                     provider: "claude".into(),
                     surface: "external_cli".into(),
                     provider_session_id: Some(sid.into()),
@@ -6246,8 +6285,173 @@ mod unit_tests {
                     proc_start_ns: crate::workbench::process_birth::started_unix_nanos(process),
                     ..Default::default()
                 },
+                end_reason: reason.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// What the hooks record when a `/clear` ends session `from` of `process` and starts `to`: the
+    /// one is over, the other waits for its prompt.
+    fn hooks_record_a_clear(repo_str: &str, process: u32, from: &str, to: &str) {
+        hook_records(repo_str, process, from, "exited", Some("clear"));
+        hook_records(repo_str, process, to, "idle", None);
+    }
+
+    /// `claude` can start several sessions as its own children, and all of them are recorded with
+    /// its process. One that ended for good, or that cannot be told from the others, is over
+    /// although that process runs: its name is no sibling's, and the next kickoff gets it.
+    #[test]
+    fn a_session_that_ended_under_a_shared_process_is_over() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555553{n:02}");
+        let too_long = "clear".repeat(400);
+        // How the worker ended, and whether `/clear` gave it another session beside its sibling's,
+        // or that one ended too.
+        for (reason, then) in [
+            (None, None),
+            (Some("other"), None),
+            (Some("prompt_input_exit"), None),
+            (Some("Clear"), None),
+            (Some(too_long.as_str()), None),
+            (Some("clear"), Some(("idle", None))),
+            (Some("clear"), Some(("exited", Some("other")))),
+        ] {
+            let case = format!("{:?} then {then:?}", reason.map(|r| &r[..r.len().min(20)]));
+            let repo = crate::test_support::git_repo();
+            crate::test_support::trust_repo(repo.path());
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let (parent, lead) = (StandInProcess::spawn(), StandInProcess::spawn());
+            let call = |process: &StandInProcess, tool: &str, mut args: Value| {
+                let _ancestor = TestAncestor::bind(process.pid());
+                args["repo_path"] = json!(repo_str);
+                super::super::handle_tool_call(tool, &args)
+            };
+            call(
+                &parent,
+                "waylode_agent_register",
+                json!({ "provider": "claude", "peer_id": "claude:worker",
+                    "provider_session_id": sid(1), "claimed_files": ["src/a.rs"] }),
             )
             .unwrap();
+            hook_records(&repo_str, parent.pid(), &sid(1), "exited", reason);
+            hook_records(&repo_str, parent.pid(), &sid(2), "working", None);
+            if let Some((state, reason)) = then {
+                hook_records(&repo_str, parent.pid(), &sid(3), state, reason);
+            }
+
+            for (tool, args) in [
+                (
+                    "waylode_agent_send",
+                    json!({ "from_peer": "claude:worker", "to_peer": "all", "body": "hello" }),
+                ),
+                (
+                    "waylode_worktree_release",
+                    json!({ "agent_id": "claude:worker" }),
+                ),
+                (
+                    "waylode_agent_register",
+                    json!({ "provider": "claude", "peer_id": "claude:sibling",
+                        "provider_session_id": sid(1), "end_reason": "clear" }),
+                ),
+            ] {
+                let got = call(&parent, tool, args);
+                assert!(got.is_err(), "{case}: a sibling's {tool}: {got:?}");
+            }
+            let kickoff = call(
+                &lead,
+                "waylode_kickoff_agent",
+                json!({ "from_agent": "claude:lead", "to_agent": "claude:worker",
+                    "task_id": "next", "branch": "feat/next", "isolate_worktree": false,
+                    "claimed_files": ["src/b.rs"] }),
+            )
+            .unwrap_or_else(|e| panic!("{case}: the worker is gone: {e}"));
+            assert_eq!(kickoff["ok"], true, "{case}: {kickoff}");
+        }
+    }
+
+    /// The agent goes on without its name, and nobody reads the mailbox of the session it had. The
+    /// refusal names the one to ask, and what it says to do frees the name.
+    #[test]
+    fn a_kickoff_held_by_a_cleared_worker_says_whom_to_ask_and_how_to_go_on() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555554{n:02}");
+        let now = format!("claude:{}", sid(2));
+        for signs_off in [true, false] {
+            let repo = crate::test_support::git_repo();
+            crate::test_support::trust_repo(repo.path());
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let [worker, lead, next] = [(); 3].map(|()| StandInProcess::spawn());
+            let call = |process: &StandInProcess, tool: &str, mut args: Value| {
+                let _ancestor = TestAncestor::bind(process.pid());
+                args["repo_path"] = json!(repo_str);
+                super::super::handle_tool_call(tool, &args)
+            };
+            let kickoff = || {
+                call(
+                    &lead,
+                    "waylode_kickoff_agent",
+                    json!({ "from_agent": "claude:lead", "to_agent": "claude:worker",
+                        "task_id": "next", "branch": "feat/next", "isolate_worktree": false,
+                        "claimed_files": ["src/a.rs"] }),
+                )
+            };
+            let register = |process: &StandInProcess, n: u8| {
+                call(
+                    process,
+                    "waylode_agent_register",
+                    json!({ "provider": "claude", "peer_id": "claude:worker",
+                        "provider_session_id": sid(n) }),
+                )
+            };
+            register(&worker, 1).unwrap();
+            call(
+                &worker,
+                "waylode_worktree_claim",
+                json!({ "agent_id": "claude:worker", "branch": "main", "claimed_files": ["src/a.rs"] }),
+            )
+            .unwrap();
+            let err = kickoff().expect_err("it is running");
+            assert!(err.contains("send it a message or a handoff"), "{err}");
+
+            // Between the two hooks, no peer has the process.
+            hook_records(&repo_str, worker.pid(), &sid(1), "exited", Some("clear"));
+            let err = kickoff().expect_err("its process goes on");
+            assert!(err.contains("claims_held"), "{err}");
+            assert!(err.contains("under no peer that can be named"), "{err}");
+
+            hook_records(&repo_str, worker.pid(), &sid(2), "idle", None);
+            let err = kickoff().expect_err("its process goes on");
+            assert!(err.contains("claims_held"), "{err}");
+            assert!(err.contains(&format!("goes on as '{now}'")), "{err}");
+            assert!(err.contains(&format!("ask '{now}' to register")), "{err}");
+            assert!(err.contains("waylode_agent_deregister"), "{err}");
+            assert!(!err.contains("send it a message"), "{err}");
+
+            let send = |to: &str| {
+                let args = json!({ "from_peer": "claude:lead", "to_peer": to, "body": "next?" });
+                call(&lead, "waylode_agent_send", args).unwrap()
+            };
+            let unread = send("claude:worker");
+            assert_ne!(unread["liveness"], "live", "{unread}");
+            assert_eq!(unread["delivery_outcome"], "requires_resume", "{unread}");
+            assert_eq!(send(&now)["liveness"], "live");
+
+            if signs_off {
+                let gone = call(
+                    &worker,
+                    "waylode_agent_deregister",
+                    json!({ "peer_id": "claude:worker" }),
+                )
+                .expect("its own name");
+                assert_eq!(gone["lane_released"], true, "{gone}");
+                assert_eq!(kickoff().expect("the name is free")["ok"], true);
+                register(&next, 3).expect("the next worker has the name");
+            } else {
+                register(&worker, 2).expect("its own name");
+                let err = kickoff().expect_err("it is running");
+                assert!(err.contains("send it a message or a handoff"), "{err}");
+                assert_eq!(send("claude:worker")["liveness"], "live");
+            }
         }
     }
 

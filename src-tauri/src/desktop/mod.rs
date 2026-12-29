@@ -2785,6 +2785,7 @@ mod tests {
             branch: None,
             role: None,
             turn_state: turn_state.into(),
+            end_reason: None,
             auto_wake,
             pid: None,
             proc_identity: None,

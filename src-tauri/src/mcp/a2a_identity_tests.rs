@@ -363,10 +363,7 @@ fn a_message_to_the_id_of_an_ended_session_waits_in_its_mailbox() {
         .expect("an exact name is stored for its owner");
         assert_eq!(sent["liveness"], "exited", "{sent}");
         assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
-        assert_eq!(
-            sent["delivery_outcome"], "queued_for_hook_boundary",
-            "{sent}"
-        );
+        assert_eq!(sent["delivery_outcome"], "requires_resume", "{sent}");
     }
     assert_eq!(pending_for(sid), 2);
 }

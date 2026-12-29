@@ -3444,12 +3444,14 @@ fn the_default_listing_filter_drops_and_counts_each_hidden_peer_by_reason() {
 
 #[test]
 fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
-    assert_eq!(deposit_outcome_for_liveness("resumable"), "requires_resume");
+    for ended in ["resumable", "exited"] {
+        assert_eq!(deposit_outcome_for_liveness(ended), "requires_resume");
+    }
     assert_eq!(
         deposit_outcome_for_liveness("dormant"),
         "queued_for_next_turn"
     );
-    for other in ["exited", "unknown", ""] {
+    for other in ["unknown", ""] {
         assert_eq!(
             deposit_outcome_for_liveness(other),
             "queued_for_hook_boundary"
