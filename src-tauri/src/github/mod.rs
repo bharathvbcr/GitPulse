@@ -4750,14 +4750,10 @@ pub(crate) fn parse_pr_branch_protection_graphql(
         let requires_code_owner_reviews = rule
             .get("requiresCodeOwnerReviews")
             .and_then(Value::as_bool);
-        let code_owner_approval_satisfied = match requires_code_owner_reviews {
-            Some(true) => {
-                let approved = review_decision.eq_ignore_ascii_case("APPROVED");
-                let blocked = merge_state.eq_ignore_ascii_case("BLOCKED");
-                Some(approved && !blocked)
-            }
-            _ => None,
-        };
+        // GitHub's review decision counts a required code owner review. The merge
+        // state does not say why it is BLOCKED, so it is no evidence of a missing one.
+        let code_owner_approval_satisfied = (requires_code_owner_reviews == Some(true))
+            .then(|| review_decision.eq_ignore_ascii_case("APPROVED"));
         let requires_conversation_resolution = rule
             .get("requiresConversationResolution")
             .and_then(Value::as_bool);
@@ -10428,6 +10424,26 @@ mod tests {
         assert_eq!(parsed.unresolved_thread_count, 1);
         assert!(!parsed.unresolved_threads_truncated);
         assert!(parsed.fallback_notice.is_none());
+
+        // A pending required check also reads as BLOCKED: with the review decision
+        // approved, no code owner's approval is missing.
+        for (decision, satisfied) in [
+            ("APPROVED", true),
+            ("REVIEW_REQUIRED", false),
+            ("CHANGES_REQUESTED", false),
+            ("", false),
+        ] {
+            let summary = parse_pr_branch_protection_graphql(
+                full.to_string().as_bytes(),
+                decision,
+                "BLOCKED",
+            );
+            assert_eq!(
+                summary.code_owner_approval_satisfied,
+                Some(satisfied),
+                "{decision}"
+            );
+        }
 
         // Permission error on branchProtectionRule preserves thread counts and sets fallback notice.
         let partial = serde_json::json!({

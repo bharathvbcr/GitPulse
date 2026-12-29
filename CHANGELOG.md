@@ -948,6 +948,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   request runs it. It no longer closes the pull request instead.
 - **Drafting a pull request.** A title and description drafted from commits or by AI are
   not filled in if you changed the branch or the text while they were being written.
+- **CODEOWNERS in the preflight.** An approved pull request that waits only for a check is
+  no longer reported as missing a code owner's approval.
 - **Pull requests across repositories.** The list shows only the pull requests of the
   selected view. When that view can't be loaded, the previous one no longer stays under
   its name.
