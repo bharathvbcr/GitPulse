@@ -23,7 +23,7 @@ fn beta_repo() -> Repo {
     fs::create_dir(&path).unwrap();
     crate::engine::git_cli::git_global(&["init", "-q", path.to_str().unwrap()]).unwrap();
     crate::test_support::trust_repo(&path);
-    let cache = path.join(".git/gitpulse/build-cache");
+    let cache = path.join(".git").join("gitpulse").join("build-cache");
     for (name, bytes) in [
         ("blobs/b3/b3_one", 4096),
         ("direct/ab/abcd.json", 100),

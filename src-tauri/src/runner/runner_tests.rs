@@ -4978,6 +4978,7 @@ fn a_chat_thread_never_reaches_the_machine_around_a_container() {
 /// A thread keeps the id of the runner it started with. Once that runner is
 /// removed, or removed and added again under a new id, the thread goes on by its
 /// host's alias, and the refusals of a runner found by its alias still hold.
+#[cfg(unix)]
 #[test]
 fn a_chat_thread_outlives_the_saved_runner_it_started_with() {
     use super::provision::RunnerTransport;
