@@ -1506,16 +1506,31 @@ fn scan_sublime_session(path: &Path, acc: &mut Accumulator) {
         }
     };
     let tabs = session.windows.into_iter().flat_map(|window| window.tabs);
+    let mut unreadable = BTreeSet::new();
     for repository in session.recent.into_iter().chain(tabs) {
         let Some(path) = repository.path else {
             continue;
         };
+        // Its real name is lost, and what replaced it can be another folder's.
+        if path.contains(char::REPLACEMENT_CHARACTER) {
+            unreadable.insert(path);
+            continue;
+        }
         let path = if cfg!(windows) {
             sublime_windows_path(path)
         } else {
             path
         };
         acc.push_repo(&path, None, "sublime_merge", None);
+    }
+    if !unreadable.is_empty() {
+        acc.push_warning_for(
+            "sublime_merge",
+            format!(
+                "Sublime Merge repositories whose folder name is not valid text: {}",
+                unreadable.len()
+            ),
+        );
     }
 }
 
@@ -1923,7 +1938,13 @@ fn scan_tower_plist_file(path: &Path, source: &str, acc: &mut Accumulator) {
         }
     };
     match parse_xml_plist_root(&text) {
-        Ok(root) => extract_tower_plist_node(&root, path, source, None, acc),
+        Ok(root) => {
+            let mut folders = TowerFolders {
+                file: path,
+                seen: BTreeMap::new(),
+            };
+            extract_tower_plist_node(&root, &mut folders, source, None, acc);
+        }
         Err(err) => acc.push_warning_for(
             source,
             format!("Could not parse bookmarks {}: {err}", path.display()),
@@ -2139,17 +2160,50 @@ fn parse_xml_plist_root(text: &str) -> Result<PlistValue, String> {
     parser.parse_value()
 }
 
+/// A folder's name is repeated for each repository in it, so a long one is cut.
+const TOWER_FOLDER_CHARS: usize = 200;
+
+/// A folder in Tower's list.
+struct TowerFolder {
+    name: String,
+    /// The bookmarks file, a count, the folder around this one, and its name.
+    /// Folders are told apart by it, and the import window shows the last two
+    /// parts of it when two groups have one name.
+    id: PathBuf,
+}
+
+struct TowerFolders<'a> {
+    file: &'a Path,
+    /// How many folders had each name inside a folder of each name.
+    seen: BTreeMap<(String, String), usize>,
+}
+
+impl TowerFolders<'_> {
+    fn folder(&mut self, name: &str, around: Option<&TowerFolder>) -> TowerFolder {
+        let name: String = name.chars().take(TOWER_FOLDER_CHARS).collect();
+        let around = around.map_or("Tower", |folder| folder.name.as_str());
+        // A separator in a name would add a part.
+        let part = |name: &str| name.replace(['/', '\\'], "_");
+        let (around, last) = (part(around), part(&name));
+        let count = self.seen.entry((around.clone(), last.clone())).or_default();
+        *count += 1;
+        let file = self.file.display();
+        let id = PathBuf::from(format!("{file}/{count}/{around}/{last}"));
+        TowerFolder { name, id }
+    }
+}
+
 fn extract_tower_plist_node(
     node: &PlistValue,
-    file: &Path,
+    folders: &mut TowerFolders,
     source: &str,
-    current_group: Option<&str>,
+    current_group: Option<&TowerFolder>,
     acc: &mut Accumulator,
 ) {
     match node {
         PlistValue::Array(items) => {
             for item in items {
-                extract_tower_plist_node(item, file, source, current_group, acc);
+                extract_tower_plist_node(item, folders, source, current_group, acc);
             }
         }
         PlistValue::Dict(_) => {
@@ -2167,8 +2221,7 @@ fn extract_tower_plist_node(
                 .and_then(PlistValue::as_str);
 
             if let Some(raw) = raw_path {
-                let group_id = current_group.map(|g| composite_group_id(file, g));
-                let group = current_group.zip(group_id.as_deref());
+                let group = current_group.map(|g| (g.name.as_str(), g.id.as_path()));
                 acc.push_repo(raw, name, source, group);
             }
 
@@ -2177,13 +2230,12 @@ fn extract_tower_plist_node(
                 .or_else(|| node.dict_get("bookmarks"))
                 .and_then(PlistValue::as_array)
             {
-                let next_group = if raw_path.is_none() {
-                    name.or(current_group)
-                } else {
-                    current_group
-                };
+                let inside = name
+                    .filter(|_| raw_path.is_none())
+                    .map(|name| folders.folder(name, current_group));
+                let next_group = inside.as_ref().or(current_group);
                 for child in children {
-                    extract_tower_plist_node(child, file, source, next_group, acc);
+                    extract_tower_plist_node(child, folders, source, next_group, acc);
                 }
             }
         }
@@ -2982,13 +3034,16 @@ mod tests {
             bytes[at..at + 4].copy_from_slice(b"caf\xe9");
         }
         std::fs::write(&file, bytes).unwrap();
-        let paths: Vec<_> = preview(None)
-            .repositories
-            .into_iter()
-            .map(|row| row.path)
-            .collect();
-        assert_eq!(paths.len(), 3);
-        assert!(paths.contains(&entry("café 日本")) && paths.contains(&entry("only-open")));
+        // A folder that has the name such bytes are shown as is not that one.
+        std::fs::create_dir_all(entry("caf\u{fffd}")).unwrap();
+        let odd = preview(None);
+        let mut paths: Vec<_> = odd.repositories.into_iter().map(|row| row.path).collect();
+        paths.sort();
+        let mut expected = [entry("café 日本"), entry("only-open")];
+        expected.sort();
+        assert_eq!(paths, expected);
+        assert_eq!(odd.warnings.len(), 1);
+        assert!(odd.warnings[0].ends_with(": 1"), "{:?}", odd.warnings);
 
         // An error that quoted the value would show it.
         std::fs::write(&file, r#"{ "recent": "a withheld message" }"#).unwrap();
@@ -2996,6 +3051,52 @@ mod tests {
         assert!(damaged.repositories.is_empty());
         assert_eq!(damaged.warnings.len(), 1);
         assert!(!damaged.warnings[0].contains("withheld"));
+    }
+
+    #[test]
+    fn tower_folders_with_one_name_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bookmarks-v2.plist");
+        let repo = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let url = url::Url::from_file_path(&path).unwrap();
+            format!("<dict><key>fileURL</key><string>{url}</string></dict>")
+        };
+        let folder = |name: &str, children: String| {
+            format!("<dict><key>name</key><string>{name}</string><key>children</key><array>{children}</array></dict>")
+        };
+        let text = [
+            folder("Acme", folder("Web", repo("a"))),
+            folder("Beta", folder("Web", repo("b") + &folder("", repo("c")))),
+            folder("Web", repo("d")),
+            folder("Web", repo("e")),
+        ]
+        .concat();
+        let text = format!("<plist><dict><key>children</key><array>{text}</array></dict></plist>");
+        std::fs::write(&file, text).unwrap();
+
+        let mut acc = Accumulator::default();
+        scan_tower_plist_file(&file, "tower", &mut acc);
+        assert!(acc.warnings.is_empty(), "{:?}", acc.warnings);
+        let file = file.display();
+        let found: Vec<_> = acc
+            .repositories
+            .iter()
+            .map(|row| (row.group.as_deref(), row.group_id.clone().unwrap()))
+            .collect();
+        let web = |rest: &str| (Some("Web"), format!("{file}/{rest}/Web"));
+        // A folder without a name is part of the one around it.
+        assert_eq!(
+            found,
+            [
+                web("1/Acme"),
+                web("1/Beta"),
+                web("1/Beta"),
+                web("1/Tower"),
+                web("2/Tower")
+            ]
+        );
     }
 
     #[test]
