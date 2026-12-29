@@ -4825,6 +4825,7 @@ done"#;
     #[cfg(unix)]
     #[test]
     fn a_running_manvi_stops_answering_when_its_repository_is_opened() {
+        crate::engine::process::forget_damaged_repositories();
         let serial = test_serial();
         let _none = bind_no_binary(&serial);
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4868,6 +4869,7 @@ done"#;
     #[cfg(unix)]
     #[test]
     fn a_running_manvi_is_replaced_when_a_folder_of_its_path_is_in_a_repository() {
+        crate::engine::process::forget_damaged_repositories();
         use std::os::unix::fs::PermissionsExt;
         let serial = test_serial();
         let tmp = tempfile::tempdir().expect("tempdir");

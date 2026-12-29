@@ -707,6 +707,7 @@ mod tests {
     /// What was found before a repository was opened is judged again afterwards.
     #[test]
     fn a_remembered_companion_is_judged_when_its_repository_is_opened() {
+        process::forget_damaged_repositories();
         let serial = crate::test_support::env::env_serial();
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg_file = tmp.path().join("cfg/tools.json");

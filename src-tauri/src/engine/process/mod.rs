@@ -77,6 +77,8 @@ pub(crate) use env::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
 pub(crate) use env::{is_injected_git_env, lc_ctype_from_inherited, strip_injected_git_env};
 pub use not_used::where_it_is_written;
 pub(crate) use not_used::{for_a_person, not_used};
+#[cfg(test)]
+pub(crate) use outside::forget_damaged_repositories;
 #[cfg(target_os = "macos")]
 pub(crate) use outside::is_outside;
 pub(crate) use outside::{
