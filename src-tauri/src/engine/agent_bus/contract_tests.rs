@@ -1031,6 +1031,75 @@ fn agents_that_answer_each_other_reach_the_limit() {
     let mut hops = Vec::new();
     for turn in 0..DEFAULT_MAX_HOPS + 2 {
         let from = if turn % 2 == 0 {
+#[test]
+fn work_done_on_an_offer_the_clock_closed_still_counts() {
+    let bus = Bus::new();
+    let root = bus.dir.path();
+    crate::test_support::commit_at(root, "base", 1_700_000_000, "a@b.test");
+    let work_ref = |id: &str| format!("{}{id}", crate::engine::handoff::REF_PREFIX);
+    let has_ref = |id: &str| {
+        !crate::test_support::git_stdout(root, &["for-each-ref", &work_ref(id)])
+            .trim()
+            .is_empty()
+    };
+    for id in ["h-late", "h-off"] {
+        crate::test_support::git_in(root, &["update-ref", &work_ref(id), "HEAD"]);
+        bus.offer(id, "claude:b", Some(now_epoch_ms() - 1)).unwrap();
+    }
+    transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:lead",
+        "h-off",
+        HandoffStatus::Cancelled,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!has_ref("h-off"), "a party ended it");
+
+    // Its addressee is at work and never said so. An unrelated write closes it.
+    bus.offer("h-next", "claude:c", None).unwrap();
+    let closed = get_work_handoff(bus.repo(), "h-late").unwrap().unwrap();
+    assert_eq!(closed.closed_by.as_deref(), Some(CLOSED_BY_TTL));
+    assert!(has_ref("h-late"), "the work it starts from stays");
+    let told: Vec<Option<String>> =
+        read_thread_messages(bus.repo(), Some("handoff-h-late"), None, 0)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter(|m| m.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND)
+            .map(|m| m.to_agent)
+            .collect();
+    assert_eq!(
+        told,
+        [
+            Some("claude:b".to_string()),
+            Some("claude:lead".to_string())
+        ]
+    );
+    assert!(!terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
+
+    let done = record_handoff_result(
+        bus.repo(),
+        "h-late",
+        HandoffStatus::Completed,
+        Some("done"),
+        None,
+        ResultCheck {
+            verified: true,
+            commits_ahead: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.note, None);
+    assert_eq!(done.handoff.status, HandoffStatus::Completed);
+    assert_eq!(done.handoff.verified, Some(true));
+    assert!(!has_ref("h-late"), "now it has ended");
+    assert!(terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
+}
+
             "claude:a"
         } else {
             "claude:b"

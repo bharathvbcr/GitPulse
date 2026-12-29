@@ -97,6 +97,8 @@ pub(crate) struct Offered {
     pub record: agent_bus::AgentWorkHandoff,
     pub message: agent_bus::AgentBusMessage,
     pub envelope: HandoffEnvelope,
+    /// Whether another clone can fetch the base, or why that is not known.
+    on_remote: (Option<bool>, Option<String>),
     target: a2a::SendTarget,
 }
 
@@ -221,6 +223,8 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     } else {
         None
     };
+    // Before the offer is out: the receiver must not wait on it, nor the caller believe it failed.
+    let on_remote = handoff::base_on_remote(repo, &envelope.base_oid);
     let (record, message) = agent_bus::create_work_handoff(
         &p.repo_path,
         p.origin,
@@ -249,7 +253,6 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             transfer_claims: p.transfer_claims,
             expires_at_ms: None,
             change_brief,
-            ..Default::default()
         },
     )
     .map_err(CommandError::into_message)
@@ -263,6 +266,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         record,
         message,
         envelope,
+        on_remote,
         target,
     })
 }
@@ -290,7 +294,7 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
     out["handoff_id"] = json!(envelope.handoff_id);
     out["thread_key"] = json!(handoff::thread_key(&envelope.handoff_id));
     out["base_oid"] = json!(envelope.base_oid);
-    let (on_remote, unknown) = handoff::base_on_remote(Path::new(&p.repo_path), &envelope.base_oid);
+    let (on_remote, unknown) = offered.on_remote.clone();
     out["base_on_remote"] = json!(on_remote);
     out["base_on_remote_note"] = json!(match on_remote {
         Some(true) => None,

@@ -592,7 +592,7 @@ impl AgentWorkHandoff {
     }
 
     /// This record as a read at `now_ms` returns it.
-    fn as_read_at(mut self, now_ms: u64) -> Self {
+    fn read_at(mut self, now_ms: u64) -> Self {
         self.lapsed = self.has_lapsed(now_ms);
         self
     }
@@ -7471,14 +7471,22 @@ fn close_by_ttl(handoff: &mut AgentWorkHandoff, now: u64) {
     handoff.updated_at_ms = now;
 }
 
-/// Tells the offerer of each closed handoff what became of it, on the handoff's own thread.
-/// Best effort: the record is already closed, and says so to anyone who reads it.
+/// Tells both peers of each closed handoff what became of it, on the handoff's own thread: the
+/// addressee may be at work on it without having said so. Best effort: the record is already
+/// closed, and says so to anyone who reads it.
 fn announce_closed_offers(lanes_dir: &Path, closed: &[AgentWorkHandoff]) {
-    for handoff in closed {
+    let told = closed.iter().flat_map(|handoff| {
+        let other = Some(&handoff.to_peer).filter(|to| **to != handoff.from_peer);
+        other
+            .into_iter()
+            .chain([&handoff.from_peer])
+            .map(move |peer| (handoff, peer))
+    });
+    for (handoff, peer) in told {
         let posted = prepare_bus_message(
             MessageOrigin::Agent,
             DELIVERY_NOTICE_SENDER,
-            Some(&handoff.from_peer),
+            Some(peer),
             Some(&handoff.thread_key),
             crate::engine::handoff::HANDOFF_UPDATE_KIND,
             &handoff_bus_body(handoff, DELIVERY_NOTICE_SENDER),
@@ -7613,6 +7621,14 @@ pub fn create_work_handoff(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+impl AgentWorkHandoff {
+    /// Whether only the clock ended it. Nobody said the work is over, so its addressee may still
+    /// be on it: the row it answers and the commit it starts from stay, and a result counts.
+    fn ended_by_clock(&self) -> bool {
+        self.status == HandoffStatus::Cancelled && self.closed_by.as_deref() == Some(CLOSED_BY_TTL)
+    }
+}
+
         .map(|s| sanitize_token("base_commit", s, 128))
         .transpose()?;
     let head_commit = offer
@@ -7704,8 +7720,8 @@ pub fn create_work_handoff(
         .expires_at_ms
         .or_else(|| Some(now.saturating_add(HANDOFF_DEFAULT_TTL_MS)));
 
-    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let (handoff, msg, closed) = with_bus_lock(&lanes_dir, true, || {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (handoff, msg) = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
         let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
         if state.has_id(&handoff_id) {
@@ -7784,12 +7800,9 @@ pub fn create_work_handoff(
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
         announce_closed_offers(&lanes_dir, &closed);
-        Ok((handoff, msg, closed))
+        Ok((handoff, msg))
     })?;
 
-    for ended in &closed {
-        release_work_ref_if_ended(&repo, ended);
-    }
     #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(&msg);
     Ok((handoff, msg))
@@ -7835,7 +7848,7 @@ pub fn transition_work_handoff(
 
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let now = now_epoch_ms();
-    let (moved, closed) = with_bus_lock(&lanes_dir, true, || {
+    let moved = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
         let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
         let Some(idx) = state.handoffs.iter().position(|h| h.handoff_id == clean_id) else {
@@ -7870,7 +7883,7 @@ pub fn transition_work_handoff(
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;
             announce_closed_offers(&lanes_dir, &closed);
-            return Ok((None, closed));
+            return Ok(None);
         }
 
         let mut updated = state.handoffs[idx].clone();
@@ -7951,11 +7964,8 @@ pub fn transition_work_handoff(
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
         announce_closed_offers(&lanes_dir, &closed);
-        Ok((Some((updated, msg, bus_transfer)), closed))
+        Ok(Some((updated, msg, bus_transfer)))
     })?;
-    for ended in &closed {
-        release_work_ref_if_ended(&repo, ended);
-    }
     let Some((mut handoff, msg, bus_transfer_opt)) = moved else {
         return Err(CommandError::from(format!(
             "handoff_lapsed: the offer '{clean_id}' passed its time limit before anyone accepted it and is now cancelled; ask for a new one"
@@ -7995,9 +8005,10 @@ pub fn transition_work_handoff(
 
 /// The one place a handoff's snapshot ref is released when its record ends (completed, failed,
 /// cancelled or declined), whoever ended it: the result tool, an agent's transition or a person
-/// in the UI. A blocked handoff may resume, so its ref stays. Runs outside the bus lock.
+/// in the UI. A blocked handoff may resume, and one the clock ended may be at work, so their refs
+/// stay until the 14-day sweep. Runs outside the bus lock.
 fn release_work_ref_if_ended(repo: &Path, handoff: &AgentWorkHandoff) {
-    if handoff.status.is_terminal() {
+    if handoff.status.is_terminal() && !handoff.ended_by_clock() {
         crate::engine::handoff::drop_work_ref(repo, &handoff.handoff_id);
     }
 }
@@ -8084,7 +8095,11 @@ pub fn record_handoff_result(
             }
             return Ok(None);
         };
-        let current = state.handoffs[idx].status;
+        let current = if state.handoffs[idx].ended_by_clock() {
+            HandoffStatus::Offered
+        } else {
+            state.handoffs[idx].status
+        };
         let via = [HandoffStatus::Accepted, HandoffStatus::InProgress]
             .into_iter()
             .find(|mid| current.can_transition_to(*mid) && mid.can_transition_to(next));
@@ -8149,14 +8164,15 @@ pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandErro
 }
 
 /// Thread keys of the handoffs whose record has ended, read best-effort beside `messages.json`
-/// (an unreadable file reads as none, which pins more rather than less).
+/// (an unreadable file reads as none, which pins more rather than less). One only the clock ended
+/// is not among them: a late result still has to find the offer it answers.
 fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
     read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
         .map(|state| {
             state
                 .handoffs
                 .into_iter()
-                .filter(|h| h.status.is_terminal())
+                .filter(|h| h.status.is_terminal() && !h.ended_by_clock())
                 .map(|h| h.thread_key)
                 .collect()
         })
@@ -8182,7 +8198,7 @@ pub fn get_work_handoff(
             .handoffs
             .into_iter()
             .find(|h| h.handoff_id == clean_id)
-            .map(|h| h.as_read_at(now)))
+            .map(|h| h.read_at(now)))
     })
 }
 
@@ -8248,7 +8264,7 @@ pub fn list_work_handoffs_filtered(
                         || alias_matches_set(&h.to_peer, aliases)
                 })
             })
-            .map(|h| h.as_read_at(now))
+            .map(|h| h.read_at(now))
             .collect();
         out.sort_by_key(|h| std::cmp::Reverse((h.updated_at_ms, h.seq)));
         Ok(out)

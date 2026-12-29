@@ -15,7 +15,8 @@
 
 use crate::engine::agent_bus::{self, AgentBusMessage, MAX_MESSAGE_BODY_BYTES};
 use crate::engine::git_cli::{
-    self, git_captured, git_captured_with_stdin, git_text, git_with_index,
+    self, git_captured, git_captured_with_stdin, git_captured_with_stdin_timeout, git_text,
+    git_with_index,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
@@ -802,12 +803,37 @@ fn unknown_commit(what: &str, id: &str) -> String {
     )
 }
 
+/// Longest [`base_on_remote`] looks. It is a hint beside an answer, not worth waiting for.
+const ON_REMOTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Whether a remote-tracking ref of this repository contains `base`, as last fetched: `Some(true)`
 /// means another clone can fetch it, `Some(false)` that no fetched remote branch holds it, and
-/// `None`, with the reason, that this could not be told. It never contacts a remote.
+/// `None`, with the reason, that this could not be told, or not in time. It never contacts a
+/// remote.
 pub fn base_on_remote(repo: &Path, base: &str) -> (Option<bool>, Option<String>) {
+    base_on_remote_within(repo, base, ON_REMOTE_BUDGET)
+}
+
+fn base_on_remote_within(
+    repo: &Path,
+    base: &str,
+    budget: std::time::Duration,
+) -> (Option<bool>, Option<String>) {
+    let until = std::time::Instant::now() + budget;
+    // Whether git named anything.
     let ask = |args: &[&str]| -> Result<bool, String> {
-        let ran = git_captured(repo, args).map_err(crate::ipc_error::CommandError::into_message)?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let late = || "whether a remote branch holds the commit was not told in time".to_string();
+        if left.is_zero() {
+            return Err(late());
+        }
+        let ran = git_captured_with_stdin_timeout(repo, args, &[], left).map_err(|e| {
+            if std::time::Instant::now() >= until {
+                late()
+            } else {
+                e.into_message()
+            }
+        })?;
         if ran.success {
             Ok(!ran.stdout.trim_ascii().is_empty())
         } else {
@@ -821,17 +847,16 @@ pub fn base_on_remote(repo: &Path, base: &str) -> (Option<bool>, Option<String>)
     if let Err(why) = oid("base_oid", base) {
         return (None, Some(why));
     }
-    let contains = format!("--contains={base}");
-    match ask(&["for-each-ref", &contains, "--count=1", "refs/remotes/"]) {
-        Ok(true) => (Some(true), None),
-        Ok(false) => match ask(&["for-each-ref", "--count=1", "refs/remotes/"]) {
-            Ok(true) => (Some(false), None),
-            Ok(false) => (
-                None,
-                Some("this clone has no remote-tracking branches".into()),
-            ),
-            Err(why) => (None, Some(why)),
-        },
+    let told = ask(&["for-each-ref", "--count=1", "refs/remotes/"]).and_then(|any| {
+        if !any {
+            return Err("this clone has no remote-tracking branches".into());
+        }
+        // One walk down from the base, which ends at the first commit no remote branch holds.
+        // Asking each branch whether it contains the base walks once per branch.
+        ask(&["rev-list", "--max-count=1", base, "--not", "--remotes"]).map(|ahead| !ahead)
+    });
+    match told {
+        Ok(held) => (Some(held), None),
         Err(why) => (None, Some(why)),
     }
 }
@@ -1618,6 +1643,15 @@ mod tests {
         git_in(root, &["commit", "-q", "-am", "local only"]);
         let local = head_oid(root).unwrap();
         assert_eq!(base_on_remote(root, &local), (Some(false), None));
+        // A remote branch further on holds it too.
+        git_in(root, &["update-ref", "refs/remotes/origin/ahead", &local]);
+        git_in(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(base_on_remote(root, &base), (Some(true), None));
+
+        // Not told in time is neither answer.
+        let (late, why) = base_on_remote_within(root, &base, std::time::Duration::ZERO);
+        assert_eq!(late, None);
+        assert!(why.unwrap().contains("in time"));
 
         let (unknown, why) = base_on_remote(root, &"9".repeat(40));
         assert_eq!(unknown, None);
