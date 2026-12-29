@@ -65,7 +65,7 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(src).toContain('data-testid="stack-submit-preview"');
     expect(src).toContain('data-testid="stack-submit-execute-btn"');
     expect(src).toContain("planStackPrChain");
-    expect(src).toContain("buildStackNavigationTable");
+    expect(src).toContain("stackCreateAction(plan, item, created, {");
   });
 
   it("wires Split Recipes, Broadcast Input warning banner, and raised agent scrollback cap", () => {

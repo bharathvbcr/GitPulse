@@ -58,7 +58,7 @@ describe("a change Manvi refuses", () => {
     expect(compareRef("feat", three, "mirror")).toBeNull();
     const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
     expect(read("../components/github/PullRequestCreate.svelte")).toContain("compareHead: compareRef(branch, remotes, to?.remote)");
-    expect(read("../components/CodeStackViewer.svelte")).toContain("compareRef(item.branch, stackPrRemotes)");
+    expect(read("../components/CodeStackViewer.svelte")).toContain("compareRef(item.branch, stackPrRemotes, action.head_remote)");
     expect(read("../components/GitHubPanel.svelte")).toContain("remotes={ctx.remotes}");
   });
 
