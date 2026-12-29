@@ -326,6 +326,19 @@ fn from_session(by: &Option<String>, notice: &crate::alerts::Notice) -> bool {
     by.is_some() && *by == notice.provider_session_id
 }
 
+/// Which of [`OrchestratedRecord::displaced`] `notice` comes from.
+fn displaced_at(
+    displaced: &[(String, Option<Instant>)],
+    notice: &crate::alerts::Notice,
+) -> Option<usize> {
+    displaced
+        .iter()
+        .position(|(agent, _)| notice.provider_session_id.as_ref() == Some(agent))
+}
+
+/// Most of [`OrchestratedRecord::displaced`] that are kept.
+const MAX_DISPLACED: usize = 16;
+
 /// Metadata attached when [`spawn_at_with_isolation`] spawns an orchestrated child.
 #[derive(Debug, Clone)]
 pub(crate) struct ChildSpawnMeta {
@@ -986,10 +999,21 @@ struct OrchestratedRecord {
     /// When `owner` reported the start of the turn it is in, until it reports the end of it. An
     /// agent it starts in this terminal reports a status here too, and ends, while it works on.
     owner_turn: Option<Instant>,
-    /// A key that interrupts an agent was pressed since that turn began. No hook reports it.
-    owner_interrupted: bool,
-    /// The last agent session other than `owner` that reported a prompt here and not its end.
+    /// The shell had marked a command as running when that turn began: the agent runs in it.
+    owner_in_command: bool,
+    /// `owner` reports the end of its session, so another agent here is no sign that it is gone.
+    /// Claude Code does; Antigravity does not, and Codex is not known to.
+    owner_reports_end: bool,
+    /// When a key that can interrupt an agent was last pressed in that turn. No hook reports an
+    /// interruption, and the key can also have closed a menu or left an edit mode.
+    owner_interrupted: Option<Instant>,
+    /// The last agent session other than `owner` that reported a prompt here, and since then
+    /// neither its end nor a new start.
     other_prompted: Option<String>,
+    /// The agent sessions that were `owner` before another took their place, the last one at the
+    /// end, and when the turn each was in began. One takes the place back when it reports that it is
+    /// there after all.
+    displaced: Vec<(String, Option<Instant>)>,
     /// The agent session whose hook reported the status last, when it said which. A second agent
     /// in this terminal reports here too.
     status_by: Option<String>,
@@ -1189,16 +1213,29 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                         );
                         // An agent that was killed reported no end, and the next one here is not
                         // one that it started.
-                        let at_its_line = record
-                            .telemetry
-                            .0
-                            .lock()
-                            .is_ok_and(|tel| shell_at_its_line(&tel));
+                        let in_command = record.owner_in_command;
+                        let lost_turn = in_command && record.owner_turn.is_some();
+                        let at_its_line = record.telemetry.0.lock().is_ok_and(|mut tel| {
+                            let at_its_line = shell_at_its_line(in_command, &tel);
+                            let says_work =
+                                tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state));
+                            if at_its_line && lost_turn && says_work {
+                                crate::terminal::apply_telemetry_events(
+                                    &mut tel,
+                                    vec![crate::alerts::scan::TelemetryEvent::Osc7501Clear],
+                                );
+                                record.telemetry.1.notify_all();
+                            }
+                            at_its_line
+                        });
                         if at_its_line {
                             record.owner = None;
                             record.owner_turn = None;
-                            record.owner_interrupted = false;
+                            record.owner_in_command = false;
+                            record.owner_reports_end = false;
+                            record.owner_interrupted = None;
                             record.other_prompted = None;
+                            record.displaced.clear();
                         }
                     }
                 }
@@ -1390,8 +1427,11 @@ impl OrchestrationRegistry {
                 prompted_by: None,
                 owner: None,
                 owner_turn: None,
-                owner_interrupted: false,
+                owner_in_command: false,
+                owner_reports_end: false,
+                owner_interrupted: None,
                 other_prompted: None,
+                displaced: Vec::new(),
                 status_by: None,
                 status_at: None,
                 dialog_typed: false,
@@ -1592,8 +1632,11 @@ impl OrchestrationRegistry {
                     prompted_by: None,
                     owner: None,
                     owner_turn: None,
-                    owner_interrupted: false,
+                    owner_in_command: false,
+                    owner_reports_end: false,
+                    owner_interrupted: None,
                     other_prompted: None,
+                    displaced: Vec::new(),
                     status_by: None,
                     status_at: None,
                     dialog_typed: false,
@@ -1915,8 +1958,8 @@ impl OrchestrationRegistry {
                 if bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x03)) {
                     rec.unsubmitted = false;
                 }
-                if rec.owner_turn.is_some() && interrupts_agent(bytes) {
-                    rec.owner_interrupted = true;
+                if rec.owner_turn.is_some() && !rec.owner_reports_end && interrupts_agent(bytes) {
+                    rec.owner_interrupted = Some(Instant::now());
                 }
                 match origin {
                     InputOrigin::Human => {
@@ -2025,6 +2068,7 @@ impl OrchestrationRegistry {
         let Some(event_name) = notice.event else {
             return;
         };
+        let its_line = self.is_agent_of(notice);
         if !self.note_hook_hold(notice, event_name) {
             return;
         }
@@ -2082,8 +2126,9 @@ impl OrchestrationRegistry {
             if rec.ended {
                 return;
             }
-            // Only the child's own session says its line was taken.
-            if clear_dirty_prompt && (rec.owner.is_none() || from_session(&rec.owner, notice)) {
+            // Only the child's own session says its line was taken, not one that this prompt put
+            // in its place.
+            if clear_dirty_prompt && its_line {
                 rec.human_dirty_prompt = false;
             }
             let (lock, cvar) = &*rec.telemetry;
@@ -2101,6 +2146,16 @@ impl OrchestrationRegistry {
             cvar.notify_all();
         }
         self.changed.notify_all();
+    }
+
+    /// Whether `notice` comes from the agent that the terminal is taken to belong to, or that it
+    /// belonged to before another took the place. The first to report is that agent.
+    fn is_agent_of(&self, notice: &crate::alerts::Notice) -> bool {
+        self.lock().sessions.get(&notice.key).is_some_and(|rec| {
+            rec.owner.is_none()
+                || from_session(&rec.owner, notice)
+                || displaced_at(&rec.displaced, notice).is_some()
+        })
     }
 
     /// What a hook report says about the input a session is held from: a
@@ -2124,32 +2179,79 @@ impl OrchestrationRegistry {
             {
                 rec.owner.clone_from(&notice.provider_session_id);
             }
+            // Taken for gone, and there after all: it got a prompt, or a tool call of the turn it was
+            // in ended or asks for permission.
+            if !notice.subagent {
+                let back = displaced_at(&rec.displaced, notice).filter(|at| match event_name {
+                    "prompt_submitted" => true,
+                    "tool_finished" | "permission_request" => rec.displaced[*at].1.is_some(),
+                    _ => false,
+                });
+                // Those that came after it were its own, or are gone.
+                if let Some((agent, turn)) = back.and_then(|at| rec.displaced.drain(at..).next()) {
+                    rec.owner = Some(agent);
+                    rec.owner_turn = turn;
+                    rec.owner_interrupted = None;
+                    rec.other_prompted = None;
+                }
+            }
+            if event_name == "session_start" && from_session(&rec.other_prompted, notice) {
+                rec.other_prompted = None;
+            }
             // An agent that is gone, or that went on to a new session, may never report the end of
-            // the old one. Another takes its place when it gets a prompt after the owner was
-            // interrupted, or a second one: an agent run as a tool call gets one and ends.
+            // the old one. Between turns it has none to protect, so whoever gets a prompt takes its
+            // place. In a turn, that is one with a prompt after the owner was interrupted, or with a
+            // second one in one run: an agent run as a tool call gets one and ends. Antigravity
+            // reports no start, so a second prompt of it may as well be a second run that goes on
+            // with the conversation.
             if event_name == "prompt_submitted"
                 && !notice.subagent
                 && notice.provider_session_id.is_some()
                 && !from_session(&rec.owner, notice)
             {
                 let next = notice.provider_session_id.clone();
-                if rec.owner_interrupted || rec.other_prompted == next {
-                    // Should the old one be there after all, its next prompt takes the place back.
-                    rec.other_prompted = std::mem::replace(&mut rec.owner, next);
+                // Only Antigravity says whether it is fully idle.
+                let second = rec.other_prompted == next && notice.fully_idle.is_none();
+                if rec.owner_turn.is_none() || rec.owner_interrupted.is_some() || second {
+                    let turn = rec.owner_turn.take();
+                    if let Some(before) = std::mem::replace(&mut rec.owner, next) {
+                        rec.displaced.retain(|(agent, _)| *agent != before);
+                        if rec.displaced.len() >= MAX_DISPLACED {
+                            rec.displaced.remove(0);
+                        }
+                        rec.displaced.push((before, turn));
+                    }
+                    rec.owner_interrupted = None;
+                    rec.other_prompted = None;
                 } else {
                     rec.other_prompted = next;
                 }
             }
             if from_session(&rec.owner, notice) && !notice.subagent {
+                rec.owner_reports_end = notice.label == "Claude Code";
                 match event_name {
                     "prompt_submitted" => {
                         rec.owner_turn = Some(Instant::now());
-                        rec.owner_interrupted = false;
+                        rec.owner_in_command =
+                            rec.telemetry.0.lock().is_ok_and(|tel| tel.command_running);
+                        rec.owner_interrupted = None;
+                    }
+                    // It works on: what another agent reported came from one that it runs, and a
+                    // key pressed before did not interrupt it.
+                    "tool_finished" | "permission_request" if rec.owner_turn.is_some() => {
+                        rec.other_prompted = None;
+                        if event_name == "permission_request"
+                            || rec
+                                .owner_interrupted
+                                .is_some_and(|at| at.elapsed() >= INTERRUPTED_CALL_GRACE)
+                        {
+                            rec.owner_interrupted = None;
+                        }
                     }
                     "turn_finished" | "agent_completed" | "idle_prompt" | "error"
                     | "session_ended" => {
                         rec.owner_turn = None;
-                        rec.owner_interrupted = false;
+                        rec.owner_interrupted = None;
                     }
                     _ => {}
                 }
@@ -2195,6 +2297,9 @@ impl OrchestrationRegistry {
                         }
                         if from_session(&rec.other_prompted, notice) {
                             rec.other_prompted = None;
+                        }
+                        if let Some(at) = displaced_at(&rec.displaced, notice) {
+                            rec.displaced.remove(at);
                         }
                         if its_status {
                             rec.status_by = None;
@@ -3858,8 +3963,9 @@ fn busy_unmarked(state: &TerminalSessions, session_id: &str, launcher: &str) -> 
 /// blocked, a dialog of its waits for an answer, or it is in a turn while another agent it
 /// started there reports something else.
 ///
-/// No hook runs when a turn is interrupted, so a report that work began can outlast it. `seen`
-/// settles that for the session that made the report, unless a question of it is still open.
+/// No hook runs when a turn is interrupted or an agent is killed, so a report that work began can
+/// outlast it. `seen` settles that for the session that made the report, unless a question is still
+/// open.
 fn agent_reports_work(
     session_id: &str,
     rec: &OrchestratedRecord,
@@ -3872,7 +3978,7 @@ fn agent_reports_work(
             && by
                 .as_deref()
                 .zip(since)
-                .is_some_and(|(agent, since)| seen.is_idle(session_id, agent, since))
+                .is_some_and(|(agent, since)| seen.is_over(session_id, agent, since))
     };
     let status = tel.herdr_status.as_ref().is_some_and(|h| {
         at_work(h.state)
@@ -3889,16 +3995,23 @@ fn at_work(state: crate::alerts::scan::HerdrState) -> bool {
 }
 
 /// Whether the first agent of the terminal is in a turn, whatever an agent it started there
-/// reported since. A shell that reports its prompts and runs nothing is back at its line, so an
-/// agent that was killed in it, and reported no end, is over.
+/// reported since. An agent that was killed in a shell reports no end; the shell back at its line
+/// says it.
 fn owner_in_turn(rec: &OrchestratedRecord, tel: &crate::terminal::SessionTelemetry) -> bool {
-    rec.owner_turn.is_some() && !shell_at_its_line(tel)
+    rec.owner_turn.is_some() && !shell_at_its_line(rec.owner_in_command, tel)
 }
 
-/// Whether the session is a shell that reports its prompts and is at one now.
-fn shell_at_its_line(tel: &crate::terminal::SessionTelemetry) -> bool {
-    tel.prompt_key.is_some() && !tel.command_running
+/// Whether the session is a shell that runs nothing now. One that an agent started reports its
+/// prompts; of a person's own it is known once the command is over that it had marked as running
+/// when the first agent's turn began (`in_command`). Without that mark nothing can be told: the
+/// shell, or another one inside it, may mark its prompts only.
+fn shell_at_its_line(in_command: bool, tel: &crate::terminal::SessionTelemetry) -> bool {
+    (tel.prompt_key.is_some() || in_command) && !tel.command_running
 }
+
+/// How long after a key interrupted a turn the calls that it stopped may still report their end.
+/// Codex runs Claude Code's hooks file, which reports those like any other call that finished.
+const INTERRUPTED_CALL_GRACE: Duration = Duration::from_secs(3);
 
 /// How long after a hook reported the start of a turn the session scan is not believed when it
 /// calls that session idle: Claude Code writes its session list on its own time, after the hook.
@@ -3909,20 +4022,21 @@ const TURN_START_GRACE: Duration = Duration::from_secs(10);
 struct AgentsInTerminals {
     /// Those not known to be idle: the peer id of one, by terminal.
     at_work: HashMap<String, String>,
-    /// Terminal and session of those that the session scan itself found between turns.
-    idle: BTreeSet<(String, String)>,
+    /// Terminal and session of those in no turn, whatever they reported last: the session scan
+    /// itself found them between turns, or their process is gone.
+    over: BTreeSet<(String, String)>,
     /// When the scan began; `None` when there was none.
     looked_at: Option<Instant>,
 }
 
 impl AgentsInTerminals {
-    /// Whether agent session `agent` in terminal `session_id` was seen idle, late enough after it
-    /// reported at `since` that a turn began.
-    fn is_idle(&self, session_id: &str, agent: &str, since: Instant) -> bool {
+    /// Whether agent session `agent` in terminal `session_id` was seen idle or gone, late enough
+    /// after it reported at `since` that a turn began.
+    fn is_over(&self, session_id: &str, agent: &str, since: Instant) -> bool {
         self.looked_at
             .is_some_and(|at| at.saturating_duration_since(since) >= TURN_START_GRACE)
             && self
-                .idle
+                .over
                 .contains(&(session_id.to_owned(), agent.to_ascii_lowercase()))
     }
 }
@@ -3971,8 +4085,17 @@ fn agents_in_terminals(repo_path: &str) -> Result<AgentsInTerminals, String> {
                 session_of(&second.peer_id)?,
             ))
         });
-    let idle = seen_idle
+    // Killed, on its own or with the agent that ran it. The process its hooks recorded was looked
+    // for; one that no scan could see is not known to be gone.
+    let gone = listing
+        .peers
+        .iter()
+        .filter(|p| matches!(p.liveness.as_str(), "exited" | "resumable") && !p.is_running())
+        .filter(|p| p.record.pid.is_some() && p.record.proc_start_ns.is_some())
+        .filter_map(|p| Some((p.terminal()?, p.record.provider_session_id.as_deref()?)));
+    let over = seen_idle
         .chain(second_idle)
+        .chain(gone)
         .map(|(terminal, agent)| (terminal.to_owned(), agent.to_ascii_lowercase()))
         .collect();
     let second = listing
@@ -3989,7 +4112,7 @@ fn agents_in_terminals(repo_path: &str) -> Result<AgentsInTerminals, String> {
         .collect();
     Ok(AgentsInTerminals {
         at_work,
-        idle,
+        over,
         looked_at,
     })
 }
@@ -11824,6 +11947,7 @@ pub(crate) mod tests {
             let (state, _guard, repo, token) = idle_agent("codex");
             let report = |event: &'static str, session: &str| {
                 let mut notice = hook_report("term-100-b", event, None);
+                notice.label = "Codex".into();
                 notice.provider_session_id = Some(session.into());
                 state.orchestration.note_hook_lifecycle(&notice);
             };
@@ -11848,6 +11972,151 @@ pub(crate) mod tests {
             report("turn_finished", "nested");
             assert!(not_idle(&state, &repo, &token), "{keys:?}");
             report("turn_finished", "next");
+            close_child(&state, &repo).expect("its turn is over");
+        }
+    }
+
+    /// An agent runs others as tool calls while it is in a turn. A second run that goes on with
+    /// the conversation of the first is no sign that the agent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_run_twice_by_another_does_not_take_its_place() {
+        // Antigravity reports no start and no end of a run, the other agent each start. Where one
+        // process gets every prompt, what the first agent does in between tells.
+        for (antigravity, starts_each, between) in [
+            (true, false, None),
+            (true, false, Some("tool_finished")),
+            (false, true, None),
+            (false, false, Some("tool_finished")),
+            (false, false, Some("permission_request")),
+        ] {
+            let (state, _guard, repo, token) = idle_agent("claude");
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, Some("aa"));
+                notice.provider_session_id = Some(session.into());
+                if antigravity && session == "nested" {
+                    notice.fully_idle = Some(event != "prompt_submitted");
+                }
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            let case = format!("{antigravity} {starts_each} {between:?}");
+            report("session_start", "own");
+            report("prompt_submitted", "own");
+            for run in 0..3 {
+                if starts_each || (run == 0 && !antigravity) {
+                    report("session_start", "nested");
+                }
+                report("prompt_submitted", "nested");
+                report("turn_finished", "nested");
+                assert!(not_idle(&state, &repo, &token), "{case} {run}");
+                let err = close_child(&state, &repo).unwrap_err();
+                assert!(err.contains("agent_at_work"), "{case} {run}");
+                if let Some(event) = between {
+                    report(event, "own");
+                    report("tool_finished", "own");
+                }
+            }
+            report("turn_finished", "own");
+            close_child(&state, &repo).expect("its turn is over");
+        }
+    }
+
+    /// Between turns an agent has none to protect, and Antigravity reports no end of a
+    /// conversation: the one that the person goes on with has its own turn from its first prompt.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_conversation_has_its_own_turn_from_its_first_prompt() {
+        let (state, _guard, repo, token) = idle_agent("agy");
+        let report = |event: &'static str, session: &str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some(session.into());
+            if session != "nested" {
+                notice.label = "Antigravity".into();
+                notice.fully_idle = Some(event != "prompt_submitted");
+            }
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let line_in_use = || state.orchestration.lock().sessions["term-100-b"].human_dirty_prompt;
+        for (turn, session) in ["one", "two", "one", "two"].into_iter().enumerate() {
+            report("prompt_submitted", session);
+            for _ in 0..2 {
+                report("session_start", "nested");
+                report("prompt_submitted", "nested");
+                report("turn_finished", "nested");
+                assert!(not_idle(&state, &repo, &token), "{turn}");
+                let err = close_child(&state, &repo).unwrap_err();
+                assert!(err.contains("agent_at_work"), "{turn}");
+            }
+            report("turn_finished", session);
+            assert!(!not_idle(&state, &repo, &token), "{turn}");
+        }
+
+        // An agent left running in the background does not take the line the person types on.
+        person_presses(&state, b"partial");
+        assert!(line_in_use());
+        report("session_start", "nested");
+        report("prompt_submitted", "nested");
+        assert!(line_in_use());
+        report("prompt_submitted", "two");
+        assert!(!line_in_use());
+        report("turn_finished", "nested");
+        assert!(not_idle(&state, &repo, &token));
+        report("turn_finished", "two");
+        close_child(&state, &repo).expect("its turn is over");
+    }
+
+    /// Escape also closes a menu or leaves an edit mode, and the turn goes on. One that reports the
+    /// end of its session keeps its place; of another, what it does next says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_interrupted_nothing_gives_no_other_agent_the_place() {
+        // Before the agent runs another one: it asked for permission, or a call of it ended too
+        // late to be the one the key stopped. After: any call of it ended, or it got a prompt.
+        for (agent, before, waits, after) in [
+            ("Claude Code", None, false, None),
+            ("Codex", Some("permission_request"), false, None),
+            ("Codex", Some("tool_finished"), true, None),
+            ("Codex", Some("tool_finished"), false, Some("tool_finished")),
+            ("Codex", None, false, Some("tool_finished")),
+            ("Codex", None, false, Some("prompt_submitted")),
+        ] {
+            let (state, _guard, repo, token) = idle_agent("claude");
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, Some("aa"));
+                notice.label = agent.into();
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            let case = format!("{agent} {before:?} {waits} {after:?}");
+            report("session_start", "own");
+            report("prompt_submitted", "own");
+            person_presses(&state, b"\x1b");
+            if waits {
+                let mut inner = state.orchestration.lock();
+                let rec = inner.sessions.get_mut("term-100-b").unwrap();
+                rec.owner_interrupted = Instant::now().checked_sub(INTERRUPTED_CALL_GRACE);
+                assert!(rec.owner_interrupted.is_some());
+            }
+            if let Some(event) = before {
+                report(event, "own");
+                report("tool_finished", "own");
+            }
+            // One tool call can run several.
+            for nested in ["nested", "later"] {
+                report("session_start", nested);
+                report("prompt_submitted", nested);
+                report("turn_finished", nested);
+            }
+            if let Some(event) = after {
+                report(event, "own");
+                report("prompt_submitted", "nested");
+                report("turn_finished", "nested");
+            }
+            assert!(not_idle(&state, &repo, &token), "{case}");
+            let err = close_child(&state, &repo).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{case}");
+            report("turn_finished", "own");
+            assert!(!not_idle(&state, &repo, &token), "{case}");
             close_child(&state, &repo).expect("its turn is over");
         }
     }
@@ -11892,6 +12161,113 @@ pub(crate) mod tests {
         let inner = state.orchestration.lock();
         let tel = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
         assert!(tel.herdr_status.is_none());
+    }
+
+    /// A shell that a person opened has no key to report its prompts with. The mark on the command
+    /// that the agent ran in says when that is over.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_killed_in_a_persons_shell_is_over_with_its_command() {
+        let runs: &[u8] = b"\x1b]133;C\x07";
+        let is_killed: &[u8] = b"\x1b]133;D;137\x07\x1b]133;A\x07";
+        let prompt_only: &[u8] = b"\x1b]133;A\x07";
+        // The last shell marks no command, so its prompts do not say what it runs.
+        for (starts, ends, later, over) in [
+            (runs, is_killed, false, true),
+            (runs, is_killed, true, true),
+            (prompt_only, prompt_only, true, false),
+        ] {
+            let (state, _guard, repo, _token) = idle_agent("shell");
+            let prints = |bytes: &[u8]| {
+                state
+                    .orchestration
+                    .observe_output_from_host("term-100-b", bytes);
+                let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+                let sync = state.orchestration.sync_screen("term-100-b", patient);
+                assert!(sync.caught_up);
+            };
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, None);
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            prints(starts);
+            report("session_start", "own");
+            report("prompt_submitted", "own");
+            assert!(close_child(&state, &repo).is_err());
+            prints(ends);
+            if later {
+                prints(starts);
+                for event in ["session_start", "prompt_submitted", "turn_finished"] {
+                    report(event, "next");
+                }
+                report("session_ended", "next");
+                prints(ends);
+            }
+            let closed = close_child(&state, &repo);
+            assert_eq!(closed.is_ok(), over, "{later}");
+        }
+    }
+
+    /// Interrupted, an agent stops the one it ran, and that one had reported last. Neither says
+    /// anything more: the session list calls the first one idle, and the other's process is gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_killed_with_an_interrupted_turn_keeps_no_terminal_open() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let sid = "55555555-5555-4555-8555-555555555151";
+        let nested = "55555555-5555-4555-8555-555555555152";
+        for (status, closes) in [("idle", true), ("busy", false)] {
+            let (state, _guard, repo, _token) = idle_agent("claude");
+            let id = "term-100-b";
+            let process = StandInProcess::spawn();
+            let runs = StandInProcess::spawn();
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    provider: "codex".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(nested.into()),
+                    terminal_session_id: Some(id.into()),
+                    worktree_path: repo.clone(),
+                    turn_state: Some("working".into()),
+                    pid: Some(runs.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(runs.pid()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for (event, session) in [
+                ("session_start", sid),
+                ("prompt_submitted", sid),
+                ("session_start", nested),
+                ("prompt_submitted", nested),
+            ] {
+                let mut notice = hook_report(id, event, None);
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            }
+            person_presses(&state, b"\x1b");
+            {
+                let mut inner = state.orchestration.lock();
+                let rec = inner.sessions.get_mut(id).unwrap();
+                let then = Instant::now().checked_sub(Duration::from_secs(60));
+                assert!(then.is_some());
+                rec.status_at = then;
+                rec.owner_turn = then;
+            }
+            let _seen = ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some(id.into()),
+                ..scanned_claude(&repo, sid, process.pid())
+            }]));
+            // It can run on in the background.
+            let err = close_child(&state, &repo).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{status}");
+            drop(runs);
+            assert_eq!(close_child(&state, &repo).is_ok(), closes, "{status}");
+        }
     }
 
     /// Claude Code runs no hook when a turn is interrupted, so the last report says it works. Its

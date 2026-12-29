@@ -623,6 +623,7 @@ fn a_coordination_message_on_a_thread_takes_the_next_hop_and_a_persons_takes_non
         None,
         "go on".into(),
         None,
+        None,
     ));
     let from_person = from_person.expect("a person is not held by the limit");
     assert_eq!(from_person.message.hop, Some(0));
