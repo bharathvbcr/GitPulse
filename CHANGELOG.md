@@ -132,12 +132,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Where the reports cannot tell whether an agent works on, was interrupted or was killed,
   Waylode looks at its record in the repository and at its process. One without a record,
   because it runs in another repository, counts as idle then. An interrupted Codex turn is
-  reported by nothing: the terminal counts as busy until the next turn there ends.
+  reported by nothing: the terminal counts as busy until the next turn of it, or of a new conversation there, ends.
 - **A killed agent keeps no terminal open.** After an agent was killed in a shell you
   opened, also at a permission question, or together with the interrupted turn of the
   agent that ran it, closing the terminal was refused with `agent_at_work`. It now closes
   once the shell says that the command is over, unless the agent is seen to work on in the
-  background, or once the agent is seen to be gone. The question goes with the agent. A
+  background, or once the agent is seen to be gone. Its question goes once the command is
+  over; in the background, or in a shell that marks no commands, a key pressed there closes
+  it. An agent killed there without a record counts as at work until another one there gets
+  a second prompt. A
   send with `if_idle` finds out the same way, so an interrupted Claude Code turn no longer
   holds it back until the next prompt. A terminal where you interrupted Codex and started
   a new conversation can be closed once that one is idle.

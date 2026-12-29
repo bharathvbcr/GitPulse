@@ -388,9 +388,7 @@ impl AgentsHere {
         let at = self.list.iter().position(|a| a.session == session);
         let at = at.unwrap_or_else(|| {
             if self.list.len() >= MAX_AGENTS_HERE {
-                // The first one is the likeliest to be the agent that the others belong to.
-                let over = self.list.iter().position(|agent| agent.turn.is_none());
-                self.list.remove(over.unwrap_or(1));
+                self.forget_one();
             }
             self.list.push(AgentHere {
                 session: session.to_owned(),
@@ -405,6 +403,29 @@ impl AgentsHere {
             self.list.len() - 1
         });
         &mut self.list[at]
+    }
+
+    /// Makes room in a full list: an agent that works is the last to go, and the first of those
+    /// after the others, because it is the likeliest to be the agent that they belong to.
+    fn forget_one(&mut self) {
+        let order = |(n, agent): &(usize, &AgentHere)| {
+            let kept = match (agent.turn.is_some(), agent.in_doubt, agent.line) {
+                (false, _, false) => 0,
+                (true, true, _) => 1,
+                (false, _, true) => 2,
+                (true, false, _) => 3,
+            };
+            (kept, *n == 0)
+        };
+        let Some((over, _)) = self.list.iter().enumerate().min_by_key(order) else {
+            return;
+        };
+        if self.list.remove(over).line {
+            let mut others = self.list.iter_mut();
+            if let Some(next) = others.find(|agent| agent.turn.is_some() && !agent.in_doubt) {
+                next.line = true;
+            }
+        }
     }
 
     /// A key that can interrupt an agent was pressed.
@@ -12592,6 +12613,45 @@ pub(crate) mod tests {
         // The rest were tool calls of that turn, killed or not.
         report("turn_finished", "own");
         assert!(!not_idle(&state, &repo, &token));
+    }
+
+    /// Which agent a full list forgets: neither the one that works after an interrupted
+    /// conversation, nor the person's own while it waits for a prompt.
+    #[test]
+    fn a_full_list_of_agents_forgets_none_that_matters() {
+        let now = Instant::now();
+        let said = |agents: &mut AgentsHere, session: &str, events: &[&str]| {
+            for event in events {
+                agents.note(event, session, false, false, now);
+            }
+        };
+        let works = |agents: &AgentsHere, session: &str| {
+            let agent = agents.list.iter().find(|agent| agent.session == session);
+            agent.is_some_and(|agent| agent.turn.is_some() && !agent.in_doubt)
+        };
+        let started = ["session_start", "prompt_submitted"];
+
+        let mut agents = AgentsHere::default();
+        said(&mut agents, "interrupted", &started);
+        agents.key_pressed(now);
+        said(&mut agents, "own", &started);
+        for n in 0..MAX_AGENTS_HERE + 4 {
+            said(&mut agents, &format!("killed-{n}"), &started);
+        }
+        assert!(works(&agents, "own"));
+
+        let mut agents = AgentsHere::default();
+        said(&mut agents, "own", &started);
+        for n in 1..MAX_AGENTS_HERE {
+            let nested = format!("nested-{n}");
+            said(&mut agents, &nested, &started);
+            said(&mut agents, &nested, &["turn_finished"]);
+        }
+        said(&mut agents, "own", &["turn_finished"]);
+        said(&mut agents, "background", &started);
+        said(&mut agents, "own", &["prompt_submitted"]);
+        said(&mut agents, "background", &["turn_finished"]);
+        assert!(works(&agents, "own"));
     }
 
     /// An agent killed in a shell reports no end of its turn. The shell's next prompt says it.
