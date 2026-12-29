@@ -181,8 +181,27 @@ fn quoted_dir(dir: &str) -> String {
 
 /// Wraps a POSIX script so the remote login shell (which may be fish or
 /// csh, whose quoting differs) only ever sees `exec sh -c '<script>'`.
+///
+/// Single quotes do not hold everything in those two: fish reads `\\` and `\'`
+/// inside them, and csh a `!` that is not before a space or `=`. Either would let
+/// a file name end the quote and run as a command of the login shell, so both
+/// stand outside the quotes, behind a backslash, which every shell reads alike.
 pub(crate) fn in_sh(script: &str) -> String {
-    format!("exec sh -c {}", quote(script))
+    let mut word = String::with_capacity(script.len() + script.len() / 8);
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        let plain = match c {
+            '\'' | '\\' => false,
+            '!' => matches!(chars.peek(), Some(' ' | '=')),
+            _ => true,
+        };
+        if plain {
+            word.push(c);
+        } else {
+            word.extend(['\'', '\\', c, '\'']);
+        }
+    }
+    format!("exec sh -c '{word}'")
 }
 
 /// The POSIX script that runs `program args…` in `dir`. `before` is a complete
@@ -1384,6 +1403,54 @@ mod tests {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
         owner: "11111111-1111-4111-8111-111111111111",
     };
+
+    /// What a login shell reads of the script is the script, whatever a file is
+    /// called: fish takes a backslash inside single quotes for an escape, and csh a
+    /// `!` for history.
+    #[test]
+    fn no_file_name_ends_the_quotes_a_login_shell_reads() {
+        for name in [
+            "it's (touch owned) #.md",
+            "a\\'; touch owned; '",
+            "ends in \\",
+            "\\\\n",
+            "x!#; touch owned; !!",
+            "it's!'$(id)`id`",
+        ] {
+            let script = format!("printf '%s' {}; [ ! -L /none ]", quote(name));
+            let command = in_sh(&script);
+            let mut read = String::new();
+            let mut quoted = false;
+            let mut chars = command.strip_prefix("exec sh -c ").unwrap().chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => quoted = !quoted,
+                    '\\' => {
+                        assert!(!quoted, "a backslash inside quotes: {command}");
+                        read.extend(chars.next());
+                    }
+                    '!' => {
+                        let next = chars.clone().next();
+                        assert!(matches!(next, Some(' ' | '=')), "history: {command}");
+                        read.push(c);
+                    }
+                    _ => {
+                        assert!(quoted, "{c} outside quotes: {command}");
+                        read.push(c);
+                    }
+                }
+            }
+            assert!(!quoted && read == script, "{read}");
+            // By the shells that are here.
+            #[cfg(unix)]
+            for shell in ["sh", "dash", "bash", "zsh", "fish", "tcsh"] {
+                let ran = Command::new(shell).args(["-c", &command]).output_locked();
+                if let Ok(out) = ran {
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), name, "{shell}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn host_names_cannot_smuggle_options() {

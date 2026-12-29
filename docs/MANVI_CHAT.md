@@ -633,7 +633,9 @@ in that config and in the files it `Include`s.
 - The destination is validated (letters, digits, `.`, `_`, `-`, one `@`; never
   a leading `-`) and placed after `--`, so it can never be read as an option.
   The directory and every argument are single-quoted, and the login shell only
-  ever sees `exec sh -c '<script>'`, so fish or csh quoting rules do not apply.
+  ever sees `exec sh -c '<script>'`. What fish or csh would still read inside
+  single quotes (a backslash, a `!`) stands outside them, so a file name with a
+  quote or a backslash runs nothing there.
 - **Check connection** returns a typed answer: ready, sign-in failed, host key
   unknown or changed, unreachable, no such directory, the picked agent missing, not a
   Git repository, or timed out.
