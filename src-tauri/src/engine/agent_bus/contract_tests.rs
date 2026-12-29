@@ -2072,3 +2072,67 @@ fn an_accept_the_bus_refuses_moves_no_claims() {
     assert_eq!(lanes[0].agent_id, "claude:b");
     assert_eq!(lanes[0].claimed_files, ["src/a.rs"]);
 }
+
+/// Which files its offerer had not committed is learned after a handoff was accepted. No room to
+/// store that is no reason to call the accept refused: it was posted, and cannot be repeated.
+#[test]
+fn an_accept_stands_when_its_warning_does_not_fit_the_record() {
+    let bus = Bus::new();
+    let theirs = tempfile::tempdir().unwrap();
+    let dirty: Vec<String> = (0..60)
+        .map(|n| format!("{n:03}-{}.rs", "d".repeat(60)))
+        .collect();
+    for file in &dirty {
+        fs::write(bus.dir.path().join(file), "changed\n").unwrap();
+    }
+    register_or_update_lane(
+        bus.repo(),
+        "claude:lead",
+        "main",
+        Some(bus.repo()),
+        &[],
+        &dirty,
+        &[],
+    )
+    .unwrap();
+    bus.offer("h-fill", "claude:c", None).unwrap();
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some("h-1".into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: "claude:lead".into(),
+            to_peer: "claude:b".into(),
+            worktree_path: Some(theirs.path().to_str().unwrap().into()),
+            files: dirty.clone(),
+            transfer_claims: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Room for the accept, and not for the list.
+    let path = bus.lanes().join(HANDOFFS_FILE);
+    let mut state: HandoffsState = read_json_bounded(&path, STATE_FILE_CAP).unwrap();
+    let used = serde_json::to_vec_pretty(&state).unwrap().len();
+    let room = STATE_FILE_CAP as usize - used - 500;
+    state.handoffs[0].summary.push_str(&"s".repeat(room));
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    let accepted = transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:b",
+        "h-1",
+        HandoffStatus::Accepted,
+        None,
+        None,
+    );
+    let (answer, _) = accepted.expect("it was accepted");
+    assert_eq!(answer.dirty_files_warning, dirty, "the caller is warned");
+    let stored = get_work_handoff(bus.repo(), "h-1").unwrap().unwrap();
+    assert_eq!(stored.status, HandoffStatus::Accepted);
+    assert!(stored.dirty_files_warning.is_empty(), "it did not fit");
+    assert_eq!(list_lanes(bus.repo()).unwrap()[0].agent_id, "claude:b");
+}

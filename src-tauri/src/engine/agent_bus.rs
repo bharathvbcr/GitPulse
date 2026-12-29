@@ -8703,7 +8703,9 @@ pub fn transition_work_handoff(
             finish_claim_transfer_unlocked(&repo, bus_outcome, &handoff.files, now)?;
         if !dirty_files_warning.is_empty() {
             handoff.dirty_files_warning = dirty_files_warning.clone();
-            with_bus_lock(&lanes_dir, false, || {
+            // The handoff is accepted and its offerer told, so an error here would send the caller
+            // to repeat what cannot be repeated. The answer has the warning either way.
+            let stored = with_bus_lock(&lanes_dir, false, || {
                 let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
                 let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
                 if let Some(existing) = state
@@ -8718,7 +8720,13 @@ pub fn transition_work_handoff(
                     })?;
                 }
                 Ok(())
-            })?;
+            });
+            if stored.is_err() {
+                log::warn!(
+                    target: "agent_bus",
+                    "a handoff was accepted, and its record does not name the files with uncommitted changes: the handoffs file could not be written"
+                );
+            }
         }
     }
 
