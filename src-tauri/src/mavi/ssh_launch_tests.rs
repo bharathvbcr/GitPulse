@@ -466,6 +466,23 @@ fn a_thread_whose_runner_was_removed_goes_on_without_the_macs_sign_in() {
     assert!(refused.contains("used only on a saved runner"), "{refused}");
 }
 
+/// Only a run that ran out of time is one: an ssh that cannot be started says that.
+#[test]
+fn a_probe_whose_ssh_does_not_start_is_not_a_timeout() {
+    let host = Host::new();
+    let mut env = host.env.clone();
+    env.ssh = host.root.join("broken-ssh");
+    script(&env.ssh, "#!/nowhere/no-such-interpreter\n");
+    let claude = ssh::AgentProgram::of(MaviBackend::Claude, None).unwrap();
+    let probe = ssh::probe_in_env(&env, "devbox", "~/repo", &claude);
+    assert_eq!(probe.kind, ssh::MaviProbeKind::Failed, "{probe:?}");
+    assert!(
+        probe.message.contains("could not be started"),
+        "{}",
+        probe.message
+    );
+}
+
 /// The list and the preview of a host's files are answered only once the person
 /// turned them on.
 #[test]

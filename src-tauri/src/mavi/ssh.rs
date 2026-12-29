@@ -1350,10 +1350,7 @@ pub(crate) fn probe_in_env(env: &SshEnv, host: &str, dir: &str, agent: &AgentPro
     let run = match runner_ssh::run_confined(env, &argv, None, PROBE_DEADLINE, MAX_PROBE_OUTPUT) {
         Ok(capped) => capped.run,
         Err(refusal) => {
-            if refusal.message.contains("did not finish")
-                || refusal.message.to_ascii_lowercase().contains("deadline")
-                || refusal.message.to_ascii_lowercase().contains("timed out")
-            {
+            if runner_ssh::timed_out(&refusal) {
                 return done(
                     MaviProbeKind::Timeout,
                     "The host took too long to answer.".into(),
