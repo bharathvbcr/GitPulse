@@ -777,6 +777,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   "Collisions unverified" and the tooltip says what was left out. They say so too
   when the check itself failed. An overlap it did find shows as a minimum,
   such as "3+ cross-worktree collisions".
+- **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
+  refused because an agent that had already ended still counted as running.
+- **A file claim could be lost after a crash.** If a crash had cut off the last claim
+  on file, the next one was lost too when another repository's claims were being
+  compacted at that moment.
 - **The privacy notice names every known use of the network that is on by default.** It listed
   two things and left out four: the pull requests, issues, workflow runs and releases
   the Work view reads from GitHub; the dependency audit that starts when Health is
