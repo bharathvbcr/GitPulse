@@ -351,6 +351,58 @@ impl<S: BusState> Serialize for FileOut<'_, S> {
     }
 }
 
+/// The refusal of a write that would make the file at `path` hold `bytes`, over its `cap`.
+fn full(path: &Path, bytes: u64, cap: u64) -> CommandError {
+    CommandError::from(format!(
+        "bus_file_full: {} would hold {bytes} bytes and may hold {cap}; nothing was written to it, so release or finish what it no longer needs",
+        path.display()
+    ))
+}
+
+/// Bytes [`encode`] needs for `state` at the least: without the fields it carries over, which it
+/// leaves out where they do not fit.
+fn needed<S: BusState>(state: &S) -> Result<u64, CommandError> {
+    let extras = &Extras::default();
+    serde_json::to_vec_pretty(&FileOut(RowsOut { state, extras }))
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|e| CommandError::from(format!("cannot serialize {}: {e}", S::LIST)))
+}
+
+/// Drops the oldest handoffs that have ended until `state` fits `cap`, and refuses it when those
+/// are not enough: an open one is never dropped, and neither is `keep`, the one being written. Call
+/// it before anything of the change is written, because [`encode`] would refuse it only after.
+pub(super) fn make_handoffs_fit(
+    path: &Path,
+    cap: u64,
+    state: &mut HandoffsState,
+    keep: &str,
+) -> Result<(), CommandError> {
+    loop {
+        let bytes = needed(state)?;
+        let mut over = bytes.saturating_sub(cap);
+        if over == 0 {
+            return Ok(());
+        }
+        while over > 0 {
+            let oldest = state
+                .handoffs
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.status.is_terminal() && h.handoff_id != keep)
+                .min_by_key(|(_, h)| h.updated_at_ms)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else {
+                return Err(full(path, bytes, cap));
+            };
+            let row = serde_json::to_vec_pretty(&state.handoffs.remove(i)).unwrap_or_default();
+            // In the file each line of a row is indented by four and rows are parted by a comma and
+            // a line break. The loop above counts again, so this only has to be close.
+            let lines = row.iter().filter(|b| **b == b'\n').count() + 1;
+            over = over.saturating_sub((row.len() + 4 * lines + 2) as u64);
+        }
+    }
+}
+
 /// The bytes that replace the file at `path` with `state`, carrying the unknown fields of the
 /// file they replace. Call it under the bus lock, just before the write. `renamed` maps the key
 /// a row had in the old file to the one it has now. Unknown fields never keep a write from
@@ -378,11 +430,7 @@ pub(super) fn encode<S: BusState>(
         if bytes.len() as u64 <= cap {
             return Ok(bytes);
         }
-        Err(CommandError::from(format!(
-            "bus_file_full: {} would hold {} bytes and may hold {cap}; nothing was written to it, so release or finish what it no longer needs",
-            path.display(),
-            bytes.len()
-        )))
+        Err(full(path, bytes.len() as u64, cap))
     };
     if extras.is_empty() && state.unread_rows().is_empty() {
         return fits(serde_json::to_vec_pretty(state).map_err(failed)?);

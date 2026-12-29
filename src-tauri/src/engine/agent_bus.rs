@@ -8113,6 +8113,22 @@ fn handoff_labels(handoff: &AgentWorkHandoff) -> MessageLabels {
     }
 }
 
+/// Bytes of a full handoffs file a new offer leaves free, so that an open handoff can still be
+/// ended there: more than the longest summary and the fields an end adds. An ended one can go, so
+/// that one end makes room again.
+const HANDOFF_END_ROOM: u64 = 16 * 1024;
+
+/// The bytes that replace the handoffs file with `state`, once [`extras::make_handoffs_fit`] has
+/// made it fit. `keep` is the handoff the write is about.
+fn encode_handoffs(
+    path: &Path,
+    state: &mut HandoffsState,
+    keep: &str,
+) -> Result<Vec<u8>, CommandError> {
+    extras::make_handoffs_fit(path, STATE_FILE_CAP, state, keep)?;
+    extras::encode(path, STATE_FILE_CAP, state, None)
+}
+
 /// Makes room for one more handoff in a full file: the oldest record that has ended goes, else
 /// the oldest open one that nobody can still be working on. That is one whose time has passed
 /// ([`AgentWorkHandoff::slot_until_ms`]) and whose addressee is not registered or is proven dead;
@@ -8356,8 +8372,17 @@ pub fn create_work_handoff(
             expires_at_ms,
             lapsed: false,
             thread_key: thread_key.clone(),
-            seq: 0,
+            // The widest there is, until the offer row gives the real one.
+            seq: MAX_JSON_SAFE_SEQ,
         };
+        // Settled before the offer row is posted: a refused offer must not reach its addressee.
+        state.handoffs.push(handoff.clone());
+        extras::make_handoffs_fit(
+            &handoffs_path,
+            STATE_FILE_CAP - HANDOFF_END_ROOM,
+            &mut state,
+            &handoff_id,
+        )?;
         let body = envelope_body
             .clone()
             .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer));
@@ -8380,7 +8405,9 @@ pub fn create_work_handoff(
         prepared.change_brief = offer.change_brief.clone();
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         handoff.seq = msg.seq;
-        state.handoffs.push(handoff.clone());
+        if let Some(stored) = state.handoffs.last_mut() {
+            stored.seq = msg.seq;
+        }
         let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
@@ -8464,7 +8491,7 @@ pub fn transition_work_handoff(
             close_by_ttl(&mut state.handoffs[idx], now);
             let mut closed = vec![state.handoffs[idx].clone()];
             closed.extend(close_lapsed_offers(&mut state, now));
-            let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
+            let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;
@@ -8499,6 +8526,11 @@ pub fn transition_work_handoff(
             updated.verified = None;
             updated.commits_ahead = None;
         }
+        // Settled before claims move and the update is posted: a refused one leaves nothing behind.
+        updated.seq = MAX_JSON_SAFE_SEQ;
+        state.handoffs[idx] = updated.clone();
+        let closed = close_lapsed_offers(&mut state, now);
+        extras::make_handoffs_fit(&handoffs_path, STATE_FILE_CAP, &mut state, &clean_id)?;
 
         let bus_transfer = if next_status == HandoffStatus::Accepted
             && updated.transfer_claims
@@ -8542,8 +8574,11 @@ pub fn transition_work_handoff(
         )?;
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         updated.seq = msg.seq;
-        state.handoffs[idx] = updated.clone();
-        let closed = close_lapsed_offers(&mut state, now);
+        for stored in &mut state.handoffs {
+            if stored.handoff_id == clean_id {
+                stored.seq = msg.seq;
+            }
+        }
 
         let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
@@ -8573,7 +8608,7 @@ pub fn transition_work_handoff(
                     .find(|h| h.handoff_id == handoff.handoff_id)
                 {
                     existing.dirty_files_warning = dirty_files_warning;
-                    let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
+                    let bytes = encode_handoffs(&handoffs_path, &mut state, &handoff.handoff_id)?;
                     write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                         CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
                     })?;
@@ -8715,7 +8750,7 @@ pub fn record_handoff_result(
         if updated != state.handoffs[idx] {
             updated.updated_at_ms = now;
             state.handoffs[idx] = updated.clone();
-            let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
+            let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;

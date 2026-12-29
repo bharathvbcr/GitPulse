@@ -1748,3 +1748,128 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
     )
     .expect("there is room again");
 }
+
+/// Fills the handoffs file until `room` bytes are free: the oldest record is `first`, and
+/// all others are `rest`.
+fn fill_handoffs(bus: &Bus, first: HandoffStatus, rest: HandoffStatus, room: usize) {
+    bus.offer("h-seed", "claude:b", None).unwrap();
+    let path = bus.lanes().join(HANDOFFS_FILE);
+    let mut state: HandoffsState = read_json_bounded(&path, STATE_FILE_CAP).unwrap();
+    let seed = state.handoffs.remove(0);
+    let bytes = |state: &HandoffsState| serde_json::to_vec_pretty(state).unwrap();
+    let limit = STATE_FILE_CAP as usize - room;
+    // The steps of one record, cut in half whenever another does not fit. An update posts no steps,
+    // so the row it posts stays within the bus's own limit.
+    let mut items = 128;
+    while items > 0 {
+        let n = state.handoffs.len();
+        let step = |i: usize| format!("{i:03} {}", "s".repeat(480));
+        state.handoffs.push(AgentWorkHandoff {
+            handoff_id: format!("h-{n:03}"),
+            thread_key: format!("handoff-h-{n:03}"),
+            status: if n == 0 { first } else { rest },
+            steps: (0..items).map(step).collect(),
+            updated_at_ms: seed.updated_at_ms - 1_000 + n as u64,
+            ..seed.clone()
+        });
+        if bytes(&state).len() > limit {
+            state.handoffs.pop();
+            items /= 2;
+        }
+    }
+    assert!(state.handoffs.len() < MAX_HANDOFFS, "full by its size only");
+    // The rest of it goes into the summary of the last one.
+    let rest = limit - bytes(&state).len();
+    if let Some(last) = state.handoffs.last_mut() {
+        last.summary.push_str(&"s".repeat(rest));
+    }
+    fs::write(&path, bytes(&state)).unwrap();
+}
+
+/// A handoffs file full of ended ones gives the oldest of those up, however few there are. One that
+/// is open stays, also when it is older than all of them.
+#[test]
+fn a_handoffs_file_full_of_ended_ones_takes_a_new_offer() {
+    let bus = Bus::new();
+    fill_handoffs(&bus, HandoffStatus::Accepted, HandoffStatus::Completed, 100);
+    let ids = || -> Vec<String> {
+        let state: HandoffsState =
+            read_json_bounded(&bus.lanes().join(HANDOFFS_FILE), STATE_FILE_CAP).unwrap();
+        state.handoffs.into_iter().map(|h| h.handoff_id).collect()
+    };
+    let before = ids();
+    bus.offer("h-new", "claude:b", None).expect("ended ones go");
+    let after = ids();
+    assert_eq!(after[0], before[0], "the open one stays");
+    assert_eq!(
+        after[1..after.len() - 1],
+        before[2..],
+        "only the oldest goes"
+    );
+    assert_eq!(after.last().map(String::as_str), Some("h-new"));
+    let threads = read_messages(bus.repo(), None, 0).unwrap().messages;
+    assert!(threads.iter().any(|m| m.body.contains("h-new")));
+}
+
+/// A handoffs file full of open ones refuses an offer, or an end it has no room for, before anybody
+/// hears of it. Ending one with a few words makes room.
+#[test]
+fn a_handoffs_file_full_of_open_ones_refuses_and_posts_nothing() {
+    let bus = Bus::new();
+    fill_handoffs(&bus, HandoffStatus::Accepted, HandoffStatus::Accepted, 400);
+    let files =
+        || [MESSAGES_FILE, HANDOFFS_FILE].map(|file| fs::read(bus.lanes().join(file)).unwrap());
+    let end = |summary: &str| {
+        transition_work_handoff(
+            bus.repo(),
+            MessageOrigin::Agent,
+            "claude:b",
+            "h-001",
+            HandoffStatus::Completed,
+            Some(summary),
+            None,
+        )
+    };
+    let before = files();
+    for refused in [
+        bus.offer("h-new", "claude:b", None).unwrap_err(),
+        end(&"s".repeat(4_000)).unwrap_err(),
+    ] {
+        assert!(refused.message().starts_with("bus_file_full:"));
+    }
+    assert!(files() == before, "a refusal writes nothing");
+    end("done").expect("there is room for a few words");
+    bus.offer("h-new", "claude:b", None).expect("one has ended");
+}
+
+/// An offer leaves the room an open handoff needs to end, so a file that offers filled up is never
+/// one that nothing can leave.
+#[test]
+fn a_file_that_offers_filled_can_still_end_one() {
+    let bus = Bus::new();
+    let room = HANDOFF_END_ROOM as usize;
+    fill_handoffs(
+        &bus,
+        HandoffStatus::Accepted,
+        HandoffStatus::Accepted,
+        room + 5_000,
+    );
+    let mut n = 0;
+    while bus.offer(&format!("h-more-{n}"), "claude:b", None).is_ok() {
+        n += 1;
+        assert!(n < 100, "the file never fills");
+    }
+    assert!(n > 0, "it was full to begin with");
+    transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:b",
+        "h-001",
+        HandoffStatus::Completed,
+        Some(&"s".repeat(4_096)),
+        None,
+    )
+    .expect("there is room for the longest summary");
+    bus.offer("h-next", "claude:b", None)
+        .expect("one has ended");
+}

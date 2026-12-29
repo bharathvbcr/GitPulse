@@ -114,6 +114,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Claims that do not fit are refused.** Many agents with long lists of claims could write
   a claims file larger than any reader takes, and every later claim, release and transfer
   then failed. Such a write now fails with `bus_file_full`, and the file stays as it was.
+- **Long handoffs that have ended make room for new ones.** When the handoffs file is full,
+  a new offer drops the oldest ended ones, and never an open one. An offer or an update
+  that still does not fit is refused before anyone is told of it.
 
 ### Security
 
