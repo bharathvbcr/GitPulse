@@ -158,20 +158,25 @@
     templatesGuard?.cancel();
     const guard = createAsyncGuard();
     templatesGuard = guard;
-    void invoke<PrTemplateInfo[]>("cmd_github_pr_templates", { repoPath: repo })
-      .then((found) => {
-        if (!guard.isLive()) return;
-        templates = found;
-        if (found.length > 0 && !userEditedBody && body.trim() === "" && !composerDraftStore.has(draftKey)) {
-          selectedTemplatePath = found[0].path;
-          body = found[0].content;
-        }
-      })
-      .catch(() => {
-        if (guard.isLive()) templates = [];
-      });
+    void loadTemplates(repo, guard);
     return () => guard.cancel();
   });
+
+  /** Reads the templates, and starts an empty description from the first one. */
+  async function loadTemplates(repo: string, guard: AsyncGuard) {
+    let found: PrTemplateInfo[] = [];
+    try {
+      found = await invoke<PrTemplateInfo[]>("cmd_github_pr_templates", { repoPath: repo });
+    } catch {
+      // Without templates the description starts empty.
+    }
+    if (!guard.isLive()) return;
+    templates = found;
+    if (found.length > 0 && !userEditedBody && body.trim() === "" && !composerDraftStore.has(draftKey)) {
+      selectedTemplatePath = found[0].path;
+      body = found[0].content;
+    }
+  }
 
   async function applyTemplate(path: string) {
     const chosen = templates.find((t) => t.path === path);

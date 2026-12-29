@@ -2030,7 +2030,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">{prViewMode === "inbox" ? "Cross-repository PR inbox" : PR_STATE_HEADINGS[prState]}</h3>
-              <div class="gp-segmented" role="tablist" aria-label="Pull request view" data-testid="pr-view-switcher">
+              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view" data-testid="pr-view-switcher">
                 <button
                   type="button"
                   role="tab"
@@ -2040,6 +2040,14 @@
                   data-testid="pr-view-repo"
                   onclick={() => (prViewMode = "repo")}
                 >
+                  {#if macos && prViewMode === "repo"}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-view" }}
+                      out:sendSelection={{ key: "pr-view" }}
+                    ></span>
+                  {/if}
                   <span>Repository</span>
                 </button>
                 <button
@@ -2051,6 +2059,14 @@
                   data-testid="pr-view-inbox"
                   onclick={openCrossRepoInbox}
                 >
+                  {#if macos && prViewMode === "inbox"}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-view" }}
+                      out:sendSelection={{ key: "pr-view" }}
+                    ></span>
+                  {/if}
                   <span>Cross-repository inbox</span>
                 </button>
               </div>
@@ -2088,7 +2104,7 @@
           </div>
           {#if prViewMode === "inbox"}
             <div class="mb-2 flex flex-wrap items-center gap-2" data-testid="cross-repo-inbox">
-              <div class="gp-segmented" role="tablist" aria-label="Cross-repository inbox scope">
+              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Cross-repository inbox scope">
                 {#each INBOX_SCOPES as scopeOption (scopeOption.id)}
                   <button
                     type="button"
@@ -2099,6 +2115,14 @@
                     data-testid={`inbox-scope-${scopeOption.id}`}
                     onclick={() => selectInboxScope(scopeOption.id)}
                   >
+                    {#if macos && inboxScope === scopeOption.id}
+                      <span
+                        class="gp-liquid-selection gp-gpu"
+                        aria-hidden="true"
+                        in:receiveSelection={{ key: "inbox-scope" }}
+                        out:sendSelection={{ key: "inbox-scope" }}
+                      ></span>
+                    {/if}
                     <span>{scopeOption.label}</span>
                   </button>
                 {/each}
@@ -2151,7 +2175,7 @@
                           data-size="sm"
                           data-testid="inbox-open-local"
                           onclick={() => void openInboxPrLocally(item, localPath)}
-                          title={`Open ${item.repo_slug} #${item.number} in GitPulse`}
+                          title={`Open ${item.repo_slug} #${item.number} in Waylode`}
                         >
                           Open in repository
                         </button>
@@ -2237,6 +2261,7 @@
           <div class="mb-2 flex flex-wrap items-center gap-2">
             <div
               class="gp-segmented"
+              class:gp-liquid-tabs={macos}
               role="tablist"
               aria-label="Pull request state"
               data-testid="pr-state-tabs"
@@ -2251,6 +2276,14 @@
                   class="gp-seg-btn"
                   onclick={() => void selectPrState(candidateState)}
                 >
+                  {#if macos && prState === candidateState}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-state" }}
+                      out:sendSelection={{ key: "pr-state" }}
+                    ></span>
+                  {/if}
                   <span>{PR_STATE_LABELS[candidateState]}</span>
                 </button>
               {/each}
