@@ -289,6 +289,15 @@ export function replacePane(
   return walk(root);
 }
 
+/** Every group with `oldPaneId` replaced by `newPaneId` where it stands; the other groups are returned as they are. */
+export function replacePaneInGroups(groups: readonly SplitGroup[], oldPaneId: string, newPaneId: string): SplitGroup[] {
+  return groups.map((group) => {
+    const tree = replacePane(group.tree, oldPaneId, newPaneId);
+    if (tree === group.tree || tree?.kind !== "branch") return group;
+    return { ...group, tree, ...(group.activePaneId === oldPaneId ? { activePaneId: newPaneId } : {}) };
+  });
+}
+
 /** Swaps two leaves already present in `root`. */
 export function swapPanes(
   root: SplitNode | null,

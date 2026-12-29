@@ -9,7 +9,7 @@
  * the ended tab's place, and only then does the ended tab go.
  */
 import type { TerminalSpawned } from "./runResult";
-import { replacePane, type SplitGroup } from "./splitTree";
+import { replacePaneInGroups, type SplitGroup } from "./splitTree";
 import { closeTab, openAttachedChildTab, type TabState } from "./tabs";
 
 type AttachOptions = Omit<Parameters<typeof openAttachedChildTab>[1], "sessionId" | "spawned">;
@@ -52,11 +52,7 @@ export function replaceEndedTab(
   tabs.splice(at, 0, fresh);
   return {
     state: { ...opened.state, tabs },
-    groups: groups.map((group) => {
-      const tree = replacePane(group.tree, endedTabId, id);
-      if (tree === group.tree || tree?.kind !== "branch") return group;
-      return { ...group, tree, ...(group.activePaneId === endedTabId ? { activePaneId: id } : {}) };
-    }),
+    groups: replacePaneInGroups(groups, endedTabId, id),
     id,
   };
 }

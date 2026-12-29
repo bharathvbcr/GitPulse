@@ -10,6 +10,8 @@
  * So the panel asks for itself, from what is really in the document, not from
  * the state that was meant to put it there.
  */
+import { replacePaneInGroups, type SplitGroup } from "./splitTree";
+import { createTab, type TabState } from "./tabs";
 
 /** How long a tab may be on show before a pane it still lacks is called missing. */
 export const PANE_NOTICE_MS = 3_000;
@@ -45,56 +47,83 @@ export function paneFaultText(fault: PaneFault, label: string, options: { retry:
 export interface PaneWatchOptions {
   /** The terminal tabs that should be on screen now; empty while the panel itself is not. */
   shown(): readonly string[];
-  facts(id: string): PaneFacts;
+  /** Null while the panel is not laid out: nothing can be said of its panes then. */
+  facts(id: string): PaneFacts | null;
   /** Told once per tab. */
   onFault(id: string, fault: PaneFault, facts: PaneFacts): void;
 }
 
 export interface PaneWatch {
-  /** What is on show changed: look at it once it has had time to appear. */
+  /** What is on show may have changed: each tab new to it is judged once it has had time to appear. */
   look(): void;
   stop(): void;
 }
 
 export function createPaneWatch(options: PaneWatchOptions): PaneWatch {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  /** One clock per tab: looking again while a tab's clock runs never starts it over. */
+  const clocks = new Map<string, ReturnType<typeof setTimeout>>();
   const told = new Set<string>();
 
-  function faults(): Map<string, { fault: PaneFault; facts: PaneFacts }> {
-    const found = new Map<string, { fault: PaneFault; facts: PaneFacts }>();
-    for (const id of options.shown()) {
-      if (told.has(id)) continue;
-      const facts = options.facts(id);
-      const fault = paneFault(facts);
-      if (fault) found.set(id, { fault, facts });
-    }
-    return found;
+  function read(id: string): { fault: PaneFault; facts: PaneFacts } | null {
+    if (!options.shown().includes(id)) return null;
+    const facts = options.facts(id);
+    const fault = facts && paneFault(facts);
+    return facts && fault ? { fault, facts } : null;
   }
 
-  function stop() {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
+  function arm(id: string, run: () => void, ms: number) {
+    clocks.set(id, setTimeout(() => { clocks.delete(id); run(); }, ms));
   }
 
-  function arm(run: () => void, ms: number) {
-    stop();
-    timer = setTimeout(() => { timer = null; run(); }, ms);
+  function forget(id: string) {
+    clearTimeout(clocks.get(id));
+    clocks.delete(id);
   }
 
   return {
     look() {
-      arm(() => {
-        const first = faults();
-        if (first.size === 0) return;
-        arm(() => {
-          for (const [id, { fault, facts }] of faults()) {
-            if (first.get(id)?.fault !== fault) continue;
+      const shown = options.shown();
+      for (const id of [...clocks.keys()]) if (!shown.includes(id)) forget(id);
+      for (const id of shown) {
+        if (told.has(id) || clocks.has(id)) continue;
+        arm(id, () => {
+          const first = read(id);
+          if (!first) return;
+          arm(id, () => {
+            const again = read(id);
+            if (again?.fault !== first.fault) return;
             told.add(id);
-            options.onFault(id, fault, facts);
-          }
-        }, PANE_RECHECK_MS);
-      }, PANE_NOTICE_MS);
+            options.onFault(id, again.fault, again.facts);
+          }, PANE_RECHECK_MS);
+        }, PANE_NOTICE_MS);
+      }
     },
-    stop,
+    stop() {
+      for (const id of [...clocks.keys()]) forget(id);
+    },
+  };
+}
+
+/**
+ * The strip and the splits with the shell `id`, whose pane never opened,
+ * replaced by a fresh tab at the same position and in the same split pane. It
+ * keeps all the person and the launch gave the tab (name, pin, checkout, start
+ * folder); only what a program said goes. Null when there is no such tab.
+ */
+export function reopenShellTab(
+  state: TabState,
+  groups: readonly SplitGroup[],
+  id: string,
+): { state: TabState; groups: SplitGroup[]; id: string } | null {
+  const tab = state.tabs.find((candidate) => candidate.id === id);
+  if (!tab) return null;
+  const fresh = { ...tab, ...createTab("shell") };
+  return {
+    state: {
+      tabs: state.tabs.map((candidate) => (candidate.id === id ? fresh : candidate)),
+      activeId: state.activeId === id ? fresh.id : state.activeId,
+    },
+    groups: replacePaneInGroups(groups, id, fresh.id),
+    id: fresh.id,
   };
 }
