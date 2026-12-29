@@ -951,6 +951,8 @@ export type PrAction =
       override_preflight?: boolean;
       override_reason?: string;
       head?: string;
+      /** The remote `head` is pushed to just before, as the person confirmed. */
+      head_remote?: string;
       reviewers?: string[];
       labels?: string[];
       assignees?: string[];

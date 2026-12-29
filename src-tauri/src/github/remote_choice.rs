@@ -295,7 +295,32 @@ pub(crate) fn pull_request_head(
     } else {
         push_remote
     };
-    match by_name(remote_v, push_remote, resolve) {
+    head_in(by_name(remote_v, push_remote, resolve), base, branch)
+}
+
+/// [`pull_request_head`] of a branch pushed to `remote`: the repository is the
+/// one that remote's push URL names, which need not be the one it fetches from.
+pub(crate) fn published_head(
+    remote_v: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+    remote: &str,
+    resolve: Resolve<'_>,
+) -> String {
+    let head = remote_v.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (name, url) = (parts.next()?, parts.next()?);
+        (name == remote && parts.next() == Some("(push)")).then_some(url)
+    });
+    head_in(
+        head.and_then(|url| trusted_github_remote(url, resolve)),
+        base,
+        branch,
+    )
+}
+
+fn head_in(head: Option<GitHubRepoRef>, base: &GitHubRepoRef, branch: &str) -> String {
+    match head {
         Some(head)
             if head.host.eq_ignore_ascii_case(&base.host)
                 && !head.owner.eq_ignore_ascii_case(&base.owner) =>

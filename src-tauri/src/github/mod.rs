@@ -1123,16 +1123,39 @@ pub fn pull_request_head(
     ))
 }
 
+/// [`pull_request_head`] of a branch that is pushed to the remote `pushed_to`.
+fn published_head(
+    repo_path: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+    pushed_to: &str,
+) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    crate::engine::remotes::require_configured(&repo, pushed_to)?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    Ok(remote_choice::published_head(
+        &remote_v,
+        base,
+        branch,
+        pushed_to,
+        &ssh_alias::resolve_ssh_host,
+    ))
+}
+
 /// A [`PrAction::Create`] ready to send, and the local branch it opens from:
 /// the one the action names, or the checked-out one. The `--head` in the action
-/// is that branch as GitHub finds it ([`pull_request_head`]).
+/// is that branch as GitHub finds it: on the remote the action says it is pushed
+/// to, else where git's configuration has it ([`pull_request_head`]).
 pub fn resolve_create_head(
     repo_path: &str,
     remote: &GitHubRepoRef,
     action: &PrAction,
 ) -> Result<(PrAction, String), CommandError> {
     let mut named = action.clone();
-    let PrAction::Create { head, .. } = &mut named else {
+    let PrAction::Create {
+        head, head_remote, ..
+    } = &mut named
+    else {
         return Err("Only a new pull request has a head branch to choose".into());
     };
     let chosen = head
@@ -1146,7 +1169,10 @@ pub fn resolve_create_head(
     };
     crate::engine::git_writer::validate_ref_name(&branch)
         .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
-    *head = Some(pull_request_head(repo_path, remote, &branch)?);
+    *head = Some(match head_remote.as_deref() {
+        Some(pushed_to) => published_head(repo_path, remote, &branch, pushed_to)?,
+        None => pull_request_head(repo_path, remote, &branch)?,
+    });
     Ok((named, branch))
 }
 
@@ -6258,6 +6284,11 @@ pub enum PrAction {
         /// where GitHub needs that.
         #[serde(default)]
         head: Option<String>,
+        /// The remote `head` is pushed to just before this, as the person
+        /// confirmed; `--head` then names the branch there. Absent when nothing
+        /// is pushed.
+        #[serde(default)]
+        head_remote: Option<String>,
         /// Optional reviewer logins or `org/team` handles (`--reviewer`).
         #[serde(default)]
         reviewers: Vec<String>,
@@ -7846,6 +7877,7 @@ pub fn pr_action_argv(
             override_preflight: _,
             override_reason: _,
             head: action_head,
+            head_remote: _,
             reviewers,
             labels,
             assignees,
@@ -10046,6 +10078,7 @@ mod tests {
             override_preflight: false,
             override_reason: None,
             head: None,
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -10153,6 +10186,7 @@ mod tests {
             body: "<!-- waylode:stack -->\n<!-- /waylode:stack -->".into(),
             base: "feat/b1".into(),
             head: Some(head.into()),
+            head_remote: None,
             draft: false,
             override_preflight: false,
             override_reason: None,
@@ -10522,6 +10556,7 @@ mod tests {
             override_preflight: false,
             override_reason: None,
             head: None,
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -15292,6 +15327,7 @@ mod non_ascii_tail_tests {
                 override_preflight: false,
                 override_reason: None,
                 head: Some("feat/composer".into()),
+                head_remote: None,
                 reviewers: words(reviewers),
                 labels: words(labels),
                 assignees: words(assignees),
@@ -15500,6 +15536,7 @@ mod non_ascii_tail_tests {
             override_preflight: false,
             override_reason: None,
             head: head.map(String::from),
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -15512,5 +15549,62 @@ mod non_ascii_tail_tests {
         // Only a branch of this checkout can be checked before it is sent.
         assert!(resolve_create_head(&root, &parent, &create(Some("me:feat/b"))).is_err());
         assert!(resolve_create_head(&root, &parent, &PrAction::Close { number: 1 }).is_err());
+    }
+
+    /// `--head` names the branch on the remote it was pushed to, whatever git's
+    /// configuration says about the branch.
+    #[test]
+    fn a_pushed_head_is_named_on_the_remote_it_was_pushed_to() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
+        let head_on = |remote: &str| {
+            let action = PrAction::Create {
+                title: "t".into(),
+                body: String::new(),
+                base: "main".into(),
+                draft: false,
+                override_preflight: false,
+                override_reason: None,
+                head: Some("feat/b".into()),
+                head_remote: Some(remote.into()),
+                reviewers: Vec::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+            };
+            resolve_create_head(&root, &parent, &action).map(|(named, _)| match named {
+                PrAction::Create { head, .. } => head.unwrap_or_default(),
+                other => panic!("{other:?}"),
+            })
+        };
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ]);
+        // The remote an unpublished branch goes to here is the parent, so the
+        // branch is not looked for on the fork.
+        git(&["commit", "--allow-empty", "-q", "-m", "base"]);
+        git(&["branch", "feat/b"]);
+        git(&["config", "checkout.defaultRemote", "upstream"]);
+        let to = crate::engine::git_writer::GitWriter::push_destination(&root, "feat/b").unwrap();
+        assert_eq!(to.remote, "upstream");
+        assert_eq!(head_on(&to.remote).unwrap(), "feat/b");
+        assert_eq!(head_on("origin").unwrap(), "me:feat/b");
+        assert!(head_on("gone").is_err());
+
+        // One remote, fetched from the parent and pushed to the fork.
+        git(&["remote", "remove", "origin"]);
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "upstream",
+            "https://github.com/me/app.git",
+        ]);
+        assert_eq!(head_on("upstream").unwrap(), "me:feat/b");
     }
 }

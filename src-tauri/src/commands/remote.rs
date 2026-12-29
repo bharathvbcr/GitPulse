@@ -376,6 +376,10 @@ pub async fn cmd_pull(
 /// The commits the push would send are scanned for credentials first
 /// ([`crate::leak_scan::range`]); `shown_findings` is what the person
 /// read before "Push anyway", after that scan refused (see `secret_policy`).
+///
+/// `confirmed` is the destination a person agreed to, from
+/// [`cmd_push_destination`]: `branch` goes there, or nowhere when that is no
+/// longer where it would go.
 #[tauri::command(async)]
 pub async fn cmd_push(
     repo_path: String,
@@ -383,6 +387,7 @@ pub async fn cmd_push(
     branch: Option<String>,
     force: Option<bool>,
     shown_findings: Option<crate::engine::git_writer::ShownFindings>,
+    confirmed: Option<crate::engine::remotes::PushDestination>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let force = force.unwrap_or(false);
@@ -390,7 +395,17 @@ pub async fn cmd_push(
         // while planning is admitted rather than shed under load; the command
         // guard would only mark it after the plan.
         crate::engine::process::mark_user_action(&repo_path);
-        let args = GitWriter::plan_push(&repo_path, remote.as_deref(), branch.as_deref(), force)?;
+        let args = match (&confirmed, branch.as_deref()) {
+            (None, branch) => GitWriter::plan_push(&repo_path, remote.as_deref(), branch, force)?,
+            (Some(to), Some(branch)) if !force && remote.as_deref() == Some(to.remote.as_str()) => {
+                GitWriter::plan_confirmed_push(&repo_path, branch, to)?
+            }
+            _ => {
+                return Err(CommandError::from(
+                    "A confirmed push names its remote and branch, and does not force",
+                ))
+            }
+        };
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();
@@ -408,6 +423,16 @@ pub async fn cmd_push(
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Where a push of `branch` goes when no remote is named, for the confirmation
+/// that comes before it. Read-only; [`cmd_push`] takes the answer back.
+#[tauri::command(async)]
+pub async fn cmd_push_destination(
+    repo_path: String,
+    branch: String,
+) -> Result<crate::engine::remotes::PushDestination, IpcError> {
+    off_thread(move || GitWriter::push_destination(&repo_path, &branch)).await
 }
 
 // --- remotes -----------------------------------------------------------
