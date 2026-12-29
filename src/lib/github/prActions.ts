@@ -114,9 +114,13 @@ export interface PrActionContext {
   publish?: { to: PushDestination; push: () => Promise<boolean> };
 }
 
-/** Where a push of `branch` goes when no remote is named; rejects when no one remote is the answer. */
-export function readPushDestination(repoPath: string, branch: string): Promise<PushDestination> {
-  return invoke<PushDestination>("cmd_push_destination", { repoPath, branch });
+/**
+ * Where a push of `branch` goes when no remote is named; rejects when no one
+ * remote is the answer. With `unconfirmed` it also rejects when the host would
+ * refuse that push until a person has confirmed the destination.
+ */
+export function readPushDestination(repoPath: string, branch: string, unconfirmed = false): Promise<PushDestination> {
+  return invoke<PushDestination>("cmd_push_destination", { repoPath, branch, unconfirmed });
 }
 
 /**

@@ -580,7 +580,7 @@
           ...(assignees.length > 0 ? { assignees } : {}),
         },
         shownRepository,
-        { headBranch: branch, compareHead: compareRef(branch, remotes), ...(to ? { publish: { to, push: () => publish(branch, to, target) } } : {}) },
+        { headBranch: branch, compareHead: compareRef(branch, remotes, to?.remote), ...(to ? { publish: { to, push: () => publish(branch, to, target) } } : {}) },
       );
       if (!result) return;
       composerDraftStore.delete(draftKey);

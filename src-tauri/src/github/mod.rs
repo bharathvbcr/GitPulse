@@ -1137,13 +1137,14 @@ fn published_head(
     let repo = validate_repo(repo_path)?;
     crate::engine::remotes::require_configured(&repo, pushed_to)?;
     let remote_v = git_text(&repo, &["remote", "-v"])?;
-    Ok(remote_choice::published_head(
+    remote_choice::published_head(
         &remote_v,
         base,
         branch,
         pushed_to,
         &ssh_alias::resolve_ssh_host,
-    ))
+    )
+    .map_err(CommandError::from)
 }
 
 /// A [`PrAction::Create`] ready to send, and the local branch it opens from:
@@ -2375,6 +2376,10 @@ fn list_workflow_runs(
     parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
 }
 
+/// The most checks of one pull request `gh pr list` reads. It does not say when
+/// there are more.
+const GH_CHECKS_PAGE: u32 = 100;
+
 fn parse_pr_list(
     stdout: &[u8],
     display_limit: usize,
@@ -2387,7 +2392,15 @@ fn parse_pr_list(
         .into_iter()
         .map(|pr| {
             let author = pr_author_login(pr.author);
-            let check_counts = summarize_check_counts(&pr.status_check_rollup);
+            let mut check_counts = summarize_check_counts(&pr.status_check_rollup);
+            let mut ci_status = summarize_checks(&pr.status_check_rollup);
+            if check_counts.total >= GH_CHECKS_PAGE {
+                // A full page may have been cut, and what was cut may have failed.
+                check_counts.truncated = true;
+                if ci_status == "success" {
+                    ci_status = "unknown".into();
+                }
+            }
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -2396,7 +2409,7 @@ fn parse_pr_list(
                 base_ref: pr.base_ref_name,
                 url: pr.url,
                 is_draft: pr.is_draft,
-                ci_status: summarize_checks(&pr.status_check_rollup),
+                ci_status,
                 first_review_at: earliest_review(&pr.reviews, &author),
                 created_at: pr.created_at.unwrap_or_default(),
                 updated_at: pr.updated_at.unwrap_or_default(),
@@ -13592,6 +13605,26 @@ mod tests {
         }
     }
 
+    /// `gh pr list` stops at a hundred checks without saying so.
+    #[test]
+    fn a_full_page_of_checks_from_gh_is_not_reported_as_a_pass() {
+        let row = |passing: usize, last: Option<&str>| {
+            let check = |conclusion: &str| serde_json::json!({ "conclusion": conclusion, "status": "COMPLETED" });
+            let mut checks: Vec<Value> = (0..passing).map(|_| check("SUCCESS")).collect();
+            checks.extend(last.map(check));
+            let payload = serde_json::json!([{
+                "number": 7, "title": "T", "state": "OPEN", "headRefName": "a",
+                "baseRefName": "main", "url": "u", "statusCheckRollup": checks
+            }]);
+            let (mut prs, _) = parse_pr_list(payload.to_string().as_bytes(), 50).unwrap();
+            let pr = prs.remove(0);
+            (pr.ci_status, pr.checks_total, pr.checks_truncated)
+        };
+        assert_eq!(row(100, None), ("unknown".into(), 100, true));
+        assert_eq!(row(99, None), ("success".into(), 99, false));
+        assert_eq!(row(99, Some("FAILURE")), ("failure".into(), 100, true));
+    }
+
     #[test]
     fn a_pull_request_search_is_one_bounded_argument() {
         let search = "crash --repo other/repo author:alice";
@@ -15761,6 +15794,16 @@ mod non_ascii_tail_tests {
         assert_eq!(head_on(&to.remote).unwrap(), "feat/b");
         assert_eq!(head_on("origin").unwrap(), "me:feat/b");
         assert!(head_on("gone").is_err());
+
+        // Not on GitHub, or another repository of the parent's owner.
+        for url in [
+            "https://gitlab.com/me/app.git",
+            "https://github.com/acme/other.git",
+        ] {
+            git(&["remote", "set-url", "origin", url]);
+            let refused = head_on("origin").unwrap_err();
+            assert!(refused.contains("cannot be opened from"), "{refused:?}");
+        }
 
         // One remote, fetched from the parent and pushed to the fork.
         git(&["remote", "remove", "origin"]);

@@ -66,7 +66,7 @@
   import { changePage, compareRef, explainRefusal } from "../github/manviRefusal";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
-  import { checkPullRequestCreate, elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
+  import { checkPullRequestCreate, elsewhereNotice, readPushDestination, readWriteTarget, repositoryRef } from "../github/prActions";
   import { localBranchPullRequests } from "../github/branchPullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import PullRequestChip from "./github/PullRequestChip.svelte";
@@ -272,6 +272,10 @@
     const created = stackPrCreated;
 
     try {
+      // One branch that would be refused refuses the sync, before any is pushed.
+      for (const { branch } of plan.items.filter((item) => push && item.needsPush && !item.rewrites)) {
+        await readPushDestination(repoPath, branch, true);
+      }
       const forcePush = push ? describeStackForcePush(plan) : null;
       if (forcePush && !(await askConfirm(forcePush))) return;
       // Every pull request is checked before the first push, so a refusal

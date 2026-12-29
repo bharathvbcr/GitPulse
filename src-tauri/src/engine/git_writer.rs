@@ -5738,6 +5738,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_push_destination(&repo, branch)
     }
 
+    /// Where [`Self::plan_push`] sends `branch` when no remote is named and
+    /// nobody was asked; refused whenever that push is. Read-only.
+    pub fn unconfirmed_push_destination(
+        repo_path: &str,
+        branch: &str,
+    ) -> Result<PushDestination, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let remote = unconfirmed_push_remote(&repo, branch)?;
+        crate::engine::remotes::push_destination(&repo, &remote)
+    }
+
     /// [`Self::plan_push`] of `branch` to the destination a person agreed to,
     /// refused when it goes anywhere else by now.
     pub fn plan_confirmed_push(
@@ -8367,33 +8378,72 @@ fn plan_push_argv(
             // branch given without a remote must never be emitted alone: it
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
-            validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo, branch)?;
-            validate_agent_ref_name(&remote)?;
-            args.push(remote);
+            args.push(unconfirmed_push_remote(repo, branch)?);
             args.push(branch.to_string());
         }
     }
     Ok(args)
 }
 
-/// The configured remote a push of `branch` with no named remote goes to, in
-/// git's own order: `branch.<name>.pushRemote`, `remote.pushDefault`,
-/// `branch.<name>.remote`, else the choice an unpublished branch makes. What the
-/// checked-out branch is configured for says nothing about another branch.
-fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
+/// The remote a push of `branch` goes to when nobody was shown it first. A
+/// branch without a remote of its own is refused when the checked-out branch
+/// pushes to another one than it would: either could be the one meant, and
+/// publishing to the wrong one cannot be taken back.
+fn unconfirmed_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
+    validate_push_branch(branch)?;
+    let remote = implicit_push_remote(repo, branch)?;
+    validate_agent_ref_name(&remote)?;
+    if configured_push_remote(repo, branch)?.is_some() {
+        return Ok(remote);
+    }
+    let Some(head) = read_head_branch(repo)? else {
+        return Ok(remote);
+    };
+    match configured_push_remote(repo, &head)? {
+        // A setting that names no remote of this repository, such as the URL
+        // of someone's fork, is not a place this branch could have meant.
+        Some((_, used))
+            if used != remote && crate::engine::remotes::list_names(repo)?.contains(&used) =>
+        {
+            Err(format!(
+                "Nothing was pushed: `{branch}` has no remote of its own. It would go to {remote}, \
+                 but the checked-out branch `{head}` pushes to {used}. Choose one with \
+                 `git config branch.{branch}.pushRemote {remote}` or \
+                 `git config branch.{branch}.pushRemote {used}`, then push again."
+            )
+            .into())
+        }
+        _ => Ok(remote),
+    }
+}
+
+/// The setting that says where git pushes `branch`, as (key, value), in git's
+/// own order: `branch.<name>.pushRemote`, `remote.pushDefault`,
+/// `branch.<name>.remote`. `None` when the branch has no remote of its own.
+fn configured_push_remote(
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<(String, String)>, CommandError> {
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_string(),
         format!("branch.{branch}.remote"),
     ] {
-        let Some(named) = config_get_exact(repo, &key)? else {
-            continue;
-        };
         // `.` is this repository itself: a branch that tracks a local one.
-        if named.is_empty() || named == "." {
-            continue;
+        if let Some(named) =
+            config_get_exact(repo, &key)?.filter(|named| !named.is_empty() && named != ".")
+        {
+            return Ok(Some((key, named)));
         }
+    }
+    Ok(None)
+}
+
+/// The configured remote a push of `branch` with no named remote goes to: its
+/// own ([`configured_push_remote`]), else the choice an unpublished branch
+/// makes. What the checked-out branch is configured for does not decide it.
+fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
+    if let Some((key, named)) = configured_push_remote(repo, branch)? {
         if crate::engine::remotes::list_names(repo)?.contains(&named) {
             return Ok(named);
         }
@@ -14819,12 +14869,11 @@ mod tests {
     #[test]
     fn a_branch_named_alone_resolves_the_remote_its_own_configuration_names() {
         let (repo, _origin, _team) = two_remote_repo();
-        // `main` is checked out, and its remote is not `feat`'s.
-        git_in(repo.path(), &["config", "branch.main.remote", "team"]);
+        // `main` is checked out and pushes to the same place.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
 
-        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
         git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "team", "feat"]);
@@ -14871,6 +14920,73 @@ mod tests {
             config_get_exact(repo.path(), "branch.feat.remote").unwrap(),
             Some("origin".to_string())
         );
+    }
+
+    /// `origin` is where an unpublished branch goes, and the checked-out branch
+    /// uses another remote. Whichever of the two is the person's fork, nothing
+    /// is pushed until they have said which.
+    #[test]
+    fn a_push_nobody_confirmed_is_refused_where_two_remotes_could_be_meant() {
+        for other in ["upstream", "fork"] {
+            let (origin, second) = (init_bare(), init_bare());
+            let repo = init_repo_with_commit();
+            let path = repo_path(&repo);
+            for (name, bare) in [("origin", &origin), (other, &second)] {
+                let url = bare.path().to_str().unwrap();
+                git_in(repo.path(), &["remote", "add", name, url]);
+            }
+            git_in(repo.path(), &["push", "-q", "-u", other, "main"]);
+            git_in(repo.path(), &["branch", "--no-track", "feat"]);
+
+            let refused = GitWriter::push(&path, None, Some("feat"), false)
+                .unwrap_err()
+                .into_message();
+            for named in [
+                "go to origin,".to_string(),
+                format!("`main` pushes to {other}."),
+                format!("git config branch.feat.pushRemote {other}"),
+            ] {
+                assert!(refused.contains(&named), "{refused}");
+            }
+            assert_eq!(branches_of(&origin), "");
+            assert_eq!(branches_of(&second), "main");
+            // What a stack asks before its first push answers the same.
+            let asked = GitWriter::unconfirmed_push_destination(&path, "feat").unwrap_err();
+            assert_eq!(asked.into_message(), refused);
+
+            // The way on that the text gives.
+            let own = "branch.feat.pushRemote";
+            git_in(repo.path(), &["config", own, other]);
+            let to = GitWriter::unconfirmed_push_destination(&path, "feat").unwrap();
+            assert_eq!(to.remote, other);
+            git_in(repo.path(), &["config", "--unset", own]);
+
+            // A person who is shown the destination can agree to it.
+            assert_eq!(publish(&repo, "feat").remote, "origin");
+            assert_eq!(branches_of(&origin), "feat");
+        }
+    }
+
+    #[test]
+    fn a_push_nobody_confirmed_goes_where_the_checked_out_branch_pushes_too() {
+        let (repo, origin, team) = two_remote_repo();
+        let path = repo_path(&repo);
+        git_in(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+        git_in(repo.path(), &["branch", "--no-track", "feat"]);
+        GitWriter::push(&path, None, Some("feat"), false).expect("one place is meant");
+        assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // It is where the checked-out branch pushes that counts, not what it tracks.
+        git_in(repo.path(), &["config", "branch.main.remote", "team"]);
+        git_in(repo.path(), &["config", "branch.main.pushRemote", "origin"]);
+        assert!(GitWriter::plan_push(&path, None, Some("feat"), false).is_ok());
+        // Someone's fork, by its URL, is not a remote that could be meant.
+        git_in(
+            repo.path(),
+            &["config", "branch.main.pushRemote", "https://example.test/a"],
+        );
+        assert!(GitWriter::plan_push(&path, None, Some("feat"), false).is_ok());
+        assert_eq!(branches_of(&team), "");
     }
 
     #[test]

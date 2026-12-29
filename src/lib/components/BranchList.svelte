@@ -11,6 +11,7 @@
   import { offerBranchUndo } from "../repos/branchUndo";
   import { offerForceMoveUndo } from "../branches/commitActions";
   import { confirmForcePush, planForcePush } from "../branches/forcePush";
+  import { pushNamedBranch } from "../branches/pushBranch";
   import {
     canDeleteRemoteBranch,
     chooseUpstream,
@@ -1951,7 +1952,7 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…
         </button>
-        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
+        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void pushNamedBranch(name); }}>
           <Upload size={12} /> Push
         </button>
         {#if planForcePush(b).ok}
