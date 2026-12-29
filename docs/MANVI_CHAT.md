@@ -653,7 +653,9 @@ password or a second factor, sign in from the Runners panel first: the agent the
 runs over that connection, and ends when it closes. A thread follows its host: if
 the runner is removed, the thread goes on over your own ssh settings, without the
 Mac's sign-in, and says so. If the host is saved again, the thread uses it. **Save
-this host** in the new-thread form saves one; a chat does not need it.
+this host** in the new-thread form saves one; a chat does not need it. If the
+host's key is no longer the pinned one, verify the new key, then remove the runner
+under Runners and add it again.
 
 **The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
 thread under the same approval as a runner session, asked for again each time an

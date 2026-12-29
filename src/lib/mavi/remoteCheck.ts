@@ -7,6 +7,11 @@ export interface RemotePlace {
   readonly dir: string;
 }
 
+/** Whether the form offers to save `host`: a runner that is `saved` already cannot be added again. */
+export function offersSaveHost(host: string, saved: boolean): boolean {
+  return host.trim() !== "" && !saved;
+}
+
 /**
  * Checks the place the form shows now. The fields stay editable while the host
  * is asked (up to 20 s), and an answer about another place says nothing about

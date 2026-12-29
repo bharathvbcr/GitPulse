@@ -466,6 +466,35 @@ fn the_probe_looks_for_the_agent_that_was_picked() {
     assert!(ssh::AgentProgram::of(MaviBackend::Manvi, None).is_err());
 }
 
+/// A saved runner's key is checked against its own pin, which a terminal does
+/// not change, so that is not what a refusal sends the person to do.
+#[test]
+fn a_key_other_than_the_pinned_one_is_put_right_under_runners() {
+    let host = Host::new();
+    let refusing = host.root.join("refusing-ssh");
+    script(
+        &refusing,
+        "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 255\n",
+    );
+    let mut env = host.env.clone();
+    env.ssh = refusing;
+    let claude = ssh::AgentProgram::of(MaviBackend::Claude, None).unwrap();
+    for pinned in [false, true] {
+        env.known_hosts_file = pinned.then(|| host.root.join("pinned_hosts"));
+        let probe = ssh::probe_in_env(&env, "devbox", "~/repo", &claude);
+        assert_eq!(probe.kind, ssh::MaviProbeKind::HostKey, "{probe:?}");
+        let said = &probe.message;
+        assert_eq!(
+            said.contains("remove the runner under Runners and add it again"),
+            pinned,
+            "{said}"
+        );
+        assert_eq!(said.contains("from a terminal"), !pinned, "{said}");
+        let start = ssh::resolve_agent_dir(&env, "devbox", "~/repo", &claude).unwrap_err();
+        assert_eq!(&start, said);
+    }
+}
+
 /// The saved runner a thread started with is gone: the thread goes on over plain
 /// ssh, signed in as the host is, and says so. It is no way to pick an account on
 /// a host that never was a saved runner.

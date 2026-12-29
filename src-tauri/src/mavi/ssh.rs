@@ -788,7 +788,7 @@ pub(crate) fn resolve_agent_dir(
         0 => {}
         94 => return Err(agent_missing(&agent.label)),
         97 => return Err("That directory does not exist on the host.".into()),
-        255 => return Err(classify_probe(Some(255), "", &run.stderr, &agent.label).1),
+        255 => return Err(classify_in_env(env, Some(255), "", &run.stderr, &agent.label).1),
         _ => return Err("The host could not say where that directory is.".into()),
     }
     String::from_utf8_lossy(&run.stdout)
@@ -1089,7 +1089,7 @@ fn write_remote(
         return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
     }
     if run.status == 255 {
-        return Err(classify_probe(Some(255), "", &run.stderr, "the agent").1);
+        return Err(classify_in_env(&env, Some(255), "", &run.stderr, "the agent").1);
     }
     let first = run.stderr.lines().find(|l| !l.trim().is_empty());
     Err(first
@@ -1283,6 +1283,26 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
+/// What to do about a key other than the one a saved runner was pinned to. That
+/// pin is Waylode's own file: connecting from a terminal does not change it.
+const PINNED_KEY_REFUSED: &str = "The host key is not the one saved for this runner. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator. Then remove the runner under Runners and add it again.";
+
+/// [`classify_probe`] for what ssh answered through `env`, which knows whether
+/// the host key was checked against a saved runner's pin.
+fn classify_in_env(
+    env: &SshEnv,
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    agent: &str,
+) -> (MaviProbeKind, String, Option<String>) {
+    let (kind, message, root) = classify_probe(exit, stdout, stderr, agent);
+    if kind == MaviProbeKind::HostKey && env.known_hosts_file.is_some() {
+        return (kind, PINNED_KEY_REFUSED.into(), root);
+    }
+    (kind, message, root)
+}
+
 /// The program a thread starts on a host, and what the person calls it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentProgram {
@@ -1386,7 +1406,7 @@ pub(crate) fn probe_in_env(env: &SshEnv, host: &str, dir: &str, agent: &AgentPro
     };
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let code = (run.status >= 0).then_some(run.status);
-    let (kind, message, root) = classify_probe(code, &stdout, &run.stderr, &agent.label);
+    let (kind, message, root) = classify_in_env(env, code, &stdout, &run.stderr, &agent.label);
     done(kind, message, root)
 }
 

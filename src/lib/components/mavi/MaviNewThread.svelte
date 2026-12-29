@@ -22,7 +22,7 @@
   import Slash from "@lucide/svelte/icons/slash";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
-  import { checkRemote } from "../../mavi/remoteCheck";
+  import { checkRemote, offersSaveHost } from "../../mavi/remoteCheck";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -223,6 +223,7 @@
   let matchedRunner = $derived(
     runners.find((r) => (selectedRunnerId ? r.id === selectedRunnerId : r.alias === host.trim())) ?? null,
   );
+  let canSaveHost = $derived(offersSaveHost(host, !!matchedRunner));
   let signinChoices = $derived(
     matchedRunner ? startSigninChoices(approvals, matchedRunner.id, agent) : [],
   );
@@ -1764,7 +1765,7 @@
           </span>
         {/if}
       </div>
-      {#if host.trim() && (!matchedRunner || probe?.kind === "host_key") && savingHost !== host.trim()}
+      {#if canSaveHost && savingHost !== host.trim()}
         <button
           type="button"
           class="gp-btn self-start"
@@ -1775,7 +1776,7 @@
         >
           Save this host…
         </button>
-      {:else if savingHost !== null && savingHost === host.trim()}
+      {:else if canSaveHost}
         <div class="rounded-lg border border-border bg-surface/60 p-2.5 flex flex-col gap-2" data-testid="mavi-ssh-hostkey-recovery">
           <p class="text-micro text-textMuted">
             Waylode shows you the host's key to confirm, then connects only while the host has that key. If you know its public key, paste it here instead. You can chat on a host without saving it.
