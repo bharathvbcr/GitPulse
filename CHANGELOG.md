@@ -11,6 +11,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Follow a finding of a Manvi pull request review to its line.** The place of a
+  finding is a button that opens the diff there. It is plain text while the files
+  shown are of another commit than the pull request, or when the line is not one of
+  the commit reviewed.
+
+### Fixed
+
+- **A weakened Manvi pull request review says so.** The result now names what Manvi
+  reported: a dropped answer format, unreadable notes from earlier reviews, limits
+  that findings or reviewers reached, and findings it couldn't place on a line. Before,
+  these were left out without a word.
+- **A Manvi pull request review that runs out of time says that.** The message also
+  says that the review may still have used credits when it went to the Claude API.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade

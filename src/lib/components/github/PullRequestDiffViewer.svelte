@@ -299,6 +299,8 @@
 
   function endJump(notice: string | null): void {
     jumpNotice = notice;
+    // The link can be far above the diff, and the notice says why nothing moved.
+    if (notice) void tick().then(() => viewer?.querySelector('[data-testid="pr-diff-jump-notice"]')?.scrollIntoView({ block: "nearest" }));
     onJumpHandled?.();
   }
 
