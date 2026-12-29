@@ -326,7 +326,7 @@ fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-fn resolve_repo_path(repo_arg: Option<&str>) -> Result<String, String> {
+pub(super) fn resolve_repo_path(repo_arg: Option<&str>) -> Result<String, String> {
     let candidate: PathBuf = match repo_arg {
         Some(raw) => {
             let p = Path::new(raw);

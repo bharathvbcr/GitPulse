@@ -40,7 +40,7 @@ wl a2a export --repo ~/app --to cloud-1 | ssh cloud-1 'wl a2a import --repo ~/ap
 ```
 
 - **Host identity.** Each clone has a random `host_id` and a label the person sets with `wl a2a host --label`. The label is for people. The id is the key. Neither is proof of identity. The machine's hostname is never used, because it may be private.
-- **What a packet holds.** The live peers' public fields, the messages addressed to that host, receipts for messages that came from it, and a digest of the repository's remote. It never holds absolute paths, process ids, session transcripts or claims. Secrets are redacted from bodies before a packet is written.
+- **What a packet holds.** The live peers' public fields, the messages addressed to that host, receipts for messages that came from it, and digests of the repository's remotes and root commits, which say that two clones are one repository without naming it. It never holds absolute paths, process ids, session transcripts or claims. Secrets are redacted from bodies before a packet is written.
 - **What import does.**
   1. Refuses a packet that is too large, malformed, from a newer version, addressed to another host, from this host itself, or from another repository.
   2. Records each message in a replay ledger before it posts it, so a packet read twice delivers once, even after the original row left the bus.

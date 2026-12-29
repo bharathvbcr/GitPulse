@@ -29,11 +29,11 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 - [x] [T-26] Messages show who sent them: callsign, role and job, marked as claimed (ID-11)
 
 ## Phase 4: Across hosts
-- [ ] [T-30] `wl a2a host`, `export` and `import`, with a replay ledger (CLOUD-1, MCP-1, BUS-10)
-- [ ] [T-31] Remote peers in their own file, addressed as `<name>@<host>`; sends answer `queued_for_export` (BUS-3)
-- [ ] [T-32] Imported messages keep their origin and trust label in every reader, and their ids never touch local rows (BUS-4, BUS-5)
-- [ ] [T-33] Read receipts travel back
-- [ ] [T-34] A two-clone end-to-end test through the real binary
+- [x] [T-30] `wl a2a host`, `export` and `import`, with a replay ledger (CLOUD-1, MCP-1, BUS-10)
+- [x] [T-31] Remote peers in their own file, addressed as `<name>@<host>`; sends answer `queued_for_export` (BUS-3)
+- [x] [T-32] Imported messages keep their origin and trust label in every reader, and their ids never touch local rows (BUS-4, BUS-5)
+- [x] [T-33] Read receipts travel back
+- [x] [T-34] A two-clone end-to-end test through the real binary
 
 ## Phase 5: Insights and DevMap for changes
 - [ ] [T-40] A change brief on messages: head, branch, files, impact, freshness (MCP-2)

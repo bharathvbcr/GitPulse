@@ -1264,6 +1264,8 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         handoff_id: "handoff-1".into(),
         allow_auto_wake: true,
         repo_root: repo_a.clone(),
+        truncated_in_bus: false,
+        labels: Default::default(),
     };
     let sent = [
         ("iso-peer", peer("iso-peer")),
@@ -1294,10 +1296,11 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
             "{id} was used up by the other repository"
         );
     }
-    // The control: the repository they were sent in does get both.
+    // The control: the repository they were sent in does get both. The teammate's id was chosen on
+    // another machine, so it is shown as one no row of this bus can have.
     let mut own = inbox(&repo_a, "coder-a");
     own.sort();
-    assert_eq!(own, ["iso-peer", "iso-teammate"]);
+    assert_eq!(own, ["iso-peer", "teammate:iso-teammate"]);
 }
 
 #[test]

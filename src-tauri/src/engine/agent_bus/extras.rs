@@ -105,6 +105,7 @@ impl BusRow for AgentBusMessage {
         "read_by",
         "hop",
         "max_hops",
+        "remote",
     ];
     const KEY: &'static str = "seq";
     fn key(&self) -> String {
@@ -450,6 +451,15 @@ mod tests {
             read_by: v(),
             hop: Some(1),
             max_hops: Some(1),
+            remote: Some(crate::engine::agent_bus::remote::RemoteOrigin {
+                host_id: "0123456789abcdef".into(),
+                host_label: s(),
+                peer_id: "claude:a".into(),
+                msg_id: "m-1".into(),
+                kind: "note".into(),
+                sent_at_ms: 1,
+                in_reply_to: s(),
+            }),
         };
         let lane = AgentLaneClaim {
             agent_id: "a".into(),

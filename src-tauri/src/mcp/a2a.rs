@@ -1273,6 +1273,34 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
         "error": error,
         "discovery": discovery,
     });
+    // Apart from `peers`, and never counted with them: nothing here can see whether an agent of
+    // another host still runs, and work that needs this machine cannot go to one. A split is a
+    // window of this machine, so nobody elsewhere is in it.
+    answer["remote_peers"] = json!([]);
+    if a.split.is_none() {
+        match agent_bus::remote::remote_registry(&a.repo_path) {
+            Ok((_, mut elsewhere)) => {
+                elsewhere.retain(|p| {
+                    a.provider
+                        .as_ref()
+                        .is_none_or(|wanted| agent_bus::providers_match(&p.provider, wanted))
+                        && capability
+                            .as_ref()
+                            .is_none_or(|wanted| p.skills.iter().any(|s| s == wanted))
+                        && role.is_none_or(|wanted| {
+                            p.role
+                                .as_deref()
+                                .is_some_and(|r| r.eq_ignore_ascii_case(wanted))
+                        })
+                        && job
+                            .as_ref()
+                            .is_none_or(|wanted| p.job_id.as_ref() == Some(wanted))
+                });
+                answer["remote_peers"] = json!(elsewhere);
+            }
+            Err(e) => answer["remote_peers_error"] = json!(e.into_message()),
+        }
+    }
     if let Some(split) = split {
         answer["split"] = split;
     }
@@ -1533,12 +1561,16 @@ fn remember_delivered(key: DeliveryKey, outcome: String) {
 }
 
 /// Where a send goes: a registered peer, or the identity of an unregistered sender being
-/// answered, which has no session and so no mailbox.
+/// answered, which has no session and so no mailbox, or an agent of another host.
 pub(super) struct SendTarget {
     pub(super) peer_id: String,
     branch: Option<String>,
     session_id: Option<String>,
     liveness: String,
+    /// Set for an agent of another host: a message for it waits here until a packet takes it.
+    pub(super) remote: Option<agent_bus::remote::RemoteTarget>,
+    /// The message this one answers, which the packet names to the other host.
+    in_reply_to: Option<String>,
 }
 
 impl From<ReconciledPeer> for SendTarget {
@@ -1548,11 +1580,38 @@ impl From<ReconciledPeer> for SendTarget {
             branch: peer.record.branch,
             session_id: peer.record.provider_session_id,
             liveness: peer.liveness,
+            remote: None,
+            in_reply_to: None,
+        }
+    }
+}
+
+impl From<agent_bus::remote::RemoteTarget> for SendTarget {
+    fn from(remote: agent_bus::remote::RemoteTarget) -> Self {
+        Self {
+            peer_id: remote.peer_id.clone(),
+            branch: None,
+            session_id: None,
+            liveness: remote.liveness.clone(),
+            remote: Some(remote),
+            in_reply_to: None,
         }
     }
 }
 
 pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<SendTarget, String> {
+    // `remote:` is no local peer's, so nothing here is asked about it.
+    if selector
+        .trim()
+        .starts_with(agent_bus::remote::REMOTE_PREFIX)
+    {
+        return match agent_bus::remote::resolve_remote_target(repo_path, selector)
+            .map_err(CommandError::into_message)?
+        {
+            Some(remote) => Ok(remote.into()),
+            None => Err(format!("peer_not_found: no peer '{selector}'")),
+        };
+    }
     match agent_bus::resolve_target_peer(repo_path, selector) {
         Ok(peer) => Ok(peer.into()),
         // An exact id or callsign whose session has ended, or could not be judged, still names
@@ -1571,11 +1630,35 @@ pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<Sen
                     branch: None,
                     session_id: None,
                     liveness: "unregistered".to_string(),
+                    remote: None,
+                    in_reply_to: None,
                 }),
-                None => Err(unknown.into_command_error().into_message()),
+                // `<name>@<host>`, last: a name of this clone's own that holds an `@` is that.
+                None => match agent_bus::remote::resolve_remote_target(repo_path, selector)
+                    .map_err(CommandError::into_message)?
+                {
+                    Some(remote) => Ok(remote.into()),
+                    None => Err(unknown.into_command_error().into_message()),
+                },
             }
         }
         Err(e) => Err(e.into_command_error().into_message()),
+    }
+}
+
+/// Refuses `selector` when it names an agent of another host, for `what`: work that points at
+/// this machine's commits, files and claims, which the other clone does not have. A message can
+/// cross, and can say which branch to fetch.
+pub(super) fn refuse_other_host(repo_path: &str, selector: &str, what: &str) -> Result<(), String> {
+    let selector = selector.trim();
+    if !selector.starts_with(agent_bus::remote::REMOTE_PREFIX) && !selector.contains('@') {
+        return Ok(());
+    }
+    match resolve_send_target(repo_path, selector) {
+        Ok(SendTarget { remote: Some(_), .. }) => Err(format!(
+            "other_host: {what} cannot go to '{selector}', which is on another host: it refers to commits, files and claims that exist only here. Push the branch and send a message with waylode_agent_send instead"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1728,6 +1811,20 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
             .collect();
         recipients.extend(ask.to_agent.clone());
         for peer in recipients {
+            if agent_bus::remote::is_remote_peer_id(&peer) {
+                match agent_bus::remote::withdraw_from_outbox(repo_path, &id) {
+                    Ok(Some(true)) => taken_back += 1,
+                    Ok(None) => {}
+                    // Already carried over: the withdrawal goes the same way.
+                    Ok(Some(false)) => told.push(deliver_to_recipient(
+                        repo_path,
+                        &recipient_of(repo_path, Some(&peer)),
+                        &done.message,
+                    )),
+                    Err(e) => errors.push(format!("{peer}: {}", e.into_message())),
+                }
+                continue;
+            }
             let session = status_recipient_session(&peer, &stored);
             if let (Some(mb), Some(sid)) = (&mailbox, &session) {
                 match mb.withdraw_pending(sid, &id) {
@@ -1800,6 +1897,10 @@ pub(super) fn deliver_existing_bus_message_to_target(
         .msg_id
         .clone()
         .unwrap_or_else(|| format!("msg-{}", message.seq));
+
+    if let Some(remote) = &target.remote {
+        return queue_for_other_host(repo_path, target, remote, message, &msg_id, hop, max_hops);
+    }
 
     let sender_provider = message
         .from_agent
@@ -1965,6 +2066,89 @@ pub(super) fn deliver_existing_bus_message_to_target(
     })
 }
 
+/// The delivery of a message to an agent of another host: it waits in this clone's outbox, and the
+/// answer has the keys every other delivery has. Nothing here says it was delivered, because
+/// nothing here can know; `waylode_agent_status` says what the other host reported since.
+fn queue_for_other_host(
+    repo_path: &str,
+    target: &SendTarget,
+    remote: &agent_bus::remote::RemoteTarget,
+    message: &AgentBusMessage,
+    msg_id: &str,
+    hop: u32,
+    max_hops: u32,
+) -> Value {
+    let place = remote.host_label.as_deref().unwrap_or(&remote.host_id);
+    let (outcome, reason, detail, duplicate) = if hop > max_hops {
+        (
+            "paused_hop_limit".to_string(),
+            "hop_limit".to_string(),
+            "This message is past the thread's hop limit, so it is on this bus only: the thread is paused. A person, or a new thread, resumes it.".to_string(),
+            false,
+        )
+    } else {
+        match agent_bus::remote::queue_for_export(
+            repo_path,
+            remote,
+            message,
+            target.in_reply_to.as_deref(),
+        ) {
+            Ok(held) => {
+                let repeat = held.delivery_outcome != "queued_for_export";
+                (
+                    held.delivery_outcome,
+                    "other_host".to_string(),
+                    format!(
+                        "The agent is on host '{place}'. The message waits here until a person runs `wl a2a export --to {place}` and imports the packet there; waylode_agent_status says when it was exported, received and read."
+                    ),
+                    repeat,
+                )
+            }
+            Err(e) => {
+                let why = e.into_message();
+                (
+                    "bus_only".to_string(),
+                    why.split_once(':')
+                        .map_or("failed", |(code, _)| code)
+                        .to_string(),
+                    why,
+                    false,
+                )
+            }
+        }
+    };
+    notify_in_process_waiters();
+    json!({
+        "ok": true,
+        "repo_path": repo_path,
+        "msg_id": msg_id,
+        "from_peer": message.from_agent,
+        "to_peer": target.peer_id,
+        "job_id": message.job_id,
+        "liveness": target.liveness,
+        "remote_host": {
+            "host_id": remote.host_id,
+            "host_label": remote.host_label,
+            "last_seen_ms": remote.last_seen_ms,
+            "stale": remote.liveness == "remote_stale",
+        },
+        "delivery_outcome": outcome,
+        "replayed": duplicate,
+        "hop": hop,
+        "max_hops": max_hops,
+        "auto_wake_suppressed": true,
+        "truncated_in_mailbox": false,
+        "mailbox": {
+            "deposited": false,
+            "reason": reason,
+            "detail": detail,
+            "duplicate": duplicate,
+            "overflow_notice": false,
+        },
+        "message": message,
+    })
+}
+
 /// What every copy of one send has in common.
 struct Outgoing<'a> {
     repo_path: &'a str,
@@ -2007,7 +2191,8 @@ impl Outgoing<'_> {
         .map_err(CommandError::into_message)
     }
 
-    fn deliver(&self, target: SendTarget, msg_id: Option<&str>) -> Result<Value, String> {
+    fn deliver(&self, mut target: SendTarget, msg_id: Option<&str>) -> Result<Value, String> {
+        target.in_reply_to = self.in_reply_to.map(str::to_string);
         let message = self.post(Some(&target.peer_id), target.branch.as_deref(), msg_id)?;
         Ok(deliver_existing_bus_message_to_target(
             self.repo_path,
@@ -2021,8 +2206,12 @@ impl Outgoing<'_> {
 }
 
 /// Whether one copy of a send reached its peer: its mailbox took it, now or on an earlier try,
-/// or the app handed it over itself. A copy that is only on the bus is one nobody is told of.
+/// or the app handed it over itself. A copy that is only on the bus is one nobody is told of, and
+/// one for another host has reached its agent only once that host says it was read.
 fn reached(delivery: &Value) -> bool {
+    if delivery["remote_host"].is_object() {
+        return delivery["delivery_outcome"] == "read_by_remote";
+    }
     delivery["mailbox"]["deposited"] == true
         || delivery["mailbox"]["reason"] == "already_delivered"
         || !matches!(
@@ -2919,12 +3108,24 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 "overflow_notice": false,
             })
         });
-    let summary_outcome = fanout_outcome(
-        delivered_count,
-        failed_count,
-        error_count,
-        "fanout_delivered",
-    );
+    // Copies in the outbox, for hosts that have not answered. They reached nobody yet, and are
+    // not lost either.
+    let queued_count = deliveries
+        .iter()
+        .filter(|d| d["remote_host"].is_object() && d["mailbox"]["reason"] == "other_host")
+        .filter(|d| !reached(d))
+        .count();
+    let failed_count = failed_count.saturating_sub(queued_count);
+    let summary_outcome = match (delivered_count, queued_count, failed_count) {
+        (0, 1.., 0) => "queued_for_export",
+        (_, 1.., _) => "partial_delivery",
+        _ => fanout_outcome(
+            delivered_count,
+            failed_count,
+            error_count,
+            "fanout_delivered",
+        ),
+    };
 
     Ok(json!({
         "ok": error_count == 0 && !deliveries.is_empty(),
@@ -2942,6 +3143,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "message": summary_message,
         "broadcast": false,
         "delivered_count": delivered_count,
+        "queued_for_export_count": queued_count,
         "failed_count": failed_count,
         "deliveries": deliveries,
         "split_unreachable_panes": split_unreachable,
@@ -2950,6 +3152,9 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
 struct DedupedInboxResult {
     messages: Vec<AgentBusMessage>,
+    /// Ids of the messages this clone holds no row of its own for and whose sender is another
+    /// machine's: shown as untrusted, whatever name they carry.
+    foreign_ids: BTreeSet<String>,
     latest_seq: u64,
     /// Where to resume by sequence number: the last bus seq this page returned when the page was
     /// cut (`has_more`), else `latest_seq`. Paging by `latest_seq` would skip the cut rows.
@@ -3037,6 +3242,43 @@ fn caller_may_acknowledge_reader(
             reader.record.peer_id
         )),
         None => Ok(()),
+    }
+}
+
+/// How far an inbox row may be trusted, in the words its XML form uses. `person` and
+/// `host_governor` rest on hop 0, which only the app's own posts have.
+fn trust_of(message: &AgentBusMessage, foreign_ids: &BTreeSet<String>) -> &'static str {
+    let foreign = message
+        .msg_id
+        .as_ref()
+        .is_some_and(|id| foreign_ids.contains(id));
+    if foreign
+        || message.remote.is_some()
+        || message
+            .from_agent
+            .starts_with(agent_bus::remote::REMOTE_PREFIX)
+    {
+        "untrusted_teammate_agent"
+    } else if message.hop != Some(0) {
+        "unverified_peer_agent"
+    } else if message.from_agent == agent_bus::STEWARD_SENDER {
+        "host_governor"
+    } else {
+        "person"
+    }
+}
+
+impl DedupedInboxResult {
+    /// The rows as an answer shows them, each with a `trust` the body cannot imitate.
+    fn rows(&self) -> Vec<Value> {
+        self.messages
+            .iter()
+            .map(|m| {
+                let mut row = json!(m);
+                row["trust"] = json!(trust_of(m, &self.foreign_ids));
+                row
+            })
+            .collect()
     }
 }
 
@@ -3132,6 +3374,10 @@ fn resolve_inbox_reader(
         .map(|fp_raw| {
             let mut from_aliases = BTreeSet::new();
             from_aliases.insert(fp_raw.to_string());
+            if let Ok(Some(elsewhere)) = agent_bus::remote::resolve_remote_target(repo_path, fp_raw)
+            {
+                from_aliases.insert(elsewhere.peer_id);
+            }
             for p in &reconciled {
                 if answers_to_name(&p.record, fp_raw) || p.record.role.as_deref() == Some(fp_raw) {
                     from_aliases.insert(p.record.peer_id.clone());
@@ -3231,6 +3477,7 @@ fn collect_deduped_peer_inbox(
     // Creation time of each returned-or-cut row that has no bus seq to page by.
     let mut mailbox_only_ms = std::collections::HashMap::<String, u64>::new();
     let mut ack_errors: Vec<String> = Vec::new();
+    let mut foreign_ids: BTreeSet<String> = BTreeSet::new();
     if let Some(ref sid) = resolved_session_id {
         let mb = Mailbox::at_default().map_err(|e| format!("mailbox_unavailable: {e}"))?;
         let now = SystemTime::now();
@@ -3260,7 +3507,21 @@ fn collect_deduped_peer_inbox(
                 }
             }
 
+            // A teammate's envelope counts as a row of this bus only when this clone imported it.
+            // Any other's id was chosen elsewhere: it gets a name no bus row can have, so it
+            // neither hides, shows nor acknowledges the local message that happens to share it.
+            let imported = match &env.provenance {
+                EnvelopeProvenance::TeammatePeerAgent {
+                    msg_id, from_peer, ..
+                } => agent_bus::remote::imported_origin(repo_path, msg_id, from_peer),
+                _ => None,
+            };
             let env_id = match &env.provenance {
+                EnvelopeProvenance::TeammatePeerAgent { msg_id, .. } if imported.is_none() => {
+                    let id = format!("teammate:{msg_id}");
+                    foreign_ids.insert(id.clone());
+                    id
+                }
                 EnvelopeProvenance::PeerAgent { msg_id, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { msg_id, .. }
                 | EnvelopeProvenance::SystemSteward { msg_id, .. } => msg_id.clone(),
@@ -3273,7 +3534,8 @@ fn collect_deduped_peer_inbox(
             };
             if !seen_ids.contains(&env_id) {
                 let sender_labels = match &env.provenance {
-                    EnvelopeProvenance::PeerAgent { labels, .. } => labels.clone(),
+                    EnvelopeProvenance::PeerAgent { labels, .. }
+                    | EnvelopeProvenance::TeammatePeerAgent { labels, .. } => labels.clone(),
                     _ => agent_bus::MessageLabels::default(),
                 };
                 let (synthesized, from_bus, has_bus_seq) = match env.provenance {
@@ -3295,16 +3557,23 @@ fn collect_deduped_peer_inbox(
                         max_hops,
                         ..
                     } => {
-                        match agent_bus::get_message_by_id(repo_path, msg_id)
-                            .map_err(CommandError::into_message)?
-                        {
+                        let on_this_bus = if foreign_ids.contains(&env_id) {
+                            None
+                        } else {
+                            agent_bus::get_message_by_id(repo_path, msg_id)
+                                .map_err(CommandError::into_message)?
+                        };
+                        match on_this_bus {
                             Some(bus_msg) => (bus_msg, true, true),
                             None => (
                                 AgentBusMessage {
                                     seq: bus_page.latest_seq,
                                     from_agent: from_peer.clone(),
                                     to_agent: Some(canonical_reader.clone()),
-                                    kind: "note".to_string(),
+                                    kind: imported.as_ref().map_or_else(
+                                        || "note".to_string(),
+                                        |origin| agent_bus::remote::local_kind(&origin.kind),
+                                    ),
                                     body: env.claim.text,
                                     branch: (!branch.is_empty()).then(|| branch.clone()),
                                     created_at_ms: env_created_ms,
@@ -3317,6 +3586,7 @@ fn collect_deduped_peer_inbox(
                                     job_id: sender_labels.job_id,
                                     from_role: sender_labels.from_role,
                                     from_callsign: sender_labels.from_callsign,
+                                    remote: imported,
                                 },
                                 false,
                                 false,
@@ -3353,6 +3623,7 @@ fn collect_deduped_peer_inbox(
                                     job_id: None,
                                     from_role: None,
                                     from_callsign: None,
+                                    remote: None,
                                 },
                                 false,
                                 bus_seq > 0,
@@ -3376,6 +3647,7 @@ fn collect_deduped_peer_inbox(
                             job_id: None,
                             from_role: None,
                             from_callsign: None,
+                            remote: None,
                         },
                         false,
                         false,
@@ -3445,7 +3717,15 @@ fn collect_deduped_peer_inbox(
             .filter(|k| !k.is_empty())
             .collect();
         if !wanted.is_empty() {
-            combined.retain(|m| wanted.iter().any(|k| m.kind.eq_ignore_ascii_case(k)));
+            // A message from another host is stored as `remote_<kind>`; waiting for a reply also
+            // finds one that was sent as a reply there.
+            combined.retain(|m| {
+                let sent_as = m.remote.as_ref().map(|origin| origin.kind.as_str());
+                wanted.iter().any(|k| {
+                    m.kind.eq_ignore_ascii_case(k)
+                        || sent_as.is_some_and(|kind| kind.eq_ignore_ascii_case(k))
+                })
+            });
         }
     }
     if let Some(job) = job_filter.and_then(agent_bus::job_id_for_task) {
@@ -3461,6 +3741,10 @@ fn collect_deduped_peer_inbox(
     if let Some(rt) = reply_to_filter.map(str::trim).filter(|s| !s.is_empty()) {
         let parent = agent_bus::get_message_by_id(repo_path, rt).ok().flatten();
         combined.retain(|m| {
+            // Another host's answer has a thread of its own and names what it answers.
+            if let Some(ref origin) = m.remote {
+                return origin.in_reply_to.as_deref() == Some(rt);
+            }
             if let Some(ref p) = parent {
                 if let Some(ref tk) = p.thread_key {
                     return m.thread_key.as_deref() == Some(tk.as_str()) && m.seq > p.seq;
@@ -3532,7 +3816,12 @@ fn collect_deduped_peer_inbox(
     let mut acked_count = 0usize;
     if ack && !combined.is_empty() {
         let returned_ids: Vec<String> = combined.iter().filter_map(|m| m.msg_id.clone()).collect();
-        let bus_acked = match agent_bus::ack_messages(repo_path, canonical_reader, &returned_ids) {
+        let own_ids: Vec<String> = returned_ids
+            .iter()
+            .filter(|id| !foreign_ids.contains(*id))
+            .cloned()
+            .collect();
+        let bus_acked = match agent_bus::ack_messages(repo_path, canonical_reader, &own_ids) {
             Ok(n) => n,
             Err(e) => {
                 ack_errors.push(format!("bus ack: {}", e.into_message()));
@@ -3552,7 +3841,8 @@ fn collect_deduped_peer_inbox(
                         }
                     };
                     for mid in &returned_ids {
-                        let mut claimed = claim(mid);
+                        // A foreign message's name here is no mailbox id; its request id is.
+                        let mut claimed = !foreign_ids.contains(mid) && claim(mid);
                         if let Some(req_id) = mailbox_req_by_msg_id.get(mid) {
                             if req_id != mid {
                                 claimed |= claim(req_id);
@@ -3571,6 +3861,7 @@ fn collect_deduped_peer_inbox(
 
     Ok(DedupedInboxResult {
         messages: combined,
+        foreign_ids,
         latest_seq: bus_page.latest_seq,
         next_since_seq,
         mailbox_cursor_ms,
@@ -3816,7 +4107,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         "dropped_before_seq": res.dropped_before_seq,
         "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
         "has_more": res.has_more,
-        "messages": res.messages,
+        "messages": res.rows(),
     }))
 }
 
@@ -3856,7 +4147,7 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         "dropped_before_seq": res.dropped_before_seq,
         "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
         "has_more": res.has_more,
-        "messages": res.messages,
+        "messages": res.rows(),
     }))
 }
 
@@ -3889,6 +4180,34 @@ fn status_recipient_session(to: &str, stored: &[PeerRecord]) -> Option<String> {
                 .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
                 .map(str::to_ascii_lowercase)
         })
+}
+
+/// The receipt of a message to an agent of another host, from what that host's packets said.
+/// `held` is `None` for a message that never waited for a packet: it was past its hop limit, or
+/// the outbox was full.
+fn remote_recipient_status(
+    to: &str,
+    held: Option<&agent_bus::remote::OutboxView>,
+    unreadable: Option<&str>,
+) -> Value {
+    let outcome = held.map(|h| h.delivery_outcome.as_str());
+    json!({
+        "peer_id": to,
+        "session_id": Value::Null,
+        "read": held.is_some_and(|h| h.read_at_ms.is_some()),
+        "read_at_ms": held.and_then(|h| h.read_at_ms),
+        "receipt": held.is_some_and(|h| h.answered_at_ms.is_some()),
+        "delivery_outcome": outcome.or_else(|| unreadable.is_none().then_some("bus_only")),
+        "mailbox_deposited": false,
+        "delivered_at_ms": held
+            .filter(|h| h.delivery_outcome != "refused_by_host")
+            .and_then(|h| h.answered_at_ms),
+        "mailbox": "remote_host",
+        "exported_at_ms": held.and_then(|h| h.exported_at_ms),
+        "export_count": held.map_or(0, |h| h.export_count),
+        "reason": held.and_then(|h| h.reason.as_deref()).or(unreadable),
+        "delivery_expired": Value::Null,
+    })
 }
 
 /// Read-only receipts for what was sent: per bus message and recipient, the bus row, who has read
@@ -3937,7 +4256,45 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
             .filter_map(|m| m.msg_id.clone().map(|id| (id, m)))
             .collect();
     let stored = agent_bus::list_stored_peers(&a.repo_path).unwrap_or_default();
+    // What other hosts reported about the messages sent to their agents.
+    let (outbox, outbox_error) = match agent_bus::remote::outbox_states(&a.repo_path) {
+        Ok(held) => (held, None),
+        Err(e) => (Vec::new(), Some(e.into_message())),
+    };
     rows.retain(|m| !is_notice(m));
+    // A receipt from another host can come long after the row left the bus.
+    if let Some(held) = msg_id
+        .filter(|_| rows.is_empty() && thread_key.is_none())
+        .and_then(|id| outbox.iter().find(|held| held.msg_id == id))
+        .filter(|held| for_peer.is_none_or(|peer| peer == held.to_peer))
+    {
+        return Ok(json!({
+            "ok": true,
+            "repo_path": a.repo_path,
+            "msg_id": msg_id,
+            "thread_key": thread_key,
+            "for_peer": for_peer,
+            "total": 1,
+            "shown": 1,
+            "truncated": false,
+            "messages": [{
+                "seq": Value::Null,
+                "msg_id": held.msg_id,
+                "kind": held.kind,
+                "from": held.from_peer,
+                "to": held.to_peer,
+                "broadcast": false,
+                "thread_key": Value::Null,
+                "hop": Value::Null,
+                "max_hops": Value::Null,
+                "auto_wake_suppressed": true,
+                "created_at_ms": held.queued_at_ms,
+                "read_by": [],
+                "recipients": [remote_recipient_status(&held.to_peer, Some(held), None)],
+                "delivery_expired": Value::Null,
+            }],
+        }));
+    }
     if let Some(peer) = for_peer {
         rows.retain(|m| {
             m.to_agent
@@ -3979,6 +4336,10 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
             .iter()
             .chain(broadcast_targets.iter())
             .map(|to| {
+                if agent_bus::remote::is_remote_peer_id(to) {
+                    let held = outbox.iter().find(|held| held.msg_id == id);
+                    return remote_recipient_status(to, held, outbox_error.as_deref());
+                }
                 let session = status_recipient_session(to, &stored);
                 let receipt = receipts.iter().find(|r| {
                     r.msg_id == id
@@ -4280,7 +4641,7 @@ fn wait_response(
         "dropped_before_seq": res.dropped_before_seq,
         "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
         "has_more": res.has_more,
-        "messages": res.messages,
+        "messages": res.rows(),
     })
 }
 

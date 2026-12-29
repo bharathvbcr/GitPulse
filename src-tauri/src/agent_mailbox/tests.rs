@@ -2347,6 +2347,8 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
             handoff_id: "h-1".into(),
             allow_auto_wake,
             repo_root: "/repo".into(),
+            truncated_in_bus: false,
+            labels: Default::default(),
         };
 
     // 1. TeammatePeerAgent with allow_auto_wake=false is skipped by wake_filter.

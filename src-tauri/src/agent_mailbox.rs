@@ -400,6 +400,16 @@ pub(crate) enum EnvelopeProvenance {
         allow_auto_wake: bool,
         #[serde(default)]
         repo_root: String,
+        /// The bus holds the whole text under `msg_id`. Only set, and only believed, for a
+        /// message this clone imported itself (`agent_bus::remote::is_imported_message`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated_in_bus: bool,
+        /// What the sender calls itself, as on `PeerAgent`.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::engine::agent_bus::MessageLabels::is_empty"
+        )]
+        labels: crate::engine::agent_bus::MessageLabels,
     },
     SystemSteward {
         msg_id: String,

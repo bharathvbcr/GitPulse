@@ -140,6 +140,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
                 .into(),
         );
     }
+    a2a::refuse_other_host(&p.repo_path, selector, "a handoff")?;
     let target = a2a::resolve_send_target(&p.repo_path, selector)?;
     let repo = Path::new(&p.repo_path);
     let handoff_id = p.handoff_id.clone().unwrap_or_else(handoff::new_handoff_id);

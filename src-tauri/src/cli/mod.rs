@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`, `a2a`).
 
+pub mod a2a;
 pub mod best_of_n;
 pub mod daemon;
 pub mod doctor;
@@ -47,6 +48,7 @@ pub enum CliCommand {
     Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Policy(policy::PolicyCommand),
+    A2a(a2a::A2aCommand),
     Help(&'static str),
 }
 
@@ -127,6 +129,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "policy" => Some(policy::parse(rest).map(CliCommand::Policy)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
+        "a2a" => Some(a2a::parse(rest).map(CliCommand::A2a)),
         _ => None,
     }
 }
@@ -311,6 +314,7 @@ fn run(cmd: CliCommand) -> i32 {
         CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
         CliCommand::Policy(sub) => policy::run(sub),
+        CliCommand::A2a(sub) => a2a::run(sub),
     }
 }
 

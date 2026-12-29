@@ -870,6 +870,8 @@ fn teammate_peer_agent_renders_escaped_untrusted_xml_and_respects_allow_auto_wak
                 handoff_id: "hoff-9".into(),
                 allow_auto_wake: false,
                 repo_root: String::new(),
+                truncated_in_bus: false,
+                labels: Default::default(),
             },
             now,
         )
@@ -923,6 +925,8 @@ fn teammate_peer_agent_renders_escaped_untrusted_xml_and_respects_allow_auto_wak
                 handoff_id: String::new(),
                 allow_auto_wake: true,
                 repo_root: String::new(),
+                truncated_in_bus: false,
+                labels: Default::default(),
             },
             now + Duration::from_secs(1),
         )
@@ -1097,6 +1101,8 @@ fn the_real_wait_leaves_messages_that_may_not_wake_an_idle_session() {
         handoff_id: "handoff-1".into(),
         allow_auto_wake,
         repo_root: String::new(),
+        truncated_in_bus: false,
+        labels: Default::default(),
     };
     for (what, provenance, wakes) in [
         ("a peer at the hop limit", at_the_hop_limit, false),

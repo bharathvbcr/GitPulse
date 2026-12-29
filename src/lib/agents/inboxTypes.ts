@@ -133,6 +133,17 @@ export interface ClaimTransferResult {
   to_lane: AgentLaneClaim;
 }
 
+/** Where a message that came in a packet is from. Everything but host_id is that host's claim. */
+export interface RemoteOrigin {
+  host_id: string;
+  host_label?: string;
+  peer_id: string;
+  msg_id: string;
+  kind: string;
+  sent_at_ms: number;
+  in_reply_to?: string;
+}
+
 export interface AgentBusMessage {
   seq: number;
   from_agent: string;
@@ -150,6 +161,8 @@ export interface AgentBusMessage {
   read_by?: string[];
   hop?: number;
   max_hops?: number;
+  /** Set when the message came in a packet from another host. */
+  remote?: RemoteOrigin;
 }
 
 export type BusMessage = AgentBusMessage;

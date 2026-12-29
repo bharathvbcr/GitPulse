@@ -44,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod asks;
 mod extras;
 pub mod identity;
+pub mod remote;
 pub(crate) mod restack_hold;
 pub mod split_groups;
 
@@ -73,6 +74,9 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_PINNED_UNREAD_PER_RECIPIENT: usize = 8;
 /// Most unread direct messages kept past the row cap across all recipients.
 pub const MAX_PINNED_UNREAD_DIRECT: usize = 64;
+/// Most of those that may come from other hosts: their host still has them until it is told they
+/// arrived, and what one sends must not crowd this clone's own messages out.
+const MAX_PINNED_UNREAD_REMOTE: usize = 16;
 pub const MAX_READ_BY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_HOPS: u32 = 6;
 pub const MAX_ODB_RADAR_PAIRS: usize = 512;
@@ -928,6 +932,9 @@ pub struct AgentBusMessage {
     pub from_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_callsign: Option<String>,
+    /// Set when the message came in a packet from another host: where from, and what it was there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<remote::RemoteOrigin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3310,7 +3317,8 @@ pub const STEWARD_MESSAGE_KIND: &str = "system-advisory";
 /// Only the app's own Tauri commands (a person using the UI) pass [`MessageOrigin::Person`],
 /// and only the app's in-process steward (`harness::steward`) passes
 /// [`MessageOrigin::SystemSteward`]. Every MCP tool, CLI and hook passes
-/// [`MessageOrigin::Agent`].
+/// [`MessageOrigin::Agent`], and only [`remote::import_packet`] passes
+/// [`MessageOrigin::RemoteAgent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageOrigin {
     /// A person acting in the GitPulse UI. Hop 0, and exempt from the hop limit.
@@ -3321,6 +3329,9 @@ pub enum MessageOrigin {
     SystemSteward,
     /// An agent, whatever name it gives itself. Hop at least 1, and the hop limit applies.
     Agent,
+    /// An agent of another host, whose message came in a packet. An agent in every respect, and
+    /// the only origin permitted to post under [`remote::REMOTE_PREFIX`].
+    RemoteAgent,
 }
 
 impl MessageOrigin {
@@ -3330,7 +3341,7 @@ impl MessageOrigin {
     pub fn effective_hop(self, requested: u32) -> u32 {
         match self {
             Self::Person | Self::SystemSteward => 0,
-            Self::Agent => requested.max(1),
+            Self::Agent | Self::RemoteAgent => requested.max(1),
         }
     }
 }
@@ -3423,6 +3434,15 @@ pub fn require_agent_sender(from_agent: &str) -> Result<(), CommandError> {
     if is_reserved_gitpulse_name(from_agent) {
         return Err(CommandError::from(
             "from_agent is reserved for GitPulse itself; an agent must send as its own peer id",
+        ));
+    }
+    if from_agent
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(remote::REMOTE_PREFIX)
+    {
+        return Err(CommandError::from(
+            "from_agent starts with 'remote:', which names an agent of another host; an agent must send as its own peer id",
         ));
     }
     Ok(())
@@ -3610,6 +3630,8 @@ struct PreparedBusMessage {
     effective_max_hops: u32,
     derive_hops: bool,
     labels: MessageLabels,
+    /// Set by [`remote::import_packet`] after the checks here.
+    remote: Option<remote::RemoteOrigin>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3642,8 +3664,15 @@ fn prepare_bus_message(
     };
     let msg_kind = identity_token("kind", kind, 64)?;
     let labels = labels.checked()?;
-    if origin == MessageOrigin::Agent && !system_notice {
-        require_agent_sender(&from)?;
+    let from_agent_origin = matches!(origin, MessageOrigin::Agent | MessageOrigin::RemoteAgent);
+    if from_agent_origin && !system_notice {
+        if origin == MessageOrigin::Agent {
+            require_agent_sender(&from)?;
+        } else if !remote::is_remote_peer_id(&from) {
+            return Err(CommandError::from(
+                "RemoteAgent origin requires a from_agent that names an agent of another host",
+            ));
+        }
         if is_reserved_steward_kind(&msg_kind) {
             return Err(CommandError::from(
                 "kind is reserved for GitPulse's Manvi system steward",
@@ -3711,6 +3740,13 @@ fn prepare_bus_message(
                     "msg_id must be 1 to 64 ASCII letters, digits, '-' or '_'",
                 ));
             }
+            // An imported message's receipt is looked up by its id, so no other row may have one
+            // that reads like it.
+            if origin != MessageOrigin::RemoteAgent && id.starts_with(remote::LOCAL_ID_PREFIX) {
+                return Err(CommandError::from(
+                    "msg_id starts with 'rmt-', which names a message from another host; choose another id",
+                ));
+            }
             Some(id.to_string())
         }
         None => None,
@@ -3741,6 +3777,7 @@ fn prepare_bus_message(
         effective_max_hops,
         derive_hops,
         labels,
+        remote: None,
     })
 }
 
@@ -3867,17 +3904,20 @@ fn append_bus_message_in_lock(
         .filter(|_| prepared.derive_hops)
     {
         // Checked here, under the lock: a row evicted since the caller looked it up would
-        // otherwise be skipped silently and the reply would restart the hop count at 1.
-        let Some(idx) = message_index_by_id(&state.messages, id) else {
+        // otherwise be skipped silently and the reply would restart the hop count at 1. Another
+        // host cannot know what this bus still holds; its message carries the count itself.
+        let row = message_index_by_id(&state.messages, id).map(|idx| &state.messages[idx]);
+        if row.is_none() && prepared.origin != MessageOrigin::RemoteAgent {
             return Err(CommandError::from(format!(
                 "in_reply_to '{id}' names no message on the bus; it may have been evicted, so send without in_reply_to or name a retained msg_id"
             )));
-        };
-        let row = &state.messages[idx];
-        hop_floor = row.hop.unwrap_or(0).saturating_add(1);
-        // A person's or the steward's row is hop 0 and carries a default ceiling nobody chose.
-        if let Some(row_max) = row.max_hops.filter(|_| row.hop != Some(0)) {
-            ceiling = ceiling.min(row_max.max(1));
+        }
+        if let Some(row) = row {
+            hop_floor = row.hop.unwrap_or(0).saturating_add(1);
+            // A person's or the steward's row is hop 0 and carries a default ceiling nobody chose.
+            if let Some(row_max) = row.max_hops.filter(|_| row.hop != Some(0)) {
+                ceiling = ceiling.min(row_max.max(1));
+            }
         }
     }
     if let Some(tk) = prepared.t_key.as_ref() {
@@ -3897,7 +3937,7 @@ fn append_bus_message_in_lock(
         }
     }
     let stored_hop = match prepared.origin {
-        MessageOrigin::Agent => prepared.hop.max(hop_floor).max(1),
+        MessageOrigin::Agent | MessageOrigin::RemoteAgent => prepared.hop.max(hop_floor).max(1),
         MessageOrigin::Person | MessageOrigin::SystemSteward => prepared.hop,
     };
 
@@ -3926,10 +3966,13 @@ fn append_bus_message_in_lock(
         msg_id: Some(msg_id),
         read_by: Vec::new(),
         hop: Some(stored_hop),
-        max_hops: Some(ceiling),
+        // Another host's ceiling is not a choice made here, so the row states none: a reply is
+        // held to its sender's own, and no packet can lower it.
+        max_hops: (prepared.origin != MessageOrigin::RemoteAgent).then_some(ceiling),
         job_id: prepared.labels.job_id,
         from_role: prepared.labels.from_role,
         from_callsign: prepared.labels.from_callsign,
+        remote: prepared.remote,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -4346,12 +4389,19 @@ fn pinned_message_seqs(
     let ttl_ms = u64::try_from(crate::agent_mailbox::PENDING_TTL.as_millis()).unwrap_or(u64::MAX);
     let mut per_recipient: HashMap<&str, usize> = HashMap::new();
     let mut unread: Vec<u64> = Vec::new();
+    let mut from_other_hosts = 0usize;
     for msg in messages.iter().rev() {
         let Some(to) = msg.to_agent.as_deref() else {
             continue;
         };
         if !msg.read_by.is_empty() || now_ms.saturating_sub(msg.created_at_ms) >= ttl_ms {
             continue;
+        }
+        if msg.remote.is_some() {
+            if from_other_hosts >= MAX_PINNED_UNREAD_REMOTE {
+                continue;
+            }
+            from_other_hosts += 1;
         }
         let taken = per_recipient.entry(to).or_insert(0);
         if *taken < MAX_PINNED_UNREAD_PER_RECIPIENT {
@@ -4611,6 +4661,17 @@ pub fn ack_messages(
     }
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
+        let peers_state: PeersState =
+            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
+        // Before the rows, which may be gone: the ledger is what answers the sending host.
+        if let Err(e) = remote::note_read_in_lock(&lanes_dir, &wanted, &reader_aliases) {
+            log::warn!(
+                target: "agent_bus",
+                "a message from another host was read, and its sender will not be told: {}",
+                e.message()
+            );
+        }
         let messages_path = lanes_dir.join(MESSAGES_FILE);
         if !messages_path.is_file() {
             return Ok(0);
@@ -4622,9 +4683,6 @@ pub fn ack_messages(
                 CommandError::from(format!("cannot stat {}: {e}", messages_path.display()))
             })?
             .len();
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
 
         let mut updated = 0usize;
         let mut acked_msg_ids: BTreeSet<String> = BTreeSet::new();
@@ -5572,7 +5630,10 @@ fn upsert_peer_checked(
             None => None,
             Some(id) if peers.iter().any(|p| p.peer_id == id) => Some(id.to_string()),
             Some(id) => {
-                if !identity::has_unseen_character(id) {
+                // A name that reads as a selector is the guard's to refuse, with the reason a
+                // registration gives for any other name.
+                if !identity::has_unseen_character(id) && identity::reserved_selector(id).is_none()
+                {
                     require_agent_sender(id)?;
                 }
                 guard.admit("peer_id", id, NameUse::Id, 128)?
@@ -13845,6 +13906,7 @@ mod tests {
             job_id: None,
             from_role: None,
             from_callsign: None,
+            remote: None,
         }
     }
 

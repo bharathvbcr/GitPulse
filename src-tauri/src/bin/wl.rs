@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`, `policy`, `update`).
+//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`, `policy`, `update`, `a2a`).
 //!
 //! Compiles with `--no-default-features` (no `gui`, Tauri, GTK, or WebKit2GTK)
 //! so headless Linux servers, containers, and remote SSH hosts can run the full
@@ -31,6 +31,7 @@ SUBCOMMANDS:\n\
     provenance <commit|hydrate> [options]    Inspect commit verification/attribution or hydrate trailer notes\n\
     landed <commit> [--base <ref>] [--json]  Check whether a commit's work has landed on the base branch\n\
     workspace <export|import|rebind|...>     Move task, ledger, terminal and index state offline\n\
+    a2a <host|export|import|peers>           Carry agent messages between two clones as packets\n\
     best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
 \n\
