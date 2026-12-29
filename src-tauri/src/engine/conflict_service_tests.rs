@@ -93,6 +93,31 @@ fn a_merge_settles_nothing_unless_it_is_told_to() {
     assert!(note.contains("src.rs (added imports)"), "{note}");
 }
 
+/// The target can move while a merge is verified, and then it is prepared again.
+#[test]
+fn a_second_attempt_names_only_what_it_settled_itself() {
+    let repo = both_import(&|_| {});
+    let base = repo.git(&["merge-base", "main", "feat/x"]);
+    let mut auto = AutoResolve::when(true);
+    let mut prepare = |target: &str| {
+        crate::engine::merge_tree::prepare(
+            repo.path(),
+            "feat/x",
+            "main",
+            target,
+            &repo.tip("feat/x"),
+            false,
+            &mut None,
+            &mut auto,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        auto.files.len()
+    };
+    assert_eq!(prepare(&repo.tip("main")), 1);
+    assert_eq!(prepare(&base), 0, "nothing conflicts with the base");
+}
+
 /// Every one of these also has a file that a rule settles, so a merge that skips
 /// over what it cannot prove would come out clean here.
 #[test]
