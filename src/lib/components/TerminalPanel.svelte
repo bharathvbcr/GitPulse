@@ -2274,8 +2274,20 @@
 
   /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
   const scannedRepo = $derived(visible ? repoPath : null);
+  /** Raised by new props after a scan failed, which is what asks for it once more. */
+  let collisionRetry = $state(0);
+  let collisionScanFailed = false;
+  $effect(() => {
+    void repoPath;
+    void visible;
+    if (!collisionScanFailed) return;
+    collisionScanFailed = false;
+    untrack(() => (collisionRetry += 1));
+  });
   $effect(() => {
     const here = scannedRepo;
+    void collisionRetry;
+    collisionScanFailed = false;
     if (!here) {
       collisionSummary = null;
       return;
@@ -2289,7 +2301,9 @@
       })
       .catch((error: unknown) => {
         // A scan that was pushed meanwhile did succeed; the failure says nothing about it.
-        if (!cancelled && !pushed) collisionSummary = failedCollisionScan(describeError(error, "terminal"));
+        if (cancelled || pushed) return;
+        collisionScanFailed = true;
+        collisionSummary = failedCollisionScan(describeError(error, "terminal"));
       });
     const unsubscribe = subscribeCollisionRisk(here, (risk) => {
       if (cancelled) return;

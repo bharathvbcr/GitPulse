@@ -614,9 +614,9 @@
             text().includes("Showing 8 of 8 open pull requests") &&
             !button("Load 50 more"));
 
-          const stateSelect = $('select[aria-label="Pull request state"]', stage);
-          stateSelect.value = "merged";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          /** Picks a tab of the state switch by the word it shows. */
+          const pickState = (label) => $$('[role="tablist"][aria-label="Pull request state"] [role="tab"]', stage).find((el) => words(el).startsWith(label)).click();
+          pickState("Merged");
           await until(() => text().includes("Merged lookup fix"));
           await settle();
           check("switching PR state fetches merged pull requests and updates the heading", () =>
@@ -628,8 +628,7 @@
             !text().includes("median open") && !text().includes("awaiting review") && !text().includes("no review yet") &&
             !$('[role="tablist"][aria-label="Pull request filter"]', stage));
 
-          stateSelect.value = "open";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          pickState("Open");
           await until(() => !!section("Open pull requests") && text().includes("PR 1"));
           await settle();
           check("switching back to Open restores open pull requests", () =>
@@ -651,8 +650,7 @@
           button("Clear search").click();
           await settle();
           check("Clear search brings the merged listing back", () => text().includes("Merged lookup fix"));
-          stateSelect.value = "open";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          pickState("Open");
           await until(() => !!section("Open pull requests") && text().includes("PR 1"));
           await settle();
           await input($('input[aria-label="Filter issues"]', stage), "zzz");

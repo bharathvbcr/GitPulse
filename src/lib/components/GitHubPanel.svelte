@@ -2604,7 +2604,7 @@
                           <span class="ml-2 tabular-nums" data-testid="pr-row-size">
                             <span class="text-ok">+{pr.additions ?? 0}</span>
                             <span class="text-danger">−{pr.deletions ?? 0}</span>
-                            ({pr.changed_files} file{pr.changed_files === 1 ? "" : "s"})
+                            in {pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}
                           </span>
                         {/if}
                         <span class="ml-2" title="{prState === "open" ? "Open for" : "Opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}">
