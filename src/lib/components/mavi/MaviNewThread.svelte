@@ -833,9 +833,10 @@
       const added = await addRunner(h, undefined, key, hostCaLine);
       selectedRunnerId = added.id;
       runners = [...runners.filter((r) => r.id !== added.id), added];
-      await probeRunner(added.id);
-      hostPublicKey = "";
+      // It is saved from here on, whatever the check says, so saving it again is not offered.
       savingHost = null;
+      hostPublicKey = "";
+      await probeRunner(added.id);
       await check();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);

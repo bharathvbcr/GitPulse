@@ -1207,7 +1207,13 @@ fn run(
         let now_for_wait = Instant::now();
         let wait = [
             next_wake(&tracked),
-            snapshot_wake(snapshot_dirty, last_snapshot_write, now_for_wait),
+            // With nowhere to save, a change is never written, so it must not
+            // wake the worker either: it would do so for good.
+            snapshot_wake(
+                snapshot_dirty && snapshot_path.is_some(),
+                last_snapshot_write,
+                now_for_wait,
+            ),
         ]
         .into_iter()
         .flatten()

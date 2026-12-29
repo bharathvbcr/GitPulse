@@ -932,6 +932,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Notifications no longer keep a processor core busy.** Where Waylode could not find
+  its state folder, the first notice left the notification worker running without a pause.
+- **The merge box and a pull request with conflicts.** It no longer says that Waylode does
+  not hold the merge back while a conflict still does.
+- **Saving an ssh host whose first check fails.** The form no longer offers to save a host
+  that is already saved.
 - **A worktree's code map written by a newer DevMap is left as it is.** Seeding a
   worktree replaced any map this version could not open, including an intact one
   from a newer DevMap. A map is replaced now only when it is missing, holds no

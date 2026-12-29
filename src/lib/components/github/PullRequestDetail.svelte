@@ -2583,7 +2583,7 @@
           {#each preflight.blockers as blocker, bIdx (bIdx)}
             <div class="text-danger text-meta">• {blocker}</div>
           {/each}
-          {#if preflight.merge_gate_passes && preflight.blockers.length > 0}
+          {#if preflight.merge_gate_passes && !mergeBlocked && preflight.blockers.length > 0}
             <div class="text-textMuted text-meta" data-testid="pr-preflight-advisory">
               This repository's gate policy makes these findings advisory, so Waylode does not hold the merge back.
             </div>
