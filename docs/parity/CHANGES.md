@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-29: PR workflow head-to-head baseline added
+
+- Added two performance criteria (`perf.pr_steps` and `perf.pr_open_to_merge`) backed by the automated Playwright PR workflow benchmark (`scripts/bench-pr-workflow.mjs`) and its initial five-round interleaved [baseline run](runs/2026-12-29-linux-pr-workflow.md) against a local recorded-fixture GitHub web UI replay server.
+- Waylode scores ✅† on PR workflow steps (157 discrete steps with 0 page reloads vs 158 with 10 page reloads) and ◐† on PR open-to-merge time (median 4.98 s vs 1.38 s on loopback replay). All other products remain unverified until measured.
+
 ## 2026-12-27: import reads GitHub Desktop and Sublime Merge only when picked
 
 - Waylode's import reads these two only after the person picks them, as it does Tower, Fork, Conductor and T3 Code. Opening the window reads five tools. "Import from other tools" stays ✅ †.
