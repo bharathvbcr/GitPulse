@@ -10,7 +10,8 @@ of this page is about those.
 Open the dock with **Ctrl+`**. Its header is one row: the Shell / Agents / Console
 track, the Explorer toggle beside it, and
 the checkout on the left (with a single status chip when the checkout has
-conflicts or cross-worktree collisions), and **Find**, **⋯ Dock options**,
+conflicts or cross-worktree collisions, or "Collisions unverified" when not every
+worktree could be checked for them, or the check failed), and **Find**, **⋯ Dock options**,
 **Expand** and **Hide** on the right. Less frequent actions — clear scrollback,
 all sessions, float or dock, tab options, find a session — live under **⋯**.
 
@@ -112,7 +113,7 @@ prints keeps your place; the view does not return to the bottom until you press
 **Latest output** or type. A mouse-wheel notch glides over about 150 ms instead of
 jumping several rows at once, and with a wheel or a trackpad the text moves by
 pixels rather than whole rows, coming to rest on a whole row (**Settings →
-Appearance → Smooth mouse-wheel scrolling in terminals** turns off both; on by
+Terminal → Smooth mouse-wheel scrolling in terminals** turns off both; on by
 default; a system "reduce motion" setting turns them off too). A trackpad scrolls
 directly, without the glide. Full-screen programs, and programs that have turned on
 mouse reporting, keep the wheel and are never shifted. **Clear scrollback** retains the
@@ -168,10 +169,20 @@ the attention mark while an agent is waiting on you. Which of Claude Code's sett
 agent loads is **Settings → Agents → Claude Code settings files** (user,
 project, local; all three — Claude Code's own default — until you change it).
 It applies to task attempts and new Claude tabs alike, as `--setting-sources`.
+It does not cover Claude Code threads in Manvi or sessions on a remote runner,
+which always load the project's files.
 Turning off project and local stops a repository's `.claude/settings*.json`
 from widening an agent's permissions, and also drops that repository's
-allow-lists and hooks. Managed sessions always load your user settings only;
-that is Manvi's rule, since project settings could answer the approvals the
+allow-lists and hooks, its own `deny` and `ask` rules, and the project's
+`CLAUDE.md`, rules, skills, subagents, commands and MCP servers. The choice
+holds at the `Contained` level too: a Contained Claude Code session loads the
+project's settings files unless you turn them off, and programs named there, such
+as hooks, a status line command or an `apiKeyHelper` script, run outside Claude
+Code's Bash sandbox. So do local MCP servers that the project's `.mcp.json`
+names. The settings files can also allow commands without asking, and add folders
+and web addresses for Claude Code's own file and web tools; the paths and tools Waylode denies stay denied. [Security](SECURITY.md)
+says what the sandbox itself takes from them. Managed task runs, which
+are not Manvi threads, always load your user settings only; that is Manvi's rule, since project settings could answer the approvals the
 managed lane exists to show you.
 
 **Settings → Agents → Agent models** chooses which model each agent starts
@@ -243,6 +254,17 @@ window was reloading is not kept, so the new tab starts empty; a full-screen
 program such as Claude Code is made to repaint, and a shell shows its next
 prompt.
 
+If the terminals of a split ended with the app or the computer, the dock opens
+one fresh shell and the split is offered instead: a dot on the split layouts
+button, and **Reopen last split** at the top of its menu, with **Forget** beside
+it. Reopening starts new sessions. Agents start fresh, nothing is typed into
+them, and pages, snippets and working folders do not come back. It opens every
+pane or, when there is no room for all of them, none. Waylode keeps the kinds of
+session, the names you typed and the file paths, on this computer, for 14 days.
+**Settings → Terminal → Splits after a restart** can reopen splits made only of
+shells and files by itself; a split with an agent or a saved launcher always
+waits for you.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | New shell / close current session |
@@ -258,11 +280,11 @@ prompt.
 
 ## Copy, Select-to-Copy, and multi-shell execution
 
-- **Select-to-Copy (`terminalCopyOnSelect`):** Enabled by default (`true`), copying non-whitespace selections on pointer release (or double/triple-click / Select All) without spamming the clipboard mid-drag. Toggleable in Settings -> Appearance -> Terminal, tab options, and the viewport context menu.
+- **Select-to-Copy (`terminalCopyOnSelect`):** Enabled by default (`true`), copying non-whitespace selections on pointer release (or double/triple-click / Select All) without spamming the clipboard mid-drag. Toggleable in Settings -> Terminal, tab options, and the viewport context menu.
 - **Normalized copy & empty-selection guard:** Trailing padding before newlines and at selection end is stripped; `Copy` with no selection preserves the existing clipboard instead of overwriting it with empty text.
 - **OSC 52 (write-only):** Programs running inside the PTY can write UTF-8 text to the clipboard via `OSC 52` (capped at ~1 MiB UTF-8); clipboard read queries (`?`) are ignored.
 - **Command blocks & viewport context menu:** Right-click on the terminal canvas (or hold `Shift`/`Alt` in mouse-tracking TUI apps) opens Copy, Copy as Markdown, Paste, Last Command / Output, Insert into New Split Shell (one line, which you read and send with Enter), and Send to Agent actions. Completed `OSC 133` command blocks also show inline `Copy` (`Shift+Click` includes `$ command`) and `↻ Shell` buttons in the gutter badge, and successful copies flash briefly in the fixed-height status row.
-- **Agent shell execution & opt-in shell reads:** Both MCP callers (`waylode_terminal_exec`, `waylode_terminal_spawn`, `waylode_terminal_list`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_open_file` — legacy `gitpulse_terminal_*` names also accepted) and `waylode-hook term` support caller-scoped standalone multi-shell orchestration as well as in-PTY `WAYLODE_TERMINAL_SESSION` + `WAYLODE_SESSION_TOKEN` (legacy `GITPULSE_*` fallbacks) callers. `waylode_terminal_spawn` accepts optional `model`, `mode` (`inspect`, `ask`, `edit`, `auto_review`, `preapproved` — `bypass` is never selectable over MCP), and `settings` (a repo-relative JSON settings path ≤ 64 KiB for `claude`/`agy`, refusing `permissions.defaultMode: "bypassPermissions"` or `disableAllHooks: true`) for agent children rather than hand-typed shell commands. When a spawned child raises a permission prompt (`permission_prompt` hook report via `note_prompt_notice`, or an `agy` dialog detected off screen), `waylode_terminal_wait` wakes with `matched_reason: "needs_input"` and surfaces `agent_prompt` so the caller can name the tab instead of guessing consent. `waylode_terminal_read` supports up to `1000` lines (`64 KiB`), `offset_lines` paging over `2000`-row scrollback, `grep`, and `last_command_only`. Enabling `allow_agent_shell_reads` in Settings -> Agents grants read-only `list(include_repo_shells=true)` / `wait` / `read` access (`owned: false`) to user `"shell"` tabs while keeping `send`, `close`, and targeted `exec` strictly scoped to caller-spawned shells. Port probing (`cmd_terminal_listening_ports`) excludes ports opened directly by an agent CLI (`agy`, `claude`, `codex`, `grok`, `manvi`), while stopping agent ownership at interactive/command shells (`SHELL_PROCESS_NAMES`) so dev servers started by an agent's shell tool remain visible.
+- **Agent shell execution & opt-in shell reads:** Both MCP callers (`waylode_terminal_exec`, `waylode_terminal_spawn`, `waylode_terminal_list`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_open_file` — legacy `gitpulse_terminal_*` names also accepted) and `waylode-hook term` support caller-scoped standalone multi-shell orchestration as well as in-PTY `WAYLODE_TERMINAL_SESSION` + `WAYLODE_SESSION_TOKEN` (legacy `GITPULSE_*` fallbacks) callers. `waylode_terminal_spawn` accepts optional `model`, `mode` (`inspect`, `ask`, `edit`, `auto_review`, `preapproved` — `bypass` is never selectable over MCP), and `settings` (a JSON settings file of at most 64 KiB, named relative to `repo_path`, for `claude`) for agent children rather than hand-typed shell commands. The file may hold only `$schema`, `model`, `effortLevel`, `fallbackModel`, `advisorModel`, `alwaysThinkingEnabled`, `autoCompactEnabled`, `includeCoAuthoredBy`, `showThinkingSummaries`, `verbose`, and in `permissions` the lists `deny` and `ask` and `disableBypassPermissionsMode: "disable"`. Any other key is refused by name, and so are `allow` rules, because Waylode cannot tell whether they stay within what the starting agent may do. Claude Code gets the checked content, not the path, and the 64 KiB limit also holds after the folders of rules such as `Read(/keys/**)` are written out. Every other launcher refuses `settings`; choose the model and permission mode of `agy`, `codex` and `grok` with `model` and `mode`. With `isolate_worktree` or `worktree_branch` the file is read in `repo_path` before the worktree is made, so a refused file leaves no worktree or branch behind. When a spawned child raises a permission prompt (`permission_prompt` hook report via `note_prompt_notice`, or an `agy` dialog detected off screen), `waylode_terminal_wait` wakes with `matched_reason: "needs_input"` and surfaces `agent_prompt` so the caller can name the tab instead of guessing consent. `waylode_terminal_read` supports up to `1000` lines (`64 KiB`), `offset_lines` paging over `2000`-row scrollback, `grep`, and `last_command_only`. Enabling `allow_agent_shell_reads` in Settings -> Agents grants read-only `list(include_repo_shells=true)` / `wait` / `read` access (`owned: false`) to user `"shell"` tabs while keeping `send`, `close`, and targeted `exec` strictly scoped to caller-spawned shells. Port probing (`cmd_terminal_listening_ports`) excludes ports opened directly by an agent CLI (`agy`, `claude`, `codex`, `grok`, `manvi`), while stopping agent ownership at interactive/command shells (`SHELL_PROCESS_NAMES`) so dev servers started by an agent's shell tool remain visible.
 
 Holding the new/close shortcut does not repeatedly create or terminate shells.
 IME composition and the shell's ordinary Ctrl+F binding are preserved. On Windows
@@ -428,7 +450,7 @@ Waylode took it for:
 
 ## Scrollback
 
-**Settings → Appearance → Terminal scrollback** sets how many rows of history a
+**Settings → Terminal → Terminal scrollback** sets how many rows of history a
 terminal keeps, separately for shells (default 5,000) and for agent CLIs and
 task runs (default 1,000). The value is read when a terminal starts, and changing
 it applies to terminals already open: lowering it trims their oldest rows at
@@ -449,7 +471,7 @@ glyph, and Option-click still selects text in a program that has mouse reporting
 on. The cost is that a layout which types a character with Option (for example
 `@` on a German keyboard) cannot type it inside a terminal.
 
-**Settings → Appearance → Option as Meta in terminals** turns it off, for that
+**Settings → Terminal → Option as Meta in terminals** turns it off, for that
 trade-off. The change applies to terminals already open. The setting is not
 shown, and does nothing, off macOS.
 
@@ -466,7 +488,7 @@ last terminal. The page forwards keys, pointer and output
 (`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
 standard engine, and the one a terminal gets when
 
-- **Settings → Appearance → Rust terminal engine** is off (it applies to
+- **Settings → Terminal → Rust terminal engine** is off (it applies to
   terminals opened afterwards);
 - the screen-reader tree is on, or GPU terminal rendering is off. Both also move
   terminals that are already open;
@@ -599,7 +621,7 @@ on the display. Numbers are in [PERFORMANCE.md](PERFORMANCE.md).
 ### Looking at it by hand
 
 What the automated checks cannot judge is how it feels. In the app, with
-**Settings → Appearance → Rust terminal engine** open once to see that the
+**Settings → Terminal → Rust terminal engine** open once to see that the
 terminals are "on the Rust engine":
 
 1. `seq 1 20000`, then scroll with the trackpad: slowly, fast, and letting it
@@ -646,7 +668,7 @@ displays), Waylode invokes `clearAtlas()` to regenerate crisp glyphs and avoid a
 corruption. When drawing without WebGL acceleration, the terminal footer displays an
 unobtrusive indicator.
 
-**Settings → Appearance → GPU terminal rendering** turns WebGL off for every
+**Settings → Terminal → GPU terminal rendering** turns WebGL off for every
 session at once, for hardware that draws terminal text wrongly. It is on by
 default. Whether the renderer ships at all is decided by the TUI-redraw A/B in
 `docs/PERFORMANCE.md`.
@@ -697,18 +719,43 @@ it: always in this format, without a Return, and without text the file could cho
 
 ## Screen reader support
 
-**Settings → Appearance → Terminal screen reader support** builds xterm's
-accessible row tree and announces new output. It is off by default because the
-tree is rebuilt as output arrives, which costs time on a session that prints
-continuously; turning it on applies to sessions already running.
+**Settings → Terminal → Screen reader mode** offers three settings: **Auto**
+(default), **On**, and **Off**. In **Auto**, Waylode queries macOS AppKit
+(`NSWorkspace.isVoiceOverEnabled`) and activates app-wide screen reader mode
+automatically when VoiceOver is running. A change to VoiceOver is picked up when
+the window next gets focus. The GPUI shell does not report VoiceOver, so choose
+**On** there. **On** forces screen reader mode on any
+platform, and **Off** keeps it disabled even when an OS screen reader is active.
 
-It does not make the shell's input line an editable accessible field. The
-focused element in a terminal is xterm's helper textarea, whose value is empty
-by design — what you type goes straight to the PTY and is painted as grid
-cells. Text-expansion utilities that work by reading the focused field and
-rewriting it therefore cannot act inside the terminal, and will report that the
-text they expected to find is not there. They work normally in **Console** and
-in the rest of the application, which use ordinary input fields.
+When screen reader mode is active:
+
+* Live terminal sessions switch from the Rust WebGL canvas engine to `xterm.js`
+  with `screenReaderMode: true`, building `xterm.js`'s accessible row tree and
+  announcing new terminal output. Turning the mode on applies to sessions
+  already running.
+* Plain shell sessions display an **accessible command input bar** (`Shell command
+  input`) paired with the `xterm.js` output viewport. Because `xterm.js`'s own
+  helper textarea stays empty by design, this real `<input>` control lets
+  VoiceOver cursor navigation and text-expansion utilities review, edit, and
+  submit shell commands (with `Up`/`Down` command history and `Enter` to send
+  to the PTY). While an agent started inside that shell is waiting for an
+  answer, the bar keeps the text and does not send it.
+* Agent sessions and saved launchers do not get the command bar. For an agent,
+  turn on **Prompt box under agent terminals** in the same card: that field also
+  waits while the agent is asking a question.
+* Type passwords with **Direct input**, not in the command bar. The bar shows
+  what you type and remembers it for `Up`, in memory, for as long as the pane
+  is open. A line that starts with a space is not remembered.
+* Full-screen interactive PTY programs (such as `vim`, `less`, `htop`, or
+  interactive prompts) remain usable via the **Direct input** toggle or by
+  pressing `Escape` inside the command input bar, which hands focus directly to
+  `xterm.js` so raw keystrokes go straight to the PTY. Full-screen TUI cell
+  grids still depend on `xterm.js`'s row tree rather than native form controls.
+
+With the mode on or off, staging, unstaging, committing and saving a conflict
+resolution are announced through the app's shared live regions, and a Manvi
+thread announces its own changes of state (working, waiting for your answer,
+finished). Neither narrates terminal output or streamed tokens.
 
 ## Frontend verification
 

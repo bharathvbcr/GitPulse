@@ -238,6 +238,26 @@ fn untracked_files_enter_unless_ignored_env_or_flagged_and_the_omissions_are_cou
 }
 
 #[test]
+fn an_untracked_utf16_file_with_a_secret_is_left_out() {
+    use crate::leak_scan::tests::utf16;
+    let dir = init();
+    let root = dir.path();
+    let leak = format!("\u{feff}first\r\ntoken = {}\r\n", secret());
+    std::fs::write(root.join("le.txt"), utf16(&leak, false)).unwrap();
+    std::fs::write(root.join("be.txt"), utf16(&leak, true)).unwrap();
+    let plain = "\u{feff}first\r\nnothing to hide\r\n";
+    std::fs::write(root.join("plain.txt"), utf16(plain, false)).unwrap();
+
+    let rig = rig(1_000_000);
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Captured, "{result:?}");
+    let names = tree_names(root, &result.commit.clone().unwrap());
+    assert_eq!(names, ["plain.txt", "tracked.txt"]);
+    assert_eq!(result.omissions.secret_flagged, 2);
+    assert_eq!(result.omissions.untracked_admitted, 1);
+}
+
+#[test]
 fn a_scanner_that_fails_admits_no_untracked_file_but_still_captures_tracked_changes() {
     let dir = init();
     let root = dir.path();
@@ -513,13 +533,83 @@ fn a_second_request_while_one_runs_is_coalesced_and_the_first_still_finishes() {
     let dir = init();
     let canonical = std::fs::canonicalize(dir.path()).unwrap();
     let rig = rig(1_000_000);
-    let held = CaptureGuard::try_acquire(&canonical).expect("free");
-    assert!(CaptureGuard::try_acquire(&canonical).is_none());
+    let held = CaptureGuard::try_acquire(&canonical)
+        .unwrap()
+        .expect("free");
+    assert!(CaptureGuard::try_acquire(&canonical).unwrap().is_none());
     let coalesced = take(&dir, &rig.cfg);
     assert_eq!(coalesced.outcome, CaptureOutcome::Coalesced);
     assert!(refs_under(dir.path(), TURN_REF_PREFIX).is_empty());
     drop(held);
     assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+}
+
+/// Another process that captures the same worktree holds only the file.
+#[test]
+fn a_capture_in_another_process_is_waited_for_by_nobody_and_corrupts_nothing() {
+    let dir = init();
+    let rig = rig(1_000_000);
+    let lock = dir.path().join(".git").join(CAPTURE_LOCK_FILE);
+    let other = std::fs::File::create(&lock).unwrap();
+    other.try_lock().unwrap();
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Coalesced);
+    assert!(refs_under(dir.path(), TURN_REF_PREFIX).is_empty());
+    other.unlock().unwrap();
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+}
+
+#[test]
+fn a_lock_that_cannot_be_opened_is_a_failure_and_not_an_unlocked_capture() {
+    let dir = init();
+    let rig = rig(1_000_000);
+    let lock = dir.path().join(".git").join(CAPTURE_LOCK_FILE);
+    std::fs::create_dir(&lock).unwrap();
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Failed, "{result:?}");
+    assert!(refs_under(dir.path(), TURN_REF_PREFIX).is_empty());
+    // The failure gave the worktree back.
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+}
+
+#[test]
+fn a_capture_past_its_time_creates_no_ref() {
+    let dir = init();
+    let mut rig = rig(1_000_000);
+    rig.cfg.commit_by = Some(Instant::now());
+    let late = take(&dir, &rig.cfg);
+    assert_eq!(late.outcome, CaptureOutcome::Skipped, "{late:?}");
+    assert!(late.reason.unwrap().contains("too long"));
+    assert!(refs_under(dir.path(), TURN_REF_PREFIX).is_empty());
+    rig.cfg.commit_by = Some(Instant::now() + Duration::from_secs(600));
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+}
+
+/// Told by the name: a running capture's file carries the old modified time of
+/// the index it was copied from.
+#[test]
+fn an_index_a_dead_process_left_is_removed_and_a_running_ones_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now();
+    let nanos = |ago: Duration| {
+        (now - ago)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    };
+    let two_days = Duration::from_secs(48 * 3600);
+    let left = format!("{INDEX_PREFIX}7-{}-0", nanos(two_days));
+    let left_lock = format!("{left}.lock");
+    let running = format!("{INDEX_PREFIX}8-{}-0", nanos(Duration::from_secs(60)));
+    let other = format!("{INDEX_PREFIX}notes");
+    for name in [&left, &left_lock, &running, &other] {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_modified(now - two_days).unwrap();
+    }
+    remove_stale_indexes(dir.path(), now);
+    let kept = |name: &String| dir.path().join(name).exists();
+    assert!(!kept(&left) && !kept(&left_lock));
+    assert!(kept(&running) && kept(&other));
 }
 
 // ── refs, keys, pruning ──────────────────────────────────────────────────────

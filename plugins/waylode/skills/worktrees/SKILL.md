@@ -17,7 +17,9 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `waylode_worktree_create` | write | Create an isolated lane worktree with optional CoW caches, zero-copy DevMap base pointer, and sparse cones |
+| `waylode_launch_preflight` | read | Check a planned launch against dirty checkouts, active claims and symbol/blast-radius hazards without changing anything |
+| `waylode_plan_wave_batch` | read | Compute deterministic conflict-free wave batches for up to 20 candidate tasks using file/symbol overlap and DevMap 1-hop CSR hazards |
+| `waylode_worktree_create` | write | Create an isolated lane worktree with an optional launch preflight, CoW caches, zero-copy DevMap base pointer, and sparse cones |
 | `waylode_worktree_switch` | write | Switch a clean worktree to another branch safely |
 | `waylode_worktree_isolate` | write | Move dirty edits out of a shared/main checkout into a new dedicated worktree |
 | `waylode_worktree_overlay_sync` | write | Compile/sync a zero-copy lane's DevMap delta overlay against its working tree |
@@ -35,7 +37,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 ## 1. Create, isolate, and switch worktrees
 
 - **New lane (`waylode_worktree_create`):**
-  - Pass `repo_path`, `branch`, and optional `base_ref`, `layout` (`"nested"` under `.gitpulse/worktrees/<slug>` or `"sibling"` beside the repo — both are supported by `waylode_terminal_spawn` `cwd`), `share_cache: true` (CoW `target/`, `node_modules/`, `.venv`), `zero_copy: true` (lightweight `<512 B` DevMap base pointer + Blake3/CAS delta overlay), and `sparse_paths` (DevMap-guided `--cone` checkout).
+  - Pass `repo_path`, `branch`, and `candidate_files` (plus optional `candidate_symbols` / `task_id`) so the lane is checked against active claims and dirty checkouts first. The finding is advice in `preflight` (`state`: `not_checked`, `clear`, `warning`); with `require_preflight: true` a finding refuses and creates nothing, and `force: true` with `override_reason` overrides it and is recorded. Also accepts optional `base_ref`, `layout` (`"nested"` under `.gitpulse/worktrees/<slug>` or `"sibling"` beside the repo — both are supported by `waylode_terminal_spawn` `cwd`), `share_cache: true` (CoW `target/`, `node_modules/`, `.venv`), `zero_copy: true` (lightweight `<512 B` DevMap base pointer + Blake3/CAS delta overlay), and `sparse_paths` (DevMap-guided `--cone` checkout).
   - After creating a lane, declare its file/symbol footprint with `waylode_worktree_claim` (see `waylode:collisions`).
   - On git 2.48+ creating a worktree sets `extensions.relativeWorktrees` on the repository. It stays after the worktree is removed, and git older than 2.48 then refuses to open the repository; tell the user if they rely on an older git there.
 - **Isolate dirty edits (`waylode_worktree_isolate`):**
@@ -87,5 +89,5 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
 
 1. Release any lane claim you hold first with `waylode_worktree_release` (an active claim blocks pruning).
 2. Always run `waylode_worktree_prune` with `dry_run: true` first, then without `dry_run` after checking every row in `outcomes`.
-3. Never pass `force: true` unless the owner explicitly approved discarding uncommitted files. Locked worktrees, `gitpulse.lockedBranch` entries, `archive/**`, and live sessions are always protected.
+3. Never pass `force: true` unless the owner explicitly approved discarding uncommitted files. `force` also goes ahead without the repository's `pre_remove` hook when that hook failed or may not run. Locked worktrees, `gitpulse.lockedBranch` entries, `archive/**`, and live sessions are always protected.
 4. For merging verified branches into the default branch, use `waylode:commit-and-merge`; for full multi-agent teardown and cleanup, use `waylode:wrap-up`.

@@ -30,7 +30,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | --- | --- |
 | [Tasks and workspaces](TASKS_AND_WORKSPACES.md) | Quick add, boards, saved workspaces, drafting, archive, agent handoff |
 | [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md) | Sparse `--cone` checkouts, zero-copy DevMap overlays, `waylode-rustc` build cache, parallel agent radar |
-| [Mavi](MAVI.md) | Agent conversations: the timeline, approvals, live per-turn changes, SSH hosts, and how it is kept safe |
+| [Manvi](MANVI_CHAT.md) | Agent conversations: the timeline, approvals, live per-turn changes, SSH hosts, and how it is kept safe |
 | [Terminal](TERMINAL.md) · [Terminal host](TERMINAL_HOST.md) | Sessions, split panes, search, export, `waylode-ptyd` host & crash survival |
 | [Coverage](COVERAGE.md) | Report formats, generation, missing toolchains, diagnostics |
 | [Cloud, SSH and Remote Control sessions](CLOUD_SESSIONS.md) | What works off-Mac, DevMap setup script, what is unavailable |
@@ -40,7 +40,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Load governor](LOAD_GOVERNOR.md) | Admission, build slots, pressure relief, leased-build defaults |
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
 | [Customization and workspace modes](CUSTOMIZATION.md) | Workspace modes (Minimal, Pure Git, Full Agentic), themes, Mods, keybindings, portable profiles |
-| [Organization policy](ORGANIZATION_POLICY.md) | Managed `policy.json`, locked settings, the isolation floor, `wl policy status`, `check` and `console` |
+| [Organization policy](ORGANIZATION_POLICY.md) | Managed `policy.json`, locked settings, the isolation floor, `wl policy status`, `check`, `install` and `console` |
 | [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
@@ -68,6 +68,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Architecture](ARCHITECTURE.md) | Source ownership, IPC, state, execution paths |
 | [Good first issues](GOOD_FIRST_ISSUES.md) | Scoped contribution ideas |
 | [Dependency health](DEPENDENCY_HEALTH.md) | Dependency maintenance and unresolved advisories |
+| [CodeQL code scanning](CODEQL_SETUP.md) | What CodeQL scans, and the switch from default to advanced setup |
 | [Performance](PERFORMANCE.md) | Performance design and measurement boundaries |
 | [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md) | Sparse cones, DevMap overlays, `waylode-rustc` build cache, parallel agent radar |
 | [Overview hardening](OVERVIEW_HARDENING.md) | Worktree identity and incomplete-state contracts |

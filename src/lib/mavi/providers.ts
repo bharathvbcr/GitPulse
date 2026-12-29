@@ -49,6 +49,7 @@ export function providerLabel(
 ): string {
   if (backend === "claude") return "Claude Code";
   if (backend === "codex") return "Codex";
+  if (backend === "manvi") return "Manvi";
   // The profile may have been renamed or removed since; its id still says which.
   return launchers.find((l) => l.id === launcherId)?.label || launcherId || "ACP agent";
 }
@@ -65,9 +66,17 @@ export function providerOf(record: Pick<ThreadRecord, "backend" | "launcherId">)
  */
 export const newThreadProviders = new Map<string, ProviderChoice & { readonly model: string }>();
 
-/** Claude Code and Codex keep their conversations; an ACP agent's ends with its process. */
+/** Claude Code and Codex keep their conversations; another agent's ends with its process. */
 export function canResumeConversation(backend: MaviBackend): boolean {
-  return backend !== "acp";
+  return backend === "claude" || backend === "codex";
+}
+
+/**
+ * Which agents a thread can run on an ssh host. The host refuses Codex and
+ * custom agents there until that is turned on in Settings.
+ */
+export function runsOverSsh(agent: MaviBackend | "agy"): boolean {
+  return agent === "claude" || agent === "codex" || agent === "acp";
 }
 
 /** Only Claude Code takes files and images; the host refuses them for the others. */

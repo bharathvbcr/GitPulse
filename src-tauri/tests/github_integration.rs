@@ -16,7 +16,7 @@ mod hermetic_env;
 
 use waylode_lib::github::actions::{
     cancel_run_argv, parse_workflow_list, rerun_run_argv, trigger_workflow_argv,
-    validate_workflow_selector,
+    validate_workflow_selector, RerunMode,
 };
 use waylode_lib::github::{parse_github_remote_url, pick_github_remote, GitHubRepoRef};
 
@@ -148,16 +148,27 @@ fn a_valid_trigger_targets_the_repository_explicitly() {
 
 #[test]
 fn run_ids_are_numeric_so_they_cannot_carry_a_flag() {
-    let argv = rerun_run_argv(&remote(), 42).expect("valid run id");
+    let argv = rerun_run_argv(&remote(), 42, RerunMode::All).expect("valid run id");
     assert!(argv.contains(&"42".to_string()));
     assert_eq!(argv[0], "gh");
+
+    let failed = rerun_run_argv(&remote(), 42, RerunMode::Failed).expect("valid run id");
+    assert_eq!(failed[0], "gh");
+    assert!(failed.contains(&"--failed".to_string()));
+
+    let job = rerun_run_argv(&remote(), 0, RerunMode::Job(9001)).expect("valid job id");
+    assert_eq!(job[0], "gh");
+    assert!(job.contains(&"--job".to_string()));
+    assert!(job.contains(&"9001".to_string()));
 
     let cancel = cancel_run_argv(&remote(), 42).expect("valid run id");
     assert_eq!(cancel[0], "gh");
     assert!(cancel.contains(&"42".to_string()));
 
     // Zero is not a run id GitHub issues; it should be refused rather than sent.
-    assert!(rerun_run_argv(&remote(), 0).is_err());
+    assert!(rerun_run_argv(&remote(), 0, RerunMode::All).is_err());
+    assert!(rerun_run_argv(&remote(), 0, RerunMode::Failed).is_err());
+    assert!(rerun_run_argv(&remote(), 42, RerunMode::Job(0)).is_err());
     assert!(cancel_run_argv(&remote(), 0).is_err());
 }
 

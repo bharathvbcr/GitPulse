@@ -94,6 +94,7 @@ pub mod validate;
 #[cfg(all(test, unix))]
 mod worktree_seed_tests;
 
+use crate::engine::worktree_hooks::HookCaller;
 use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use devmap_query::contract::with_repository_output;
@@ -141,12 +142,69 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// The two flags that decide which tools and prompts are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListingFlags {
+    pub(crate) expose_legacy: bool,
+    pub(crate) no_devmap: bool,
+}
+
+impl ListingFlags {
+    fn from_env() -> Self {
+        Self {
+            expose_legacy: crate::env_compat::is_truthy_compat(
+                EXPOSE_LEGACY_ENV,
+                LEGACY_EXPOSE_LEGACY_ENV,
+            ),
+            no_devmap: crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn listing_flags() -> ListingFlags {
+    ListingFlags::from_env()
+}
+
+// A test lists what its own thread asked for, both flags off to begin with.
+// Many tests read the list, and one that set the process's environment for a
+// moment took tools away from whichever of them ran beside it.
+#[cfg(test)]
+thread_local! {
+    static LISTING_FLAGS: std::cell::Cell<ListingFlags> = const {
+        std::cell::Cell::new(ListingFlags { expose_legacy: false, no_devmap: false })
+    };
+}
+
+#[cfg(test)]
+fn listing_flags() -> ListingFlags {
+    LISTING_FLAGS.get()
+}
+
+/// Puts the calling thread's flags back when dropped.
+#[cfg(test)]
+pub(crate) struct ListingFlagsGuard(ListingFlags);
+
+#[cfg(test)]
+impl Drop for ListingFlagsGuard {
+    fn drop(&mut self) {
+        LISTING_FLAGS.set(self.0);
+    }
+}
+
+/// Lists with `flags` on the calling thread until the guard is dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn listing_flags_for_test(flags: ListingFlags) -> ListingFlagsGuard {
+    ListingFlagsGuard(LISTING_FLAGS.replace(flags))
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
-    crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
+    listing_flags().expose_legacy
 }
 
 pub(crate) fn suppress_devmap_tools() -> bool {
-    crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
+    listing_flags().no_devmap
 }
 
 /// Legacy handshake-based revisions this binary still answers, newest first.
@@ -366,7 +424,7 @@ struct PruneOutcome {
     /// shells, supervisor-owned launches), still working in the worktree.
     spared: Vec<i32>,
     cleanup_error: Option<String>,
-    /// A `pre_remove` hook that failed or was not approved.
+    /// A `pre_remove` hook that failed or did not run.
     hook_note: Option<String>,
 }
 
@@ -537,6 +595,7 @@ fn prune_one(
         repo_path,
         &wt.path,
         force,
+        HookCaller::Agent,
         &mut |at| match crate::engine::worktree::live_process_refusal(std::path::Path::new(at)) {
             Some(why) => Err(format!("The worktree was kept: {why}").into()),
             None => Ok(()),
@@ -1048,6 +1107,30 @@ tool_args! {
             crate::engine::worktree::WorktreeLayout::VALUES,
         ),
         execute_command: Option<String> = Spec::chars("Optional command to execute in worktree upon completion", 1, 1024),
+        candidate_files: Option<Vec<String>> = Spec::chars_array(
+            "Optional repo-relative files or directories this worktree will touch, checked against the other lanes before it is created",
+            256,
+            512,
+        ),
+        candidate_symbols: Option<Vec<String>> = Spec::chars_array(
+            "Optional symbol names this worktree will touch, checked against the other lanes before it is created",
+            256,
+            256,
+        ),
+        task_id: Option<String> = task_ref_spec(
+            "Optional task ID whose declared files and symbols are checked against the other lanes before the worktree is created",
+        ),
+        require_preflight: Option<bool> = Spec::flag(
+            "Refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        ),
+        force: Option<bool> = Spec::flag(
+            "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional reason recorded when force overrides a required preflight",
+            1,
+            512,
+        ),
     }
 }
 
@@ -1057,6 +1140,98 @@ tool_args! {
         branch: String = path_spec("Branch name to switch to"),
         create_if_missing: Option<bool> = Spec::flag("Create worktree and branch if they do not exist"),
         base: Option<String> = path_spec("Base revision to branch from if creating"),
+        candidate_files: Option<Vec<String>> = Spec::chars_array(
+            "Optional repo-relative files or directories this worktree will touch when create_if_missing is true",
+            256,
+            512,
+        ),
+        candidate_symbols: Option<Vec<String>> = Spec::chars_array(
+            "Optional symbol names this worktree will touch when create_if_missing is true",
+            256,
+            256,
+        ),
+        task_id: Option<String> = task_ref_spec(
+            "Optional task ID whose declared files and symbols are checked when create_if_missing is true",
+        ),
+        require_preflight: Option<bool> = Spec::flag(
+            "With create_if_missing: refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        ),
+        force: Option<bool> = Spec::flag(
+            "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional reason recorded when force overrides a required preflight",
+            1,
+            512,
+        ),
+    }
+}
+
+tool_args! {
+    struct LaunchPreflightArgs {
+        repo_path: String = repo_spec(),
+        checkout_path: Option<String> = path_spec(
+            "Optional checkout or worktree path to evaluate against (defaults to repo_path)",
+        ),
+        target_branch: Option<String> = path_spec(
+            "Optional target branch name for branch divergence and ODB merge-tree checks",
+        ),
+        candidate_files: Option<Vec<String>> = Spec::chars_array(
+            "Optional repo-relative files or directories the planned launch will touch",
+            256,
+            512,
+        ),
+        candidate_symbols: Option<Vec<String>> = Spec::chars_array(
+            "Optional symbol names the planned launch will touch",
+            256,
+            256,
+        ),
+        isolate_worktree: Option<bool> = Spec::flag(
+            "Whether the planned launch will create an isolated worktree (default false)",
+        ),
+        prompt_text: Option<String> = Spec::chars(
+            "Optional task prompt or description used for deterministic local scope inference",
+            1,
+            8192,
+        ),
+        task_id: Option<String> = task_ref_spec(
+            "Optional task ID used for deterministic local scope inference",
+        ),
+    }
+}
+
+tool_args! {
+    struct WaveBatchCandidateArgs {
+        id: String = Spec::chars("Unique candidate task identifier", 1, 256),
+        title: String = Spec::chars("Candidate task title", 1, 512),
+        rank: u64 = Spec::int("Priority rank (lower numbers are scheduled earlier)", 0, 1_000_000),
+        files: Option<Vec<String>> = Spec::chars_array(
+            "Optional repo-relative files or directories touched by this candidate",
+            256,
+            512,
+        ),
+        symbols: Option<Vec<String>> = Spec::chars_array(
+            "Optional symbol names touched by this candidate",
+            256,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct PlanWaveBatchArgs {
+        repo_path: String = repo_spec(),
+        max_batch_size: Option<u64> = Spec::int(
+            "Maximum candidates per wave (defaults to 4, clamped to 1..=20)",
+            1,
+            crate::engine::agent_bus::MAX_WAVE_PLANNER_CANDIDATES as u64,
+        ),
+        candidates: Vec<WaveBatchCandidateArgs> = Spec::ObjArray {
+            desc: "Queued candidate tasks to partition into conflict-free waves (up to 20)",
+            min_items: 0,
+            max_items: crate::engine::agent_bus::MAX_WAVE_PLANNER_CANDIDATES,
+            item: WaveBatchCandidateArgs::object_schema,
+        },
     }
 }
 
@@ -1079,7 +1254,7 @@ tool_args! {
         branch: Option<String> = path_spec("Optional specific branch to prune. If omitted, prunes all integrated worktrees."),
         reap_processes: Option<bool> = Spec::flag("Terminate detached background processes running with CWD in the worktree. Default false: without it a worktree with a live process inside is skipped, not removed"),
         dry_run: Option<bool> = Spec::flag("Simulate pruning and return prunable status without altering disk"),
-        force: Option<bool> = Spec::flag("Force removal of dirty or unmerged worktrees"),
+        force: Option<bool> = Spec::flag("Force removal of dirty or unmerged worktrees. Also goes ahead without the repository's pre_remove hook when that hook failed or may not run"),
     }
 }
 
@@ -1202,11 +1377,11 @@ tool_args! {
             crate::workbench::terminal_command::MAX_MODEL_ID_LEN,
         ),
         mode: Option<String> = Spec::one_of(
-            "Optional permission mode for an agent launcher (default 'ask'; 'bypass' is never available over MCP). 'inspect' plans without editing, 'edit' accepts edits, 'preapproved' accepts edits and never asks, 'auto_review' lets the agent review its own actions",
+            "Optional permission mode for an agent launcher (default 'ask', at most what the caller has unless the person turned that off; 'bypass' is never available over MCP). 'inspect' plans without editing, 'edit' accepts edits, 'preapproved' accepts edits and never asks, 'auto_review' lets the agent review its own actions",
             &crate::terminal::orchestrate::CHILD_PERMISSION_MODES,
         ),
         settings: Option<String> = Spec::bytes(
-            "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' or 'agy' only; passed as --settings). Use it to pre-approve the exact command shapes your brief mandates; the file must resolve inside the repository",
+            "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' only; passed as --settings; for another agent use model and mode). It may choose models, set a few display switches and add permissions.deny and permissions.ask rules; allow rules and every other key are refused. The file must resolve inside the repository",
             1,
             1024,
         ),
@@ -1692,8 +1867,18 @@ tool_args! {
             256,
         ),
         permission_mode: Option<String> = Spec::one_of(
-            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). Agents are held to the one that starts them unless the person turned that off: a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
             KICKOFF_PERMISSION_MODES,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller terminal session id for spawn; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional capability token of caller_session_id; defaults to WAYLODE_SESSION_TOKEN from the environment",
+            1,
+            128,
         ),
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
@@ -4264,13 +4449,23 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_worktree_create",
             "Create worktree",
-            "Create a new git branch and linked worktree under <repo>/.gitpulse/worktrees/<slug> by default (or ../<Repo>.<slug> with `layout: \"sibling\"`), with optional DevMap-guided sparse cone checkout, zero-copy shared base graph, parallel CoW build-cache sharing, and policy-gated lifecycle command execution. The result reports what happened, not what was asked: `cache_shared`, `devmap_outcome` and `problems` name every part that failed, and a failing `execute_command` still returns the worktree it ran in (`ok: false`, `command_exit_code`)",
+            "Create a new git branch and linked worktree under <repo>/.gitpulse/worktrees/<slug> by default (or ../<Repo>.<slug> with `layout: \"sibling\"`), with optional DevMap-guided sparse cone checkout, zero-copy shared base graph, parallel CoW build-cache sharing, and policy-gated lifecycle command execution. Name what the lane will touch (`candidate_files`, `candidate_symbols` or `task_id`) and it is checked against the other lanes first; the finding is advice in `preflight` and does not change `ok`, unless `require_preflight` is true, which answers `ok: false, refused: true` and creates nothing. The result reports what happened, not what was asked: `cache_shared`, `devmap_outcome` and `problems` name every part that failed, and a failing `execute_command` still returns the worktree it ran in (`ok: false`, `command_exit_code`)",
             WorktreeCreateArgs::properties(),
             &WorktreeCreateArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "policy": { "type": "object" },
+                    "inferred_scope": { "type": "object" },
+                    "preflight": {
+                        "type": ["object", "null"],
+                        "description": "On a worktree that was created, `state` (`not_checked`, `clear`, `warning` or `overridden`) with `code`, `reason`, `offending_paths` and `holding_lanes`. On a refusal, the full launch preflight verdict"
+                    },
                     "branch": { "type": "string" },
                     "worktree_path": { "type": "string" },
                     "cache_shared": { "type": "boolean" },
@@ -4281,24 +4476,35 @@ fn build_tools() -> Vec<Value> {
                     "cache_error": { "type": ["string", "null"], "description": "Why the build caches were not (all) shared: a copy that failed, or one skipped for want of disk. Null when none was asked for or all were copied" },
                     "devmap_outcome": { "type": "object", "description": "What seeding the DevMap store did: `status` is `provisioned` (with `zero_copy`), `skipped` (with `reason`) or `failed` (with `error`)" },
                     "hook_error": { "type": ["string", "null"] },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's post_create hooks did not run: no person approved the file, or the isolation level is not native, where hooks do not run for an agent. The worktree was made, but the setup they do is missing. Does not change `ok`" },
                     "command_exit_code": { "type": ["integer", "null"], "description": "Exit status of `execute_command`; null when none was given or it did not run to an exit" },
                     "command_error": { "type": ["string", "null"], "description": "Why `execute_command` failed. The worktree and branch exist regardless: `worktree_path` and `branch` are always present" },
                     "problems": { "type": "array", "items": { "type": "string" }, "description": "Every part of the creation that did not happen; `ok` is true only when this is empty" }
                 },
-                "required": ["ok", "branch", "worktree_path", "cache_shared", "devmap_seeded"]
+                "required": ["ok", "branch"]
             }),
             false,
         )),
         mutating_tool(
             "waylode_worktree_switch",
             "Switch worktree",
-            "Switch to an existing worktree by branch name, or with create_if_missing create a new branch and worktree with parallel CoW cache + DevMap seeding. Creating fails when the branch already exists without a worktree; not idempotent because it can create",
+            "Switch to an existing worktree by branch name, or with create_if_missing create a new branch and worktree with parallel CoW cache + DevMap seeding. Named `candidate_files`, `candidate_symbols` or `task_id` are checked against the other lanes first; the finding is advice in `preflight`, unless `require_preflight` is true, which refuses and creates nothing. Creating fails when the branch already exists without a worktree; not idempotent because it can create",
             WorktreeSwitchArgs::properties(),
             &WorktreeSwitchArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "policy": { "type": "object" },
+                    "inferred_scope": { "type": "object" },
+                    "preflight": {
+                        "type": ["object", "null"],
+                        "description": "On a worktree that was created, `state` (`not_checked`, `clear`, `warning` or `overridden`) with `code`, `reason`, `offending_paths` and `holding_lanes`. On a refusal, the full launch preflight verdict"
+                    },
                     "branch": { "type": "string" },
                     "worktree_path": { "type": "string" },
                     "created": { "type": "boolean" },
@@ -4306,9 +4512,10 @@ fn build_tools() -> Vec<Value> {
                     "devmap_outcome": { "type": "object" },
                     "cache_error": { "type": ["string", "null"] },
                     "hook_error": { "type": ["string", "null"] },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's post_create hooks did not run: no person approved the file, or the isolation level is not native, where hooks do not run for an agent. The worktree was made, but the setup they do is missing. Does not change `ok`" },
                     "problem": { "type": ["string", "null"], "description": "Every part of the creation that did not happen, joined; null when `ok`" }
                 },
-                "required": ["ok", "branch", "worktree_path", "created", "devmap_seeded"]
+                "required": ["ok", "branch"]
             }),
             false,
         ),
@@ -4337,7 +4544,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_prune",
             "Prune worktrees",
-            "Safely prune worktrees and delete branches verified as integrated via 6-point check. A worktree with a live process working inside it is skipped with the reason unless reap_processes is true (opt-in: it terminates those processes), and even then a process the reaper spares (an agent session, an interactive shell, a supervisor-owned launch) keeps the worktree and its branch: it is skipped and named in `spared_pids`. `force` skips only the uncommitted-changes and integration checks: it never removes a worktree that has a lane claim (waylode_worktree_claim) or an attributed live agent session. There is no confirmation channel over MCP, so the person removes such a worktree in the app, or the agent calls waylode_worktree_release first. Every worktree gets its own outcome in `outcomes` (removed, would_remove, removed_branch_kept, skipped or failed, with why); one failing never aborts the rest. In a dry run `pruned_worktrees` lists what would be removed",
+            "Safely prune worktrees and delete branches verified as integrated via 6-point check. A worktree with a live process working inside it is skipped with the reason unless reap_processes is true (opt-in: it terminates those processes), and even then a process the reaper spares (an agent session, an interactive shell, a supervisor-owned launch) keeps the worktree and its branch: it is skipped and named in `spared_pids`. `force` skips only the uncommitted-changes and integration checks, and goes ahead without a pre_remove hook that failed or may not run. It never removes a worktree that has a lane claim (waylode_worktree_claim) or an attributed live agent session. There is no confirmation channel over MCP, so the person removes such a worktree in the app, or the agent calls waylode_worktree_release first. Every worktree gets its own outcome in `outcomes` (removed, would_remove, removed_branch_kept, skipped or failed, with why); one failing never aborts the rest. In a dry run `pruned_worktrees` lists what would be removed",
             WorktreePruneArgs::properties(),
             &WorktreePruneArgs::required(),
             json!({
@@ -4387,6 +4594,7 @@ fn build_tools() -> Vec<Value> {
                     "worktree_removed": { "type": "boolean" },
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
                     "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]
@@ -4536,6 +4744,7 @@ fn build_tools() -> Vec<Value> {
                     "provider_session_id": { "type": ["string", "null"] },
                     "load_warning": { "type": ["string", "null"] },
                     "shared_cwd_warning": { "type": ["string", "null"] },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
                     "refused": { "type": "boolean" },
                     "code": { "type": "string" },
                     "reason": { "type": "string" },
@@ -4903,7 +5112,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit', or less if the caller may do less)",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
@@ -5386,6 +5595,80 @@ fn build_tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "waylode_launch_preflight",
+            "Check a planned launch",
+            "Run deterministic local scope inference and the unified 3-layer pre-execution conflict gate (lane claims, dirty worktrees, 1-hop DevMap CSR neighbors, and ODB merge-tree / branch divergence) through LaunchCoordinator without mutating Git or task state. Falls back cleanly to Git and claim/file/symbol checks when no DevMap store or CSR sidecar exists.",
+            LaunchPreflightArgs::properties(),
+            &LaunchPreflightArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "blocked": { "type": "boolean" },
+                    "degraded": { "type": "boolean" },
+                    "scope_source": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "offending_paths": { "type": "array", "items": { "type": "string" } },
+                    "holding_lanes": { "type": "array", "items": { "type": "string" } },
+                    "claim_hits": { "type": "array", "items": { "type": "object" } },
+                    "dirty_hits": { "type": "array", "items": { "type": "object" } },
+                    "semantic_hits": { "type": "array", "items": { "type": "object" } },
+                    "odb_hits": { "type": "array", "items": { "type": "object" } },
+                    "branch_divergence": { "type": ["object", "null"] },
+                    "csr_graph_available": { "type": "boolean" },
+                    "worktrees_scanned": { "type": "integer", "minimum": 0 },
+                    "worktrees_unscanned": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "scan_errors": { "type": "array", "items": { "type": "object" } },
+                    "semantic_unchecked": { "type": ["string", "null"] },
+                    "inferred_files": { "type": "array", "items": { "type": "string" } },
+                    "inferred_symbols": { "type": "array", "items": { "type": "string" } },
+                    "policy_decision": { "type": "string" },
+                    "policy_reason": { "type": ["string", "null"] }
+                },
+                "required": [
+                    "ok", "blocked", "degraded", "summary", "offending_paths", "holding_lanes",
+                    "claim_hits", "dirty_hits", "semantic_hits", "odb_hits",
+                    "csr_graph_available", "worktrees_scanned", "worktrees_unscanned",
+                    "truncated", "scan_errors", "inferred_files", "inferred_symbols",
+                    "policy_decision"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_plan_wave_batch",
+            "Plan conflict-free parallel launch waves",
+            "Compute a deterministic conflict-graph wave batch schedule over up to 20 queued candidate tasks using file overlap, symbol overlap, and 1-hop local DevMap CSR caller/callee links without mutating Git or task state. Falls back cleanly to file and symbol overlap edges when no DevMap store or CSR sidecar exists.",
+            PlanWaveBatchArgs::properties(),
+            &PlanWaveBatchArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "chosen_ids": { "type": "array", "items": { "type": "string" } },
+                    "waves": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "wave_index": { "type": "integer", "minimum": 0 },
+                                "candidate_ids": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["wave_index", "candidate_ids"]
+                        }
+                    },
+                    "deferred": { "type": "array", "items": { "type": "object" } },
+                    "edges": { "type": "array", "items": { "type": "object" } },
+                    "csr_graph_available": { "type": "boolean" },
+                    "degraded": { "type": "boolean" },
+                    "degraded_notice": { "type": ["string", "null"] }
+                },
+                "required": [
+                    "chosen_ids", "waves", "deferred", "edges",
+                    "csr_graph_available", "degraded"
+                ]
+            }),
+        ),
+        tool(
             "waylode_worktree_radar",
             "Parallel agent 3-layer collision radar",
             "Run the 3-layer parallel agent collision radar across all worktrees and registered lanes: (1) pre-edit file/symbol claim overlaps, (2) zero-copy WorktreeOverlay RoaringBitmap + 1-hop CsrGraphReader caller/callee semantic collisions, and (3) quarantined ODB 3-way git merge-tree committed conflicts",
@@ -5465,7 +5748,7 @@ fn build_tools() -> Vec<Value> {
                     "truncated": { "type": "boolean" },
                     "scan_errors": {
                         "type": "array",
-                        "description": "Why each unscanned worktree, or skipped layer, produced no answer. `worktrees_unscanned` counts them; a worktree whose directory is missing is unscanned without an entry here.",
+                        "description": "Why each unscanned worktree, or skipped layer, produced no answer. `worktrees_unscanned` counts them; a locked worktree whose directory is missing is unscanned without an entry here, and an unlocked one is gone and not counted.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -5721,6 +6004,7 @@ fn build_tools() -> Vec<Value> {
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
                                 "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
+                                "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                                 "error": { "type": ["string", "null"] },
                                 "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
                                 "plan_degraded_reason": { "type": ["string", "null"] }
@@ -6425,7 +6709,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (105 canonical tools listed by default: 92 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6736,6 +7020,33 @@ fn resolve_orchestrate_context(
         caller_session_id,
         caller_token,
     )
+}
+
+/// The session a worktree is being created from, when its environment names one:
+/// what that session already claimed is not a collision with itself.
+fn worktree_caller_session(repo_path: &str) -> Option<String> {
+    resolve_orchestrate_context(repo_path, None, None)
+        .ok()
+        .and_then(|(_, session_id, _, _)| session_id)
+}
+
+/// The answer to a worktree creation that a required preflight refused.
+fn worktree_preflight_refusal(
+    repo_path: &str,
+    branch: &str,
+    refusal: crate::preflight_policy::LaunchGateRefusal,
+) -> Value {
+    json!({
+        "ok": false,
+        "refused": true,
+        "code": refusal.code,
+        "reason": refusal.reason,
+        "repo_path": repo_path,
+        "branch": branch,
+        "policy": refusal.policy,
+        "inferred_scope": refusal.inferred_scope,
+        "preflight": refusal.verdict,
+    })
 }
 
 /// [`resolve_orchestrate_context`] for the three terminal reads (`list`, `read`,
@@ -7273,8 +7584,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_create" => {
             let a: WorktreeCreateArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let trusted = crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(
+                &a.repo_path,
+            ))
+            .map_err(CommandError::into_message)?;
             crate::engine::git_writer::validate_ref_name(&a.branch)
                 .map_err(CommandError::into_message)?;
             if let Some(base) = a.base.as_deref() {
@@ -7319,6 +7632,35 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 authorize_mcp_host_command("waylode_worktree_create.execute_command")?;
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
+            // Before anything exists, so a required check that refuses leaves no
+            // worktree and no branch behind.
+            let preflight = match crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path)
+                .check_new_worktree(
+                    &trusted,
+                    crate::preflight_policy::NewWorktreeCheck {
+                        repo_path: a.repo_path.clone(),
+                        branch: a.branch.clone(),
+                        files: a.candidate_files.clone().unwrap_or_default(),
+                        symbols: a.candidate_symbols.clone().unwrap_or_default(),
+                        task_id: a.task_id.clone(),
+                        sparse_paths: a.sparse_paths.clone().unwrap_or_default(),
+                        agent_id: None,
+                        session_id: worktree_caller_session(&a.repo_path),
+                        required: a.require_preflight.unwrap_or(false),
+                        force: a.force.unwrap_or(false),
+                        override_reason: a.override_reason.clone(),
+                        caller: "mcp.waylode_worktree_create".to_string(),
+                    },
+                ) {
+                Ok(preflight) => preflight,
+                Err(refusal) => {
+                    return Ok(worktree_preflight_refusal(
+                        &a.repo_path,
+                        &a.branch,
+                        *refusal,
+                    ))
+                }
+            };
             if layout == crate::engine::worktree::WorktreeLayout::Lane {
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
@@ -7333,6 +7675,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::plain)
             };
             let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+            let mut hook_notice = None;
             let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
                 if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
                     let created = match layout {
@@ -7378,7 +7721,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         a.base.as_deref(),
                         false,
                         share_cache.then_some(&selection),
-                        !zero_copy,
+                        (!zero_copy).then_some(HookCaller::Agent),
                         if zero_copy {
                             crate::engine::worktree::DevmapMode::ZeroCopy
                         } else {
@@ -7386,6 +7729,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         },
                     )
                     .map_err(CommandError::into_message)?;
+                    hook_notice = created.hook_notice;
                     (
                         created.path,
                         created.devmap,
@@ -7481,16 +7825,20 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "zero_copy_devmap": zero_copy_devmap,
                 "sparse_cone": sparse_cone,
                 "hook_error": hook_error,
+                "hook_notice": hook_notice,
                 "command_output": command_output,
                 "command_exit_code": command_exit_code,
                 "command_error": command_error,
+                "preflight": preflight,
                 "problems": problems
             }))
         }
         "waylode_worktree_switch" => {
             let a: WorktreeSwitchArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let trusted = crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(
+                &a.repo_path,
+            ))
+            .map_err(CommandError::into_message)?;
             let worktrees = crate::engine::worktree::list_worktrees(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             if let Some(wt) = worktrees
@@ -7534,6 +7882,34 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 );
                 HostRoute::tool(McpTool::WorktreeSwitch, false)
                     .guard(&a.repo_path, &argv.line())?;
+                let preflight =
+                    match crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path)
+                        .check_new_worktree(
+                            &trusted,
+                            crate::preflight_policy::NewWorktreeCheck {
+                                repo_path: a.repo_path.clone(),
+                                branch: a.branch.clone(),
+                                files: a.candidate_files.clone().unwrap_or_default(),
+                                symbols: a.candidate_symbols.clone().unwrap_or_default(),
+                                task_id: a.task_id.clone(),
+                                sparse_paths: Vec::new(),
+                                agent_id: None,
+                                session_id: worktree_caller_session(&a.repo_path),
+                                required: a.require_preflight.unwrap_or(false),
+                                force: a.force.unwrap_or(false),
+                                override_reason: a.override_reason.clone(),
+                                caller: "mcp.waylode_worktree_switch".to_string(),
+                            },
+                        ) {
+                        Ok(preflight) => preflight,
+                        Err(refusal) => {
+                            return Ok(worktree_preflight_refusal(
+                                &a.repo_path,
+                                &a.branch,
+                                *refusal,
+                            ))
+                        }
+                    };
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
                 ))
@@ -7546,7 +7922,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.base.as_deref(),
                     false,
                     Some(&selection),
-                    true,
+                    Some(HookCaller::Agent),
                     crate::engine::worktree::DevmapMode::Copy,
                 )
                 .map_err(CommandError::into_message)?;
@@ -7579,6 +7955,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "devmap_outcome": created.devmap,
                     "cache_error": created.cache_error,
                     "hook_error": created.hook_error,
+                    "hook_notice": created.hook_notice,
+                    "preflight": preflight,
                     "problem": (!problems.is_empty()).then(|| problems.join("; "))
                 }));
             }
@@ -7778,6 +8156,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_removed": res.worktree_removed,
                 "worktree_kept_reason": res.worktree_kept_reason,
                 "scan_note": res.scan_note,
+                "hook_notice": res.hook_notice,
                 "error": res.error
             }))
         }
@@ -8347,6 +8726,46 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .branch
                 .clone()
                 .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
+            // Asked first too: the app decides whether this agent may start that one.
+            let mut spawn_caller = a2a::DeliverCaller::default();
+            let mut lowered = None;
+            if let Some(surface) = a.spawn.as_deref() {
+                spawn_caller = a2a::kickoff_caller(
+                    &a.repo_path,
+                    a.caller_session_id.take(),
+                    a.caller_token.take(),
+                )?;
+                match a2a::check_kickoff_spawn(
+                    &a.repo_path,
+                    surface,
+                    provider,
+                    &a.task_id,
+                    a.permission_mode.as_deref(),
+                    &spawn_caller,
+                ) {
+                    a2a::KickoffCheck::NotChecked | a2a::KickoffCheck::Allowed { mode: None } => {}
+                    a2a::KickoffCheck::Allowed { mode } => {
+                        let wanted = a.permission_mode.as_deref().unwrap_or("edit");
+                        lowered = mode.as_deref().filter(|mode| *mode != wanted).map(|mode| {
+                            format!("The agent starts in '{mode}', not in '{wanted}': that is the most it may have here.")
+                        });
+                        a.permission_mode = mode;
+                    }
+                    a2a::KickoffCheck::Refused(why) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "refused": true,
+                            "code": why.split(':').next().unwrap_or_default(),
+                            "reason": why,
+                            "task_id": a.task_id,
+                            "to_agent": a.to_agent,
+                            "branch": branch,
+                            "worktree_created": false,
+                            "task_updated": false,
+                        }));
+                    }
+                }
+            }
             let mut slug = ft::slugify(&a.task_id);
             if slug.len() > 64 {
                 slug.truncate(64);
@@ -8569,6 +8988,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             )
             .map_err(CommandError::into_message)?;
 
+            let mut warnings = kickoff.warnings;
+            warnings.extend(lowered);
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
                 let kickoff_prompt = format!(
                     "Delegated task {} on branch {}: {}",
@@ -8588,7 +9009,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
+                    &spawn_caller,
                 )?;
+                warnings.extend(outcome.warnings);
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;
                 }
@@ -8622,8 +9045,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             if let Some(warning) = spawn.warning {
                 result["warning"] = json!(warning);
             }
-            if !kickoff.warnings.is_empty() {
-                result["warnings"] = json!(kickoff.warnings);
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             Ok(result)
         }
@@ -8638,6 +9061,67 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_agent_status" => a2a::handle_agent_status(parse(name, arguments)?),
         "waylode_agent_wait" => a2a::handle_agent_wait(parse(name, arguments)?),
         "waylode_claim_transfer" => a2a::handle_claim_transfer(parse(name, arguments)?),
+        "waylode_launch_preflight" => {
+            let a: LaunchPreflightArgs = parse(name, arguments)?;
+            let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path);
+            let extra_text = a
+                .prompt_text
+                .filter(|p| !p.trim().is_empty())
+                .into_iter()
+                .collect();
+            let target_label = a
+                .target_branch
+                .clone()
+                .unwrap_or_else(|| a.repo_path.clone());
+            let gate_req = crate::preflight_policy::LaunchGateRequest {
+                preflight: crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: a.repo_path.clone(),
+                    checkout_path: a.checkout_path,
+                    target_branch: a.target_branch,
+                    candidate_files: a.candidate_files.unwrap_or_default(),
+                    candidate_symbols: a.candidate_symbols.unwrap_or_default(),
+                    candidate_file_symbols: std::collections::BTreeMap::new(),
+                    scope_source: crate::preflight_policy::PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: a.isolate_worktree.unwrap_or(false),
+                },
+                task_id: a.task_id,
+                task_title: None,
+                task_description: None,
+                extra_text,
+                override_conflicts: false,
+                override_reason: None,
+                caller: "mcp.waylode_launch_preflight".to_string(),
+                target_label,
+            };
+            let verdict = coordinator
+                .evaluate_launch(gate_req)
+                .map_err(CommandError::into_message)?;
+            serde_json::to_value(verdict).map_err(|e| format!("serialize preflight verdict: {e}"))
+        }
+        "waylode_plan_wave_batch" => {
+            let a: PlanWaveBatchArgs = parse(name, arguments)?;
+            let req = crate::engine::agent_bus::WaveBatchPlanRequest {
+                repo_path: a.repo_path,
+                max_batch_size: a.max_batch_size.unwrap_or(4) as usize,
+                candidates: a
+                    .candidates
+                    .into_iter()
+                    .map(|c| crate::engine::agent_bus::WaveBatchCandidate {
+                        id: c.id,
+                        title: c.title,
+                        rank: c.rank as usize,
+                        files: c.files.unwrap_or_default(),
+                        symbols: c.symbols.unwrap_or_default(),
+                    })
+                    .collect(),
+            };
+            let plan = crate::engine::agent_bus::plan_wave_batch(&req)
+                .map_err(CommandError::into_message)?;
+            serde_json::to_value(plan).map_err(|e| format!("serialize wave batch plan: {e}"))
+        }
         "waylode_worktree_radar" => {
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
@@ -8802,7 +9286,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 &a.repo_path,
                 &a.commit_sha,
                 a.base_branch.as_deref()
-            )))
+            )
+            .for_agent()))
         }
         "waylode_landed" => {
             let a: LandedArgs = parse(name, arguments)?;
@@ -8913,6 +9398,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                             &a.repo_path,
                             check_run_id,
                             &detail.head_oid,
+                            check.is_actions_job,
                         ));
                     } else {
                         logs.push(crate::github::CheckRunLogsReport::unavailable(
@@ -9069,6 +9555,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 draft,
                 override_preflight,
                 override_reason: override_reason.clone(),
+                head: None,
+                reviewers: Vec::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
                 .map_err(CommandError::into_message)?;
@@ -9076,11 +9566,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (_preflight, gate) = coordinator
                 .enforce_create_gate(
                     &a.repo_path,
-                    &a.base,
-                    base_remote,
-                    draft,
-                    override_preflight,
-                    override_reason.as_deref(),
+                    &crate::github::PrCreateGate {
+                        head_ref: None,
+                        base_ref: &a.base,
+                        base_source: base_remote.map_or(
+                            crate::github::pr_preflight::BaseSource::Read,
+                            crate::github::pr_preflight::BaseSource::Remote,
+                        ),
+                        is_draft: draft,
+                        override_preflight,
+                        override_reason: override_reason.as_deref(),
+                    },
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -10008,7 +10504,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 }
 
 /// Refuses to run a caller-supplied command on the host unless the effective
-/// isolation posture is Native.
+/// isolation posture is Native. A repository's approved worktree hooks are held
+/// to the same posture where they run ([`crate::engine::worktree_hooks`]).
 ///
 /// A handler here runs in the server process, outside any sandbox, so the
 /// command is held to what the host is configured for: the same rule, and the
@@ -10016,38 +10513,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 /// child. Only handlers that execute a command the caller wrote call this, and
 /// only when one was given, so nothing else reads the policy.
 fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
-    let policy = host_isolation_policy()?;
+    let policy = crate::isolation::effective::host_isolation_policy()?;
     crate::terminal::orchestrate::authorize_host_mutation(policy.posture, operation)
-}
-
-#[cfg(not(test))]
-fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
-    crate::isolation::effective::effective_isolation_policy()
-}
-
-#[cfg(test)]
-thread_local! {
-    static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A test never reads the machine's saved policy, and never the process
-/// environment that names it: the policy comes from the directory the test set
-/// on its own thread, or is the default when it set none. So a test that
-/// installs a non-Native policy cannot be seen by a handler running in another
-/// test, and no handler here waits on the environment lock for this read. The
-/// evaluation is the one the build outside tests reaches through
-/// `effective_isolation_policy`; only where the directories come from differs.
-/// The managed enterprise directories are left out as well: they are fixed
-/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
-/// installed on the machine running the tests would otherwise raise the posture
-/// under a test that expects Native.
-#[cfg(test)]
-fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
-    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
-    Ok(
-        crate::isolation::effective::effective_isolation_policy_in_dirs(&[], dir.as_deref())?
-            .policy,
-    )
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
@@ -10232,6 +10699,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut branch_deleted = false;
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
+                    let mut hook_notice: Option<String> = None;
 
                     let kept = remove_worktrees
                         .then(|| {
@@ -10293,6 +10761,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                             &a.repo_path,
                                             wt_path,
                                             false,
+                                            HookCaller::Agent,
                                             &mut |at| {
                                                 let at = std::path::Path::new(at);
                                                 match crate::engine::worktree::live_process_refusal(at) {
@@ -10301,7 +10770,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                                 }
                                             },
                                         ) {
-                                            Ok(_) => worktree_removed = true,
+                                            Ok(removal) => {
+                                                worktree_removed = true;
+                                                hook_notice =
+                                                    removal.hook_error.or(removal.hook_notice);
+                                            }
                                             Err(err) => {
                                                 note = Some(err.into_message());
                                                 safe_to_delete_branch = false;
@@ -10373,6 +10846,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
                         "scan_note": landed.scan_note,
+                        "hook_notice": hook_notice,
                         "error": note,
                     })
                 }
@@ -13817,6 +14291,9 @@ mod tests {
     /// typed here.
     #[test]
     fn every_advertised_tool_result_matches_its_declared_output_schema() {
+        // The calls start Git by name, and other tests move `PATH`. Held for the calls only:
+        // checking what they answered takes a minute or more, and many tests wait for this.
+        let env = crate::test_support::env::env_serial();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -13904,8 +14381,7 @@ mod tests {
         crate::test_support::trust_repo(indexed_dir.path());
 
         let mut validated = std::collections::BTreeSet::new();
-        let mut probed = std::collections::BTreeSet::<String>::new();
-        let mut strings_probed = std::collections::BTreeSet::<String>::new();
+        let mut answers = Vec::<(String, String, Value, Value)>::new();
         let mut errors: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         let mut check =
             |name: &str,
@@ -13927,26 +14403,9 @@ mod tests {
                         return;
                     }
                 };
-                let violations: Vec<String> = validate::validate(&payload, schema)
-                    .iter()
-                    .map(validate::Violation::render)
-                    .collect();
-                assert!(
-                violations.is_empty(),
-                "{name} on {label} violates its outputSchema: {violations:?}\npayload: {payload}"
-            );
-                let nulls = nulls_the_schema_does_not_allow(&payload, schema, "");
-                assert!(
-                    nulls.is_empty(),
-                    "{name} on {label} returns null where its outputSchema forbids it: {nulls:?}"
-                );
+                // Checked below, once every tool has been called.
                 validated.insert(name.to_string());
-                if probe_under_a_small_budget(name, label, schema, &payload) {
-                    probed.insert(name.to_string());
-                }
-                if probe_a_long_string(name, label, schema, &payload) {
-                    strings_probed.insert(name.to_string());
-                }
+                answers.push((name.into(), label.into(), schema.clone(), payload));
             };
         for repo in [&healthy, &broken, &untrusted, &ledgered, &missing, &indexed] {
             for tool in tools() {
@@ -13959,6 +14418,12 @@ mod tests {
                 let mut arguments = json!({ "repo_path": repo });
                 if tool["inputSchema"]["properties"]["targets"].is_object() {
                     arguments["targets"] = json!(["probe_caller"]);
+                }
+                if tool["inputSchema"]["properties"]["candidates"].is_object() {
+                    arguments["candidates"] = json!([
+                        { "id": "probe-a", "title": "Probe A", "rank": 0, "files": ["src/a.rs"] },
+                        { "id": "probe-b", "title": "Probe B", "rank": 1, "files": ["src/b.rs"] }
+                    ]);
                 }
                 for extra in [
                     "query",
@@ -14867,7 +15332,12 @@ mod tests {
             &mut validated,
         );
         // Remove the linked worktree before restacking so git can update the branch ref cleanly.
-        let _ = crate::engine::worktree::remove_worktree(&wt_repo, &wt_stack_path, false);
+        let _ = crate::engine::worktree::remove_worktree(
+            &wt_repo,
+            &wt_stack_path,
+            false,
+            HookCaller::Person,
+        );
         call_writer(
             "waylode_stack_restack",
             json!({
@@ -15121,6 +15591,35 @@ mod tests {
             );
         }
 
+        drop(env);
+
+        let mut probed = std::collections::BTreeSet::<String>::new();
+        let mut strings_probed = std::collections::BTreeSet::<String>::new();
+        for (name, label, schema, payload) in &answers {
+            let violations: Vec<String> = validate::validate(payload, schema)
+                .iter()
+                .map(validate::Violation::render)
+                .collect();
+            assert!(
+                violations.is_empty(),
+                "{name} on {label} violates its outputSchema: {violations:?}\npayload: {payload}"
+            );
+            let nulls = nulls_the_schema_does_not_allow(payload, schema, "");
+            assert!(
+                nulls.is_empty(),
+                "{name} on {label} returns null where its outputSchema forbids it: {nulls:?}"
+            );
+            if probe_under_a_small_budget(name, label, schema, payload) {
+                probed.insert(name.clone());
+            }
+            if probe_a_long_string(name, label, schema, payload) {
+                strings_probed.insert(name.clone());
+            }
+        }
+
+        // A few more calls follow.
+        let _env = crate::test_support::env::env_serial();
+
         // The budget probe ran on real payloads, not only on the shapes this
         // test invented: a tool with no list in its payload cannot be probed,
         // so the ones that must be are named.
@@ -15141,10 +15640,12 @@ mod tests {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().expect("name");
-                // Answered by the installed `devmap`: with lists, held to the
-                // budget above, or with a reason and none where it can not.
+                // Only whether the answer holds a list depends on the installed
+                // `devmap`, so this tool is not asked to be probed. What its
+                // schema declares does not depend on it, and stays checked.
                 if name == "devmap_preview" {
-                    return None;
+                    return schema_declares_array(&tool["outputSchema"])
+                        .then(|| format!("{name} declares a list: probe it like the others"));
                 }
                 let in_list =
                     |list: &[(&str, &str)]| list.iter().any(|(exempt, _)| *exempt == name);
@@ -18867,6 +19368,30 @@ mod tests {
         assert!(mailbox.contains("hop_limit"), "{mailbox}");
     }
 
+    /// A forced prune does not wait for a `pre_remove` hook, so the tool says so
+    /// where an agent reads about `force`, in the published copy as well.
+    #[test]
+    fn the_prune_tool_says_what_force_does_about_a_pre_remove_hook() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == "waylode_worktree_prune")
+            .expect("the prune tool is advertised");
+        let force = &tool["inputSchema"]["properties"]["force"]["description"];
+        for text in [&tool["description"], force] {
+            let text = text.as_str().expect("description");
+            assert!(
+                text.contains("pre_remove hook") && text.contains("may not run"),
+                "{text}"
+            );
+        }
+        let snapshot: Value =
+            serde_json::from_str(include_str!("tool_input_schemas.snapshot.json")).unwrap();
+        assert_eq!(
+            &snapshot["waylode_worktree_prune"]["properties"]["force"]["description"],
+            force
+        );
+    }
+
     #[test]
     fn a_kickoff_spawn_that_has_only_been_requested_is_not_started() {
         use crate::engine::handoff::spawn_report;
@@ -19142,6 +19667,8 @@ mod tests {
             ("waylode_agent_peek", AgentPeekArgs),
             ("waylode_agent_wait", AgentWaitArgs),
             ("waylode_claim_transfer", ClaimTransferArgs),
+            ("waylode_launch_preflight", LaunchPreflightArgs),
+            ("waylode_plan_wave_batch", PlanWaveBatchArgs),
             ("waylode_worktree_radar", RepoArgs),
             ("waylode_campaign_audit", CampaignAuditArgs),
             ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
@@ -19320,6 +19847,8 @@ mod tests {
                 ("waylode_agent_peek", AgentPeekArgs),
                 ("waylode_agent_wait", AgentWaitArgs),
                 ("waylode_claim_transfer", ClaimTransferArgs),
+                ("waylode_launch_preflight", LaunchPreflightArgs),
+                ("waylode_plan_wave_batch", PlanWaveBatchArgs),
                 ("waylode_worktree_radar", RepoArgs),
                 ("waylode_campaign_audit", CampaignAuditArgs),
                 ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
@@ -21116,6 +21645,7 @@ mod tests {
     /// without a command is not a command execution and is left alone.
     #[test]
     fn create_runs_execute_command_only_under_the_native_isolation_posture() {
+        use crate::isolation::effective::ISOLATION_CONFIG_DIR_OVERRIDE;
         // The policy directory is set for this thread only, never through the
         // process environment, so no other test's handler can read it.
         struct ClearOverride;
@@ -21193,6 +21723,184 @@ mod tests {
         assert!(err, "{out}");
         assert!(out.to_string().contains("isolation policy"), "{out}");
         assert!(!branch_exists(&repo, "feat/corrupt-cmd"));
+    }
+
+    /// [`honesty_repo`] whose committed hooks file a person has approved.
+    fn repo_with_approved_hooks(hooks: &Value) -> (tempfile::TempDir, String) {
+        let (sandbox, repo) = honesty_repo();
+        let root = std::path::Path::new(&repo);
+        let text = hooks.to_string();
+        std::fs::create_dir_all(root.join(".gitpulse")).expect("mkdir");
+        std::fs::write(root.join(".gitpulse/hooks.json"), &text).expect("write hooks");
+        git_ok(&["-C", &repo, "config", "user.name", "T"]);
+        git_ok(&["-C", &repo, "config", "user.email", "t@example.com"]);
+        git_ok(&["-C", &repo, "add", "-f", ".gitpulse/hooks.json"]);
+        git_ok(&["-C", &repo, "commit", "-q", "-m", "hooks"]);
+        crate::engine::approve_worktree_hooks(root, &text).expect("approve");
+        (sandbox, repo)
+    }
+
+    /// An approved hook runs on the host, so an agent's request runs it only
+    /// where the agent's own `execute_command` would run too. The worktree is
+    /// made either way, and the answer says which it was.
+    #[test]
+    fn create_and_switch_run_approved_hooks_only_under_the_native_isolation_posture() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        // A harness that allows everything: this is about the level.
+        #[cfg(unix)]
+        let _harness = {
+            let serial = crate::harness::sidecar::test_serial();
+            let dir = tempfile::tempdir().expect("harness");
+            let path = recorder(dir.path(), HOST_ACTION);
+            let binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            (binding, dir, serial)
+        };
+        let (_sandbox, repo) = repo_with_approved_hooks(
+            &json!({ "worktree": { "post_create": ["echo ran> ran.marker"] } }),
+        );
+        for (tool, option) in [
+            ("waylode_worktree_create", ("share_cache", false)),
+            ("waylode_worktree_switch", ("create_if_missing", true)),
+        ] {
+            let make = |case: &str| {
+                let branch = format!("feat/{}-{case}", option.0.replace('_', "-"));
+                let mut args = json!({ "repo_path": repo, "branch": branch });
+                args[option.0] = json!(option.1);
+                let (err, out) = tool_json(tool, args);
+                assert!(!err, "{tool} {case}: {out}");
+                assert_eq!(out["ok"], true, "{tool} {case}: {out}");
+                let made = std::path::Path::new(out["worktree_path"].as_str().expect("path"));
+                assert!(made.join("a.txt").is_file(), "{tool} {case}: {out}");
+                (made.join("ran.marker").is_file(), out)
+            };
+            let (ran, out) = make("native");
+            assert!(ran, "{tool}: {out}");
+            assert_eq!(out["hook_notice"], Value::Null, "{tool}: {out}");
+            for (case, policy, why) in [
+                ("contained", r#"{"posture":"contained"}"#, "contained"),
+                ("container", r#"{"posture":"container"}"#, "container"),
+                ("unreadable", "{not-json", "could not be read"),
+            ] {
+                let _policy = SavedPolicyForTest::text(policy);
+                let (ran, out) = make(case);
+                assert!(!ran, "{tool} {case}: {out}");
+                assert!(
+                    out["hook_notice"]
+                        .as_str()
+                        .is_some_and(|said| said.contains(why)
+                            && said.contains("agent")
+                            && said.contains("post_create")),
+                    "{tool} {case}: {out}"
+                );
+            }
+        }
+    }
+
+    /// The tools that take a worktree away hold its `pre_remove` hook to the same
+    /// level. Where it may not run, the worktree and its branch stay, each answer
+    /// says why and who can remove it, and what was merged stays merged.
+    #[cfg(unix)]
+    #[test]
+    fn prune_and_the_merges_keep_a_worktree_whose_pre_remove_hook_may_not_run() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().expect("harness");
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
+        for native in [true, false] {
+            let _policy = SavedPolicyForTest::posture(if native { "native" } else { "contained" });
+            let marker = tempfile::tempdir().expect("marker");
+            let ran = marker.path().join("ran");
+            let (_sandbox, repo) = repo_with_approved_hooks(&json!({
+                "worktree": { "pre_remove": [format!("touch {}", ran.display())] }
+            }));
+            git_ok(&["-C", &repo, "branch", "scratch/target"]);
+            let lane = |branch: &str, file: &str| {
+                let lane = create_lane(&repo, branch);
+                std::fs::write(std::path::Path::new(&lane).join(file), "x").expect("write");
+                git_ok(&["-C", &lane, "add", file]);
+                git_ok(&["-C", &lane, "commit", "-q", "-m", "lane work"]);
+                lane
+            };
+            let check = |tool: &str, branch: &str, lane: &str, kept: &Value, out: &Value| {
+                let stays = std::path::Path::new(lane).is_dir();
+                assert_eq!(stays, !native, "{tool}: {out}");
+                assert_eq!(branch_exists(&repo, branch), !native, "{tool}: {out}");
+                assert_eq!(ran.exists(), native, "{tool}: {out}");
+                assert_eq!(
+                    kept.as_str().is_some_and(|s| {
+                        s.starts_with("The worktree was kept")
+                            && s.contains("contained")
+                            && s.contains("pre_remove")
+                            && s.contains("A person can remove it in the Waylode app")
+                    }),
+                    !native,
+                    "{tool}: {out}"
+                );
+                let _ = std::fs::remove_file(&ran);
+            };
+
+            let idle = create_lane(&repo, "feat/idle");
+            let prune = || {
+                tool_json(
+                    "waylode_worktree_prune",
+                    json!({ "repo_path": repo, "branch": "feat/idle" }),
+                )
+            };
+            let (err, out) = once_placed(prune(), prune);
+            assert!(!err, "{out}");
+            let pruned = outcome_for(&out, &idle);
+            check("prune", "feat/idle", &idle, &pruned["reason"], &out);
+            assert_eq!(out["ok"], native, "{out}");
+            assert_eq!(pruned["status"] == "removed", native, "{out}");
+
+            let batched = lane("feat/batched", "batched.txt");
+            let land = || {
+                tool_json(
+                    "waylode_worktree_merge_batch",
+                    json!({
+                        "repo_path": repo,
+                        "target_branch": "scratch/target",
+                        "remove_worktrees": true,
+                        "lanes": [{
+                            "branch": "feat/batched",
+                            "worktree_path": batched,
+                            "verify_in_scratch": false,
+                        }],
+                    }),
+                )
+            };
+            let (err, out) = once_placed(land(), land);
+            assert!(!err, "{out}");
+            let landed = &out["outcomes"][0];
+            check("batch", "feat/batched", &batched, &landed["error"], &out);
+            assert!(landed["landed_oid"].is_string(), "{out}");
+            assert_eq!(landed["worktree_removed"], native, "{out}");
+
+            let merged = lane("feat/merged", "merged.txt");
+            let merge = || {
+                tool_json(
+                    "waylode_worktree_merge",
+                    json!({
+                        "repo_path": repo,
+                        "source_branch": "feat/merged",
+                        "target_branch": "main",
+                        "squash": true,
+                        "remove_worktree": true,
+                    }),
+                )
+            };
+            let (err, out) = once_placed(merge(), merge);
+            assert!(!err, "{out}");
+            let kept = &out["worktree_kept_reason"];
+            check("merge", "feat/merged", &merged, kept, &out);
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(out["worktree_removed"], native, "{out}");
+            assert!(out["merged_sha"].is_string(), "{out}");
+            git_ok(&["-C", &repo, "cat-file", "-e", "main:merged.txt"]);
+        }
     }
 
     #[test]
@@ -21741,6 +22449,83 @@ mod tests {
         );
         assert!(!err, "{again}");
         assert_eq!(thread_rows(&repo, &thread).len(), before, "{again}");
+    }
+
+    #[test]
+    fn a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output_locked()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        crate::test_support::trust_repo(&repo);
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // Another lane claims `src/lib.rs`.
+        crate::engine::agent_bus::register_or_update_lane(
+            &repo_str,
+            "agent-other",
+            "feat/other-lane",
+            None,
+            &[],
+            &["src/lib.rs".to_string()],
+            &[],
+        )
+        .expect("register competing claim");
+
+        let branch = "feat/colliding-mcp-lane";
+        let (is_err, out) = tool_json(
+            "waylode_worktree_create",
+            json!({
+                "repo_path": repo_str,
+                "branch": branch,
+                "sparse_paths": ["src/lib.rs"],
+                "require_preflight": true,
+                "share_cache": false
+            }),
+        );
+        assert!(
+            !is_err,
+            "structured refusal should not be protocol error: {out}"
+        );
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["refused"], true, "{out}");
+        assert_eq!(out["code"], "preflight_conflict", "{out}");
+
+        // Verify no branch or worktree was created.
+        let branches = std::process::Command::new("git")
+            .args(["branch", "--list", branch])
+            .current_dir(&repo)
+            .output_locked()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "refused waylode_worktree_create must not create branch {branch}"
+        );
     }
 }
 

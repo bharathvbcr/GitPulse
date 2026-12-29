@@ -8,7 +8,7 @@ Waylode is a Tauri 2 desktop app: **Rust owns privileged work**, **Svelte 5 owns
 flowchart TB
     subgraph Frontend["Svelte 5 + TypeScript"]
         direction TB
-        Views["5 Views · 11 Sections<br/>(Work, Mavi, Code, History, Insights)"]
+        Views["5 Views · 11 Sections<br/>(Work, Manvi, Code, History, Insights)"]
         Canvas["GPU Canvas Graph"]
         Dock["Terminal Dock (portable-pty)"]
         Stores["Domain Stores & SWR Cache"]

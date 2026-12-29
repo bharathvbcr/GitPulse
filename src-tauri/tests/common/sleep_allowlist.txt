@@ -297,6 +297,9 @@ site | src/ledger/bindings/adversarial_tests.rs | settle | 0 | mtime-gap
 # src/ledger/bindings/authority_tests.rs
 site | src/ledger/bindings/authority_tests.rs | settle | 0 | mtime-gap
 
+# src/ledger/reliability_tests.rs
+site | src/ledger/reliability_tests.rs | a_wal_deleted_while_it_is_checked_counts_as_absent | 0 | spacing
+
 # src/ledger/schema_bump_adv_tests.rs
 site | src/ledger/schema_bump_adv_tests.rs | two_processes_opening_one_old_ledger_migrate_it_once_and_both_succeed | 0 | race-widen
 
@@ -317,6 +320,7 @@ site | src/mavi/delegate/tests.rs | a_stop_at_any_moment_of_a_start_leaves_no_ag
 
 # src/mavi/session.rs
 site | src/mavi/session.rs | written_answer | 0 | bounded-poll
+site | src/mavi/session.rs | repeated_unchanged_system_init_catalogs_are_deduplicated_and_mcp_control_updates_state | 0 | bounded-poll
 site | src/mavi/session.rs | ssh_session_retries_transient_255_disconnect_before_ending | 0 | bounded-poll   # retries send until the processor settles, with a 5 s deadline
 
 # src/mcp/a2a_tests.rs
@@ -683,3 +687,4 @@ site | src/sysload/relief_tests.rs | Sleeper::wait_for | 0 | bounded-poll
 site | src/engine/best_of_n.rs | hanging_candidate_subprocess_times_out_terminates_and_marks_failed | 0 | bounded-poll
 site | src/watcher/common_dir_hub.rs | a_worktrees_folder_made_later_is_planned_watched_and_released | 0 | bounded-poll
 site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable | 0 | bounded-poll
+site | tests/provenance_notes_sync_and_wrapper.rs | cmd_pull_hydrates_waylode_session_trailers_into_session_notes | 0 | bounded-poll

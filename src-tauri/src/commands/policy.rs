@@ -37,13 +37,24 @@ pub(super) fn guard(
 
 /// Evaluates one command line with a signed single-use approval ticket,
 /// refusing the action when a rule fires or ticket verification fails.
+/// Preserves `manvi_rule` detail for GitHub change refusals just like
+/// [`guard_naming_rule`].
 pub(super) fn guard_with_ticket(
     repo_path: &str,
     argv: &[&str],
     ticket: &crate::harness::approval_ticket::ApprovalTicket,
-) -> Result<crate::harness::PolicyVerdict, String> {
+) -> Result<crate::harness::PolicyVerdict, crate::ipc_error::CommandError> {
     crate::engine::process::mark_user_action(repo_path);
-    crate::harness::guard_command_with_ticket(repo_path, argv, ticket)
+    crate::harness::guard_command_with_ticket_naming_rule(repo_path, argv, ticket)
+}
+
+/// [`guard`] for the pull request and issue actions.
+pub(super) fn guard_naming_rule(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<crate::harness::PolicyVerdict, crate::ipc_error::CommandError> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_naming_rule(repo_path, argv)
 }
 
 /// Proof that a person acted in the desktop app. Only this layer makes one, and

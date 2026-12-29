@@ -391,7 +391,7 @@ fn fleet_10_branch_waylode_materializes_all_worktrees_and_isolates_conflicts() {
             Some(b),
             false,
             Some(&cache),
-            false,
+            None,
         )
         .expect("add_worktree_cached");
         worktrees.push(wt);

@@ -58,8 +58,8 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::process::{BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
-    read_commit_trailer_session, read_session_note, write_session_note, SessionEpisodeNote,
-    ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
+    decode_session_note, read_commit_trailer_session, read_session_note, write_session_note,
+    SessionEpisodeNote, ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::harness::{GateArgv, HostRoute};
@@ -9718,8 +9718,7 @@ impl QuarantineGix {
             // A subtree that cannot be read is not "no note": git is asked.
             if let Some(entry) = tree.lookup_entry_by_path(Path::new(rel)).ok()? {
                 let obj = entry.object().ok()?;
-                let note = serde_json::from_slice::<SessionEpisodeNote>(&obj.data).ok();
-                return Some(note);
+                return Some(decode_session_note(commit_oid, &obj.data).unwrap_or(None));
             }
         }
         Some(None)
@@ -16831,7 +16830,20 @@ qa = "require_full_suite"
             passing_scratch_verifier(),
         ));
 
+        // As it stands that plan orders no landing: the lanes keep the order
+        // they were submitted in.
+        let submitted = [&caller_1_oid, &caller_2_oid, &callee_oid]
+            .iter()
+            .enumerate()
+            .map(|(index, oid)| ((*oid).clone(), vec![index]))
+            .collect::<HashMap<_, _>>();
+        let unverified = plan_batches_from_report(&[0, 1, 2], submitted, report.clone());
+        assert!(!unverified.plan_applied, "an unverified plan ordered lanes");
+        assert_eq!(unverified.groups, vec![vec![0, 1, 2]]);
+        assert!(unverified.batch_indices.is_empty());
+
         // What the `devmap` program, which has the parser, says of this plan.
+        report.status = "conflicts".to_string();
         report.verified = true;
         report.degraded_reason = None;
 

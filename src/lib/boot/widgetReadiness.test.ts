@@ -125,7 +125,7 @@ describe("shell widget readiness gating before cmd_main_ready", () => {
 
     expect(src).toContain('from "../../boot/postReady"');
     const firstMountStart = src.indexOf("onMount(");
-    const firstMountEnd = src.indexOf("// Files a Mavi agent changes", firstMountStart);
+    const firstMountEnd = src.indexOf("// Files a Manvi agent changes", firstMountStart);
     const firstMount = src.slice(firstMountStart, firstMountEnd);
     const gate1 = firstMount.indexOf("deferUntilMainReadyIdle(");
     expect(gate1).toBeGreaterThan(-1);

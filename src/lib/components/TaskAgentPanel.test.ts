@@ -69,8 +69,8 @@ describe("TaskAgentPanel checkout links", () => {
   });
 });
 
-describe("a delegated Mavi thread on the board", () => {
-  it("is opened in Mavi, and offered neither a terminal resume nor a message from here", () => {
+describe("a delegated Manvi thread on the board", () => {
+  it("is opened in Manvi, and offered neither a terminal resume nor a message from here", () => {
     const card = source.slice(source.indexOf("{#snippet runCard"));
     expect(card).toContain('{#if run.kind === "mavi"}');
     expect(card).toContain("showInMavi(run)");

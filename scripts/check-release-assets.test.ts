@@ -450,7 +450,7 @@ describe("declared binaries", () => {
 });
 
 describe("headless suite archives", () => {
-  it("pins all 15 suite binaries and 6 cross-platform suite archive targets", () => {
+  it("pins all 16 suite binaries and 6 cross-platform suite archive targets", () => {
     expect(SUITE_BINARIES).toEqual([
       "wl",
       "wayloded",
@@ -464,6 +464,7 @@ describe("headless suite archives", () => {
       "dcverify",
       "dcgrep",
       "dcredact",
+      "dc-compat",
       "manvi",
       "manvi-desktop",
       "anthropic-account",

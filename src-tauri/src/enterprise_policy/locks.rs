@@ -98,6 +98,19 @@ fn is_off(value: &Value) -> Result<(), String> {
     }
 }
 
+/// A switch that sends code to a model. Whether to send it is the person's
+/// choice: a policy can forbid it but never make it.
+fn is_sending_off(value: &Value) -> Result<(), String> {
+    match typed::<bool>(value) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(
+            "can only be locked to false: a policy cannot choose to send a person's code to a model"
+                .into(),
+        ),
+        Err(_) => Err("expected false".into()),
+    }
+}
+
 fn is_guard_mode(value: &Value) -> Result<(), String> {
     typed::<SharedCheckoutGuardMode>(value)
         .map(drop)
@@ -227,6 +240,74 @@ pub static LOCKABLE: &[Lockable] = &[
         is_guard_mode,
         cross_worktree_claim_guard
     ),
+    field!(
+        "cursor_command_gate",
+        "Command check in Cursor",
+        is_bool,
+        cursor_command_gate
+    ),
+    field!(
+        "launch_guard",
+        "Checks of races, campaigns and Codex threads against other agents' work",
+        is_bool,
+        launch_guard
+    ),
+    field!(
+        "manvi_pr_review",
+        "Pull request reviews by Manvi",
+        is_sending_off,
+        manvi_pr_review
+    ),
+    // The file has one entry for each repository it is on in, so `false` in a
+    // policy is "in none".
+    Lockable {
+        path: "ai_review_ended_runs",
+        label: "Automatic AI review of finished agent runs",
+        validate: is_sending_off,
+        apply: |cfg, _| cfg.ai_review_ended_runs.clear(),
+        unchanged: |current, next| current.ai_review_ended_runs == next.ai_review_ended_runs,
+        restore: |next, own, _| next.ai_review_ended_runs = own.ai_review_ended_runs.clone(),
+    },
+    Lockable {
+        path: "agent_starts.hold_to_caller",
+        label: "Agents held to the permissions of the agent that starts them",
+        validate: is_bool,
+        apply: |cfg, value| {
+            let mut starts = cfg.agent_starts.readable();
+            starts.hold_to_caller = value.as_bool().unwrap_or(true);
+            cfg.agent_starts = starts;
+        },
+        unchanged: |current, next| {
+            current.agent_starts.holds_to_caller() == next.agent_starts.holds_to_caller()
+        },
+        restore: |next, own, _| {
+            if own.agent_starts.unreadable {
+                next.agent_starts = own.agent_starts.clone();
+            } else {
+                next.agent_starts.hold_to_caller = own.agent_starts.hold_to_caller;
+            }
+        },
+    },
+    Lockable {
+        path: "agent_starts.limits",
+        label: "Limits on how many agents agents can start",
+        validate: is_bool,
+        apply: |cfg, value| {
+            let mut starts = cfg.agent_starts.readable();
+            starts.limits = value.as_bool().unwrap_or(true);
+            cfg.agent_starts = starts;
+        },
+        unchanged: |current, next| {
+            current.agent_starts.is_limited() == next.agent_starts.is_limited()
+        },
+        restore: |next, own, _| {
+            if own.agent_starts.unreadable {
+                next.agent_starts = own.agent_starts.clone();
+            } else {
+                next.agent_starts.limits = own.agent_starts.limits;
+            }
+        },
+    },
     field!(
         "commit_trailers.assisted_by",
         "Assisted-by commit trailers",
@@ -502,7 +583,25 @@ impl Parsed {
                 }
             }
         }
+        parsed.withhold_consents();
         parsed
+    }
+
+    /// An administrator may forbid what needs a person's yes, and may not give
+    /// that yes for them.
+    fn withhold_consents(&mut self) {
+        let mut withheld = Vec::new();
+        if withhold(&mut self.overlay, "auto_verify") {
+            withheld.push("auto_verify");
+        }
+        if let Some(Value::Object(steward)) = self.overlay.get_mut("manvi_steward") {
+            if withhold(steward, "claude_allowed") {
+                withheld.push("manvi_steward.claude_allowed");
+            }
+        }
+        self.problems.extend(withheld.into_iter().map(|path| {
+            format!("locked_tool_config: \"{path}\" can only be false: the yes is the person's")
+        }));
     }
 
     /// Takes one entry; `false` when `path` is not in [`LOCKABLE`].
@@ -568,6 +667,23 @@ impl Parsed {
             "{problem}. Until this is fixed, settings are not read and agents do not get the MCP tools that can be switched off"
         ));
         self.unfit.get_or_insert(problem);
+    }
+}
+
+/// Keeps a yes of `key` from a policy and says whether the entry was wrong. A
+/// `true` is taken out; anything else that is not `false` was meant to forbid
+/// and counts as `false`.
+fn withhold(block: &mut Map<String, Value>, key: &str) -> bool {
+    match block.get(key) {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => {
+            block.remove(key);
+            true
+        }
+        Some(_) => {
+            block.insert(key.to_owned(), Value::Bool(false));
+            true
+        }
     }
 }
 

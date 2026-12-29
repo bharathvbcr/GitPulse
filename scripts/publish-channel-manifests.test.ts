@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { expectedSignatureNames, signedInstallerNames } from "./check-release-assets.mjs";
 import {
@@ -22,6 +24,57 @@ const run = (g: G, options: Record<string, unknown> = {}, k: TestKey = key) =>
 const add = (g: G, spec: ReleaseSpec, k: TestKey = key) => addSignedRelease(g, k, spec);
 const publish = (g: G, tag: string, extra: Record<string, unknown> = {}) => run(g, { action: "publish", tag, ...extra });
 const NIGHT = "0.2.7-nightly.20261202";
+
+describe("the body of an upload", () => {
+  type Upload = { input?: string; file?: string; bytes?: string; mode?: number; directoryMode?: number };
+
+  /** Publishes while noting how each upload handed over its body, at the time of the call. */
+  function publishWatched(respond?: () => { status: number; body: string }) {
+    const g = setup();
+    add(g, { version: "0.2.6" });
+    const uploads: Upload[] = [];
+    const gh: typeof g.gh = (method, endpoint, opts = {}) => {
+      if (!endpoint.startsWith("https://uploads.github.com/")) return g.gh(method, endpoint, opts);
+      const file = opts.inputFile;
+      uploads.push({
+        input: opts.input, file,
+        ...(file === undefined ? {} : { bytes: readFileSync(file, "utf8"), mode: statSync(file).mode & 0o777, directoryMode: statSync(path.dirname(file)).mode & 0o777 }),
+      });
+      return respond ? respond() : g.gh(method, endpoint, opts);
+    };
+    const go = () => publishChannelManifests({ gh, sleep: noSleep, pubkey: key.pubkey, action: "publish", tag: "v0.2.6" });
+    return { g, uploads, go };
+  }
+
+  const gone = (uploads: Upload[]) => {
+    for (const { file } of uploads) {
+      expect(existsSync(file!)).toBe(false);
+      expect(existsSync(path.dirname(file!))).toBe(false);
+    }
+  };
+
+  it("is a private file, never stdin, and is removed afterwards", () => {
+    const { g, uploads, go } = publishWatched();
+    go();
+    expect(uploads.length).toBeGreaterThan(0);
+    for (const upload of uploads) {
+      expect(upload.input).toBeUndefined();
+      expect(upload.file).toEqual(expect.any(String));
+      if (process.platform !== "win32") expect([upload.mode, upload.directoryMode]).toEqual([0o600, 0o700]);
+    }
+    expect(uploads.map((upload) => JSON.parse(upload.bytes!).version)).toContain("0.2.6");
+    expect(g.channelVersion("stable")).toBe("0.2.6");
+    gone(uploads);
+  });
+
+  it("is removed when every attempt fails", () => {
+    const { uploads, go } = publishWatched(() => ({ status: 500, body: "" }));
+    expect(go).toThrow(/upload /);
+    expect(uploads.length).toBeGreaterThan(1);
+    expect(uploads.every((upload) => upload.file !== undefined)).toBe(true);
+    gone(uploads);
+  });
+});
 
 describe("platform keys", () => {
   it("are installer-suffixed only, name every signed installer including ARM, with the MSI keys on stable releases alone", () => {
@@ -402,6 +455,57 @@ describe("halt, resume and set-rollout", () => {
     expect(() => run(empty, { action: "halt", channel: "stable", reason: "x" })).toThrow(/no update-channels release yet/);
   });
 
+  it("finishes an interrupted halt: a rerun is done only when both of the channel's files are halted", () => {
+    const g = setupStable();
+    let renames = 0;
+    g.state.hook = (method, endpoint) => {
+      if (method === "PATCH" && /assets\/\d+$/.test(endpoint) && ++renames === 1) {
+        g.state.hook = (m) => { if (m === "POST") throw new Error("runner lost"); };
+      }
+    };
+    expect(() => run(g, { action: "halt", channel: "stable", reason: "bad" })).toThrow(/runner lost/);
+    g.state.hook = undefined;
+    expect(g.channelFile("stable").waylode.halted).toBe(true);
+    expect(g.channelFile("oss-stable").waylode.halted).toBe(false);
+    expect(run(g, { action: "halt", channel: "stable", reason: "bad" }).plan[0].write).toBe(true);
+    expect(g.channelFile("oss-stable").waylode).toMatchObject({ channel: "oss-stable", halted: true, halt_reason: "bad" });
+    expect(run(g, { action: "halt", channel: "stable", reason: "bad" }).plan[0].write).toBe(false);
+  });
+
+  it("halts the file that is left when a write lost the other, each at the version it holds", () => {
+    const g = setupStable();
+    const rolling = g.releases.get(ROLLING_TAG)!;
+    const stable = g.asset("stable.json")!;
+    rolling.assets = rolling.assets.filter((a) => a !== stable);
+    run(g, { action: "halt", channel: "stable", reason: "bad" });
+    expect(g.channelFile("oss-stable").waylode.halted).toBe(true);
+    expect(g.asset("stable.json")).toBeUndefined();
+    expect(() => run(g, { action: "resume", channel: "stable" })).toThrow(/stable.json does not exist/);
+
+    const h = setupStable();
+    const older = h.asset("oss-stable.json")!.bytes;
+    add(h, { version: "0.2.7" });
+    publish(h, "v0.2.7");
+    h.asset("oss-stable.json")!.bytes = older; // the canonical write of 0.2.7 was lost
+    run(h, { action: "halt", channel: "stable", reason: "bad" });
+    expect([h.channelVersion("stable"), h.channelVersion("oss-stable")]).toEqual(["0.2.7", "0.2.6"]);
+    expect(h.channelFile("oss-stable").waylode.halted).toBe(true);
+  });
+
+  it.each([["stable", "oss-stable"], ["oss-stable", "stable"]])("still halts the other file when %s.json cannot be, and then fails naming it", (broken, sound) => {
+    const g = setupStable();
+    g.asset(`${broken}.json`)!.bytes = "{";
+    expect(() => run(g, { action: "halt", channel: "stable", reason: "bad" })).toThrow(new RegExp(`not halted: ${broken}\\.json`));
+    expect(g.channelFile(sound).waylode.halted).toBe(true);
+
+    const h = setupStable();
+    add(h, { version: "0.2.5" });
+    const old = JSON.parse(h.asset(`${broken}.json`)!.bytes.replaceAll("0.2.6", "0.2.5")); // a version its release does not back
+    h.asset(`${broken}.json`)!.bytes = `${JSON.stringify(old, null, 2)}\n`;
+    expect(() => run(h, { action: "halt", channel: "stable", reason: "bad" })).toThrow(new RegExp(`not halted: ${broken}\\.json`));
+    expect(h.channelFile(sound).waylode.halted).toBe(true);
+  });
+
   it("refuses to change a channel whose file no longer matches its release, and a wrong tag", () => {
     const g = setupStable();
     const file = g.channelFile("stable");
@@ -479,6 +583,20 @@ describe("withdraw", () => {
     expect(g.channelVersion("nightly")).toBeNull();
   });
 
+  it("does not let a publish pass over an interrupted withdraw that left a file behind", () => {
+    const g = setup();
+    add(g, { version: "0.2.6-beta.1" });
+    publish(g, "v0.2.6-beta.1");
+    const left = g.asset("oss-beta.json")!;
+    run(g, { action: "withdraw", tag: "v0.2.6-beta.1" });
+    g.releases.get(ROLLING_TAG)!.assets.push(left);
+    add(g, { version: "0.2.7-nightly.20261203" });
+    expect(() => publish(g, "nightly-20261203")).toThrow(/oss-beta.json holds 0.2.6-beta.1/);
+    run(g, { action: "withdraw", tag: "v0.2.6-beta.1" });
+    expect(g.asset("oss-beta.json")).toBeUndefined();
+    publish(g, "nightly-20261203");
+  });
+
   it("refuses a tag that is not a release tag and an unreadable withdrawn.json", () => {
     const g = twoReleases();
     expect(() => run(g, { action: "withdraw", tag: "update-channels" })).toThrow(/not a release tag/);
@@ -506,8 +624,8 @@ describe("arguments", () => {
 });
 
 describe("labs channel support", () => {
-  it("publishes, halts, resumes, sets rollout, and withdraws across the labs channel", () => {
-    const g = setup();
+  it("publishes, halts, resumes, sets rollout, and withdraws across the labs channel of a private repository", () => {
+    const g = setup({ visibility: "private" });
     add(g, { version: "0.2.6-beta.1" });
     publish(g, "v0.2.6-beta.1");
     expect(g.channelVersion("labs")).toBe("0.2.6-beta.1");
@@ -562,7 +680,7 @@ describe("dedicated release repository allowlist", () => {
     expect(primaryDry.dryRun).toBe(true);
     expect(primaryDry.plan.some((p) => p.channel === "stable" && p.write)).toBe(true);
 
-    const gLabs = setup();
+    const gLabs = setup({ visibility: "private" });
     add(gLabs, { version: "0.2.6-labs.1" });
     const labsDry = run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/GitPulse-labs", dryRun: true });
     expect(labsDry.dryRun).toBe(true);
@@ -575,5 +693,111 @@ describe("dedicated release repository allowlist", () => {
     expect(() => run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/other", dryRun: true })).toThrow(
       /refusing to publish manifests/,
     );
+  });
+});
+
+describe("Labs builds and the repository's visibility", () => {
+  const LABS = "0.2.6-labs.1";
+  const LABS_TAG = `labs-${LABS}`;
+  const OTHER_EDITION = { version: "0.2.7-nightly.20261203", edition: "labs" };
+  const writes = (g: G) => g.calls.filter((c) => !c.startsWith("GET "));
+  /** Labs published while the repository was private, which was then opened. */
+  const openedRepo = () => {
+    const g = setup({ visibility: "private" });
+    add(g, { version: "0.2.5" });
+    add(g, { version: LABS });
+    publish(g, LABS_TAG);
+    expect(g.channelVersion("labs")).toBe(LABS);
+    g.state.visibility = "public";
+    g.calls.length = 0;
+    return g;
+  };
+
+  it.each(["public", "internal", null] as const)("refuses to publish a Labs release when the repository is %s, writing nothing", (visibility) => {
+    const g = setup({ visibility });
+    add(g, { version: LABS });
+    expect(() => publish(g, LABS_TAG)).toThrow(/private|visibility/);
+    expect(() => publish(g, LABS_TAG, { dryRun: true })).toThrow(/private|visibility/);
+    expect(writes(g)).toEqual([]);
+    expect(g.releases.has(ROLLING_TAG)).toBe(false);
+  });
+
+  it("goes by the edition the metadata was signed with, not only by the tag", () => {
+    const g = setup();
+    add(g, OTHER_EDITION);
+    expect(() => publish(g, "nightly-20261203")).toThrow(/not confirmed private/);
+    expect(writes(g)).toEqual([]);
+  });
+
+  it("never picks a Labs build as a head on a public repository, whichever tag is dispatched", () => {
+    const g = setup();
+    add(g, { version: "0.2.5" });
+    add(g, { version: LABS });
+    add(g, OTHER_EDITION);
+    publish(g, "v0.2.5");
+    for (const channel of ["stable", "beta", "labs", "nightly", "oss-stable", "oss-beta", "labs-stable", "labs-beta"]) {
+      expect(g.channelVersion(channel), channel).toBe("0.2.5");
+    }
+  });
+
+  it("still publishes the public repository's own nightly", () => {
+    const g = setup();
+    add(g, { version: "0.2.7-nightly.20261203" });
+    publish(g, "nightly-20261203");
+    expect(g.channelVersion("nightly")).toBe("0.2.7-nightly.20261203");
+  });
+
+  it("refuses to resume or widen a channel holding a Labs build once the repository is public", () => {
+    const g = openedRepo();
+    expect(() => run(g, { action: "resume", channel: "labs" })).toThrow(/not confirmed private/);
+    expect(() => run(g, { action: "set-rollout", channel: "labs-beta", rolloutPercent: "50" })).toThrow(/not confirmed private/);
+    expect(writes(g)).toEqual([]);
+  });
+
+  it("can always halt and withdraw one, and halting does not wait on the visibility lookup", () => {
+    const g = openedRepo();
+    g.state.visibility = null;
+    run(g, { action: "halt", channel: "labs", reason: "opened by mistake" });
+    expect(g.channelFile("labs").waylode.halted).toBe(true);
+    g.state.visibility = "public";
+    run(g, { action: "withdraw", tag: LABS_TAG });
+    expect(g.channelVersion("labs")).toBe("0.2.5");
+    expect(g.channelVersion("labs-stable")).toBe("0.2.5");
+    expect(g.channelVersion("nightly")).toBe("0.2.5");
+  });
+
+  it("does not lower a private repository's Labs channel when the visibility lookup fails", () => {
+    const g = openedRepo();
+    g.state.visibility = null;
+    expect(() => run(g, { action: "withdraw", tag: "v0.2.5" })).toThrow(/visibility/);
+    expect(writes(g)).toEqual([]);
+    expect(g.channelVersion("labs")).toBe(LABS);
+  });
+
+  it("refuses a publish that would lower a channel before it writes any file, and names the tag to withdraw", () => {
+    const g = openedRepo();
+    add(g, { version: "0.2.6-beta.1" });
+    expect(() => publish(g, "v0.2.6-beta.1")).toThrow(new RegExp(`only withdraw may lower a channel \\(withdraw ${LABS_TAG}\\)`));
+    expect(writes(g)).toEqual([]);
+    run(g, { action: "withdraw", tag: LABS_TAG });
+    for (const channel of ["beta", "oss-beta", "labs", "labs-stable"]) expect(g.channelVersion(channel), channel).toBe("0.2.6-beta.1");
+  });
+
+  it("does not take a reply without a usable visibility for an answer", () => {
+    const g = openedRepo();
+    for (const body of ["null", "{}", '{"private":true}', '{"private":"true","visibility":"private"}', '{"private":true,"visibility":"public"}', "<html>"]) {
+      const gh: G["gh"] = (method, endpoint, opts) => (/^repos\/[^/]+\/[^/]+$/.test(endpoint) ? { status: 200, body } : g.gh(method, endpoint, opts));
+      expect(() => run(g, { action: "withdraw", tag: "v0.2.5", gh }), body).toThrow();
+    }
+    expect(writes(g)).toEqual([]);
+  });
+
+  it("halts only the files that exist: creating the other would offer the build in a new place", () => {
+    const g = openedRepo();
+    const rolling = g.releases.get(ROLLING_TAG)!;
+    rolling.assets = rolling.assets.filter((a) => a.name !== "labs-stable.json");
+    run(g, { action: "halt", channel: "labs", reason: "opened by mistake" });
+    expect(g.channelFile("labs").waylode.halted).toBe(true);
+    expect(g.asset("labs-stable.json")).toBeUndefined();
   });
 });

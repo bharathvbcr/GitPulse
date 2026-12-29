@@ -460,7 +460,7 @@ the same way by cards 3 and 4. The two callers are thin:
   (`terminal_launch::prepare_in`), before its capacity check and worktree
   build (`ensure_room`), before an agent CLI's PTY opens
   (`terminal::spawn_session_inner`; the user's own shell is never gated), and
-  before a local agent outside a terminal starts (`mavi::start_inner`: Mavi
+  before a local agent outside a terminal starts (`mavi::start_inner`: Manvi
   threads and best-of-N candidates; a thread on an ssh host is not gated).
   `tests/governor_sites.rs` pins those places by function name.
 - **1c, `sysload::shed`.** Read by the spawn gate (`process::gate::acquire_until`)
@@ -756,7 +756,7 @@ run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE
 (`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
 
 **Who is routed through it.** Every agent the app starts on this computer: an
-agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
+agent terminal, and a Manvi thread or best-of-N candidate on Claude Code, Codex
 or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
 the Manvi that runs the workbench's work, with the settings in force when it
 starts; the one that only judges commands builds nothing. A plain shell tab is
@@ -777,7 +777,10 @@ timeout of 2 s, a spawn refused or deferred under load) is "not verified":
 never a pass, so nothing is routed through it, and never a verdict, so no link
 is made or removed on it; it is asked again next time. A definite answer is
 remembered per file (device, inode, size, mtime). The app makes the links on a
-thread of their own at launch, so a slow probe never holds startup.
+thread of their own at launch, so a slow probe never holds startup. With
+`shell_shim` on (below), `wayloded` and a serving `waylode-mcp` do the same,
+only where a `cargo` or `go` link is missing or broken; one-shot commands
+never make links.
 
 A leased build gets `WAYLODE_LEASE_HELD=<slot>` (plus legacy `GITPULSE_LEASE_HELD`), `CARGO_SLOT_HELD=gitpulse-lease`
 (so the owner's shim does not queue it a second time), and, unless the caller
@@ -819,7 +822,27 @@ build's own children, and a proxy's child (rustup's `cargo`) are not counted.
   environment alone is not enough: a shell startup file such as `~/.zshenv`
   can put another `cargo` ahead of it for every `zsh`, `zsh -c` included, and
   only the env-file line puts the folder back before each Bash command.
-- **A session is called gated only on that record.** `GITPULSE_LEASE_BIN` is
+- **For agents with no `CLAUDE_ENV_FILE` (Codex, Antigravity, Cursor, Gemini),
+  `host_load_leases.shell_shim`, off by default** and with no control in
+  Settings: set it in `tools.json`, or `WAYLODE_LEASE_SHELL_SHIM=1|0` in
+  Waylode's own environment. It applies from the next agent launch and does two
+  things.
+  - The agent is launched with `ZDOTDIR` and `BASH_ENV` naming files under
+    `<config>/Waylode/lease-shim/` (`hooks::lease_shim`). Each runs the person's
+    own startup file, then puts `lease-bin` first again. The person's files are
+    never written. `ZDOTDIR` is theirs while their files run and after startup,
+    so history and `.zcompdump` stay in their folder. `ENV` is not touched: only
+    an interactive `sh` reads it, and programs use the name for other things.
+    A zsh started by a command, rather than by the agent, reads only the
+    person's files. An agent in a container or an OS sandbox does not get these
+    files, because it may be unable to read them.
+  - The other programs the wrapper knows (`bun`, `npm`, `pnpm`, `vitest`,
+    `tsc`, `pytest`, `cmake`, `xcodebuild`) are linked too, each only when it
+    is on the `PATH` the agent is launched with, so `command -v pnpm` does not
+    find a link to nothing. With the setting off they are taken away at the next
+    app start or agent launch, and only `cargo` and `go` are linked.
+- **A session is called gated only on that record.** The startup files above are
+  not evidence, since a command can still change its `PATH`; `GITPULSE_LEASE_BIN` is
   not evidence. Without the record, the session brief says "NOT gating this
   session's builds: <why>" and the command gate says once per session "did NOT
   lease-gate this build". When every slot is held it says "Every build slot is

@@ -2449,6 +2449,18 @@
         "minLength": 1,
         "type": "string"
       },
+      "caller_session_id": {
+        "description": "Optional caller terminal session id for spawn; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional capability token of caller_session_id; defaults to WAYLODE_SESSION_TOKEN from the environment",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "claimed_files": {
         "description": "Pre-edit file paths reserved for this worker lane (each item at most 512 bytes, UTF-8)",
         "items": {
@@ -2488,7 +2500,7 @@
         "type": "boolean"
       },
       "permission_mode": {
-        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
         "enum": [
           "edit",
           "auto_review",
@@ -2736,6 +2748,67 @@
     "required": [
       "repo_path",
       "commit"
+    ],
+    "type": "object"
+  },
+  "waylode_launch_preflight": {
+    "additionalProperties": false,
+    "properties": {
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories the planned launch will touch (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names the planned launch will touch (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "checkout_path": {
+        "description": "Optional checkout or worktree path to evaluate against (defaults to repo_path) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "isolate_worktree": {
+        "description": "Whether the planned launch will create an isolated worktree (default false)",
+        "type": "boolean"
+      },
+      "prompt_text": {
+        "description": "Optional task prompt or description used for deterministic local scope inference (at most 8192 characters)",
+        "maxLength": 8192,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Optional target branch name for branch divergence and ODB merge-tree checks (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Optional task ID used for deterministic local scope inference (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
@@ -3032,6 +3105,80 @@
       "into_task_id",
       "sources",
       "reason"
+    ],
+    "type": "object"
+  },
+  "waylode_plan_wave_batch": {
+    "additionalProperties": false,
+    "properties": {
+      "candidates": {
+        "description": "Queued candidate tasks to partition into conflict-free waves (up to 20)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "files": {
+              "description": "Optional repo-relative files or directories touched by this candidate (each item at most 512 characters)",
+              "items": {
+                "maxLength": 512,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique candidate task identifier (at most 256 characters)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "rank": {
+              "description": "Priority rank (lower numbers are scheduled earlier)",
+              "maximum": 1000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "symbols": {
+              "description": "Optional symbol names touched by this candidate (each item at most 256 characters)",
+              "items": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "title": {
+              "description": "Candidate task title (at most 512 characters)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "rank"
+          ],
+          "type": "object"
+        },
+        "maxItems": 20,
+        "type": "array"
+      },
+      "max_batch_size": {
+        "description": "Maximum candidates per wave (defaults to 4, clamped to 1..=20)",
+        "maximum": 20,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "candidates"
     ],
     "type": "object"
   },
@@ -4950,7 +5097,7 @@
         "type": "integer"
       },
       "settings": {
-        "description": "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' or 'agy' only; passed as --settings). Use it to pre-approve the exact command shapes your brief mandates; the file must resolve inside the repository (at most 1024 bytes, UTF-8)",
+        "description": "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' only; passed as --settings; for another agent use model and mode). It may choose models, set a few display switches and add permissions.deny and permissions.ask rules; allow rules and every other key are refused. The file must resolve inside the repository (at most 1024 bytes, UTF-8)",
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
@@ -5457,11 +5604,33 @@
         "minLength": 1,
         "type": "string"
       },
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories this worktree will touch, checked against the other lanes before it is created (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names this worktree will touch, checked against the other lanes before it is created (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
       "execute_command": {
         "description": "Optional command to execute in worktree upon completion (at most 1024 characters)",
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
+      },
+      "force": {
+        "description": "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
+        "type": "boolean"
       },
       "layout": {
         "description": "Worktree path layout: 'lane' (default, <repo>/.gitpulse/worktrees/<slug>) or 'sibling' (../<Repo>.<slug>)",
@@ -5472,11 +5641,21 @@
         "maxLength": 32,
         "type": "string"
       },
+      "override_reason": {
+        "description": "Optional reason recorded when force overrides a required preflight (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "require_preflight": {
+        "description": "Refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        "type": "boolean"
       },
       "share_cache": {
         "description": "Enable CoW reflink cache sharing for target/ and node_modules/",
@@ -5490,6 +5669,12 @@
         },
         "maxItems": 64,
         "type": "array"
+      },
+      "task_id": {
+        "description": "Optional task ID whose declared files and symbols are checked against the other lanes before the worktree is created (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
       },
       "zero_copy": {
         "description": "Use zero-copy shared base DevMap graph pointer instead of cloning devmap.sqlite",
@@ -5735,7 +5920,7 @@
         "type": "boolean"
       },
       "force": {
-        "description": "Force removal of dirty or unmerged worktrees",
+        "description": "Force removal of dirty or unmerged worktrees. Also goes ahead without the repository's pre_remove hook when that hook failed or may not run",
         "type": "boolean"
       },
       "reap_processes": {
@@ -5859,13 +6044,51 @@
         "minLength": 1,
         "type": "string"
       },
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories this worktree will touch when create_if_missing is true (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names this worktree will touch when create_if_missing is true (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
       "create_if_missing": {
         "description": "Create worktree and branch if they do not exist",
         "type": "boolean"
       },
+      "force": {
+        "description": "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
+        "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional reason recorded when force overrides a required preflight (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "require_preflight": {
+        "description": "With create_if_missing: refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        "type": "boolean"
+      },
+      "task_id": {
+        "description": "Optional task ID whose declared files and symbols are checked when create_if_missing is true (at most 128 characters)",
+        "maxLength": 128,
         "minLength": 1,
         "type": "string"
       }

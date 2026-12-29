@@ -204,6 +204,27 @@ html.light .gp-markdown {
   color: rgb(var(--md-tip));
   border-color: rgb(var(--md-tip) / 0.65);
 }
+/* The block's language, in the corner Copy appears in. Only with "Color code in
+   Markdown" on, and it makes way for the button with no transition of its own. */
+.gp-markdown[data-code-colors] .gp-md-code[data-language]::before {
+  content: attr(data-language);
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  max-width: 40%;
+  overflow: hidden;
+  padding: 1px 8px;
+  border-radius: var(--gp-r-full);
+  background: rgb(var(--c-surface));
+  color: rgb(var(--c-text-muted));
+  @apply text-micro;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.gp-markdown[data-code-colors] .gp-md-code[data-language]:is(:hover, :has(> .gp-md-copy:is(:focus-visible, [data-copied])))::before {
+  content: none;
+}
 .gp-markdown table {
   display: block;
   max-width: 100%;
@@ -284,6 +305,49 @@ html.light .gp-markdown {
   padding: 0.5em 0;
   text-align: center;
   white-space: pre;
+}
+/* A typeset formula, with "Typeset math in Markdown" on. A wide display one
+   scrolls inside its own block, as the rule above has it. */
+.gp-markdown math {
+  font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif;
+}
+/* pulldown-latex leaves these to a stylesheet and marks them with classes: which
+   way a column leans, and the rules an array draws. Without them `aligned` lines
+   up on nothing and `{c|c}` loses its bar. */
+.gp-markdown mtable {
+  border-collapse: collapse;
+}
+.gp-markdown :is(mtable.menv-alignlike > mtr > mtd:nth-child(odd), mtable.menv-cells-right > mtr > mtd, mtable.menv-multline > mtr > mtd:last-child, mtd.cell-right) {
+  text-align: right;
+  text-align: -webkit-right;
+}
+.gp-markdown :is(mtable.menv-alignlike > mtr > mtd:nth-child(even), mtable.menv-cells-left > mtr > mtd, mtable.menv-multline > mtr > mtd:first-child, mtd.cell-left) {
+  text-align: left;
+  text-align: -webkit-left;
+}
+.gp-markdown mtable.menv-alignlike > mtr > mtd {
+  padding-inline: 0;
+}
+.gp-markdown mtable.menv-align > mtr > mtd:nth-child(2n + 3) {
+  padding-left: 1em;
+}
+.gp-markdown mtd.menv-left-solid {
+  border-left: 0.06em solid;
+}
+.gp-markdown mtd.menv-right-solid {
+  border-right: 0.06em solid;
+}
+.gp-markdown mtd.menv-left-dashed {
+  border-left: 0.06em dashed;
+}
+.gp-markdown mtd.menv-right-dashed {
+  border-right: 0.06em dashed;
+}
+.gp-markdown mtr.menv-hline {
+  border-top: 0.06em solid;
+}
+.gp-markdown mtr.menv-hdashline {
+  border-top: 0.06em dashed;
 }
 .gp-markdown sup {
   font-size: var(--text-micro);

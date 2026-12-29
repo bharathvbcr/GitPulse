@@ -43,7 +43,7 @@ describe("commit signing setting", () => {
     expect(body).toContain("Read my git settings");
     expect(body).toContain("Off. Sandboxed sessions do not sign.");
     expect(body).toContain("those whose program brings no sandbox of its own, and sessions in containers");
-    expect(body).toContain("Claude Code, Codex and Antigravity in their own sandboxes, Mavi threads");
+    expect(body).toContain("Claude Code, Codex and Antigravity in their own sandboxes, Manvi threads");
     expect(body).toContain("including the repository's own, which can choose the signing program, as in any terminal.");
     expect(body).toContain("Outside Waylode's own sandbox, git there follows");
     expect(body).toContain("a commit that needs a signature fails while signing is on.");

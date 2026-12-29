@@ -22,6 +22,10 @@
 //! * **Linux**: `/proc/<pid>/io`, `write_bytes` (block layer) and `wchar`
 //!   (every byte passed to `write(2)` and friends, cached or not), the closest
 //!   equivalents.
+//! * **Windows**: `GetProcessIoCounters`, `WriteTransferCount`: every byte
+//!   passed to `WriteFile`, cached or not, and like `wchar` it includes pipes
+//!   and excludes writes through a mapping. Windows keeps no per-process count
+//!   of what reached the disk, so both counters carry this number.
 //! * Elsewhere: `Unsupported`. A platform that cannot be sampled is reported
 //!   as such, never as a process that wrote nothing.
 
@@ -31,10 +35,13 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteCounters {
     /// Bytes this process sent to storage (`ri_diskio_byteswritten` on macOS,
-    /// `write_bytes` on Linux).
+    /// `write_bytes` on Linux). On Windows, which does not keep this count, it
+    /// is `logical_bytes` again: an upper bound for a process that writes
+    /// through no mapping.
     pub storage_bytes: u64,
     /// Bytes this process dirtied or wrote through the page cache, absorbed
-    /// or not (`ri_logical_writes` on macOS, `wchar` on Linux). At least as
+    /// or not (`ri_logical_writes` on macOS, `wchar` on Linux,
+    /// `WriteTransferCount` on Windows). At least as
     /// large as `storage_bytes` for a process that does not truncate, and the
     /// quantity the macOS disk-writes report is stated in.
     pub logical_bytes: u64,
@@ -125,7 +132,79 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+mod platform {
+    use super::WriteCounters;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    /// `IO_COUNTERS` from `<winnt.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operations: u64,
+        write_operations: u64,
+        other_operations: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    /// Enough for the counters, and granted where full query access is not.
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
+    const WAIT_FAILED: u32 = u32::MAX;
+
+    #[allow(
+        unsafe_code,
+        reason = "one audited GetProcessIoCounters on a handle opened and closed here, the only \
+                  way Windows exposes a process's write counter"
+    )]
+    pub(super) fn write_counters(pid: u32) -> io::Result<WriteCounters> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+            fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+            fn GetProcessIoCounters(process: RawHandle, counters: *mut IoCounters) -> i32;
+        }
+
+        // SAFETY: no pointer is passed; a null result is the documented failure.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a non-null handle this call just opened and nothing
+        // else owns, and `CloseHandle`, which the drop calls, is what ends it.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // A process stays openable after it exits for as long as anyone holds
+        // a handle to it, and still answers with its last counters. The other
+        // platforms call that no reading, and so does this one.
+        // SAFETY: `process` is open for the length of the call.
+        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+        if waited == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        if waited != WAIT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("process {pid} is not running"),
+            ));
+        }
+        let mut counters = IoCounters::default();
+        // SAFETY: `process` is open, and `counters` is an owned, writable
+        // `IO_COUNTERS` that outlives the call.
+        if unsafe { GetProcessIoCounters(process.as_raw_handle(), &mut counters) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(WriteCounters {
+            storage_bytes: counters.write_bytes,
+            logical_bytes: counters.write_bytes,
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::WriteCounters;
     use std::io;
@@ -140,15 +219,13 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    // Both tests below are Unix-only. On Windows the import would be unused
-    // and `-D warnings` would fail the lib tests.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     use super::*;
 
     /// The counters move when this process writes, and by at least what it
     /// wrote. Synced, so the storage counter is charged before it is read
     /// rather than whenever the page cache gets round to it.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn a_synced_write_is_counted_for_the_writing_process() {
         use std::io::Write;
@@ -179,11 +256,16 @@ mod tests {
     }
 
     /// A pid that names no process is an error, not a reading of zero.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn a_process_that_does_not_exist_is_no_reading() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", ":"])
+        let (shell, args) = if cfg!(windows) {
+            ("cmd.exe", ["/C", "exit"])
+        } else {
+            ("/bin/sh", ["-c", ":"])
+        };
+        let mut child = std::process::Command::new(shell)
+            .args(args)
             .spawn()
             .expect("spawn");
         let pid = child.id();

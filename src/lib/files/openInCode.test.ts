@@ -23,12 +23,14 @@ vi.mock("./repoListing", () => ({
 import { terminalDockExpanded } from "../terminal/dockExpansion";
 import { clearExplorerBrowseFolder, explorerBrowseFolder } from "./explorerFolder";
 import { openFileInCode, openFolderInCode } from "./openInCode";
+import { clearPin, consumePin } from "./pinRequests";
 import { consumeReveal } from "./revealRequests";
 
 describe("openInCode", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearExplorerBrowseFolder();
+    clearPin();
     store.setPath("/repo");
     store.openRepo.mockImplementation(async (path) => (store.setPath(path), true));
     terminalDockExpanded.set(true);
@@ -70,5 +72,17 @@ describe("openInCode", () => {
     stop();
     expect(order).toEqual(["editor", "a.ts"]);
     expect(get(explorerBrowseFolder)).toBeNull();
+  });
+
+  it("browses a plain folder with no repository open, and hands its file to the editor by name", async () => {
+    store.setPath(null);
+    await openFolderInCode("/notes", "n.md");
+    expect(get(explorerBrowseFolder)).toEqual({ folderPath: "/private/notes", sourceRepoPath: null, truncated: true });
+    // A selection belongs to a repository's session, and there is none.
+    expect(consumePin("/private/notes", "n.md")).not.toBeNull();
+    // Beside a repository it stays a preview.
+    store.setPath("/repo");
+    await openFolderInCode("/notes", "n.md");
+    expect(consumePin("/private/notes", "n.md")).toBeNull();
   });
 });

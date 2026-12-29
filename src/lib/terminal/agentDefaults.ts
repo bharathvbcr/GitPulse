@@ -138,6 +138,11 @@ export interface AgentDefaults {
    * launch (fields are never merged); absent means `models`, unchanged.
    */
   commit_models?: Partial<Record<LauncherKind, ModelChoice>>;
+  /**
+   * The person's own command deny rules, matched on a command's text wherever
+   * Waylode's command check runs (in Cursor once its setting is on).
+   */
+  command_deny_rules?: string[];
 }
 
 /** Which stored model map a choice lives in: the main one, or the commit launch's. */
@@ -170,6 +175,60 @@ export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 export const MAX_FALLBACK_MODELS = 4;
 /** Mirrors `terminal_command::MAX_MODEL_ID_LEN`. */
 export const MAX_MODEL_ID_LEN = 160;
+/** Mirrors `tool_config::MAX_COMMAND_DENY_RULES`. */
+export const MAX_COMMAND_DENY_RULES = 128;
+/** Mirrors `tool_config::MAX_COMMAND_DENY_RULE_LEN`. */
+export const MAX_COMMAND_DENY_RULE_LEN = 512;
+
+/** Why `rule`, already trimmed, cannot be stored; null when it can. The host makes the same checks. */
+function commandDenyRuleFault(rule: string): string | null {
+  if (!rule) return "Type a command to block.";
+  if (new TextEncoder().encode(rule).length > MAX_COMMAND_DENY_RULE_LEN) {
+    return `A deny rule can be at most ${MAX_COMMAND_DENY_RULE_LEN} bytes long.`;
+  }
+  if (/\p{Cc}/u.test(rule)) return "A deny rule cannot contain line breaks or control characters.";
+  return null;
+}
+
+/** Why `rule` cannot be added to `rules`; null when it can. */
+export function commandDenyRuleProblem(rule: string, rules: readonly string[]): string | null {
+  const trimmed = rule.trim();
+  const fault = commandDenyRuleFault(trimmed);
+  if (fault) return fault;
+  if (rules.includes(trimmed)) return "That rule is already in the list.";
+  if (rules.length >= MAX_COMMAND_DENY_RULES) return `There can be at most ${MAX_COMMAND_DENY_RULES} deny rules.`;
+  return null;
+}
+
+/**
+ * The deny rules in `value` that can be stored: trimmed, without duplicates,
+ * at most `MAX_COMMAND_DENY_RULES`. Returns `undefined` when none remain. For
+ * reading only: a rule a person types goes through `commandDenyRuleProblem`,
+ * which says why one is refused.
+ */
+export function canonicalCommandDenyRules(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (commandDenyRuleFault(trimmed) || out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= MAX_COMMAND_DENY_RULES) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Returns `defaults` with `command_deny_rules` updated so an empty list is
+ * stored as absence.
+ */
+export function withCommandDenyRules(defaults: AgentDefaults, rules: readonly string[]): AgentDefaults {
+  const canonical = canonicalCommandDenyRules(rules);
+  const rest: AgentDefaults = { ...defaults };
+  delete rest.command_deny_rules;
+  return canonical ? { ...rest, command_deny_rules: canonical } : rest;
+}
 
 /**
  * The fields each launcher takes, used before the backend answers and in a
@@ -345,6 +404,8 @@ export function sanitizeAgentDefaults(
   if (typeof raw.allow_agent_shell_reads === "boolean") sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
   const sources = canonicalSettingSources(raw.claude_setting_sources);
   if (sources) sanitized.claude_setting_sources = sources;
+  const denyRules = canonicalCommandDenyRules(raw.command_deny_rules);
+  if (denyRules) sanitized.command_deny_rules = denyRules;
   for (const slot of ["models", "commit_models"] as const) {
     const stored = raw[slot];
     if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;

@@ -793,13 +793,13 @@
     </div>
     {#if maviLive.length > 0}
       <div class="gp-menu-sep" role="separator"></div>
-      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Mavi threads" data-testid="terminal-pill-mavi">
-        <span class="gp-label px-2.5 py-0.5">Mavi</span>
+      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Manvi threads" data-testid="terminal-pill-mavi">
+        <span class="gp-label px-2.5 py-0.5">Manvi</span>
         {#each maviLive as thread (thread.key)}
           <button
             type="button"
             class="gp-menu-item text-meta"
-            title="Open this conversation in Mavi"
+            title="Open this conversation in Manvi"
             onclick={() => openMaviThread(thread.key)}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />

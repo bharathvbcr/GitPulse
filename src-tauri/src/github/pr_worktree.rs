@@ -28,6 +28,7 @@ use crate::engine::worktree::{
     resolve_worktree_path_for_branch, worktree_list_porcelain_argv, DevmapMode, ParsedWorktree,
     TargetDir, WorktreeCreated,
 };
+use crate::engine::worktree_hooks::HookCaller;
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
@@ -372,7 +373,7 @@ fn create_worktree(
         start,
         false,
         cow_caches.then_some(&selection),
-        run_hooks,
+        run_hooks.then_some(HookCaller::Person),
         // A PR worktree is a review checkout: no DevMap seeding, as before the
         // engine took a mode.
         DevmapMode::None,
@@ -863,7 +864,13 @@ fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWor
         let judge = &mut |command: &HostCommand| gate(&attempt.repo_key, &command.line());
         let new_branch =
             (attempt.created_branch && attempt.fetched_staging).then_some(attempt.branch.as_str());
-        if let Err(why) = undo_new_worktree(&attempt.repo_key, made, new_branch, judge) {
+        if let Err(why) = undo_new_worktree(
+            &attempt.repo_key,
+            made,
+            new_branch,
+            HookCaller::Person,
+            judge,
+        ) {
             origin = PrWorktreeError::Command(CommandError::plain(format!(
                 "{}; the new worktree at {} was kept: {}",
                 error_text(&origin),

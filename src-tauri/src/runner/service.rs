@@ -195,7 +195,7 @@ pub struct TabSpec {
     /// `/usr/bin/env` for tmux tabs, or `/bin/sh` for `waylode-ptyd` tabs.
     pub program: String,
     pub args: Vec<String>,
-    /// `claude` or `codex`.
+    /// `claude` or `codex`, or `shell` for a sign-in tab.
     pub launcher: String,
     pub mode: Option<String>,
     /// The runner's host alias, recorded in the session ledger.
@@ -677,6 +677,30 @@ impl RunnerService {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test(data_dir: PathBuf, ssh_bin: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let control_dir = data_dir.join("ctl");
+        let _ = std::fs::create_dir_all(&control_dir);
+        let known_hosts = data_dir.join("known_hosts");
+        let ssh = SshEnv {
+            ssh: ssh_bin,
+            config_file: None,
+            known_hosts_file: Some(known_hosts),
+            control_dir: Some(control_dir),
+        };
+        Self::new(Deps {
+            state_path: Some(data_dir.join("runners.json")),
+            ssh,
+            multiplexing_note: None,
+            confirm: Arc::new(|_: &str, _: &str| true),
+            clock: Arc::new(unix_ms),
+            max_bundle_bytes: MAX_BUNDLE_BYTES,
+            provisioner: None,
+            tokens: mac_signin::system(),
+        })
+    }
+
     /// [`platform_supported`] for this service.
     fn runs_here(&self) -> bool {
         #[cfg(test)]
@@ -885,6 +909,112 @@ impl RunnerService {
             env.known_hosts_file = Some(PathBuf::from(known_hosts));
         }
         env
+    }
+
+    /// The saved runner a chat thread on `host` runs through: the one named by
+    /// `runner_id`, or, with none named, the one whose ssh alias is `host`.
+    /// `Ok(None)` when none is saved for that host.
+    ///
+    /// A thread keeps the id it started with, and that id ends with the runner:
+    /// one added again for the same host gets a new one. So an id that no runner
+    /// has is looked up by `host` as if none were named.
+    ///
+    /// Refused when the named runner is not `host`, so its keys and its Mac
+    /// sign-in never serve another machine, and when the runner is a container:
+    /// a thread runs through plain ssh, which would reach the machine around the
+    /// container instead. A registry that cannot be read is a refusal too,
+    /// never "no runner": the pinned host key it holds would be skipped.
+    fn runner_for_mavi(
+        &self,
+        runner_id: Option<&str>,
+        host: &str,
+    ) -> Result<Option<Runner>, RunnerRefusal> {
+        let file = self.load()?;
+        let named = runner_id.and_then(|id| Self::runner_in(&file, id.trim()).ok());
+        let runner = match named {
+            Some(runner) => {
+                if runner.alias != host {
+                    return Err(refuse(
+                        Code::UnknownRunner,
+                        "That saved runner is another host than the one picked.",
+                    ));
+                }
+                runner
+            }
+            None => {
+                let plain = |r: &&Runner| r.transport == RunnerTransport::Ssh;
+                let mut named = file.runners.iter().filter(|r| r.alias == host);
+                match named.clone().find(plain).or_else(|| named.next()) {
+                    Some(runner) => runner,
+                    None => return Ok(None),
+                }
+            }
+        };
+        if runner.transport != RunnerTransport::Ssh {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "That runner is a container. A thread there would run on the machine around \
+                 it instead, so it was not started. Pick a host reached over ssh.",
+            ));
+        }
+        Ok(Some(runner.clone()))
+    }
+
+    /// The [`SshEnv`] of a chat thread's host, with the shared connections and
+    /// the pinned `config_file` and `known_hosts_file` of its saved runner, and
+    /// that runner's id ([`Self::runner_for_mavi`]). The system's own when none
+    /// is saved for the host.
+    pub fn ssh_env_for_mavi(
+        &self,
+        runner_id: Option<&str>,
+        host: &str,
+    ) -> Result<(SshEnv, Option<String>), RunnerRefusal> {
+        Ok(match self.runner_for_mavi(runner_id, host)? {
+            Some(runner) => (self.env_for(&runner), Some(runner.id)),
+            None => (self.deps().ssh.clone(), None),
+        })
+    }
+
+    /// The Mac's Claude sign-in for a chat thread on `host`, `None` when that
+    /// host is not set to use it. Judged as a runner session's start is: the
+    /// person's approval for this host as it is now ([`Self::current_identity`],
+    /// [`Self::mac_signin_for_start`]), and a Claude Code there that can keep the
+    /// token from what the agent runs ([`super::launch::require_scrub`]).
+    pub fn mavi_mac_signin_token(
+        &self,
+        runner_id: Option<&str>,
+        host: &str,
+        requested_account: Option<&str>,
+    ) -> Result<Option<mac_signin::Token>, RunnerError> {
+        let asked = requested_account.is_some_and(|name| !name.trim().is_empty());
+        let Some(runner) = self.runner_for_mavi(runner_id, host)? else {
+            if asked {
+                return Err(refuse(
+                    Code::UnknownRunner,
+                    "The Mac's sign-in is used only on a saved runner. Add this host under Runners first.",
+                )
+                .into());
+            }
+            return Ok(None);
+        };
+        if let Err(refusal) = self.gate(false) {
+            // Runners are not served here, so none of them has an approval.
+            return if asked { Err(refusal) } else { Ok(None) };
+        }
+        let current = self.current_identity(&runner)?;
+        let Some((token, _)) =
+            self.mac_signin_for_start(&runner, "claude", requested_account, &current)?
+        else {
+            return Ok(None);
+        };
+        let tools = runner.tools.as_ref().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "This host was not checked yet, so the Mac's sign-in is not sent there. Run the runner check first.",
+            )
+        })?;
+        super::launch::require_scrub(tools)?;
+        Ok(Some(token))
     }
 
     /// How commands reach a container runner, `None` for a plain SSH runner
@@ -1129,12 +1259,19 @@ impl RunnerService {
             )?)
         } else {
             let env = self.env_for(runner);
-            Arc::new(RemotePtydClient::connect(
-                &env,
-                &runner.alias,
-                waylode_ptyd,
-                take_over,
-            )?)
+            let own = RemotePtydClient::connect(&env, &runner.alias, waylode_ptyd, take_over);
+            Arc::new(match own {
+                // The stream logs in by itself, which a host that asks a person
+                // turns down. Only a sign-in that is still open is worth a
+                // second try: any other would be one more failed login there.
+                Err(refusal)
+                    if refusal.code == Code::SshAuthFailed
+                        && ssh::is_shared(&env, &runner.alias) =>
+                {
+                    RemotePtydClient::connect_shared(&env, &runner.alias, waylode_ptyd, take_over)?
+                }
+                own => own?,
+            })
         };
         self.shared
             .ptyd_clients
@@ -1594,6 +1731,7 @@ impl RunnerService {
             origin: runner.origin,
             added_at: iso(runner.added_at),
             target: runner.target.clone(),
+            container: runner.transport != RunnerTransport::Ssh,
             last_probe: runner.last_probe.clone(),
             last_used_at: runner.last_used_at.map(iso),
             sessions: runner
@@ -2611,21 +2749,42 @@ impl RunnerService {
             }
         }
 
-        let evaluated = match attempt {
-            Ok(eval) => eval,
+        // A host that always asks a person (a password, a code, a browser) turns
+        // every check down until someone has signed in, which needs the runner
+        // to exist. So that one refusal can be kept, unchecked, if the person
+        // says so; every other ends the add.
+        let mut refused = None;
+        let (probe, tools) = match attempt {
+            Ok(evaluated) => (Some(evaluated.probe), evaluated.tools),
             Err(err) => {
-                cleanup_pinned(&pinned_path);
-                return Err(Self::with_agent_note(&env, &config.stdout, err).into());
+                let err = Self::with_agent_note(&env, &config.stdout, err);
+                if err.code != Code::SshAuthFailed {
+                    cleanup_pinned(&pinned_path);
+                    return Err(err.into());
+                }
+                if pinned_path.is_none() {
+                    key_note = "No host key is pinned for this runner. Approving the host needs \
+                                one: add the runner with its host key pasted for that.\n\n"
+                        .to_string();
+                }
+                refused = Some(err);
+                (None, None)
             }
         };
 
-        let verdict = if evaluated.probe.ready {
+        let verdict = if let Some(err) = &refused {
+            format!(
+                "Waylode couldn't check this host: it turned the login down.\n{}\n\nIf it always \
+                 asks for a password, a code or a browser sign-in, add it and use Sign in on its \
+                 row, then probe it. No session starts on it until it passes.",
+                plain(&err.message, 600)
+            )
+        } else if probe.as_ref().is_some_and(|probe| probe.ready) {
             "The runner passed every required check.".to_string()
         } else {
-            let problems: Vec<String> = evaluated
-                .probe
-                .checks
+            let problems: Vec<String> = probe
                 .iter()
+                .flat_map(|probe| &probe.checks)
                 .filter(|c| c.required && c.status != super::types::CheckStatus::Pass)
                 .map(|c| {
                     let state = match c.status {
@@ -2651,11 +2810,18 @@ impl RunnerService {
             alias = plain(alias, 64),
             target = target,
         );
-        if !(self.deps().confirm)("Add a remote runner?", &message) {
+        let question = if refused.is_some() {
+            "Add it without a check?"
+        } else {
+            "Add a remote runner?"
+        };
+        if !(self.deps().confirm)(question, &message) {
             cleanup_pinned(&pinned_path);
-            return Err(
-                refuse(Code::Declined, "You declined, so the runner was not added.").into(),
-            );
+            return Err(refused
+                .unwrap_or_else(|| {
+                    refuse(Code::Declined, "You declined, so the runner was not added.")
+                })
+                .into());
         }
 
         let now = self.now_ms();
@@ -2677,8 +2843,8 @@ impl RunnerService {
             ssh: ssh_ref,
             target,
             provisioner: None,
-            last_probe: Some(evaluated.probe),
-            tools: evaluated.tools,
+            last_probe: probe,
+            tools,
             last_used_at: None,
             sessions: Vec::new(),
             unsupported: Vec::new(),
@@ -3064,6 +3230,90 @@ impl RunnerService {
                 })
             }
         }
+    }
+
+    /// Opens a terminal tab in `repo_path` where ssh asks the person whatever the
+    /// host wants to know (a password, a code, a browser sign-in), and leaves the
+    /// connection open for the calls Waylode makes afterwards. Only on the
+    /// person's click: nothing else opens one. Refused when connections can't be
+    /// shared, because the sign-in would then help nothing but itself.
+    pub fn interactive_signin(
+        &self,
+        runner_id: &str,
+        repo_path: &str,
+        spawner: &dyn TabSpawner,
+    ) -> Result<TerminalSpawned, RunnerError> {
+        self.gate(false)?;
+        let repo = validate_repo(repo_path)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        if !matches!(runner.transport, RunnerTransport::Ssh) {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "Only a plain SSH runner has a sign-in to do; this one is a container.",
+            )
+            .into());
+        }
+        let env = self.env_for(&runner);
+        if env.control_dir.is_none() {
+            let why = self
+                .deps()
+                .multiplexing_note
+                .as_deref()
+                .unwrap_or("connection sharing is off");
+            return Err(refuse(
+                Code::RunnerNotReady,
+                format!(
+                    "Waylode can't keep a sign-in open here ({why}), so no tab was opened. Set \
+                     up a login that asks for nothing, such as a key in your SSH agent."
+                ),
+            )
+            .into());
+        }
+        self.person_asked(&runner);
+        // Which host this is, for the session's record. The sign-in itself does
+        // not depend on it, so one that can't be read is left out.
+        let (resolved_target_hash, host_key_set) = self
+            .current_identity(&runner)
+            .map(|current| (current.resolved_target_hash, current.host_key_set))
+            .unwrap_or_default();
+        let mut args: Vec<String> = Vec::new();
+        for name in ssh::scrubbed_env_names() {
+            args.push("-u".into());
+            args.push(name);
+        }
+        args.push(env.ssh.to_string_lossy().into_owned());
+        args.extend(ssh::signin_argv(&env, &runner.alias)?);
+        let tab = TabSpec {
+            repo_path: repo.to_string_lossy().into_owned(),
+            program: "/usr/bin/env".into(),
+            args,
+            launcher: "shell".into(),
+            mode: None,
+            runner: runner.alias.clone(),
+            placement: Placement::Ssh {
+                runner_id: runner.id.clone(),
+                host_alias: runner.alias.clone(),
+                resolved_target_hash,
+                host_key_set,
+                // It runs `true` in the login folder: no work, no session.
+                remote_dir: String::new(),
+                workspace: Workspace::Snapshot,
+                tmux_session: String::new(),
+                runner_session_id: None,
+            },
+            transport: TabTransport::SshPty,
+        };
+        Ok(spawner.spawn(&tab)?)
+    }
+
+    /// Closes the connection a sign-in to this runner's host left open, so the
+    /// next call has to log in again. `false` when none was open.
+    pub fn end_signin(&self, runner_id: &str) -> Result<bool, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?;
+        Ok(ssh::end_shared(&self.env_for(runner), &runner.alias)?)
     }
 
     /// What the host is right now: the digest of where `ssh -G` says its alias

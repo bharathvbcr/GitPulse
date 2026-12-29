@@ -677,6 +677,8 @@ export interface HostLoadLeases {
   wait_max_s: number;
   wait_hard_s: number;
   incremental_off: boolean;
+  /** Keeps the lease folder first through shell startup and links every program the wrapper knows. Off by default. */
+  shell_shim?: boolean;
 }
 
 /** `tool_config::HostLoadIdle`: when a session counts as idle and when Health offers Park. Stored as `host_load_idle`. */
@@ -718,6 +720,7 @@ export const DEFAULT_LEASES: HostLoadLeases = {
   wait_max_s: 1800,
   wait_hard_s: 14400,
   incremental_off: true,
+  shell_shim: false,
 };
 
 /** Mirrors `HostLoadIdle::default` in Rust. */

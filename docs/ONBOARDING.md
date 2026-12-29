@@ -31,7 +31,7 @@ anytime with **Later**, the close button, or `Escape`.
 | --- | --- | --- |
 | 1 | **Welcome** | Introduces the local-first workspace model ("Your work, in one place") and how optional steps work. |
 | 2 | **Repository & Trust** | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
-| 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
+| 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Manvi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
 | 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
@@ -79,7 +79,9 @@ diagnostics:
 - **Developer ID vs. ad-hoc signing TCC behavior:**
   - **Team / Developer ID signed builds** preserve a stable team + bundle identifier across updates
     and rebuilds, so macOS TCC permissions and LaunchAgent pins stay valid.
-    Release builds from 0.2.0-beta.2 on are Developer ID signed and notarized by Apple.
+    From 0.2.0-beta.2 on, the release app, DMG and `.pkg` are Developer ID signed and notarized
+    by Apple. The macOS programs in the `waylode-cli-*` and `waylode-suite-*` archives are not
+    Developer ID signed.
   - **Ad-hoc signed builds** (0.2.0-beta.1, and local builds without a certificate) are sealed
     per build hash. macOS treats a replaced ad-hoc build as a new binary for TCC grants (such as
     Automation, Full Disk Access, or LaunchAgent pins). Gatekeeper also blocks a downloaded beta.1

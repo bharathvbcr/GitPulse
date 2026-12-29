@@ -314,8 +314,11 @@ pub async fn cmd_tuning_apply_cancel(repo_path: String) -> Result<bool, IpcError
 }
 
 #[tauri::command]
-pub async fn cmd_cache_inventory() -> Result<crate::storage::hygiene::CacheInventory, IpcError> {
-    off_thread(crate::storage::hygiene::cache_inventory).await
+pub async fn cmd_cache_inventory(
+    repo_path: Option<String>,
+) -> Result<crate::storage::hygiene::CacheInventory, IpcError> {
+    off_thread(move || crate::storage::hygiene::cache_inventory_for_person(repo_path.as_deref()))
+        .await
 }
 
 #[tauri::command]

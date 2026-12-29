@@ -566,8 +566,9 @@ run's recorded effective configuration:
 Repository settings files (`.claude/settings.json` and the `.local` variant) are
 not loaded for a managed Claude run — only the operator's user settings are. A
 checkout cannot widen the permissions of the run inspecting it, or empty the
-approval surface the managed lane exists to provide. `CLAUDE.md` and other
-project context are unaffected; only settings files are scoped.
+approval surface the managed lane exists to provide. The project's
+`CLAUDE.md`, rules, skills and MCP servers are not loaded either; Manvi asks the
+agent to read the repository's `AGENTS.md` and `CLAUDE.md` itself.
 
 > [!NOTE]
 > Managed runs are verified on macOS only. Neither adapter uses a Unix-specific

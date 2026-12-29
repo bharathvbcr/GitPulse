@@ -21,7 +21,14 @@ export interface ViewedSyncIo {
   read: () => Promise<PullRequestViewedFiles>;
   write: (pullRequestId: string, path: string, viewed: boolean) => Promise<unknown>;
   /** The marks kept on this computer. */
-  local: { paths: () => ReadonlySet<string>; set: (path: string, viewed: boolean) => void };
+  local: {
+    paths: () => ReadonlySet<string>;
+    set: (path: string, viewed: boolean, id?: string) => void;
+    /** Paths whose locally persisted content hash no longer matches the current revision. */
+    stale?: () => ReadonlySet<string>;
+    /** Reconciles stored content hashes against the current file SHAs. */
+    reconcile?: (ids: ReadonlyMap<string, string>) => void;
+  };
   onChange: (files: ViewedFiles) => void;
 }
 
@@ -37,6 +44,8 @@ export function createViewedSync(io: ViewedSyncIo) {
   let remote: { id: string; states: Map<string, string> } | null = null;
   /** What the person asked for and GitHub has not confirmed. */
   const wanted = new Map<string, boolean>();
+  /** Latest known blob SHA per file path so local fallback marks persist their content hash. */
+  const knownShas = new Map<string, string>();
   const writing = new Set<string>();
   let error: ViewedFiles["error"] = null;
   let loading = false;
@@ -49,7 +58,7 @@ export function createViewedSync(io: ViewedSyncIo) {
     if (disposed) return;
     const local = io.local.paths();
     const viewed = new Set(local);
-    const changed = new Set<string>();
+    const changed = new Set<string>(io.local.stale?.() ?? []);
     for (const [path, state] of remote?.states ?? []) {
       if (state === "VIEWED") viewed.add(path);
       if (state === "DISMISSED") changed.add(path);
@@ -84,7 +93,7 @@ export function createViewedSync(io: ViewedSyncIo) {
       if (io.local.paths().has(path)) io.local.set(path, false);
     } catch (cause) {
       error = { action: "write", cause };
-      if (wanted.get(path)) io.local.set(path, true);
+      if (wanted.get(path)) io.local.set(path, true, knownShas.get(path) ?? "");
     } finally {
       wanted.delete(path);
       writing.delete(path);
@@ -116,7 +125,7 @@ export function createViewedSync(io: ViewedSyncIo) {
         // Pressed while the first read was on its way. A refresh that fails
         // keeps the marks read before it, and what is being written to them.
         if (!remote) {
-          for (const [path, want] of wanted) io.local.set(path, want);
+          for (const [path, want] of wanted) io.local.set(path, want, knownShas.get(path) ?? "");
           wanted.clear();
         }
       }
@@ -124,14 +133,26 @@ export function createViewedSync(io: ViewedSyncIo) {
       emit();
       void sendWaiting();
     },
-    toggle(path: string, viewed: boolean): void {
+    toggle(path: string, viewed: boolean, blobSha?: string): void {
+      const sha = blobSha ?? knownShas.get(path) ?? "";
+      if (sha) knownShas.set(path, sha);
       error = error?.action === "write" ? null : error;
       if (remote || loading) {
         wanted.set(path, viewed);
         emit();
         void send(path);
       } else {
-        io.local.set(path, viewed);
+        io.local.set(path, viewed, sha);
+        emit();
+      }
+    },
+    /** Reconciles persisted local viewed marks against current file blob SHAs. */
+    reconcile(shas: ReadonlyMap<string, string>): void {
+      for (const [path, sha] of shas) {
+        if (sha) knownShas.set(path, sha);
+      }
+      if (shas.size > 0) {
+        io.local.reconcile?.(shas);
         emit();
       }
     },
@@ -147,7 +168,9 @@ export function createViewedSync(io: ViewedSyncIo) {
     dispose(): void {
       disposed = true;
       reads += 1;
-      if (!remote) for (const [path, want] of wanted) io.local.set(path, want);
+      if (!remote) {
+        for (const [path, want] of wanted) io.local.set(path, want, knownShas.get(path) ?? "");
+      }
     },
   };
 }

@@ -9,6 +9,9 @@ use super::gate_tests::{head_of, record, store_record};
 use super::tests::{filed, live, person_edits, profile};
 use super::{complete_task, resolve};
 use crate::ipc_error::CommandError;
+use crate::workbench::auto_verify::{
+    Permit, StartedBy, NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNPINNED_LOCAL,
+};
 use crate::workbench::verification_driver::{
     base_from_parent_read, decide, judge_candidate_with, run_at, run_now, status, status_batch,
     target_of, verdict_covers, verification_base, Backend, Driver, Facts, Report, Step, Target,
@@ -35,6 +38,14 @@ struct Fake {
     base_is_head: Cell<bool>,
     /// Its own memo, so what one test reads is not another's to evict.
     memo: Memo,
+    permit: Cell<Permit>,
+    /// How often the permit was asked for.
+    asked: Cell<usize>,
+    /// When set, `start` refuses with this code and `refusal`, as the gate does
+    /// when the answer changes after the permit was read.
+    refuses: Cell<Option<&'static str>>,
+    refusal: Cell<&'static str>,
+    waiting: RefCell<std::collections::BTreeMap<String, &'static str>>,
 }
 
 impl Fake {
@@ -49,12 +60,27 @@ impl Fake {
             base_error: RefCell::new(None),
             base_is_head: Cell::new(false),
             memo: Memo::new(),
+            permit: Cell::new(Permit::Send),
+            asked: Cell::new(0),
+            refuses: Cell::new(None),
+            refusal: Cell::new("not sent"),
+            waiting: RefCell::default(),
         }
     }
 }
 
 impl Backend for Fake {
-    fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
+    fn permit(&self) -> Permit {
+        self.asked.set(self.asked.get() + 1);
+        self.permit.get()
+    }
+    fn waiting(&self, id: &str) -> Option<&'static str> {
+        self.waiting.borrow().get(id).copied()
+    }
+    fn start(&self, params: Value, _by: StartedBy) -> Result<Value, WorkbenchError> {
+        if let Some(code) = self.refuses.get() {
+            return Err(WorkbenchError::new(code, self.refusal.get()));
+        }
         if self.sidecar_down.get() {
             return Err(WorkbenchError::new(
                 "worker_error",
@@ -100,6 +126,14 @@ fn setup() -> (tempfile::TempDir, Store, tempfile::TempDir, String) {
     );
     let id = filed(&store, &repo, "gp-drv", "Ship the exporter");
     (dir, store, repo, id)
+}
+
+/// A commit on the default branch is checked against its parent, so it needs one.
+fn second_commit(repo: &tempfile::TempDir) {
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "second"],
+    );
 }
 
 /// The agent claims done and is held in review.
@@ -314,6 +348,58 @@ fn a_verification_that_never_settles_is_recorded_as_could_not_run() {
         status(&store, &fake, &id).unwrap()["state"],
         "could_not_run"
     );
+}
+
+/// A card whose agent keeps claiming done gets as many automatic checks as the
+/// person allows, and a person's own Verify is not one of them.
+#[test]
+fn a_card_past_its_automatic_checks_waits_for_the_person_only_while_checks_are_limited() {
+    for (settings, started) in [
+        (r#"{"version":1}"#, 4),
+        (
+            r#"{"version":1,"agent_starts":{"limits":true,"checks_per_card":3}}"#,
+            3,
+        ),
+    ] {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("tools.json");
+        std::fs::write(&file, settings).unwrap();
+        let _env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &file)
+            .invalidating(crate::tool_config::invalidate_cache);
+        crate::tool_config::invalidate_cache();
+        let (_d, store, repo, id) = setup();
+        let fake = Fake::new();
+        let mut driver = Driver::default();
+        let mut last = Report::default();
+        for round in 0..4 {
+            commit(repo.path(), &format!("attempt {round}"));
+            claim(&store, &repo, &id);
+            last = driver.sweep(&store, &fake);
+            // The agent takes the card back before it claims it again.
+            person_edits(&store, &id, |i| {
+                i.insert("status".into(), json!("in_progress"));
+            });
+            driver.sweep(&store, &fake);
+        }
+        assert_eq!(fake.starts.borrow().len(), started, "{settings}");
+        if started == 4 {
+            assert_eq!(last.started, 1, "{settings}");
+            continue;
+        }
+        assert_eq!((last.started, last.could_not_run), (0, 1));
+        let history = logs(&store, &id);
+        assert!(
+            history.contains("3 automatic checks have run on this card"),
+            "{history}"
+        );
+        assert_eq!(
+            status(&store, &fake, &id).unwrap()["state"],
+            "could_not_run"
+        );
+        run_now(&store, &fake, &id, None, StartedBy::Person).expect("the person may always check");
+        assert_eq!(fake.starts.borrow().len(), started + 1);
+    }
 }
 
 #[test]
@@ -932,7 +1018,7 @@ fn a_manual_verify_after_the_claimed_worktree_was_torn_down_judges_the_repositor
     let fake = Fake::new();
     let canon = |p: &str| std::fs::canonicalize(p).unwrap();
     // While the worktree exists it is the one judged.
-    run_now(&store, &fake, &id, None).unwrap();
+    run_now(&store, &fake, &id, None, StartedBy::Person).unwrap();
     assert_eq!(
         canon(fake.starts.borrow()[0]["worktree"].as_str().unwrap()),
         canon(linked_str)
@@ -940,7 +1026,8 @@ fn a_manual_verify_after_the_claimed_worktree_was_torn_down_judges_the_repositor
     // Merge-and-teardown removes it; the re-verify must follow the work to the checkout.
     crate::test_support::git_in(repo.path(), &["worktree", "remove", "--force", linked_str]);
     assert!(!linked.exists());
-    run_now(&store, &fake, &id, None).expect("the re-verify falls back to the repository checkout");
+    run_now(&store, &fake, &id, None, StartedBy::Person)
+        .expect("the re-verify falls back to the repository checkout");
     let sent = fake.starts.borrow();
     assert_eq!(
         canon(sent[1]["worktree"].as_str().unwrap()),
@@ -978,8 +1065,8 @@ fn a_manual_verify_of_a_claim_whose_worktree_was_removed_unmerged_is_refused() {
     // Abandoned: the worktree is deleted and its commit never reached the checkout.
     crate::test_support::git_in(repo.path(), &["worktree", "remove", "--force", &linked]);
     let fake = Fake::new();
-    let error =
-        run_now(&store, &fake, &id, None).expect_err("the checkout does not hold the claimed work");
+    let error = run_now(&store, &fake, &id, None, StartedBy::Person)
+        .expect_err("the checkout does not hold the claimed work");
     assert_eq!(error.code, "repository_unavailable", "{}", error.message);
     assert!(error.message.contains("not merged"), "{}", error.message);
     assert!(
@@ -999,7 +1086,8 @@ fn a_manual_verify_of_a_claim_merged_and_torn_down_judges_the_checkout_that_hold
     );
     crate::test_support::git_in(repo.path(), &["worktree", "remove", "--force", &linked]);
     let fake = Fake::new();
-    run_now(&store, &fake, &id, None).expect("the merged work is judged where it landed");
+    run_now(&store, &fake, &id, None, StartedBy::Person)
+        .expect("the merged work is judged where it landed");
     let sent = fake.starts.borrow();
     assert_eq!(
         std::fs::canonicalize(sent[0]["worktree"].as_str().unwrap()).unwrap(),
@@ -1020,7 +1108,7 @@ fn a_manual_verify_of_a_squash_merged_claim_is_refused_rather_than_guessed() {
     );
     crate::test_support::git_in(repo.path(), &["worktree", "remove", "--force", &linked]);
     let fake = Fake::new();
-    assert!(run_now(&store, &fake, &id, None).is_err());
+    assert!(run_now(&store, &fake, &id, None, StartedBy::Person).is_err());
     assert!(fake.starts.borrow().is_empty());
 }
 
@@ -1063,7 +1151,8 @@ fn a_named_base_is_diffed_against_in_the_merged_checkout() {
     );
     // The leftover worktree still exists: the named base still means the checkout.
     let fake = Fake::new();
-    run_now(&store, &fake, &id, Some(&before)).expect("a pre-merge tip is a valid base");
+    run_now(&store, &fake, &id, Some(&before), StartedBy::Person)
+        .expect("a pre-merge tip is a valid base");
     let sent = fake.starts.borrow();
     let canon = |p: &str| std::fs::canonicalize(p).unwrap();
     assert_eq!(sent[0]["base"], before.as_str());
@@ -1095,7 +1184,7 @@ fn a_named_base_that_judges_nothing_or_is_not_a_commit_is_refused_without_starti
         ("not-a-commit", "invalid_input"),
         ("abcdef0", "repository_unavailable"),
     ] {
-        let error = run_now(&store, &fake, &id, Some(named)).expect_err(named);
+        let error = run_now(&store, &fake, &id, Some(named), StartedBy::Person).expect_err(named);
         assert_eq!(error.code, code, "{named}: {}", error.message);
     }
     assert!(
@@ -1151,8 +1240,9 @@ fn two_members_merged_in_turn_are_each_judged_over_their_own_pre_merge_tip() {
     let tip = head_of(&repo);
     assert_ne!(before_a, before_b);
     let fake = Fake::new();
-    run_now(&store, &fake, &id_a, Some(&before_a)).expect("A over A's merge and B's");
-    run_now(&store, &fake, &id_b, Some(&before_b)).expect("B over B's merge");
+    run_now(&store, &fake, &id_a, Some(&before_a), StartedBy::Person)
+        .expect("A over A's merge and B's");
+    run_now(&store, &fake, &id_b, Some(&before_b), StartedBy::Person).expect("B over B's merge");
     let sent = fake.starts.borrow();
     assert_eq!(sent[0]["base"], before_a.as_str());
     assert_eq!(sent[0]["head"], tip.as_str());
@@ -1173,7 +1263,8 @@ fn a_short_uppercase_or_padded_base_resolves_to_the_full_commit_id() {
         format!("  {first}\n"),
     ];
     for form in &forms {
-        run_now(&store, &fake, &id, Some(form)).unwrap_or_else(|e| panic!("{form:?}: {e:?}"));
+        run_now(&store, &fake, &id, Some(form), StartedBy::Person)
+            .unwrap_or_else(|e| panic!("{form:?}: {e:?}"));
     }
     for sent in fake.starts.borrow().iter() {
         assert_eq!(
@@ -1194,7 +1285,7 @@ fn a_64_hex_base_in_a_sha1_repository_and_other_malformed_bases_start_nothing() 
     let too_short = "abcdef".to_owned();
     let empty = String::new();
     for named in [&sha256, &too_long, &too_short, &empty] {
-        let error = run_now(&store, &fake, &id, Some(named)).expect_err(named);
+        let error = run_now(&store, &fake, &id, Some(named), StartedBy::Person).expect_err(named);
         assert!(
             error.code == "invalid_input" || error.code == "repository_unavailable",
             "{named}: {error:?}"
@@ -1222,11 +1313,13 @@ fn a_target_force_moved_after_the_merge_refuses_the_recorded_base() {
     // Force-moved onto an unrelated line: the recorded base is no ancestor of the head.
     crate::test_support::git_in(repo.path(), &["reset", "-q", "--hard", &side]);
     let fake = Fake::new();
-    let e = run_now(&store, &fake, &id, Some(&merged)).expect_err("merged is not below side");
+    let e = run_now(&store, &fake, &id, Some(&merged), StartedBy::Person)
+        .expect_err("merged is not below side");
     assert_eq!(e.code, "invalid_input", "{e:?}");
     // Force-moved back to the pre-merge tip: an empty range.
     crate::test_support::git_in(repo.path(), &["reset", "-q", "--hard", &before]);
-    let e = run_now(&store, &fake, &id, Some(&before)).expect_err("base == head");
+    let e =
+        run_now(&store, &fake, &id, Some(&before), StartedBy::Person).expect_err("base == head");
     assert_eq!(e.code, "invalid_input", "{e:?}");
     assert!(fake.starts.borrow().is_empty());
 }
@@ -1244,7 +1337,7 @@ fn a_hex_base_that_is_also_a_branch_name_is_not_read_as_the_branch() {
     // A branch named like the abbreviated id of `before`, pointing at the root commit.
     crate::test_support::git_in(repo.path(), &["branch", &before[..12], &root]);
     let fake = Fake::new();
-    let _ = run_now(&store, &fake, &id, Some(&before[..12]));
+    let _ = run_now(&store, &fake, &id, Some(&before[..12]), StartedBy::Person);
     let sent = fake.starts.borrow();
     assert!(
         sent.is_empty() || sent[0]["base"] == before.as_str(),
@@ -1902,8 +1995,14 @@ struct Manvi<'a> {
 }
 
 impl Backend for Manvi<'_> {
-    fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
-        let response = self.fake.start(params.clone())?;
+    fn permit(&self) -> Permit {
+        self.fake.permit()
+    }
+    fn waiting(&self, id: &str) -> Option<&'static str> {
+        self.fake.waiting(id)
+    }
+    fn start(&self, params: Value, by: StartedBy) -> Result<Value, WorkbenchError> {
+        let response = self.fake.start(params.clone(), by)?;
         store_record(
             self.store,
             params["item_id"].as_str().unwrap(),
@@ -2263,8 +2362,14 @@ struct Spelled {
 }
 
 impl Backend for Spelled {
-    fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
-        self.fake.start(params)
+    fn permit(&self) -> Permit {
+        self.fake.permit()
+    }
+    fn waiting(&self, id: &str) -> Option<&'static str> {
+        self.fake.waiting(id)
+    }
+    fn start(&self, params: Value, by: StartedBy) -> Result<Value, WorkbenchError> {
+        self.fake.start(params, by)
     }
     fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
         self.fake.head_of(worktree)
@@ -2311,4 +2416,175 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
         }
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
+}
+
+#[test]
+fn a_check_that_may_not_be_sent_waits_and_writes_nothing() {
+    for (permit, why) in [
+        (Permit::Off, "off"),
+        (Permit::Ask, "ask"),
+        (Permit::Unreadable, "unreadable"),
+    ] {
+        let (_dir, store, repo, id) = setup();
+        claim(&store, &repo, &id);
+        let fake = Fake::new();
+        fake.permit.set(permit);
+        let logs = || {
+            crate::workbench::intake::get_item(&store, &id)
+                .unwrap()
+                .unwrap()["logs"]
+                .clone()
+        };
+        let before = logs();
+
+        let mut driver = Driver::default();
+        assert_eq!(driver.sweep(&store, &fake), Report::default(), "{why}");
+        // A worktree that is gone is no "could not run" for a check never sent.
+        *fake.head_error.borrow_mut() = Some("fatal: not a git repository".into());
+        assert_eq!(driver.sweep(&store, &fake), Report::default(), "{why}");
+        *fake.head_error.borrow_mut() = None;
+
+        assert!(fake.starts.borrow().is_empty(), "{why}");
+        assert_eq!(logs(), before, "{why}");
+        assert_eq!(status_of(&store, &id), "review");
+        assert_eq!(driver.waiting.get(&id).copied(), Some(why));
+        fake.waiting.borrow_mut().clone_from(&driver.waiting);
+        let shown = status_batch(&store, &fake, std::slice::from_ref(&id)).unwrap();
+        assert_eq!(
+            shown["items"][id.as_str()]["waiting"],
+            why,
+            "a card with no record"
+        );
+        assert_eq!(shown["items"][id.as_str()]["state"], "none");
+
+        // The answer arrives.
+        fake.permit.set(Permit::Send);
+        assert_eq!(driver.sweep(&store, &fake).started, 1, "{why}");
+        assert!(driver.waiting.is_empty());
+    }
+}
+
+#[test]
+fn an_answer_taken_back_between_the_permit_and_the_start_writes_nothing() {
+    let (_dir, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    fake.refuses.set(Some(NOT_SENT));
+    let mut driver = Driver::default();
+    assert_eq!(driver.sweep(&store, &fake), Report::default());
+    fake.refuses.set(None);
+    assert_eq!(driver.sweep(&store, &fake).started, 1, "nothing held it");
+}
+
+#[test]
+fn the_permit_is_asked_once_a_sweep_and_only_when_a_card_needs_it() {
+    let (_dir, store, repo, id) = setup();
+    let fake = Fake::new();
+    fake.permit.set(Permit::Off);
+    let mut driver = Driver::default();
+    driver.sweep(&store, &fake);
+    assert_eq!(fake.asked.get(), 0, "no card is waiting");
+    claim(&store, &repo, &id);
+    for extra in ["gp-two", "gp-three"] {
+        let other = filed(&store, &repo, extra, "Another");
+        claim(&store, &repo, &other);
+    }
+    driver.sweep(&store, &fake);
+    assert_eq!(fake.asked.get(), 1);
+}
+
+#[test]
+fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
+    let (_d, store, repo, id) = setup();
+    second_commit(&repo);
+    let head = head_of(&repo);
+    let fake = Fake::new();
+    fake.refuses.set(Some(NOT_SENT));
+    fake.permit.set(Permit::Off);
+    let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
+    assert_eq!(result, Err("not sent".to_string()));
+    assert_eq!(sleeps, 0);
+    let written = Memo::new().latest(&store, &id).unwrap();
+    assert!(written.is_none(), "{written:?}");
+}
+
+#[test]
+fn a_candidate_check_refused_for_now_is_asked_again_while_it_may_be_sent() {
+    for code in [NOT_SENT, OTHER_MODEL, "model_pending"] {
+        let (_d, store, repo, id) = setup();
+        second_commit(&repo);
+        let head = head_of(&repo);
+        let fake = Fake::new();
+        fake.refuses.set(Some(code));
+        let mut sleeps = 0;
+        let result = judge_candidate_with(&store, &fake, &id, repo.path(), &head, &mut |wait| {
+            sleeps += 1;
+            fake.refuses.set((sleeps < 3).then_some(code));
+            fake.clock.set(fake.clock.get() + wait);
+        });
+        assert!(result.unwrap_err().contains("did not finish"), "{code}");
+        assert_eq!(fake.starts.borrow().len(), 1, "{code}");
+    }
+}
+
+#[test]
+fn a_card_that_was_waiting_does_not_become_could_not_run() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    let mut driver = Driver::default();
+    fake.permit.set(Permit::Off);
+    driver.sweep(&store, &fake);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("off"));
+    fake.permit.set(Permit::Send);
+    *fake.head_error.borrow_mut() = Some("fatal: not a git repository".into());
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(report.could_not_run, 0);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("off"));
+    assert!(Memo::new().latest(&store, &id).unwrap().is_none());
+}
+
+#[test]
+fn a_check_held_for_another_model_leaves_the_card_waiting() {
+    for code in [OTHER_MODEL, "model_pending"] {
+        let (_d, store, repo, id) = setup();
+        claim(&store, &repo, &id);
+        let fake = Fake::new();
+        fake.refuses.set(Some(code));
+        let mut driver = Driver::default();
+        let report = driver.sweep(&store, &fake);
+        assert_eq!((report.started, report.could_not_run), (0, 0), "{code}");
+        assert_eq!(
+            driver.waiting.get(&id).copied(),
+            Some("other_model"),
+            "{code}"
+        );
+        assert!(Memo::new().latest(&store, &id).unwrap().is_none(), "{code}");
+    }
+}
+
+#[test]
+fn a_candidate_check_is_not_waited_out_when_waiting_cannot_change_it() {
+    for why in [NOT_INSTALLED, OUTDATED, UNPINNED_LOCAL] {
+        let (_d, store, repo, id) = setup();
+        second_commit(&repo);
+        let head = head_of(&repo);
+        let fake = Fake::new();
+        fake.refuses.set(Some(NOT_SENT));
+        fake.refusal.set(why);
+        let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
+        assert_eq!((result, sleeps), (Err(why.to_string()), 0));
+    }
+}
+
+#[test]
+fn a_card_on_a_local_choice_that_cannot_be_held_to_says_so() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    fake.refuses.set(Some(NOT_SENT));
+    fake.refusal.set(UNPINNED_LOCAL);
+    let mut driver = Driver::default();
+    driver.sweep(&store, &fake);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("local"));
 }

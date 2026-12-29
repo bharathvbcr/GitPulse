@@ -306,6 +306,9 @@ function renderInstall() {
   const path = state.install_path;
   $("install").hidden = !path;
   if (!path) return;
+  // Any Windows user can make the folder first, which this command allows for.
+  $("needs-wl").hidden = !state.windows;
+  if (state.windows) return void ($("commands").textContent = `& "<full path to wl.exe>" policy install ${fileName}`);
   const group = state.macos ? "wheel" : "root";
   const folder = path.slice(0, path.lastIndexOf("/"));
   const parent = folder.slice(0, folder.lastIndexOf("/"));

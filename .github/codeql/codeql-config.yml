@@ -1,7 +1,18 @@
-# Attach this file to CodeQL default setup (github-codeql-config-file property
-# or the CodeQL configuration UI). These trees are local Tauri/GTK consumer
-# ports: bindgen offsetof tests dereference null to measure field offsets, and
-# WRY cookie builders copy Secure from the webview rather than minting cookies.
-name: GitPulse CodeQL
+# Read by the Rust job of .github/workflows/codeql.yml, and by nothing else.
+#
+# That job already drops inline `#[cfg(test)]` items. These paths are the test
+# code it cannot drop: Cargo's integration tests are crates of their own with no
+# `cfg(test)` on them, and a file declared by `#[cfg(test)] mod name;` is still
+# extracted, only without its macros expanded.
+#
+# Never list shipped code here. scripts/codeql-workflow-contract.test.ts fails if
+# a pattern matches a Rust file that a build without `cfg(test)` would compile.
+name: Waylode CodeQL (Rust)
 paths-ignore:
-  - src-tauri/framework/**
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests.rs"
+  - "**/*_test.rs"
+  - src-tauri/src/test_support.rs
+  - src-tauri/src/test_support/**

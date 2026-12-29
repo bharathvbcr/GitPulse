@@ -29,6 +29,7 @@ let splitDisk = { text: "alpha\n", base: "6:s000" };
 const splitSaves = [];
 // While set, the split file is in neither the checkout nor the index, as after `git rm`.
 let splitGone = false;
+const plain = { root: "/plain/notes", text: "buy milk\n", base: "p0", asked: 0, answer: false, refuse: null, saves: [] };
 // Files written by a save that asks for a file that is not there.
 const created = new Map();
 // A note with a link to that file, for a pane that shows notes.
@@ -73,6 +74,15 @@ mockIPC((cmd, args) => {
     case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
     case "cmd_docs_backlinks": return [];
     case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
+    // A folder with no Git repository, opened with no repository open.
+    case "cmd_list_folder_files": return { folderPath: plain.root, files: ["n.md", "todo.txt"], truncated: false };
+    case "cmd_get_folder_file_blob": return { path: args.filePath, is_binary: false, is_image: false, mime: "text/plain", text: plain.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: args.withDigest ? plain.base : null };
+    case "cmd_allow_folder_edits": plain.asked += 1; if (plain.answer instanceof Error) throw plain.answer.message; return plain.answer;
+    case "cmd_write_folder_file":
+      plain.saves.push(args);
+      if (plain.refuse) throw { code: "refused", message: plain.refuse };
+      plain.text = args.content; plain.base = `p${plain.saves.length}`;
+      return { disk_base: plain.base };
     case "cmd_get_file_blob": if (args.filePath === splitFile && splitGone) throw new Error("path is not in this branch"); if (created.has(args.filePath)) return { ...splitBlob(), path: args.filePath, text: created.get(args.filePath), disk_base: "9:new" }; if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (args.commitId) return { ...blob(), text: "one\nas it was\n", disk_base: null }; if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
       if (args.expectedBase === "absent") {
@@ -1397,6 +1407,50 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await unmount(modal); modalHost.remove();
     splitGone = false; statuses = [status(file, "M")]; await repoStore.refresh(root);
     repoStore.selectFilePath(file); await tick(); await wait(200);
+  }
+
+  // --- a plain folder, with no repository open ----------------------------------
+  {
+    await unmount(app);
+    while (get(repoStore).currentPath) await repoStore.closeActiveTab();
+    const { openFolderInCode } = await import("../src/lib/files/openInCode");
+    const { explorerBrowseFolder } = await import("../src/lib/files/explorerFolder");
+    const Code = (await import("../src/lib/components/CodeView.svelte")).default;
+    // As a drop or "Open folder…" does it: the page mounts because the folder is open.
+    await openFolderInCode(plain.root, "todo.txt");
+    app = mount(Code, { target: host, props: { loadMap: () => Promise.reject(new Error("no map here")) } });
+    const at = id => host.querySelector(`[data-testid="${id}"]`);
+    const repoWrites = saves.length;
+    await until(() => host.textContent.includes("buy milk"), "the folder's file opens with no repository");
+    check("a folder opens with no repository, on the file that was asked for, with its tree", () =>
+      !get(repoStore).currentPath && host.textContent.includes("n.md") && host.textContent.includes("todo.txt"));
+    check("it is read-only, says so, and offers to allow editing", () =>
+      Boolean(at("explorer-browse-readonly")) && Boolean(at("file-viewer-readonly-badge")) && Boolean(at("explorer-browse-allow-edits")) && !button("Edit"));
+    check("the way out says it closes the folder, and there is no Live pulse", () =>
+      at("explorer-browse-back").textContent.trim() === "Close folder" && !button("Live pulse"));
+
+    at("explorer-browse-allow-edits").click(); await wait(200);
+    check("a no leaves it read-only", () => plain.asked === 1 && Boolean(at("explorer-browse-readonly")) && !button("Edit"));
+    plain.answer = new Error("Couldn't allow editing. fixture"); at("explorer-browse-allow-edits").click(); await wait(200);
+    check("a refusal is shown where it was asked", () => at("explorer-browse-banner").textContent.includes("Couldn't allow editing. fixture") && !button("Edit"));
+
+    plain.answer = true; at("explorer-browse-allow-edits").click();
+    await until(() => button("Edit"), "editing becomes possible").catch(() => {});
+    check("a yes makes the open file editable and says how long it lasts", () =>
+      Boolean(button("Edit")) && at("explorer-browse-writable")?.textContent === "Editing allowed until Waylode quits" && !at("file-viewer-readonly-badge"));
+    button("Edit").click(); await until(() => textarea(), "the editor opens");
+    await type("buy milk\nand bread\n");
+    plain.refuse = "Editing isn't allowed in this folder."; button("Save").click(); await wait(300);
+    check("a refused save keeps the text in the editor", () => plain.saves.length === 1 && textarea()?.value === "buy milk\nand bread\n" && plain.text === "buy milk\n");
+    plain.refuse = null; button("Save").click();
+    await until(() => plain.text.includes("bread"), "the save lands").catch(() => {});
+    check("a save goes to the folder's own command with the version it was made from, and to no repository", () =>
+      plain.saves.at(-1)?.folderPath === plain.root && plain.saves.at(-1)?.expectedBase === "p0" && saves.length === repoWrites,
+      () => JSON.stringify(plain.saves));
+
+    at("explorer-browse-back").click(); await tick();
+    check("Close folder leaves it", () => get(explorerBrowseFolder) === null);
+    await wait(100);
   }
 
   check("No unexpected commands", () => unexpected.length === 0);

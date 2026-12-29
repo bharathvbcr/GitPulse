@@ -326,7 +326,7 @@ fn main() {
             None,
             false,
             Some(&selection),
-            true,
+            Some(waylode_lib::engine::HookCaller::Person),
             devmap_mode,
         )
         .expect("add_worktree_with_devmap");
@@ -437,7 +437,7 @@ fn main() {
             None,
             false,
             Some(&selection),
-            false,
+            None,
             DevmapMode::Copy,
         )
         .expect("add_worktree_with_devmap");

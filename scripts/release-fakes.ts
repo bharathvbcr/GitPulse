@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expectedStagedNames, expectedUploadNames, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
 import { RELEASE_REPO, ROLLING_TAG, type Gh } from "./publish-channel-manifests.mjs";
@@ -43,7 +44,7 @@ export type FakeAsset = { id: number; name: string; state: string; bytes: string
 export type FakeRelease = { id: number; tag: string; draft: boolean; prerelease: boolean; body: string; published_at: string; assets: FakeAsset[] };
 
 /** An in-memory GitHub with the endpoints the publisher touches. `hook` may throw to simulate a crash mid-write. */
-export function fakeGitHub(options: { hook?: (method: string, endpoint: string) => void; repo?: string } = {}) {
+export function fakeGitHub(options: { hook?: (method: string, endpoint: string) => void; repo?: string; visibility?: "public" | "internal" | "private" | null } = {}) {
   let nextId = 1000;
   const repo = options.repo ?? RELEASE_REPO;
   const releases = new Map<string, FakeRelease>();
@@ -54,11 +55,15 @@ export function fakeGitHub(options: { hook?: (method: string, endpoint: string) 
     upload_url: `https://uploads.github.com/repos/${repo}/releases/${r.id}/assets{?name,label}`,
   });
   const byId = (id: number) => [...releases.values()].find((r) => r.id === id);
-  const state = { hook: options.hook };
+  /** `visibility: null` models a token that cannot read the repository. The default is what the public repository is. */
+  const state = { hook: options.hook, visibility: options.visibility === undefined ? "public" : options.visibility };
   const gh: Gh = (method, endpoint, opts = {}) => {
     calls.push(`${method} ${endpoint}`);
     state.hook?.(method, endpoint);
     let m: RegExpExecArray | null;
+    if (method === "GET" && /^repos\/[^/]+\/[^/]+$/.test(endpoint)) {
+      return state.visibility === null ? { status: 404, body: "{}" } : ok({ private: state.visibility !== "public", visibility: state.visibility });
+    }
     if (method === "GET" && (m = /^repos\/[^/]+\/[^/]+\/releases\/tags\/(.+)$/.exec(endpoint))) {
       const r = releases.get(m[1]);
       return !r || r.draft ? { status: 404, body: "{}" } : ok(view(r));
@@ -75,8 +80,10 @@ export function fakeGitHub(options: { hook?: (method: string, endpoint: string) 
     if (method === "POST" && (m = /uploads\.github\.com\/repos\/[^/]+\/[^/]+\/releases\/(\d+)\/assets\?name=(.+)$/.exec(endpoint))) {
       const r = byId(Number(m[1]))!;
       const name = decodeURIComponent(m[2]);
+      // The real upload host answers a body piped to `gh` with this.
+      if (opts.inputFile === undefined) return { status: 400, body: "Bad Content-Length" };
       if (r.assets.some((a) => a.name === name)) return { status: 422, body: "" };
-      const asset = { id: nextId++, name, state: "uploaded", bytes: opts.input ?? "" };
+      const asset = { id: nextId++, name, state: "uploaded", bytes: readFileSync(opts.inputFile, "utf8") };
       r.assets.push(asset);
       return ok({ id: asset.id, name }, 201);
     }
@@ -114,6 +121,8 @@ export type ReleaseSpec = {
   draft?: boolean;
   minSupported?: string | null;
   critical?: boolean;
+  /** Name this edition in the signed metadata. */
+  edition?: string;
   /** Change the assets after signing: tampering, swaps, omissions. */
   mutate?: (assets: Map<string, string>) => void;
 };
@@ -139,6 +148,7 @@ export function addSignedRelease(g: ReturnType<typeof fakeGitHub>, key: TestKey,
     assets.set(`${name}.sig`, minisign(key, name, version, { data: Buffer.from(bytes(name)) }));
   }
   const meta = buildUpdateMeta({ version, notes, minSupported: spec.minSupported ?? null, critical: spec.critical ?? false, payloadSha256: (file) => sha256(bytes(file)) });
+  if (spec.edition !== undefined) meta.edition = spec.edition;
   const metaText = serializeUpdateMeta(meta);
   const metaName = updateMetaName(version);
   assets.set(metaName, metaText);

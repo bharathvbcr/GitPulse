@@ -123,4 +123,45 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain('aria-label="Comment on cut.ts:7"');
     expect(body).not.toContain("No line hunks");
   });
+
+  it("supports multi-line range selection via shift-click and drag and submits distinct startLine and endLine", () => {
+    expect(source).toContain("startLine: draftAnchor.startLine");
+    expect(source).toContain("endLine: draftAnchor.endLine");
+    expect(source).toContain("e.shiftKey");
+    expect(source).toContain("onpointerdown={(e) => startLineDrag(e, file, key, lineNum, side)}");
+    expect(source).toContain("extendLineDrag(file, key, lineNum, side, rowKey)");
+
+    const patch = [
+      "diff --git a/src/range.ts b/src/range.ts",
+      "--- a/src/range.ts",
+      "+++ b/src/range.ts",
+      "@@ -1,3 +1,4 @@",
+      " const a = 1;",
+      "+const b = 2;",
+      "+const c = 3;",
+      " const d = 4;",
+    ].join("\n");
+    const body = render(UnifiedPatchView, {
+      props: {
+        patch,
+        comments: [
+          {
+            id: "range-1",
+            scopeKey: "pr:/repo#1",
+            filePath: "src/range.ts",
+            startLine: 2,
+            endLine: 3,
+            side: "new",
+            snippet: "+ const b = 2;\n+ const c = 3;",
+            note: "Combine these assignments",
+            createdAt: 1,
+          },
+        ],
+        onAddComment: () => {},
+      },
+    }).body;
+    expect(body).toContain("src/range.ts:2-3");
+    expect(body).toContain("Combine these assignments");
+    expect(body.match(/data-testid="unified-inline-comment"/g)).toHaveLength(1);
+  });
 });

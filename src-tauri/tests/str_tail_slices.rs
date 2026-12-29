@@ -40,6 +40,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("analyzer/language.rs", 1, "slice of a Vec<&str>, not a str"),
     ("workspace_registry.rs", 1, "slice of a Vec<&str>, not a str"),
     ("analyzer/cargo_supply.rs", 1, "slice of a Vec<u8> read window, not a str"),
+    ("engine/file_save.rs", 1, "slice of a Vec<String> of lines (`new`), not a str; `same_end` counts lines of `new[same_start..]`, so the end is never before `same_start`"),
     ("engine/git_writer.rs", 2, "both slice a Vec: `lines[lines.len().saturating_sub(20)..]` (Vec<&str>) and `prefix[1..prefix.len() - 1]` (Vec<String>)"),
     ("secrets/report.rs", 1, "slice of a Vec<&str> (`parts`), not a str"),
     ("terminal/ring.rs", 1, "slice of a `&[u8]` ring chunk, not a str"),

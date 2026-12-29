@@ -28,6 +28,7 @@ const ASKS = [
 const ASKS_ELSEWHERE: Record<string, string> = {
   "lib/components/TaskHandoffForm.svelte": "Admit anyway is answered in a system dialog",
   "lib/components/health/HostLoadSection.svelte": "Admit anyway is answered in a system dialog",
+  "lib/components/mavi/MaviNewThread.svelte": "Admit anyway is answered in a system dialog",
   "lib/components/runners/RunnerApprovals.svelte": "every grant is answered in a system dialog",
   "lib/components/github/PullRequestDetail.svelte": "a review is confirmed in PromptModal, which is protected",
   "lib/components/TaskAgentPanel.svelte": "Trust checkout… only asks; the answer is given in PromptModal",
@@ -46,6 +47,9 @@ const PROTECTED: readonly (readonly [string, string])[] = [
   ["lib/components/github/PrOrchestrationPanel.svelte", 'data-testid="pr-orchestrate-approval"'],
   ["lib/components/AttemptReview.svelte", 'data-testid="attempt-review"'],
   ["lib/components/AgentInbox.svelte", 'data-testid="structured-ask-box"'],
+  ["lib/components/ManviStewardSettings.svelte", 'data-testid="manvi-steward-claude-consent"'],
+  ["lib/components/AutoVerifyQuestion.svelte", 'data-testid="auto-verify-consent"'],
+  ["lib/components/files/FileTreePanel.svelte", 'data-testid="explorer-browse-banner"'],
 ];
 
 function svelteFiles(dir: string): string[] {

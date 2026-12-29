@@ -107,6 +107,10 @@ fn hand_arguments(name: &str) -> Option<Value> {
         }),
         "waylode_thread_delegate" => json!({ "task": "probe", "agent": "claude" }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
+        // The list holds objects, which the placeholder is not.
+        "waylode_plan_wave_batch" => json!({
+            "candidates": [{ "id": "t1", "title": "probe", "rank": 0, "files": ["a.rs"] }]
+        }),
         "waylode_pr_review" => json!({ "number": 1, "verdict": "approve", "body": "lgtm" }),
         "waylode_pr_merge" => {
             json!({ "number": 1, "method": "squash", "head_oid": "a".repeat(40) })
@@ -260,6 +264,10 @@ fn every_write_tool_is_refused_for_an_inert_repository() {
 /// quietly sweeping nothing.
 #[test]
 fn the_hand_arguments_and_declared_reads_name_real_tools() {
+    // The tool list depends on these two, and another test may set them.
+    let _env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+        .remove(super::NO_DEVMAP_ENV)
+        .remove(super::LEGACY_NO_DEVMAP_ENV);
     let names: Vec<String> = crate::mcp::tools()
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -274,6 +282,7 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         "waylode_terminal_adopt_pool",
         "waylode_thread_delegate",
         "waylode_worktree_merge_batch",
+        "waylode_plan_wave_batch",
         "waylode_pr_review",
         "waylode_pr_merge",
     ] {

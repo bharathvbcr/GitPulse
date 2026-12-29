@@ -12,29 +12,33 @@ use crate::ipc_error::CommandError;
 /// embedded from that repository; without one nothing is read from disk.
 /// `github_text` is for text written on GitHub, whose comments and fold tags
 /// are taken out instead of shown; a note's location rules it out.
+/// `typeset_math` turns formulas into MathML; absent, they stay LaTeX source.
 #[tauri::command(async)]
 pub async fn cmd_markdown_render(
     text: String,
     repo_path: Option<String>,
     file_path: Option<String>,
     github_text: Option<bool>,
+    typeset_math: Option<bool>,
 ) -> Result<crate::markdown::RenderedMarkdown, IpcError> {
     off_thread(move || {
         // A location is both or neither: a path without its repository could
         // only be resolved against something the caller did not name.
-        let note = match (repo_path.as_deref(), file_path.as_deref()) {
-            (Some(repo), Some(file)) => Some((repo, file)),
-            (None, None) if github_text == Some(true) => {
-                return crate::markdown::render_github(&text);
-            }
-            (None, None) => None,
+        let rendered = match (repo_path.as_deref(), file_path.as_deref()) {
+            (Some(repo), Some(file)) => crate::markdown::render(&text, Some((repo, file)))?,
+            (None, None) if github_text == Some(true) => crate::markdown::render_github(&text)?,
+            (None, None) => crate::markdown::render(&text, None)?,
             _ => {
                 return Err("a note location needs both repo_path and file_path"
                     .to_string()
                     .into())
             }
         };
-        crate::markdown::render(&text, note)
+        Ok(if typeset_math == Some(true) {
+            crate::markdown::with_typeset_math(rendered)
+        } else {
+            rendered
+        })
     })
     .await
 }

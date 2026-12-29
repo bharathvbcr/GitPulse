@@ -77,9 +77,13 @@ pub(crate) use env::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
 pub(crate) use env::{is_injected_git_env, lc_ctype_from_inherited, strip_injected_git_env};
 pub use not_used::where_it_is_written;
 pub(crate) use not_used::{for_a_person, not_used};
+#[cfg(test)]
+pub(crate) use outside::forget_damaged_repositories;
 #[cfg(target_os = "macos")]
 pub(crate) use outside::is_outside;
-pub(crate) use outside::{note_repository, on_new_repository, with_working_folder, NotFound};
+pub(crate) use outside::{
+    known_repositories, note_repository, on_new_repository, with_working_folder, NotFound,
+};
 
 #[cfg(not(test))]
 pub use gate::run_process_with_shared_spawn_budget;
@@ -131,6 +135,8 @@ pub use qos::QosTier;
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use read_cancel::CANCELLED_MESSAGE;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use runner::run_observed_with;
 pub use runner::{
     byte_tail, capture_command, found_but_failed_detail, is_spawn_not_found, run_captured,
     run_command, run_command_in, run_command_in_env, run_person_launch, CapturedOutput,
@@ -149,9 +155,8 @@ pub(crate) use runner::{
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use runner::{
     forced_failure_active, forced_failure_matches_arg, forced_failure_matches_substr,
-    run_observed_with, run_with_gate, run_with_gate_options, spawn_labels_during,
-    with_forced_deferral, with_forced_spawn_failure, with_forced_spawn_failure_of,
-    with_forced_spawn_failure_then,
+    run_with_gate, run_with_gate_options, spawn_labels_during, with_forced_deferral,
+    with_forced_spawn_failure, with_forced_spawn_failure_of, with_forced_spawn_failure_then,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]

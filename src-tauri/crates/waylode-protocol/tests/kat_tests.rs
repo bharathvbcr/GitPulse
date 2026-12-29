@@ -1092,6 +1092,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
             probe_gaps: vec![],
             pty_grants: vec![],
             paired_devices: vec![],
+            mavi_chat_enabled: false,
             generated_at_ms: 1_800_000_005_000,
         },
         ControlPlaneEvent::ApprovalResolved {
@@ -1461,12 +1462,28 @@ fn vector_tag(event: &ControlPlaneEvent) -> &'static str {
         ControlPlaneEvent::PtyConsentGranted { .. } => "pty_consent_granted",
         ControlPlaneEvent::PtyConsentRevoked { .. } => "pty_consent_revoked",
         ControlPlaneEvent::RevocationListUpdate { .. } => "revocation_list_update",
+        ControlPlaneEvent::MaviListReq { .. } => "mavi_list_req",
+        ControlPlaneEvent::MaviListResp { .. } => "mavi_list_resp",
+        ControlPlaneEvent::MaviStartReq { .. } => "mavi_start_req",
+        ControlPlaneEvent::MaviStartResp { .. } => "mavi_start_resp",
+        ControlPlaneEvent::MaviEventsReq { .. } => "mavi_events_req",
+        ControlPlaneEvent::MaviEventsResp { .. } => "mavi_events_resp",
+        ControlPlaneEvent::MaviEventBatch { .. } => "mavi_event_batch",
+        ControlPlaneEvent::MaviStatusUpdate { .. } => "mavi_status_update",
+        ControlPlaneEvent::MaviSendReq { .. } => "mavi_send_req",
+        ControlPlaneEvent::MaviSendResp { .. } => "mavi_send_resp",
+        ControlPlaneEvent::MaviInterruptReq { .. } => "mavi_interrupt_req",
+        ControlPlaneEvent::MaviInterruptResp { .. } => "mavi_interrupt_resp",
+        ControlPlaneEvent::MaviAnswerReq { .. } => "mavi_answer_req",
+        ControlPlaneEvent::MaviAnswerResp { .. } => "mavi_answer_resp",
+        ControlPlaneEvent::MaviFileDiffReq { .. } => "mavi_file_diff_req",
+        ControlPlaneEvent::MaviFileDiffResp { .. } => "mavi_file_diff_resp",
         ControlPlaneEvent::Ping { .. } => "ping",
         ControlPlaneEvent::Pong { .. } => "pong",
     }
 }
 
-const EVENT_TAGS: [&str; 19] = [
+const EVENT_TAGS: [&str; 35] = [
     "inbox_snapshot",
     "session_delta",
     "approval_created",
@@ -1484,6 +1501,22 @@ const EVENT_TAGS: [&str; 19] = [
     "pty_consent_granted",
     "pty_consent_revoked",
     "revocation_list_update",
+    "mavi_list_req",
+    "mavi_list_resp",
+    "mavi_start_req",
+    "mavi_start_resp",
+    "mavi_events_req",
+    "mavi_events_resp",
+    "mavi_event_batch",
+    "mavi_status_update",
+    "mavi_send_req",
+    "mavi_send_resp",
+    "mavi_interrupt_req",
+    "mavi_interrupt_resp",
+    "mavi_answer_req",
+    "mavi_answer_resp",
+    "mavi_file_diff_req",
+    "mavi_file_diff_resp",
     "ping",
     "pong",
 ];
@@ -1521,10 +1554,168 @@ fn a_snapshot_from_a_host_without_the_optional_lists_still_decodes() {
         probe_gaps,
         pty_grants,
         paired_devices,
+        mavi_chat_enabled,
         ..
     } = event
     else {
         panic!("snapshot expected");
     };
+    assert!(
+        !mavi_chat_enabled,
+        "a host that does not say so has Mavi chat off"
+    );
     assert!(probe_gaps.is_empty() && pty_grants.is_empty() && paired_devices.is_empty());
+}
+
+#[test]
+fn kat_mavi_control_plane_events_roundtrip_and_64kib_cap() {
+    use waylode_protocol::wire::{
+        chunk_mavi_diff_patch, chunk_mavi_entries, encode_control_plane_event_bounded,
+        MaviWireEntry, MAX_CONTROL_FRAME_BYTES, MAX_MAVI_CONTROL_PAYLOAD_BYTES,
+    };
+
+    // Reject frames above 64 KiB.
+    let oversized = ControlPlaneEvent::MaviFileDiffResp {
+        request_id: "r_big".into(),
+        thread_id: "mavi-1".into(),
+        path: "big.rs".into(),
+        patch: "x".repeat(MAX_CONTROL_FRAME_BYTES + 128),
+        chunk_index: 0,
+        total_chunks: 1,
+        truncated: false,
+        error: None,
+    };
+    assert!(encode_control_plane_event_bounded(&oversized).is_err());
+
+    // Reject updatedInput / updatedPermissions smuggling in MaviAnswerReq.
+    let smuggled = json!({
+        "type": "mavi_answer_req",
+        "request_id": "r_bad",
+        "thread_id": "mavi-1",
+        "permission_request_id": "perm-1",
+        "decision": {
+            "host_id": "host-1",
+            "ticket_id": "perm-1",
+            "input_sha256": "a".repeat(64),
+            "decision": "allow_once",
+            "nonce": "n1",
+            "issued_at": 1_800_000_000,
+            "expires_at": 1_800_000_300,
+            "device_id": "dev-phone-1",
+            "sig_p256_der_b64": "AQID",
+            "updatedInput": {"command": "rm -rf /"}
+        }
+    });
+    assert!(serde_json::from_value::<ControlPlaneEvent>(smuggled).is_err());
+
+    // Chunking preserves monotonic sequences and stays under 64 KiB.
+    let many_entries: Vec<MaviWireEntry> = (1..=120)
+        .map(|seq| MaviWireEntry {
+            seq,
+            line: format!(r#"{{"type":"assistant","text":"{}"}}"#, "a".repeat(1200)),
+            at_ms: 1_800_000_000_000 + seq,
+        })
+        .collect();
+    let batches = chunk_mavi_entries(&many_entries, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    assert!(batches.len() > 1);
+    let mut flat_seqs = Vec::new();
+    for batch in batches {
+        let ev = ControlPlaneEvent::MaviEventBatch {
+            thread_id: "mavi-1".into(),
+            entries: batch.clone(),
+        };
+        assert!(encode_control_plane_event_bounded(&ev).is_ok());
+        for item in batch {
+            flat_seqs.push(item.seq);
+        }
+    }
+    assert_eq!(flat_seqs, (1..=120).collect::<Vec<_>>());
+
+    // Patch chunking reassembles identically and keeps every frame under 64 KiB.
+    let big_patch = "+hello 🚀\n".repeat(12_000);
+    let chunks = chunk_mavi_diff_patch(&big_patch, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    assert!(chunks.len() > 1);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let ev = ControlPlaneEvent::MaviFileDiffResp {
+            request_id: "r_chunk".into(),
+            thread_id: "mavi-1".into(),
+            path: "big.rs".into(),
+            patch: chunk.clone(),
+            chunk_index: idx as u32,
+            total_chunks: chunks.len() as u32,
+            truncated: false,
+            error: None,
+        };
+        assert!(encode_control_plane_event_bounded(&ev).is_ok());
+    }
+    assert_eq!(chunks.concat(), big_patch);
+}
+
+#[test]
+fn mavi_entries_that_do_not_fit_a_frame_become_json_markers_and_deltas_are_left_out() {
+    use waylode_protocol::wire::{
+        chunk_mavi_entries, encode_control_plane_event_bounded, MaviWireEntry,
+        MAX_MAVI_CONTROL_PAYLOAD_BYTES,
+    };
+    let entry = |seq, line: String| MaviWireEntry {
+        seq,
+        line,
+        at_ms: 1,
+    };
+    // Mostly quotes, so that encoding it doubles its size: under the budget as
+    // text, over it as JSON.
+    let escaped = json!({"type": "assistant", "text": "\"".repeat(25_000)}).to_string();
+    assert!(escaped.len() < MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    let batches = chunk_mavi_entries(
+        &[
+            entry(1, r#"{"type":"mavi_user","text":"hi"}"#.into()),
+            entry(
+                2,
+                r#"{"type":"stream_event","event":{"text":"half a sec"}}"#.into(),
+            ),
+            entry(3, escaped),
+            entry(4, r#"{"type":"mavi_user","text":"bye"}"#.into()),
+        ],
+        usize::MAX,
+    );
+    for batch in &batches {
+        encode_control_plane_event_bounded(&ControlPlaneEvent::MaviEventBatch {
+            thread_id: "mavi-1".into(),
+            entries: batch.clone(),
+        })
+        .expect("every batch fits a frame");
+    }
+    let sent: Vec<_> = batches.concat();
+    assert_eq!(sent.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 3, 4]);
+    let marker: Value = serde_json::from_str(&sent[1].line).expect("still JSON");
+    assert_eq!(marker["type"], "mavi_truncated");
+    assert_eq!(marker["original_type"], "assistant");
+}
+
+#[test]
+fn a_patch_of_escaped_characters_is_split_into_full_chunks() {
+    use waylode_protocol::wire::{chunk_mavi_diff_patch, MAX_MAVI_CONTROL_PAYLOAD_BYTES};
+    for unit in [
+        "\u{1}", "\"", "\\", "\n", "\u{8}", "\u{c}", "\u{7f}", "\u{2028}", "é",
+    ] {
+        let patch = unit.repeat(100_000);
+        let chunks = chunk_mavi_diff_patch(&patch, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+        assert_eq!(chunks.concat(), patch, "{unit:?}");
+        let sizes: Vec<usize> = chunks
+            .iter()
+            .map(|c| serde_json::to_vec(c).unwrap().len())
+            .collect();
+        assert!(
+            sizes.iter().all(|n| *n <= MAX_MAVI_CONTROL_PAYLOAD_BYTES),
+            "{unit:?}"
+        );
+        // Every chunk but the last is nearly full.
+        assert!(
+            sizes[..sizes.len() - 1]
+                .iter()
+                .all(|n| *n > MAX_MAVI_CONTROL_PAYLOAD_BYTES - 8),
+            "{unit:?}"
+        );
+    }
+    assert_eq!(chunk_mavi_diff_patch("", 1024), [""]);
 }

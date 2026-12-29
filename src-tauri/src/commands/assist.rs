@@ -85,10 +85,11 @@ pub async fn cmd_manvi_steward_status(
 #[tauri::command(async)]
 pub async fn cmd_manvi_steward_save(
     settings: crate::tool_config::ManviStewardSettings,
+    claude_answer: Option<bool>,
     repo_path: Option<String>,
 ) -> Result<crate::harness::steward::ManviStewardStatus, IpcError> {
     off_thread(move || {
-        crate::harness::steward::save_settings(settings, repo_path.as_deref())
+        crate::harness::steward::save_settings(settings, claude_answer, repo_path.as_deref())
             .map_err(CommandError::from)
     })
     .await
@@ -292,6 +293,32 @@ pub async fn cmd_ai_generate_commit_message(
     .await
 }
 
+/// Generates a pull request title and description from `base..head` using the
+/// routed AI provider when configured, falling back to local commit-log fill.
+#[tauri::command(async)]
+pub async fn cmd_github_generate_pr_draft(
+    repo_path: String,
+    base: String,
+    head: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::PrDraftSuggestion, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let (route, warning) = match route_for(base_url, model, &workbench) {
+            Ok((route, warning)) => (Ok(route), warning),
+            Err(why) => (Err(why), None),
+        };
+        let mut suggestion = crate::ai::generate_pr_draft_routed(&repo_path, &base, &head, route)?;
+        if let Some(warning) = warning {
+            suggestion.warnings.insert(0, warning);
+        }
+        Ok(suggestion)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_ai_explain_commit(
     repo_path: String,
@@ -357,6 +384,33 @@ pub async fn cmd_ai_suggest_branch_name(
     off_thread(move || {
         let (route, warning) = route_for(base_url, model, &workbench)?;
         with_route_warning(crate::ai::suggest_branch_name(&repo_path, route), warning)
+    })
+    .await
+}
+
+/// Reviews one diff with the model the AI features run on. `target` names the
+/// diff; this side reads it. `confirmed_model` is the cloud model the person
+/// was shown and agreed to: a request that would leave this machine for any
+/// other one is refused before the diff is read.
+#[tauri::command(async)]
+pub async fn cmd_ai_review(
+    repo_path: String,
+    target: crate::ai::review::ReviewTarget,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::ai::review::AiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let (route, warning) = route_for(base_url, model, &workbench)?;
+        crate::ai::review::require_confirmed(&route, confirmed_model.as_deref())?;
+        crate::ai::review::review(&repo_path, &target, route).map(|mut review| {
+            if let Some(warning) = warning {
+                review.generation.warnings.insert(0, warning);
+            }
+            review
+        })
     })
     .await
 }

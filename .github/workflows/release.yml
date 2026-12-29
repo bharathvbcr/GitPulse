@@ -4,10 +4,14 @@ on:
   push:
     tags:
       - 'v*'
-  # Manual dispatch (GitHub UI or Waylode's workflow trigger) requires an
-  # explicit tag, since a branch ref has no tag name to release. The tag must
-  # already exist: preflight resolves it once and every later job uses that
-  # exact commit. Remote tag identity is checked again before uploads.
+  # Manual dispatch (GitHub UI or `gh`) runs ON the tag it releases, and names
+  # it again:
+  #   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+  # From a branch or another tag, preflight fails and no job that writes or
+  # signs starts: this file is read from the ref the run is on, and it must be
+  # the released tag's own. The tag must already exist: preflight resolves it
+  # once and every later job uses that exact commit. Remote tag identity is
+  # checked again before uploads.
   workflow_dispatch:
     inputs:
       tag:
@@ -32,8 +36,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
-  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
+  DEVMAP_REV: 0f40db7d9290ddb566f9099502103e0ebc7ca231
+  MANVI_REV: 89b2c1fec908531ac768e836931e78ef9a2f42f8
 
 jobs:
   preflight:
@@ -44,6 +48,17 @@ jobs:
       commit: ${{ steps.identity.outputs.commit }}
       version: ${{ steps.identity.outputs.version }}
     steps:
+      # First, before anything is checked out or built. The jobs that write or
+      # sign carry the same condition themselves.
+      - name: Refuse A Run That Is Not On The Tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::This run is on '$REF', not on the tag '$RELEASE_TAG' it releases. Start it with: gh workflow run release.yml --ref <tag> -f tag=<tag>"
+            exit 1
+          fi
+
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -187,8 +202,7 @@ jobs:
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          # Only the tag's own push saves a cache; a manual dispatch reads.
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
@@ -337,9 +351,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         shell: bash
         env:
+          CARGO_BUILD_JOBS: "1"
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
@@ -367,6 +390,7 @@ jobs:
     # is what every later write job needs, so nothing reaches the draft from a
     # commit whose tests failed.
     needs: [preflight, tests]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -415,20 +439,45 @@ jobs:
       # the builds have to be re-run as well.
       retention-days: 7
 
-  # Signs the updater payloads in sign-installers.yml, the only workflow that
-  # reads the Tauri signing key (read-only token). The build matrix above has no
-  # secret in reach and the publish job below has a write token but no key.
-  # It reads a secret, so like every job that can write it waits for the tests.
+  # Signs the updater payloads in sign-installers.yml (read-only token); the one
+  # other reader of the Tauri signing key is sign-manifests below. The build
+  # matrix above has no secret in reach and the publish job below has a write
+  # token but no key. It reads a secret, so like every job that can write it
+  # waits for the tests.
   sign:
     name: Sign Updater Payloads
     needs: [preflight, tests, prepare, release]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     permissions:
       contents: read
     uses: ./.github/workflows/sign-installers.yml
+    # By name, so that the called jobs get the values of the release-signing
+    # environment they run in. This job runs in no environment and reads none.
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+      APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+      WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     with:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
       tag: ${{ inputs.tag || github.ref_name }}
+      # As long as the builds above, so a late "Re-run failed jobs" finds both.
+      retention-days: 7
 
   # Waylode-only headless CLI release archives (`wl`, `wayloded`, `waylode-mcp`,
   # `waylode-hook`, `waylode-ptyd`) built with `--no-default-features` (no GUI,
@@ -461,7 +510,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 300
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -493,25 +542,34 @@ jobs:
           toolchain: '1.100.0'
           targets: ${{ matrix.target }}
 
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Headless CLI Binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           elif [[ "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
             --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
@@ -529,13 +587,15 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
           if [[ "$ARCHIVE" == "zip" ]]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
           else
             chmod +x "${STAGE_DIR}"/*
             COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           fi
+          ls -lh "${OUT_DIR}/${ASSET}"
           echo "Staged headless CLI archive: ${ASSET}"
 
       - name: Upload Headless CLI Archive Artifact
@@ -546,11 +606,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
   # Unified headless CLI + sidecar suite archives (`waylode-suite-<version>-<target>.{tar.gz,zip}`).
   # Compiles Waylode with `--no-default-features` (zero GTK/WebKit2GTK on Linux),
   # plus all DevCouncil and Manvi binaries, into one portable offline archive per platform.
-  # Platform caveat: on Windows, `manvi.exe` builds with `CGO_ENABLED=0` (no Gusset
-  # `O_NOFOLLOW` engine because `gusset` is Unix-only).
   headless-suite:
     name: Headless Suite (${{ matrix.target }})
     needs: [preflight]
@@ -591,7 +655,7 @@ jobs:
             goarch: arm64
             archive_ext: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -668,11 +732,42 @@ jobs:
           go-version-file: _suite_deps/Manvi/manvi/go.mod
           cache: false
 
+      # The Go programs first: they take minutes and the Rust builds below take
+      # hours, so a companion that cannot build stops the job here. They build
+      # with CGO_ENABLED=0, without the Gusset engine. For manvi that leaves out
+      # only its `gusset-check`; its policy decisions do not use the engine.
+      # DevCouncil builds like this on Linux and macOS only from a pin whose
+      # gusset files are tagged `unix && cgo`.
+      - name: Build Go Programs
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+          fi
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Waylode Headless Binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -684,8 +779,10 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -698,33 +795,26 @@ jobs:
             -p dc-grep --bin dcgrep \
             -p dc-redact-cli --bin dcredact \
             -p dc-compat --bin dc-compat
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
 
       - name: Build Manvi Binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
             export CC="musl-gcc"
           fi
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          # Note: on Windows, gusset (O_NOFOLLOW) is Unix-only so manvi.exe builds with CGO_ENABLED=0.
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
-          if [ "$GOOS" = "linux" ]; then
-            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
-          fi
           cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
 
       - name: Stage Unified Headless Suite Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           GOOS: ${{ matrix.goos }}
@@ -765,6 +855,7 @@ jobs:
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done
 
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
           ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
@@ -782,9 +873,122 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
+  # Both SBOMs are made here, in a job that can only read the repository, and
+  # beside the builds: the third-party generators and the package install never
+  # run where the release can be written or signed. attest compares what it
+  # downloads with the two digests this job reports. The artifact is not named
+  # release-assets-*: those are installers, which publish puts on the draft.
+  sbom:
+    name: Generate SBOMs
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      spdx_sha256: ${{ steps.stage.outputs.spdx_sha256 }}
+      cargo_sha256: ${{ steps.stage.outputs.cargo_sha256 }}
+    steps:
+      # By tag, then compared: see the tests job for why.
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to describe a different commit."
+            exit 1
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          # What attest signs must not pass through a cache any job on main can write.
+          no-cache: true
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-cyclonedx@0.5.9
+
+      # Syft reads installed node_modules only with the installed-package
+      # cataloger; bun.lock alone yields the direct dependencies and misses
+      # the bundled runtime. Scripts are not needed to describe packages.
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: SPDX SBOM Of The Build Tree
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_SELECT_CATALOGERS: +javascript-package-cataloger
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # --target all: one SBOM for every platform the matrix ships. The diff
+      # check refuses an SBOM of a lockfile cargo rewrote.
+      - name: CycloneDX SBOM Of The Rust Graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
+          git diff --exit-code -- src-tauri/Cargo.lock
+          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+
+      - name: Stage SBOMs
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-sboms"
+          mkdir -p "$out"
+          mv "$RUNNER_TEMP/sbom.spdx.json" "$RUNNER_TEMP/sbom.cargo.cdx.json" "$out/"
+          spdx=$(sha256sum "$out/sbom.spdx.json" | cut -d' ' -f1)
+          cargo=$(sha256sum "$out/sbom.cargo.cdx.json" | cut -d' ' -f1)
+          echo "sbom.spdx.json      : $spdx"
+          echo "sbom.cargo.cdx.json : $cargo"
+          echo "spdx_sha256=$spdx" >> "$GITHUB_OUTPUT"
+          echo "cargo_sha256=$cargo" >> "$GITHUB_OUTPUT"
+
+      # Seven days, like the installers: "Re-run failed jobs" on attest reads
+      # what the first attempt staged.
+      - name: Upload Staged SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Draft Installers
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1035,12 +1239,14 @@ jobs:
           NODE
 
   # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before finalize demands
-  # the complete set. release-state.mjs attest replaces its own earlier
-  # uploads on a rerun and never touches an installer.
+  # SBOMs the read-only sbom job made, checked against GitHub's own asset
+  # digests, before finalize demands the complete set. release-state.mjs
+  # attest replaces its own earlier uploads on a rerun and never touches an
+  # installer.
   attest:
     name: Checksums, SBOMs & Attestations
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, sbom, publish]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1063,56 +1269,39 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: '1.100.0'
-
-      - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
-        with:
-          tool: cargo-cyclonedx@0.5.9
-
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Syft reads installed node_modules only with the installed-package
-      # cataloger; bun.lock alone yields the direct dependencies and misses
-      # the bundled runtime. Scripts are not needed to describe packages.
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: SPDX SBOM Of The Build Tree
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        env:
-          SYFT_SELECT_CATALOGERS: +javascript-package-cataloger
+      - name: Download Staged SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: .
-          format: spdx-json
-          output-file: ${{ runner.temp }}/sbom.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
 
-      # --target all: one SBOM for every platform the matrix ships. The diff
-      # check refuses an SBOM of a lockfile cargo rewrote.
-      - name: CycloneDX SBOM Of The Rust Graph
+      - name: Verify Staged SBOM Digests
+        env:
+          SPDX_SHA256: ${{ needs.sbom.outputs.spdx_sha256 }}
+          CARGO_SHA256: ${{ needs.sbom.outputs.cargo_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-          cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
-          git diff --exit-code -- src-tauri/Cargo.lock
-          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+          check() {
+            local file="$RUNNER_TEMP/release-sboms/$1" expected="$2" actual
+            actual=$(sha256sum "$file" | cut -d' ' -f1)
+            echo "$1: expected $expected, downloaded $actual"
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::$1 is not the file the sbom job made. Nothing was signed or uploaded."
+              exit 1
+            fi
+          }
+          check sbom.spdx.json "$SPDX_SHA256"
+          check sbom.cargo.cdx.json "$CARGO_SHA256"
 
       - name: Sign And Upload Checksums And SBOMs To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
-          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/release-sboms/sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json
           RELEASE_CHECKSUMS_DIR: ${{ runner.temp }}/release-checksums
           RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256
         run: node scripts/release-state.mjs attest
@@ -1137,17 +1326,10 @@ jobs:
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.
-  #
-  # Phase 2 OS Code-Signing Readiness Hooks (deferred — see docs/RELEASE_SIGNING.md
-  # and src-tauri/tauri.conf.json:L62-L64):
-  #   - macOS Developer ID notarization: provision APPLE_CERTIFICATE,
-  #     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
-  #     APPLE_PASSWORD, APPLE_TEAM_ID and set bundle.macOS.signingIdentity.
-  #   - Windows Authenticode: provision WINDOWS_SIGNING_THUMBPRINT / Azure
-  #     Trusted Signing credentials and set bundle.windows.certificateThumbprint.
   sign-manifests:
     name: Sign Updater Manifest & Checksums
     needs: [preflight, tests, prepare, attest]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     environment: release-signing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1218,17 +1400,20 @@ jobs:
           checksums="$RUNNER_TEMP/release-checksums/Waylode_${version}_SHA256SUMS.txt"
           out_asc="$RUNNER_TEMP/signed-manifests/Waylode_${version}_SHA256SUMS.txt.asc"
           GNUPGHOME="$(mktemp -d)"
-          chmod 700 "$GNUPGHOME"
+          public_home="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME" "$public_home"
           export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
+          trap 'rm -rf "$GNUPGHOME" "$public_home"' EXIT
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
           if [ -n "${GPG_PASSPHRASE:-}" ]; then
             printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "$out_asc" "$checksums"
           else
             gpg --batch --yes --armor --detach-sign --output "$out_asc" "$checksums"
           fi
-          gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
-          gpg --batch --verify "$out_asc" "$checksums"
+          # Checked in a keyring holding only the committed public key: the signing
+          # keyring holds the secret key's own public half, which verifies any key.
+          GNUPGHOME="$public_home" gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
+          GNUPGHOME="$public_home" gpg --batch --verify "$out_asc" "$checksums"
 
       - name: Upload Signed Manifests Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1240,11 +1425,12 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest, sign-manifests]
+    needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, sbom, publish, attest, sign-manifests]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
-    # release that looks finished while silently missing a platform.
-    if: always()
+    # release that looks finished while silently missing a platform. It can
+    # write, so like the others it starts only on the tag being released.
+    if: always() && github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     # Seven bundles are downloaded and opened before the notes are written.
     # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in
@@ -1273,6 +1459,7 @@ jobs:
           echo "sign job result: ${{ needs.sign.result }}"
           echo "headless CLI job result: ${{ needs.headless-cli.result }}"
           echo "headless suite job aggregate result: ${{ needs.headless-suite.result }}"
+          echo "sbom job result: ${{ needs.sbom.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           echo "sign-manifests job result: ${{ needs.sign-manifests.result }}"
@@ -1302,6 +1489,10 @@ jobs:
           fi
           if [ "${{ needs.headless-suite.result }}" != "success" ]; then
             echo "::error::At least one headless suite target failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sbom.result }}" != "success" ]; then
+            echo "::error::Generating the SBOMs concluded ${{ needs.sbom.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then

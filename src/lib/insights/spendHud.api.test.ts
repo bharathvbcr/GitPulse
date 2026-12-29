@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviSummary } from "../mavi/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
-import { computeLiveSpendHud, spendApi, type SpendBreakerConfig } from "./spendHud";
+import { computeLiveSpendHud, spendApi, SPEND_USAGE_READ_EVENT, type SpendBreakerConfig } from "./spendHud";
 
 function mavi(overrides: Partial<MaviSummary>): MaviSummary {
   return {
@@ -45,14 +46,36 @@ describe("spendApi", () => {
   });
 
   it("saves breaker caps and returns what the backend stored", async () => {
-    const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 20, session_cap_usd: null };
+    const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 20, session_cap_usd: null, enforce: false };
     invoke.mockResolvedValue({ ...config, daily_cap_usd: 25 });
     await expect(spendApi.saveBreakers(config)).resolves.toEqual({ ...config, daily_cap_usd: 25 });
     expect(invoke).toHaveBeenCalledWith("cmd_spend_breakers_save", { config });
   });
 });
 
-describe("live HUD from Mavi sessions alone", () => {
+describe("reading usage while the caps stop agents", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+  it("is the app's work, not the page's: a hidden window would hold it back", () => {
+    for (const path of ["./spendHud.ts", "../components/LiveSpendHud.svelte"]) {
+      const src = read(path);
+      expect(src, path).not.toContain("cmd_catch_up");
+      expect(src, path).not.toMatch(/setInterval|setTimeout|createAdaptiveTimer/);
+    }
+    expect(read("../../../src-tauri/src/lib.rs")).toContain("insights::spend_refresh::install(");
+  });
+
+  it("the indicator reads its summary again when the app says usage was read", () => {
+    expect(read("../../../src-tauri/src/insights/spend_refresh.rs")).toContain(
+      `USAGE_READ_EVENT: &str = "${SPEND_USAGE_READ_EVENT}"`,
+    );
+    expect(read("../components/LiveSpendHud.svelte")).toMatch(
+      /listen\(SPEND_USAGE_READ_EVENT, \(\) => \{\s*void refreshSpend\(repo\);/,
+    );
+  });
+});
+
+describe("live HUD from Manvi sessions alone", () => {
   it("sums finite session costs and takes the model of the first live session", () => {
     const hud = computeLiveSpendHud({
       maviSummaries: [

@@ -57,7 +57,7 @@ function makeFakeEnv(options: {
   const target = currentTarget();
   const targetBinaries = expectedSuiteBinaries(target);
 
-  // Build unified waylode-suite archive for the current host target (15 binaries on Linux, 14 on macOS).
+  // Build unified waylode-suite archive for the current host target (SUITE_BINARIES, and the bridge on Linux).
   for (const bin of targetBinaries) {
     writeFileSync(path.join(suiteSrc, bin), `#!/bin/sh\necho ${bin}\n`, { mode: 0o755 });
   }
@@ -196,6 +196,8 @@ describe("distribution/install.sh on any host with sh", () => {
       const res = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8", env });
       expect(res.status, res.stdout + res.stderr).toBe(1);
       expect(res.stderr).toContain("unsupported OS 'MINGW");
+      // No winget package exists (issue #18): the `GitPulse` winget lists is another publisher's app.
+      expect(res.stderr).not.toMatch(/winget/i);
       expect(res.stderr).toContain("distribution/install.ps1");
     } finally {
       rmSync(fakeBin, { recursive: true, force: true });

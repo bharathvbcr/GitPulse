@@ -129,7 +129,8 @@ impl Tally {
 
     /// Scan one line. `line` may carry a trailing `\r`; bytes that are not
     /// UTF-8 are read as U+FFFD, which no credential shape contains — every
-    /// shape in the table is ASCII.
+    /// shape in the table is ASCII. A line with zero bytes is read as UTF-16
+    /// as well (`find_wide_secret`).
     pub fn scan_line(&mut self, path: &str, line_no: u32, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         self.lines_scanned += 1;
@@ -137,11 +138,11 @@ impl Tally {
         self.detect(path, line_no, line);
     }
 
-    /// Run the detector over `bytes` as one line and record a hit. True when
-    /// it matched.
+    /// Run the detector over `bytes` as one line, in both readings, and record
+    /// a hit. True when it matched.
     fn detect(&mut self, path: &str, line_no: u32, bytes: &[u8]) -> bool {
         let text = String::from_utf8_lossy(bytes);
-        let Some(found) = dc_redact::find_secret(&text) else {
+        let Some(found) = dc_redact::find_secret(&text).or_else(|| find_wide_secret(bytes)) else {
             return false;
         };
         self.hits_total += 1;
@@ -181,6 +182,82 @@ impl Tally {
     }
 }
 
+/// Whether `bytes`, a whole file's, carry a credential shape in either reading
+/// [`Tally`] makes of a line. For a caller that needs only the answer.
+pub(crate) fn contains_secret(bytes: &[u8]) -> bool {
+    dc_redact::contains_secret(&String::from_utf8_lossy(bytes))
+        || bytes
+            .split(|b| *b == b'\n')
+            .any(|line| find_wide_secret(line).is_some())
+}
+
+/// Fewest letters in a row that [`wide_text`] keeps. Shorter than any
+/// credential, and longer than the runs that small numbers in wide fields make.
+const MIN_WIDE_RUN: usize = 8;
+
+/// The detector over one line's UTF-16 text, in each byte order. A line without
+/// a zero byte has none to read.
+///
+/// The line is one of bytes: splitting at `\n` leaves the newline's zero byte on
+/// one side or the other, so neither the byte order nor where a code unit starts
+/// is known here, and neither is assumed.
+fn find_wide_secret(line: &[u8]) -> Option<dc_redact::SecretMatch> {
+    if !line.contains(&0) {
+        return None;
+    }
+    [false, true].into_iter().find_map(|big_endian| {
+        let text = wide_text(line, big_endian);
+        if text.is_empty() {
+            return None;
+        }
+        dc_redact::find_secret(&text)
+    })
+}
+
+/// The printable ASCII that `bytes` hold as UTF-16 in the given byte order: each
+/// letter beside a zero byte, at any offset. Runs shorter than [`MIN_WIDE_RUN`]
+/// are dropped, and what separates two runs becomes one U+FFFD, so separate
+/// strings are never joined. A last letter whose zero byte is cut off still
+/// counts. The result is at most about half as long as `bytes`.
+fn wide_text(bytes: &[u8], big_endian: bool) -> String {
+    let mut text = String::new();
+    let mut run = 0usize;
+    let mut at = 0usize;
+    while let Some(&first) = bytes.get(at) {
+        let letter = match (first, bytes.get(at + 1)) {
+            (0, Some(&second)) if big_endian => Some(second),
+            (_, Some(0)) if !big_endian => Some(first),
+            (_, None) if !big_endian && run > 0 => Some(first),
+            _ => None,
+        };
+        match letter.filter(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            Some(letter) => {
+                text.push(char::from(letter));
+                run += 1;
+                at += 2;
+            }
+            None => {
+                end_wide_run(&mut text, run);
+                run = 0;
+                at += 1;
+            }
+        }
+    }
+    end_wide_run(&mut text, run);
+    text
+}
+
+/// Close the run of `run` letters at the end of `text`: drop a short one, and
+/// put a separator after any other.
+fn end_wide_run(text: &mut String, run: usize) {
+    if run >= MIN_WIDE_RUN {
+        text.push('\u{fffd}');
+    } else {
+        // Every letter of a run is ASCII, so one byte.
+        text.truncate(text.len() - run);
+    }
+}
+
 /// Most bytes of one line handed to the detector at once. Binary files can be
 /// one "line" tens of megabytes long; a longer line is read in windows of
 /// this size, each repeating the last [`WINDOW_OVERLAP`] bytes of the one
@@ -188,8 +265,9 @@ impl Tally {
 /// still whole in one window.
 pub const LINE_WINDOW: usize = 64 * 1024;
 /// Bytes each window repeats from the previous one. Longer than any shape in
-/// the table, PEM header lines included.
-pub const WINDOW_OVERLAP: usize = 1024;
+/// the table, PEM header lines included, at the two bytes a letter takes in
+/// UTF-16.
+pub const WINDOW_OVERLAP: usize = 2048;
 
 /// A file's bytes split into numbered lines as they arrive, in any number of
 /// pieces. The result does not depend on where the pieces were cut: windows

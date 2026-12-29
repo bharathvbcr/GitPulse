@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerRun, Saved, VERSION,
+    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerItem, CleanerRun, Saved,
+    MAX_OWN_STATE_READ_BYTES, MAX_STATE_BYTES, VERSION,
 };
 #[cfg(unix)]
 use crate::procguard::LockedSpawn;
@@ -113,7 +114,8 @@ fn stale_settings_cannot_erase_another_windows_policy() {
 fn corrupt_future_and_oversized_state_never_enable_a_default_schedule() {
     let (_temp, cleaner, _root) = fixture();
     cleaner.ensure_dir().unwrap();
-    for bytes in [b"garbage".to_vec(), vec![b'x'; 1024 * 1024 + 1]] {
+    let oversized = usize::try_from(MAX_OWN_STATE_READ_BYTES).unwrap() + 1;
+    for bytes in [b"garbage".to_vec(), vec![b'x'; oversized]] {
         fs::write(cleaner.dir.join("state.json"), bytes).unwrap();
         assert!(cleaner.state().is_err());
     }
@@ -518,6 +520,172 @@ fn manual_runs_keep_bounded_history_and_never_enable_scheduling() {
         );
     }
     assert_eq!(cleaner.state().unwrap().history.len(), 20);
+}
+
+/// A run with `rows` rows, each with a message of `message` bytes.
+fn run_with_rows(id: &str, finished_at: u64, rows: usize, message: usize) -> CleanerRun {
+    let item = |i: usize| CleanerItem {
+        repo_path: "/code/repo".into(),
+        path: format!("/code/repo/.worktrees/lane-{i:02}"),
+        status: "skipped".into(),
+        message: "m".repeat(message),
+        bytes_before: 0,
+        bytes_after: None,
+    };
+    CleanerRun {
+        id: id.into(),
+        trigger: "scheduled".into(),
+        started_at: 1,
+        finished_at,
+        status: if finished_at == 0 {
+            "running"
+        } else {
+            "completed_with_skips"
+        }
+        .into(),
+        repositories: 1,
+        partial: false,
+        issues: vec![],
+        items: (0..rows).map(item).collect(),
+        unlisted: 0,
+        unexamined: 0,
+    }
+}
+/// Writes `saved` as it is, whatever its size, and returns that size.
+fn write_state(cleaner: &Cleaner, saved: &Saved) -> u64 {
+    cleaner.ensure_dir().unwrap();
+    let bytes = serde_json::to_vec_pretty(saved).unwrap();
+    fs::write(cleaner.dir.join("state.json"), &bytes).unwrap();
+    bytes.len() as u64
+}
+fn state_len(cleaner: &Cleaner) -> u64 {
+    fs::metadata(cleaner.dir.join("state.json")).unwrap().len()
+}
+fn run_ids(runs: &[CleanerRun]) -> Vec<&str> {
+    runs.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn many_runs_with_long_rows_stay_under_the_state_limit_and_the_newest_stay() {
+    let (_temp, cleaner, root) = fixture();
+    let settings = cleaner.save(config(&cleaner, &root)).unwrap().config;
+    for n in 1..=30u64 {
+        cleaner
+            .update(|saved| {
+                saved
+                    .history
+                    .insert(0, run_with_rows(&format!("run-{n}"), n, 80, 600));
+                saved.history.truncate(20);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("run {n} is saved: {e:?}"));
+        assert!(state_len(&cleaner) <= MAX_STATE_BYTES, "after run {n}");
+    }
+    let saved = cleaner.read().unwrap();
+    let kept = saved.history.len() as u64;
+    assert!((2..20).contains(&kept), "the limit decided: {kept} runs");
+    let newest: Vec<String> = (0..kept).map(|i| format!("run-{}", 30 - i)).collect();
+    assert_eq!(run_ids(&saved.history), newest);
+    // Only what had to go went: one more run of this size would not fit.
+    assert!(state_len(&cleaner) + state_len(&cleaner) / kept > MAX_STATE_BYTES);
+    assert_eq!(saved.config, settings);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_over_the_limit_opens_and_the_next_run_brings_it_back_under() {
+    let (_temp, cleaner, root) = fixture();
+    let mut wanted = config(&cleaner, &root);
+    wanted.retention_days = 45;
+    let settings = cleaner.save(wanted).unwrap().config;
+    let mut saved = cleaner.read().unwrap();
+    saved.history = (0..20u64)
+        .map(|i| run_with_rows(&format!("old-{i}"), 100 - i, 80, 600))
+        .collect();
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+
+    let opened = cleaner.state().unwrap();
+    assert_eq!(opened.config, settings);
+    assert_eq!(opened.history.len(), 20);
+
+    cleaner
+        .start(false, settings.revision, crate::storage::hygiene::now())
+        .unwrap();
+    let done = wait(&cleaner);
+    assert!(state_len(&cleaner) <= MAX_STATE_BYTES);
+    assert_eq!(done.history[0].status, "completed", "{:?}", done.history[0]);
+    let kept = done.history.len();
+    assert!((3..20).contains(&kept), "{kept} runs");
+    let newest: Vec<String> = (0..kept - 1).map(|i| format!("old-{i}")).collect();
+    assert_eq!(run_ids(&done.history[1..]), newest);
+    assert_eq!(done.config, settings);
+}
+
+#[test]
+fn making_room_keeps_a_running_run_and_the_newest_finished_one() {
+    let (_temp, cleaner, _root) = fixture();
+    // The unfinished run is last, where the oldest one is looked for.
+    let mut saved = Saved {
+        history: (0..18u64)
+            .map(|i| run_with_rows(&format!("old-{i}"), 100 - i, 80, 600))
+            .collect(),
+        ..Saved::default()
+    };
+    saved.history.push(run_with_rows("running", 0, 80, 600));
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+    cleaner.update(|_| Ok(())).unwrap();
+    let after = cleaner.read().unwrap();
+    assert!(state_len(&cleaner) <= MAX_STATE_BYTES);
+    let ids = run_ids(&after.history);
+    assert_eq!((ids[0], ids[ids.len() - 1]), ("old-0", "running"));
+    assert_eq!(after.history[ids.len() - 1].items.len(), 80);
+
+    // Nothing but those two is left to drop and they do not fit: the change is
+    // refused with the reason and the file stays as it was.
+    saved.history = vec![
+        run_with_rows("running", 0, 80, 7000),
+        run_with_rows("newest", 9, 80, 7000),
+    ];
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+    let before = fs::read(cleaner.dir.join("state.json")).unwrap();
+    let said = cleaner.update(|_| Ok(())).unwrap_err().into_message();
+    assert!(
+        said.contains("was not saved") && said.contains("the limit is 1048576"),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read(cleaner.dir.join("state.json")).unwrap(),
+        before,
+        "the file is untouched"
+    );
+}
+
+/// The files are valid apart from their size, padded with trailing spaces.
+#[test]
+fn a_state_file_is_read_up_to_its_read_limit_and_no_further() {
+    let (_temp, cleaner, root) = fixture();
+    cleaner.ensure_dir().unwrap();
+    let padded = |len: u64| {
+        let mut bytes = legacy_state_bytes(u64::from(VERSION));
+        bytes.resize(usize::try_from(len).unwrap(), b' ');
+        bytes
+    };
+    let own = cleaner.dir.join("state.json");
+    fs::write(&own, padded(MAX_OWN_STATE_READ_BYTES)).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+    fs::write(&own, padded(MAX_OWN_STATE_READ_BYTES + 1)).unwrap();
+    assert!(cleaner.read().is_err());
+    assert!(cleaner.update(|_| Ok(())).is_err());
+    assert_eq!(state_len(&cleaner), MAX_OWN_STATE_READ_BYTES + 1);
+
+    // An earlier build's file is held to the limit every build writes within.
+    let earlier = root.join("GitPulse");
+    fs::create_dir_all(&earlier).unwrap();
+    let cleaner = Cleaner::with_earlier(root.join("fresh"), vec![earlier.clone()]);
+    fs::write(earlier.join("state.json"), padded(MAX_STATE_BYTES)).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+    fs::write(earlier.join("state.json"), padded(MAX_STATE_BYTES + 1)).unwrap();
+    assert!(cleaner.read().is_err());
 }
 
 #[cfg(unix)]
@@ -2660,6 +2828,252 @@ fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
     );
 }
 
+/// A linked worktree with uncommitted work, an aged `target/` and an aged
+/// `.next/`, beside folders the cleaner must never offer: installed
+/// dependencies, a cache with a tracked file, and one no ignore rule covers.
+#[cfg(unix)]
+fn dirty_worktree_with_caches(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (r, wt) = worktree_with_cargo_target(root);
+    fs::write(
+        r.join(".git/info/exclude"),
+        ".next/\n.vite/\nnode_modules/\n.devcouncil/\n",
+    )
+    .unwrap();
+    fs::write(wt.join("Cargo.toml"), "edited in the worktree").unwrap();
+    fs::write(wt.join("package.json"), "{}").unwrap();
+    for dir in [".next", ".vite", ".turbo", "node_modules"] {
+        fs::create_dir(wt.join(dir)).unwrap();
+        fs::write(wt.join(dir).join("blob.js"), "generated").unwrap();
+        set_old(&wt.join(dir).join("blob.js"));
+        set_old(&wt.join(dir));
+    }
+    crate::engine::git_cli::git_text(&wt, &["add", "-f", ".vite/blob.js"]).unwrap();
+    (r, wt)
+}
+
+#[cfg(unix)]
+fn worktree_cache_paths(inventory: &super::CleanerInventory) -> Vec<&str> {
+    let mut paths: Vec<&str> = inventory
+        .candidates
+        .iter()
+        .filter(|c| c.scope == super::SCOPE_WORKTREE_CACHE)
+        .map(|c| c.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// Caches in a worktree with uncommitted work are cleaned only with their own
+/// scope on and previewed; the narrower scope's automatic run never reaches
+/// them. Edits, dependencies, tracked files and unignored folders stay.
+#[cfg(unix)]
+#[test]
+fn dirty_worktree_caches_are_cleaned_only_by_their_own_previewed_scope() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("dirty-cache-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (_repo, wt) = dirty_worktree_with_caches(&root);
+
+    // Today's scope, previewed: `.next` is not offered and `target` is held by
+    // the uncommitted work.
+    let narrow = super::ReclaimScopes {
+        worktree_caches: true,
+        ..super::ReclaimScopes::none()
+    };
+    scoped(&cleaner, &root, narrow);
+    let preview = cleaner.inventory().unwrap();
+    assert_eq!(worktree_cache_paths(&preview), ["target"], "{preview:?}");
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "narrow-run");
+    assert!(wt.join("target/debug/blob.bin").is_file(), "{run:?}");
+
+    // The wider scope on, but its set never previewed: a run stays narrow.
+    let saved = scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            dirty_worktree_caches: true,
+            ..narrow
+        },
+    );
+    let run = run_now(&cleaner, &saved, "unpreviewed-wide-run");
+    assert!(wt.join("target/debug/blob.bin").is_file(), "{run:?}");
+    assert!(wt.join(".next/blob.js").is_file(), "{run:?}");
+    assert!(
+        run.issues
+            .iter()
+            .any(|i| i.contains("have not been previewed")),
+        "{:?}",
+        run.issues
+    );
+
+    let preview = cleaner.inventory().unwrap();
+    assert_eq!(
+        worktree_cache_paths(&preview),
+        [".next", "target"],
+        "{preview:?}"
+    );
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "previewed-wide-run");
+    assert!(!wt.join("target").exists(), "{run:?}");
+    assert!(!wt.join(".next").exists(), "{run:?}");
+    for kept in [".vite", ".turbo", "node_modules"] {
+        assert!(wt.join(kept).join("blob.js").is_file(), "{kept}: {run:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("Cargo.toml")).unwrap(),
+        "edited in the worktree"
+    );
+    assert!(wt.join("package.json").is_file());
+}
+
+/// The wider scope waits its own idle period, and a task lease still holds a
+/// cache.
+#[cfg(unix)]
+#[test]
+fn the_dirty_worktree_scope_keeps_recent_caches_and_leased_worktrees() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("recent-cache-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (repo, wt) = dirty_worktree_with_caches(&root);
+    let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    for p in [wt.join(".next/blob.js"), wt.join(".next")] {
+        crate::test_support::set_modified(&p, yesterday).unwrap();
+    }
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            worktree_caches: true,
+            dirty_worktree_caches: true,
+            worktree_cache_idle_days: 3,
+            ..super::ReclaimScopes::none()
+        },
+    );
+    cleaner.inventory().unwrap();
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "recent-cache-run");
+    assert!(
+        !wt.join("target").exists(),
+        "100 days old, wait of 3: {run:?}"
+    );
+    assert!(
+        wt.join(".next/blob.js").is_file(),
+        "1 day old, wait of 3: {run:?}"
+    );
+
+    let path = wt.to_str().unwrap();
+    super::quiet_worktree_cache(path, Some("agent-x"))
+        .expect("uncommitted work alone does not refuse a cache");
+    assert!(super::quiet_worktree(path, Some("agent-x")).is_err());
+    let db = crate::tasks::store_path(repo.to_str().unwrap());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(dc_store::Store::open(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO task_leases (id, task_id, owner, lease_token, status, branch, created_at, expires_at)
+             VALUES ('held', 'held', 'agent', 'token', 'active', 'agent-x', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let refused = super::quiet_worktree_cache(path, Some("agent-x"))
+        .expect_err("the main checkout leases this branch");
+    assert!(
+        refused.message().contains("active task leases"),
+        "{}",
+        refused.message()
+    );
+}
+
+/// The wider worktree-cache scope reads off from any state that omits it, is
+/// written only once chosen, never runs unpreviewed, and does nothing without
+/// its parent scope.
+#[test]
+fn the_dirty_worktree_scope_is_off_until_chosen_and_previewed() {
+    let defaults = super::ReclaimScopes::default();
+    assert!(!defaults.dirty_worktree_caches);
+    assert_eq!(defaults.worktree_cache_idle_days, 7);
+    let omitted: super::ReclaimScopes = serde_json::from_str(
+        r#"{"worktree_caches":true,"per_tree_vetoes":false,"prune_worktrees":false,"worktree_idle_days":30}"#,
+    )
+    .unwrap();
+    assert!(!omitted.dirty_worktree_caches);
+    assert_eq!(omitted.worktree_cache_idle_days, 7);
+    assert_eq!(
+        omitted.cache_idle_days(),
+        30,
+        "the narrow scope's wait is unchanged"
+    );
+    let wire = serde_json::to_string(&omitted).unwrap();
+    assert!(
+        !wire.contains("dirty_worktree_caches") && !wire.contains("worktree_cache_idle_days"),
+        "{wire}"
+    );
+
+    let wide = super::ReclaimScopes {
+        dirty_worktree_caches: true,
+        worktree_cache_idle_days: 2,
+        ..omitted
+    };
+    let back: super::ReclaimScopes =
+        serde_json::from_str(&serde_json::to_string(&wide).unwrap()).unwrap();
+    assert_eq!(back, wide);
+    let now = 1_000_000_000;
+    for preview in [None, Some(omitted), Some(defaults)] {
+        let used = wide.effective(preview, now, now);
+        assert!(used.worktree_caches && !used.dirty_worktree_caches);
+        assert_eq!(used.cache_idle_days(), 30);
+        assert_eq!(used.worktree_cache_idle_days, 2);
+    }
+    let used = wide.effective(Some(wide), now, now);
+    assert!(used.wide_worktree_caches());
+    assert_eq!(used.cache_idle_days(), 2);
+    let orphan = super::ReclaimScopes {
+        dirty_worktree_caches: true,
+        ..super::ReclaimScopes::none()
+    };
+    assert!(!orphan.any() && !orphan.wide_worktree_caches());
+
+    let mut config = CleanerConfig::default();
+    for (days, ok) in [(0, false), (1, true), (3650, true), (3651, false)] {
+        config.scopes.worktree_cache_idle_days = days;
+        assert_eq!(config.validate().is_ok(), ok, "{days}");
+    }
+
+    // A prune refusal (uncommitted work) must not answer for the wide cache
+    // veto of the same worktree.
+    let candidate = |scope: &str, repo_path: &str, path: &str| CleanerCandidate {
+        repo_path: repo_path.into(),
+        path: path.into(),
+        provider: "fixture".into(),
+        bytes: 1,
+        scope: scope.into(),
+        private_bytes: None,
+        branch: None,
+        evidence: Vec::new(),
+    };
+    let cache = candidate(super::SCOPE_WORKTREE_CACHE, "/r/lane", "target");
+    let prune = candidate(super::SCOPE_PRUNE_WORKTREE, "/r", "/r/lane");
+    assert_eq!(
+        super::veto_key(&cache, omitted),
+        super::veto_key(&prune, omitted)
+    );
+    assert_ne!(super::veto_key(&cache, wide), super::veto_key(&prune, wide));
+}
+
 /// `per_tree_vetoes` refuses output only for uncommitted work in the project
 /// that produced it; off, any uncommitted work in the repository refuses.
 #[cfg(unix)]
@@ -2774,6 +3188,222 @@ fn the_prune_scope_removes_only_a_stale_worktree_and_never_forces() {
     assert!(
         !argv.iter().any(|a| a == "--force" || a == "-f"),
         "{argv:?}"
+    );
+}
+
+/// Lists a `pre_remove` hook in `repo` that leaves the file `ran`. Returns the
+/// hooks file's text, for approving it.
+#[cfg(unix)]
+fn list_pre_remove_hook(repo: &Path, ran: &Path) -> String {
+    let hooks =
+        serde_json::json!({"worktree": {"pre_remove": [format!("touch {}", ran.display())]}})
+            .to_string();
+    fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+    fs::write(repo.join(".gitpulse/hooks.json"), &hooks).unwrap();
+    fs::write(repo.join(".git/info/exclude"), ".gitpulse/\n").unwrap();
+    hooks
+}
+
+/// Nobody asks for the single removals of a cleaner run, so their approved
+/// `pre_remove` hook runs only at the native level. Where it may not run, the
+/// worktree stays; the run's row says what happened to the hook either way.
+#[cfg(unix)]
+#[test]
+fn the_prune_scope_runs_a_pre_remove_hook_only_at_the_native_level() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    for (level, approved, goes, says) in [
+        ("native", true, true, None),
+        ("contained", true, false, Some("contained")),
+        ("contained", false, true, Some("not been approved")),
+    ] {
+        let (temp, _old, root) = fixture();
+        let mut service = Cleaner::new(
+            crate::engine::process::canonicalize_plain(temp.path())
+                .unwrap()
+                .join("prune-hook-state"),
+        );
+        service.activity_override = Some(|_| Ok(()));
+        let cleaner = Arc::new(service);
+        let (repo, stale) = worktree_with_cargo_target(&root);
+        let ran = root.join("torn-down");
+        let hooks = list_pre_remove_hook(&repo, &ran);
+        if approved {
+            crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+        }
+        scoped(
+            &cleaner,
+            &root,
+            super::ReclaimScopes {
+                prune_worktrees: true,
+                ..super::ReclaimScopes::none()
+            },
+        );
+        cleaner.inventory().unwrap();
+        let saved = cleaner.state().unwrap().config;
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture(level);
+        let run = run_now(&cleaner, &saved, "prune-hook-run");
+
+        assert_eq!(stale.exists(), !goes, "{level} {approved}: {run:?}");
+        assert_eq!(ran.exists(), level == "native", "{level}: {run:?}");
+        let row = run
+            .items
+            .iter()
+            .find(|row| Path::new(&row.path) == stale)
+            .expect("a row for the worktree");
+        assert_eq!(row.status == "completed", goes, "{level}: {row:?}");
+        assert_eq!(
+            row.message.contains("pre_remove"),
+            says.is_some(),
+            "{level} {approved}: {row:?}"
+        );
+        assert!(
+            says.is_none_or(|word| row.message.contains(word)),
+            "{level} {approved}: {row:?}"
+        );
+    }
+}
+
+/// A worktree kept for its `pre_remove` hook is not an attempted removal: with
+/// as many of them in front as a run has targets, the one behind them is still
+/// removed, and each kept one is listed with its reason.
+#[cfg(unix)]
+#[test]
+fn worktrees_kept_for_their_pre_remove_hook_do_not_use_up_the_target_count() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("held-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let ran = root.join("torn-down");
+    let held: Vec<_> = ["a-held", "b-held"]
+        .iter()
+        .map(|name| {
+            let (repo, stale) = worktree_with_cargo_target(&root.join(name));
+            let hooks = list_pre_remove_hook(&repo, &ran);
+            crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+            stale
+        })
+        .collect();
+    let (_, free) = worktree_with_cargo_target(&root.join("c-free"));
+    // Larger trees sort first, then by path, so both kept worktrees come before
+    // this one.
+    let blob = free.join("target/debug/blob.bin");
+    fs::write(&blob, "small").unwrap();
+    set_old(&blob);
+    let mut c = config(&cleaner, &root);
+    c.max_targets = held.len() as u32;
+    c.scopes = super::ReclaimScopes {
+        prune_worktrees: true,
+        ..super::ReclaimScopes::none()
+    };
+    cleaner.save(c).unwrap();
+    let offered: Vec<_> = cleaner
+        .inventory()
+        .unwrap()
+        .candidates
+        .into_iter()
+        .filter(|c| c.scope == "prune-worktree")
+        .map(|c| std::path::PathBuf::from(c.path))
+        .collect();
+    assert_eq!(offered.len(), 3, "{offered:?}");
+    assert_eq!(offered.last(), Some(&free), "{offered:?}");
+    let saved = cleaner.state().unwrap().config;
+
+    let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+    let run = run_now(&cleaner, &saved, "held-run");
+
+    assert!(!free.exists(), "{run:?}");
+    assert!(!ran.exists(), "{run:?}");
+    for stale in &held {
+        assert!(stale.is_dir(), "{run:?}");
+        let row = run
+            .items
+            .iter()
+            .find(|row| Path::new(&row.path) == stale)
+            .expect("a row for the kept worktree");
+        assert_eq!(row.status, "skipped", "{row:?}");
+        assert!(
+            row.message.contains("pre_remove") && row.message.contains("contained"),
+            "{row:?}"
+        );
+        // This run was started by hand, and the reason is true of it.
+        assert_eq!(run.trigger, "manual");
+        assert!(
+            row.message.contains("a cleanup, also one started by hand")
+                && !row.message.contains("no person in the app asked"),
+            "{row:?}"
+        );
+    }
+    assert!(
+        !run.issues.iter().any(|i| i.contains("Run limit reached")),
+        "{run:?}"
+    );
+}
+
+/// The level can change after the run has asked about the hook. The removal
+/// asks again, so the worktree stays all the same.
+#[cfg(unix)]
+#[test]
+fn a_level_that_changes_before_the_removal_still_keeps_the_worktree() {
+    use crate::isolation::effective::SavedPolicyForTest;
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("level-change-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (repo, stale) = worktree_with_cargo_target(&root);
+    let ran = root.join("torn-down");
+    let hooks = list_pre_remove_hook(&repo, &ran);
+    crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            prune_worktrees: true,
+            ..super::ReclaimScopes::none()
+        },
+    );
+    cleaner.inventory().unwrap();
+    let saved = cleaner.state().unwrap().config;
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "level-change-run");
+    let _run_lock = cleaner.lock("run.lock").unwrap();
+    let _native = SavedPolicyForTest::posture("native");
+    let mut contained = None;
+    cleaner
+        .perform_with_gate(&saved, &mut run, |_, _, _| {
+            contained.get_or_insert_with(|| SavedPolicyForTest::posture("contained"));
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(contained.is_some(), "the removal was started: {run:?}");
+    assert!(stale.is_dir() && !ran.exists(), "{run:?}");
+    let row = run
+        .items
+        .iter()
+        .find(|row| Path::new(&row.path) == stale)
+        .expect("a row for the worktree");
+    assert_eq!(row.status, "skipped", "{row:?}");
+    assert!(
+        row.message.contains("pre_remove") && row.message.contains("contained"),
+        "{row:?}"
     );
 }
 
@@ -2943,16 +3573,20 @@ fn a_process_naming_a_worktree_refuses_the_worktree_veto() {
         crate::sysload::procscan::processes_using(&worktree).is_ok_and(|pids| !pids.is_empty())
     });
     let verdict = super::quiet_worktree(worktree.to_str().unwrap(), None);
+    // The wider cache veto drops the clean-tree rule and nothing else.
+    let cache_verdict = super::quiet_worktree_cache(worktree.to_str().unwrap(), None);
     drop(child.stdin.take());
     let _ = child.kill();
     let _ = child.wait();
     assert!(seen, "the fixture process was never visible to the scan");
-    let refused = verdict.expect_err("a process names the worktree");
-    assert!(
-        refused.message().contains("process(es) use this worktree"),
-        "{}",
-        refused.message()
-    );
+    for verdict in [verdict, cache_verdict] {
+        let refused = verdict.expect_err("a process names the worktree");
+        assert!(
+            refused.message().contains("process(es) use this worktree"),
+            "{}",
+            refused.message()
+        );
+    }
 }
 
 /// A task store that cannot be read refuses the worktree-cache scope with a

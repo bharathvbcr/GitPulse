@@ -151,28 +151,27 @@ where
 
     // 4. Bridge migration receipt handoff (~/.config/waylode/migration-state.json).
     // Runs off the setup thread so cold/warm startup never blocks the event loop
-    // on codesign, keychain probes, SHA-256 config hashing, or fsync.
-    if let Err(error) = crate::supervisor::spawn_once(
-        "bridge-handoff",
-        "bridge migration handoff",
-        || match crate::desktop::bridge_migration::run_bridge_handoff_default() {
-            Ok(receipt) => {
-                log::info!(
-                    target: "setup",
-                    "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
-                    receipt.source_signing_mode,
-                    receipt.config_checksums.len(),
-                    receipt.keychain_services.len()
-                );
+    // on codesign, SHA-256 config hashing, or fsync.
+    if let Err(error) =
+        crate::supervisor::spawn_once("bridge-handoff", "bridge migration handoff", || {
+            match crate::desktop::bridge_migration::run_bridge_handoff_default() {
+                Ok(receipt) => {
+                    log::info!(
+                        target: "setup",
+                        "bridge migration receipt ready: signing_mode={} configs={}",
+                        receipt.source_signing_mode,
+                        receipt.config_checksums.len()
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "setup",
+                        "bridge migration receipt skipped: {error}"
+                    );
+                }
             }
-            Err(error) => {
-                log::warn!(
-                    target: "setup",
-                    "bridge migration receipt skipped: {error}"
-                );
-            }
-        },
-    ) {
+        })
+    {
         log::warn!(target: "setup", "bridge migration handoff did not start: {error}");
     }
 

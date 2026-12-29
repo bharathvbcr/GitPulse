@@ -1,7 +1,8 @@
 # The nightly channel: a prerelease of main, cut daily when main has moved.
 #
 #   plan      decide (scripts/nightly-plan.mjs): main moved since the last
-#             nightly, ci.yml green for its HEAD, no tag for today yet
+#             nightly, ci.yml green for its HEAD, no tag for today yet. It runs
+#             only on main: from any other ref its first step fails the run
 #   tag       in the CI checkout only, bump EVERY version manifest and lockfile
 #             (scripts/bump-release-version.mjs --nightly), commit that DETACHED
 #             (never on main) and push the tag nightly-YYYYMMDD. A tag pushed
@@ -67,7 +68,19 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       head: ${{ steps.plan.outputs.head }}
     steps:
-      # Always the default branch: a dispatch from another ref must not ship it.
+      # First, before anything is tagged, built or signed. A dispatch can name any
+      # ref, the signing environment admits a v* tag, and this workflow builds
+      # main whatever ref started it, so a run from a tag would sign main.
+      - name: Refuse Every Ref But main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Nightly runs only on main, not on '$REF'. Start it without --ref, or with --ref main."
+            exit 1
+          fi
+
+      # Always the default branch.
       - name: Checkout Default Branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -182,9 +195,32 @@ jobs:
   sign:
     name: Sign Updater Payloads
     needs: [plan, tag, build]
+    # Holds on its own, whatever `needs` says (see plan's first step).
+    if: ${{ github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
     uses: ./.github/workflows/sign-installers.yml
+    # By name, so that the called jobs get the values of the release-signing
+    # environment they run in. This job runs in no environment and reads none.
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+      APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+      WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     with:
       commit: ${{ needs.tag.outputs.commit }}
       version: ${{ needs.plan.outputs.version }}

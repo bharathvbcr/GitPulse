@@ -114,6 +114,10 @@ not published upstream releases.
   both build without warnings in debug and release without them. Retire the
   remaining allow when a published TAO adopts the current bindings.
 
+- `tauri/Cargo.toml` names its build script (`build = "build.rs"`). Cargo finds
+  that file by itself, but Dependabot copies only the manifests, and Cargo then
+  refuses a package with `links` and no build script. Every grouped Cargo update
+  that reached this crate failed on it. Keep the line on each refresh.
 - Tauri's Android library (`tauri/mobile/android/build.gradle.kts`) moves
   `jackson-databind` and `jackson-datatype-json-org` from 2.15.3 to 2.18.12,
   the newest release of the 2.18 line. 2.15.3 is affected by GitHub advisories
@@ -130,15 +134,13 @@ test; release verification is recorded in `docs/DEPENDENCY_HEALTH.md`.
 
 ## Maintenance
 
-`.github/codeql/codeql-config.yml` excludes this directory from CodeQL default
-setup, but the file only takes effect once a person attaches it in GitHub
-Settings, and until then the framework crates are analysed. So the port
-carries one fix of its own: `libappindicator-sys` measures its bindgen layout
-tests with `::std::mem::offset_of!` instead of `&(*ptr::null::<T>()).field`,
-which built a reference from a null pointer (undefined behaviour, and 40
+CodeQL scans this directory, because it ships. So the port carries one fix of
+its own: `libappindicator-sys` measures its bindgen layout tests with
+`::std::mem::offset_of!` instead of `&(*ptr::null::<T>()).field`, which built a
+reference from a null pointer (undefined behaviour, and 40
 `rust/access-invalid-pointer` alerts). The offsets asserted are unchanged. The
-WRY cookie conversion is not a GitPulse sink; do not "fix" it in the port.
-Revisit the exclusion when a published upstream replaces a snapshot.
+WRY cookie conversion is not a GitPulse sink; do not "fix" it in the port. Its
+alerts are dismissed as false positives.
 
 Unlike `../vendored`, these are intentionally maintained local ports. Do not
 refresh them with the sibling repository vendor command. For an update:

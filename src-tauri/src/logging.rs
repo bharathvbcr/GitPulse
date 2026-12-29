@@ -834,9 +834,33 @@ fn exe_stem() -> Option<String> {
         .map(|s| s.to_string_lossy().into_owned())
 }
 
-/// Where the platform keeps a user's application logs.
+/// Where the platform keeps a user's application logs. `None` for root when that
+/// is among another user's files.
 fn default_log_dir() -> Option<PathBuf> {
-    platform_log_dir("Waylode")
+    let dir = platform_log_dir("Waylode")?;
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` takes nothing, cannot fail and touches no memory.
+        if is_root_in_a_users_folder(unsafe { libc::geteuid() }, &dir) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Whether root would write among a user's files, going by who owns `dir`, or the
+/// nearest folder above it that exists. `sudo` on macOS keeps the user's `HOME`,
+/// and a private folder or file that root makes there shuts out that user's own
+/// Waylode from then on. A folder that cannot be examined counts as a user's.
+#[cfg(unix)]
+fn is_root_in_a_users_folder(euid: u32, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    euid == 0
+        && dir
+            .ancestors()
+            .map(fs::metadata)
+            .find(|found| !matches!(found, Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+            .is_some_and(|found| found.map_or(true, |metadata| metadata.uid() != 0))
 }
 
 /// The directory the transition-era `gitpulse*` binaries still write to.
@@ -2867,6 +2891,27 @@ mod tests {
             assert_eq!(stem, shipped);
             assert!(!dir.as_os_str().is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_keeps_no_log_among_a_users_files() {
+        use std::os::unix::fs::{chown, MetadataExt as _};
+        let home = tempfile::tempdir().expect("home");
+        let logs = home.path().join("Library/Logs");
+        fs::create_dir_all(&logs).expect("logs");
+        if fs::metadata(&logs).expect("logs").uid() == 0 {
+            // Run as root, as in a container: give the folder to somebody.
+            assert!(!is_root_in_a_users_folder(0, &logs), "root's own");
+            chown(&logs, Some(501), None).expect("chown");
+        }
+        assert!(is_root_in_a_users_folder(0, &logs), "there already");
+        assert!(
+            is_root_in_a_users_folder(0, &logs.join("Waylode")),
+            "not made yet"
+        );
+        assert!(!is_root_in_a_users_folder(501, &logs), "not root");
+        assert!(!is_root_in_a_users_folder(0, Path::new("/not-there/logs")));
     }
 
     /// A relative `XDG_STATE_HOME` or `HOME` would put the durable log inside

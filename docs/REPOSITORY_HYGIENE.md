@@ -23,7 +23,7 @@ with it.
 
 The **shared-cache review** is host-wide, not per repository. It measures caches
 owned by the host — the Cargo registry, `GOCACHE`, the npm cache and their peers
-— which `cmd_cache_inventory` reports without taking a repository argument.
+— which `cmd_cache_inventory` reports the same from every repository.
 One switch and one weekly stamp therefore serve the whole host: enabling it
 anywhere enables it everywhere, and reviewing from one repository satisfies the
 week for all of them. It is measurement only; nothing is removed without a
@@ -35,6 +35,15 @@ and the other `workbench.sqlite.<stamp>.bak` copies), with size and age. They
 are the only way back from an upgrade, so they are removed only through a
 `backup:<file name>` preview you confirm: no retention age, scheduled hygiene run
 or agent-driven cleanup selects them.
+
+**Old compiler caches** are in the list too. 0.2.0-beta.1 and 0.2.0-beta.2 kept
+compiled Rust dependencies in `<git-common-dir>/gitpulse/build-cache`; the cache is
+per user now and nothing uses those folders. The list has the one of the repository
+on screen and those of the repositories under the cleaner's roots, exclusions left
+out, each with its size. **Remove this old cache** previews an
+`old-compiler-cache:<folder>` target, and the removal asks in a native dialog. The
+backend accepts only such a folder of a repository in that list. No schedule,
+steward or agent run can remove one.
 
 Settings written by an earlier build were a single flat record per repository.
 Each one is adopted the next time its repository is opened: a retention that
@@ -152,10 +161,11 @@ promoted to a user action to get past the governor.
 
 ### Reclaim scopes (two on by default, none used before a preview)
 
-Four settings widen what the scheduled cleaner deletes. Build caches in idle
+Five settings widen what the scheduled cleaner deletes. Build caches in idle
 linked worktrees (`worktree_caches`) and agent scratch builds
 (`agent_scratch_builds`) are on by default; the per-directory uncommitted-work
-veto and stale-worktree removal are off. On or off, no run — scheduled, in-app,
+veto, stale-worktree removal and cleaning caches in worktrees with uncommitted
+work are off. On or off, no run — scheduled, in-app,
 manual, headless or steward-driven — uses any of them until a person has
 previewed the current set with **Inspect saved roots**. A new install therefore
 shows the scopes on with the "inspect first" notice, and removes nothing until
@@ -182,6 +192,7 @@ its issues, and the Settings page stops showing the set as previewed.
 | Setting | What it adds | Vetoes kept |
 | --- | --- | --- |
 | **Reclaim build caches in idle linked worktrees** (`scopes.worktree_caches`) | Linked worktrees under the roots (including `.claude/worktrees/*` and `.gitpulse/worktrees/*`, which discovery never enters) are inventoried, and the caches worktree creation clones into them (`target`, `.turbo`) become candidates | No process working anywhere in the worktree; its tree clean; no task lease in the main checkout's store naming its branch (or naming none), and none at all in the worktree's own store; producer evidence, ignored and untracked; nothing open; nothing modified for the idle days. Budgeted by clone-private bytes, not logical size |
+| **Also clean caches in worktrees with uncommitted work** (`scopes.dirty_worktree_caches`, off by default; does nothing while `worktree_caches` is off) | Widens the row above to linked worktrees that hold uncommitted work, and to every build cache with producer evidence (`.next`, `.vite`, Python tool caches, `.gocache`, Gradle `build`, CMake build folders, ...) | As above without the clean-tree rule. Dependencies and virtual environments are never offered. Nothing modified for `scopes.worktree_cache_idle_days` (default 7, minimum 1), which replaces the idle days above while this is in use. Used only when the exact saved set was previewed; the narrower row's automatic run never includes it. The steward's disk-pressure pass does not use it |
 | **Judge uncommitted work per project** (`scopes.per_tree_vetoes`) | Uncommitted work refuses a repository's output only when it is in the project directory that produced it | Task leases stay repository-wide; every other check unchanged |
 | **Remove stale linked worktrees** (`scopes.prune_worktrees`) | Linked worktrees the stale-worktree report calls stale are removed with `git worktree remove`, never forced; the branch is kept | No process inside, clean, unlocked, no task lease in either store, idle at least a day, and integrated into the main worktree's branch or idle past the idle days; a detached HEAD must be integrated |
 | **Remove agent scratch builds** (`scopes.agent_scratch_builds`) | Cargo build folders agents leave outside any repository scan: in `<temp>/claude-<uid>/<project>/<session>/scratchpad` of a session that is finished, in `.gitpulse/scratch` or `tmp` of a checkout (the repository and each of its linked worktrees under the roots) when git ignores them, and Cargo targets (`target` or `*-target`) directly under a checkout's `.claude/`, including the copy a new session worktree is seeded with (only the target folder, never config or skills; a never-built-in copy is called out as such) | producer evidence (`.rustc_info.json`, a file Cargo writes, beside a `CACHEDIR.TAG` carrying the cache-directory signature `8a477f597d28d172789f06886806bc55`; that signature is the generic one every tool following the cache-directory convention writes, not Cargo's own, so it is evidence of a cache directory and `.rustc_info.json` and the layout check carry the rest; a directory merely named `target` is kept); the folder's top level holds only what Cargo, rustdoc and the coverage tools write (`CACHEDIR.TAG`, `.rustc_info.json`, `.future-incompat-report.json`, `.rustdoc_fingerprint.json`, `*.profraw`, `*.profdata`, `.DS_Store`, profile directories recognised by `.cargo-lock`, `.fingerprint` or `deps`, a target-triple directory holding one, `doc`, `package`, `tmp`, and a nested marked target such as `llvm-cov-target`), so a folder anyone keeps their own files in, or a symlink at its top level, is kept and named; in a checkout's `.gitpulse/scratch` and `tmp` only folders named `target`, `<name>-target` or `target-<name>` are offered; in a session's scratchpad a plain folder with such a name that wraps real targets is looked into one level, each child judged as a target of its own and the wrapper never removed; no symlink on the way and the path inside the scope root; DevCouncil's `protected_artifact` on the path relative to the scope root (`<checkout>/tmp`, `<checkout>/.gitpulse/scratch`, the scratchpad, `.claude`: the root's own name is not consulted, every name between it and the target is) and `protected_entry` on every entry; no entry on a different device than the target (a mount point keeps it); a strict walk of at most 600,000 entries or 45 seconds, past which it is kept as "too large to verify"; no process uses it (working directory, executable, argument or environment) and none of your processes was unreadable; for a scratchpad, the folder name is a session id the Claude registry does not list as running, the Claude detector could look (a detector that could not look is **could not be checked**, not "kept"), and no running Claude session lacks an id (a session the registry names no id for is matched through the `--session-id` on its command line; the bundled ripgrep and the browser bridge are not sessions; one with neither keeps every session folder, is stated once as its own sentence naming how many, and the folders are offered again when that count is zero) (Codex, Antigravity, DevCouncil and Manvi sessions never keep a scratchpad: they cannot hold one); git's answers to "is it ignored" and "is anything tracked" are three-valued, and one git could not give (shed under load, untrusted repository, timeout) keeps the folder as **could not be checked**, counted as unexamined so the next run comes sooner, never as "not ignored"; nothing modified within `scopes.agent_scratch_days` (default 7, minimum 7). The scratchpad and every other file in it stay. A session folder must also be quiet: the newest file in the folder and in the top levels of its `tasks/` and `scratchpad/` is at least `scopes.agent_scratch_days` old (a running session writes there continually, so this holds for a Claude process the detector does not recognise or a session whose id changed after launch; a modification time in the future keeps it; a listing that could not be read, or one of more than 5,000 entries, is **could not be checked**). What could not be looked at follows one rule. A lasting property of one folder is an answer about it: permission denied on a folder or marker, or a listing over its entry bound (5,000 for a session folder's listings, 5,000 for a target's top level) is kept with a reason that says so ("Waylode may not read it", "more than N entries"), listed, never offered, and the scan stays complete, so the other scopes stay approvable. A could-not-look that may clear on its own (the host shed the check, the process table or a process could not be read, a time budget ran out, a cancelled walk, any other I/O error) is **could not be checked**, never "kept" and never "fine", and marks the scan incomplete. Those folders are counted apart from repositories shed under load, and the "inspect again when the host is less busy" advice appears only when load was the reason. The worktree-cache scope's lease and main-checkout checks keep their plain "skipped" refusal. The delete step judges each candidate again from scratch, reads the process table once more immediately before the first deletion, and stops at the run's byte cap, which is charged the bytes actually removed: a removal that stopped part-way (a build that started in the folder, an entry that changed) is reported as **partly removed** with the bytes it did take, and those bytes count against the cap. Bytes are counted per file, not per name: Cargo hard-links heavily (an uplifted binary beside its `deps` copy), so a file counts once, and only when every one of its names is inside the folder; a file that keeps a name outside it is not freed and is not counted. Removing one name of a hard-linked file changes the change time of the others, which the removal expects for a file it has already unlinked a name of (size and modification time are still checked); a file none of whose names it has touched is checked in full, as before. This engine also removes local repository build folders, so the repository scope had the same defect and has the same fix. The recency guard excuses only the modification time of the directory whose entry the run itself removed (the scratchpad or the wrapper folder), only from the instant before its first removal there, and reads what is inside instead: a file a live session writes afterwards, in `scratchpad/`, in a wrapper or in `tasks/`, still keeps the folder. A partly removed target leaves itself with a new time, so its siblings are kept for that retention period and say so. The guard sees only the top level of the session folder, `tasks/` and `scratchpad/`, and Finder writing `.DS_Store` there keeps a folder "recent"; both are limits. For a parent directory the run itself removed from (recorded per directory, only once a removal there unlinked something), a session that only deletes files there, or moves in a file with an old date, leaves no trace for the guard; the process check is what covers a live session. The window that remains is stated plainly: a build that starts after that last reading and before the removal reaches its folder is not prevented. Removal stops at the first entry that changed since the review, so such a build can lose what the removal had already deleted from its folder before it noticed, and the run says so |
@@ -189,6 +200,11 @@ its issues, and the Settings page stops showing the set as previewed.
 The idle threshold (`scopes.worktree_idle_days`) defaults to 7 days and cannot
 go below DevCouncil's scheduled-retention minimum of 7. `node_modules` is never
 offered: DevCouncil's `protected_artifact` preserves it.
+
+`dirty_worktree_caches` and `worktree_cache_idle_days` are left out of
+`hygiene/state.json` at their defaults, so an older file and its recorded
+preview read as off. Once either is changed, a build from before them refuses
+the file rather than misreading it, as with `long_lived_paths`.
 
 With the scratch scope on, the inventory also lists every folder it left alone
 with the reason, and temp directories in the user temp area that nobody can
@@ -331,8 +347,9 @@ file or move it away. Earlier files are not read while `WAYLODE_TOOL_CONFIG` is
 set. A scope turned off is written explicitly
 (`false`) so it reads back off.
 
-The newest 20 runs retain exact target paths, before/after logical bytes, skips,
-errors and partial outcomes. An item is journaled before mutation; failed journal
+Up to 20 of the newest runs retain exact target paths, before/after logical bytes,
+skips, errors and partial outcomes. The saved state stays within 1 MiB; the oldest
+finished runs are dropped first. An item is journaled before mutation; failed journal
 writes stop further work. Interrupted operations are reported, never replayed.
 Source, environments, downloads and Git history are outside the scheduled scope.
 Shared package caches keep their native retention and explicit manual actions.

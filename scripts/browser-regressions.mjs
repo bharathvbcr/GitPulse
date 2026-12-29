@@ -46,7 +46,12 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * has 480. `repo-tabs`
  * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
  * headless software WebKitGTK), and `terminal` took 243-270 s under software
- * WebKitGTK before about 58 checks were added, so it and `terminal-rust` have 480.
+ * WebKitGTK before about 58 checks were added. With 497 checks on Linux and 498
+ * on the Mac, `terminal-rust` took 375.2 s and 396.4 s on the CI runners (run
+ * 51909973285), and `terminal` took 365.7 s and 387.9 s. `terminal-rust` has 517
+ * checks since, so 480 left too little for a slow runner and both have 580. That
+ * is just under the 590 a scaled deadline may reach: the native runners refuse
+ * more than 600.
  * `overview` runs 15 scenarios, and one that is stuck waits 40 s of its own, so it
  * has 120 to name two of them. `rust-terminal` opens some 200 terminals: 9 to 22 s
  * on a development Mac, and 113 s there without a graphics card, so it has 480 too.
@@ -54,7 +59,7 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 480, "terminal-rust": 480, "terminal-shift": 120, "rust-terminal": 480, coverage: 120, "repo-tabs": 120, overview: 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 580, "terminal-rust": 580, "terminal-shift": 120, "rust-terminal": 480, coverage: 120, "repo-tabs": 120, overview: 120 }));
 
 /**
  * @param {string} harness
@@ -67,6 +72,37 @@ export function harnessDeadlineSeconds(harness, env = process.env) {
   const scale = Number(rawScale);
   if (!Number.isFinite(scale) || scale < 1 || scale > 5) return base;
   return Math.min(590, Math.ceil(base * scale));
+}
+
+/**
+ * Watches the requests a page makes, so one that stops says on which side: a
+ * request the server never answered, or a page that asked for nothing more.
+ * @param {() => string} since seconds since the start, for the last request
+ */
+export function requestLog(since) {
+  let count = 0;
+  let last = "none";
+  /** @type {Map<object, string>} */
+  const open = new Map();
+  let cut = 0;
+  return {
+    /** @param {{ url?: string }} request @param {import("node:events").EventEmitter & { writableFinished?: boolean }} response */
+    seen(request, response) {
+      count++;
+      const url = request.url ?? "unknown";
+      last = `${url} at ${since()}s`;
+      open.set(response, url);
+      response.once("close", () => {
+        open.delete(response);
+        if (!response.writableFinished) cut++;
+      });
+    },
+    summary() {
+      const waiting = [...open.values()];
+      const more = waiting.length > 5 ? ` and ${waiting.length - 5} more` : "";
+      return `${count} HTTP requests; last: ${last}; ${waiting.length ? `not answered: ${waiting.slice(0, 5).join(", ")}${more}` : "all answered"}${cut ? `; ${cut} cut off` : ""}`;
+    },
+  };
 }
 
 /** Rows a complete harness run reports; fewer means it stopped early. */
@@ -494,10 +530,9 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   let browser;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let deadline;
-  let requests = 0;
-  let lastRequest = "none";
   const started = Date.now();
   const since = () => ((Date.now() - started) / 1000).toFixed(1);
+  const requests = requestLog(since);
   /** The page's own account of how far it got (harness/progress.ts), with when. */
   const progress = { first: "", last: "" };
   /** When the server finished starting, for the timing line. */
@@ -509,7 +544,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   const startDeadline = () => {
     clearTimeout(deadline);
     deadline = setTimeout(
-      () => rejectCompleted(new Error(`Browser did not finish within ${seconds} seconds (${requests} HTTP requests; last: ${lastRequest}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`)),
+      () => rejectCompleted(new Error(`Browser did not finish within ${seconds} seconds (${requests.summary()}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`)),
       seconds * 1000,
     );
   };
@@ -517,7 +552,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     rejectCompleted = reject;
     if (engine !== "webview") startDeadline();
     receiver.configureServer = (server) => {
-      server.middlewares.use((request, _response, next) => { requests++; lastRequest = request.url ?? "unknown"; next(); });
+      server.middlewares.use((request, response, next) => { requests.seen(request, response); next(); });
       server.middlewares.use(reportPath.replace("/__gp_result/", "/__gp_progress/"), (request, response) => {
         let body = "";
         request.setEncoding("utf8");

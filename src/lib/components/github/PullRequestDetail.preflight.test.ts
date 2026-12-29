@@ -22,6 +22,25 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(source).toContain("sharedPrOrder");
   });
 
+  it("unlocks diagnostics for all check buckets, wires rerun/cancel IPCs, log search/steps, and diff annotation jumps", () => {
+    expect(source).not.toContain('{#if check.bucket === "fail"}');
+    // The one way these are sent confirms first: see checkActions.test.ts.
+    expect(source).toContain("confirmAndRunCheckAction(repoPath, action, detail.repository)");
+    expect(source).not.toContain("cmd_github_rerun_run");
+    expect(source).not.toContain("cmd_github_cancel_run");
+    expect(source).toContain('data-testid="pr-check-rerun-failed"');
+    expect(source).toContain('data-testid="pr-check-rerun-job"');
+    expect(source).toContain('data-testid="pr-check-cancel-run"');
+    expect(source).toContain('data-testid="pr-check-log-steps"');
+    expect(source).toContain('data-testid="pr-check-log-search"');
+    expect(source).toContain('data-testid="pr-check-log-prev-error"');
+    expect(source).toContain('data-testid="pr-check-log-next-error"');
+    expect(source).toContain('data-testid="pr-check-annotation-jump"');
+    expect(source).toContain("annotations={loadedAnnotations}");
+    expect(source).toContain("jumpTarget={annotationJumpTarget}");
+    expect(source).toContain("checkIsActionsJob(check)");
+  });
+
   it("passes override_preflight and override_reason on create and merge actions", () => {
     expect(source).toContain("override_preflight: overridePreflight");
     expect(source).toContain("override_reason: trimmedReason");
@@ -158,5 +177,55 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     // The live head is only compared afterwards, to read the detail again.
     expect(load.slice(load.indexOf("await invoke")).match(/detail\?\.head_oid/g)).toHaveLength(1);
     expect(load).toContain('if (next && patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();');
+  });
+});
+
+describe("PullRequestDetail branch-protection checklist, fail-closed merge button, and lifecycle controls", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+  it("renders the structured branch-protection checklist and fallback notice inside Local Preflight", () => {
+    expect(source).toContain("buildBranchProtectionChecklist(detail, preflight)");
+    expect(source).toContain('data-testid="pr-branch-protection-checklist"');
+    expect(source).toContain('data-testid="pr-bp-item-{item.id}"');
+    expect(source).toContain('data-testid="pr-branch-protection-fallback"');
+  });
+
+  it("disables Merge whenever preflight or branch protection blocks unless overridePreflight is toggled", () => {
+    expect(source).toContain("const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));");
+    expect(source).toContain("const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));");
+    expect(source).toContain("const mergeDisabled = $derived(");
+    expect(source).toContain("busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight)");
+    expect(source).toContain('data-testid="pr-merge-btn"');
+    expect(source).toContain("disabled={mergeDisabled}");
+  });
+
+  it("exposes all 7 lifecycle controls including auto-merge in PullRequestDetail.svelte", () => {
+    expect(source).toContain('data-testid="pr-lifecycle"');
+    expect(source).toContain("PullRequestEditForm");
+    expect(source).toContain("Mark ready for review…");
+    expect(source).toContain("Convert to draft…");
+    expect(source).toContain("Update branch…");
+    expect(source).toContain("Rebase branch…");
+    expect(source).toContain("Enable auto-merge…");
+    expect(source).toContain("Disable auto-merge…");
+    expect(source).toContain("Close…");
+    expect(source).toContain("Reopen…");
+    expect(source).toContain('kind: "enable_auto_merge"');
+    expect(source).toContain('kind: "disable_auto_merge"');
+    const autoMergeAction: PrAction = {
+      kind: "enable_auto_merge",
+      number: 42,
+      method: "squash",
+      head_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      override_preflight: false,
+    };
+    expect(autoMergeAction.kind).toBe("enable_auto_merge");
+  });
+
+  it("offers auto-merge only where the policy allows it, behind the same preflight as Merge", () => {
+    expect(source).toContain("{:else if preflight?.auto_merge_allowed}");
+    expect(source).toContain('onclick={() => void merge("auto")}');
+    expect(source).toContain('onclick={() => void merge("now")}');
+    expect(source.match(/disabled=\{mergeDisabled\}/g)).toHaveLength(2);
   });
 });

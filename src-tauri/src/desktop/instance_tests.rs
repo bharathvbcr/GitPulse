@@ -2767,11 +2767,11 @@ fn terminal_orchestrate_roundtrips_over_the_mailbox_and_refuses_when_unattached(
     assert_eq!(reply["parent_session_id"], "term-100-1");
 }
 
-/// The teardown caller's token is the one field `AgentDeliver` gained. A request
-/// that carries none keeps the frame an older owner accepts (the enum refuses
-/// unknown fields), and no other request may carry one.
+/// Who asks is what `AgentDeliver` gained. A request that names nobody keeps the
+/// frame an older owner accepts (the enum refuses unknown fields), and only a
+/// teardown or a kickoff may name anyone.
 #[test]
-fn agent_deliver_carries_a_caller_token_for_a_teardown_only() {
+fn agent_deliver_names_its_caller_for_a_teardown_or_a_kickoff_only() {
     let deliver = |peer_id: &str, caller_token: Option<&str>| Request::AgentDeliver {
         id: "agtdlv-1".into(),
         repo: "/repo/wt".into(),
@@ -2783,13 +2783,17 @@ fn agent_deliver_carries_a_caller_token_for_a_teardown_only() {
         prompt: None,
         task_id: None,
         caller_token: caller_token.map(str::to_string),
+        caller_session_id: None,
+        caller_thread: None,
     };
     let token = format!("gpst_{}", "a".repeat(64));
 
     let bare = deliver("teardown:idle", None);
     assert_eq!(bare.validate(), Ok(()));
     let frame = serde_json::to_value(&bare).unwrap();
-    assert!(frame.get("caller_token").is_none(), "{frame}");
+    for field in ["caller_token", "caller_session_id", "caller_thread"] {
+        assert!(frame.get(field).is_none(), "{frame}");
+    }
 
     let with_token = deliver("teardown:terminal:force", Some(&token));
     assert_eq!(with_token.validate(), Ok(()));
@@ -2807,6 +2811,45 @@ fn agent_deliver_carries_a_caller_token_for_a_teardown_only() {
         .is_err());
     let long = "a".repeat(MAX_NATIVE_ID + 1);
     assert!(deliver("teardown:managed", Some(&long)).validate().is_err());
+
+    let from = |peer_id: &str, on: Option<&str>, session: Option<&str>, thread: Option<&str>| {
+        Request::AgentDeliver {
+            id: "agtdlv-2".into(),
+            repo: "/repo/wt".into(),
+            peer_id: peer_id.into(),
+            msg_id: "msg-1".into(),
+            spawn: on.map(str::to_string),
+            provider: Some("claude".into()),
+            branch: None,
+            prompt: None,
+            task_id: None,
+            caller_token: session.map(|_| token.clone()),
+            caller_session_id: session.map(str::to_string),
+            caller_thread: thread.map(str::to_string),
+        }
+    };
+    for request in [
+        from("kickoff:edit", Some("terminal"), Some("term-1-1"), None),
+        from("kickoff-check:terminal:edit", None, Some("term-1-1"), None),
+        from("kickoff-check:managed:", None, None, Some("a-thread")),
+    ] {
+        assert_eq!(request.validate(), Ok(()));
+        let frame = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&frame).unwrap(), request);
+    }
+    for (session, thread) in [
+        (Some("term-1-1"), None),
+        (None, Some("a-thread")),
+        (Some(""), None),
+        (None, Some("a\nb")),
+    ] {
+        assert!(from("peer-agy-1", None, session, thread)
+            .validate()
+            .is_err());
+    }
+    assert!(from("kickoff:edit", Some("terminal"), None, Some("a\nb"))
+        .validate()
+        .is_err());
 }
 
 #[test]
@@ -2826,6 +2869,8 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         prompt: None,
         task_id: None,
         caller_token: None,
+        caller_session_id: None,
+        caller_thread: None,
     };
 
     // Unattached owner refuses cleanly.

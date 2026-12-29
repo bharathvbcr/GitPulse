@@ -3,7 +3,9 @@
 
 //! GitHub, Firebase and local CI commands.
 
+use super::policy::guard_naming_rule as guard;
 use super::*;
+use crate::github::pr_preflight::BaseSource;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
@@ -252,6 +254,34 @@ pub async fn cmd_github_review_requests(
     off_thread(crate::github::inbox_sync::load_review_requests).await
 }
 
+/// Lists pull request templates in `.github/` and `docs/` for the inline PR composer.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_templates(
+    repo_path: String,
+) -> Result<Vec<crate::github::PrTemplateInfo>, IpcError> {
+    off_thread(move || crate::github::list_pr_templates(&repo_path)).await
+}
+
+/// Builds a deterministic PR title and body from local `base..head` commits.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_fill_from_commits(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PrDraftSuggestion, IpcError> {
+    off_thread(move || crate::github::fill_pr_draft_from_commits(&repo_path, &base, &head)).await
+}
+
+/// Cross-repository open PR inbox backed by `gh search prs` (`author:@me`,
+/// `review-requested:@me`, `involves:@me`), loaded lazily on tab switch.
+#[tauri::command(async)]
+pub async fn cmd_github_cross_repo_inbox(
+    scope: crate::github::CrossRepoInboxScope,
+    limit: Option<usize>,
+) -> Result<crate::github::CrossRepoPrInbox, IpcError> {
+    off_thread(move || crate::github::load_cross_repo_pr_inbox(scope, limit)).await
+}
+
 /// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
 /// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
 #[tauri::command(async)]
@@ -269,6 +299,27 @@ pub async fn cmd_github_pr_diff(
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+}
+
+/// Has Manvi review a pull request. Sends its changes, title and description
+/// to the model in `confirmed`, so it refuses without `consent`, while the
+/// setting is off, and for any other model.
+#[tauri::command(async)]
+pub async fn cmd_github_manvi_review(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    consent: bool,
+    confirmed: crate::github::manvi_review::ManviReviewTarget,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_review::ManviReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_review::review_pull_request(
+            &workbench, &repo_path, number, &head_oid, consent, &confirmed,
+        )
+    })
+    .await
 }
 
 /// One page of a pull request's changed files, for a diff too large to load
@@ -292,6 +343,48 @@ pub async fn cmd_github_pr_file_diff(
 ) -> Result<crate::github::PullRequestFileDiff, IpcError> {
     off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
         .await
+}
+
+/// Lists commits in a pull request via `pulls/{number}/commits` for single-commit
+/// and incremental range filtering. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commits(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestCommitsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_commits(&repo_path, number)).await
+}
+
+/// Compares two commits or refs via `compare/{base}...{head}` for single-commit
+/// or incremental pull request review. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_compare(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PullRequestCompare, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_compare(&repo_path, &base, &head)).await
+}
+
+/// Fetches decoded file content from GitHub (`contents/{path}?ref=...` or
+/// `git/blobs/{sha}`) for remote hunk context expansion and missing-patch inspection.
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_content(
+    repo_path: String,
+    file_path: String,
+    ref_name: String,
+    blob_sha: Option<String>,
+) -> Result<crate::github::PullRequestFileContent, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_file_content(
+            &repo_path,
+            &file_path,
+            &ref_name,
+            blob_sha.as_deref(),
+        )
+    })
+    .await
 }
 
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
@@ -327,13 +420,16 @@ pub async fn cmd_github_pr_check_logs(
     repo_path: String,
     check_run_id: u64,
     head_oid: String,
+    is_actions_job: Option<bool>,
 ) -> crate::github::CheckRunLogsReport {
     let fallback_head = head_oid.clone();
+    let is_actions = is_actions_job.unwrap_or(true);
     off_thread(move || {
         Ok::<_, String>(crate::github::fetch_check_run_logs_cached(
             &repo_path,
             check_run_id,
             &head_oid,
+            is_actions,
         ))
         .map_err(CommandError::from)
     })
@@ -352,9 +448,16 @@ pub async fn cmd_github_pr_preflight(
     repo_path: String,
     number: Option<u64>,
     base_ref: Option<String>,
+    head_ref: Option<String>,
 ) -> Result<crate::github::pr_preflight::PrPreflightReport, IpcError> {
     off_thread(move || {
-        crate::github::pr_preflight::preflight_pull_request(&repo_path, number, base_ref.as_deref())
+        crate::github::pr_preflight::preflight_against(
+            &repo_path,
+            number,
+            base_ref.as_deref(),
+            BaseSource::Read,
+            head_ref.as_deref(),
+        )
     })
     .await
 }
@@ -580,6 +683,7 @@ pub async fn cmd_github_pr_action(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let mut created_from = None;
         let argv = match &action {
             crate::github::PrAction::ToggleChecklistItem {
                 number,
@@ -616,10 +720,10 @@ pub async fn cmd_github_pr_action(
                 crate::github::pr_action_argv(&remote, &edit, None)?
             }
             crate::github::PrAction::Create { .. } => {
-                let head = GitReader::current_branch(&repo_path)?
-                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
-                    .transpose()?;
-                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+                let (named, branch) =
+                    crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+                created_from = Some(branch);
+                crate::github::pr_action_argv(&remote, &named, None)?
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
@@ -635,11 +739,14 @@ pub async fn cmd_github_pr_action(
             } => {
                 coordinator.enforce_create_gate(
                     &repo_path,
-                    base,
-                    None,
-                    draft,
-                    override_preflight,
-                    override_reason.as_deref(),
+                    &crate::github::PrCreateGate {
+                        head_ref: created_from.as_deref(),
+                        base_ref: base,
+                        base_source: BaseSource::Read,
+                        is_draft: draft,
+                        override_preflight,
+                        override_reason: override_reason.as_deref(),
+                    },
                 )?;
             }
             crate::github::PrAction::Merge {
@@ -657,6 +764,21 @@ pub async fn cmd_github_pr_action(
                     override_reason.as_deref(),
                 )?;
             }
+            crate::github::PrAction::EnableAutoMerge {
+                number,
+                ref head_oid,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_auto_merge_gate(
+                    &repo_path,
+                    number,
+                    head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
+            }
             crate::github::PrAction::Review { .. }
             | crate::github::PrAction::Comment { .. }
             | crate::github::PrAction::ToggleChecklistItem { .. }
@@ -667,6 +789,7 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Close { .. }
             | crate::github::PrAction::Reopen { .. }
             | crate::github::PrAction::UpdateBranch { .. }
+            | crate::github::PrAction::DisableAutoMerge { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
         }
         // Read before the gate is asked, so a head that moved leaves no record
@@ -759,6 +882,65 @@ fn desktop_ticket_item_for_pr_action(
     }
 }
 
+/// Asks whether `action` could open its pull request, and sends nothing: the
+/// create gate reads the branch it opens from, and policy judges the
+/// `gh pr create` line. Asked before that branch is pushed, so a refusal leaves
+/// nothing published. [`cmd_github_pr_action`] asks both again when it sends.
+/// `base_is_pushed` says the base branch is pushed in the same go, as in a
+/// stack, so the local one is what the merge is checked against.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_create_check(
+    repo_path: String,
+    action: crate::github::PrAction,
+    repository: String,
+    base_is_pushed: bool,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let (named, branch) = crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+        let argv = crate::github::pr_action_argv(&remote, &named, None)?;
+        let crate::github::PrAction::Create {
+            base,
+            draft,
+            override_preflight,
+            override_reason,
+            ..
+        } = &action
+        else {
+            return Err("Only a new pull request is checked before it is sent".into());
+        };
+        crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
+            &repo_path,
+            &crate::github::PrCreateGate {
+                head_ref: Some(&branch),
+                base_ref: base,
+                base_source: if base_is_pushed {
+                    BaseSource::Local
+                } else {
+                    BaseSource::Read
+                },
+                is_draft: *draft,
+                override_preflight: *override_preflight,
+                override_reason: override_reason.as_deref(),
+            },
+        )?;
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let Some(item) = desktop_ticket_item_for_pr_action(&named, &words) {
+            let ticket = crate::harness::approval_ticket::mint_desktop_ticket(
+                app_action(),
+                &remote.slug(),
+                vec![item],
+                None,
+            )?;
+            guard_with_ticket(&repo_path, &words, &ticket)?;
+        } else {
+            guard(&repo_path, &words)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Makes the remote called `name` the one every GitHub feature uses, through
 /// `gh repo set-default`, so gh in a terminal works with the same repository.
 #[tauri::command(async)]
@@ -832,19 +1014,24 @@ pub async fn cmd_github_trigger_workflow(
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a workflow run (`gh run rerun <id>`, `--failed`, or `--job <job_id>`),
+/// gated like every action.
 #[tauri::command(async)]
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
     repository: String,
+    mode: Option<String>,
+    job_id: Option<u64>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
-        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
+        let rerun_mode = crate::github::actions::RerunMode::from_ipc(mode.as_deref(), job_id)?;
+        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id, rerun_mode)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        let output =
+            crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id, rerun_mode)?;
         Ok(Guarded { policy, output })
     })
     .await

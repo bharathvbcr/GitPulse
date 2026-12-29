@@ -1346,9 +1346,13 @@ impl Resolver {
             // Go files. Let's check: we can simply not re-call `go_model.index`
             // during delta by passing a flag `index_go_model: bool`!
             self.index_file_pass1_inner(ext, &mut scratch_slice_types, false);
-            if ext.language == "rust" {
-                self.apply_rust_macro_facts_for_file(ext);
-            }
+        }
+        // Both follow globs from file to file, so every changed file has to be
+        // back in the tables first: one still missing reads as a file the index
+        // never had, whose names may be anything.
+        self.update_rust_opaque_publishers(changed, &mut before);
+        for ext in changed {
+            self.apply_rust_macro_facts_for_file(ext);
         }
         // Pass 2 reads the chains.
         let mut t_reexport_chains: BTreeSet<String> = BTreeSet::new();

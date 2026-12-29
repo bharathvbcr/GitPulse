@@ -51,7 +51,7 @@ describe("formatDiscardConfirm", () => {
       ["elsewhere", { title: "Other", working: true }],
     ]);
     const { message } = formatDiscardConfirm(plan([file("a")]), agents);
-    expect(message).toContain('active Mavi thread "Refactor" (1 file) is editing');
+    expect(message).toContain('active Manvi thread "Refactor" (1 file) is editing');
     expect(message).not.toContain("Other");
   });
 });

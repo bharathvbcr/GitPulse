@@ -53,9 +53,11 @@
 use super::WorkbenchError;
 use crate::engine::git_cli::{git_text, resolve_git_common_dir, resolve_git_dir};
 use crate::engine::worktree::{gitpulse_lane_container, GITPULSE_LANE_DIR as EXCLUDED};
+use crate::engine::worktree_hooks::HookCaller;
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::harness::removal::{Idle, IdleWorktree};
 use crate::harness::HostRoute;
+use crate::hooks::worktree::{read_setup_note, write_setup_note};
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -67,6 +69,9 @@ const MAX_SLUG: usize = 40;
 /// `git status` would show it) once the `post_create` hook has succeeded.
 /// `git worktree remove` takes it with the rest of that directory.
 const SETUP_COMPLETE: &str = "gitpulse-setup-complete";
+/// Written there, before that, when the repository's `post_create` hooks did not
+/// run, with the reason: asking for the same attempt again answers it as well.
+const SETUP_NOTICE: &str = "waylode-setup-notice";
 /// Written there, with the reason, when [`discard`] kept the worktree. A retry
 /// must not take a tree the person was told is still there for one a
 /// preparation died in, and rebuild it.
@@ -82,6 +87,9 @@ pub(super) struct Provisioned {
     made: Option<MadeWorktree>,
     /// Who asked for it.
     route: HostRoute,
+    /// Why the repository's `post_create` hooks did not run in it, when it lists
+    /// some and they did not.
+    pub hook_notice: Option<String>,
 }
 
 /// Who asks for a worktree to be given back.
@@ -95,8 +103,7 @@ pub(super) enum Reclaim {
 
 /// Who can clear away a worktree that Waylode could not: removing one with
 /// something in it needs force, which an agent's request never gets.
-pub(super) const REMOVE_IN_APP: &str =
-    "A person can remove it in the Waylode app, in the Worktrees panel.";
+pub(super) use crate::engine::worktree::REMOVE_IN_APP;
 
 /// What a refusal adds when the worktree made for it is still there.
 fn cleanup_note(provisioned: &Provisioned) -> String {
@@ -201,6 +208,14 @@ fn setup_complete(path: &Path) -> bool {
     resolve_git_dir(path).is_ok_and(|dir| dir.join(SETUP_COMPLETE).is_file())
 }
 
+/// Why the hooks did not run in the worktree made for the attempt `run`, as the
+/// answer that made it said. `None` when they did, when there are none, or when
+/// the attempt has no worktree of its own.
+pub(super) fn hook_notice_of(run: &Value) -> Option<String> {
+    let (_, path, _) = made_for(run)?;
+    read_setup_note(Path::new(&path), SETUP_NOTICE)
+}
+
 fn kept_because(path: &Path) -> Option<String> {
     let dir = resolve_git_dir(path).ok()?;
     std::fs::read_to_string(dir.join(KEPT)).ok()
@@ -213,7 +228,12 @@ fn kept_because(path: &Path) -> Option<String> {
 fn remove_half_made(found: &Provisioned) -> Result<(), CommandError> {
     let remove = crate::engine::worktree::remove_worktree_argv(&found.path, true);
     found.route.guard(&found.source, &remove.line())?;
-    let removal = crate::engine::worktree::remove_worktree(&found.source, &found.path, true)?;
+    let removal = crate::engine::worktree::remove_worktree(
+        &found.source,
+        &found.path,
+        true,
+        found.route.hook_caller(),
+    )?;
     finish_removal(found, &removal)
 }
 
@@ -269,6 +289,7 @@ fn provision_with(
             branch: branch.clone(),
             made: None,
             route,
+            hook_notice: read_setup_note(&path, SETUP_NOTICE),
         };
         if accepted || setup_complete(&path) {
             return Ok(found);
@@ -317,17 +338,18 @@ fn provision_with(
         false,
         Some(caches),
         // Approved hooks only: an unapproved file is reported, not run.
-        true,
+        Some(route.hook_caller()),
         crate::engine::worktree::DevmapMode::Stacked,
         crate::engine::worktree::TargetDir::New,
         &mut made,
     );
-    let provisioned = Provisioned {
+    let mut provisioned = Provisioned {
         source: selected.into(),
         path: path_text,
         branch,
         made,
         route,
+        hook_notice: None,
     };
     let created =
         created.map_err(|e| refused(format!("{}{}", e.message(), cleanup_note(&provisioned))))?;
@@ -371,6 +393,10 @@ fn provision_with(
     crate::sysload::note_launch_advisory(selected, advisory);
     if let Some(notice) = created.hook_notice {
         log::warn!(target: "workbench", "agent worktree {}: {notice}", provisioned.path);
+        if let Err(why) = write_setup_note(Path::new(&provisioned.path), SETUP_NOTICE, &notice) {
+            log::warn!(target: "workbench", "agent worktree {}: a repeated request will not hear of the hooks: {why}", provisioned.path);
+        }
+        provisioned.hook_notice = Some(notice);
     }
     if let Some(hook) = created.hook_error {
         // The repository's own setup did not finish (dependencies, seeds), so
@@ -523,7 +549,7 @@ pub fn plan_fork_target(
 
 /// What a removal left to say beyond "removed": the files that could not be
 /// deleted, the leftovers of earlier removals the sweep could not clear and a
-/// `pre_remove` hook that failed or was not approved.
+/// `pre_remove` hook that failed or did not run.
 /// Logged, and returned for a caller that reports it. `None` when nothing.
 fn removal_notice(
     path: &str,
@@ -590,7 +616,69 @@ impl Reclaimed {
             (Some(why), false) => format!("kept {}: {why}", self.path),
         }
     }
+
+    /// Leaves word of a sweep nobody watched in the repository's activity, which
+    /// the app shows: a lane that was kept, and one that went with something left
+    /// to say, such as a hook that did not run. A lane that simply went is not
+    /// mentioned, nor is one whose last word was the same, since a lane that stays
+    /// is met again at every start.
+    pub(super) fn tell_unwatched(&self, run: &Value) {
+        if self.kept_because.is_none() && self.cleanup_error.is_none() {
+            return;
+        }
+        let Some((main, _, _)) = made_for(run) else {
+            return;
+        };
+        let Some(repo) = main.to_str() else {
+            return;
+        };
+        // Nothing is written into a repository nobody trusts.
+        if crate::repository_trust::require(&main).is_err() {
+            return;
+        }
+        let mut said = self.describe();
+        if let Some(left) = &self.cleanup_error {
+            said.push_str("; ");
+            said.push_str(left);
+        }
+        said.truncate(said.floor_char_boundary(MAX_TOLD_BYTES));
+        let (action, outcome) = if self.removed {
+            ("worktree.removed", crate::ledger::Outcome::Ok)
+        } else {
+            ("worktree.kept", crate::ledger::Outcome::Failed)
+        };
+        let last = crate::ledger::EventQuery {
+            limit: 1,
+            descending: true,
+            action: Some(action.into()),
+            worktree_path: Some(self.path.clone()),
+            ..Default::default()
+        };
+        // As it is stored. A ledger that cannot be read only costs a repeat.
+        let stored = crate::ledger::redact::text(&said);
+        let told = crate::ledger::query_readonly_page(repo, &last, crate::ledger::PAGE_MAX_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|page| page.events.into_iter().next())
+            .is_some_and(|event| event.object.as_deref() == Some(stored.as_str()));
+        if told {
+            return;
+        }
+        let _ = crate::ledger::record(crate::ledger::Draft {
+            repo_path: repo.into(),
+            worktree_path: Some(self.path.clone()),
+            actor_kind: Some(crate::ledger::ActorKind::System),
+            action: action.into(),
+            object: Some(said),
+            outcome: Some(outcome),
+            detail_json: Some(json!({"kind": "expired_attempt", "run_id": run["id"]}).to_string()),
+            ..Default::default()
+        });
+    }
 }
+
+/// Most bytes of [`Reclaimed::tell_unwatched`]'s account: a git error can be long.
+const MAX_TOLD_BYTES: usize = 1500;
 
 /// The main checkout, path and branch [`provision`] made for `run`, when the
 /// run's checkout is that worktree. Derived from the run's own
@@ -631,7 +719,8 @@ pub(super) fn is_made_for(run: &Value, path: &Path) -> bool {
 /// Never forced. It is kept, and the result says why, when it is no longer
 /// this attempt's worktree, when `open_files` cannot show that nothing has a
 /// file or a working directory in it, or when `git worktree remove` refuses
-/// (changes or untracked files). Its branch goes with `-d`, which keeps one
+/// (changes or untracked files), or when its approved `pre_remove` hook failed or
+/// may not run for who asks. Its branch goes with `-d`, which keeps one
 /// that has commits of its own.
 pub(super) fn reclaim(
     run: &Value,
@@ -702,9 +791,15 @@ fn reclaim_unshed(
             Idle::NotOurs => crate::harness::guard_argv(&source, &remove.line()),
         },
     };
+    let caller = match asked {
+        Reclaim::Asked(route) => route.hook_caller(),
+        // Nobody is asking, and a launch an agent asked for sweeps as well. A lane
+        // whose hook may not run then is kept for a person.
+        Reclaim::Unattended => HookCaller::Agent,
+    };
     let removal = match judged
         .map_err(CommandError::from)
-        .and_then(|_| crate::engine::worktree::remove_worktree(&source, &path, false))
+        .and_then(|_| crate::engine::worktree::remove_worktree(&source, &path, false, caller))
     {
         Ok(removal) => removal,
         Err(why) => return Some(Reclaimed::kept(&path, &branch, why.into_message())),
@@ -748,7 +843,8 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
         })
         .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
     let branch = Some(provisioned.branch.as_str());
-    let undone = undo_new_worktree(&provisioned.source, made, branch, &mut |command| {
+    let caller = provisioned.route.hook_caller();
+    let undone = undo_new_worktree(&provisioned.source, made, branch, caller, &mut |command| {
         provisioned
             .route
             .guard(&provisioned.source, &command.line())
@@ -1119,6 +1215,97 @@ mod tests {
             .find(|r| r["command"].as_str().unwrap().contains("--force"))
             .unwrap();
         assert!(forced.get("host_argv").is_none(), "{forced}");
+    }
+
+    /// A task's worktree an agent asked for is set up without the repository's
+    /// hooks outside the native level; one started from the app is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_runs_approved_hooks_for_an_agent_only_at_the_native_level() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let app = crate::harness::host_route::app_route_for_tests();
+        for (level, route, runs) in [
+            ("native", kickoff(), true),
+            ("contained", kickoff(), false),
+            // A build without the app has no person's route.
+            ("contained", app, cfg!(feature = "gui")),
+        ] {
+            let _policy = crate::isolation::effective::SavedPolicyForTest::posture(level);
+            let dir = tempfile::tempdir().unwrap();
+            let root = repo_with_hook(dir.path(), "echo ran > .env.ran");
+            let made = provision(
+                root.to_str().unwrap(),
+                "f00dcafe-1",
+                "Preserve E42",
+                false,
+                route,
+            )
+            .unwrap();
+            let lane = Path::new(&made.path);
+            assert!(setup_complete(lane), "{level}");
+            assert_eq!(lane.join(".env.ran").is_file(), runs, "{level} {route:?}");
+            let said = made.hook_notice.unwrap_or_default();
+            assert_eq!(said.contains(level), !runs, "{level} {route:?}: {said}");
+            // The same preparation again finds the lane, and answers the same.
+            let text = root.to_str().unwrap();
+            let again = provision(text, "f00dcafe-1", "Preserve E42", false, route).unwrap();
+            assert_eq!(again.path, made.path);
+            assert_eq!(again.hook_notice.unwrap_or_default(), said, "{level}");
+        }
+    }
+
+    /// A lane whose approved `pre_remove` hook may not run stays with its branch,
+    /// and says who can remove it: for an agent's cancel and for the sweep alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_is_given_back_only_where_its_pre_remove_hook_may_run() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let app = crate::harness::host_route::app_route_for_tests();
+        for (level, asked, approved, goes) in [
+            ("native", Reclaim::Unattended, true, true),
+            ("native", Reclaim::Asked(kickoff()), true, true),
+            ("contained", Reclaim::Unattended, true, false),
+            ("contained", Reclaim::Asked(kickoff()), true, false),
+            // A build without the app has no person's route.
+            (
+                "contained",
+                Reclaim::Asked(app),
+                true,
+                cfg!(feature = "gui"),
+            ),
+            ("contained", Reclaim::Unattended, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = repo_with_hook(dir.path(), "true");
+            let hooks = json!({"worktree":{"pre_remove":["true"]}}).to_string();
+            std::fs::write(root.join(".gitpulse/hooks.json"), &hooks).unwrap();
+            if approved {
+                crate::engine::approve_worktree_hooks(&root, &hooks).unwrap();
+            }
+            let text = root.to_str().unwrap();
+            let made = provision(text, "f00dcafe-1", "Preserve E42", false, kickoff()).unwrap();
+            let lane = Path::new(&made.path);
+            let run = unclaimed_run(&root, "Preserve E42", "f00dcafe-1", lane);
+
+            let _policy = crate::isolation::effective::SavedPolicyForTest::posture(level);
+            let outcome =
+                super::reclaim_unshed(&run, asked, &|_| Ok(())).expect("an unclaimed lane");
+
+            let said = outcome.describe();
+            assert_eq!(outcome.removed, goes, "{level} {asked:?}: {said}");
+            assert_eq!(outcome.branch_deleted, goes, "{level} {asked:?}: {said}");
+            assert_eq!(lane.is_dir(), !goes, "{level} {asked:?}: {said}");
+            if !goes {
+                assert!(
+                    said.contains("pre_remove")
+                        && said.contains(level)
+                        && said.contains(REMOVE_IN_APP),
+                    "{level} {asked:?}: {said}"
+                );
+            }
+        }
     }
 
     /// A preparation that died in its hook leaves a lane nobody was given, with

@@ -629,6 +629,233 @@ pub struct PairedDeviceInfo {
     pub revoked: bool,
 }
 
+/// Maximum UTF-8 payload budget reserved for Mavi chunked control events so the
+/// full serialized `ControlPlaneEvent` plus Noise AEAD overhead stays strictly
+/// under [`MAX_CONTROL_FRAME_BYTES`] (64 KiB).
+pub const MAX_MAVI_CONTROL_PAYLOAD_BYTES: usize = MAX_CONTROL_FRAME_BYTES - 4096;
+
+/// Target worktree or SSH host for a Mavi thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaviTargetWire {
+    /// Local worktree root.
+    Local {
+        /// Plain worktree root path on the host.
+        root: String,
+    },
+    /// Remote SSH host and directory.
+    Ssh {
+        /// SSH host alias.
+        host: String,
+        /// Remote working directory.
+        dir: String,
+    },
+}
+
+/// Lifecycle phase of a Mavi thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviPhaseWire {
+    /// Launched; no turn has been sent yet.
+    Ready,
+    /// Between turns.
+    Idle,
+    /// Actively executing a turn.
+    Working,
+    /// Waiting for an inline permission answer.
+    Approval,
+    /// Process exited.
+    Ended,
+}
+
+/// Wire summary of a Mavi thread mirroring `mavi::session::MaviSummary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaviThreadSummary {
+    /// Stable runtime thread identifier on the host.
+    pub id: String,
+    /// Backend runtime identifier (`"claude"`, `"codex"`, `"acp"`, `"manvi"`).
+    pub backend: String,
+    /// Local worktree or SSH target.
+    pub target: MaviTargetWire,
+    /// Active permission mode (`"inspect"`, `"ask"`, `"edit"`, etc.).
+    pub mode: String,
+    /// Optional model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Current thread phase.
+    pub phase: MaviPhaseWire,
+    /// Underlying agent conversation identifier for resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// Number of pending permission requests.
+    pub pending: u32,
+    /// Completed turn count.
+    pub turns: u32,
+    /// Cumulative cost in USD reported by the agent.
+    pub cost_usd: f64,
+    /// Relative paths touched by agent tools in first-touched order.
+    #[serde(default)]
+    pub touched: Vec<String>,
+    /// Active background tasks.
+    pub background_tasks: u32,
+    /// Unix epoch milliseconds when the thread started.
+    pub started_at_ms: u64,
+    /// Unix epoch milliseconds of the most recent activity.
+    pub last_activity_ms: u64,
+    /// Optional exit message when ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    /// True when the thread ended cleanly.
+    pub exit_ok: bool,
+    /// How the last turn ended (`"ok"`, `"failed"`, `"interrupted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<String>,
+    /// Stable client thread key across resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_key: Option<String>,
+}
+
+impl PartialEq for MaviThreadSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.backend == other.backend
+            && self.target == other.target
+            && self.mode == other.mode
+            && self.model == other.model
+            && self.phase == other.phase
+            && self.conversation_id == other.conversation_id
+            && self.pending == other.pending
+            && self.turns == other.turns
+            && self.cost_usd.to_bits() == other.cost_usd.to_bits()
+            && self.touched == other.touched
+            && self.background_tasks == other.background_tasks
+            && self.started_at_ms == other.started_at_ms
+            && self.last_activity_ms == other.last_activity_ms
+            && self.exit == other.exit
+            && self.exit_ok == other.exit_ok
+            && self.last_turn == other.last_turn
+            && self.thread_key == other.thread_key
+    }
+}
+
+impl Eq for MaviThreadSummary {}
+
+/// Single numbered timeline line from a Mavi session (`mavi::session::MaviEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaviWireEntry {
+    /// Monotonic per-thread sequence number.
+    pub seq: u64,
+    /// Prepared JSON line from the Mavi session processor.
+    pub line: String,
+    /// Unix epoch milliseconds when the host recorded this line.
+    pub at_ms: u64,
+}
+
+/// Serializes a [`ControlPlaneEvent`], refusing one the tunnel would not carry
+/// ([`crate::crypto::MAX_TUNNEL_PLAINTEXT_BYTES`]).
+pub fn encode_control_plane_event_bounded(event: &ControlPlaneEvent) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(event)
+        .map_err(|e| format!("failed to serialize ControlPlaneEvent: {e}"))?;
+    let limit = crate::crypto::MAX_TUNNEL_PLAINTEXT_BYTES;
+    if bytes.len() > limit {
+        return Err(format!(
+            "ControlPlaneEvent is larger than one tunnel frame carries ({} > {limit})",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The `type` of a Mavi timeline line; empty when it is not a JSON object with one.
+fn mavi_line_type(line: &str) -> String {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Splits [`MaviWireEntry`] items into ordered batches whose JSON encoding
+/// stays within `max_bytes`, preserving monotonic sequence numbers.
+///
+/// - Streaming deltas (`stream_event`) are left out. The host does not redact
+///   them one by one, because a secret can be split across two; the finished
+///   message that follows carries the same text, redacted.
+/// - A line too large for one frame becomes a `mavi_truncated` marker, as the
+///   desktop's own timeline does, so every line that is sent is still JSON.
+pub fn chunk_mavi_entries(entries: &[MaviWireEntry], max_bytes: usize) -> Vec<Vec<MaviWireEntry>> {
+    let budget = max_bytes.clamp(1024, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    let encoded_len = |item: &MaviWireEntry| {
+        serde_json::to_vec(item)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+    };
+    let mut chunks: Vec<Vec<MaviWireEntry>> = Vec::new();
+    let mut current: Vec<MaviWireEntry> = Vec::new();
+    let mut current_bytes: usize = 2; // "[]"
+
+    for entry in entries {
+        let kind = mavi_line_type(&entry.line);
+        if kind == "stream_event" {
+            continue;
+        }
+        let mut item = entry.clone();
+        let mut len = encoded_len(&item);
+        if len > budget - 3 {
+            let kind: String = kind.chars().take(64).collect();
+            item.line = serde_json::json!({
+                "type": "mavi_truncated",
+                "bytes": entry.line.len(),
+                "original_type": kind,
+            })
+            .to_string();
+            len = encoded_len(&item);
+        }
+        if !current.is_empty() && current_bytes + len + 1 > budget {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 2;
+        }
+        current_bytes += len + 1;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn json_escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Splits a redacted file diff patch into chunks whose JSON string encoding
+/// stays within `max_chunk_bytes`, so every [`ControlPlaneEvent::MaviFileDiffResp`]
+/// fits one frame. Joined in order, the chunks are the patch.
+pub fn chunk_mavi_diff_patch(patch: &str, max_chunk_bytes: usize) -> Vec<String> {
+    let budget = max_chunk_bytes.clamp(1024, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_bytes = 2; // the quotes
+    for c in patch.chars() {
+        let len = json_escaped_len(c);
+        if current_bytes + len > budget {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 2;
+        }
+        current_bytes += len;
+        current.push(c);
+    }
+    // An empty patch is still one chunk.
+    if chunks.is_empty() || !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -655,6 +882,11 @@ pub enum ControlPlaneEvent {
         /// Devices enrolled on the account.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paired_devices: Vec<PairedDeviceInfo>,
+        /// Whether this host lets a phone use Mavi chat. Off unless the host
+        /// says so; the phone asks for nothing while it is off. The host still
+        /// checks every request itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mavi_chat_enabled: bool,
         /// Unix epoch milliseconds when generated.
         generated_at_ms: i64,
     },
@@ -763,6 +995,207 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Request the list of all Mavi threads known to the host (`cmd_mavi_list`).
+    MaviListReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+    },
+    /// Response to [`ControlPlaneEvent::MaviListReq`].
+    MaviListResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Summaries of known Mavi threads sorted newest-first.
+        #[serde(default)]
+        threads: Vec<MaviThreadSummary>,
+        /// Optional error message when listing failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Request starting a Mavi thread in a trusted local repository (`cmd_mavi_start`).
+    MaviStartReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Local repository or worktree root path on the host.
+        repo_path: String,
+        /// Requested permission mode (e.g. `"ask"`, `"inspect"`, `"edit"`).
+        mode: String,
+        /// Optional backend runtime (`"claude"`, `"codex"`, `"acp"`, `"manvi"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// Optional model override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Optional conversation id to resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
+        /// Optional client thread key across resumes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_key: Option<String>,
+        /// Explicit acknowledgement required for elevated permission modes.
+        #[serde(default)]
+        acknowledged: bool,
+    },
+    /// Response to [`ControlPlaneEvent::MaviStartReq`].
+    MaviStartResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Started thread summary on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<MaviThreadSummary>,
+        /// Optional error message when start failed (e.g. one-thread-per-worktree conflict).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Request replay of kept Mavi transcript entries after `after_seq` (`cmd_mavi_events`).
+    MaviEventsReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Exclusive sequence cursor; host returns entries with `seq > after_seq`.
+        after_seq: u64,
+    },
+    /// Chunked replay response (`< 64 KiB`) to [`ControlPlaneEvent::MaviEventsReq`].
+    MaviEventsResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Ordered transcript entries bounded under `MAX_CONTROL_FRAME_BYTES`.
+        #[serde(default)]
+        entries: Vec<MaviWireEntry>,
+        /// Monotonic cursor to pass as `after_seq` on the next request.
+        next_seq: u64,
+        /// True when additional entries remain in the ring buffer after `next_seq`.
+        #[serde(default)]
+        has_more: bool,
+        /// Latest thread summary snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<MaviThreadSummary>,
+        /// Optional error message when replay failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Live push of coalesced `mavi-event` transcript entries over the Noise `IK` tunnel.
+    MaviEventBatch {
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Ordered batch of newly recorded transcript entries (`< 64 KiB`).
+        entries: Vec<MaviWireEntry>,
+    },
+    /// Live push of a `mavi-status` thread summary update over the Noise `IK` tunnel.
+    MaviStatusUpdate {
+        /// Updated thread summary.
+        summary: MaviThreadSummary,
+    },
+    /// Send a user prompt turn to a running Mavi thread (`cmd_mavi_send`).
+    MaviSendReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// UTF-8 prompt text.
+        text: String,
+    },
+    /// Response to [`ControlPlaneEvent::MaviSendReq`].
+    MaviSendResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// True when the turn was accepted by `MaviState`.
+        ok: bool,
+        /// Sequence number assigned to the user turn line on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        /// Optional error message when `ok == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Interrupt the currently running turn of a Mavi thread (`cmd_mavi_interrupt`).
+    MaviInterruptReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+    },
+    /// Response to [`ControlPlaneEvent::MaviInterruptReq`].
+    MaviInterruptResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// True when the interrupt signal was delivered.
+        ok: bool,
+        /// Optional error message when `ok == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Hardware P-256 signed answer to an inline Mavi permission request (`cmd_mavi_answer`).
+    ///
+    /// Uses [`SignedApprovalDecision`] (`#[serde(deny_unknown_fields)]`) so `updatedInput`
+    /// and `updatedPermissions` are forbidden at the type level. `decision.ticket_id`
+    /// is `permission_request_id`, and the host checks the signature with
+    /// [`crate::crypto::verify_approval_decision`] before it applies the answer.
+    MaviAnswerReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Permission request identifier from the Mavi prompt card.
+        permission_request_id: String,
+        /// Hardware P-256 signed allow/deny decision.
+        decision: SignedApprovalDecision,
+        /// Optional short note attached to a denial.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Response to [`ControlPlaneEvent::MaviAnswerReq`].
+    MaviAnswerResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Echoed permission request identifier.
+        permission_request_id: String,
+        /// True when the signature verified and the answer was applied.
+        ok: bool,
+        /// Optional error reason when `ok == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Request a redacted file diff chunk against `HEAD` for a Mavi thread (`cmd_mavi_file_diff`).
+    MaviFileDiffReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// Repository-relative (or worktree) file path.
+        path: String,
+        /// Zero-based chunk index for multi-chunk patches (`0` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_index: Option<u32>,
+    },
+    /// Redacted, chunked file diff response (`< 64 KiB`) to [`ControlPlaneEvent::MaviFileDiffReq`].
+    MaviFileDiffResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Host Mavi thread identifier.
+        thread_id: String,
+        /// File path requested.
+        path: String,
+        /// Redacted patch chunk text.
+        patch: String,
+        /// Zero-based index of this chunk.
+        chunk_index: u32,
+        /// Total number of chunks (`>= 1`).
+        total_chunks: u32,
+        /// True when the underlying diff was capped at `worktree::MAX_DIFF_BYTES`.
+        truncated: bool,
+        /// Optional error message when reading the diff failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Application-level keepalive ping.
     Ping {

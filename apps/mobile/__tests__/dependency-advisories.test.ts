@@ -79,6 +79,13 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   });
 
+  it("has no node-forge below 1.5.0 (GHSA-4f24-j528-49r3)", () => {
+    // Expo's command line and its code-signing tool pull it in.
+    const versions = locked.get("node-forge") ?? [];
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) expect(atLeast(v, "1.5.0"), `node-forge@${v}`).toBe(true);
+  });
+
   it("has no semver below 6.3.2, or 7.x below 7.8.6 (GHSA-rfgr-cjwv-66j6)", () => {
     // 6.0.0 to 6.3.1 (Babel's line) is affected as well; 6.3.2 fixes it.
     const floors: Record<string, string> = { "6": "6.3.2", "7": "7.8.6" };

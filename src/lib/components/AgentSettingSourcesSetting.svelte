@@ -9,7 +9,8 @@
    * All three is the CLI's own default and is stored as absence, so a reader
    * who never chose passes nothing. Leaving out `project` and `local` stops a
    * repository's `.claude/settings*.json` from widening an agent's
-   * permissions, at the cost of that project's allow-lists and hooks; that
+   * permissions, at the cost of everything else those sources bring: its
+   * rules for permissions, hooks, CLAUDE.md, skills and MCP servers. That
    * trade is the reader's, which is why this is a choice and not a default.
    * The managed lane always loads `user` only — Manvi's rule, not this one.
    *
@@ -96,8 +97,10 @@
   </div>
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="agent-setting-sources-note">
     Which settings files Claude Code loads when Waylode starts it in a terminal, for task runs and new Claude tabs alike.
-    Turning off the repository and local sources stops a repository's own settings from widening an agent's permissions, but also drops that repository's allow-lists and hooks.
-    Instructions in CLAUDE.md are read either way. Managed sessions always load your user settings only.
+    Turning off the repository and local sources stops a repository's own settings from widening an agent's permissions.
+    It also drops that repository's allow, deny and ask rules, hooks, CLAUDE.md, rules, skills, subagents, commands and MCP servers.
+    Claude Code threads in Manvi and sessions on a remote runner always load the repository's files.
+    Managed task runs always load your user settings only.
   </p>
   {#if error}
     <div role="alert" class="flex items-start gap-1.5 text-warn text-micro mt-1.5">

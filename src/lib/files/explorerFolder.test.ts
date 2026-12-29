@@ -8,10 +8,12 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "../ipc/invoke";
 import {
+  allowBrowseFolderEdits,
   clearExplorerBrowseFolder,
   explorerBrowseFolder,
   getFolderFileBlob,
   isExplorerBrowseFolder,
+  isWritableBrowseFolder,
   resolvePathTarget,
   setExplorerBrowseFolder,
   syncBrowseFolderWithRepo,
@@ -80,6 +82,49 @@ describe("explorerBrowseFolder store", () => {
 
     syncBrowseFolderWithRepo("/repo/a");
     expect(get(explorerBrowseFolder)).toBeNull();
+  });
+});
+
+describe("allowing edits in the browsed folder", () => {
+  const notes = { folderPath: "/plain/notes", sourceRepoPath: null, truncated: false };
+
+  it("is read-only until the person says yes, and on a no", async () => {
+    setExplorerBrowseFolder(notes);
+    expect(isWritableBrowseFolder("/plain/notes")).toBe(false);
+    invokeMock.mockResolvedValueOnce(false);
+    expect(await allowBrowseFolderEdits()).toBe(false);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_allow_folder_edits", { folderPath: "/plain/notes" });
+    expect(isWritableBrowseFolder("/plain/notes")).toBe(false);
+
+    invokeMock.mockRejectedValueOnce(new Error("refused"));
+    await expect(allowBrowseFolderEdits()).rejects.toThrow("refused");
+    expect(isWritableBrowseFolder("/plain/notes")).toBe(false);
+
+    invokeMock.mockResolvedValueOnce(true);
+    expect(await allowBrowseFolderEdits()).toBe(true);
+    expect(isWritableBrowseFolder("/plain/notes/")).toBe(true);
+  });
+
+  it("keeps the answer while that folder stays on screen, and gives it to no other", async () => {
+    setExplorerBrowseFolder(notes);
+    invokeMock.mockResolvedValueOnce(true);
+    await allowBrowseFolderEdits();
+    setExplorerBrowseFolder({ ...notes, truncated: true });
+    expect(isWritableBrowseFolder("/plain/notes")).toBe(true);
+    setExplorerBrowseFolder({ ...notes, folderPath: "/plain/other" });
+    expect(isWritableBrowseFolder("/plain/other")).toBe(false);
+    expect(isWritableBrowseFolder("/plain/notes")).toBe(false);
+  });
+
+  it("gives a late yes to nothing when the Explorer has moved on", async () => {
+    setExplorerBrowseFolder(notes);
+    let answer = (_: boolean) => {};
+    invokeMock.mockReturnValueOnce(new Promise<boolean>((resolve) => (answer = resolve)));
+    const asked = allowBrowseFolderEdits();
+    setExplorerBrowseFolder({ ...notes, folderPath: "/plain/other" });
+    answer(true);
+    await asked;
+    expect(isWritableBrowseFolder("/plain/other")).toBe(false);
   });
 });
 

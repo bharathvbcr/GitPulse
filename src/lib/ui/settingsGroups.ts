@@ -40,24 +40,10 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "appearance",
     label: "Material",
-    settings: ["material-intensity", "float-blur", "background-field", "transparency", "native-glass"],
+    settings: ["material-intensity", "chrome-contrast", "float-blur", "background-field", "transparency", "native-glass"],
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
-  {
-    section: "appearance",
-    label: "Terminal",
-    settings: [
-      "terminal-screen-reader",
-      "terminal-gpu",
-      "terminal-rust-engine",
-      "terminal-option-as-meta",
-      "terminal-smooth-wheel",
-      "terminal-copy-on-select",
-      "terminal-agent-composer",
-      "terminal-scrollback",
-    ],
-  },
   { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
   {
@@ -90,16 +76,18 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
   { section: "terminal", label: "Browser", settings: ["terminal-browser"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Sync through a folder", settings: ["profiles-folder"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
   { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"] },
+  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "graph-order", "graph-columns", "ref-cap", "linear-run-collapse"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
+  { section: "diff", label: "Markdown", settings: ["markdown-code-colors", "markdown-math"] },
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 
@@ -107,18 +95,18 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Agent safety and checkpoints",
-    settings: ["turn-checkpoints", "claim-guards"],
+    settings: ["turn-checkpoints", "claim-guards", "launch-guard"],
   },
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "compiler-cache", "spend-breakers"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "mavi-manvi-threads", "mavi-remote", "mavi-claude", "usage-limit-resume", "conversation-index", "agent-starts", "compiler-cache", "spend-breakers"],
   },
-  { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
+  { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks", "mavi-ci-watch"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
-  { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
+  { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "auto-verify", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
     section: "agents",
@@ -137,8 +125,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin", "cursor-command-gate", "agent-git-wrapper"] },
+  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools", "manvi-pr-review"] },
 
   { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },
   { section: "integrations", label: "Issue trackers", settings: ["integration-linear", "integration-jira"] },

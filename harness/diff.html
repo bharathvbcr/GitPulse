@@ -153,6 +153,8 @@ async function open(next,{staged=false}={}){
  await until(()=>text().includes("new two")||text().includes("Nothing")||text().includes("no changes")||text().length>0&&!text().includes("Reading the diff"),"diff drawn");
  await wait(120);
 }
+// Cmd on a Mac, Ctrl elsewhere: a shortcut is matched with one of them, not both.
+const primary=/Mac/.test(navigator.userAgent)?{metaKey:true}:{ctrlKey:true};
 const key=(target,init)=>target.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true,cancelable:true,...init}));
 const hunkButtons=(label)=>[...preview.querySelectorAll("button")].filter(b=>b.textContent.trim()===label);
 /** The changed lines a staging call marks to be applied, in patch order. */
@@ -331,7 +333,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  await open({text:twoHunks(),truncated:false});
  const findBox=()=>preview.querySelector('input[aria-label="Find in this diff"]');
  check("the find bar is closed until asked for",()=>!findBox());
- key(preview.querySelector("*"),{key:"f",metaKey:true,ctrlKey:true});await tick();await wait();
+ key(preview.querySelector("*"),{key:"f",...primary});await tick();await wait();
  check("Command-F opens the find bar with the cursor in it",()=>Boolean(findBox())&&document.activeElement===findBox());
  findBox().value="new two";findBox().dispatchEvent(new Event("input",{bubbles:true}));await tick();await wait();
  check("a query for text a row shows finds it once",()=>/1 of 1/.test(text()));
@@ -342,7 +344,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  // Keys that belong to something else are not the find bar's to take.
  const fire=(target,init)=>{const event=new KeyboardEvent("keydown",{bubbles:true,cancelable:true,...init});target.dispatchEvent(event);return event;};
  const typeInFind=async value=>{findBox().value=value;findBox().dispatchEvent(new Event("input",{bubbles:true}));await tick();await wait();};
- key(preview.querySelector("*"),{key:"f",metaKey:true,ctrlKey:true});await tick();await wait();
+ key(preview.querySelector("*"),{key:"f",...primary});await tick();await wait();
  await typeInFind("new");
  check("a query that two rows hold starts on the first of them",()=>/1 of 2/.test(text()));
  const stepped=fire(findBox(),{key:"Enter"});await tick();await wait();
@@ -648,7 +650,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  blobs["icons/mark.svg"]={mime:"image/svg+xml",oldText:svgOld,newText:svgNew};
  await openAs("icons/mark.svg",svgPatch);
  await until(()=>Boolean(preview.querySelector('[data-testid="diff-svg-visual"][aria-pressed="true"]')),"svg visual active before Cmd+F");
- window.dispatchEvent(new KeyboardEvent("keydown",{key:"f",metaKey:true,bubbles:true,cancelable:true}));
+ window.dispatchEvent(new KeyboardEvent("keydown",{key:"f",...primary,bubbles:true,cancelable:true}));
  await until(()=>document.activeElement===preview.querySelector('input[aria-label="Find in this diff"]'),"Cmd+F switches SVG diff to Code and focuses Find");
  check("Cmd+F from SVG Visual diff switches to Code view and focuses Find input",()=>
   Boolean(preview.querySelector('[data-testid="diff-svg-code"][aria-pressed="true"]'))&&

@@ -142,6 +142,7 @@ fn a_git_that_is_a_script_gets_its_interpreter_from_outside() {
 /// A linked worktree, its repository, and what git's own options name.
 #[test]
 fn the_folders_a_command_is_about_all_count() {
+    crate::engine::process::forget_damaged_repositories();
     let project = Project::new();
     let record = project.at("repo/.git/worktrees/lane");
     project.write("repo/.git/worktrees/lane/commondir", "../..\n");
@@ -264,6 +265,25 @@ fn every_path_gives_an_absolute_git() {
         assert!(folders.iter().all(|folder| folder.is_absolute()));
         assert!(!folders.contains(&project.at("repo/tools")));
     }
+}
+
+/// A clone is about no repository, but the ones that are open are still no place to take a
+/// program from: neither git itself nor what it starts by name.
+#[test]
+fn a_git_without_a_repository_uses_nothing_from_an_open_one() {
+    let project = Project::new();
+    for name in ["repo/tools", "usr/bin"] {
+        project.program(&format!("{name}/{}", git_file()), "");
+    }
+    crate::engine::process::note_repository(&project.at("repo"));
+    let path = project.path(&["repo/tools", "usr/bin"]);
+    let args = ["clone", "https://example.com/a.git"];
+    let home = project.home();
+    let cmd = git_command_with_env(None, &args, Some(&path), Some(&home), LEFT_OUT);
+    assert_eq!(cmd.get_program(), project.at("usr/bin").join(git_file()));
+    let folders = child_path(&cmd);
+    assert!(folders.contains(&project.at("usr/bin")), "{folders:?}");
+    assert!(!folders.contains(&project.at("repo/tools")), "{folders:?}");
 }
 
 /// The program is looked for each time, so one that is replaced or removed is noticed.

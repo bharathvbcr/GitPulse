@@ -190,6 +190,29 @@ describe("GitHubPanel's pull requests", () => {
     expect(source.match(/New pull request\s*</g)).toHaveLength(1);
     expect(source).toContain("Compare on GitHub");
   });
+
+  it("opens an inbox row only in a checkout of that repository, and leaves keys to whatever has the focus", () => {
+    expect(source).toContain("inboxCheckouts.get(item.repo_slug.toLowerCase())");
+    expect(source).toContain("await checkoutsByRepository(");
+    expect(source).toContain("if (e.defaultPrevented || (target && target !== document.body && !panelRoot?.contains(target))) return;");
+    expect(source).toContain("if (prQueryNeedsGitHub(prQuery)) void searchPrs();");
+  });
+
+  it("renders PR state tabs, @me presets, keyboard navigation, card metadata, and lazy cross-repo inbox", () => {
+    expect(source).toContain('data-testid="pr-state-tabs"');
+    expect(source).toContain('data-testid="pr-me-presets"');
+    expect(source).toContain('data-testid="pr-row-review"');
+    expect(source).toContain('data-testid="pr-row-size"');
+    expect(source).toContain('data-testid="pr-row-checks"');
+    expect(source).toContain('data-testid="pr-row-label"');
+    expect(source).toContain("function handlePrListKeydown");
+    expect(source).toContain('e.key === "j" || e.key === "k"');
+    expect(source).toContain('e.key === "/"');
+    expect(source).toContain('e.key === "Escape"');
+    expect(source).toContain('invoke<CrossRepoPrInbox>("cmd_github_cross_repo_inbox"');
+    expect(source).toContain('data-testid="pr-view-inbox"');
+    expect(source).toContain('data-testid="cross-repo-inbox"');
+  });
 });
 
 describe("GitHubPanel's issue, outgoing and release additions", () => {
@@ -318,14 +341,15 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
 describe("GitHubPanel pull request search on GitHub", () => {
   it("asks GitHub only when a person submits the search", () => {
     expect(source.split('"cmd_github_pr_search"')).toHaveLength(2);
-    // Enter, the button, and the reload of a search already on screen.
-    expect(source.match(/searchPrs\(\)/g)).toHaveLength(4);
+    // Enter, the button, a preset only GitHub can answer, and the reload of a
+    // search already on screen.
+    expect(source.match(/searchPrs\(\)/g)).toHaveLength(5);
     expect(source).toContain("if (prSearch) tasks.push(searchPrs());");
   });
 
   it("shows a search's rows only while the box and the picker still say that search", () => {
     expect(source).toContain("prSearchRead.query === prQuery.trim() && prSearchRead.state === prState ? prSearchRead : null");
-    expect(source).toContain("const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));");
+    expect(source).toContain("filterPullRequests(activePrs, prFacet, prQuery, ctx?.viewer_login)");
   });
 
   it("never pages or counts a search as the queue, and says when it was cut", () => {

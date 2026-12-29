@@ -18,6 +18,7 @@ pub mod discard_lines;
 pub mod file_commits;
 pub mod file_save;
 pub mod folder_browse;
+pub mod folder_write;
 pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
@@ -86,8 +87,8 @@ pub use agent_bus::{
 pub use cow_clone::{reflink_copy_dir, reflink_ignored_caches, ReflinkResult};
 pub use portless::{detect_worktree_routes, hash_port, read_portless_routes, WorktreeRouteInfo};
 pub use worktree_hooks::{
-    approve_worktree_hooks, preview_worktree_hooks, run_repo_hooks, HookExecutionResult,
-    HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
+    approve_worktree_hooks, preview_worktree_hooks, run_repo_hooks, HookCaller,
+    HookExecutionResult, HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
 };
 
 pub use commit_signature::{CommitSignature, CommitSignatureCheck, SignatureStatus};

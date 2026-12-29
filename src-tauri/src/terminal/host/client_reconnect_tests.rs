@@ -396,7 +396,8 @@ fn answer(
             "pid": std::process::id(),
             "sessions": sessions.len(),
             "encrypts_saved_output": true,
-            "reports_prompts": true
+            "reports_prompts": true,
+            "withholds_env": true
         }),
         Request::List => sessions
             .iter()

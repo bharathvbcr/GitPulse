@@ -16,6 +16,7 @@
 //! loop: the Lappi client, the local-model HTTP client, the hook bridge's
 //! accept loop and the devmap daemon probe.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]
@@ -186,10 +187,37 @@ impl ScanDeadline {
     }
 }
 
+thread_local! {
+    /// See [`answer_due`].
+    static ANSWER_DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Runs `work` on this thread for somebody who stops waiting for it at `at`, so that
+/// what it calls can keep its own waits short enough ([`time_to_answer`]) without a
+/// deadline handed down to it. An earlier one that already holds stays. Threads that
+/// `work` starts do not know of it.
+pub(crate) fn answer_due<T>(at: Instant, work: impl FnOnce() -> T) -> T {
+    struct Before(Option<Instant>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ANSWER_DUE.set(self.0);
+        }
+    }
+    let before = Before(ANSWER_DUE.get());
+    ANSWER_DUE.set(Some(before.0.map_or(at, |outer| outer.min(at))));
+    work()
+}
+
+/// What is left until the answer this thread works on is due, zero once that has
+/// passed. `None` where nobody has set a time.
+pub(crate) fn time_to_answer() -> Option<Duration> {
+    let due = ANSWER_DUE.get()?;
+    Some(due.saturating_duration_since(Instant::now()))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::Cell;
 
     thread_local! {
         /// `Some(n)`: the next `n` `expired()` checks on this thread answer
@@ -247,6 +275,27 @@ pub(crate) mod tests {
         assert!(!open.expired());
         assert!(open.expired());
         assert_eq!(open.remaining(), Duration::ZERO);
+    }
+
+    /// The time holds for the work and no longer, and one inside another can only
+    /// shorten it.
+    #[test]
+    fn an_answer_is_due_at_the_earliest_time_set_and_only_during_the_work() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(time_to_answer(), None);
+        let now = Instant::now();
+        answer_due(now + minute, || {
+            assert!(time_to_answer().is_some_and(|left| !left.is_zero() && left <= minute));
+            answer_due(now, || assert_eq!(time_to_answer(), Some(Duration::ZERO)));
+            assert!(time_to_answer().is_some_and(|left| !left.is_zero()));
+            answer_due(now + minute * 60, || {
+                assert!(time_to_answer().is_some_and(|left| left <= minute));
+            });
+        });
+        assert_eq!(time_to_answer(), None);
+        let fault = std::panic::catch_unwind(|| answer_due(now, || -> u8 { panic!("fault") }));
+        assert!(fault.is_err());
+        assert_eq!(time_to_answer(), None);
     }
 
     #[test]

@@ -613,7 +613,7 @@ fn lane_fixture(
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(&lane);

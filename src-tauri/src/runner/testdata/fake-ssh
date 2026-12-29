@@ -18,6 +18,12 @@
 #     is 255, as for an ssh that could not connect
 #   * `$FAKE_RUNNERS/<alias>/authfail` does the same for a connection only, so
 #     `-G` still answers
+#   * `$FAKE_RUNNERS/<alias>/ownfail` does the same for a connection that shares
+#     none (`ControlPath=none`, or no such option)
+#   * `-O check` exits 0 when `$FAKE_RUNNERS/<alias>/master` exists and the call
+#     names a control path, and 255 otherwise; it is logged as a `-G` is
+#   * `-O exit` answers the same way and removes `master`, unless
+#     `$FAKE_RUNNERS/<alias>/stuck` exists: then it fails and `master` stays
 #   * `hostkeyalias`, `identityagent` and `userknownhosts` files beside it are
 #     printed by `-G` as those options (the last as `UserKnownHostsFile`, which
 #     is also the file a connection without that option is checked against)
@@ -31,14 +37,17 @@
 here=$(cd "$(dirname "$0")" && pwd)
 FAKE_RUNNERS=${FAKE_RUNNERS:-$here/runners}
 mode=''
+request=''
 kh=''
+shares=''
 while [ $# -gt 0 ]; do
   case "$1" in
     -o)
-      case "$2" in UserKnownHostsFile=*) kh=${2#UserKnownHostsFile=}; kh=${kh#\"}; kh=${kh%\"} ;; esac
+      case "$2" in UserKnownHostsFile=*) kh=${2#UserKnownHostsFile=}; kh=${kh#\"}; kh=${kh%\"} ;; ControlPath=none) ;; ControlPath=*) shares=1 ;; esac
       shift 2 ;;
     -F|-p|-l|-i|-J|-S|-E|-b|-c|-D|-L|-R|-W|-w|-B|-e) shift 2 ;;
     -G) mode=G; shift ;;
+    -O) mode=O; request=$2; shift 2 ;;
     --) shift; break ;;
     -*) shift ;;
     *) break ;;
@@ -81,6 +90,21 @@ if [ -f "$FAKE_RUNNERS/$alias_/hold" ] &&
   done
 fi
 
+if [ "$mode" = O ]; then
+  if [ -n "$shares" ] && [ -f "$FAKE_RUNNERS/$alias_/master" ]; then
+    [ "$request" = exit ] || exit 0
+    if [ ! -f "$FAKE_RUNNERS/$alias_/stuck" ]; then
+      rm "${FAKE_RUNNERS:?}/${alias_:?}/master"
+      exit 0
+    fi
+  fi
+  echo "Control socket connect: No such file or directory" >&2
+  exit 255
+fi
+if [ "$mode" != G ] && [ -z "$shares" ] && [ -f "$FAKE_RUNNERS/$alias_/ownfail" ]; then
+  cat "$FAKE_RUNNERS/$alias_/ownfail" >&2
+  exit 255
+fi
 if [ "$mode" != G ] && [ -f "$FAKE_RUNNERS/$alias_/authfail" ]; then
   cat "$FAKE_RUNNERS/$alias_/authfail" >&2
   exit 255

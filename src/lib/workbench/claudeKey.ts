@@ -4,16 +4,40 @@
 /**
  * The Claude API key Manvi uses when the Manvi pane picks Claude.
  *
- * The key is stored by the backend in the macOS Keychain. The webview can save
- * one, remove it and ask whether one exists; it can never read it back.
+ * The key is stored by the backend in the macOS Keychain, or in the desktop's
+ * keyring on Linux. The webview can save one, remove it and ask whether one
+ * exists; it can never read it back.
  */
 
 import { invoke } from "../ipc/invoke";
+import type { HostProfile } from "../platform";
+
+/** Where this system keeps a saved key, in the words the Manvi pane uses. */
+export interface ClaudeKeyPlace {
+  /** After "saved in". */
+  name: string;
+  /** The same, beside an account that is used instead of the key. */
+  entry: string;
+  /** What to know before saving one, or null when the store asks by itself. */
+  warning: string | null;
+}
+
+export function claudeKeyPlace(os: HostProfile["os"]): ClaudeKeyPlace {
+  if (os === "linux") {
+    return {
+      name: "your keyring",
+      entry: "your keyring",
+      warning:
+        "Any program running as you, including an agent at the Native level, can read a key in the Linux keyring without asking.",
+    };
+  }
+  return { name: "the Keychain", entry: "Waylode's Keychain entry", warning: null };
+}
 
 /**
  * Why `raw` cannot be a key, or null when it can. Mirrors the backend's check
  * (`harness::claude_key::validate`), which stays the authority, so a paste of
- * the wrong thing is caught before a Keychain round trip.
+ * the wrong thing is caught before a round trip to the store.
  */
 export function claudeKeyProblem(raw: string): string | null {
   const key = raw.trim();
@@ -36,7 +60,7 @@ export interface ClaudeAccount {
 
 /** Where a Claude-selected Manvi gets its credential (`cmd_claude_key_status`). */
 export interface ClaudeCredentialStatus {
-  /** Whether GitPulse's own Keychain entry holds a key. */
+  /** Whether Waylode's own entry in the Keychain or keyring holds a key. */
   keySaved: boolean;
   /** The registry account; used instead of the saved key when present. */
   account: ClaudeAccount | null;

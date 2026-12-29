@@ -1374,10 +1374,23 @@ fn scrub_inherited_credential_env(
     cmd: &mut CommandBuilder,
     caller_env: Option<&HashMap<String, String>>,
 ) {
+    scrub_inherited_env(
+        cmd,
+        caller_env,
+        crate::engine::process::is_credential_env_name,
+    );
+}
+
+/// Drops the variables `withheld` names, except those the caller granted.
+fn scrub_inherited_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+    withheld: impl Fn(&str) -> bool,
+) {
     let inherited: Vec<String> = cmd
         .iter_full_env_as_str()
         .map(|(key, _)| key)
-        .filter(|key| crate::engine::process::is_credential_env_name(key))
+        .filter(|key| withheld(key))
         .filter(|key| !caller_env.is_some_and(|granted| granted.contains_key(*key)))
         .map(str::to_owned)
         .collect();
@@ -6440,6 +6453,10 @@ pub(crate) fn spawn_at_with_isolation(
     state
         .orchestration
         .set_session_isolation_posture(&session_id, posture);
+    state.orchestration.set_session_launch_mode(
+        &session_id,
+        hints.launch_mode.clone().or_else(|| hints.mode.clone()),
+    );
 
     let request = SpawnRequest {
         session_id: session_id.clone(),
@@ -7086,7 +7103,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             cli_pty.cmd
         } else {
-            inner_pty.cmd
+            let mut provider_cmd = inner_pty.cmd;
+            scrub_inherited_env(&mut provider_cmd, env.as_ref(), |name| {
+                spec.withholds_env(name)
+            });
+            provider_cmd
         }
     } else {
         inner_pty.cmd
@@ -7211,13 +7232,42 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // starts with the app's `lease-bin` links. A plain shell tab is a person's
     // own and is not gated.
     if launcher_kind(&resolved).is_some() {
-        let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
         crate::sysload::sampler::notify_launch_burst();
-        for (name, value) in crate::sysload::lease::agent_launch_env(existing.as_deref()) {
+        let reads_state_dir = isolation.as_ref().is_none_or(|spec| {
+            spec.posture != crate::isolation::policy::IsolationPosture::Container
+                && !spec.owner.is_waylode_os_sandbox()
+        });
+        let lease_env = crate::sysload::lease::agent_launch_env(
+            &|name| cmd.get_env(name).map(std::ffi::OsStr::to_os_string),
+            reads_state_dir,
+        );
+        for (name, value) in lease_env {
             match value {
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),
             }
+        }
+        // Off unless the person turned it on (`agent_git_wrapper`): prepend the
+        // PATH `git` wrapper symlink directory for host-local managed agent
+        // terminals so plain `git commit` (including
+        // `--no-verify`) records deterministic session notes without touching
+        // commit messages.
+        let on_host = isolation.as_ref().is_none_or(|spec| {
+            spec.posture != crate::isolation::policy::IsolationPosture::Container
+        });
+        if on_host {
+            let path_now = cmd
+                .get_env("PATH")
+                .map(std::ffi::OsStr::to_os_string)
+                .or_else(|| std::env::var_os("PATH"));
+            for (name, value) in crate::hooks::git_wrapper::agent_launch_env(path_now.as_deref()) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        } else {
+            cmd.env_remove(crate::hooks::git_wrapper::BIN_ENV);
         }
     }
     if launcher_kind(&resolved).is_some() || run_id.is_some() {
@@ -10989,6 +11039,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         }
     }
 
@@ -17420,6 +17471,7 @@ mod tests {
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
+                scrub_agent_credentials: false,
             };
 
             let proxy_override =
@@ -17543,6 +17595,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
@@ -17594,6 +17647,29 @@ mod tests {
             Some("/usr/bin")
         );
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    /// Claude in its own sandbox: its sign-in and what the launch set stay.
+    #[test]
+    fn a_provider_session_loses_inherited_credentials_only_when_asked() {
+        for on in [false, true] {
+            let spec: crate::isolation::policy::IsolationSpawnSpec =
+                serde_json::from_value(serde_json::json!({
+                    "posture": "contained",
+                    "owner": "provider_claude",
+                    "scrub_agent_credentials": on,
+                }))
+                .unwrap();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            for key in ["GH_TOKEN", "GRANTED_API_KEY", "ANTHROPIC_API_KEY"] {
+                cmd.env(key, "a");
+            }
+            let granted = HashMap::from([("GRANTED_API_KEY".to_owned(), "a".to_owned())]);
+            scrub_inherited_env(&mut cmd, Some(&granted), |name| spec.withholds_env(name));
+            assert_eq!(cmd.get_env("GH_TOKEN").is_none(), on);
+            assert!(cmd.get_env("GRANTED_API_KEY").is_some());
+            assert!(cmd.get_env("ANTHROPIC_API_KEY").is_some());
+        }
     }
 
     #[test]
@@ -17720,6 +17796,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let started = super::engine_start_session(
             &super::Engine::default(),
@@ -17953,6 +18030,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
 
         let mut pipes = BwrapSlirpPipes::new().unwrap();

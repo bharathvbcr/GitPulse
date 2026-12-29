@@ -11,6 +11,7 @@
  *   1. `contracts/edition-boundary.schema.json` (and `contracts/public-boundary-denylist.json`)
  *      match their recorded SHA-256 in `contracts/CHECKSUMS` (and the spec copy).
  *   2. Every Labs-only path in `contracts/public-boundary-denylist.json` is absent.
+ *      That file is published, so it holds the SHA-256 of each path, never a name.
  *   3. Static source scan confirms no proprietary Labs crate names, Tauri command IDs,
  *      or internal Labs domains exist in Primary source directories.
  *   4. Rust `Tier::as_str` in `src-tauri/src/remote/config.rs` matches all wire tiers.
@@ -484,6 +485,21 @@ function walkRepoTree(root) {
 }
 
 /**
+ * Every file and symlink under `root` except Git's own. Build output counts: a
+ * tree without Git has no ignore rules to keep it from being published.
+ * @param {string} root
+ * @param {string} [prefix]
+ * @returns {string[]}
+ */
+function listAllFiles(root, prefix = "") {
+  return readdirSync(path.join(root, prefix), { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === ".git") return [];
+    const rel = `${prefix}${entry.name}`;
+    return entry.isDirectory() ? listAllFiles(root, `${rel}/`) : [rel];
+  });
+}
+
+/**
  * Files that would be published: tracked plus untracked-but-not-ignored in a Git
  * checkout, else every file on disk. Ignored local state never trips the check.
  * @param {string} root
@@ -564,33 +580,119 @@ export function computeLabsOnlyPaths(labsRoot, primaryRoot) {
   return [...collapsed].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+export const DENYLIST_SCHEMA_VERSION = 2;
+
 /**
- * Checks that none of the Labs-only paths listed in `contracts/public-boundary-denylist.json`
- * exist in `repoRoot`. Used in `--mode primary`.
- * @param {string} repoRoot
- * @returns {Row}
+ * The form a Labs-only path takes in the published denylist: the SHA-256 of its
+ * POSIX path relative to the repository root, in lower case: on macOS and Windows
+ * another spelling is the same file. It keeps the names out of the file;
+ * it does not stop someone who already suspects a name from testing it.
+ * @param {string} rel
+ * @returns {string}
  */
-export function checkPublicBoundaryDenylist(repoRoot) {
-  const reader = "Public boundary Labs path denylist";
+export function hashBoundaryPath(rel) {
+  return sha256Hex(Buffer.from(rel.toLowerCase(), "utf8"));
+}
+
+/**
+ * The published denylist for `paths`. Sorted by hash: the order of the names
+ * would say which entries are neighbours.
+ * @param {string[]} paths
+ * @returns {string}
+ */
+export function buildDenylistJson(paths) {
+  const doc = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    schema_version: DENYLIST_SCHEMA_VERSION,
+    description:
+      "SHA-256 of each lower-cased path, relative to the repository root, that must never exist in public Waylode Primary (GitPulse). An entry covers everything below it. Generated; do not edit by hand.",
+    denied_path_sha256: [...new Set(paths.map(hashBoundaryPath))].sort(),
+  };
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/**
+ * Reads the denylist, refusing any other shape: a reader that skipped an entry it
+ * did not understand would report a path it never looked for as absent.
+ * @param {string} repoRoot
+ * @returns {{ denied: Set<string> } | { verdict: "stale" | "unverifiable", detail: string }}
+ */
+export function readDenylist(repoRoot) {
   const denylistPath = path.join(repoRoot, DENYLIST_REL);
   if (!existsSync(denylistPath)) {
-    return { reader, verdict: "unverifiable", detail: `${DENYLIST_REL} is missing` };
+    return { verdict: "unverifiable", detail: `${DENYLIST_REL} is missing` };
   }
   let doc;
   try {
     doc = JSON.parse(readFileSync(denylistPath, "utf8"));
   } catch (err) {
     return {
-      reader,
       verdict: "unverifiable",
       detail: `invalid denylist JSON: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  const denied = doc?.denied_paths;
-  if (!Array.isArray(denied) || denied.length === 0 || denied.some((p) => typeof p !== "string" || p.trim() === "")) {
-    return { reader, verdict: "unverifiable", detail: "denylist manifest missing non-empty 'denied_paths' array" };
+  if (doc?.denied_paths !== undefined) {
+    return { verdict: "stale", detail: `${DENYLIST_REL} lists path names in 'denied_paths'; it is published, so it must hold only their hashes` };
   }
-  const present = denied.filter((rel) => existsSync(path.join(repoRoot, rel)));
+  const hashes = doc?.denied_path_sha256;
+  if (
+    doc?.schema_version !== DENYLIST_SCHEMA_VERSION ||
+    !Array.isArray(hashes) ||
+    hashes.length === 0 ||
+    hashes.some((h) => typeof h !== "string" || !/^[0-9a-f]{64}$/.test(h))
+  ) {
+    return { verdict: "unverifiable", detail: `denylist is not schema ${DENYLIST_SCHEMA_VERSION} with a non-empty 'denied_path_sha256' array of SHA-256 hashes` };
+  }
+  const denied = new Set(hashes);
+  if (denied.size !== hashes.length) {
+    return { verdict: "stale", detail: `${DENYLIST_REL} repeats ${hashes.length - denied.size} hash(es)` };
+  }
+  return { denied };
+}
+
+/**
+ * The denied paths among `files` and the directories above them, each at its
+ * shallowest denied level.
+ * @param {Iterable<string>} files POSIX paths relative to the repository root
+ * @param {Set<string>} denied
+ * @returns {string[]}
+ */
+export function deniedPathsIn(files, denied) {
+  /** @type {Map<string, boolean>} */
+  const known = new Map();
+  const isDenied = (/** @type {string} */ rel) => {
+    let answer = known.get(rel);
+    if (answer === undefined) known.set(rel, (answer = denied.has(hashBoundaryPath(rel))));
+    return answer;
+  };
+  /** @type {Set<string>} */
+  const found = new Set();
+  for (const file of files) {
+    for (let end = file.indexOf("/"); ; end = file.indexOf("/", end + 1)) {
+      const rel = end === -1 ? file : file.slice(0, end);
+      if (isDenied(rel)) {
+        found.add(rel);
+        break;
+      }
+      if (end === -1) break;
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * Checks that no path whose hash is in `contracts/public-boundary-denylist.json`
+ * would be published from `repoRoot`. Used in `--mode primary`.
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function checkPublicBoundaryDenylist(repoRoot) {
+  const reader = "Public boundary Labs path denylist";
+  const list = readDenylist(repoRoot);
+  if (!("denied" in list)) return { reader, ...list };
+  const files = existsSync(path.join(repoRoot, ".git")) ? publishableFiles(repoRoot) : listAllFiles(repoRoot);
+  if (files.length === 0) return { reader, verdict: "unverifiable", detail: "no files found to check" };
+  const present = deniedPathsIn(files, list.denied);
   if (present.length > 0) {
     return {
       reader,
@@ -598,7 +700,7 @@ export function checkPublicBoundaryDenylist(repoRoot) {
       detail: `forbidden Labs path(s) present in Primary repo (${present.length}): ${present.slice(0, 5).join(", ")}`,
     };
   }
-  return { reader, verdict: "match", detail: `${denied.length} denylisted Labs paths absent` };
+  return { reader, verdict: "match", detail: `${list.denied.size} denylisted Labs paths absent` };
 }
 
 /**
@@ -790,42 +892,22 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
     }
     return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
   }
-  const denylistPath = path.join(repoRoot, DENYLIST_REL);
-  if (!existsSync(denylistPath)) {
-    return { reader, verdict: "unverifiable", detail: `${DENYLIST_REL} is missing` };
-  }
-  let doc;
-  try {
-    doc = JSON.parse(readFileSync(denylistPath, "utf8"));
-  } catch (err) {
-    return {
-      reader,
-      verdict: "unverifiable",
-      detail: `invalid denylist JSON: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  const denied = doc?.denied_paths;
-  if (!Array.isArray(denied) || denied.length === 0 || denied.some((p) => typeof p !== "string" || p.trim() === "")) {
-    return { reader, verdict: "unverifiable", detail: "denylist manifest missing non-empty 'denied_paths' array" };
-  }
+  const list = readDenylist(repoRoot);
+  if (!("denied" in list)) return { reader, ...list };
+  const { denied } = list;
 
   const expected = computeLabsOnlyPaths(repoRoot, siblingRoot);
   const outsideLabs = expected.filter((rel) => isForbiddenLabsPathOutsideNamespace(rel));
   const outsideLabsSet = new Set(outsideLabs);
-  const uncovered = expected.filter(
-    (rel) => !outsideLabsSet.has(rel) && !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
-  );
+  const uncovered = expected.filter((rel) => !outsideLabsSet.has(rel) && deniedPathsIn([rel], denied).length === 0);
   /** @type {string[]} */
   const stale = [];
-  const seen = new Set();
-  for (const entry of denied) {
-    if (seen.has(entry)) {
-      stale.push(`${entry} (duplicate)`);
-      continue;
-    }
-    seen.add(entry);
-    if (!existsSync(path.join(repoRoot, entry))) {
-      stale.push(`${entry} (missing in Labs)`);
+  const labsTree = walkRepoTree(repoRoot);
+  const nameOf = new Map([...labsTree.files, ...labsTree.dirs].map((rel) => [hashBoundaryPath(rel), rel]));
+  for (const hash of denied) {
+    const entry = nameOf.get(hash);
+    if (entry === undefined) {
+      stale.push(`${hash.slice(0, 12)} (missing in Labs)`);
     } else if (existsSync(path.join(siblingRoot, entry))) {
       stale.push(`${entry} (exists in Primary)`);
     }
@@ -850,7 +932,7 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
   return {
     reader,
     verdict: "match",
-    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 outside labs/, 0 stale)`,
+    detail: `${denied.size} denylisted paths cover all ${expected.length} Labs-only paths (0 outside labs/, 0 stale)`,
   };
 }
 

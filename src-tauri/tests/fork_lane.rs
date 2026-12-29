@@ -43,7 +43,7 @@ fn setup_repo_with_source_worktree(hooks: Option<&str>) -> (tempfile::TempDir, t
         None,
         false,
         false,
-        false,
+        None,
     )
     .expect("create source linked worktree");
     assert_eq!(created.path, src_wt.path().to_str().unwrap());
@@ -100,6 +100,7 @@ fn fork_lane_carries_staged_unstaged_untracked_preserves_source_and_stash_and_re
         Some(&planned_branch),
         false,
         false,
+        waylode_lib::engine::HookCaller::Person,
         DevmapMode::None,
         &mut |args| {
             gated.push(args.iter().map(|s| (*s).to_string()).collect());
@@ -174,6 +175,7 @@ fn fork_lane_stash_conflict_reports_error_and_removes_fork_worktree_and_branch()
         Some("feature-x-conflict"),
         false,
         true,
+        waylode_lib::engine::HookCaller::Person,
         DevmapMode::None,
         &mut |_| Ok(()),
     )

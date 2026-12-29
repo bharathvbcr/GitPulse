@@ -165,6 +165,39 @@ pub(super) fn scan_diff_into(
     Ok(())
 }
 
+/// What the revision range `range` changes, as git lists it.
+#[cfg(feature = "gui")]
+pub(crate) fn changed_entries(repo: &Path, range: &str) -> Result<Vec<RawEntry>, ScanFailure> {
+    let raw = git(
+        repo,
+        &diff_args(range, &["--raw", "-z", "--no-abbrev"], &[]),
+    )
+    .map_err(|_| ScanFailure("git could not list the changed files".into()))?;
+    parse_raw(&raw)
+        .ok_or_else(|| ScanFailure("the list of changed files was not in the expected form".into()))
+}
+
+/// Scan everything a reader of `range` could be shown, and not only what it
+/// adds: the whole patch, removed and context lines included, and the whole
+/// new content of each file in `entries`.
+#[cfg(feature = "gui")]
+pub(crate) fn scan_whole_change(
+    repo: &Path,
+    range: &str,
+    entries: &[RawEntry],
+    tally: &mut Tally,
+) -> Result<(), ScanFailure> {
+    let patch = git(repo, &diff_args(range, &["-p"], &[]))
+        .map_err(|_| ScanFailure("git could not produce the diff".into()))?;
+    tally.scan_blob("the diff", &patch);
+    let blobs: Vec<&RawEntry> = entries.iter().filter(|entry| entry.has_blob()).collect();
+    if !blobs.is_empty() {
+        scan_blobs(repo, &blobs, tally)?;
+    }
+    note_scan_completed();
+    Ok(())
+}
+
 /// Read and scan staged binary blobs by object id, within the per-blob cap
 /// and the scan's budget. Every blob left unread is a typed skip.
 pub(super) fn scan_blobs(

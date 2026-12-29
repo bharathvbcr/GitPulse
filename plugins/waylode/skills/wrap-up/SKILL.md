@@ -42,7 +42,7 @@ Pass the absolute `repo_path` on every `waylode_*` and `devmap_*` call.
 
 | Role | Waylode cross-host (Antigravity, Codex, Cursor, OpenCode, Claude) | Claude Code native alternative |
 |---|---|---|
-| Fix and commit | `waylode_kickoff_agent` (`isolate_worktree: true`, `permission_mode: "edit"`) or `waylode_terminal_spawn` in an isolated worktree | `Agent` with `model: "sonnet"` and `isolation: "worktree"` |
+| Fix and commit | `waylode_kickoff_agent` (`isolate_worktree: true`, `permission_mode: "edit"`, or the mode a refusal names) or `waylode_terminal_spawn` in an isolated worktree | `Agent` with `model: "sonnet"` and `isolation: "worktree"` |
 | Review and verify | Strongest review model / subagent reading diff + `devmap_impact` + `waylode_provenance` | `Agent` with `model: "opus"`, or you if you are Opus |
 | Judgment calls | Host's strongest model / advisor | `advisor` tool if present, else the review model |
 

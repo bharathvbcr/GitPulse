@@ -69,6 +69,10 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /** Optional ARIA role (e.g. "list") applied directly to the row container so listitem rows are direct children. */
+    listRole?: string;
+    /** Optional accessible label paired with `listRole`. */
+    listLabel?: string;
   }
 
   let {
@@ -83,6 +87,8 @@
     row,
     class: className = "",
     scrollCue = false,
+    listRole,
+    listLabel,
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -182,6 +188,8 @@
            anchoring would follow it and move the list. -->
       <div
         bind:this={band}
+        role={listRole}
+        aria-label={listLabel}
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
         style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
         style:overflow-anchor={keyedRows ? undefined : "none"}
@@ -201,7 +209,7 @@
     <!-- Normal flow: each row takes the height its content needs, and the
          browser does the layout. Scroll binding still works, so split panes
          stay in lockstep. -->
-    <div class={contentWidth ? "w-max min-w-full" : "contents"}>
+    <div role={listRole} aria-label={listLabel} class={contentWidth ? "w-max min-w-full" : "contents"}>
       {#each { length: total } as _, i}
         {@render row(items?.[i], i)}
       {/each}

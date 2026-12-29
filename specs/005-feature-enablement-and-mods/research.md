@@ -27,5 +27,5 @@
 
 ## Reported by audit lanes (not re-verified)
 
-- **Unread files:** Rust startup of remote/relay, Mavi, AI commit brief and the ingest catch-up thread were not read.
+- **Unread files:** Rust startup of remote/relay, Manvi, AI commit brief and the ingest catch-up thread were not read.
 - **Health surfaces:** where the CI-watch health is shown to the user, and whether cards awaiting verification name the sweep.

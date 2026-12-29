@@ -28,6 +28,7 @@ use super::policy::PolicyVerdict;
 use super::removal::IdleWorktree;
 #[cfg(feature = "gui")]
 use crate::commands::AppAction;
+use crate::engine::worktree_hooks::HookCaller;
 use crate::engine::worktree_tool::CommandLineCreate;
 use crate::hooks::worktree::HookCreate;
 
@@ -302,6 +303,20 @@ impl HostRoute {
             Self::Tool(route) => route.mark(AgentSafe::of(command)?),
             Self::Hook(route) => route.mark(AgentSafe::of(command)?),
             Self::CommandLine(route) => route.mark(AgentSafe::of(command)?),
+        }
+    }
+
+    /// For whom worktree hooks are asked for on this route. The app's own buttons
+    /// are a person's; everything else is, or may be, an agent's.
+    pub(crate) fn hook_caller(self) -> HookCaller {
+        match self {
+            #[cfg(feature = "gui")]
+            Self::App(_) => HookCaller::Person,
+            Self::Unmarked
+            | Self::Tool(_)
+            | Self::PersonsOwn(_)
+            | Self::Hook(_)
+            | Self::CommandLine(_) => HookCaller::Agent,
         }
     }
 

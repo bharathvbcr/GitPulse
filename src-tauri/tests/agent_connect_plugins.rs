@@ -42,6 +42,7 @@ fn sample_plan(mcp: &str, hook: &str) -> ConnectPlan {
         command_mode: CommandMode::Portable,
         path_probe: None,
         setup_prompt: String::new(),
+        host_guards: Vec::new(),
     }
 }
 
@@ -155,6 +156,7 @@ fn include_plugins_plan_and_apply_installs_offline_cursor_bundle() {
         claude_profiles: Vec::new(),
         include_plugins: false,
         plugin_operation: None,
+        guards: Default::default(),
     };
 
     let without = build_plan(&env);
@@ -224,6 +226,7 @@ fn include_plugins_fails_closed_when_path_missing_or_plugin_dir_unowned() {
         claude_profiles: Vec::new(),
         include_plugins: true,
         plugin_operation: None,
+        guards: Default::default(),
     };
     let blocked_plan = build_plan(&missing_path_env);
     let path_step = blocked_plan

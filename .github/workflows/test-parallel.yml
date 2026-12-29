@@ -27,10 +27,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
+  DEVMAP_REV: 0f40db7d9290ddb566f9099502103e0ebc7ca231
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
+  MANVI_REV: 89b2c1fec908531ac768e836931e78ef9a2f42f8
 
 jobs:
   rust-parallel:
@@ -41,11 +41,13 @@ jobs:
     # needed more than 60: on 2026-12-07 (run 47947518184) its build took 43
     # minutes and the lib suite was cut off 16 minutes in, and ci.yml documents
     # 51-101 minutes for the same build from a cold cache. A leg cancelled at
-    # its limit reports no verdict at all, so it gets ci.yml's 180 (about 110
-    # minutes on 2026-12-08, run 47968452540). Linux has 90: green runs took 40
-    # minutes on 2026-12-26, and a hung Linux leg should not hold a runner for
-    # three hours.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 90 }}
+    # its limit reports no verdict at all, and 180 was not enough either: runs
+    # that finish take 126-146 minutes, and on 2026-12-27 (run 52148064388) one
+    # without a Rust cache built for 116 and was stopped partway through the
+    # tests, before it could say why some had failed. Linux has 90: green runs
+    # took 40 minutes on 2026-12-26, and a hung Linux leg should not hold a
+    # runner for hours.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 240 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -182,9 +184,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite

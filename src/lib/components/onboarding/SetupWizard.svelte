@@ -50,6 +50,7 @@
     buildManviInstallCommand,
     prereqRemediationFor,
   } from "../../tools/devcouncilInstall";
+  import OtherTools from "./OtherTools.svelte";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -668,6 +669,7 @@
           {:else}
             <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
+          <OtherTools />
 
         {:else if $wizard.step === "install"}
           {#if $wizard.tool !== "devmap" || $wizard.preset !== "all"}

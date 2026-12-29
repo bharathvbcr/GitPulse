@@ -10,6 +10,7 @@
    * - Requires explicit human approval receipt + pinned `plan_hash` + `expected_head_shas`
    *   before submitting remote mutations via `cmd_github_pr_execute_plan`.
    */
+  import { MANVI_REFUSED, changePage, offerPage } from "../../github/manviRefusal";
   import type { GitHubWriteTarget } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
   import { invoke } from "../../ipc/invoke";
@@ -233,6 +234,11 @@
         rateLimitDelayMs: null,
         admin: false,
       });
+      if (res.refusal?.code === "manvi_refused") {
+        const number = res.refusal.pr_number;
+        offerPage(executeTarget && number ? changePage(executeTarget.repository, { kind: "merge", number }) : null);
+        res.refusal.message = `${MANVI_REFUSED}\n\n${res.refusal.message}`;
+      }
       executeResult = res;
       if (res.ok) {
         onExecuted?.(
