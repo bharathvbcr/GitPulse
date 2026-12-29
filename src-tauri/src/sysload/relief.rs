@@ -745,22 +745,6 @@ pub(crate) trait Probe: Send {
     /// The holders of and waiters for a build lease. `Err` when the board
     /// could not be read in full: then nothing is frozen.
     fn lease_board(&self) -> Result<LeaseBoard, String>;
-    /// OS process group ID of `pid`, or `None` when unavailable.
-    fn pgid(&self, _pid: i32) -> Option<i32> {
-        None
-    }
-    /// Registered command process groups for `session_id` from
-    /// `<config>/relief/pgroups/`.
-    fn registered_pgroups(
-        &self,
-        _session_id: &str,
-    ) -> Vec<crate::procguard::pgroup_registry::PgroupRecord> {
-        Vec::new()
-    }
-    /// Live PIDs in a Linux cgroup v2 leaf, if available.
-    fn cgroup_pids(&self, _cgroup_path: &str) -> Option<Vec<i32>> {
-        None
-    }
 }
 
 /// The real actuator: `setpriority(2)` through `procscan` and `kill(2)`
@@ -856,38 +840,6 @@ impl Probe for OsProbe {
     #[cfg(not(unix))]
     fn lease_board(&self) -> Result<LeaseBoard, String> {
         Err("build leases are not supported on this platform".into())
-    }
-
-    #[cfg(unix)]
-    fn pgid(&self, pid: i32) -> Option<i32> {
-        if pid <= 1 {
-            return None;
-        }
-        // SAFETY: `getpgid` takes a plain numeric PID and returns -1 on error.
-        match unsafe { libc::getpgid(pid) } {
-            pgid if pgid > 0 => Some(pgid),
-            _ => None,
-        }
-    }
-
-    fn registered_pgroups(
-        &self,
-        session_id: &str,
-    ) -> Vec<crate::procguard::pgroup_registry::PgroupRecord> {
-        if session_id.is_empty() || !crate::tool_config::lease_shell_shim_enabled() {
-            return Vec::new();
-        }
-        let start_of = |pid: i32| u32::try_from(pid).ok().and_then(super::process_start_us);
-        crate::procguard::pgroup_registry::prune_stale(
-            &self.config,
-            &start_of,
-            &crate::procguard::pgroup_registry::os_pgid_alive,
-        );
-        crate::procguard::pgroup_registry::list_for_session(&self.config, session_id)
-    }
-
-    fn cgroup_pids(&self, cgroup_path: &str) -> Option<Vec<i32>> {
-        crate::procguard::pgroup_registry::read_cgroup_pids(cgroup_path)
     }
 }
 
@@ -1168,129 +1120,9 @@ fn select_in_session(
             kids[p].push(i);
         }
     }
-    // First, prefer registered OS process groups from `<config>/relief/pgroups/`
-    // (populated by `waylode-lease-env` for Claude, Codex, Antigravity, Cursor,
-    // and Gemini CLI). This tracks reparented workers (ppid == 1) that share
-    // the command's `pgid` (or Linux cgroup v2 leaf) without scanning shell
-    // arguments, while applying every `Screen` exemption in `barred()`.
-    if let Some(ref sid) = session.terminal_session_id {
-        let pgroups = screen.probe.registered_pgroups(sid);
-        if !pgroups.is_empty() {
-            let mut candidates: Vec<(u64, usize, Vec<usize>)> = Vec::new();
-            for rec in &pgroups {
-                let cg_pids: HashSet<i32> = rec
-                    .cgroup_path
-                    .as_deref()
-                    .and_then(|p| screen.probe.cgroup_pids(p))
-                    .map(|v| v.into_iter().collect())
-                    .unwrap_or_default();
-                let mut group_set: HashSet<usize> = HashSet::new();
-                let mut walk: Vec<(usize, usize)> = Vec::new();
-                for (i, m) in members.iter().enumerate() {
-                    let is_leader = m.pid == rec.pid && m.start_us == rec.start_us;
-                    let same_pgid = screen.probe.pgid(m.pid) == Some(rec.pgid);
-                    let in_cgroup = cg_pids.contains(&m.pid);
-                    if (is_leader || same_pgid || in_cgroup) && group_set.insert(i) {
-                        walk.push((i, 0));
-                    }
-                }
-                while let Some((i, depth)) = walk.pop() {
-                    if depth >= MAX_TREE_DEPTH || group_set.len() > MAX_SUBTREE_MEMBERS {
-                        break;
-                    }
-                    for &k in &kids[i] {
-                        if group_set.insert(k) {
-                            walk.push((k, depth + 1));
-                        }
-                    }
-                }
-                if group_set.is_empty() {
-                    continue;
-                }
-                // Pick the registered leader as root if still alive; otherwise
-                // the oldest surviving member (e.g. a reparented child worker).
-                let top = group_set
-                    .iter()
-                    .copied()
-                    .find(|&i| members[i].pid == rec.pid && members[i].start_us == rec.start_us)
-                    .or_else(|| {
-                        group_set
-                            .iter()
-                            .copied()
-                            .min_by_key(|&i| (members[i].start_us, members[i].pid))
-                    })
-                    .unwrap();
-                let footprint = group_set
-                    .iter()
-                    .map(|&i| members[i].footprint.unwrap_or(0))
-                    .fold(0u64, u64::saturating_add);
-                if footprint < MIN_FREEZE_BYTES {
-                    continue;
-                }
-                if let Some(target) = only {
-                    if (members[top].pid, members[top].start_us) != target {
-                        continue;
-                    }
-                }
-                // Put `top` first so `Selection::members[0]` matches `Selection::root`.
-                let mut group: Vec<usize> = Vec::with_capacity(group_set.len());
-                group.push(top);
-                let mut rest: Vec<usize> = group_set.into_iter().filter(|&i| i != top).collect();
-                rest.sort_by_key(|&i| (members[i].start_us, members[i].pid));
-                group.extend(rest);
-                candidates.push((footprint, top, group));
-            }
-            candidates.sort_by_key(|(fp, top, _)| (std::cmp::Reverse(*fp), members[*top].pid));
-            for (footprint, top, group) in candidates.into_iter().take(MAX_CANDIDATES_CHECKED) {
-                if spent.contains(&(members[top].pid, members[top].start_us)) {
-                    notes.push(format!(
-                        "{} was frozen already in this Severe episode",
-                        members[top].name
-                    ));
-                    continue;
-                }
-                if group.len() > MAX_SUBTREE_MEMBERS {
-                    notes.push(format!(
-                        "{} has more than {MAX_SUBTREE_MEMBERS} processes",
-                        members[top].name
-                    ));
-                    continue;
-                }
-                let mut chain = Vec::new();
-                let mut at = parent_of(top);
-                while let Some(i) = at {
-                    chain.push(&members[i]);
-                    if chain.len() > MAX_TREE_DEPTH {
-                        break;
-                    }
-                    at = parent_of(i);
-                }
-                let subtree_procs: Vec<&ReliefProc> = group.iter().map(|&i| &members[i]).collect();
-                let holder = match barred(&chain, &subtree_procs, screen) {
-                    Ok(holder) => holder,
-                    Err(why) => {
-                        notes.push(format!("{}: {why}", members[top].name));
-                        continue;
-                    }
-                };
-                return Some(Selection {
-                    session_pid: session.root.pid,
-                    session_start_us: session.root.start_us,
-                    terminal_session_id: session.terminal_session_id.clone(),
-                    root: members[top].clone(),
-                    members: subtree_procs.into_iter().cloned().collect(),
-                    footprint,
-                    repo_path: None,
-                    holder,
-                });
-            }
-            return None;
-        }
-    }
-
-    // Legacy fallback for unshimmed sessions: only what runs below a shell the
-    // agent itself started to run a command (`TOOL_SHELL_MARK`). Every other
-    // direct child of the root is something else (an MCP server's launcher, a
+    // Only what runs below a shell the agent itself started to run a command:
+    // one whose arguments say so ([`TOOL_SHELL_MARK`]). Every other direct
+    // child of the root is something else (an MCP server's launcher, a
     // helper), and so is everything under it. A shell that cannot be read, or
     // reads as anything else, is not entered: unidentified is not eligible.
     let shells: Vec<usize> = (0..members.len())

@@ -584,12 +584,7 @@ fn main() {
         waylode_lib::procguard::exit(1);
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let parsed = parse(&argv);
-    #[cfg(unix)]
-    if !matches!(parsed, Parsed::Help | Parsed::Version | Parsed::Error(_)) {
-        waylode_lib::sysload::lease::install_default_links();
-    }
-    match parsed {
+    match parse(&argv) {
         Parsed::Help => {
             write_output(USAGE.as_bytes());
         }

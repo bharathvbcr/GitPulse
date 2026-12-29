@@ -644,15 +644,11 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     std::fs::copy(&stale, &other).unwrap();
     let refused = ensure_links(&config, &stale).unwrap_err();
     assert!(
-        refused.contains("removed the") && refused.contains("link(s)"),
+        refused.contains("removed the cargo and go link(s)"),
         "{refused}"
     );
-    for name in LINKED_PROGRAMS {
-        assert!(
-            bin_dir(&config).join(name).symlink_metadata().is_err(),
-            "stale {name} link should be removed"
-        );
-    }
+    assert!(cargo.symlink_metadata().is_err());
+    assert!(bin_dir(&config).join("go").symlink_metadata().is_err());
 }
 
 #[cfg(unix)]
@@ -735,99 +731,4 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     // Health and routing still say the links are not verified.
     let problem = links_problem(&bin_dir(&config), None).unwrap();
     assert!(problem.contains("not verified"), "{problem}");
-}
-
-#[cfg(unix)]
-#[test]
-fn ensure_links_and_headless_install_populate_all_ten_toolchains() {
-    assert_eq!(
-        LINKED_PROGRAMS,
-        crate::hooks::lease_wrapper::PROGRAMS,
-        "LINKED_PROGRAMS must cover all 10 classified toolchains"
-    );
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let bin_root = temp.path().join("bin");
-    std::fs::create_dir_all(&bin_root).unwrap();
-    let hook = bin_root.join("waylode-hook");
-    crate::test_support::fake_lease_hook(&hook);
-    // Simulate a headless binary (`wayloded` / `waylode-mcp` / `wl`) sitting
-    // beside `waylode-hook` without GUI code.
-    let fake_wayloded = bin_root.join("wayloded");
-    std::fs::write(&fake_wayloded, b"").unwrap();
-
-    install_links_beside_exe(&config, &fake_wayloded).unwrap();
-    let lease_bin = bin_dir(&config);
-    for name in LINKED_PROGRAMS {
-        let link = lease_bin.join(name);
-        assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            hook,
-            "headless startup must link {name} to waylode-hook"
-        );
-    }
-    assert_eq!(links_problem(&lease_bin, Some(&hook)), None);
-
-    // Removing one of the 8 newly linked toolchains is caught by links_problem.
-    std::fs::remove_file(lease_bin.join("pytest")).unwrap();
-    let problem = links_problem(&lease_bin, Some(&hook)).unwrap();
-    assert!(problem.contains("pytest"), "{problem}");
-}
-
-#[cfg(unix)]
-#[test]
-fn launch_env_with_shim_injects_bootstrap_hooks_when_flag_enabled() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let hook = temp.path().join("waylode-hook");
-    crate::test_support::fake_lease_hook(&hook);
-    ensure_links(&config, &hook).unwrap();
-
-    let off = launch_env_with_shim(
-        Some(&config),
-        Some(std::ffi::OsStr::new("/usr/bin")),
-        true,
-        false,
-        Some(std::ffi::OsStr::new("/user/zdot")),
-        Some(std::ffi::OsStr::new("/user/bash_env")),
-        Some(std::ffi::OsStr::new("/user/sh_env")),
-    );
-    assert!(off
-        .iter()
-        .any(|(k, v)| *k == crate::hooks::lease_env::SHIM_ACTIVE_ENV && v.is_none()));
-    assert!(!off.iter().any(|(k, _)| *k == "ZDOTDIR"));
-
-    let on = launch_env_with_shim(
-        Some(&config),
-        Some(std::ffi::OsStr::new("/usr/bin")),
-        true,
-        true,
-        Some(std::ffi::OsStr::new("/user/zdot")),
-        Some(std::ffi::OsStr::new("/user/bash_env")),
-        Some(std::ffi::OsStr::new("/user/sh_env")),
-    );
-    let get = |key: &str| {
-        on.iter()
-            .find(|(k, _)| *k == key)
-            .and_then(|(_, v)| v.clone())
-    };
-    assert_eq!(
-        get(crate::hooks::lease_env::SHIM_ACTIVE_ENV).as_deref(),
-        Some(std::ffi::OsStr::new("1"))
-    );
-    assert_eq!(
-        get(crate::hooks::lease_env::ORIG_ZDOTDIR_ENV).as_deref(),
-        Some(std::ffi::OsStr::new("/user/zdot"))
-    );
-    assert_eq!(
-        get(crate::hooks::lease_env::ORIG_BASH_ENV).as_deref(),
-        Some(std::ffi::OsStr::new("/user/bash_env"))
-    );
-    assert_eq!(
-        get(crate::hooks::lease_env::ORIG_ENV).as_deref(),
-        Some(std::ffi::OsStr::new("/user/sh_env"))
-    );
-    assert!(get("ZDOTDIR").is_some());
-    assert!(get("BASH_ENV").is_some());
-    assert!(get("ENV").is_some());
 }

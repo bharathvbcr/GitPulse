@@ -92,8 +92,6 @@ fn main() {
             log::set_max_level(log::LevelFilter::Warn);
         }
         waylode_lib::logging::install_panic_hook();
-        #[cfg(unix)]
-        waylode_lib::sysload::lease::install_default_links();
     }
     let code = dispatch(&args);
     waylode_lib::procguard::exit(code);

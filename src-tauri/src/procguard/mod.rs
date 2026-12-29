@@ -104,7 +104,6 @@
 //! (see [`spawn`]), and a detached child's are that word plus
 //! `CREATE_BREAKAWAY_FROM_JOB` (see [`spawn_detached`]).
 
-pub mod pgroup_registry;
 pub mod sandbox;
 #[cfg(unix)]
 pub mod signal;

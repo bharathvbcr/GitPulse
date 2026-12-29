@@ -1337,10 +1337,6 @@ pub enum Route {
     Launched,
     /// The folder was added through `CLAUDE_ENV_FILE`.
     EnvFile,
-    /// The unified `waylode-lease-env` shell shim is active for this session,
-    /// keeping `<config>/lease-bin` first on PATH after user startup files
-    /// without requiring `CLAUDE_ENV_FILE`.
-    Shim,
     /// Neither, and why.
     Skipped(String),
 }
@@ -1357,10 +1353,6 @@ impl Route {
                 "build leases: on (the lease folder is put first on PATH before each Bash command)"
                     .into()
             }
-            Self::Shim => {
-                "build leases: on (waylode-lease-env shell shim keeps the lease folder first on PATH across shell startup)"
-                    .into()
-            }
             Self::Skipped(why) => {
                 format!("build leases: NOT gating this session's builds: {why}")
             }
@@ -1368,48 +1360,17 @@ impl Route {
     }
 }
 
-/// Whether the current process environment indicates an active
-/// `waylode-lease-env` shell shim pointing at valid links under `config`.
-pub fn shim_active_for(config: &Path) -> bool {
-    let shim_on = std::env::var(super::lease_env::SHIM_ACTIVE_ENV)
-        .ok()
-        .is_some_and(|v| v.trim() == "1");
-    if !shim_on {
-        return false;
-    }
-    let bin = lease::bin_dir(config);
-    let bin_matches = crate::env_compat::var_os_compat(BIN_ENV, LEGACY_BIN_ENV)
-        .map(PathBuf::from)
-        .is_some_and(|b| b == bin);
-    bin_matches && lease::links_problem(&bin, None).is_none()
-}
-
 /// Puts the lease folder first on this session's PATH, through the file Claude
 /// Code runs as shell code before each Bash command (`CLAUDE_ENV_FILE`, which
 /// a `SessionStart` hook may write: https://code.claude.com/docs/en/hooks,
-/// fetched 2026-11-15), or verifies an active `waylode-lease-env` shell shim
-/// for non-Claude CLIs. The file is appended to, never replaced, as the docs
+/// fetched 2026-11-15). The file is appended to, never replaced, as the docs
 /// ask, and written once per session. `launched` is whether this process
-/// already has `WAYLODE_LEASE_BIN` (a session Waylode started).
+/// already has `GITPULSE_LEASE_BIN` (a session GitPulse started).
 pub fn route_session(
     session: &str,
     env_file: Option<&OsStr>,
     config: Option<&Path>,
     launched: bool,
-) -> Route {
-    let shim_active = std::env::var(super::lease_env::SHIM_ACTIVE_ENV)
-        .ok()
-        .is_some_and(|v| v.trim() == "1");
-    route_session_with_shim(session, env_file, config, launched, shim_active)
-}
-
-/// [`route_session`] with `shim_active` passed explicitly for deterministic testing.
-pub fn route_session_with_shim(
-    session: &str,
-    env_file: Option<&OsStr>,
-    config: Option<&Path>,
-    launched: bool,
-    shim_active: bool,
 ) -> Route {
     let enabled = crate::tool_config::host_load_leases().mode == LeaseMode::On;
     if !enabled {
@@ -1421,20 +1382,11 @@ pub fn route_session_with_shim(
     let bin = lease::bin_dir(config);
     if let Some(problem) = lease::links_problem(&bin, None) {
         return Route::Skipped(format!(
-            "the lease links in {} do not work ({problem}): Waylode has not made them, or they are stale (is the app running, and is waylode-hook beside it?)",
+            "the cargo and go links in {} do not work ({problem}): Waylode has not made them, or they are stale (is the app running, and is waylode-hook beside it?)",
             bin.display()
         ));
     }
     let Some(env_file) = env_file else {
-        if shim_active {
-            if !plain_session(session) {
-                return Route::Skipped("the session has no usable id to record".into());
-            }
-            return match record_session_path(config, session) {
-                Ok(()) => Route::Shim,
-                Err(why) => Route::Skipped(why),
-            };
-        }
         return Route::Skipped(if launched {
             "GitPulse started this session with its lease folder first on PATH, but this host gave the hook no CLAUDE_ENV_FILE to keep it there, and a shell startup file (such as ~/.zshenv) can put another cargo ahead of it, so the gate cannot be verified".into()
         } else {

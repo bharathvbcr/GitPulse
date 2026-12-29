@@ -67,8 +67,6 @@ pub mod git_wrapper;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
-pub mod lease_shim;
-#[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
 pub mod pre_push;
@@ -7066,9 +7064,6 @@ fn summary(name: &str) -> &'static str {
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
         "git-wrapper" => "git-wrapper -- [args]: run git, and note the session on a new commit",
-        "waylode-lease-env" => {
-            "waylode-lease-env -- <program> [args]: preserve lease-bin on PATH and register process group"
-        }
         _ => "",
     }
 }
@@ -7135,13 +7130,12 @@ pub const BINARY_MODE_LEASE: &str = "lease";
 pub const BINARY_MODE_GIT_WRAPPER: &str = "git-wrapper";
 
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`), the `git` wrapper
-/// of agent terminals (`git_wrapper`) and the shell lease shim
-/// (`waylode-hook waylode-lease-env -- <cmd>`, `lease_shim`). Advertised on the `--version`
+/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`) and the `git`
+/// wrapper of agent terminals (`git_wrapper`). Advertised on the `--version`
 /// line so `mcp:doctor` and the app can tell a binary that has a mode from an
 /// older one, but not a hook subcommand: no host sends it and `dispatch`
 /// refuses it.
-pub const BINARY_MODES: [&str; 3] = ["lease", "git-wrapper", lease_env::SHIM_SUBCOMMAND];
+pub const BINARY_MODES: [&str; 2] = ["lease", "git-wrapper"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -15283,12 +15277,9 @@ done
         #[cfg(unix)]
         assert_eq!(
             BINARY_MODES,
-            [
-                lease_wrapper::SUBCOMMAND,
-                git_wrapper::SUBCOMMAND,
-                lease_shim::SUBCOMMAND
-            ]
+            [lease_wrapper::SUBCOMMAND, git_wrapper::SUBCOMMAND]
         );
+        assert_eq!(BINARY_MODES, [BINARY_MODE_LEASE, BINARY_MODE_GIT_WRAPPER]);
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

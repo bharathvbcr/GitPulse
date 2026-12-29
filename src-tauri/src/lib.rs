@@ -413,9 +413,10 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Makes the build-lease symlinks an agent's PATH starts with
+/// Makes the `cargo` and `go` links an agent's PATH starts with
 /// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
-/// executable. Delegates to the shared headless-capable implementation.
+/// executable. A failure is logged and shown by Health ("not gated"); the
+/// builds then run unleased, never blocked.
 #[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {

@@ -1317,8 +1317,6 @@ fn main() {
         log::error!(target: "mcp", "failed to claim headless credentials: {err}");
         exit_reaping(1);
     }
-    #[cfg(unix)]
-    waylode_lib::sysload::lease::install_default_links();
 
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));
