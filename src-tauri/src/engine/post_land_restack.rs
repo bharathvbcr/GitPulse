@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::engine::agent_bus::restack_hold;
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
@@ -42,7 +43,7 @@ use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 
-const RECORDS_DIR: &str = "gitpulse/restacks";
+const RESTACKS_DIR: &str = "restacks";
 const MAX_RECORD_ID_LEN: usize = 128;
 const RECORD_CAP_BYTES: u64 = 4 * 1024 * 1024;
 /// Finished records kept per repository.
@@ -1500,15 +1501,33 @@ fn validate_record(record: &RestackRecord) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The records of one repository, a file each, beside its other Waylode state.
+fn repo_key(common_dir: &Path) -> Result<String, CommandError> {
+    let canonical = crate::engine::process::canonicalize_plain(common_dir)
+        .map_err(|e| format!("cannot canonicalize {}: {e}", common_dir.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The records of one repository, a file each, in Waylode's own state folder
+/// (`<state_dir>/restacks/<repository key>/`), which no contained agent can write.
 struct Store {
     dir: PathBuf,
 }
 
 impl Store {
     fn open(repo: &Path) -> Result<Self, CommandError> {
+        let state_dir = crate::path_layout::state_dir().ok_or(
+            "Waylode has no state directory for restack records; set HOME or WAYLODE_STATE_DIR",
+        )?;
+        Self::open_in(&state_dir, repo)
+    }
+
+    fn open_in(state_dir: &Path, repo: &Path) -> Result<Self, CommandError> {
+        let common_dir = resolve_git_common_dir(repo)?;
+        let key = repo_key(&common_dir)?;
         Ok(Self {
-            dir: resolve_git_common_dir(repo)?.join(RECORDS_DIR),
+            dir: state_dir.join(RESTACKS_DIR).join(key),
         })
     }
 
@@ -1516,6 +1535,11 @@ impl Store {
         validate_record(record)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
         let pid = std::process::id();
         let stamp = crate::workbench::process_birth::stamp(pid);
         let bytes = serde_json::to_vec_pretty(&Stored {

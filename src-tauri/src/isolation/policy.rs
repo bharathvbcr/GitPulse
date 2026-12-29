@@ -1021,6 +1021,7 @@ pub fn default_protected_home_rel_paths() -> &'static [&'static str] {
         "Library/Application Support/GitPulse",
         ".config/waylode",
         ".config/gitpulse",
+        ".local/state/waylode",
     ]
 }
 
@@ -1989,6 +1990,8 @@ mod tests {
         assert!(paths.contains(&".ssh"));
         assert!(paths.contains(&".aws"));
         assert!(paths.contains(&"Library/Application Support/Waylode"));
+        assert!(paths.contains(&".config/waylode"));
+        assert!(paths.contains(&".local/state/waylode"));
         assert!(!paths.iter().any(|p| p.contains("Keychain")));
     }
 

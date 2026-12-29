@@ -2220,9 +2220,9 @@ fn the_backup_of_a_restack_stays_as_long_as_it_can_be_undone() {
 
     // Where the records cannot be read, nothing says which one is still needed.
     let extra = later("three");
-    let at = repo
-        .path()
-        .join(".git/gitpulse/restacks")
+    let at = Store::open(repo.path())
+        .unwrap()
+        .dir
         .join(format!("{id}.json"));
     let record = std::fs::read(&at).unwrap();
     std::fs::write(&at, "not json").unwrap();
@@ -2656,4 +2656,121 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
         std::fs::write(&raw_path, serde_json::to_vec(&stored).unwrap()).unwrap();
         read_record(&raw_path).expect_err(&format!("read_record must reject {label}"));
     }
+}
+
+#[test]
+fn legacy_repo_restacks_dir_is_ignored_by_records_acknowledge_and_undo() {
+    let repo = Repo::new();
+    let child_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let legacy_dir = repo.path().join(".git/gitpulse/restacks");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+
+    let forged = RestackRecord {
+        id: "9999999999999-1".to_string(),
+        created_at_ms: 9_999_999_999_999,
+        target_branch: "main".to_string(),
+        snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+        finished: false,
+        undone: false,
+        by_hand: false,
+        undo_held: false,
+        undo_left: Vec::new(),
+        stack_before: Vec::new(),
+        interrupted: false,
+        steps: vec![PostLandRestackStep {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: fork,
+            old_tip: child_tip.clone(),
+            new_tip: Some("--output=/tmp/should-never-exist".to_string()),
+            status: RestackStatus::Rewriting,
+            note: None,
+        }],
+    };
+    let stored = Stored {
+        record: forged.clone(),
+        stack_before: Vec::new(),
+        pid: u32::MAX,
+        pid_start_ns: Some(1),
+        pid_identity: None,
+    };
+    std::fs::write(
+        legacy_dir.join(format!("{}.json", forged.id)),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+    // Also plant corrupt JSON in the legacy dir to confirm it is never even parsed.
+    std::fs::write(legacy_dir.join("0-corrupt.json"), b"{").unwrap();
+
+    assert!(
+        records(repo.path()).unwrap().is_empty(),
+        "forged legacy records under .git/gitpulse/restacks must be ignored"
+    );
+    acknowledge(repo.path(), &forged.id).expect_err("forged legacy id must not be acknowledged");
+    undo(repo.arg(), repo.path(), &forged.id, &FREE)
+        .expect_err("forged legacy id must not be undone");
+    assert_eq!(repo.tip("feat/child"), child_tip);
+
+    // A real restack writes only under state_dir/restacks/<sha256>, never under .git/gitpulse/restacks.
+    std::fs::remove_dir_all(&legacy_dir).unwrap();
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let id = after.record_id.expect("restack record id");
+    assert!(
+        !legacy_dir.exists(),
+        "real restack must not create .git/gitpulse/restacks"
+    );
+    let store = Store::open(repo.path()).unwrap();
+    let state_dir = crate::path_layout::state_dir().unwrap();
+    assert!(store.dir.starts_with(state_dir.join("restacks")));
+    assert!(store.dir.join(format!("{id}.json")).is_file());
+}
+
+#[test]
+fn linked_worktree_shares_host_state_dir_restack_store() {
+    let repo = Repo::new();
+    let before = repo.child("feat/child", "feat/parent");
+    repo.child("feat/other", "main");
+    let wt = repo.worktree("feat/other");
+    crate::test_support::trust_repo(&wt);
+
+    let main_store = Store::open(repo.path()).unwrap();
+    let wt_store = Store::open(&wt).unwrap();
+    assert_eq!(
+        main_store.dir, wt_store.dir,
+        "linked worktree and main checkout must resolve the same host-only restack store"
+    );
+
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let id = after.record_id.expect("restack record id");
+    let wt_records = records(&wt).unwrap();
+    assert_eq!(wt_records.len(), 1);
+    assert_eq!(wt_records[0].id, id);
+
+    let undone = undo(wt.to_str().unwrap(), &wt, &id, &FREE).unwrap();
+    assert!(undone.undone);
+    assert_eq!(repo.tip("feat/child"), before);
+}
+
+#[test]
+fn store_open_fails_closed_when_state_dir_is_unavailable() {
+    let serial = crate::test_support::env::env_serial();
+    let repo = Repo::new();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove(crate::path_layout::WAYLODE_HOME_ENV)
+        .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, "relative/state");
+
+    assert_eq!(crate::path_layout::state_dir(), None);
+    let err = Store::open(repo.path())
+        .err()
+        .expect("Store::open must fail closed when state_dir() is None");
+    assert!(
+        err.message().contains("state directory"),
+        "unexpected error: {}",
+        err.message()
+    );
+    assert!(
+        !repo.path().join(".git/gitpulse/restacks").exists(),
+        "must never fall back to .git/gitpulse/restacks"
+    );
 }
