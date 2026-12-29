@@ -331,8 +331,13 @@ struct AgentHere {
     session: String,
     /// When the turn it is in began, until it reports the end of it.
     turn: Option<Instant>,
-    /// The shell had marked a command as running at its last prompt: the agent runs in it.
+    /// The shell had marked a command as running at its last prompt: the agent runs in it, unless
+    /// it is in the background.
     in_command: bool,
+    /// Whether it reported something since its start while the shell was at its line: it is in the
+    /// background, whatever the shell runs later. `None` where it reported no start, because a
+    /// second run of it cannot be told from the first then.
+    in_background: Option<bool>,
     /// When a key that can interrupt an agent was last pressed in that turn. No hook of Claude Code
     /// or Codex reports an interruption, and the key can also have closed a menu.
     interrupted: Option<Instant>,
@@ -394,6 +399,7 @@ impl AgentsHere {
                 session: session.to_owned(),
                 turn: None,
                 in_command: false,
+                in_background: None,
                 interrupted: None,
                 in_doubt: false,
                 heard: 0,
@@ -405,12 +411,27 @@ impl AgentsHere {
         &mut self.list[at]
     }
 
-    /// Makes room in a full list. The ones in no turn go first, then those not heard of for the
-    /// longest: a killed agent reports nothing more. The one that has the person's line and the
-    /// first one, which the others are likeliest to belong to, stay the longest.
+    /// Makes room in a full list. The ones in no turn go first, then those whose turn is in doubt,
+    /// and then the one that has the person's line, if it is in no turn. Of the rest, those not
+    /// heard of for the longest go first: a killed agent reports nothing more. The one that has the
+    /// line and the first one, which the others are likeliest to belong to, stay the longest, and
+    /// so does the next one in a turn where the turn of the one that has the line is in doubt.
     fn forget_one(&mut self) {
+        let mut holders = self.list.iter().filter(|agent| agent.line);
+        let doubted = holders.any(|agent| agent.turn.is_some() && agent.in_doubt);
+        let heir = self
+            .list
+            .iter()
+            .position(|agent| doubted && !agent.line && agent.in_turn());
         let order = |(n, agent): &(usize, &AgentHere)| {
-            (agent.turn.is_some(), agent.line, *n == 0, agent.heard)
+            let kept = match (agent.turn.is_some(), agent.line) {
+                (false, false) => 0,
+                (true, false) if agent.in_doubt => 1,
+                (false, true) => 2,
+                (true, _) => 3,
+            };
+            let has_line = agent.line || Some(*n) == heir;
+            (kept, has_line, *n == 0, agent.heard)
         };
         if let Some((over, _)) = self.list.iter().enumerate().min_by_key(order) {
             self.list.remove(over);
@@ -430,8 +451,15 @@ impl AgentsHere {
     fn note(&mut self, event: &str, session: &str, runs_again: bool, running: bool, now: Instant) {
         self.reports += 1;
         let number = self.reports;
+        if let Some(agent) = self.find(session) {
+            agent.in_background = agent.in_background.map(|known| known || !running);
+        }
         match event {
-            "session_start" => self.enter(session).prompted = None,
+            "session_start" => {
+                let agent = self.enter(session);
+                agent.prompted = None;
+                agent.in_background = Some(!running);
+            }
             "prompt_submitted" => {
                 let agent = self.enter(session);
                 let before = agent.prompted.replace(number);
@@ -447,7 +475,7 @@ impl AgentsHere {
                 let takes_line = holders.all(|holder| !first && !holder.in_turn());
                 let agent = self.enter(session);
                 agent.turn = Some(now);
-                agent.in_command = running;
+                agent.in_command = running && agent.in_background != Some(true);
                 agent.interrupted = None;
                 agent.in_doubt = false;
                 agent.heard = number;
@@ -1154,6 +1182,10 @@ struct OrchestratedRecord {
     prompted_by: Option<String>,
     /// The agent sessions whose hooks reported from this terminal, each with its own turn.
     agents: AgentsHere,
+    /// The last status was reported by a hook that named no agent session, while the shell ran a
+    /// command: it is over with that command, and no entry in `agents` tells so.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    unnamed_in_command: bool,
     /// A person typed into the open dialog, so a digit may now be text.
     dialog_typed: bool,
     last_agent_input_ms: Option<u64>,
@@ -1377,7 +1409,9 @@ fn doubt_killed_agents(session_id: &str, record: &mut OrchestratedRecord) -> Opt
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut left = Vec::new();
-    let mut lost_turn = false;
+    // The status of an agent that names no session is all that is known of its turn.
+    let mut lost_turn = record.unnamed_in_command && !tel.command_running;
+    record.unnamed_in_command &= !lost_turn;
     for agent in &mut record.agents.list {
         if command_is_over(agent, &tel) {
             left.push(agent.session.clone());
@@ -1386,9 +1420,6 @@ fn doubt_killed_agents(session_id: &str, record: &mut OrchestratedRecord) -> Opt
             agent.in_doubt = true;
             agent.line = false;
         }
-    }
-    if left.is_empty() {
-        return None;
     }
     let says_work = tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state));
     if lost_turn && says_work && !record.agents.any_in_turn() {
@@ -1399,6 +1430,9 @@ fn doubt_killed_agents(session_id: &str, record: &mut OrchestratedRecord) -> Opt
         record.telemetry.1.notify_all();
     }
     drop(tel);
+    if left.is_empty() {
+        return None;
+    }
     let agents = &record.agents.list;
     let stays = |by: &Option<String>| {
         by.as_ref()
@@ -1600,6 +1634,7 @@ impl OrchestrationRegistry {
                 asked: Vec::new(),
                 prompted_by: None,
                 agents: AgentsHere::default(),
+                unnamed_in_command: false,
                 dialog_typed: false,
                 last_agent_input_ms: None,
                 needs_transcript_refresh: false,
@@ -1797,6 +1832,7 @@ impl OrchestrationRegistry {
                     asked: Vec::new(),
                     prompted_by: None,
                     agents: AgentsHere::default(),
+                    unnamed_in_command: false,
                     dialog_typed: false,
                     last_agent_input_ms: None,
                     needs_transcript_refresh: false,
@@ -2296,6 +2332,7 @@ impl OrchestrationRegistry {
                 state.boot_ready = true;
             }
             if !events.is_empty() {
+                rec.unnamed_in_command = agent.is_none() && state.command_running;
                 crate::terminal::apply_telemetry_events(&mut state, events);
             }
             cvar.notify_all();
@@ -12632,22 +12669,26 @@ pub(crate) mod tests {
         said(&mut agents, "own", &started);
         for n in 0..MAX_AGENTS_HERE + 4 {
             said(&mut agents, &format!("killed-{n}"), &started);
-            said(&mut agents, "own", &["tool_finished"]);
         }
         assert!(works(&agents, "own"));
 
-        let mut agents = AgentsHere::default();
-        said(&mut agents, "own", &started);
-        for n in 1..MAX_AGENTS_HERE {
-            let nested = format!("nested-{n}");
-            said(&mut agents, &nested, &started);
-            said(&mut agents, &nested, &["turn_finished"]);
+        // Those it ran as tool calls ended their turns, or were killed in them.
+        for ended in [true, false] {
+            let mut agents = AgentsHere::default();
+            said(&mut agents, "own", &started);
+            for n in 1..MAX_AGENTS_HERE {
+                let nested = format!("nested-{n}");
+                said(&mut agents, &nested, &started);
+                if ended {
+                    said(&mut agents, &nested, &["turn_finished"]);
+                }
+            }
+            said(&mut agents, "own", &["turn_finished"]);
+            said(&mut agents, "background", &started);
+            said(&mut agents, "own", &["prompt_submitted"]);
+            said(&mut agents, "background", &["turn_finished"]);
+            assert!(works(&agents, "own"), "{ended}");
         }
-        said(&mut agents, "own", &["turn_finished"]);
-        said(&mut agents, "background", &started);
-        said(&mut agents, "own", &["prompt_submitted"]);
-        said(&mut agents, "background", &["turn_finished"]);
-        assert!(works(&agents, "own"));
     }
 
     /// An agent killed in a shell reports no end of its turn. The shell's next prompt says it.
@@ -12755,6 +12796,7 @@ pub(crate) mod tests {
 
         // A script started it and ended after its prompt. The shell cannot tell that from a kill.
         prints(runs);
+        report("session_start");
         report("prompt_submitted");
         let process = StandInProcess::spawn();
         hooks_record(&repo, "codex", sid, "working", &process);
@@ -12763,6 +12805,56 @@ pub(crate) mod tests {
         drop(process);
         assert!(!works());
         close_child(&state, &repo).expect("its process is gone");
+    }
+
+    /// An agent in the background gets a prompt while the shell runs something else. The end of that
+    /// command is not the end of the turn, unless the agent was started again in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_beside_an_agent_in_the_background_does_not_end_its_turn() {
+        use crate::alerts::scan::HerdrState;
+        let runs: &[u8] = b"\x1b]133;C\x07";
+        let is_over: &[u8] = b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]6973;prompt;key\x07";
+        let (state, _guard, repo, _token) = idle_agent("shell");
+        let prints = |bytes: &[u8]| {
+            state
+                .orchestration
+                .observe_output_from_host("term-100-b", bytes);
+            let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            let sync = state.orchestration.sync_screen("term-100-b", patient);
+            assert!(sync.caught_up);
+        };
+        let report = |event: &'static str| {
+            state
+                .orchestration
+                .note_hook_lifecycle(&hook_report("term-100-b", event, None));
+        };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let tel = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+            tel.herdr_status.as_ref().map(|s| s.state)
+        };
+
+        prints(runs);
+        prints(is_over);
+        report("session_start");
+        prints(runs);
+        report("prompt_submitted");
+        prints(is_over);
+        assert_eq!(status(), Some(HerdrState::Working));
+        let err = close_child(&state, &repo).unwrap_err();
+        assert!(err.contains("agent_at_work"));
+        report("turn_finished");
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        // The same conversation goes on in a command, and is killed there.
+        prints(runs);
+        report("session_start");
+        report("prompt_submitted");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(is_over);
+        assert_eq!(status(), None);
+        close_child(&state, &repo).expect("nobody works there");
     }
 
     /// An agent left running in the background, or as a tool call, can be killed without a word,
@@ -13044,6 +13136,22 @@ pub(crate) mod tests {
 
         prints(starts);
         report("prompt_submitted");
+        prints(b"thinking");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(ends);
+        assert_eq!(status(), None);
+
+        // An agent whose hooks name no session is in no list, but its status is over as well.
+        let unnamed = || {
+            let mut notice = hook_report("term-100-b", "prompt_submitted", None);
+            notice.provider_session_id = None;
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        unnamed();
+        prints(b"$ ");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(starts);
+        unnamed();
         prints(b"thinking");
         assert_eq!(status(), Some(HerdrState::Working));
         prints(ends);
