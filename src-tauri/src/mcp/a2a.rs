@@ -2622,7 +2622,7 @@ fn queue_for_other_host(
                         "Host '{place}' never answered for this message, and it is no longer offered; send another with a new msg_id."
                     ),
                     _ => format!(
-                        "The agent is on host '{place}'. The message waits here until a person runs `wl a2a export --to {place}` and imports the packet there; waylode_agent_status says when it was exported, received and read."
+                        "The agent is on host '{place}'. The message waits here until a person runs `wl a2a export --to {place}` and imports the packet there; waylode_agent_status says when it was exported, received and read. `wl` may not be on PATH: it is in Waylode.app/Contents/MacOS on macOS and in Waylode's install folder on Windows."
                     ),
                 };
                 (

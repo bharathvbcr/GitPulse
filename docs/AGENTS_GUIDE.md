@@ -161,7 +161,19 @@ On `main` (not in beta.1), to page or to wait without consuming, pass `ack: fals
 
 **Say what changed, not only that it did.** With `include_change_brief: true`, the server reads the checkout the sender is registered in and stores a `change_brief` on the message: the head commit and branch, the uncommitted files, what DevMap says they reach and how current its index was, the files other checkouts also changed with the branches of those checkouts, and `base_on_remote`. Each part says whether it was read: a missing index is `impact.ok: false` with the reason, never "no impact". Names that look like credentials are left out and counted in `withheld`, and lists are cut to fit (`truncated`), because body and brief share the 16 KiB. Inbox, peek and wait show it, a hook names it in one line, and `waylode_agent_status` with the `msg_id` shows it after the message was read. Its `trust` is `computed_in_this_clone`, or `unverified_claim` when it came from another host.
 
-**Agents of another clone.** The bus ends at one clone. To reach an agent on another machine, a person carries packets with `wl a2a`, over `ssh` or in a file; Waylode opens no connection for it:
+**Agents of another clone.** The bus ends at one clone. To reach an agent on another machine, a person carries packets with `wl a2a`, over `ssh` or in a file; Waylode opens no connection for it.
+
+`wl` comes with the app, but only the Linux `.deb` and `.rpm` put it on your `PATH`. Where it is not, write its full path instead of `wl`:
+
+| Install | Where `wl` is |
+| --- | --- |
+| macOS app | `/Applications/Waylode.app/Contents/MacOS/wl` |
+| Windows | `wl.exe` in the install folder: normally `%LOCALAPPDATA%\Waylode` for one user, `C:\Program Files\Waylode` for all users |
+| Linux `.deb` or `.rpm` | `/usr/bin/wl` |
+| Linux AppImage | Inside the image, so not reachable: use the `waylode-cli` archive |
+| `waylode-cli` archive of a stable or beta release | The folder you unpacked it in |
+
+The same holds on the other host, and a command that `ssh` runs often has a shorter `PATH` than your terminal there. So give the full path inside the quotes, as in `ssh laptop '/Applications/Waylode.app/Contents/MacOS/wl a2a host --label laptop --repo ~/app'`. The lines below write `wl` for short:
 
 ```sh
 wl a2a host --label desk                                        # once in each clone

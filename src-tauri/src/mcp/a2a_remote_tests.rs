@@ -101,6 +101,12 @@ fn a_send_to_another_host_waits_and_its_status_follows_it_there_and_back() {
     assert_eq!(sent["liveness"], "remote");
     assert_eq!(sent["mailbox"]["deposited"], false);
     assert_eq!(sent["mailbox"]["reason"], "other_host");
+    let detail = sent["mailbox"]["detail"].as_str().expect("what to do");
+    assert!(detail.contains("wl a2a export --to laptop"), "{detail}");
+    assert!(
+        detail.contains("Waylode.app/Contents/MacOS"),
+        "where wl is: {detail}"
+    );
     assert_eq!(sent["remote_host"]["host_label"], "laptop");
     assert_eq!(sent["remote_host"]["stale"], false);
     assert!(sent["to_peer"]

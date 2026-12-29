@@ -94,7 +94,8 @@ Applications. The `waylode-mcp` and `waylode-hook` binaries ship inside
 `Waylode.app/Contents/MacOS/`; connecting links them into `~/.local/bin` and
 registers the MCP server through each agent's own CLI, after showing you the
 plan. On macOS the links are symbolic links into the app, so they follow the app
-when you update it. Connecting does not install Waylode's Claude Code plugin, which is what
+when you update it. The command line, `wl`, is in the same folder and is not linked: run it as
+`/Applications/Waylode.app/Contents/MacOS/wl`. Connecting does not install Waylode's Claude Code plugin, which is what
 wires its hooks; **Copy setup prompt** includes the plugin's install commands,
 and its hooks find `waylode-hook` only when `~/.local/bin` is on your shell's
 `PATH`. The plugin also provides the `waylode` server, so use the plugin or
