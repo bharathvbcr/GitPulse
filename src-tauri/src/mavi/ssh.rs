@@ -237,7 +237,7 @@ pub(crate) struct RemoteAgent<'a> {
 ///   `mavi_unsure` for the answers 1 and 2.
 const AGENT_RECORDS: &str = concat!(
     r#"unset IFS; mavi_d="$HOME/.waylode-mavi"; mavi_node=$(uname -n 2>/dev/null); mavi_left=; mavi_unsure=; "#,
-    r#"mavi_id() { if [ -r "/proc/$$/stat" ]; then mavi_s=$(cat "/proc/$1/stat" 2>/dev/null); set -- ${mavi_s##*) }; case "${1:-}" in "") ;; Z|X) echo gone ;; *) echo "${20:-}-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ;; esac; else case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) echo gone ;; *) LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s " " _ ;; esac; fi; }; "#,
+    r#"mavi_id() { if [ -r "/proc/$$/stat" ]; then mavi_s=$(cat "/proc/$1/stat" 2>/dev/null); set -- ${mavi_s##*) }; case "${1:-}" in "") ;; Z|X) echo gone ;; *) echo "${20:-}-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ;; esac; else case "$(ps -o stat= -p "$1" 2>/dev/null)" in *Z*) echo gone ;; *) LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s " " _ ;; esac; fi; }; "#,
     // A record replaced meanwhile is another agent's: it stays.
     r#"mavi_drop() { read -r mavi_a mavi_b mavi_b mavi_c 2>/dev/null <"$mavi_f" && [ "$mavi_a $mavi_c" = "$mavi_p $mavi_i" ] && rm -f "$mavi_f"; return 0; }; "#,
     r#"mavi_wait() { mavi_k=0; while [ "$mavi_k" -lt "$1" ]; do [ "$(mavi_id "$mavi_p")" = "$mavi_i" ] || return 0; sleep 0.2 2>/dev/null || sleep 1; mavi_k=$((mavi_k+1)); done; [ "$(mavi_id "$mavi_p")" != "$mavi_i" ]; }; "#,
