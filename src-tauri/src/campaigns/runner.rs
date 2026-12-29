@@ -18,7 +18,11 @@
 //!   was given, and its reply ends with `VERDICT: PASS <that commit>`.
 //! - `running -> failed`: this runner, for everything else.
 //!
-//! Nothing leaves `passed`, `failed`, `blocked` or `cancelled`, and a started
+//! A campaign that only an earlier version recorded, in the repository, is shown
+//! and never started or landed. A person who cancels one whose steps all passed
+//! ends it by its last step.
+//!
+//! Nothing else leaves `passed`, `failed`, `blocked` or `cancelled`, and a started
 //! campaign is never run again. A person lands a campaign whose steps all
 //! passed; the branch it was created on then fast-forwards from its base to
 //! the verified commit or nothing happens. A step still `running` in a campaign this process does not drive
@@ -352,6 +356,13 @@ fn open(repo_path: &str) -> Result<(PathBuf, String), CommandError> {
     Ok((repo, canon))
 }
 
+/// Why nothing is done on what an imported campaign's record says.
+fn not_on_an_imported_record(done: &str) -> CommandError {
+    CommandError::plain(format!(
+        "Nothing was {done}. An earlier version of Waylode recorded this campaign inside the repository, where an agent could have changed the record. Create a new campaign, or read the branches it left and merge what you want yourself."
+    ))
+}
+
 fn short(oid: &str) -> &str {
     oid.get(..12).unwrap_or(oid)
 }
@@ -599,6 +610,9 @@ impl CampaignRunner {
         }
         let claim = self.claim(&repo, campaign_id)?;
         let (sup, ()) = self.update(&repo, campaign_id, |sup| {
+            if sup.run.imported {
+                return Err(not_on_an_imported_record("started"));
+            }
             // A campaign waiting for the person's commit goes on where it was.
             let waiting = sup.run.awaiting_commit.clone();
             let resumes = waiting.as_ref().is_some_and(|id| {
@@ -996,6 +1010,14 @@ impl CampaignRunner {
                         .map_err(|e| CommandError::plain(e.to_string()))?;
                 }
             }
+            // With every step passed it would wait to be landed, which an imported
+            // campaign never is, and hold its worktrees in place for good.
+            if sup.run.imported && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed) {
+                if let Some(last) = sup.dag.nodes.last_mut() {
+                    last.status = NodeStatus::Cancelled;
+                    last.error = Some(reason.clone().unwrap_or_else(|| "cancelled".to_string()));
+                }
+            }
             Ok(())
         })?;
         if let Some(cancel) = lock(&self.live).get(&(repo, campaign_id.to_string())) {
@@ -1016,6 +1038,9 @@ impl CampaignRunner {
         let (root, repo) = open(repo_path)?;
         let claim = self.claim(&repo, campaign_id)?;
         let sup = self.load(&repo, campaign_id)?;
+        if sup.run.imported {
+            return Err(not_on_an_imported_record("landed"));
+        }
         if sup.landed {
             return Err(CommandError::plain(format!(
                 "Campaign '{campaign_id}' has already been landed."
@@ -1099,10 +1124,13 @@ impl CampaignRunner {
                     short(&checked)
                 )));
             }
-            if !Path::new(lane).is_dir() {
-                return Err(changed("its worktree directory is missing".to_string()));
+            // The branch is at the checked commit, so a lane that somebody removed
+            // took nothing with it that could land. Anything in its place is read.
+            let removed = std::fs::symlink_metadata(lane)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !removed {
+                settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
             }
-            settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
             expected_input = checked;
         }
 

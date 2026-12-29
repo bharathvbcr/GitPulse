@@ -448,10 +448,17 @@ fn an_approval_is_the_repositorys_wherever_its_worktrees_are() {
 
 #[test]
 fn a_worktree_of_a_campaign_that_is_not_finished_stays() {
-    let at = Fixture::new(1);
+    use crate::campaigns::dag::{campaign_store_dir, old_campaign_dir};
+    for folder in [campaign_store_dir, old_campaign_dir] {
+        let at = Fixture::new(1);
+        let dir = folder(Path::new(&at.repo)).unwrap();
+        it_stays_until_the_campaign_is_over(&at, &dir);
+    }
+}
+
+fn it_stays_until_the_campaign_is_over(at: &Fixture, dir: &Path) {
     let old = &at.worktrees[0];
-    let dir = crate::campaigns::dag::campaign_store_dir(Path::new(&at.repo)).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
     let record = |landed: bool| {
         let step = serde_json::json!({"status": "passed", "worktree_path": old});
         let dag = serde_json::json!({"id": "c-1", "title": "Port", "nodes": [step]});

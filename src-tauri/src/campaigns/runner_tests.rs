@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::campaigns::commands::export_campaign_replay_bundle_for_node;
-use crate::campaigns::dag::{CampaignDag, CampaignNode};
+use crate::campaigns::dag::{
+    list_supervisor_records, old_campaign_dir, resolve_campaign_dag_path, CampaignDag, CampaignNode,
+};
 use crate::harness::host_route::app_route_for_tests as app_route;
 use crate::test_support::env::wait_until;
 use crate::test_support::git_in;
@@ -799,7 +801,7 @@ fn a_run_records_the_study_008_and_010_trials() {
 }
 
 #[test]
-fn campaign_forged_git_dir_json_is_ignored_by_load_and_land() {
+fn a_campaign_recorded_in_the_repository_is_never_landed_or_started_on_its_word() {
     let f = Fixture::new();
     let forged_id = "forged-camp";
     let root = Path::new(&f.repo);
@@ -857,55 +859,136 @@ fn campaign_forged_git_dir_json_is_ignored_by_load_and_land() {
         .commits
         .insert("verify".to_string(), forged_commit);
 
-    // Plant the forged JSON in the legacy writable <git-common-dir>/gitpulse/campaigns/ path.
+    // Where versions up to 0.2.0-beta.2 kept them, and an agent could write.
     let legacy_dir = root.join(".git").join("gitpulse").join("campaigns");
     std::fs::create_dir_all(&legacy_dir).unwrap();
     let legacy_file = legacy_dir.join(format!("{forged_id}.json"));
     std::fs::write(&legacy_file, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
 
-    // Host must ignore the forged legacy file in load_supervisor and fail land_campaign.
+    let written = std::fs::read(&legacy_file).unwrap();
+
+    // Not even when the file says that it is one of the app's own.
+    let sup = load_supervisor(&f.repo, forged_id).unwrap().unwrap();
+    assert!(sup.run.imported);
+    let view = to_dag_view(&sup, false);
     assert_eq!(
-        load_supervisor(&f.repo, forged_id).expect("load_supervisor"),
-        None,
-        "load_supervisor must ignore forged campaign JSON in .git/gitpulse/campaigns"
+        view.status, "imported",
+        "every step passed, and it is not verified"
     );
-    let err = f
-        .runner
-        .land_campaign(&f.repo, forged_id, app_route())
-        .unwrap_err()
-        .into_message();
     assert!(
-        !err.is_empty(),
-        "land_campaign must fail for forged legacy campaign"
+        view.notes[0].contains("earlier version"),
+        "{:?}",
+        view.notes
     );
+    let land = || {
+        f.runner
+            .land_campaign(&f.repo, forged_id, app_route())
+            .unwrap_err()
+            .into_message()
+    };
+    let start = || {
+        f.runner
+            .start_campaign(
+                &f.repo,
+                forged_id,
+                &AgreedCampaign::of(&view),
+                CampaignLaunch {
+                    launcher: honest(),
+                    consent: CampaignConsent::from_acknowledgement(Some(true)).unwrap(),
+                    route: app_route(),
+                },
+            )
+            .unwrap_err()
+            .into_message()
+    };
+    assert!(land().contains("Nothing was landed. An earlier version"));
+    assert!(start().contains("Nothing was started. An earlier version"));
+
+    // Cancelling keeps a copy with the others, and that one is not believed either.
+    let cancelled = f
+        .runner
+        .cancel_node(&f.repo, forged_id, None, None)
+        .unwrap();
+    assert!(cancelled.run.imported);
+    assert_eq!(to_dag_view(&cancelled, false).status, "cancelled");
+    let copy = resolve_campaign_dag_path(&f.repo, forged_id).unwrap();
+    assert!(copy.is_file());
+    assert!(land().contains("An earlier version") && start().contains("An earlier version"));
     assert_eq!(
-        f.main_tip(),
-        f.base,
-        "main branch must not move when landing forged legacy campaign"
+        std::fs::read(&legacy_file).unwrap(),
+        written,
+        "the old file stays"
     );
+    assert_eq!(f.main_tip(), f.base);
 }
 
+/// The fields a campaign of 0.2.0-beta.2 had: no `run`, no branch and no worktree.
 #[test]
-fn land_campaign_rejects_missing_worktree_lane() {
-    for remove_index in [0usize, 1usize] {
+fn campaigns_of_beta_2_are_listed_after_the_update_and_can_be_cancelled() {
+    let f = Fixture::new();
+    let old = old_campaign_dir(Path::new(&f.repo)).unwrap();
+    std::fs::create_dir_all(&old).unwrap();
+    let write = |id: &str, title: &str| {
+        let mut record = serde_json::to_value(f.sup()).unwrap();
+        record["dag"]["id"] = id.into();
+        record["dag"]["title"] = title.into();
+        record.as_object_mut().unwrap().remove("run").unwrap();
+        for node in record["dag"]["nodes"].as_array_mut().unwrap() {
+            let node = node.as_object_mut().unwrap();
+            assert!(!node.contains_key("branch") && !node.contains_key("worktree_path"));
+        }
+        std::fs::write(old.join(format!("{id}.json")), record.to_string()).unwrap();
+    };
+    write("port-1", "Port");
+    // One that the state folder has under the same name is not taken from here.
+    write(ID, "Not this one");
+    std::fs::write(old.join("broken.json"), "{").unwrap();
+    std::fs::write(
+        old.join("renamed.json"),
+        std::fs::read(old.join("port-1.json")).unwrap(),
+    )
+    .unwrap();
+
+    let listed = || -> Vec<(String, String)> {
+        list_supervisor_records(&f.repo)
+            .unwrap()
+            .iter()
+            .map(|sup| to_dag_view(sup, false))
+            .map(|view| (view.title, view.status))
+            .collect()
+    };
+    let own = ("Change".to_string(), "pending".to_string());
+    assert_eq!(
+        listed(),
+        [own.clone(), ("Port".to_string(), "imported".to_string())]
+    );
+    f.runner.cancel_node(&f.repo, "port-1", None, None).unwrap();
+    assert_eq!(
+        listed(),
+        [own, ("Port".to_string(), "cancelled".to_string())]
+    );
+    let replay = export_campaign_replay_bundle_for_node(&f.repo, "port-1", "impl").unwrap();
+    assert_eq!(replay.campaign_id, "port-1");
+}
+
+/// The branch is what lands, and it is still at the commit that was checked.
+#[test]
+fn a_lane_that_was_removed_does_not_stop_the_landing_and_one_that_was_replaced_does() {
+    for index in [0usize, 1usize] {
         let f = Fixture::new();
         f.start(honest()).expect("start");
         f.wait();
-        assert_eq!(f.view().status, "verified");
-
-        let lane = f.sup().dag.nodes[remove_index]
-            .worktree_path
-            .clone()
-            .expect("worktree_path");
-        std::fs::remove_dir_all(&lane).expect("remove worktree directory");
-        assert!(!Path::new(&lane).exists());
-
+        let sup = f.sup();
+        let lane = sup.dag.nodes[index].worktree_path.clone().unwrap();
+        std::fs::remove_dir_all(&lane).unwrap();
+        std::fs::write(&lane, "something else").unwrap();
         let why = f.land().unwrap_err();
-        assert!(
-            why.contains("Nothing was landed") && why.contains("missing"),
-            "step {remove_index}: expected missing worktree rejection, got: {why}"
-        );
+        assert!(why.contains("Nothing was landed"), "step {index}: {why}");
         assert_eq!(f.main_tip(), f.base);
+
+        std::fs::remove_file(&lane).unwrap();
+        f.land().unwrap_or_else(|why| panic!("step {index}: {why}"));
+        assert_eq!(f.main_tip(), sup.run.commits["verify"]);
     }
 }
 

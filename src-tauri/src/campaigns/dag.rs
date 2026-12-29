@@ -18,11 +18,11 @@ use crate::engine::campaign_formal::{
     LeaseMode, LeaseScope, TargetCommitRecord,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
+use crate::fs_entry::{ensure_private_dir, read_bounded_nofollow, BoundedRead};
 use crate::ipc_error::CommandError;
+use crate::path_layout::{repo_records_dir, CAMPAIGN_RECORDS};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
@@ -482,6 +482,11 @@ pub struct CampaignRunRecord {
     /// What the clean-up after a landing kept, saved or could not do.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Read from the repository's own folder, where an agent could have written
+    /// it ([`old_campaign_dir`]). It is shown and can be cancelled; nothing is
+    /// run or landed on what it says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 /// Runtime supervisor pairing a [`CampaignDag`] with [`CampaignController`] formal invariants.
@@ -1167,85 +1172,85 @@ pub struct CampaignWatchdogSweep {
     pub paused_nodes: Vec<String>,
 }
 
-/// Computes a deterministic SHA-256 hex key for a repository's canonical `<git-common-dir>`.
-fn repo_key_for_common_dir(common: &Path) -> String {
-    let canonical = std::fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
-    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+/// Largest campaign record that is read.
+pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Most records that are read from [`old_campaign_dir`].
+const MAX_OLD_RECORDS: usize = 1000;
+
+fn io_error(error: impl std::fmt::Display) -> CampaignDagError {
+    CampaignDagError::Io(error.to_string())
 }
 
-/// Resolves Waylode's host-only campaign directory `<state_dir>/campaigns/<repo-key>` for `repo`.
+fn common_dir(repo: &Path) -> Result<PathBuf, CampaignDagError> {
+    resolve_git_common_dir(repo).map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))
+}
+
+/// Where the campaigns of `repo` are recorded, `<state_dir>/campaigns/<repo-key>`,
+/// out of reach of a contained agent.
 pub(crate) fn campaign_store_dir(repo: &Path) -> Result<PathBuf, CampaignDagError> {
-    let common = resolve_git_common_dir(repo)
-        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let state_dir = crate::path_layout::state_dir()
-        .ok_or_else(|| CampaignDagError::Io("unable to resolve Waylode state directory".into()))?;
-    let repo_key = repo_key_for_common_dir(&common);
-    Ok(state_dir.join("campaigns").join(repo_key))
+    repo_records_dir(CAMPAIGN_RECORDS, &common_dir(repo)?).map_err(CampaignDagError::Io)
 }
 
-#[cfg(unix)]
-fn create_private_campaign_dir(dir: &Path) -> Result<(), CampaignDagError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Some(campaigns_root) = dir.parent() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(campaigns_root)
-            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-        std::fs::set_permissions(campaigns_root, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+/// Where versions up to 0.2.0-beta.2 recorded them. An agent could write there, so a
+/// campaign found only here is [`CampaignRunRecord::imported`]. Nothing deletes these.
+pub(crate) fn old_campaign_dir(repo: &Path) -> Result<PathBuf, CampaignDagError> {
+    Ok(common_dir(repo)?.join("gitpulse").join("campaigns"))
+}
+
+/// The records in `dir`, by name. A folder that is not there has none.
+pub(crate) fn record_files(dir: &Path) -> Result<Vec<PathBuf>, CampaignDagError> {
+    let unreadable = |e| io_error(format!("the campaigns could not be read: {e}"));
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(unreadable)?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            files.push(path);
+        }
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder
-        .create(dir)
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    Ok(())
+    files.sort_unstable();
+    Ok(files)
 }
 
-#[cfg(not(unix))]
-fn create_private_campaign_dir(dir: &Path) -> Result<(), CampaignDagError> {
-    std::fs::create_dir_all(dir).map_err(|e| CampaignDagError::Io(e.to_string()))
+/// The old records of `repo` that `kept`, the current ones, do not replace.
+pub(crate) fn old_record_files(
+    repo: &Path,
+    kept: &[PathBuf],
+) -> Result<Vec<PathBuf>, CampaignDagError> {
+    let mut files = record_files(&old_campaign_dir(repo)?)?;
+    files.retain(|old| !kept.iter().any(|path| path.file_name() == old.file_name()));
+    Ok(files)
 }
 
-#[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CampaignDagError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    Ok(())
+fn read_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {
+    let bytes = match read_bounded_nofollow(path, MAX_RECORD_BYTES) {
+        Ok(bytes) => bytes,
+        Err(BoundedRead::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(format!("read {}: {e}", path.display()))),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| io_error(format!("parse {}: {e}", path.display())))
 }
 
-#[cfg(not(unix))]
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CampaignDagError> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
-    Ok(())
+/// [`read_supervisor`] for a file in [`old_campaign_dir`], whatever the file itself
+/// says about where it comes from.
+fn read_old_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {
+    let Some(mut sup) = read_supervisor(path)? else {
+        return Ok(None);
+    };
+    if path.file_stem().and_then(|stem| stem.to_str()) != Some(sup.dag.id.as_str()) {
+        return Err(io_error(format!(
+            "{} records a campaign of another name",
+            path.display()
+        )));
+    }
+    sup.run.imported = true;
+    Ok(Some(sup))
 }
 
 /// Resolves `<state_dir>/campaigns/<repo-key>/<dag_id>.json` safely.
@@ -1265,55 +1270,70 @@ pub fn resolve_campaign_dag_path(
 pub fn save_supervisor(supervisor: &CampaignDagSupervisor) -> Result<PathBuf, CampaignDagError> {
     let path = resolve_campaign_dag_path(&supervisor.dag.repo_path, &supervisor.dag.id)?;
     if let Some(parent) = path.parent() {
-        create_private_campaign_dir(parent)?;
+        ensure_private_dir(parent).map_err(CampaignDagError::Io)?;
     }
     let json = serde_json::to_string_pretty(supervisor)
-        .map_err(|e| CampaignDagError::Io(format!("serialize campaign supervisor: {e}")))?;
-    let tmp = path.with_extension("json.tmp");
-    write_private_file(&tmp, json.as_bytes())?;
-    std::fs::rename(&tmp, &path).map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        .map_err(|e| io_error(format!("serialize campaign supervisor: {e}")))?;
+    crate::engine::agent_bus::write_durable_atomic_0600(&path, json.as_bytes())
+        .map_err(io_error)?;
     Ok(path)
 }
 
-/// Loads a [`CampaignDagSupervisor`] from `<state_dir>/campaigns/<repo-key>/<dag_id>.json`.
+/// Loads a [`CampaignDagSupervisor`] from `<state_dir>/campaigns/<repo-key>/<dag_id>.json`,
+/// or, when it is not there, from where earlier versions kept it, as an imported one.
 pub fn load_supervisor(
     repo_path: &str,
     dag_id: &str,
 ) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {
     let path = resolve_campaign_dag_path(repo_path, dag_id)?;
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => {
-            let sup: CampaignDagSupervisor = serde_json::from_str(&raw)
-                .map_err(|e| CampaignDagError::Io(format!("parse {}: {e}", path.display())))?;
-            sup.dag.validate()?;
-            sup.controller.bulletin().verify_integrity()?;
-            Ok(Some(sup))
+    let sup = match read_supervisor(&path)? {
+        Some(sup) => sup,
+        None => {
+            let repo = validate_repo(repo_path)
+                .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
+            let old = old_campaign_dir(&repo)?.join(format!("{dag_id}.json"));
+            match read_old_supervisor(&old)? {
+                Some(sup) => sup,
+                None => return Ok(None),
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(CampaignDagError::Io(e.to_string())),
-    }
+    };
+    sup.dag.validate()?;
+    sup.controller.bulletin().verify_integrity()?;
+    Ok(Some(sup))
 }
 
-/// Lists all persisted campaign DAG supervisors for a repository from `<state_dir>/campaigns/<repo-key>/`.
+/// Lists all persisted campaign DAG supervisors for a repository, with those that only an
+/// earlier version recorded as imported ones. A record that cannot be read is left out,
+/// and the log says so.
 pub fn list_supervisor_records(
     repo_path: &str,
 ) -> Result<Vec<CampaignDagSupervisor>, CampaignDagError> {
     let repo = validate_repo(repo_path)
         .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let dir = campaign_store_dir(&repo)?;
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(Vec::new());
-    };
+    let kept = record_files(&campaign_store_dir(&repo)?)?;
+    // An agent could make the old folder unreadable; that must not hide the campaigns here.
+    let mut old = old_record_files(&repo, &kept).unwrap_or_else(|e| {
+        log::warn!(target: "campaigns", "earlier campaigns are not listed: {e}");
+        Vec::new()
+    });
+    if old.len() > MAX_OLD_RECORDS {
+        log::warn!(
+            target: "campaigns",
+            "listing {MAX_OLD_RECORDS} of {} earlier campaigns",
+            old.len()
+        );
+        old.truncate(MAX_OLD_RECORDS);
+    }
+    let read = kept
+        .iter()
+        .map(|path| read_supervisor(path))
+        .chain(old.iter().map(|path| read_old_supervisor(path)));
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(sup) = serde_json::from_str::<CampaignDagSupervisor>(&raw) {
-                out.push(sup);
-            }
+    for sup in read {
+        match sup {
+            Ok(sup) => out.extend(sup),
+            Err(e) => log::warn!(target: "campaigns", "a campaign is not listed: {e}"),
         }
     }
     out.sort_by(|a, b| a.dag.id.cmp(&b.dag.id));
