@@ -6,10 +6,11 @@
 //!   across all 5 action types (`create`, `review`, `api_mutation`, `merge`, `close`).
 //! - Mandatory `head_oid` pinning on `merge` and `close`.
 //! - End-to-end Rust -> `manvi serve --posture host --approval-public-key` verification
-//!   when `MANVI_TEST_BIN` points to a compiled `manvi` binary.
+//!   against the Manvi under test, from the day the pinned contract takes tickets.
+
+mod common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -19,7 +20,27 @@ use waylode_lib::harness::approval_ticket::{
     compute_plan_digest, key_id_for_public_key, sign_approval_ticket, ApprovalTicket, BulkPlanItem,
     APPROVAL_TICKET_VERSION, DEFAULT_DESKTOP_TICKET_TTL, DESKTOP_ISSUER,
 };
+use waylode_lib::harness::protocol::CONTRACT_TAKES_TICKETS;
 use waylode_lib::procguard::LockedSpawn as _;
+
+/// The Manvi the other suites use, or `None`, said aloud, when there is none or
+/// the contract it is pinned to has no tickets yet.
+fn manvi_that_takes_tickets() -> Option<String> {
+    if !CONTRACT_TAKES_TICKETS {
+        eprintln!("SKIPPED: the pinned Manvi contract has no approval tickets");
+        return None;
+    }
+    let manvi = waylode_lib::harness::sidecar::resolve_binary();
+    if manvi.is_none() {
+        assert_ne!(
+            std::env::var("GITPULSE_REQUIRE_MANVI").as_deref(),
+            Ok("1"),
+            "this check needs a Manvi and none was found"
+        );
+        eprintln!("SKIPPED: no Manvi was found");
+    }
+    manvi
+}
 
 #[test]
 fn cross_language_parity_matches_go_golden_vectors_for_all_five_actions() {
@@ -169,12 +190,9 @@ fn compute_plan_digest_requires_head_oid_for_merge_and_close_and_verifies_signat
 
 #[test]
 fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
-    let Ok(manvi_bin) = std::env::var("MANVI_TEST_BIN") else {
+    let Some(manvi_bin) = manvi_that_takes_tickets() else {
         return;
     };
-    if !Path::new(&manvi_bin).exists() {
-        return;
-    }
 
     let dir = tempfile::TempDir::new().expect("tempdir");
     let repo_dir = dir.path().join("repo");

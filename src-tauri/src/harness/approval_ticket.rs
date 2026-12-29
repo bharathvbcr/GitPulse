@@ -657,12 +657,18 @@ key_id=0123456789abcdef\n"
 
     #[test]
     fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
-        let Ok(manvi_bin) = std::env::var("MANVI_TEST_BIN") else {
-            return;
-        };
-        if !Path::new(&manvi_bin).exists() {
+        if !crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+            eprintln!("SKIPPED: the pinned Manvi contract has no approval tickets");
             return;
         }
+        let manvi = {
+            let _serial = crate::harness::sidecar::test_serial();
+            crate::harness::sidecar::resolve_binary()
+        };
+        let Some(manvi_bin) = manvi else {
+            eprintln!("SKIPPED: no Manvi was found");
+            return;
+        };
         use crate::procguard::LockedSpawn as _;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::process::{Command, Stdio};
