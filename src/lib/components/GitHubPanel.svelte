@@ -122,6 +122,7 @@
     repositoryRef,
     withVerdict,
   } from "../github/prActions";
+  import { checkoutsByRepository } from "../github/localCheckout";
   import {
     filterIssues,
     filterPullRequests,
@@ -132,6 +133,7 @@
     PR_FACET_LABELS,
     PR_FACETS,
     PR_ME_PRESETS,
+    prQueryNeedsGitHub,
     PR_SORT_LABELS,
     PR_SORT_ORDERS,
     PR_STATE_HEADINGS,
@@ -467,6 +469,7 @@
     prQuery = exists
       ? parts.filter((part) => part.toLowerCase() !== lower).join(" ")
       : [...parts, token].join(" ");
+    if (prQueryNeedsGitHub(prQuery)) void searchPrs();
   }
 
   function formatChecksChip(
@@ -495,6 +498,8 @@
     if (!panelActive || prViewMode !== "repo") return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const target = e.target as HTMLElement | null;
+    // A dialog, the command palette or a terminal beside this panel keeps its own keys.
+    if (e.defaultPrevented || (target && target !== document.body && !panelRoot?.contains(target))) return;
     const tag = target?.tagName ?? "";
     const isEditable =
       tag === "INPUT" ||
@@ -562,13 +567,15 @@
   const INBOX_SCOPES: readonly { id: CrossRepoInboxScope; label: string }[] = [
     { id: "authored", label: "Authored by me" },
     { id: "review_requested", label: "Review requested" },
-    { id: "involves", label: "Mentioning me" },
+    { id: "involves", label: "Involving me" },
   ];
   let prViewMode = $state<"repo" | "inbox">("repo");
   let inboxScope = $state<CrossRepoInboxScope>("authored");
   let inboxData = $state<CrossRepoPrInbox | null>(null);
   let inboxLoading = $state(false);
   let inboxError = $state<string | null>(null);
+  /** The open repositories an inbox row can be opened in, by GitHub repository. */
+  let inboxCheckouts = $state.raw<ReadonlyMap<string, string>>(new Map());
   let inboxInflight: AsyncGuard | null = null;
 
   async function loadCrossRepoInbox(scope: CrossRepoInboxScope = inboxScope) {
@@ -584,6 +591,10 @@
       });
       if (!guard.isLive()) return;
       inboxData = result;
+      const open = get(repoStore.openTabs).map((tab) => tab.path);
+      const here = $currentRepoPath;
+      const checkouts = await checkoutsByRepository(here ? [here, ...open.filter((path) => path !== here)] : open);
+      if (guard.isLive()) inboxCheckouts = checkouts;
     } catch (err) {
       if (!guard.isLive()) return;
       inboxError = failure("load", "the cross-repo pull request inbox", err);
@@ -602,26 +613,6 @@
   function selectInboxScope(scope: CrossRepoInboxScope) {
     inboxScope = scope;
     void loadCrossRepoInbox(scope);
-  }
-
-  function localRepoPathForSlug(slug: string): string | null {
-    const targetSlug = slug.trim().toLowerCase();
-    const targetRepo = (targetSlug.split("/").pop() ?? targetSlug).trim();
-    if (ctx?.owner && ctx?.repo && `${ctx.owner}/${ctx.repo}`.toLowerCase() === targetSlug) {
-      return $currentRepoPath ?? null;
-    }
-    const tabs = get(repoStore.openTabs);
-    for (const tab of tabs) {
-      const normalized = tab.path.replace(/\\/g, "/").toLowerCase();
-      if (
-        normalized.endsWith(`/${targetSlug}`) ||
-        tab.name.trim().toLowerCase() === targetRepo ||
-        normalized.endsWith(`/${targetRepo}`)
-      ) {
-        return tab.path;
-      }
-    }
-    return null;
   }
 
   async function openInboxPrLocally(item: CrossRepoPrItem, localPath: string) {
@@ -645,8 +636,10 @@
     directLookupNumber !== null && !activePrs.some((p) => p.number === directLookupNumber),
   );
   /** A search reaches only GitHub; other forges are filtered over what is loaded. */
+  const searchesGitHub = $derived(discoveredForge === null || discoveredForge.kind === "git_hub");
+  const prPresets = $derived(PR_ME_PRESETS.filter((preset) => searchesGitHub || !prQueryNeedsGitHub(preset.query)));
   const prSearchOffered = $derived(
-    prQuery.trim() !== "" && prSearch === null && (discoveredForge === null || discoveredForge.kind === "git_hub"),
+    prQuery.trim() !== "" && prSearch === null && searchesGitHub,
   );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
 
@@ -2132,7 +2125,7 @@
               <div class="space-y-2">
                 {#each inboxData.items as item (`${item.repo_slug}#${item.number}`)}
                   {@const itemState = stateFact(item.state, item.is_draft)}
-                  {@const localPath = localRepoPathForSlug(item.repo_slug)}
+                  {@const localPath = inboxCheckouts.get(item.repo_slug.toLowerCase()) ?? null}
                   <div
                     class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35"
                     data-testid="inbox-pr-row"
@@ -2388,7 +2381,7 @@
             role="group"
             aria-label="Quick pull request presets"
           >
-            {#each PR_ME_PRESETS as preset (preset.id)}
+            {#each prPresets as preset (preset.id)}
               {@const activePreset = hasPrPreset(preset.query)}
               <button
                 type="button"

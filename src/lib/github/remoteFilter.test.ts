@@ -15,7 +15,9 @@ import {
   PR_FACETS,
   PR_SORT_LABELS,
   PR_SORT_ORDERS,
+  PR_ME_PRESETS,
   PR_STATES,
+  prQueryNeedsGitHub,
   prFacetCounts,
   prInFacet,
   prIsFailing,
@@ -236,14 +238,22 @@ describe("filterPullRequests token qualifiers", () => {
     }),
   ];
 
+  it("leaves what a loaded row does not say to GitHub instead of guessing", () => {
+    // 11 needs a review, and nobody says from whom.
+    for (const query of ["review-requested:@me", "involves:@me", "review-requested:alice"]) {
+      expect(filterPullRequests(prs, "all", query, "bharath"), query).toEqual([]);
+      expect(prQueryNeedsGitHub(`fix ${query}`), query).toBe(true);
+    }
+    expect(prQueryNeedsGitHub("author:@me label:ux inbox")).toBe(false);
+    expect(prQueryNeedsGitHub('"involves: everyone"')).toBe(false);
+    expect(PR_ME_PRESETS.find((preset) => preset.query === "involves:@me")?.label).toBe("Involving me");
+  });
+
   it("matches author:, label:, and @me tokens", () => {
     expect(filterPullRequests(prs, "all", "author:alice").map((p) => p.number)).toEqual([11]);
     expect(filterPullRequests(prs, "all", "author:@me", "bharath").map((p) => p.number)).toEqual([10]);
     expect(filterPullRequests(prs, "all", "label:ux").map((p) => p.number)).toEqual([10]);
     expect(filterPullRequests(prs, "all", "@me", "bharath").map((p) => p.number)).toEqual([10]);
-    expect(
-      filterPullRequests(prs, "all", "review-requested:@me", "bharath").map((p) => p.number),
-    ).toEqual([11]);
   });
 });
 

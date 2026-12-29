@@ -47,8 +47,16 @@ export interface PrMePreset {
 export const PR_ME_PRESETS: readonly PrMePreset[] = [
   { id: "authored", label: "Authored by me", query: "author:@me" },
   { id: "review_requested", label: "Review requested", query: "review-requested:@me" },
-  { id: "involves", label: "Mentioning me", query: "involves:@me" },
+  { id: "involves", label: "Involving me", query: "involves:@me" },
 ] as const;
+
+/** Who was asked for a review, and who a thread mentions, is not in a loaded pull request. */
+const GITHUB_ONLY_TOKEN = /^(?:review-requested|involves):/i;
+
+/** Whether part of `query` can only be answered by a search on GitHub. */
+export function prQueryNeedsGitHub(query: string): boolean {
+  return tokenizePrQuery(query).some((token) => GITHUB_ONLY_TOKEN.test(token));
+}
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -162,20 +170,16 @@ function matchesPrToken(pr: PullRequestInfo, rawToken: string, viewerLogin?: str
     if (!target) return false;
     return (pr.assignees ?? []).some((a) => a.trim().toLowerCase() === target);
   }
-  if (lower === "@me" || lower === "involves:@me") {
+  if (lower === "@me") {
     if (!me) return false;
     return (
       (pr.author ?? "").trim().toLowerCase() === me ||
       (pr.assignees ?? []).some((a) => a.trim().toLowerCase() === me)
     );
   }
-  if (lower === "review-requested:@me") {
-    if (!me) return pr.review_decision.trim().toUpperCase() === "REVIEW_REQUIRED";
-    return (
-      pr.review_decision.trim().toUpperCase() === "REVIEW_REQUIRED" &&
-      (pr.author ?? "").trim().toLowerCase() !== me
-    );
-  }
+  // Matching nothing sends the reader to the search; a guess would list
+  // pull requests nobody asked them to review.
+  if (GITHUB_ONLY_TOKEN.test(rawToken)) return false;
   return prSearchText(pr).includes(unquote(lower));
 }
 

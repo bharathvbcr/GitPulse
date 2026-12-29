@@ -191,6 +191,13 @@ describe("GitHubPanel's pull requests", () => {
     expect(source).toContain("Compare on GitHub");
   });
 
+  it("opens an inbox row only in a checkout of that repository, and leaves keys to whatever has the focus", () => {
+    expect(source).toContain("inboxCheckouts.get(item.repo_slug.toLowerCase())");
+    expect(source).toContain("await checkoutsByRepository(");
+    expect(source).toContain("if (e.defaultPrevented || (target && target !== document.body && !panelRoot?.contains(target))) return;");
+    expect(source).toContain("if (prQueryNeedsGitHub(prQuery)) void searchPrs();");
+  });
+
   it("renders PR state tabs, @me presets, keyboard navigation, card metadata, and lazy cross-repo inbox", () => {
     expect(source).toContain('data-testid="pr-state-tabs"');
     expect(source).toContain('data-testid="pr-me-presets"');
@@ -334,8 +341,9 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
 describe("GitHubPanel pull request search on GitHub", () => {
   it("asks GitHub only when a person submits the search", () => {
     expect(source.split('"cmd_github_pr_search"')).toHaveLength(2);
-    // Enter, the button, and the reload of a search already on screen.
-    expect(source.match(/searchPrs\(\)/g)).toHaveLength(4);
+    // Enter, the button, a preset only GitHub can answer, and the reload of a
+    // search already on screen.
+    expect(source.match(/searchPrs\(\)/g)).toHaveLength(5);
     expect(source).toContain("if (prSearch) tasks.push(searchPrs());");
   });
 
