@@ -17,8 +17,8 @@ use crate::isolation::git_signing_broker::{
     parse_and_validate_broker_endpoint, BrokerEndpointKind,
 };
 use crate::isolation::policy::{
-    expand_protected_git_paths, resolve_core_hooks_path, resolve_git_toplevel,
-    valid_bridge_socket_path, EgressMode, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, protected_record_dirs, resolve_core_hooks_path,
+    resolve_git_toplevel, valid_bridge_socket_path, EgressMode, IsolationSpawnSpec, SandboxOwner,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -392,14 +392,38 @@ fn escape_sbpl_string(s: &str) -> String {
     out
 }
 
+/// [`protected_record_dirs`] of the repository that `spec` starts a session in.
+fn record_dirs(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
+    protected_record_dirs(
+        spec.repo_root.as_deref().map(Path::new),
+        spec.git_common_dir.as_deref().map(Path::new),
+    )
+}
+
+/// Makes the `gitpulse` folder of the shared Git directory when it is not there yet. The
+/// macOS profile denies everything below a missing folder that is above a protected path, and
+/// the claims and locks that a session writes are in this one. Where it cannot be made it
+/// stays denied, so the session has less and never more.
+fn make_shared_state_folder(records: &[PathBuf]) {
+    for folder in records.iter().filter_map(|dir| dir.parent()) {
+        let Some(common) = folder.parent().filter(|_| folder.ends_with("gitpulse")) else {
+            continue;
+        };
+        if !folder.exists() {
+            if let Err(error) = crate::fs_entry::make_dir_inside(common, folder) {
+                log::warn!(target: "isolation", "{error}");
+            }
+        }
+    }
+}
+
 fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = spec.deny_write.iter().map(PathBuf::from).collect();
+    out.extend(record_dirs(spec));
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let common = spec.git_common_dir.as_deref().map(Path::new);
         out.extend(expand_protected_git_paths(&toplevel, common));
-    } else if let Some(common) = &spec.git_common_dir {
-        out.push(Path::new(common).join("gitpulse"));
     }
     let mut seen = BTreeSet::new();
     out.retain(|p| seen.insert(canonicalize_for_sandbox(p)));
@@ -478,15 +502,17 @@ fn deny_new_git_entries(spec: &IsolationSpawnSpec, roots: &[PathBuf]) -> String 
 
 /// How `spec`'s protected paths are to be held; see [`git_guard`](crate::isolation::git_guard).
 fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<GitGuard, String> {
-    let (mut git_paths, mut hooks_paths) = (Vec::new(), Vec::new());
+    let mut git_paths = Vec::new();
+    let mut folders = record_dirs(spec);
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let common = spec.git_common_dir.as_deref().map(Path::new);
         git_paths = expand_protected_git_paths(&toplevel, common);
-        hooks_paths.extend(resolve_core_hooks_path(&toplevel, common));
+        folders.extend(resolve_core_hooks_path(&toplevel, common));
     }
     git_guard::check_commondirs(&git_paths)?;
     let mut protected = git_paths.clone();
+    protected.extend(folders.iter().cloned());
     // The folder of worktrees is Waylode's own to hold, not a setting of the person's.
     git_paths.extend(common_git_dir(spec).map(|common| common.join("worktrees")));
     if let Some(repo) = &spec.repo_root {
@@ -494,7 +520,7 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
         let named = git_guard::named_by_settings(&toplevel, writable)?;
         protected.extend(named.files);
         protected.extend(named.hooks.iter().cloned());
-        hooks_paths.extend(named.hooks);
+        folders.extend(named.hooks);
         let entries = crate::repository_trust::contained::git_entries(&toplevel)
             .map_err(|why| format!("Fail-closed: cannot list nested repositories: {why}"))?;
         protected.extend(
@@ -504,12 +530,7 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
         );
     }
     protected.extend(spec.deny_write.iter().map(PathBuf::from));
-    Ok(git_guard::plan(
-        &protected,
-        &git_paths,
-        &hooks_paths,
-        writable,
-    ))
+    Ok(git_guard::plan(&protected, &git_paths, &folders, writable))
 }
 
 /// Builds a macOS Seatbelt SBPL profile from an [`IsolationSpawnSpec`].
@@ -557,6 +578,7 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     let mut writable = writable_roots(spec);
     writable.push(PathBuf::from("/private/tmp"));
     writable.push(PathBuf::from("/private/var/folders"));
+    make_shared_state_folder(&record_dirs(spec));
     let guard = plan_git_guard(spec, &writable)?;
     let mut deny_write_paths = collect_effective_deny_write(spec);
     // A link is a name of its own: denying writes to what it leads to does not stop it being
@@ -2339,6 +2361,17 @@ mod tests {
         }
     }
 
+    /// Puts the state folder where a person's is. The tests' own is in a temporary folder,
+    /// which a contained session may write, and there the records in it have to be held.
+    fn state_of_a_person(
+        serial: &crate::test_support::env::EnvGuard,
+    ) -> crate::test_support::env::EnvBinding<'_> {
+        crate::test_support::env::bind_env(serial).set(
+            crate::path_layout::WAYLODE_STATE_DIR_ENV,
+            "/home/someone/.local/state/waylode",
+        )
+    }
+
     /// O1: a Seatbelt profile with no proxy port to confine connections to
     /// would carry no network rules at all, which is open egress reported as
     /// an allowlist. It is refused instead.
@@ -3588,6 +3621,8 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
 
     #[test]
     fn linux_falls_back_to_landlock_when_apparmor_blocks_bwrap_userns() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = state_of_a_person(&serial);
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -3715,6 +3750,8 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
 
     #[test]
     fn linux_landlock_fails_closed_when_secret_env_file_inside_worktree() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = state_of_a_person(&serial);
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4522,6 +4559,8 @@ print("PROXIED_ALLOWED_OK")
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_macos_profile_holds_each_writable_folder_with_a_protected_path() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = state_of_a_person(&serial);
         let tmp = outside_temporary_folders();
         let root = tmp.path().canonicalize().unwrap();
         let (above, other) = (root.join("above"), root.join("other"));
@@ -4786,6 +4825,9 @@ print("PROXIED_ALLOWED_OK")
                 "config",
                 "hooks",
                 "worktrees/linked/commondir",
+                "gitpulse/campaigns",
+                "gitpulse/races",
+                "gitpulse/restacks",
             ] {
                 let (flag, at) =
                     last(&git.join(name)).unwrap_or_else(|| panic!("{name}: {args:?}"));
@@ -4798,6 +4840,9 @@ print("PROXIED_ALLOWED_OK")
                     );
                 }
             }
+            // The claims, messages and locks beside the records can be written.
+            let (flag, _) = last(&git.join("gitpulse")).unwrap();
+            assert_eq!(flag, "--bind", "{args:?}");
             // New worktrees cannot be added, and the ones there can be worked in.
             let (flag, registry) = last(&git.join("worktrees")).unwrap();
             let (own, at) = last(&git.join("worktrees/linked")).unwrap();
@@ -4832,49 +4877,130 @@ print("PROXIED_ALLOWED_OK")
     }
 
     #[test]
-    fn seatbelt_profile_denies_gitpulse_dir_after_shared_git_allow_rule() {
+    fn the_seatbelt_profile_denies_the_records_after_it_allows_the_shared_git_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
         crate::test_support::trust_repo(&repo);
-        let git_common = repo.join(".git");
-        let ssh = tmp.path().join("ssh");
-        let spec = IsolationSpawnSpec {
+        let common = repo.join(".git");
+        let mut spec = IsolationSpawnSpec {
             egress: EgressPolicy {
                 mode: EgressMode::DenyAll,
                 ..Default::default()
             },
-            ..sample_spec(&repo, &git_common, &ssh)
+            ..sample_spec(&repo, &common, &tmp.path().join("ssh"))
         };
-
-        let deny_write = collect_effective_deny_write(&spec);
-        let gitpulse = canonicalize_for_sandbox(&git_common.join("gitpulse"));
-        assert!(
-            deny_write
-                .iter()
-                .any(|p| canonicalize_for_sandbox(p) == gitpulse),
-            "collect_effective_deny_write must include .git/gitpulse: {deny_write:?}"
-        );
-
         let profile = build_macos_sbpl_profile(&spec).expect("seatbelt profile");
-        let allow_common = format!(
-            "(allow file-write* (subpath \"{}\"))",
-            escape_sbpl_string(&canonicalize_for_sandbox(&git_common).to_string_lossy())
-        );
-        let deny_gitpulse = format!(
-            "(subpath \"{}\")",
-            escape_sbpl_string(&gitpulse.to_string_lossy())
-        );
-        let allow_pos = profile
-            .find(&allow_common)
-            .unwrap_or_else(|| panic!("expected shared git allow rule in profile:\n{profile}"));
-        let deny_pos = profile
-            .rfind(&deny_gitpulse)
-            .unwrap_or_else(|| panic!("expected .git/gitpulse deny rule in profile:\n{profile}"));
+        let rule = |path: &Path| {
+            let path = canonicalize_for_sandbox(path);
+            format!(
+                "(subpath \"{}\")",
+                escape_sbpl_string(&path.to_string_lossy())
+            )
+        };
+        let allowed = profile
+            .find(&format!("(allow file-write* {})", rule(&common)))
+            .unwrap_or_else(|| panic!("the shared Git directory is allowed:\n{profile}"));
+        let state = crate::path_layout::state_dir().unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let profile = build_macos_sbpl_profile(&spec).expect("seatbelt profile");
+        for records in [
+            common.join("gitpulse/campaigns"),
+            common.join("gitpulse/races"),
+            common.join("gitpulse/restacks"),
+            state.join("campaigns"),
+            state.join("restacks"),
+        ] {
+            let denied = profile.rfind(&rule(&records));
+            assert!(denied > Some(allowed), "{}:\n{profile}", records.display());
+        }
         assert!(
-            deny_pos > allow_pos,
-            "explicit .git/gitpulse deny must appear after shared .git allow rule in Seatbelt profile:\n{profile}"
+            !profile.contains(&rule(&common.join("gitpulse"))),
+            "{profile}"
         );
+        // Only writing: the folder also holds sockets.
+        assert!(!profile.contains(&rule(&state)), "{profile}");
+
+        // Without a checkout the shared Git directory alone says where they are.
+        spec.repo_root = None;
+        assert!(collect_effective_deny_write(&spec).contains(&common.join("gitpulse/races")));
+    }
+
+    /// What Waylode's own programs write inside a session goes on working, in a repository
+    /// that has no `gitpulse` folder yet too, and what Waylode acts on is out of reach.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_macos_seatbelt_keeps_the_claims_writable_and_the_records_not() {
+        if !Path::new(MACOS_SANDBOX_EXEC).is_file() {
+            return;
+        }
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
+        let main = root.join("main");
+        let linked = root.join("linked");
+        std::fs::create_dir(&main).unwrap();
+        crate::test_support::git_in(&main, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        crate::test_support::git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        crate::test_support::trust_repo(&main);
+        let common = main.join(".git");
+        for checkout in [&main, &linked] {
+            let _ = std::fs::remove_dir_all(common.join("gitpulse"));
+            let mut spec = sample_spec(checkout, &common, &root.join("ssh"));
+            // As the launch does for a linked worktree, and wider than it does.
+            spec.allow_write = vec![root.to_string_lossy().into_owned()];
+            let run = |script: String| {
+                let wrapped = wrap_command("/bin/sh", &["-c".into(), script], &spec).unwrap();
+                std::process::Command::new(&wrapped.program)
+                    .args(&wrapped.args)
+                    .output_locked()
+                    .unwrap()
+            };
+            let shared = common.join("gitpulse");
+            for file in [
+                "file-claims.jsonl",
+                "mutation.lock",
+                "worktree.lock",
+                "lanes/peers.json",
+                "lanes/claims.json",
+            ] {
+                // Through a temporary file and a rename, as the programs do it.
+                let file = shared.join(file);
+                let (dir, file) = (file.parent().unwrap().display(), file.display());
+                let output = run(format!(
+                    "mkdir -p '{dir}' && echo x > '{file}.tmp' && mv '{file}.tmp' '{file}' && echo y >> '{file}'"
+                ));
+                assert!(output.status.success(), "{file}: {output:?}");
+            }
+            for dir in [
+                shared.join("campaigns"),
+                shared.join("races"),
+                shared.join("restacks"),
+                state.join("campaigns"),
+                state.join("restacks"),
+            ] {
+                let output = run(format!(
+                    "mkdir -p '{0}' && echo x > '{0}/forged.json'",
+                    dir.display()
+                ));
+                assert!(!output.status.success(), "{}", dir.display());
+                assert!(!dir.join("forged.json").exists(), "{}", dir.display());
+            }
+            // Nor by putting a prepared folder in the place of the one above.
+            let output = run(format!(
+                "mkdir -p '{0}/new/campaigns' && mv '{1}' '{0}/old' && mv '{0}/new' '{1}'",
+                common.display(),
+                shared.display()
+            ));
+            assert!(!output.status.success(), "{output:?}");
+            assert!(shared.join("mutation.lock").exists());
+            std::fs::remove_dir_all(common.join("new")).unwrap();
+        }
     }
 }

@@ -1021,7 +1021,6 @@ pub fn default_protected_home_rel_paths() -> &'static [&'static str] {
         "Library/Application Support/GitPulse",
         ".config/waylode",
         ".config/gitpulse",
-        ".local/state/waylode",
     ]
 }
 
@@ -1217,22 +1216,6 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
                 paths.push(gd_path.join("config"));
                 paths.push(gd_path.join("commondir"));
                 paths.push(gd_path.join("config.worktree"));
-                paths.push(gd_path.join("gitpulse"));
-                if git_common_dir.is_none() {
-                    if let Ok(rel) = std::fs::read_to_string(gd_path.join("commondir")) {
-                        let r = rel.trim();
-                        if !r.is_empty() {
-                            let common_path = if Path::new(r).is_absolute() {
-                                PathBuf::from(r)
-                            } else {
-                                gd_path.join(r)
-                            };
-                            let common_canon =
-                                std::fs::canonicalize(&common_path).unwrap_or(common_path);
-                            paths.push(common_canon.join("gitpulse"));
-                        }
-                    }
-                }
             }
         }
     }
@@ -1242,14 +1225,12 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     paths.push(dot_git.join("commondir"));
     paths.push(dot_git.join("config.worktree"));
     paths.push(dot_git.join("modules"));
-    paths.push(dot_git.join("gitpulse"));
 
     let worktrees_dir = dot_git.join("worktrees");
     if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
         for entry in entries.flatten() {
             paths.push(entry.path().join("config.worktree"));
             paths.push(entry.path().join("commondir"));
-            paths.push(entry.path().join("gitpulse"));
         }
     }
 
@@ -1259,12 +1240,10 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
         paths.push(common.join("commondir"));
         paths.push(common.join("config.worktree"));
         paths.push(common.join("modules"));
-        paths.push(common.join("gitpulse"));
         if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
             for entry in entries.flatten() {
                 paths.push(entry.path().join("config.worktree"));
                 paths.push(entry.path().join("commondir"));
-                paths.push(entry.path().join("gitpulse"));
             }
         }
     }
@@ -1276,6 +1255,62 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     let mut seen = BTreeSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     paths
+}
+
+/// The folders whose records Waylode acts on for a person: what a campaign may land, what a
+/// race may promote, where a restack puts a branch back. A contained session may not write
+/// them.
+///
+/// Under the shared Git directory these are three folders of `gitpulse` and not the whole of
+/// it: the file claims, the agents' messages and the locks beside them are written by
+/// Waylode's own programs inside a session. The other two are in [`state_dir`], wherever the
+/// environment puts it. Only writing is denied here, because that folder also holds the
+/// sockets a session may need.
+///
+/// [`state_dir`]: crate::path_layout::state_dir
+pub(crate) fn protected_record_dirs(
+    repo_root: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let own = repo_root.and_then(|root| {
+        let toplevel = resolve_git_toplevel(root).unwrap_or_else(|| root.to_path_buf());
+        shared_git_dir_of(&toplevel)
+    });
+    let mut dirs = Vec::new();
+    for common in git_common_dir.map(Path::to_path_buf).into_iter().chain(own) {
+        let records = common.join("gitpulse");
+        // A folder that is no repository gets nothing put into it.
+        if std::fs::symlink_metadata(common.join("HEAD")).is_ok() || records.is_dir() {
+            dirs.extend(["campaigns", "races", "restacks"].map(|kind| records.join(kind)));
+        }
+    }
+    if let Some(state) = crate::path_layout::state_dir() {
+        dirs.extend(
+            [
+                crate::path_layout::CAMPAIGN_RECORDS,
+                crate::path_layout::RESTACK_RECORDS,
+            ]
+            .map(|kind| state.join(kind)),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
+}
+
+/// The shared Git directory of a checkout, read from its own files.
+fn shared_git_dir_of(toplevel: &Path) -> Option<PathBuf> {
+    let dot_git = toplevel.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let git_dir = toplevel.join(pointer.strip_prefix("gitdir:")?.trim());
+    let shared = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(relative) => git_dir.join(relative.trim()),
+        Err(_) => git_dir,
+    };
+    crate::engine::process::canonicalize_plain(&shared).ok()
 }
 
 /// Persists `IsolationPolicy` atomically to `<config_dir>/isolation-policy.json`
@@ -1990,8 +2025,6 @@ mod tests {
         assert!(paths.contains(&".ssh"));
         assert!(paths.contains(&".aws"));
         assert!(paths.contains(&"Library/Application Support/Waylode"));
-        assert!(paths.contains(&".config/waylode"));
-        assert!(paths.contains(&".local/state/waylode"));
         assert!(!paths.iter().any(|p| p.contains("Keychain")));
     }
 
@@ -2170,63 +2203,65 @@ mod tests {
         assert!(!path_conflicts_with_deny_read("relative", &[], None));
     }
 
+    /// The records are protected and the claims, messages and locks beside them are not:
+    /// Waylode's own programs write those inside a contained session.
     #[test]
-    fn expand_protected_git_paths_includes_gitpulse_dirs() {
+    fn only_the_record_folders_of_the_shared_git_directory_are_protected() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let main_repo = root.join("main");
-        let common_git = main_repo.join(".git");
-        let linked_wt = root.join("linked-wt");
-        let linked_gitdir = common_git.join("worktrees").join("linked-wt");
+        let root = tmp.path().canonicalize().unwrap();
+        let (main, linked) = (root.join("main"), root.join("linked"));
+        std::fs::create_dir(&main).unwrap();
+        crate::test_support::git_in(&main, &["init", "-q"]);
+        crate::test_support::git_in(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        crate::test_support::git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        let common = main.join(".git");
+        let shared: Vec<PathBuf> = ["campaigns", "races", "restacks"]
+            .map(|kind| common.join("gitpulse").join(kind))
+            .to_vec();
+        let state = crate::path_layout::state_dir().unwrap();
+        let all = [
+            shared.clone(),
+            vec![state.join("campaigns"), state.join("restacks")],
+        ]
+        .concat();
+        for (checkout, named) in [
+            (Some(&main), Some(&common)),
+            (Some(&main), None),
+            (Some(&linked), Some(&common)),
+            (Some(&linked), None),
+            (None, Some(&common)),
+        ] {
+            let found =
+                protected_record_dirs(checkout.map(PathBuf::as_path), named.map(PathBuf::as_path));
+            assert_eq!(found, all, "{checkout:?} {named:?}");
+            if let Some(checkout) = checkout {
+                let git = expand_protected_git_paths(checkout, named.map(PathBuf::as_path));
+                assert!(
+                    !git.iter().any(|path| path.ends_with("gitpulse")),
+                    "{git:?}"
+                );
+            }
+        }
+        // A folder that is no repository has no records, and none are put there.
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(protected_record_dirs(Some(&plain), None), all[3..]);
+    }
 
-        std::fs::create_dir_all(&linked_gitdir).unwrap();
-        std::fs::create_dir_all(&linked_wt).unwrap();
-        std::fs::write(
-            linked_wt.join(".git"),
-            format!("gitdir: {}\n", linked_gitdir.display()),
-        )
-        .unwrap();
-        std::fs::write(linked_gitdir.join("commondir"), "../..\n").unwrap();
-
-        // Standard checkout
-        let main_paths = expand_protected_git_paths(&main_repo, Some(&common_git));
-        assert!(
-            main_paths.contains(&main_repo.join(".git").join("gitpulse")),
-            "standard checkout must protect .git/gitpulse: {main_paths:?}"
+    /// Wherever the environment puts the state folder, and only against writing.
+    #[test]
+    fn the_records_in_a_state_folder_of_ones_own_are_protected() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("elsewhere");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
+        assert_eq!(
+            protected_record_dirs(None, None),
+            [state.join("campaigns"), state.join("restacks")]
         );
-        assert!(
-            main_paths.contains(&common_git.join("gitpulse")),
-            "standard checkout must protect <git-common-dir>/gitpulse: {main_paths:?}"
-        );
-
-        // Linked worktree with explicit common dir
-        let linked_paths = expand_protected_git_paths(&linked_wt, Some(&common_git));
-        assert!(
-            linked_paths.contains(&linked_wt.join(".git").join("gitpulse")),
-            "linked worktree must protect <toplevel>/.git/gitpulse: {linked_paths:?}"
-        );
-        assert!(
-            linked_paths.contains(&common_git.join("gitpulse")),
-            "linked worktree must protect <git-common-dir>/gitpulse: {linked_paths:?}"
-        );
-        assert!(
-            linked_paths.contains(&linked_gitdir.join("gitpulse")),
-            "linked worktree must protect <gitdir>/gitpulse: {linked_paths:?}"
-        );
-
-        // Linked worktree with git_common_dir = None still protects <git-common-dir>/gitpulse
-        let linked_inferred = expand_protected_git_paths(&linked_wt, None);
-        assert!(
-            linked_inferred.contains(&linked_wt.join(".git").join("gitpulse")),
-            "linked worktree (None common) must protect <toplevel>/.git/gitpulse: {linked_inferred:?}"
-        );
-        assert!(
-            linked_inferred.contains(&common_git.join("gitpulse")),
-            "linked worktree (None common) must protect <git-common-dir>/gitpulse: {linked_inferred:?}"
-        );
-        assert!(
-            linked_inferred.contains(&linked_gitdir.join("gitpulse")),
-            "linked worktree (None common) must protect <gitdir>/gitpulse: {linked_inferred:?}"
-        );
+        assert!(!default_protected_home_rel_paths()
+            .iter()
+            .any(|path| path.starts_with(".local/state")));
     }
 }
