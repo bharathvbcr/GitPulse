@@ -948,6 +948,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   request runs it. It no longer closes the pull request instead.
 - **Drafting a pull request.** A title and description drafted from commits or by AI are
   not filled in if you changed the branch or the text while they were being written.
+- **Your merge policy in the app.** Where `.gitpulse/pr-gate-policy.json` makes a finding
+  advisory, for example with `"block_on_branch_protection": false`, **Merge** no longer
+  waits for **override preflight**. The preflight says that the findings are advisory.
 - **CODEOWNERS in the preflight.** An approved pull request that waits only for a check is
   no longer reported as missing a code owner's approval.
 - **Pull requests across repositories.** The list shows only the pull requests of the

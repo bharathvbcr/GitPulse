@@ -1214,6 +1214,61 @@ fn auto_merge_is_off_by_default_and_passes_the_merge_gate() {
     });
 }
 
+/// The preflight says what the merge gate would answer under the repository's
+/// policy, so the app does not hold back a merge the host treats as allowed.
+#[cfg(unix)]
+#[test]
+fn the_preflight_says_whether_the_merge_gate_lets_it_through() {
+    let answers = tempfile::TempDir::new().unwrap();
+    let view = answers.path().join("view.json");
+    let script = format!(
+        r#"case "$2" in view) cat {};; esac"#,
+        crate::test_support::sh_quote(&view)
+    );
+    with_stub_gh(&script, |repo, _log| {
+        crate::test_support::git_in(repo, &["commit", "--allow-empty", "-m", "base"]);
+        crate::test_support::git_in(repo, &["branch", "-M", "main"]);
+        let head = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"]).unwrap();
+        let answer = |draft: bool| {
+            std::fs::write(
+                &view,
+                format!(
+                    r#"{{"number":7,"title":"t","state":"OPEN","url":"u","isDraft":{draft},"headRefName":"fix","baseRefName":"main","headRefOid":"{}","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}}"#,
+                    head.trim()
+                ),
+            )
+            .unwrap();
+        };
+        let preflight = || {
+            crate::github::pr_preflight::preflight_pull_request(
+                &repo.to_string_lossy(),
+                Some(7),
+                None,
+            )
+            .unwrap()
+        };
+
+        answer(false);
+        let strict = preflight();
+        assert_eq!(strict.verdict, "blocked");
+        assert!(!strict.merge_gate_passes);
+
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse/pr-gate-policy.json"),
+            r#"{"block_on_branch_protection":false}"#,
+        )
+        .unwrap();
+        let advisory = preflight();
+        assert_eq!(advisory.verdict, "blocked");
+        assert!(advisory.merge_gate_passes, "{:?}", advisory.blockers);
+
+        // The policy relaxes branch protection only.
+        answer(true);
+        assert!(!preflight().merge_gate_passes);
+    });
+}
+
 /// gh 2.108 refuses to print a job log with colors in it unless told to, and
 /// older ones do not know the flag, so it is passed only after such a refusal.
 #[cfg(unix)]

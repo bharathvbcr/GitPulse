@@ -40,7 +40,7 @@
         is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme", repository: "acme/gitpulse",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**",
         body_truncated: number === 8,
-        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
+        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: number === 16 || number === 17 ? "BLOCKED" : "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
         created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
         checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(11, "build", "fail"), checkRun(4, "docs", "pass")] : [],
@@ -345,6 +345,12 @@
               pending_checks: [],
               warnings: [],
               blockers: [],
+              // #16's repository makes branch protection advisory, #17's does not.
+              ...(args.number === 16 || args.number === 17 ? {
+                verdict: "blocked", merge_state: "BLOCKED", review_decision: "APPROVED",
+                blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+                merge_gate_passes: args.number === 16,
+              } : {}),
             };
           case "cmd_github_pr_order":
             return {
@@ -716,6 +722,17 @@
             [...pane(15).querySelectorAll('[role="alert"]')].some(node => node.textContent.includes("HTTP 404")));
           check("and the note is back with it", () =>
             composer15()?.textContent.includes("src/two.ts:4-5 ") && composer15().querySelector("textarea").value === "Kept for the full diff");
+
+          // --- a gate policy that makes branch protection advisory -------------------
+          for (const [number, disabled] of [[16, false], [17, true]]) {
+            host.pin({ number });
+            await until(() => pane(number)?.textContent.includes("merge state: BLOCKED"));
+            tabs(pane(number))[0].click(); await tick();
+            check(`Merge is ${disabled ? "held back" : "offered without an override"} where the host's gate ${disabled ? "refuses" : "lets it through"}`, () =>
+              button(pane(number), "Merge…").disabled === disabled &&
+              !!pane(number).querySelector('[aria-label="Override preflight"]') === disabled &&
+              !!pane(number).querySelector('[data-testid="pr-preflight-advisory"]') === !disabled);
+          }
 
           // --- merge when preflight has no answer ------------------------------------
           failPreflight = true;

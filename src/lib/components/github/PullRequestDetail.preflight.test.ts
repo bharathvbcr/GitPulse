@@ -191,7 +191,7 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
   });
 
   it("disables Merge whenever preflight or branch protection blocks unless overridePreflight is toggled", () => {
-    expect(source).toContain("const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail)));");
+    expect(source).toContain("const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));");
     expect(source).toContain("const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));");
     expect(source).toContain("const mergeDisabled = $derived(");
     expect(source).toContain("busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight)");

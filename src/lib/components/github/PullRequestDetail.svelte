@@ -677,7 +677,7 @@
     ),
   );
   const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
-  const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail)));
+  const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));
   /** Overriding is offered when preflight/branch protection said no, and when preflight could not say anything. */
   const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));
   const mergeDisabled = $derived(
@@ -2583,6 +2583,11 @@
           {#each preflight.blockers as blocker, bIdx (bIdx)}
             <div class="text-danger text-meta">• {blocker}</div>
           {/each}
+          {#if preflight.merge_gate_passes && preflight.blockers.length > 0}
+            <div class="text-textMuted text-meta" data-testid="pr-preflight-advisory">
+              This repository's gate policy makes these findings advisory, so Waylode does not hold the merge back.
+            </div>
+          {/if}
           {#each preflight.warnings as warning, wIdx (wIdx)}
             <div class="text-warn text-meta">• {warning}</div>
           {/each}

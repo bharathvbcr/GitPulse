@@ -112,6 +112,7 @@ fn sample_clean_pr_report() -> PrPreflightReport {
         review_decision: "APPROVED".into(),
         branch_protection: None,
         auto_merge_allowed: false,
+        merge_gate_passes: false,
         warnings: Vec::new(),
         blockers: Vec::new(),
     }

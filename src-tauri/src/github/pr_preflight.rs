@@ -22,7 +22,7 @@
 //! fetched from `refs/pull/N/head` into a per-call staging ref that is
 //! unconditionally deleted on drop.
 
-use super::pr_coordinator::REQUIRED_CHECKS_UNMET;
+use super::pr_coordinator::{evaluate_preflight_gate, PrGateAction, REQUIRED_CHECKS_UNMET};
 use super::{
     discover_github_remote, fetch_pr_branch_protection, find_named_github_remote,
     gh_unavailable_reason, probe_gh_cli, view_pull_request, PrBranchProtectionSummary,
@@ -133,6 +133,10 @@ pub struct PrPreflightReport {
     /// Whether this repository's gate policy lets auto-merge be turned on.
     #[serde(default)]
     pub auto_merge_allowed: bool,
+    /// Whether the merge gate, under that policy, lets this report through
+    /// without an override. False for a local branch, which cannot be merged.
+    #[serde(default)]
+    pub merge_gate_passes: bool,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -961,6 +965,7 @@ pub(crate) fn preflight_against(
                 review_decision: String::new(),
                 branch_protection: None,
                 auto_merge_allowed: false,
+                merge_gate_passes: false,
                 warnings: vec![reason],
                 blockers: Vec::new(),
             });
@@ -1169,7 +1174,8 @@ pub(crate) fn preflight_against(
         "ready"
     };
 
-    Ok(PrPreflightReport {
+    let policy = PrCoordinator::for_repo(repo_path).gate_policy();
+    let mut report = PrPreflightReport {
         verdict: verdict.into(),
         number,
         head_ref,
@@ -1188,13 +1194,20 @@ pub(crate) fn preflight_against(
         merge_state,
         review_decision,
         branch_protection,
-        auto_merge_allowed: number.is_some()
-            && PrCoordinator::for_repo(repo_path)
-                .gate_policy()
-                .allow_auto_merge,
+        auto_merge_allowed: number.is_some() && policy.allow_auto_merge,
+        merge_gate_passes: false,
         warnings,
         blockers,
-    })
+    };
+    if let Some(number) = number {
+        let merge = PrGateAction::Merge {
+            number,
+            expected_head_oid: report.head_oid.clone(),
+        };
+        report.merge_gate_passes =
+            evaluate_preflight_gate(&report, &policy, &merge, false, None).is_ok();
+    }
+    Ok(report)
 }
 
 /// Fail-closed preflight gate invoked before `gh pr merge` unless the caller

@@ -385,6 +385,8 @@ export interface PrPreflightReport {
   branch_protection?: PrBranchProtectionSummary | null;
   /** Whether the repository's gate policy lets auto-merge be turned on from here. */
   auto_merge_allowed?: boolean;
+  /** Whether the host's merge gate, under that policy, lets this report through without an override. */
+  merge_gate_passes?: boolean;
   warnings: string[];
   blockers: string[];
 }
