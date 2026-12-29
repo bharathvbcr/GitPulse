@@ -1277,8 +1277,61 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
         ("fixtures/Users/alice/app", "fixtures/Users/alice/app"),
         ("./tests/Users/alice/app", "./tests/Users/alice/app"),
         ("/Users/alice2/app", "/Users/alice2/app"),
+        // JSON text, where a line break is two characters and a backslash is doubled.
+        (r"look\n/Users/alice/x", r"look\n~/x"),
+        (r"look\\n/Users/alice/x", r"look\\n/Users/alice/x"),
     ] {
-        assert_eq!(replace_path(text, home, "~"), clean, "{text}");
+        for any_case in [false, true] {
+            assert_eq!(replace_path(text, home, "~", any_case), clean, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_path_in_another_letter_case_is_rewritten_where_case_is_ignored() {
+    for (path, text, clean) in [
+        ("/Users/alice", "in /users/ALICE/app", "in ~/app"),
+        // `\u{130}` is one of the letters whose lower case has another length.
+        (
+            "/Users/alice",
+            "\u{130}caf\u{e9} /users/alice/\u{130}/b",
+            "\u{130}caf\u{e9} ~/\u{130}/b",
+        ),
+        ("/Users/jos\u{e9}", "/users/JOS\u{e9}/a", "~/a"),
+        ("/Users/alice", "/users/alice2/app", "/users/alice2/app"),
+        ("/Users/alice", "/users/alice\u{e9}", "/users/alice\u{e9}"),
+        ("/Users/alice", "tests/users/alice/a", "tests/users/alice/a"),
+        ("/Users/alice", "file:///users/alice/a", "file://~/a"),
+        (
+            "/Users/alice",
+            "GET https://api.example.test/users/alice/keys",
+            "GET https://api.example.test/users/alice/keys",
+        ),
+        (r"C:\Users\alice", r"c:\users\Alice\app", r"~\app"),
+        (r"C:\Users\alice", r"c:\users\alicia", r"c:\users\alicia"),
+    ] {
+        assert_eq!(replace_path(text, path, "~", true), clean, "{text}");
+        assert_eq!(replace_path(text, path, "~", false), text, "{text}");
+    }
+}
+
+#[test]
+fn a_windows_path_in_the_json_body_of_an_ask_is_rewritten() {
+    let (desk, _laptop) = acquainted();
+    let mut peer = desk.state(super::super::PEERS_FILE)["peers"][0].clone();
+    peer["worktree_path"] = json!(r"C:\Users\alice\app");
+    let peer: PeerRecord = serde_json::from_value(peer).expect("a peer");
+    let cleaner = Cleaner::new(desk.dir.path(), &[peer]);
+    let ask = |text: &str| json!({ "title": "which?", "text": text }).to_string();
+    for (text, clean) in [
+        (r"see C:\Users\alice\app\src\a.rs", r"see .\src\a.rs"),
+        ("look:\nC:\\Users\\alice\\app", "look:\n."),
+        ("look\nC:\\Users\\alice\\app\\b", "look\n.\\b"),
+        ("C:/Users/alice/app/c", "./c"),
+        (r"C:\Users\alice\app2\d", r"C:\Users\alice\app2\d"),
+    ] {
+        assert_eq!(cleaner.body(&ask(text)), ask(clean), "{text}");
+        assert_eq!(cleaner.body(text), clean, "{text}");
     }
 }
 
