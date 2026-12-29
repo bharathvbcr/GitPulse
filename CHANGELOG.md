@@ -61,6 +61,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   is about to start there for its version, not only the last runner check. One that is too
   old to keep the sign-in from the commands the agent runs does not get it, and the thread
   says so.
+- **Bypass is confirmed for the agent that gets it.** Picking Claude Code from the `&` menu
+  of a new Manvi thread kept the confirmation you had given for the agent before. It is
+  asked for again now.
+- **A changed default agent starts with its own model.** Changing the default agent while a
+  new-thread form was open kept the model of the agent before, and could save that model
+  as Antigravity's default.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
