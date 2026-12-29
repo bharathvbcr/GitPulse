@@ -658,7 +658,9 @@ the runner is removed, the thread goes on over your own ssh settings, without th
 Mac's sign-in, and says so. If the host is saved again, the thread uses it. **Save
 this host** in the new-thread form saves one; a chat does not need it. If the
 host's key is no longer the pinned one, verify the new key, then remove the runner
-under Runners and add it again.
+under Runners and add it again. A Cloud VM cannot be added again: Teardown there
+destroys it. A jump host's key is not pinned: it is checked against your own
+`known_hosts`.
 
 **The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
 thread under the same approval as a runner session, asked for again each time an

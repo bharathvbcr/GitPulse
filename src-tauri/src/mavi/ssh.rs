@@ -1163,21 +1163,22 @@ fn probe_script_for(dir: &str, program: &str) -> String {
     ))
 }
 
-/// What to do about a host key that is not the accepted one. It names the
-/// `known_hosts` line ssh did, because an alias or a port can file the key under
-/// another name than the one typed here.
-fn changed_key_message(stderr: &str) -> String {
-    let entry = stderr
+/// Where the key ssh refused is on file (`<file>:<line>`), when ssh names it.
+fn offending_entry(stderr: &str) -> Option<&str> {
+    stderr
         .lines()
         .map(str::trim)
         .filter(|l| l.starts_with("Offending "))
         .find_map(|l| l.split_once(" key in "))
-        .map(|(_, at)| {
-            at.trim_end_matches('\r')
-                .chars()
-                .take(300)
-                .collect::<String>()
-        })
+        .map(|(_, at)| at)
+}
+
+/// What to do about a host key that is not the accepted one. It names the
+/// `known_hosts` line ssh did, because an alias or a port can file the key under
+/// another name than the one typed here.
+fn changed_key_message(stderr: &str) -> String {
+    let entry = offending_entry(stderr)
+        .map(|at| at.chars().take(300).collect::<String>())
         .unwrap_or_else(|| "in known_hosts".to_owned());
     format!(
         "The host key is not the one you accepted before. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator before removing anything. Then remove the old entry ({entry}) and connect once from a terminal."
@@ -1289,8 +1290,26 @@ const SIGNIN_REFUSED: &str = "ssh could not sign in without a prompt. Add your k
 /// pin is Waylode's own file: connecting from a terminal does not change it.
 const PINNED_KEY_REFUSED: &str = "The host key is not the one saved for this runner. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator. Then remove the runner under Runners and add it again.";
 
+/// [`PINNED_KEY_REFUSED`] for a Cloud VM Waylode made, which Runners does not
+/// remove: its only way out is Teardown, which destroys the VM.
+const CLOUD_VM_KEY_REFUSED: &str = "The host key is not the one saved for this Cloud VM. Someone may be intercepting the connection. Check the VM with your cloud provider before you go on. Its saved key cannot be replaced: Teardown under Runners destroys the VM and the work on it, and a new VM gets a key of its own.";
+
+/// Whether the key ssh refused was checked against the runner's own pin in
+/// `known_hosts`. A jump host's key is not: ssh checks it against the person's
+/// own files, and names that file for a changed key. For an unknown one it only
+/// loses the connection the jump host was to carry, which has no peer address.
+fn is_pinned_key(known_hosts: &Path, stderr: &str) -> bool {
+    match offending_entry(stderr) {
+        Some(at) => at
+            .rsplit_once(':')
+            .is_some_and(|(file, _)| Path::new(file) == known_hosts),
+        None => !stderr.contains("Connection closed by UNKNOWN port"),
+    }
+}
+
 /// [`classify_probe`] for what ssh answered through `env`, which knows whether
-/// the host key was checked against a saved runner's pin.
+/// the host key was checked against a saved runner's pin. Only a Cloud VM has an
+/// ssh config of Waylode's own.
 fn classify_in_env(
     env: &SshEnv,
     exit: Option<i32>,
@@ -1299,8 +1318,14 @@ fn classify_in_env(
     agent: &str,
 ) -> (MaviProbeKind, String, Option<String>) {
     let (kind, message, root) = classify_probe(exit, stdout, stderr, agent);
-    if kind == MaviProbeKind::HostKey && env.known_hosts_file.is_some() {
-        return (kind, PINNED_KEY_REFUSED.into(), root);
+    let pinned = env.known_hosts_file.as_deref();
+    if kind == MaviProbeKind::HostKey && pinned.is_some_and(|file| is_pinned_key(file, stderr)) {
+        let said = if env.config_file.is_some() {
+            CLOUD_VM_KEY_REFUSED
+        } else {
+            PINNED_KEY_REFUSED
+        };
+        return (kind, said.into(), root);
     }
     (kind, message, root)
 }
@@ -1961,6 +1986,66 @@ mod tests {
         assert!(
             message.contains("unknown") && !message.contains("changed"),
             "{message}"
+        );
+    }
+
+    /// What ssh 10.6 prints for a changed key filed in `file`.
+    fn changed_key_in(file: &str) -> String {
+        format!(
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nAdd correct host key in {file} to get rid of this message.\nOffending ED25519 key in {file}:3\nHost key for h has changed and you have requested strict checking.\nHost key verification failed.\n"
+        )
+    }
+
+    fn pinned_env(config_file: Option<&str>) -> SshEnv {
+        SshEnv {
+            ssh: "ssh".into(),
+            config_file: config_file.map(Into::into),
+            known_hosts_file: Some("/gp/r-1.known_hosts".into()),
+            control_dir: None,
+        }
+    }
+
+    /// A runner behind a jump host: the pin holds the runner's key only, so
+    /// adding the runner again does nothing for a jump host's.
+    #[test]
+    fn a_jump_hosts_refused_key_is_not_taken_for_the_runners() {
+        let env = pinned_env(None);
+        let said = |stderr: &str| {
+            let (kind, message, _) = classify_in_env(&env, Some(255), "", stderr, "Claude Code");
+            assert_eq!(kind, MaviProbeKind::HostKey, "{message}");
+            message
+        };
+        let own = changed_key_in("/gp/r-1.known_hosts");
+        assert_eq!(said(&own), PINNED_KEY_REFUSED);
+        assert_eq!(
+            said("No ED25519 host key is known for h and you have requested strict checking.\nHost key verification failed.\n"),
+            PINNED_KEY_REFUSED
+        );
+
+        let lost = "Connection closed by UNKNOWN port 65535\n";
+        let jump = said(&(changed_key_in("/home/me/.ssh/known_hosts") + lost));
+        assert!(
+            jump.contains("(/home/me/.ssh/known_hosts:3)") && !jump.contains("Runners"),
+            "{jump}"
+        );
+        let unknown = said(&format!("Host key verification failed.\n{lost}"));
+        assert!(
+            unknown.contains("Connect once from a terminal") && !unknown.contains("Runners"),
+            "{unknown}"
+        );
+    }
+
+    /// Runners refuses to remove a Cloud VM, so it is not told to be added again.
+    #[test]
+    fn a_cloud_vms_refused_key_is_not_put_right_by_adding_it_again() {
+        let env = pinned_env(Some("/gp/r-1.ssh_config"));
+        let own = changed_key_in("/gp/r-1.known_hosts");
+        let (kind, said, _) = classify_in_env(&env, Some(255), "", &own, "Claude Code");
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(!said.contains("add it again"), "{said}");
+        assert!(
+            said.contains("Cloud VM") && said.contains("Teardown under Runners destroys the VM"),
+            "{said}"
         );
     }
 
