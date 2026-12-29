@@ -324,7 +324,10 @@ fn an_ended_handoff_whose_record_made_room_is_not_cancelled_again() {
     std::fs::write(&path, state.to_string()).unwrap();
 
     let err = result_as(&fx, "claude:lead", "ho-gone-1", "cancelled", None).unwrap_err();
-    assert!(err.contains("this one is declined"), "{err}");
+    assert!(
+        err.contains("this one is declined"),
+        "the refusal does not say how the handoff ended"
+    );
     let late = result(&fx, "ho-gone-1", "blocked", None).expect("the addressee may still answer");
     let note = late["record_note"].as_str().unwrap();
     assert!(note.contains("its end stays declined"), "{note}");

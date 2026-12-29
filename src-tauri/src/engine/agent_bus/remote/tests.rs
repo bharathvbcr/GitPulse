@@ -1672,3 +1672,15 @@ fn a_message_whose_row_is_gone_still_says_what_it_answers() {
     desk.put(LEDGER_FILE, &ledger);
     assert_eq!(origin().in_reply_to, None);
 }
+
+/// Its messages carry that job, so the other clone lists it there too.
+#[test]
+fn an_agent_that_named_only_its_task_is_on_that_job_in_the_other_clone() {
+    let (desk, _laptop) = acquainted();
+    let mut peers = desk.state(super::super::PEERS_FILE);
+    peers["peers"][0]["job_id"] = Value::Null;
+    peers["peers"][0]["current_task_id"] = json!("T-7");
+    desk.put(super::super::PEERS_FILE, &peers);
+    let packet: Value = serde_json::from_slice(&desk.packet("laptop")).expect("JSON");
+    assert_eq!(packet["peers"][0]["job_id"], "T-7");
+}

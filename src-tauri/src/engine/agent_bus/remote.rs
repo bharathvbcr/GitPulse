@@ -1835,7 +1835,7 @@ fn wire_peer(cleaner: &Cleaner, peer: &PeerRecord) -> PacketPeer {
         provider: cleaner.text(&peer.provider),
         callsign: cleaner.option(peer.callsign.as_ref()),
         role: cleaner.option(peer.role.as_ref()),
-        job_id: cleaner.option(peer.job_id.as_ref()),
+        job_id: cleaner.option(identity::job_of(peer).as_ref()),
         branch: cleaner.option(peer.branch.as_ref()),
         model: cleaner.option(peer.model.as_ref()),
         status_note: cleaner.option(peer.status_note.as_ref()),
