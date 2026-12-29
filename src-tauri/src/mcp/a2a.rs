@@ -3937,8 +3937,10 @@ fn caller_may_acknowledge_reader(
     }
 }
 
-/// How far an inbox row may be trusted, in the words its XML form uses. `person` and
-/// `host_governor` rest on hop 0, which only the app's own posts have.
+/// How far a message may be trusted, in the words its XML form uses: the one rule for every read.
+/// `person` and `host_governor` rest on hop 0. On the bus only the app's own posts have it, and of
+/// the envelopes the bus holds no row for, only a verified person's and the steward's keep it
+/// ([`collect_deduped_peer_inbox`]).
 fn trust_of(message: &AgentBusMessage, foreign_ids: &BTreeSet<String>) -> &'static str {
     let foreign = message
         .msg_id
@@ -4302,7 +4304,9 @@ fn collect_deduped_peer_inbox(
                                         .then(|| thread_key.clone()),
                                     msg_id: Some(env_id.clone()),
                                     read_by: Vec::new(),
-                                    hop: Some(hop),
+                                    // Hop 0 on a peer's envelope is only what it says of itself:
+                                    // a person's message that could not be verified has it.
+                                    hop: Some(hop.max(1)),
                                     max_hops: Some(max_hops),
                                     job_id: sender_labels.job_id,
                                     from_role: sender_labels.from_role,
