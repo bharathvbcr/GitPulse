@@ -77,6 +77,44 @@ describe("segmented-control semantics", () => {
   });
 });
 
+describe("diff viewer ARIA grid and roving tabindex contract", () => {
+  it("exposes ARIA grid semantics, hidden column headers, and row/gridcell roles in unified and split views", () => {
+    const diff = source("DiffViewer.svelte");
+    const vlist = source("VirtualList.svelte");
+    expect(diff).toContain('listRole="grid"');
+    expect(diff).toContain("ariaRowCount={lines.length + 1}");
+    expect(diff).toContain("ariaRowCount={splitRows.length + 1}");
+    expect(diff).toContain("ariaColCount={5}");
+    expect(diff).toContain("ariaColCount={8}");
+    expect(diff).toContain('<div role="rowgroup" class="sr-only select-none">');
+    expect(diff).toContain('<span role="columnheader" class="block">Old line</span>');
+    expect(diff).toContain('<span role="columnheader" class="block">New line</span>');
+    expect(diff).toContain('<span role="columnheader" class="block">Change</span>');
+    expect(diff).toContain('<span role="columnheader" class="block">Code</span>');
+    expect(diff).toContain('role="row"');
+    expect(diff).toContain("aria-rowindex={index + 2}");
+    expect(diff).toContain("aria-rowindex={rowIndex + 2}");
+    expect(diff).toContain('role="gridcell"');
+    expect(vlist).toContain("aria-rowcount={isGrid ? ariaRowCount : undefined}");
+    expect(vlist).toContain("aria-colcount={isGrid ? ariaColCount : undefined}");
+    expect(vlist).toContain("activeRowIndex?: number | null");
+  });
+
+  it("exposes aria-pressed, contextual labels, sr-only change markers, selection toolbar, and staging failure reporting", () => {
+    const diff = source("DiffViewer.svelte");
+    expect(diff).toContain("aria-pressed={selected}");
+    expect(diff).toContain("data-diff-stage-box");
+    expect(diff).toContain('<span aria-hidden="true">{signChar}</span>{#if signLabel}<span class="sr-only select-none">{signLabel}</span>{/if}');
+    expect(diff).toContain('role="toolbar"');
+    expect(diff).toContain('aria-label="Selected diff lines"');
+    expect(diff).toContain('data-testid="diff-staging-status"');
+    expect(diff).toContain("reportFailure(outcome, failurePrefix)");
+    expect(diff).toContain("announceStaging(");
+    expect(diff).toContain("tabindex={rowTabIndex(");
+    expect(diff).toContain("tabindex={controlTabIndex(");
+  });
+});
+
 describe("form-control names", () => {
   type Node = Record<string, unknown> & { type: string; start: number; end: number };
   const CONTROLS = new Set(["input", "select", "textarea"]);

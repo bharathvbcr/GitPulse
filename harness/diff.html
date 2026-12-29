@@ -159,7 +159,7 @@ const key=(target,init)=>target.dispatchEvent(new KeyboardEvent("keydown",{bubbl
 const hunkButtons=(label)=>[...preview.querySelectorAll("button")].filter(b=>b.textContent.trim()===label);
 /** The changed lines a staging call marks to be applied, in patch order. */
 const selectedIn=call=>call.filePatch.hunks.flatMap(h=>h.lines).filter(l=>l.is_selected).map(l=>l.content);
-const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line for patch staging"]')];
+const lineBoxes=()=>[...preview.querySelectorAll('button[data-diff-stage-box]')];
 (async()=>{try{
  await repoStore.openRepo(other);
  // --- reading ----------------------------------------------------------
@@ -395,7 +395,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
   const capture=Element.prototype.setPointerCapture;Element.prototype.setPointerCapture=()=>{};
   let started=false;
   try{
-    const changed=()=>lineBoxes().map(box=>box.closest('[role="presentation"]'));
+    const changed=()=>lineBoxes().map(box=>box.closest('[role="row"]'));
     changed()[0].dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,pointerId:7}));await tick();
     started=text().includes("1 line selected");
     document.dispatchEvent(new PointerEvent("lostpointercapture",{bubbles:true,pointerId:7}));
@@ -666,6 +666,102 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("a preference changed under an open pane does not take the reader's toolbar choice away",()=>button("Unified").getAttribute("aria-pressed")==="true"&&preview.querySelector('[aria-label="Toggle syntax coloring"]').getAttribute("aria-pressed")==="false");
  interfaceStore.setDiffLayout("unified");interfaceStore.setDiffWordWrap(false);interfaceStore.setDiffSyntaxHighlight(true);
  await open({text:twoHunks(),truncated:false});
+ // --- ARIA grid, roving tabindex, keyboard staging & live status -----------
+ {
+  await open({text:twoHunks(),truncated:false});
+  const grid=()=>preview.querySelector('[role="grid"]');
+  const tabStops=()=>[...grid().querySelectorAll('[tabindex="0"]')];
+  check("unified diff exposes role=grid with aria-rowcount, aria-colcount, and hidden column headers",()=>{
+   const headers=[...grid().querySelectorAll('[role="columnheader"]')].map(el=>el.textContent.trim());
+   const headerGroup=grid().querySelector('[role="columnheader"]')?.closest('[role="rowgroup"]');
+   return Boolean(grid())&&Number(grid().getAttribute("aria-rowcount"))>2&&grid().getAttribute("aria-colcount")==="5"&&headers.includes("Old line")&&headers.includes("New line")&&headers.includes("Change")&&headers.includes("Code")&&headerGroup?.classList.contains("sr-only")&&headerGroup?.classList.contains("select-none");
+  });
+  check("diff rows expose role=row with sequential aria-rowindex and role=gridcell children",()=>{
+   const rows=[...grid().querySelectorAll('[data-diff-row-index]')];
+   return rows.length>0&&rows.every(r=>r.getAttribute("role")==="row"&&Number(r.getAttribute("aria-rowindex"))===Number(r.dataset.diffRowIndex)+2&&r.querySelectorAll('[role="gridcell"]').length===5)&&grid().querySelectorAll('[role="presentation"]').length===0;
+  });
+  check("stageBox buttons expose aria-pressed and contextual line identity, and +/- signs carry sr-only select-none labels",()=>{
+   const boxes=lineBoxes();
+   const firstLabel=boxes[0]?.getAttribute("aria-label")??"";
+   const secondLabel=boxes[1]?.getAttribute("aria-label")??"";
+   const srLabels=[...grid().querySelectorAll('.sr-only.select-none')].map(el=>el.textContent.trim());
+   return boxes.length>=2&&boxes.every(b=>b.getAttribute("aria-pressed")==="false")&&/removed line 2/i.test(firstLabel)&&/added line 2/i.test(secondLabel)&&srLabels.includes("removed")&&srLabels.includes("added")&&srLabels.includes("context");
+  });
+  check("hunk and comment buttons expose unique contextual aria-labels",()=>{
+   const stageLabels=hunkButtons("Stage hunk").map(b=>b.getAttribute("aria-label")??"");
+   const commentLabels=[...grid().querySelectorAll('[data-testid="diff-line-comment-btn"]')].map(b=>b.getAttribute("aria-label")??"");
+   return stageLabels.length===2&&stageLabels[0]!==stageLabels[1]&&stageLabels[0].includes("-1,3 +1,3")&&stageLabels[1].includes("-40,3 +40,3")&&commentLabels.length>1&&new Set(commentLabels).size===commentLabels.length;
+  });
+  check("the diff grid holds strictly one tabindex=0 stop",()=>tabStops().length===1);
+  // Arrow navigation + Space toggle + s shortcut from active row
+  tabStops()[0].focus();await tick();
+  const startIdx=Number(document.activeElement.dataset.diffRowIndex);
+  key(document.activeElement,{key:"ArrowDown"});await tick();await wait(40);
+  check("ArrowDown moves roving focus and tabindex=0 to the next row",()=>Number(document.activeElement?.dataset?.diffRowIndex)===startIdx+1&&tabStops().length===1);
+  key(document.activeElement,{key:"ArrowUp"});await tick();await wait(40);
+  check("ArrowUp moves roving focus back to the previous row",()=>Number(document.activeElement?.dataset?.diffRowIndex)===startIdx&&tabStops().length===1);
+  // Move to the first removed line row and toggle with Space, then stage with s
+  const removedRow=lineBoxes()[0].closest('[data-diff-row-index]');
+  removedRow.focus();await tick();
+  key(removedRow,{key:" "});await tick();await wait(40);
+  check("Space on a changed row toggles selection, updates aria-pressed, and opens a role=toolbar with polite live status",()=>{
+   const toolbar=preview.querySelector('[role="toolbar"][aria-label="Selected diff lines"]');
+   const live=toolbar?.querySelector('[role="status"][aria-live="polite"]');
+   return Boolean(toolbar)&&Boolean(live)&&live.textContent.includes("1 line selected")&&lineBoxes()[0].getAttribute("aria-pressed")==="true";
+  });
+  stagingCalls.length=0;
+  key(removedRow,{key:"s"});await until(()=>stagingCalls.length===1,"stage via s on row");await tick();await wait(40);
+  check("pressing s from an active diff row stages selected lines and announces outcome via role=status",()=>stagingCalls[0].kind==="stage"&&selectedIn(stagingCalls[0]).join()==="old two"&&preview.querySelector('[data-testid="diff-staging-status"][role="status"]')?.textContent.includes("Staged 1 line"));
+  // ArrowRight onto stageBox, press click to select, press s directly on stageBox
+  stagingCalls.length=0;
+  const removedRow2=lineBoxes()[0].closest('[data-diff-row-index]');
+  removedRow2.focus();await tick();
+  key(removedRow2,{key:"ArrowRight"});await tick();await wait(40);
+  check("ArrowRight moves roving focus from the row into its stageBox while keeping a single Tab stop",()=>document.activeElement?.hasAttribute("data-diff-stage-box")&&tabStops().length===1);
+  document.activeElement.click();await tick();await wait(40);
+  key(document.activeElement,{key:"s"});await until(()=>stagingCalls.length===1,"stage via s on stageBox");await tick();await wait(40);
+  check("pressing s while focused on stageBox stages the selected line",()=>stagingCalls[0].kind==="stage"&&selectedIn(stagingCalls[0]).join()==="old two");
+  // ArrowLeft returns focus to the row
+  const boxEl=lineBoxes()[0];boxEl.focus();await tick();
+  key(boxEl,{key:"ArrowLeft"});await tick();await wait(40);
+  check("ArrowLeft returns roving focus from stageBox back to the row",()=>document.activeElement?.getAttribute("role")==="row"&&tabStops().length===1);
+  // Staged file: pressing u on stageBox unstages
+  await open({text:twoHunks(),truncated:false},{staged:true});
+  stagingCalls.length=0;
+  const stagedBox=lineBoxes()[0];stagedBox.focus();stagedBox.click();await tick();await wait(40);
+  key(stagedBox,{key:"u"});await until(()=>stagingCalls.length===1,"unstage via u on stageBox");await tick();await wait(40);
+  check("pressing u while focused on stageBox in a staged diff unstages the selected line and announces status",()=>stagingCalls[0].kind==="unstage"&&preview.querySelector('[data-testid="diff-staging-status"][role="status"]')?.textContent.includes("Unstaged 1 line"));
+  // Virtualized long jump with End / Home
+  await open({text:longHunk(),truncated:false});
+  const longGrid=preview.querySelector('[role="grid"]');
+  const firstLongRow=longGrid.querySelector('[tabindex="0"]');
+  firstLongRow.focus();await tick();
+  key(firstLongRow,{key:"End"});await tick();await wait(160);
+  const lastIdx=Number(longGrid.getAttribute("aria-rowcount"))-2;
+  check("End jumps roving focus across virtualized rows to the last row without losing focus",()=>Number(document.activeElement?.dataset?.diffRowIndex)===lastIdx&&longGrid.querySelectorAll('[tabindex="0"]').length===1);
+  key(document.activeElement,{key:"Home"});await tick();await wait(160);
+  check("Home jumps roving focus back to the first row across virtualized slots",()=>Number(document.activeElement?.dataset?.diffRowIndex)===0&&longGrid.querySelectorAll('[tabindex="0"]').length===1);
+  // Split view grid semantics
+  button("Split").click();await tick();await wait(150);
+  check("split view exposes role=grid with 8 columns, hidden column headers, role=row, and a single Tab stop",()=>{
+   const sg=preview.querySelector('[role="grid"]');
+   const sh=[...sg.querySelectorAll('[role="columnheader"]')];
+   return Boolean(sg)&&sg.getAttribute("aria-colcount")==="8"&&sh.length===8&&sg.querySelectorAll('[role="row"]').length>2&&sg.querySelectorAll('[tabindex="0"]').length===1;
+  });
+  button("Unified").click();await tick();await wait(100);
+  // Failure reporting in stageHunk and stageSelected
+  await open({text:twoHunks(),truncated:false});
+  const origStage=fixtures.cmd_stage_selective_patch;
+  fixtures.cmd_stage_selective_patch=()=>{throw new Error("index.lock exists");};
+  try{
+   toastStore.clear?.();
+   hunkButtons("Stage hunk")[0].click();await wait(120);
+   check("stageHunk reports failure via live status when selective staging fails",()=>preview.querySelector('[data-testid="diff-staging-status"][role="status"]')?.textContent.includes("Couldn't stage the hunk"));
+   lineBoxes()[0].click();await tick();await wait(40);
+   buttons("Stage selected")[0].click();await wait(120);
+   check("stageSelected reports failure via live status and keeps line selection on error",()=>preview.querySelector('[data-testid="diff-staging-status"][role="status"]')?.textContent.includes("Couldn't stage 1 line")&&text().includes("1 line selected"));
+  }finally{fixtures.cmd_stage_selective_patch=origStage;}
+ }
  // --- names ---------------------------------------------------------------
  await open({text:twoHunks(),truncated:false});
  check("every button in the pane has an accessible name",()=>{
