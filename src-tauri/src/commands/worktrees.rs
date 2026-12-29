@@ -2220,8 +2220,14 @@ mod tests {
         };
         for folder in folders {
             #[cfg(unix)]
-            unseal(folder.path());
-            folder.close().expect("the folder is removed");
+            {
+                unseal(folder.path());
+                folder.close().expect("the folder is removed");
+            }
+            // Windows keeps a folder while a file in it is open, and after this test one can
+            // be. A folder left there does no harm: CI gives each test its own process.
+            #[cfg(not(unix))]
+            drop(folder);
         }
     }
 
