@@ -1137,13 +1137,14 @@ fn published_head(
     let repo = validate_repo(repo_path)?;
     crate::engine::remotes::require_configured(&repo, pushed_to)?;
     let remote_v = git_text(&repo, &["remote", "-v"])?;
-    Ok(remote_choice::published_head(
+    remote_choice::published_head(
         &remote_v,
         base,
         branch,
         pushed_to,
         &ssh_alias::resolve_ssh_host,
-    ))
+    )
+    .map_err(CommandError::from)
 }
 
 /// A [`PrAction::Create`] ready to send, and the local branch it opens from:
@@ -15745,6 +15746,16 @@ mod non_ascii_tail_tests {
         assert_eq!(head_on(&to.remote).unwrap(), "feat/b");
         assert_eq!(head_on("origin").unwrap(), "me:feat/b");
         assert!(head_on("gone").is_err());
+
+        // Not on GitHub, or another repository of the parent's owner.
+        for url in [
+            "https://gitlab.com/me/app.git",
+            "https://github.com/acme/other.git",
+        ] {
+            git(&["remote", "set-url", "origin", url]);
+            let refused = head_on("origin").unwrap_err();
+            assert!(refused.contains("cannot be opened from"), "{refused:?}");
+        }
 
         // One remote, fetched from the parent and pushed to the fork.
         git(&["remote", "remove", "origin"]);
