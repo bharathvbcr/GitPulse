@@ -379,6 +379,9 @@ pub struct SeenSession {
     /// What Claude Code's registry says the agent is doing, when it says so: `working`, `idle`,
     /// `blocked` or `done`.
     pub turn_state: Option<&'static str>,
+    /// The record says that its session ended, and its process runs on: `/clear` and `/resume` end
+    /// a Claude Code session and start another in the same process.
+    pub outlives_session: bool,
 }
 
 impl ReconciledPeer {
@@ -391,6 +394,14 @@ impl ReconciledPeer {
             .as_ref()
             .and_then(|seen| seen.process)
             .or_else(|| self.record.pid.map(|pid| (pid, self.record.proc_start_ns)))
+    }
+
+    /// Whether the agent is there: its session is live, or its process went on to another one. Mail
+    /// is addressed by `liveness`, since nobody reads an ended session's; who holds a name or a
+    /// claim is asked here.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.liveness == "live" || self.seen.as_ref().is_some_and(|seen| seen.outlives_session)
     }
 
     /// The terminal the agent runs in: where it is seen, else what its record says.
@@ -408,10 +419,15 @@ impl ReconciledPeer {
     #[must_use]
     pub fn is_idle(&self) -> bool {
         match self.seen.as_ref().and_then(|seen| seen.turn_state) {
-            Some(state) => matches!(state, "idle" | "done"),
+            Some(state) => state_is_idle(state),
             None => self.record.turn_state == "idle",
         }
     }
+}
+
+/// Whether a turn state of Claude Code's registry ([`SeenSession::turn_state`]) is one between turns.
+fn state_is_idle(state: &str) -> bool {
+    matches!(state, "idle" | "done")
 }
 
 /// What an upsert does with a name that may not be used: one another peer answers to, a selector
@@ -2285,17 +2301,40 @@ struct LaneOwnerFromPeer {
     session_id: Option<String>,
 }
 
-/// Whether a peer's own process is over: it said so, or its recorded process is gone.
+/// Whether the process of a Claude Code peer whose session has ended is known to run on. It holds
+/// one session at a time and starts another on `/clear` and `/resume`, so it is the same agent. A
+/// process of the other hosts holds several, and says nothing about one that ended.
+fn outlives_its_session(
+    peer: &PeerRecord,
+    alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
+) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, Liveness};
+    peer.turn_state == "exited"
+        && canonical_provider(&peer.provider) == "claude"
+        && peer
+            .pid
+            .zip(peer.proc_start_ns)
+            .is_some_and(|(pid, start_ns)| {
+                matches!(
+                    recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), alive_probe),
+                    Liveness::Alive
+                )
+            })
+}
+
+/// Whether a peer is over: it said so, or its recorded process is gone.
 fn peer_has_ended(peer: &PeerRecord) -> bool {
     use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
-    peer.turn_state == "exited"
-        || peer.pid.is_some_and(|pid| match peer.proc_start_ns {
-            Some(start_ns) => matches!(
-                recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), &running_since),
-                Liveness::Gone
-            ),
-            None => is_pid_dead(pid),
-        })
+    if peer.turn_state == "exited" {
+        return !outlives_its_session(peer, &running_since);
+    }
+    peer.pid.is_some_and(|pid| match peer.proc_start_ns {
+        Some(start_ns) => matches!(
+            recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), &running_since),
+            Liveness::Gone
+        ),
+        None => is_pid_dead(pid),
+    })
 }
 
 /// The owner of new claims for `agent_id`. A name whose last holder has ended is as free as one
@@ -6772,6 +6811,19 @@ pub struct PeerListing {
     /// unobserved kind with no process of its own to probe is `"unknown"`, never `"exited"`.
     pub scan_ok: bool,
     pub scan_error: Option<String>,
+    /// The other processes that run a listed peer's session, which are no peers: `--resume` can
+    /// open one in two terminals.
+    pub second_processes: Vec<SecondProcess>,
+}
+
+/// A process seen to run the session of a peer whose own process is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondProcess {
+    /// The peer the session is.
+    pub peer_id: String,
+    pub pid: u32,
+    pub terminal_session_id: Option<String>,
+    pub idle: bool,
 }
 
 /// Lists and reconciles all peers across all worktrees of `repo_path`. A caller that reports the
@@ -6895,6 +6947,7 @@ fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
             &sess.status,
         ))
         .filter(|state| *state != "unknown"),
+        outlives_session: false,
     }
 }
 
@@ -7161,6 +7214,20 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
     }
 
+    // Where Claude Code's registry says each session runs, in any repository: a session resumed
+    // elsewhere is still the peer's, and the process it left is not.
+    let claude_sessions = || {
+        live_obs
+            .iter()
+            .filter(|kind| kind.kind == "claude")
+            .flat_map(|kind| &kind.live)
+    };
+    let claude_by_pid: HashMap<u32, &crate::insights::LiveSession> =
+        claude_sessions().map(|sess| (sess.pid, sess)).collect();
+    let claude_by_sid: HashMap<String, &crate::insights::LiveSession> = claude_sessions()
+        .filter_map(|sess| Some((sess.session_id.as_deref()?.to_ascii_lowercase(), sess)))
+        .collect();
+
     let mut out = Vec::new();
     let mut covered_pids = BTreeSet::new();
     let mut covered_sids = BTreeSet::new();
@@ -7250,20 +7317,14 @@ pub(crate) fn list_reconciled_peers_with_tree(
         let runs_in = sid_lower
             .as_deref()
             .filter(|_| peer.provider == "claude")
-            .and_then(|sid| live_by_sid.get(sid).map(|(sess, _)| (sid, *sess)))
+            .and_then(|sid| claude_by_sid.get(sid).map(|sess| (sid, *sess)))
             .filter(|(sid, sess)| {
-                let seen = peer.pid.and_then(|pid| live_by_pid.get(&pid));
-                sess.kind == "claude"
-                    && (related_cover.get(&idx) == Some(&sess.pid)
-                        || !recorded_process_may_run(
-                            &peer,
-                            sid,
-                            seen.map(|(sess, _)| *sess),
-                            alive_probe,
-                        ))
+                let seen = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
+                related_cover.get(&idx) == Some(&sess.pid)
+                    || !recorded_process_may_run(&peer, sid, seen, alive_probe)
             })
             .map(|(_, sess)| sess);
-        let seen = runs_in
+        let mut seen = runs_in
             .or_else(|| {
                 let (sess, _) = live_by_pid.get(&peer.pid?)?;
                 same_start(peer.proc_start_ns, sess).then_some(*sess)
@@ -7308,13 +7369,19 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 None
             };
 
+        let outlives_session =
+            !is_alive && runs_in.is_none() && outlives_its_session(&peer, alive_probe);
+        if outlives_session {
+            seen.get_or_insert_default().outlives_session = true;
+        }
+
         // Only mark a PID as covered when the stored peer actually owns that live process
         // (either alive with matching proc_start_ns, or Unknown, or no proc_start_ns on
         // a matching live_by_pid row). Never let a dead peer with a recycled PID hide a
         // brand-new live process sharing that OS PID!
         // Nor one whose session has moved to another process: what runs in the old one now is a
-        // peer of its own.
-        if let Some(pid) = peer.pid.filter(|_| runs_in.is_none()) {
+        // peer of its own. So is what runs in one that outlived this session.
+        if let Some(pid) = peer.pid.filter(|_| runs_in.is_none() && !outlives_session) {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
                     (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
@@ -7473,6 +7540,34 @@ pub(crate) fn list_reconciled_peers_with_tree(
 
     fill_callsigns(out.iter_mut().map(|p| &mut p.record));
     out.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
+
+    let peer_pids: BTreeSet<u32> = out
+        .iter()
+        .filter_map(|p| p.process().map(|(pid, _)| pid))
+        .chain(covered_pids)
+        .collect();
+    let second_processes = live_facet
+        .worktrees
+        .iter()
+        .flat_map(|wt| &wt.sessions)
+        .filter(|sess| !peer_pids.contains(&sess.pid))
+        .filter_map(|sess| {
+            let sid = sess.session_id.as_deref()?;
+            let peer = out.iter().find(|p| {
+                p.record
+                    .provider_session_id
+                    .as_deref()
+                    .is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            })?;
+            let seen = seen_session(sess);
+            Some(SecondProcess {
+                peer_id: peer.record.peer_id.clone(),
+                pid: sess.pid,
+                terminal_session_id: seen.terminal_session_id,
+                idle: seen.turn_state.is_some_and(state_is_idle),
+            })
+        })
+        .collect();
     Ok(PeerListing {
         peers: out,
         worktrees_ok: worktrees_error.is_none(),
@@ -7480,6 +7575,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
         worktrees_source,
         scan_ok: scan_errors.is_empty(),
         scan_error: (!scan_errors.is_empty()).then(|| scan_errors.join("; ")),
+        second_processes,
     })
 }
 

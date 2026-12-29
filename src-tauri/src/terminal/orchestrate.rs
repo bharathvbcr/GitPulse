@@ -3736,12 +3736,20 @@ fn agent_reports_work(tel: &crate::terminal::SessionTelemetry) -> bool {
 /// the agent, else from what its hooks or registration recorded. An agent that
 /// reports nothing counts as at work.
 fn terminals_with_agents_at_work(repo_path: &str) -> Result<HashMap<String, String>, String> {
-    let peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)
+    let listing = crate::engine::agent_bus::list_reconciled_peers_reporting(repo_path)
         .map_err(|err| format!("cannot tell whether an agent is at work: {}", err.message()))?;
-    Ok(peers
+    // A session open in two tabs is one peer, and either tab can be the busy one.
+    let second = listing
+        .second_processes
+        .into_iter()
+        .filter(|second| !second.idle)
+        .filter_map(|second| Some((second.terminal_session_id?, second.peer_id)));
+    Ok(listing
+        .peers
         .into_iter()
         .filter(|p| matches!(p.liveness.as_str(), "live" | "unknown") && !p.is_idle())
         .filter_map(|p| Some((p.terminal()?.to_owned(), p.record.peer_id)))
+        .chain(second)
         .collect())
 }
 
@@ -11033,6 +11041,68 @@ pub(crate) mod tests {
             let forced = crate::mcp::a2a::refuse_forced_close(&repo, Some(tab));
             assert_eq!(forced.is_err(), refused, "{tab}: {forced:?}");
         }
+    }
+
+    /// `--resume` can open one session in two tabs. It is one peer, in the tab its record names, and
+    /// an agent is in each.
+    #[test]
+    fn a_session_open_in_two_tabs_keeps_both_open() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::{refuse_forced_close, StandInProcess, TestAncestor};
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let [first, second] = [1, 2].map(|n| format!("term-95000-{n}"));
+        let [one, two] = [(); 2].map(|()| StandInProcess::spawn());
+        let sid = "55555555-5555-4555-8555-555555555121";
+        crate::engine::agent_bus::upsert_peer(
+            &repo,
+            crate::engine::agent_bus::PeerUpsert {
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(sid.into()),
+                terminal_session_id: Some(first.clone()),
+                worktree_path: repo.clone(),
+                pid: Some(one.pid()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(one.pid()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for tab in [&first, &second] {
+            register_idle_child(&state, &repo, tab, "claude");
+        }
+        let seen = |status: [&str; 2]| {
+            let session = |tab: &String, process: &StandInProcess, status: &str| {
+                crate::insights::LiveSession {
+                    status: status.into(),
+                    terminal_session_id: Some(tab.clone()),
+                    ..scanned_claude(&repo, sid, process.pid())
+                }
+            };
+            ObservationOverride::set(claude_scan(vec![
+                session(&first, &one, status[0]),
+                session(&second, &two, status[1]),
+            ]))
+        };
+        for (status, busy) in [(["busy", "idle"], &first), (["idle", "busy"], &second)] {
+            let _seen = seen(status);
+            let err = close_repo_session(&state, &ui, &repo, busy, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{status:?}: {err}");
+            for tab in [&first, &second] {
+                refuse_forced_close(&repo, Some(tab)).expect_err("another agent is in it");
+            }
+            assert!(refuse_forced_close(&repo, Some("term-95000-3")).is_ok());
+            let listing = crate::engine::agent_bus::list_reconciled_peers_reporting(&repo).unwrap();
+            assert_eq!(listing.peers.len(), 1, "{listing:?}");
+        }
+        {
+            let _seen = seen(["idle", "idle"]);
+            let _ancestor = TestAncestor::bind(two.pid());
+            refuse_forced_close(&repo, Some(&second)).expect("its own tab");
+        }
+        let _seen = seen(["busy", "idle"]);
+        close_repo_session(&state, &ui, &repo, &second, None, None, false).expect("it is idle");
     }
 
     /// On real Windows, with a real shell: the process table is what says
