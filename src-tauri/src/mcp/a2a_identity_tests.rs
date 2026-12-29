@@ -7,6 +7,7 @@
 use super::a2a::{StandInProcess, TestAncestor};
 use super::a2a_tests::{pending_for, send_json, trusted_git_repo};
 use super::handle_tool_call;
+use crate::test_support::refusal_code;
 use serde_json::{json, Value};
 
 /// A registered agent with a process of its own, which proves it is the caller.
@@ -17,6 +18,7 @@ pub(super) struct Agent {
 }
 
 impl Agent {
+    #[track_caller]
     pub(super) fn join(repo: &str, sid: &str, extra: Value) -> Self {
         let process = StandInProcess::spawn();
         let mut args = json!({
@@ -42,9 +44,12 @@ impl Agent {
         handle_tool_call(tool, &args)
     }
 
+    #[track_caller]
     pub(super) fn call(&self, tool: &str, args: Value) -> Value {
-        self.try_call(tool, args)
-            .unwrap_or_else(|e| panic!("{tool}: {e}"))
+        match self.try_call(tool, args) {
+            Ok(answer) => answer,
+            Err(e) => panic!("{tool}: {}", refusal_code(&e)),
+        }
     }
 
     fn pending(&self) -> usize {
@@ -58,8 +63,12 @@ fn merge(args: &mut Value, extra: Value) {
     }
 }
 
+#[track_caller]
 fn call(tool: &str, args: Value) -> Value {
-    handle_tool_call(tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}"))
+    match handle_tool_call(tool, &args) {
+        Ok(answer) => answer,
+        Err(e) => panic!("{tool}: {}", refusal_code(&e)),
+    }
 }
 
 fn ask(repo: &str, from: &Agent, to: Option<&str>, thread: &str, body: &str) -> Value {
@@ -252,9 +261,9 @@ fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
     assert_eq!(helper.pending(), 1);
 
     let missing = withdraw(&asker, "t-typo").expect_err("no such ask");
-    assert!(missing.contains("ask_not_found:"), "{missing}");
+    assert!(missing.contains("ask_not_found:"));
     let foreign = withdraw(&helper, "t-one").expect_err("not its ask");
-    assert!(foreign.contains("ask_not_yours:"), "{foreign}");
+    assert!(foreign.contains("ask_not_yours:"));
     assert_eq!(helper.pending(), 1);
 
     let done = withdraw(&asker, "t-one").expect("its own ask");
@@ -690,7 +699,7 @@ fn a_kickoff_to_a_callsign_does_not_replace_the_claims_its_holder_works_on() {
     assert_eq!(first["ok"], true, "{first}");
     for (id, file, force) in [("gp-42", "src/b.rs", true), ("gp-43", "src/b.rs", false)] {
         let refused = task(id, file, force).expect_err("its claims are in use");
-        assert!(refused.contains("claims_held"), "{refused}");
+        assert!(refused.contains("claims_held"), "{id}, force: {force}");
         assert_eq!(held(), ["src/a.rs"], "force: {force}");
     }
 
@@ -1031,7 +1040,7 @@ fn a_body_that_leaves_no_room_for_a_brief_is_refused_and_nothing_is_stored() {
                    "include_change_brief": true}),
         )
         .unwrap_err();
-    assert!(refused.contains("change_brief_too_large"), "{refused}");
+    assert!(refused.contains("change_brief_too_large"));
     assert!(crate::engine::agent_bus::get_message_by_id(&repo, "full")
         .unwrap()
         .is_none());

@@ -941,8 +941,8 @@ mod tests {
                 .unwrap_err()
                 .into_command_error()
                 .into_message();
-            assert!(err.starts_with(prefix), "{err}");
-            assert!(err.contains("nothing was sent"), "{err}");
+            assert!(err.starts_with(prefix), "{sel}");
+            assert!(err.contains("nothing was sent"), "{sel}");
         }
     }
 

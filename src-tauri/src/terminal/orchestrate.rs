@@ -10950,10 +10950,10 @@ pub(crate) mod tests {
         let close =
             |id: &str| close_repo_session(&state, &ui, &repo, id, None, None, false).unwrap_err();
         let err = close(working);
-        assert!(err.contains("agent 'claude:running'"), "{err}");
+        assert!(err.contains("agent 'claude:running'"));
         for id in [reports, asks] {
             let err = close(id);
-            assert!(err.contains("agent_at_work"), "{id}: {err}");
+            assert!(err.contains("agent_at_work"), "{id}");
         }
         assert!([working, reports, asks]
             .iter()
@@ -11015,7 +11015,7 @@ pub(crate) mod tests {
         report("session_ended", "another");
         assert_eq!(status(), Some(HerdrState::Working));
         let err = close().unwrap_err();
-        assert!(err.contains("agent_at_work"), "{err}");
+        assert!(err.contains("agent_at_work"));
         report("session_ended", "own");
         assert_eq!(status(), None);
         close().expect("nobody works there");
@@ -11078,7 +11078,7 @@ pub(crate) mod tests {
 
         for tab in [&bare, &moved, &waiting] {
             let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
-            assert!(err.contains("agent_at_work"), "{tab}: {err}");
+            assert!(err.contains("agent_at_work"), "{tab}");
         }
         let swept =
             teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
@@ -11142,7 +11142,7 @@ pub(crate) mod tests {
         for (status, busy) in [(["busy", "idle"], &first), (["idle", "busy"], &second)] {
             let _seen = seen(status);
             let err = close_repo_session(&state, &ui, &repo, busy, None, None, false).unwrap_err();
-            assert!(err.contains("agent_at_work"), "{status:?}: {err}");
+            assert!(err.contains("agent_at_work"), "{status:?}");
             for tab in [&first, &second] {
                 refuse_forced_close(&repo, Some(tab)).expect_err("another agent is in it");
             }
@@ -11214,7 +11214,7 @@ pub(crate) mod tests {
             ]));
             let err =
                 close_repo_session(&state, &ui, &repo, &second, None, None, false).unwrap_err();
-            assert!(err.contains("agent_at_work"), "{reason:?}: {err}");
+            assert!(err.contains("agent_at_work"), "{reason:?}");
             refuse_forced_close(&repo, Some(&second)).expect_err("another agent is in it");
         }
     }

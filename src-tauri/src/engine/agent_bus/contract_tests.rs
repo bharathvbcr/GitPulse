@@ -246,9 +246,9 @@ fn a_taken_name_is_refused_with_its_holder_and_a_free_one() {
             ..named("claude:two")
         },
     ));
-    assert!(taken.starts_with("name_taken:"), "{taken}");
-    assert!(taken.contains("claude:one"), "{taken}");
-    assert!(taken.contains("'amber-otter-2' is free"), "{taken}");
+    assert!(taken.starts_with("name_taken:"));
+    assert!(taken.contains("claude:one"));
+    assert!(taken.contains("'amber-otter-2' is free"));
     assert!(bus.stored("claude:two").is_none(), "nothing half applied");
 
     for (update, why) in [
@@ -280,7 +280,7 @@ fn a_taken_name_is_refused_with_its_holder_and_a_free_one() {
         ),
     ] {
         let refused = error_of(register(&bus, update));
-        assert!(refused.starts_with(why), "{refused}");
+        assert!(refused.starts_with(why), "{why}");
     }
     // Two agents may do the same work.
     let two = register(
@@ -368,10 +368,10 @@ fn taking_a_sessions_id_as_a_role_does_not_part_the_session_from_it() {
             ..session(SID_A)
         },
     ));
-    assert!(refused.starts_with("name_taken:"), "{refused}");
+    assert!(refused.starts_with("name_taken:"));
     assert!(
         !refused.contains("is free"),
-        "a host's id has no substitute: {refused}"
+        "a host's id has no substitute"
     );
 }
 
@@ -399,7 +399,7 @@ fn a_name_held_by_a_dead_peer_may_be_taken() {
     };
     // A process of another container looks the same from here, so the name is kept a while.
     let refused = error_of(take());
-    assert!(refused.starts_with("name_taken:"), "{refused}");
+    assert!(refused.starts_with("name_taken:"));
     let mut file = bus.read(PEERS_FILE);
     file["peers"][0]["updated_at_ms"] = (now_epoch_ms() - NAME_HELD_MS).into();
     bus.write(PEERS_FILE, &file);
@@ -423,8 +423,8 @@ fn another_peers_id_is_no_pane_or_run_of_a_new_one() {
                 ..session(SID_A)
             },
         ));
-        assert!(refused.starts_with("name_taken:"), "{refused}");
-        assert!(refused.contains("claude:victim"), "{refused}");
+        assert!(refused.starts_with("name_taken:"));
+        assert!(refused.contains("claude:victim"));
     }
     // Two agents may run in one pane.
     let in_the_pane = |sid: &str, run: &str| PeerUpsert {
@@ -447,7 +447,7 @@ fn another_peers_id_is_no_pane_or_run_of_a_new_one() {
     let outer = format!("claude:{SID_A}");
     for name in [&outer, SID_A, "reviewer", "amber-otter"] {
         let refused = error_of(register(&bus, in_the_pane(SID_B, name)));
-        assert!(refused.starts_with("name_taken:"), "{name}: {refused}");
+        assert!(refused.starts_with("name_taken:"), "{name}");
     }
 
     // A file that holds such a record all the same gives it nothing.
@@ -526,7 +526,7 @@ fn a_role_that_spells_another_peers_name_gives_it_nothing() {
         named("amber-otter"),
     ] {
         let refused = asks(update).unwrap_err().into_message();
-        assert!(refused.starts_with("name_taken:"), "{refused}");
+        assert!(refused.starts_with("name_taken:"));
     }
     assert!(asks(named(&id)).is_ok());
     assert!(asks(named("claude:new")).is_ok());
@@ -552,8 +552,8 @@ fn an_id_made_from_a_session_is_not_another_peers_earlier_one() {
             ..session("early")
         },
     ));
-    assert!(refused.starts_with("name_taken:"), "{refused}");
-    assert!(refused.contains("claude:late"), "{refused}");
+    assert!(refused.starts_with("name_taken:"));
+    assert!(refused.contains("claude:late"));
     // A hook cannot be refused: its agent gets an id beside it, and keeps that one.
     let hook = register(&bus, session("early")).unwrap();
     assert_eq!(hook.peer_id, "claude:early-2");
@@ -637,7 +637,7 @@ fn a_renamed_peer_still_answers_to_its_earlier_id_and_nobody_else_may_have_it() 
             ..session(SID_B)
         },
     ));
-    assert!(taken.starts_with("name_taken:"), "{taken}");
+    assert!(taken.starts_with("name_taken:"));
     assert!(release_lane(bus.repo(), "claude:late").unwrap());
 }
 
@@ -727,7 +727,7 @@ fn an_empty_value_clears_a_label_and_an_absent_one_keeps_it() {
             ..session(SID_A)
         },
     ));
-    assert!(bad.starts_with("job_id_invalid:"), "{bad}");
+    assert!(bad.starts_with("job_id_invalid:"));
 }
 
 #[test]
@@ -776,11 +776,11 @@ fn an_exact_id_ends_the_search_whatever_its_liveness() {
         let err = resolve_target_from_list(&peers, id).unwrap_err();
         assert!(
             matches!(&err, PeerResolutionError::Unreachable { peer, .. } if peer.record.peer_id == id),
-            "{err:?}"
+            "{id}"
         );
         let text = err.into_command_error().into_message();
-        assert!(text.starts_with("peer_unreachable:"), "{text}");
-        assert!(text.contains("nothing was sent"), "{text}");
+        assert!(text.starts_with("peer_unreachable:"), "{id}");
+        assert!(text.contains("nothing was sent"), "{id}");
     }
     let resumable = vec![
         known("lead", "resumable", None),
@@ -1463,14 +1463,14 @@ fn a_person_may_withdraw_any_ask_and_an_answered_one_cannot_be_withdrawn() {
     };
     ask_on(&bus, "claude:one", "t");
     let refused = withdraw(MessageOrigin::Agent, "claude:two").unwrap_err();
-    assert!(refused.message().contains("ask_not_yours:"), "{refused:?}");
+    assert!(refused.message().contains("ask_not_yours:"));
     let done = withdraw(MessageOrigin::Person, "user").unwrap();
     assert_eq!(done.withdrawn.len(), 1);
     ask_on(&bus, "claude:one", "t");
     answer_on(&bus, "claude:two", "t");
     let before = read_messages(bus.repo(), None, 0).unwrap().messages.len();
     let gone = withdraw(MessageOrigin::Agent, "claude:one").unwrap_err();
-    assert!(gone.message().contains("ask_not_found:"), "{gone:?}");
+    assert!(gone.message().contains("ask_not_found:"));
     let after = read_messages(bus.repo(), None, 0).unwrap().messages.len();
     assert_eq!(before, after, "a refusal stores nothing");
 }
@@ -1498,7 +1498,7 @@ fn whoever_holds_an_askers_name_as_a_role_is_not_the_asker() {
         MessageLabels::default(),
     )
     .unwrap_err();
-    assert!(refused.message().contains("ask_not_yours:"), "{refused:?}");
+    assert!(refused.message().contains("ask_not_yours:"));
     let answer = answer_on(&bus, "claude:holder", "t");
     assert_eq!(answer.messages[0].to_agent.as_deref(), Some("old-asker"));
 

@@ -4496,12 +4496,13 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
             crate::agent_mailbox::PENDING_TTL.as_secs() / 60,
         );
         let thread = Some(notice.thread_key.as_str()).filter(|t| !t.trim().is_empty());
+        let notice_id = expiry_notice_msg_id(&notice.msg_id, &notice.session);
         match agent_bus::post_delivery_notice(
             repo_path,
             &notice.from_peer,
             thread,
             &body,
-            &expiry_notice_msg_id(&notice.msg_id, &notice.session),
+            &notice_id,
         ) {
             Ok(_) => {
                 // Left on the sender's mailbox too, so its next boundary shows it. It is dated at
@@ -4510,7 +4511,6 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                 let kept = notice_recipient_session(repo_path, &notice.from_peer)
                     .map(|session| {
                         let limit = notice.max_hops.max(1);
-                        let notice_id = expiry_notice_msg_id(&notice.msg_id, &notice.session);
                         mb.deposit_with_provenance(
                             &session,
                             &notice_id,
@@ -4546,15 +4546,13 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
             Err(error) => {
                 // Another row has the id, and always will: kept, the record would be tried on
                 // every call and take a slot from the ones that can be posted.
-                if error.message().contains(agent_bus::ANOTHER_PAYLOAD) {
+                let why = if error.message().contains(agent_bus::ANOTHER_PAYLOAD) {
                     mb.settle_expired_peer_notice(&notice);
-                }
-                log::debug!(
-                    target: "mailbox",
-                    "could not post the expiry notice for {}: {}",
-                    notice.msg_id,
-                    error.into_message()
-                );
+                    "another message has its id"
+                } else {
+                    "the bus did not take it, and it is tried again"
+                };
+                log::debug!(target: "mailbox", "could not post the expiry notice {notice_id}: {why}");
             }
         }
     }
@@ -5200,6 +5198,7 @@ pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value
 mod unit_tests {
     use super::*;
     use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+    use crate::test_support::refusal_code;
 
     fn live_peer(
         peer_id: &str,
@@ -6139,7 +6138,7 @@ mod unit_tests {
         let mut heir = json!({ "peer_id": "claude:victim", "pid": intruder.pid(),
             "provider_session_id": "55555555-5555-4555-8555-555555555503" });
         let err = register(heir.clone()).expect_err("that process is a running peer's");
-        assert!(err.contains("leave pid out"), "{err}");
+        assert!(err.contains("leave pid out"));
         let next = StandInProcess::spawn();
         heir["pid"] = json!(next.pid());
         register(heir).expect("a dead peer may be replaced");
@@ -6184,7 +6183,7 @@ mod unit_tests {
             canonical.to_string_lossy().into_owned(),
         ] {
             hold(&written);
-            register(same_ids.clone()).unwrap_or_else(|err| panic!("{written}: {err}"));
+            register(same_ids.clone()).unwrap_or_else(|_| panic!("the same ids from {written}"));
             // Recorded as `git worktree list` gives it, for whoever reads it next.
             assert_eq!(
                 stored()[0].worktree_path,
@@ -6201,7 +6200,7 @@ mod unit_tests {
             hold(&other);
             let before = stored();
             let err = register(same_ids.clone()).expect_err("another folder is a change");
-            assert!(err.contains("peer_takeover_refused"), "{other}: {err}");
+            assert!(err.contains("peer_takeover_refused"), "{other}");
             assert_eq!(stored(), before, "{other}");
         }
     }
@@ -6265,8 +6264,11 @@ mod unit_tests {
             }
             let _ancestor = TestAncestor::bind(stranger.pid());
             let err = update("boss").expect_err("someone else's record");
-            assert!(err.contains("peer_takeover_refused"), "{err}");
-            assert!(err.contains("registering first"), "says how: {err}");
+            assert!(err.contains("peer_takeover_refused"));
+            assert!(
+                err.contains("registering first"),
+                "the refusal must say how to get in"
+            );
             assert_eq!(stored(&peer).role.as_deref(), Some("reviewer"));
             processes.push(process);
         }
@@ -6279,7 +6281,7 @@ mod unit_tests {
                 let peer = format!("codex:thread-{n}");
                 register(json!({ "provider": "codex", "peer_id": peer,
                     "provider_session_id": sid(n), "role": format!("{round}-{n}") }))
-                .unwrap_or_else(|e| panic!("{round} {n}: {e}"));
+                .unwrap_or_else(|_| panic!("{round} {n}"));
                 assert_eq!(stored(&peer).role, Some(format!("{round}-{n}")));
             }
         }
@@ -6328,12 +6330,12 @@ mod unit_tests {
                 "waylode_agent_register",
                 json!({ "provider": "claude", "peer_id": peer, "role": "builder" }),
             )
-            .unwrap_or_else(|e| panic!("{peer} by its name alone: {e}"));
+            .unwrap_or_else(|_| panic!("{peer} by its name alone"));
             let read = call(
                 "waylode_agent_inbox",
                 json!({ "for_peer": peer, "provider_session_id": sid(n), "ack": true }),
             )
-            .unwrap_or_else(|e| panic!("{peer} reads its inbox: {e}"));
+            .unwrap_or_else(|_| panic!("{peer} reads its inbox"));
             assert!(read["ack_error"].is_null(), "{peer}: {read}");
         }
 
@@ -6342,14 +6344,14 @@ mod unit_tests {
         let ancestor = TestAncestor::bind(stranger.pid());
         for (peer, n) in [("claude:one", 4), ("claude:two", 3), ("claude:other", 2)] {
             let err = register(peer, n).expect_err("it is running");
-            assert!(err.contains("peer_takeover_refused"), "{peer}: {err}");
+            assert!(err.contains("peer_takeover_refused"), "{peer}");
         }
         drop(ancestor);
 
         let _ancestor = TestAncestor::bind(process.pid());
         for peer in ["claude:two", "claude:one"] {
             let gone = call("waylode_agent_deregister", json!({ "peer_id": peer }))
-                .unwrap_or_else(|e| panic!("{peer} signs off: {e}"));
+                .unwrap_or_else(|_| panic!("{peer} signs off"));
             assert_eq!(gone["removed_peer_ids"], json!([peer]), "{gone}");
         }
     }
@@ -6482,7 +6484,7 @@ mod unit_tests {
                 ),
             ] {
                 let got = call(&parent, tool, args);
-                assert!(got.is_err(), "{case}: a sibling's {tool}: {got:?}");
+                assert!(got.is_err(), "{case}: a sibling's {tool}");
             }
             let kickoff = call(
                 &lead,
@@ -6491,7 +6493,7 @@ mod unit_tests {
                     "task_id": "next", "branch": "feat/next", "isolate_worktree": false,
                     "claimed_files": ["src/b.rs"] }),
             )
-            .unwrap_or_else(|e| panic!("{case}: the worker is gone: {e}"));
+            .unwrap_or_else(|_| panic!("{case}: the worker is gone"));
             assert_eq!(kickoff["ok"], true, "{case}: {kickoff}");
         }
     }
@@ -6537,21 +6539,21 @@ mod unit_tests {
             )
             .unwrap();
             let err = kickoff().expect_err("it is running");
-            assert!(err.contains("send it a message or a handoff"), "{err}");
+            assert!(err.contains("send it a message or a handoff"));
 
             // Between the two hooks, no peer has the process.
             hook_records(&repo_str, worker.pid(), &sid(1), "exited", Some("clear"));
             let err = kickoff().expect_err("its process goes on");
-            assert!(err.contains("claims_held"), "{err}");
-            assert!(err.contains("under no peer that can be named"), "{err}");
+            assert!(err.contains("claims_held"));
+            assert!(err.contains("under no peer that can be named"));
 
             hook_records(&repo_str, worker.pid(), &sid(2), "idle", None);
             let err = kickoff().expect_err("its process goes on");
-            assert!(err.contains("claims_held"), "{err}");
-            assert!(err.contains(&format!("goes on as '{now}'")), "{err}");
-            assert!(err.contains(&format!("ask '{now}' to register")), "{err}");
-            assert!(err.contains("waylode_agent_deregister"), "{err}");
-            assert!(!err.contains("send it a message"), "{err}");
+            assert!(err.contains("claims_held"));
+            assert!(err.contains(&format!("goes on as '{now}'")));
+            assert!(err.contains(&format!("ask '{now}' to register")));
+            assert!(err.contains("waylode_agent_deregister"));
+            assert!(!err.contains("send it a message"));
 
             let send = |to: &str| {
                 let args = json!({ "from_peer": "claude:lead", "to_peer": to, "body": "next?" });
@@ -6575,7 +6577,7 @@ mod unit_tests {
             } else {
                 register(&worker, 2).expect("its own name");
                 let err = kickoff().expect_err("it is running");
-                assert!(err.contains("send it a message or a handoff"), "{err}");
+                assert!(err.contains("send it a message or a handoff"));
                 assert_eq!(send("claude:worker")["liveness"], "live");
             }
         }
@@ -6617,7 +6619,7 @@ mod unit_tests {
         };
         let held = |branch: &str| {
             let err = kickoff(branch).expect_err("the worker is running");
-            assert!(err.contains("claims_held"), "{err}");
+            assert!(err.contains("claims_held"), "{branch}");
             assert_eq!(lane().branch, "feat/one");
         };
         let read_inbox = |process: &StandInProcess| {
@@ -6707,7 +6709,7 @@ mod unit_tests {
                 json!({ "provider": "claude", "peer_id": peer, "provider_session_id": sid(n),
                     "claimed_files": [file] }),
             )
-            .unwrap_or_else(|e| panic!("{peer}: {e}"))
+            .unwrap_or_else(|e| panic!("{peer}: {}", refusal_code(&e)))
         };
         let by_name = || {
             let args = json!({ "provider": "claude", "peer_id": "claude:worker" });
@@ -6740,8 +6742,8 @@ mod unit_tests {
 
         let err = kickoff("claude:worker").expect_err("its process goes on");
         let advice = "ask 'claude:two' to register with peer_id \"claude:worker\" again";
-        assert!(err.contains(advice), "{err}");
-        assert!(!err.contains("provider_session_id"), "{err}");
+        assert!(err.contains(advice));
+        assert!(!err.contains("provider_session_id"));
 
         let now = by_name();
         assert_eq!(now["provider_session_id"], json!(sid(2)), "{now}");
@@ -6758,8 +6760,8 @@ mod unit_tests {
             for name in names {
                 let case = format!("{name}, cleared: {cleared}");
                 let err = kickoff(name).expect_err(&case);
-                assert!(err.contains("claims_held"), "{case}: {err}");
-                assert_eq!(err.contains("send it a message"), !cleared, "{case}: {err}");
+                assert!(err.contains("claims_held"), "{case}");
+                assert_eq!(err.contains("send it a message"), !cleared, "{case}");
                 send(&worker, name, "claude:lead", "hello").expect(&case);
                 send(&lead, name, "all", "hello").expect_err(&case);
                 release(&lead, name).expect_err(&case);
@@ -6801,7 +6803,7 @@ mod unit_tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             super::super::handle_tool_call("waylode_agent_register", &args)
-                .unwrap_or_else(|e| panic!("{extra}: {e}"))["peer"]
+                .unwrap_or_else(|e| panic!("the register call: {}", refusal_code(&e)))["peer"]
                 .clone()
         };
         let session = |n: u8| json!({ "provider_session_id": sid(n) });
@@ -6836,7 +6838,7 @@ mod unit_tests {
             let _ancestor = TestAncestor::bind(lead.pid());
             refuse_replacing_claims(&repo_str, "claude:worker").expect_err("its process goes on")
         };
-        assert!(err.contains("current provider_session_id"), "{err}");
+        assert!(err.contains("current provider_session_id"));
         let peer = register(&worker, session(2));
         assert_eq!(peer["turn_state"], "running", "{peer}");
         let lanes = agent_bus::list_lanes(&repo_str).unwrap();
@@ -6898,7 +6900,7 @@ mod unit_tests {
             sent.expect("its own name");
             let err = kickoff.expect_err("the worker is running");
             let now = format!("claude:{}", sid(2));
-            assert!(err.contains(&format!("ask '{now}' to register")), "{err}");
+            assert!(err.contains(&format!("ask '{now}' to register")));
             let peer = register(json!({ "peer_id": "claude:worker" })).unwrap()["peer"].clone();
             assert_eq!(peer["provider_session_id"], json!(sid(2)), "{peer}");
             let lanes = agent_bus::list_lanes(&repo_str).unwrap();
@@ -6914,7 +6916,7 @@ mod unit_tests {
                 "task_id": "t-1", "isolate_worktree": false, "claimed_files": ["src/b.rs"] });
             let err = call(false, "waylode_kickoff_agent", kickoff)
                 .expect_err("the agent is running and holds claims");
-            assert!(err.contains("claims_held"), "{err}");
+            assert!(err.contains("claims_held"));
             let lanes = agent_bus::list_lanes(repo_str).unwrap();
             assert_eq!(lanes[0].claimed_files, ["src/a.rs"], "{lanes:?}");
         });
@@ -6928,7 +6930,7 @@ mod unit_tests {
                 call(first, "waylode_worktree_release", role)
             };
             let err = release(false).expect_err("the claims are not its own");
-            assert!(err.contains("role_claims_refused"), "{err}");
+            assert!(err.contains("role_claims_refused"));
             let done = release(true).expect("its own claims");
             assert_eq!(done["released"], true, "{done}");
             assert_eq!(agent_bus::list_lanes(repo_str).unwrap().len(), 1);
@@ -6948,7 +6950,8 @@ mod unit_tests {
         let call = |tool: &str, args: Value| {
             let mut args = args;
             args["repo_path"] = json!(repo_str);
-            super::super::handle_tool_call(tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}"))
+            super::super::handle_tool_call(tool, &args)
+                .unwrap_or_else(|e| panic!("{tool}: {}", refusal_code(&e)))
         };
         call(
             "waylode_agent_register",
@@ -7020,7 +7023,7 @@ mod unit_tests {
         let refused = |scan, n, extra, why: &str| {
             let before = agent_bus::list_stored_peers(&repo_str).unwrap();
             let err = register(scan, n, extra).expect_err(why);
-            assert!(err.contains(why), "{err}");
+            assert!(err.contains(why), "the refusal must say {why}");
             assert_eq!(agent_bus::list_stored_peers(&repo_str).unwrap(), before);
         };
         // With no record yet, under any provider's name.
@@ -7071,14 +7074,14 @@ mod unit_tests {
             json!({ "pid": theirs.pid() }),
         ] {
             let err = register(args.clone()).expect_err("the process of a running peer");
-            assert!(err.contains("peer_takeover_refused"), "{args}: {err}");
-            assert!(err.contains("leave pid out"), "{args}: {err}");
+            assert!(err.contains("peer_takeover_refused"), "{args}");
+            assert!(err.contains("leave pid out"), "{args}");
         }
         assert!(agent_bus::list_stored_peers(&repo_str).unwrap().is_empty());
         register(json!({ "peer_id": "claude:mine", "pid": me.pid() })).expect("its own process");
         let err = register(json!({ "peer_id": "claude:mine", "provider_session_id": sid }))
             .expect_err("a running agent's session");
-        assert!(err.contains("peer_takeover_refused"), "{err}");
+        assert!(err.contains("peer_takeover_refused"));
     }
 
     /// A process of the other hosts holds several sessions, each an agent of its own. One of
@@ -7100,7 +7103,7 @@ mod unit_tests {
             register(host, n).expect(host);
             register(host, n + 1).expect(host);
             let err = register("claude", n + 2).expect_err(host);
-            assert!(err.contains("peer_takeover_refused"), "{host}: {err}");
+            assert!(err.contains("peer_takeover_refused"), "{host}");
             let there = agent_bus::list_reconciled_peers(&repo_str).unwrap();
             for n in [n, n + 1] {
                 let peer = there
@@ -7775,7 +7778,7 @@ mod unit_tests {
             },
         ] {
             let err = refuse_peer_takeover(&caller, &reconciled, &change, false).unwrap_err();
-            assert!(err.contains("peer_takeover_refused"), "{err}");
+            assert!(err.contains("peer_takeover_refused"));
         }
     }
 

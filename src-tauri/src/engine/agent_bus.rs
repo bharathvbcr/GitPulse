@@ -5650,10 +5650,15 @@ impl NameGuard<'_> {
         match self.policy {
             NamePolicy::Refuse => Err(refusal),
             NamePolicy::Drop => {
+                // The refusal's text holds the name and who has it, and either may spell a session.
+                let (field, why) = match &refusal {
+                    PeerWriteError::NameTaken { field, .. } => (*field, "is another peer's"),
+                    PeerWriteError::NameRefused { field, why, .. } => (*field, *why),
+                    _ => ("name", "was refused"),
+                };
                 log::warn!(
                     target: "agent_bus",
-                    "recorded a peer without a name it asked for: {}",
-                    refusal.into_command_error().message()
+                    "recorded a peer without the {field} it asked for, which {why}"
                 );
                 Ok(None)
             }

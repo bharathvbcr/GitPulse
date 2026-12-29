@@ -9,7 +9,7 @@ use crate::engine::agent_bus::{
     ack_messages, get_message_by_id, list_inbox_threads, post_labelled_message, post_peer_message,
     require_agent_sender, upsert_peer_checked, NamePolicy, PeerRichUpsert, PeerUpsert,
 };
-use crate::test_support::{commit_at, git_in, git_repo, git_stdout, trust_repo};
+use crate::test_support::{commit_at, git_in, git_repo, git_stdout, refusal_code, trust_repo};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -70,7 +70,10 @@ impl Host {
             },
             None,
         )
-        .unwrap_or_else(|e| panic!("{}", e.into_command_error().into_message()));
+        .unwrap_or_else(|e| {
+            let refused = e.into_command_error().into_message();
+            panic!("{callsign} registers: {}", refusal_code(&refused))
+        });
         (peer.peer_id, session)
     }
 

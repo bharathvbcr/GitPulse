@@ -178,7 +178,7 @@ fn a_brief_fits_beside_its_message_and_says_when_it_was_cut() {
     assert!(small.stored_len() + body.len() <= limit);
 
     let refused = ChangeBrief::read(&root, None, &"x".repeat(limit)).unwrap_err();
-    assert!(refused.starts_with("change_brief_too_large:"), "{refused}");
+    assert!(refused.starts_with("change_brief_too_large:"));
 }
 
 #[test]

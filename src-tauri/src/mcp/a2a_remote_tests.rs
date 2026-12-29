@@ -211,7 +211,7 @@ fn agents_of_another_host_are_listed_apart_and_a_stale_one_is_still_written_to()
                 json!({ "from_peer": desk.peer, "to_peer": to, "body": "x" }),
             )
             .expect_err(to);
-        assert!(refused.contains(code), "{to}: {refused}");
+        assert!(refused.contains(code), "{to}: {code}");
     }
     // Broken state is said, not shown as nobody.
     std::fs::write(&file, "{ no").expect("break");
@@ -271,14 +271,14 @@ fn work_that_needs_this_machine_is_not_handed_to_another() {
             }),
         )
         .expect_err("a handoff");
-    assert!(refused.starts_with("other_host"), "{refused}");
+    assert!(refused.starts_with("other_host"));
     let refused = desk
         .call(
             "waylode_kickoff_agent",
             json!({ "from_agent": desk.peer, "to_agent": "bob@laptop", "task_id": "T-1" }),
         )
         .expect_err("a kickoff");
-    assert!(refused.starts_with("other_host"), "{refused}");
+    assert!(refused.starts_with("other_host"));
     let bus = agent_bus::read_thread_messages(&desk.repo, None, None, 0).expect("bus");
     assert!(bus.messages.is_empty(), "{:?}", bus.messages);
 }

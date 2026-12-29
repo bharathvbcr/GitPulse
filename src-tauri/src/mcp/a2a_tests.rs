@@ -4219,8 +4219,8 @@ fn a_registration_that_takes_another_agents_name_is_told_who_has_it() {
                  "role": "claude:eeeeeeee-0003-4eee-8eee-eeeeeeeeeee1" }),
     )
     .expect_err("another agent's id is no role");
-    assert!(refused.contains("name_taken:"), "{refused}");
-    assert!(refused.contains("claude:eeeeeeee-0003"), "{refused}");
+    assert!(refused.contains("name_taken:"));
+    assert!(refused.contains("claude:eeeeeeee-0003"));
 }
 
 #[test]
