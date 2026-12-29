@@ -11,16 +11,7 @@ use super::super::{handle_tool_call, resources};
 use super::*;
 use crate::insights::live_sessions::KindObservation;
 use crate::insights::LiveSession;
-use crate::procguard::LockedSpawn;
-
-fn git(repo: &str, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .args(["-C", repo])
-        .args(args)
-        .output_locked()
-        .expect("git");
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
+use crate::test_support::{git_in, git_stdout};
 
 #[test]
 fn the_insights_document_says_who_is_at_work_and_what_waits_for_the_caller() {
@@ -41,7 +32,10 @@ fn the_insights_document_says_who_is_at_work_and_what_waits_for_the_caller() {
                "from_peer": lead.peer_id, "to_peer": helper.peer_id,
                "title": "Tidy", "acceptance": ["it is tidy"], "job_id": "gp-7"}),
     );
-    git(&repo, &["remote", "add", "origin", "/nowhere"]);
+    git_in(
+        std::path::Path::new(&repo),
+        &["remote", "add", "origin", "/nowhere"],
+    );
     let read = |who: &Agent| who.call("waylode_insights", json!({"repo_path": repo}));
 
     let document = read(&helper);
@@ -149,7 +143,8 @@ fn past_the_snapshots_deadline_both_sections_say_they_were_not_read() {
 fn a_repository_nobody_approved_is_answered_without_its_mail() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().to_str().unwrap();
-    git(repo, &["init", "-q", "-b", "main"]);
+    // Not `git_in`: that approves what it makes.
+    git_stdout(dir.path(), &["init", "-q", "-b", "main"]);
 
     let document = handle_tool_call("waylode_insights", &json!({"repo_path": repo})).unwrap();
 
