@@ -2159,28 +2159,71 @@ fn unattended_ssh_command(repo: &Path) -> Option<String> {
 
 /// `command` (OpenSSH when none is configured) with `BatchMode` on, when it is OpenSSH. Of an
 /// option given twice ssh keeps the first, so this one goes before the person's own. Only a
-/// wrapper gets it at the end: what may follow its name is not known.
+/// wrapper gets it at the end, where git adds its own options: what may follow its name is not
+/// known. A command whose program cannot be told is left as it is: the other settings of
+/// [`without_credential_dialogs`] still keep a window from opening.
 fn batch_mode_ssh(command: Option<&str>, variant: Option<&str>) -> Option<String> {
     let command = command.unwrap_or("ssh").trim_start();
-    // The program as written, its quotes included, and its name.
-    let written = match command.chars().next() {
-        Some(quote @ ('"' | '\'')) => command[1..]
-            .find(quote)
-            .map_or(command, |end| &command[..end + 2]),
-        _ => command.split_whitespace().next().unwrap_or_default(),
-    };
-    let program = written.trim_matches(['"', '\'']);
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let is_ssh = name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe");
+    let program = program_word(command);
+    let is_ssh = program.as_ref().is_some_and(|word| {
+        let path = command[word.clone()].trim_matches(['"', '\'']);
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe")
+    });
     // Git reads the variant from the program's name when it is not told it.
     let is_openssh = match variant.map(str::to_ascii_lowercase).as_deref() {
         Some("ssh") => true,
         None | Some("auto") => is_ssh,
         Some(_) => false,
     };
-    let at = if is_ssh { written.len() } else { command.len() };
+    let at = program
+        .filter(|_| is_ssh)
+        .map_or(command.len(), |word| word.end);
     let (before, after) = command.split_at(at);
     is_openssh.then(|| format!("{before} -o BatchMode=yes{after}"))
+}
+
+/// Where the program is in `command`, which git hands to a shell: the first word, its quotes
+/// included, after any `NAME=value` that only sets a variable for it. `None` when that takes a
+/// shell to tell: something before the end of that word is a substitution or an operator, or a
+/// quote is left open.
+fn program_word(command: &str) -> Option<std::ops::Range<usize>> {
+    let mut from = 0;
+    loop {
+        from += command[from..].find(|c: char| !c.is_whitespace())?;
+        let end = from + shell_word_len(&command[from..])?;
+        let is_assignment = command[from..end].split_once('=').is_some_and(|(name, _)| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if !is_assignment {
+            return Some(from..end);
+        }
+        from = end;
+    }
+}
+
+/// The length of the shell word `text` starts with, for [`program_word`].
+fn shell_word_len(text: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some('\''), _) => {}
+            (_, '`') => return None,
+            (_, '$') if matches!(chars.peek(), Some((_, '(' | '{'))) => return None,
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\n') => return None,
+            (None, _) if c.is_whitespace() => return Some(at),
+            (None, _) => {}
+        }
+    }
+    quote.is_none().then_some(text.len())
 }
 
 /// Detects transient git lock contention (a background agent or terminal
@@ -4562,6 +4605,50 @@ mod tests {
                 Some("ssh"),
                 Some("env LANG=C ssh -v -o BatchMode=yes"),
             ),
+            // Variables set for ssh come before it, and their values are not options.
+            (
+                Some("SSH_AUTH_SOCK=/run/agent.sock ssh -i ~/.ssh/work"),
+                None,
+                Some("SSH_AUTH_SOCK=/run/agent.sock ssh -o BatchMode=yes -i ~/.ssh/work"),
+            ),
+            (
+                Some("A='x y' B=\"$HOME/a b/c\" C=d\\ e /usr/bin/ssh -v"),
+                None,
+                Some("A='x y' B=\"$HOME/a b/c\" C=d\\ e /usr/bin/ssh -o BatchMode=yes -v"),
+            ),
+            (
+                Some("SSH_AUTH_SOCK=/a '/opt/open ssh/ssh' -v"),
+                Some("ssh"),
+                Some("SSH_AUTH_SOCK=/a '/opt/open ssh/ssh' -o BatchMode=yes -v"),
+            ),
+            (
+                Some("/opt/open\\ ssh/ssh"),
+                None,
+                Some("/opt/open\\ ssh/ssh -o BatchMode=yes"),
+            ),
+            (
+                Some("\"$HOME\"/bin/ssh -v"),
+                None,
+                Some("\"$HOME\"/bin/ssh -o BatchMode=yes -v"),
+            ),
+            // The variant is the person's word that it is OpenSSH, whatever starts it.
+            (
+                Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"),
+                Some("ssh"),
+                Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v -o BatchMode=yes"),
+            ),
+            // Which program runs takes a shell to tell.
+            (Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"), None, None),
+            (Some("A=`find ssh ` ssh"), None, None),
+            (Some("A=\"${B:-c d}\" ssh"), None, None),
+            (Some("cd /a; ssh -v"), None, None),
+            (Some("A=b; ssh -v"), None, None),
+            (Some("A='b ssh"), None, None),
+            (Some("A=b"), None, None),
+            (Some("exec ssh -v"), None, None),
+            (Some("env A=b ssh -v"), None, None),
+            (Some("A=/usr/bin/ssh plink -v"), None, None),
+            (Some("A=b ssh"), Some("plink"), None),
             // Not OpenSSH, or nobody can say: an option it does not know would break the fetch.
             (Some("my-wrapper"), None, None),
             (Some("plink.exe"), None, None),
