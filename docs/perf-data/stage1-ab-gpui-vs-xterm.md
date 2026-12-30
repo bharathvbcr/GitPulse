@@ -1,14 +1,16 @@
 # Stage 1 Live A/B Benchmark Report: GPUI vs xterm.js WebGL
 
-- **Stage 1 Verdict**: **FAIL**
-- **Environment**: `linux/x64` | Display surface: `linux-x11` | Live GPU verified: `true`
+- **Stage 1 Verdict**: **UNDECIDED (fail-closed)**
+- **Environment**: `linux/x64` | Display surface: `linux-xvfb-software` | Live GPU verified: `false`
+- **Renderer**: `vulkan:llvmpipe / opengl:llvmpipe (Xvfb DISPLAY=:99)` | Software renderer detected: `true`
 - **GPUI Build**: `crates/waylode-gpui-term` (`gpui = "=0.3.0"`, build profile: `release`)
 - **Terminal Host**: `waylode-ptyd` (`PROTOCOL = 6`)
 - **Methodology**: Interleaved ABBA runs (`N = 7` per arm) across `redraw, flood, idle`
 
 ## Stage 1 Gate Verdict
 
-- GPUI redraw frame p95 (48.43 ms) exceeds xterm-webgl (28.00 ms) by >5%
+- software-rendered or virtualized display (linux-xvfb-software, vulkan:llvmpipe / opengl:llvmpipe (Xvfb DISPLAY=:99)) cannot satisfy Stage 1 hardware-GPU gate
+- calibrated idle frame_period_ms mismatch between gpui (48.00 ms) and xterm-webgl (16.00 ms): slower/faster ratio 3.00x exceeds 1.25x cadence-parity limit
 
 ## Aggregated Spread Across Interleaved Runs
 

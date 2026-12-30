@@ -1,13 +1,15 @@
 {
   "schema_version": 1,
   "benchmark": "stage1-ab-gpui-vs-xterm-webgl",
-  "generated_at": "2026-12-21T05:16:41.726Z",
+  "generated_at": "2026-12-30T16:22:58.111Z",
   "platform": "linux",
   "arch": "x64",
   "build_profile": "release",
-  "display_surface": "linux-x11",
+  "display_surface": "linux-xvfb-software",
   "headless": false,
-  "live_display_verified": true,
+  "live_display_verified": false,
+  "renderer_backend": "vulkan:llvmpipe / opengl:llvmpipe (Xvfb DISPLAY=:99)",
+  "software_renderer_detected": true,
   "ptyd_protocol": 6,
   "gpui_version": "0.3.0",
   "runs_per_arm": 7,
@@ -199,13 +201,19 @@
     }
   },
   "verdict": {
-    "status": "fail",
-    "decided": true,
+    "status": "undecided",
+    "decided": false,
     "passed": false,
     "reasons": [
-      "GPUI redraw frame p95 (48.43 ms) exceeds xterm-webgl (28.00 ms) by >5%"
+      "software-rendered or virtualized display (linux-xvfb-software, vulkan:llvmpipe / opengl:llvmpipe (Xvfb DISPLAY=:99)) cannot satisfy Stage 1 hardware-GPU gate",
+      "calibrated idle frame_period_ms mismatch between gpui (48.00 ms) and xterm-webgl (16.00 ms): slower/faster ratio 3.00x exceeds 1.25x cadence-parity limit"
     ],
     "comparisons": {
+      "redraw_frame_period_ms": {
+        "gpui_median": 48,
+        "xterm_webgl_median": 16,
+        "ratio": 3
+      },
       "redraw_frame_p95_ms": {
         "gpui_median": 48.43,
         "xterm_webgl_median": 28,
