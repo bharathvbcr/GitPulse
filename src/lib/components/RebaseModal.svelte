@@ -30,9 +30,11 @@
 
   let {
     isOpen = false,
+    initialOnto = null,
     onClose,
   }: {
     isOpen?: boolean;
+    initialOnto?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -193,18 +195,18 @@
     if (isOpen && !wasOpen) {
       untrack(() => {
         clearOntoDebounce();
-        const initialOnto = defaultBranch || "main";
+        const resolvedOnto = initialOnto?.trim() || defaultBranch || "main";
         planRepoPath = $currentRepoPath;
         planGeneration = repoGeneration;
         errorMsg = null;
         rangeError = null;
         pendingOnto = null;
-        ontoBranch = initialOnto;
+        ontoBranch = resolvedOnto;
         loadedOnto = "";
         items = [];
         planDirty = false;
         updateRefs = false;
-        void loadRangeCommits(initialOnto);
+        void loadRangeCommits(resolvedOnto);
       });
     } else if (!isOpen && wasOpen) {
       untrack(() => {

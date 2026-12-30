@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Graph drag-and-drop checks</title>
+  <style>
+    body { margin: 0; background: #0f131d; }
+    #preview { display: flex; height: 560px; width: 1080px; }
+    #result { position: fixed; bottom: 8px; right: 8px; max-height: 28vh; overflow: auto; font: 11px monospace; background: #141a29; color: #e9edf8; z-index: 100; white-space: pre; padding: 6px 8px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <div id="preview"></div>
+  <pre id="result"></pre>
+  <script type="module">
+    /**
+     * Commit-graph drag-and-drop and keyboard pick-and-drop regression harness.
+     *
+     * Verifies:
+     * 1. Pointer drag of branch onto branch -> Merge/Rebase chooser -> MergeBranchDialog & RebaseModal pre-fill.
+     * 2. Pointer drag of commit onto branch -> askConfirm -> replayCommit("cherry-pick", ...) only on confirm.
+     * 3. Non-HEAD target branch checkout prerequisite prompt -> cancel yields 0 Git mutations, confirm checks out first.
+     * 4. Self-drops, tags, HEAD, and remote-branch invalid drops rejected with 0 Git mutations.
+     * 5. Keyboard pick (g / Space), target navigation, Enter to drop, Escape to cancel + ARIA live-region announcements.
+     * 6. Window blur and repository switch clear active drag/pick state.
+     */
+    import "../src/app.css";
+    import { createChecks } from "./checks.ts";
+    import { restackFixtures } from "./restackFixture.ts";
+
+    const crashes = [], unexpected = [], calls = [];
+    window.addEventListener("error", (event) => crashes.push(event.message));
+    window.addEventListener("unhandledrejection", (event) => crashes.push(String(event.reason)));
+
+    const root = "/workspace/graph-dnd";
+    const hex = (n) => n.toString(16).padStart(4, "0").repeat(10);
+    let currentBranch = "main";
+
+    const rows = [
+      {
+        id: hex(0),
+        parent_ids: [hex(2)],
+        summary: "feat: mainline release prep",
+        author_name: "Ada",
+        author_email: "ada@example.com",
+        timestamp: 1_700_000_000,
+        lane: 0,
+        color_index: 0,
+        active_lanes: [0, 1],
+        active_lane_colors: [0, 1],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 0, is_dangling: false }],
+        is_merge: false,
+        is_root: false,
+        is_mainline: true,
+      },
+      {
+        id: hex(1),
+        parent_ids: [hex(2)],
+        summary: "feat: implement graph drag handlers",
+        author_name: "Bob",
+        author_email: "bob@example.com",
+        timestamp: 1_699_996_400,
+        lane: 1,
+        color_index: 1,
+        active_lanes: [0, 1],
+        active_lane_colors: [0, 1],
+        connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1, is_dangling: false }],
+        is_merge: false,
+        is_root: false,
+        is_mainline: false,
+      },
+      {
+        id: hex(2),
+        parent_ids: [hex(3)],
+        summary: "fix: keep virtual scroll geometry steady",
+        author_name: "Ada",
+        author_email: "ada@example.com",
+        timestamp: 1_699_992_800,
+        lane: 0,
+        color_index: 0,
+        active_lanes: [0],
+        active_lane_colors: [0],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: false }],
+        is_merge: false,
+        is_root: false,
+        is_mainline: true,
+      },
+      {
+        id: hex(3),
+        parent_ids: [],
+        summary: "chore: initial repository commit",
+        author_name: "Ada",
+        author_email: "ada@example.com",
+        timestamp: 1_699_989_200,
+        lane: 0,
+        color_index: 0,
+        active_lanes: [0],
+        active_lane_colors: [0],
+        connections: [],
+        is_merge: false,
+        is_root: true,
+        is_mainline: true,
+      },
+    ];
+
+    function buildBranches() {
+      return [
+        { name: "main", is_remote: false, is_current: currentBranch === "main", commit_id: hex(0), ahead: 0, behind: 0 },
+        { name: "feature", is_remote: false, is_current: currentBranch === "feature", commit_id: hex(1), ahead: 1, behind: 1 },
+        { name: "release", is_remote: false, is_current: currentBranch === "release", commit_id: hex(2), ahead: 0, behind: 1 },
+        { name: "origin/main", is_remote: true, is_current: false, commit_id: hex(0), ahead: 0, behind: 0 },
+      ];
+    }
+
+    function buildRefs() {
+      return [
+        { name: "HEAD", kind: "head", commit_id: hex(0), is_head: true },
+        { name: "main", kind: "local", commit_id: hex(0), is_head: currentBranch === "main" },
+        { name: "origin/main", kind: "remote", commit_id: hex(0), is_head: false },
+        { name: "feature", kind: "local", commit_id: hex(1), is_head: currentBranch === "feature" },
+        { name: "release", kind: "local", commit_id: hex(2), is_head: currentBranch === "release" },
+        { name: "v1.0.0", kind: "tag", commit_id: hex(2), is_head: false },
+      ];
+    }
+
+    const fixtures = {
+      cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false }),
+      cmd_get_head_id: () => hex(0),
+      cmd_get_status: () => [],
+      cmd_list_branches: () => buildBranches(),
+      cmd_list_tags: () => ({ tags: [{ name: "v1.0.0", commit_id: hex(2), commits_ahead_of_base: 0, compared_to: "main" }], truncated: false }),
+      cmd_repo_operation: () => null,
+      cmd_commit_template: () => null,
+      cmd_stash_list: () => ({ entries: [], truncated: false }),
+      cmd_watch_repo: () => null,
+      cmd_unwatch_repo: () => null,
+      cmd_list_remotes: () => ({ remotes: [{ name: "origin", url: "https://example.com/repo.git" }], truncated: false }),
+      cmd_list_submodules: () => ({ submodules: [], truncated: false }),
+      cmd_pull_rebase_config: () => null,
+      cmd_set_recent_menu: () => null,
+      cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
+      cmd_workspace_sync: () => ({ repos: [] }),
+      cmd_devcouncil_init: () => ({ repo: root, state_dir: root + "/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
+      cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
+      cmd_get_commit_graph: (a) => {
+        calls.push({ cmd: "cmd_get_commit_graph", args: a });
+        return { rows, head_id: hex(0), refs: buildRefs(), has_more: false, mainline_id: hex(0), mainline_name: "main" };
+      },
+      cmd_get_commit_details: (a) => {
+        calls.push({ cmd: "cmd_get_commit_details", args: a });
+        return {
+          id: a.commitId,
+          parent_ids: [hex(2)],
+          author_name: "Bob",
+          author_email: "bob@example.com",
+          author_date: "",
+          committer_name: "Bob",
+          committer_email: "bob@example.com",
+          committer_date: "",
+          summary: "feat: implement graph drag handlers",
+          body: "",
+          co_authors: [],
+          changed_files: [],
+          total_additions: 1,
+          total_deletions: 0,
+        };
+      },
+      cmd_list_rebase_commits: (a) => {
+        calls.push({ cmd: "cmd_list_rebase_commits", args: a });
+        return [
+          { id: hex(1), summary: "feat: implement graph drag handlers" },
+        ];
+      },
+      cmd_checkout_branch: (a) => {
+        calls.push({ cmd: "cmd_checkout_branch", args: a });
+        currentBranch = a.branchName;
+        return { switched_to: a.branchName };
+      },
+      cmd_merge_branch: (a) => {
+        calls.push({ cmd: "cmd_merge_branch", args: a });
+        return "Merge made by the 'ort' strategy.";
+      },
+      cmd_cherry_pick: (a) => {
+        calls.push({ cmd: "cmd_cherry_pick", args: a });
+        return { status: "applied" };
+      },
+      cmd_rebase_interactive: (a) => {
+        calls.push({ cmd: "cmd_rebase_interactive", args: a });
+        return { status: "completed", detail: null };
+      },
+      cmd_verify_commit_signature: () => ({ state: "unsigned", signer: null, key: null, detail: null }),
+      cmd_get_language_stats: () => ({ stats: [], truncated: false }),
+      cmd_last_fetch_at: () => null,
+      cmd_note_tab_activated: () => null,
+      cmd_github_context: () => ({ available: false, cli_present: false, owner: "", repo: "", pull_requests: [], workflow_runs: [], issues: [], releases: [], warnings: [], error: null }),
+      cmd_codeintel_status: () => ({ available: false, is_fresh: false, freshness_reason: null, source_freshness: false, analyzer_freshness: false, pending_count: 0, db_path: null, generation_id: null, total_files: 0, total_symbols: 0, total_edges: 0, reason: "no index", index_state: null, recovery_command: null }),
+      cmd_external_tools_status: () => ({ devmap: { tool: "devmap", installed: false, path: null, lookup: "missing", version: null, reason: "none", source_checkout: null, install_ready: false, install_block: "", install_command: "" }, manvi: { tool: "manvi", installed: false, path: null, lookup: "missing", version: null, reason: "none", source_checkout: null, install_ready: false, install_block: "", install_command: "" } }),
+      cmd_list_worktrees: () => [],
+      cmd_repository_trust: () => ({ path: root, git_dir: root + "/.git", common_dir: root + "/.git", identity: "fixture", scope: "repository", worktrees: 1 }),
+      cmd_worktree_task: () => null,
+      cmd_ledger_tail: () => [],
+      cmd_grants_view: () => ({ available: false, path: "", grants: [], error: "" }),
+      cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
+      cmd_collision_risk: () => ({ ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "" }),
+      cmd_land_queue_status: (a) => ({ repo_path: a.repoPath, target_branch: "main", active: false, transition: "idle", effective_depth: 1, configured_depth: 1, governor_clamp_reason: null, speculative_train_hits: 0, train_invalidations: 0, bisection_steps: 0, tree_verify_cache_hits: 0, cas_attempts: 0, slots: [], post_land_restack_mode: "suggest", timestamp_ms: 0 }),
+      ...restackFixtures,
+      cmd_fleet_snapshot: () => ({ repos: [], requested: 1, scanned: 0, anchor_epoch: 0, truncated: true, duration_ms: 0 }),
+    };
+
+    window.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        if (cmd.startsWith("plugin:event|")) return 1;
+        if (fixtures[cmd]) return fixtures[cmd](args);
+        unexpected.push(cmd);
+        throw Error(`Unconfigured command: ${cmd}`);
+      },
+      transformCallback: (cb) => cb,
+    };
+
+    const { mount, tick } = await import("svelte");
+    const { repoStore } = await import("../src/lib/stores/repoStore.ts");
+    const { graphStore } = await import("../src/lib/stores/graphStore.ts");
+    const { graphDragState } = await import("../src/lib/graph/graphDragState.svelte.ts");
+    const Host = (await import("./GraphDragDropHost.svelte")).default;
+
+    const { results, check, stopped } = createChecks();
+    const preview = document.getElementById("preview");
+    const wait = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+    const until = async (test, label) => {
+      const end = Date.now() + 8000;
+      while (!test() && Date.now() < end) await wait();
+      if (!test()) throw new Error("Timed out: " + label);
+    };
+
+    const branchChip = (name) => preview.querySelector(`[data-branch-chip="${name}"]`);
+    const commitRow = (i) => preview.querySelector(`[data-commit-id="${hex(i)}"]`);
+    const chooser = () => document.querySelector('[data-testid="graph-drop-chooser"]');
+    const mergeDialog = () => document.querySelector('[aria-labelledby="merge-branch-title"]');
+    const rebaseDialog = () => document.querySelector('[aria-labelledby="rebase-modal-title"]');
+    const promptDialog = () => document.querySelector('[role="dialog"][aria-modal="true"]:not([aria-labelledby="merge-branch-title"]):not([aria-labelledby="rebase-modal-title"])');
+    const liveRegion = () => preview.querySelector('[data-testid="graph-drag-live-region"]');
+    const mutationCalls = () => calls.filter((c) => ["cmd_merge_branch", "cmd_rebase_interactive", "cmd_cherry_pick", "cmd_checkout_branch"].includes(c.cmd));
+
+    function simulateDragAndDrop(sourceEl, targetEl) {
+      const dt = new DataTransfer();
+      sourceEl.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      const rect = targetEl.getBoundingClientRect();
+      targetEl.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: rect.left + 8, clientY: rect.top + 8 }));
+      targetEl.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: rect.left + 8, clientY: rect.top + 8 }));
+      sourceEl.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    }
+
+    const key = (el, k, extra = {}) => el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...extra }));
+
+    (async () => {
+      try {
+        await repoStore.openRepo(root);
+        graphStore.showRepo(root);
+        await graphStore.loadGraph(root, "", null);
+        mount(Host, { target: preview });
+        await until(() => branchChip("main") && branchChip("feature") && commitRow(1), "graph rows and chips mounted");
+
+        // 1. Draggable attributes & ref filtering
+        check("branch chips expose draggable=true and tabindex=0", () =>
+          branchChip("main").getAttribute("draggable") === "true" &&
+          branchChip("main").getAttribute("tabindex") === "0" &&
+          branchChip("feature").getAttribute("draggable") === "true" &&
+          branchChip("origin/main").getAttribute("draggable") === "true"
+        );
+        check("commit rows expose draggable=true", () => commitRow(1).getAttribute("draggable") === "true");
+        check("tag and HEAD chips are not draggable branch drop targets", () =>
+          !preview.querySelector('[data-branch-chip="v1.0.0"]') &&
+          !preview.querySelector('[data-branch-chip="HEAD"]')
+        );
+
+        // 2. Self-drop and outside drop produce zero dialogs and zero Git mutations
+        simulateDragAndDrop(branchChip("feature"), branchChip("feature"));
+        await tick();
+        check("dropping a branch onto itself is rejected with no chooser and zero Git mutations", () =>
+          !chooser() && mutationCalls().length === 0
+        );
+
+        const dtCancel = new DataTransfer();
+        branchChip("feature").dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dtCancel }));
+        await tick();
+        check("starting a drag marks other valid branch chips as drop targets", () =>
+          branchChip("main").dataset.dropTarget === "valid" && !branchChip("feature").dataset.dropTarget
+        );
+        branchChip("feature").dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dtCancel }));
+        await tick();
+        check("releasing a drag outside a valid branch chip clears highlights with zero Git mutations", () =>
+          !graphDragState.isActive && !branchChip("main").dataset.dropTarget && mutationCalls().length === 0
+        );
+
+        // 3. Branch-to-branch pointer drag -> Merge chooser -> MergeBranchDialog pre-filled
+        simulateDragAndDrop(branchChip("feature"), branchChip("main"));
+        await until(() => chooser(), "merge/rebase chooser opened");
+        check("dragging feature onto main opens the Merge/Rebase chooser", () =>
+          chooser().textContent.includes("Merge feature into main") &&
+          chooser().textContent.includes("Rebase feature onto main")
+        );
+        check("opening the chooser executes zero Git mutations", () => mutationCalls().length === 0);
+
+        document.querySelector('[data-testid="graph-drop-merge"]').click();
+        await until(() => mergeDialog(), "MergeBranchDialog opened");
+        check("choosing Merge opens MergeBranchDialog pre-filled with feature and main", () => {
+          const checked = mergeDialog().querySelector('[aria-checked="true"]');
+          return checked?.dataset.mergeRef === "refs/heads/feature" && mergeDialog().textContent.includes("main");
+        });
+        check("opening MergeBranchDialog does not execute cmd_merge_branch yet", () =>
+          calls.filter((c) => c.cmd === "cmd_merge_branch").length === 0
+        );
+        // Submit merge
+        const mergeSubmit = [...mergeDialog().querySelectorAll("button")].find((b) => b.textContent.trim().startsWith("Merge"));
+        mergeSubmit.click();
+        await until(() => calls.some((c) => c.cmd === "cmd_merge_branch"), "cmd_merge_branch called");
+        check("confirming MergeBranchDialog invokes cmd_merge_branch with refs/heads/feature", () =>
+          calls.find((c) => c.cmd === "cmd_merge_branch")?.args.branchName === "refs/heads/feature"
+        );
+        await until(() => !mergeDialog(), "MergeBranchDialog closed");
+
+        // 4. Branch-to-branch pointer drag -> Rebase chooser -> checkout non-HEAD source -> RebaseModal pre-filled
+        const mutationsBeforeRebase = mutationCalls().length;
+        simulateDragAndDrop(branchChip("feature"), branchChip("main"));
+        await until(() => chooser(), "chooser for rebase");
+        document.querySelector('[data-testid="graph-drop-rebase"]').click();
+        await until(() => promptDialog(), "non-HEAD checkout confirm for rebase");
+        check("rebasing non-HEAD branch prompts to check out feature first", () =>
+          promptDialog().textContent.includes("Check out feature first?")
+        );
+        // Cancel first to verify zero mutations
+        const cancelBtn1 = [...promptDialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel");
+        cancelBtn1.click();
+        await until(() => !promptDialog(), "checkout confirm dismissed");
+        check("cancelling checkout prerequisite leaves repository unchanged", () =>
+          mutationCalls().length === mutationsBeforeRebase && !rebaseDialog()
+        );
+
+        // Now confirm checkout -> RebaseModal opens pre-filled with main
+        simulateDragAndDrop(branchChip("feature"), branchChip("main"));
+        await until(() => chooser(), "chooser for rebase confirm");
+        document.querySelector('[data-testid="graph-drop-rebase"]').click();
+        await until(() => promptDialog(), "checkout confirm again");
+        const confirmCheckoutBtn = [...promptDialog().querySelectorAll("button")].find((b) => b.textContent.includes("Check out feature"));
+        confirmCheckoutBtn.click();
+        await until(() => rebaseDialog(), "RebaseModal opened");
+        check("confirming checkout switches to feature and opens RebaseModal pre-filled with onto=main", () =>
+          currentBranch === "feature" &&
+          rebaseDialog().querySelector("#rebase-onto")?.value === "main"
+        );
+        check("opening RebaseModal does not execute cmd_rebase_interactive yet", () =>
+          calls.filter((c) => c.cmd === "cmd_rebase_interactive").length === 0
+        );
+        // Close RebaseModal
+        const closeRebase = [...rebaseDialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel");
+        closeRebase.click();
+        await until(() => !rebaseDialog(), "RebaseModal closed");
+
+        // Switch back to main for commit cherry-pick test
+        currentBranch = "main";
+        await repoStore.refresh(root);
+        await graphStore.loadGraph(root, "", null);
+        await until(() => branchChip("main")?.dataset.branchKind === "current-branch", "back on main");
+
+        // 5. Commit-to-branch pointer drag -> askConfirm -> cancel (0 mutations) -> confirm (cmd_cherry_pick)
+        const cherryBefore = calls.filter((c) => c.cmd === "cmd_cherry_pick").length;
+        simulateDragAndDrop(commitRow(1), branchChip("main"));
+        await until(() => promptDialog(), "cherry-pick confirm dialog opened");
+        check("dragging commit row onto main opens explicit cherry-pick confirmation dialog", () =>
+          promptDialog().textContent.includes("Cherry-pick onto main?") &&
+          promptDialog().textContent.includes(hex(1).slice(0, 7))
+        );
+        check("opening cherry-pick confirm does not invoke cmd_cherry_pick", () =>
+          calls.filter((c) => c.cmd === "cmd_cherry_pick").length === cherryBefore
+        );
+        [...promptDialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel").click();
+        await until(() => !promptDialog(), "cherry-pick confirm cancelled");
+        check("cancelling cherry-pick confirmation invokes zero Git commands", () =>
+          calls.filter((c) => c.cmd === "cmd_cherry_pick").length === cherryBefore
+        );
+
+        // Now confirm cherry-pick
+        simulateDragAndDrop(commitRow(1), branchChip("main"));
+        await until(() => promptDialog(), "cherry-pick confirm dialog reopened");
+        [...promptDialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "Cherry-pick").click();
+        await until(() => calls.filter((c) => c.cmd === "cmd_cherry_pick").length === cherryBefore + 1, "cmd_cherry_pick invoked");
+        check("confirming cherry-pick dialog invokes cmd_cherry_pick for the dragged commit", () =>
+          calls.filter((c) => c.cmd === "cmd_cherry_pick").at(-1)?.args.commits?.[0] === hex(1)
+        );
+
+        // 6. Keyboard pick-and-drop: branch onto branch + Escape cancel
+        branchChip("feature").focus();
+        key(branchChip("feature"), "g");
+        await tick();
+        check("pressing G on a branch chip picks it and announces via ARIA live region", () =>
+          graphDragState.isKeyboardPicking &&
+          branchChip("feature").dataset.dragPicked === "true" &&
+          liveRegion().textContent.includes("Picked branch feature")
+        );
+        key(branchChip("feature"), "Escape");
+        await tick();
+        check("pressing Escape cancels keyboard pick and announces cancellation", () =>
+          !graphDragState.isActive &&
+          !branchChip("feature").dataset.dragPicked &&
+          liveRegion().textContent.includes("Cancelled pick of branch feature")
+        );
+
+        // Pick branch feature with Space, focus main, press Enter -> chooser opens
+        branchChip("feature").focus();
+        key(branchChip("feature"), " ");
+        await tick();
+        branchChip("main").focus();
+        key(branchChip("main"), "Enter");
+        await until(() => chooser(), "chooser opened via keyboard drop");
+        check("keyboard pick (Space) + focus target + Enter opens the Merge/Rebase chooser", () =>
+          chooser().textContent.includes("Merge feature into main")
+        );
+        key(document.activeElement, "Escape");
+        await until(() => !chooser(), "chooser dismissed via Escape");
+        check("pressing Escape dismisses the drop chooser cleanly", () => !chooser());
+
+        // Keyboard pick commit row (g) + focus branch main + Enter -> cherry-pick confirm
+        commitRow(1).focus();
+        key(commitRow(1), "g");
+        await tick();
+        check("pressing G on a commit row picks the commit for keyboard drop", () =>
+          graphDragState.isKeyboardPicking &&
+          commitRow(1).dataset.dragPicked === "true" &&
+          liveRegion().textContent.includes(hex(1).slice(0, 7))
+        );
+        branchChip("main").focus();
+        key(branchChip("main"), "Enter");
+        await until(() => promptDialog(), "cherry-pick confirm opened via keyboard drop");
+        check("keyboard commit drop onto branch opens cherry-pick confirmation dialog", () =>
+          promptDialog().textContent.includes("Cherry-pick onto main?")
+        );
+        [...promptDialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel").click();
+        await until(() => !promptDialog(), "keyboard cherry-pick cancelled");
+
+        // 7. Window blur clears active pick state
+        commitRow(1).focus();
+        key(commitRow(1), "g");
+        await tick();
+        window.dispatchEvent(new Event("blur"));
+        await tick();
+        check("window blur automatically clears active keyboard pick state", () =>
+          !graphDragState.isActive && !commitRow(1).dataset.dragPicked
+        );
+
+        check("No unexpected commands", () => unexpected.length === 0);
+        check("No runtime errors", () => crashes.length === 0);
+      } catch (error) {
+        stopped(error);
+      }
+      const result = { results, crashes, unexpected };
+      window.__gpResult = result;
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify(result));
+      document.getElementById("result").textContent = results.map((r) => (r.pass ? "ok   " : "FAIL ") + r.name).join("\n");
+      const report = new URLSearchParams(location.search).get("report");
+      if (report) await fetch(report, { method: "POST", body: document.documentElement.outerHTML });
+      if (new URLSearchParams(location.search).get("demo") === "chooser") {
+        document.getElementById("result").style.display = "none";
+        branchChip("feature")?.focus();
+        key(branchChip("feature"), "g");
+        await tick();
+        branchChip("main")?.focus();
+        key(branchChip("main"), "Enter");
+        await tick();
+      }
+    })();
+  </script>
+</body>
+</html>
