@@ -3990,6 +3990,8 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                         task_id: String::new(),
                         detail: String::new(),
                         detail_code: String::new(),
+                        ticket_id: String::new(),
+                        key_id: String::new(),
                     },
                 };
             }
@@ -9057,6 +9059,8 @@ mod tests {
             task_id: String::new(),
             detail: String::new(),
             detail_code: String::new(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -19711,6 +19715,8 @@ mod unified_guard_parity_tests {
                 task_id: String::new(),
                 detail: String::new(),
                 detail_code: String::new(),
+                ticket_id: String::new(),
+                key_id: String::new(),
             },
         }
     }

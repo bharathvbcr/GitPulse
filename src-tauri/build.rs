@@ -174,6 +174,14 @@ fn emit_serve_contract_digest() {
         .unwrap_or_else(|error| panic!("cannot read {rel} to compute contract digest: {error}"));
     let digest = sha256_hex(&bytes);
     println!("cargo:rustc-env=WAYLODE_SERVE_CONTRACT_DIGEST={digest}");
+    // Whether that contract has the approval ticket, which Waylode sends only then.
+    let tickets = bytes
+        .windows(br#""approval_ticket":"#.len())
+        .any(|at| at == br#""approval_ticket":"#);
+    println!(
+        "cargo:rustc-env=WAYLODE_SERVE_TAKES_TICKETS={}",
+        u8::from(tickets)
+    );
 }
 
 /// Compact FIPS 180-4 SHA-256 returning 64 lowercase hex characters.
