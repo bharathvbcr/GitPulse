@@ -918,7 +918,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, trackActivity: false, ...WORKTREE_ONLY },
       );
       if (outcome.ok) {
-        const verb = kind === "stage" ? "Staged" : "Unstaged";
+        const verb =
+          kind === "stage"
+            ? "Staged"
+            : kind === "unstage"
+              ? "Unstaged"
+              : "Marked intent to add for";
         announcePolite(`${verb} ${files.length} ${files.length === 1 ? "file" : "files"}`);
       } else {
         await refresh(session.path, "status");
@@ -1002,6 +1007,34 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
       if (outcome.ok) announcePolite(`Unstaged ${filePath}`);
+      return outcome;
+    },
+    /** Registers an untracked file with `git add -N` so individual hunks can be staged. */
+    intentToAddFile: async (filePath: string) => {
+      const outcome = await runMutating(
+        "intent-to-add",
+        filePath,
+        (path) => invokeFn("cmd_intent_to_add", { repoPath: path, filePath }),
+        WORKTREE_ONLY,
+      );
+      if (outcome.ok) announcePolite(`Marked ${filePath} as intent to add`);
+      return outcome;
+    },
+    /** Sets or clears the Git index executable bit (`+x` / `-x`) for a tracked file. */
+    setExecutableMode: async (filePath: string, executable: boolean) => {
+      const outcome = await runMutating(
+        executable ? "chmod-plus-x" : "chmod-minus-x",
+        filePath,
+        (path) => invokeFn("cmd_set_executable_mode", { repoPath: path, filePath, executable }),
+        WORKTREE_ONLY,
+      );
+      if (outcome.ok) {
+        announcePolite(
+          executable
+            ? `Marked ${filePath} as executable`
+            : `Removed executable mode from ${filePath}`,
+        );
+      }
       return outcome;
     },
     stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {

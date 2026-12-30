@@ -42,6 +42,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_stage_file: "change_index_with builds and judges the same literal argv before executing; native batch regressions verify scope and denial before any write",
   cmd_unstage_file: "change_index_with shares the path-limited reset plan with the gate; native tests cover unborn branches and preservation of working files",
   cmd_change_index: "change_index_with judges every bounded chunk before the first write; native stress tests inspect exact argv and late gate denial",
+  cmd_intent_to_add: "change_index_with builds and judges the same git add -N literal argv before executing; native tests cover selective hunk staging after intent-to-add",
+  cmd_set_executable_mode: "set_executable_mode_with judges every bounded git update-index --chmod chunk before the first write; native tests cover +x/-x flips and gate denial",
   cmd_stash_save: "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
   cmd_checkout_branch: "GitWriter::checkout_branch_argv builds the line the gate judges; checkout_branch_judged re-derives it under the repository lock and refuses to run if it differs",
   cmd_create_branch: "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",
@@ -315,11 +317,19 @@ describe("the command gate judges the command that actually runs", () => {
   });
 
   it("single-file and batch index commands judge the executor's plan", () => {
-    for (const name of ["cmd_stage_file", "cmd_unstage_file", "cmd_change_index"]) {
+    for (const name of ["cmd_stage_file", "cmd_unstage_file", "cmd_change_index", "cmd_intent_to_add"]) {
       const body = fnBody(PRODUCTION_COMMANDS, name);
       expect(body).toContain("GitWriter::change_index_with");
       expect(body).toContain("guard_argv(&repo_path, argv)");
     }
+    const chmodBody = fnBody(PRODUCTION_COMMANDS, "cmd_set_executable_mode");
+    expect(chmodBody).toContain("GitWriter::set_executable_mode_with");
+    expect(chmodBody).toContain("guard_argv(&repo_path, argv)");
+    const chmodExecutor = fnBody(PRODUCTION_WRITER, "set_executable_mode_with")!;
+    expect(chmodExecutor).toContain("index_chunks(&prefix, &paths)");
+    expect(chmodExecutor).toContain("judge(&GateArgv::plain_line(&args))?");
+    expect(chmodExecutor).toContain("git_text(&repo, &args)");
+    expect(chmodExecutor.indexOf("judge(&GateArgv::plain_line(&args))?")).toBeLessThan(chmodExecutor.indexOf("git_text(&repo, &args)"));
     const executor = fnBody(PRODUCTION_WRITER, "change_index_with")!;
     // One git process applies the whole selection with its paths on stdin, so
     // what runs is not the judged argv verbatim; it is the same pathspec set.
