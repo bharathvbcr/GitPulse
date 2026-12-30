@@ -16,8 +16,11 @@ import {
   markOnboardingComplete,
   onboardingStore,
   openSetupWizard,
+  refreshSuiteStatus,
+  refreshToolConfig,
   refreshToolsStatus,
   resetEnsureToolsStatus,
+  resetWizardLoadState,
   retryWizardLoad,
   runInstall,
   runInstallStack,
@@ -61,7 +64,7 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
   beforeEach(() => {
     onboardingStore.config.set(null);
     onboardingStore.verifyByTool.set({ devmap: null, manvi: null });
-    onboardingStore.loadError.set(null);
+    resetWizardLoadState();
     onboardingStore.actionError.set(null);
     onboardingStore.verifying.set(false);
   });
@@ -82,6 +85,9 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "cmd_tool_ladder") return { tool: "devmap", selected: null, rungs: [], ok: true, requirements: [], estimate: "s" };
       if (cmd === "cmd_tool_preflight") return { tool: "devmap", ok: true, requirements: [], estimate: "s" };
+      if (cmd === "cmd_devcouncil_suite_status") {
+        return { suite: { components: [], presets: [], complete: false }, doctor: null, doctor_reason: null, warnings: [] };
+      }
       return {};
     });
     retryWizardLoad("devmap");
@@ -568,7 +574,7 @@ describe("onboardingStore", () => {
 describe("ensureToolsStatus", () => {
   beforeEach(() => {
     onboardingStore.status.set(null);
-    onboardingStore.loadError.set(null);
+    resetWizardLoadState();
     resetEnsureToolsStatus();
   });
 
@@ -1381,5 +1387,195 @@ describe("other tools Waylode can use", () => {
     await cancelRuntimeInstall();
     expect(get(onboardingStore.runtimeInstall)).toMatchObject({ failed: true });
     expect(get(onboardingStore.runtimeInstall).message).toContain("Couldn't cancel the install.");
+  });
+});
+
+describe("wizardLoadState per-domain lifecycle and stale-ticket rejection", () => {
+  function deferred<T = unknown>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.suite.set(null);
+    onboardingStore.config.set(null);
+    onboardingStore.ladder.set(null);
+    onboardingStore.preflight.set(null);
+    resetWizardLoadState();
+  });
+
+  it("tracks idle -> loading -> ready and error transitions for status, suite, config, and ladder", async () => {
+    expect(get(onboardingStore.wizardLoadState)).toEqual({
+      status: { phase: "idle", error: null },
+      suite: { phase: "idle", error: null },
+      config: { phase: "idle", error: null },
+      ladder: { phase: "idle", error: null },
+    });
+    expect(get(onboardingStore.loadError)).toBeNull();
+
+    // Status: loading -> ready -> error
+    const statusGate = deferred();
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_capability_refresh") return Promise.resolve(undefined) as never;
+      if (cmd === "cmd_external_tools_status") return statusGate.promise as never;
+      return Promise.resolve({}) as never;
+    });
+    const statusPending = refreshToolsStatus();
+    expect(get(onboardingStore.wizardLoadState).status).toEqual({ phase: "loading", error: null });
+    statusGate.resolve({ devmap: { tool: "devmap", installed: true }, manvi: { tool: "manvi", installed: false } });
+    await statusPending;
+    expect(get(onboardingStore.wizardLoadState).status).toEqual({ phase: "ready", error: null });
+
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("status ipc failed"));
+    await refreshToolsStatus();
+    expect(get(onboardingStore.wizardLoadState).status.phase).toBe("error");
+    expect(get(onboardingStore.wizardLoadState).status.error).toContain("status ipc failed");
+    expect(get(onboardingStore.loadError)).toContain("status ipc failed");
+
+    // Suite: loading -> error -> ready (never swallowed)
+    const suiteGate = deferred();
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_devcouncil_suite_status") return suiteGate.promise as never;
+      return Promise.resolve({}) as never;
+    });
+    const suitePending = refreshSuiteStatus();
+    expect(get(onboardingStore.wizardLoadState).suite).toEqual({ phase: "loading", error: null });
+    suiteGate.reject(new Error("suite probe failed"));
+    await suitePending;
+    expect(get(onboardingStore.wizardLoadState).suite.phase).toBe("error");
+    expect(get(onboardingStore.wizardLoadState).suite.error).toContain("suite probe failed");
+    expect(get(onboardingStore.loadError)).toContain("status ipc failed");
+    expect(get(onboardingStore.loadError)).toContain("suite probe failed");
+
+    vi.mocked(invoke).mockResolvedValueOnce({
+      suite: { components: [], presets: [], complete: false },
+      doctor: null,
+      doctor_reason: null,
+      warnings: [],
+    });
+    await refreshSuiteStatus();
+    expect(get(onboardingStore.wizardLoadState).suite).toEqual({ phase: "ready", error: null });
+    // Status error stays intact when suite recovers.
+    expect(get(onboardingStore.wizardLoadState).status.phase).toBe("error");
+
+    // Config: loading -> ready -> error
+    const configGate = deferred();
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_config_get") return configGate.promise as never;
+      return Promise.resolve({}) as never;
+    });
+    const configPending = refreshToolConfig();
+    expect(get(onboardingStore.wizardLoadState).config).toEqual({ phase: "loading", error: null });
+    configGate.resolve({
+      config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: false } },
+      path: "/tmp/tools.json",
+      stale: [],
+    });
+    await configPending;
+    expect(get(onboardingStore.wizardLoadState).config).toEqual({ phase: "ready", error: null });
+
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("config corrupt"));
+    await refreshToolConfig();
+    expect(get(onboardingStore.wizardLoadState).config.phase).toBe("error");
+    expect(get(onboardingStore.wizardLoadState).config.error).toContain("config corrupt");
+
+    // Ladder: loading -> ready -> error
+    const ladderGate = deferred();
+    const preflightGate = deferred();
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_ladder") return ladderGate.promise as never;
+      if (cmd === "cmd_tool_preflight") return preflightGate.promise as never;
+      return Promise.resolve({}) as never;
+    });
+    setWizardTool("devmap");
+    expect(get(onboardingStore.wizardLoadState).ladder).toEqual({ phase: "loading", error: null });
+    ladderGate.resolve({ tool: "devmap", selected: "prebuilt_release", rungs: [] });
+    await flush();
+    // Still loading until preflight finishes too.
+    expect(get(onboardingStore.wizardLoadState).ladder).toEqual({ phase: "loading", error: null });
+    preflightGate.resolve({ tool: "devmap", ok: true, requirements: [], estimate: "s" });
+    await flush();
+    expect(get(onboardingStore.wizardLoadState).ladder).toEqual({ phase: "ready", error: null });
+    // Sibling domain errors were not cleared by ladder load.
+    expect(get(onboardingStore.wizardLoadState).status.phase).toBe("error");
+    expect(get(onboardingStore.wizardLoadState).config.phase).toBe("error");
+  });
+
+  it("ignores superseded replies for status, suite, config, and ladder domains", async () => {
+    const firstStatus = deferred();
+    const secondStatus = deferred();
+    let statusCalls = 0;
+
+    const firstSuite = deferred();
+    const secondSuite = deferred();
+    let suiteCalls = 0;
+
+    const firstConfig = deferred();
+    const secondConfig = deferred();
+    let configCalls = 0;
+
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_capability_refresh") return Promise.resolve(undefined) as never;
+      if (cmd === "cmd_external_tools_status") {
+        statusCalls += 1;
+        return (statusCalls === 1 ? firstStatus.promise : secondStatus.promise) as never;
+      }
+      if (cmd === "cmd_devcouncil_suite_status") {
+        suiteCalls += 1;
+        return (suiteCalls === 1 ? firstSuite.promise : secondSuite.promise) as never;
+      }
+      if (cmd === "cmd_tool_config_get") {
+        configCalls += 1;
+        return (configCalls === 1 ? firstConfig.promise : secondConfig.promise) as never;
+      }
+      return Promise.resolve({}) as never;
+    });
+
+    const pStatus1 = refreshToolsStatus();
+    const pSuite1 = refreshSuiteStatus();
+    const pConfig1 = refreshToolConfig();
+    await flush();
+
+    const pStatus2 = refreshToolsStatus();
+    const pSuite2 = refreshSuiteStatus();
+    const pConfig2 = refreshToolConfig();
+    await flush();
+
+    // Newer tickets succeed first.
+    secondStatus.resolve({ devmap: { tool: "devmap", installed: true }, manvi: { tool: "manvi", installed: true } });
+    secondSuite.resolve({ suite: { components: [{ id: "devmap", installed: true }], presets: [], complete: true }, doctor: null, doctor_reason: null, warnings: [] });
+    secondConfig.resolve({
+      config: { version: 1, devmap: { source_root: "/fresh" }, manvi: {}, onboarding: { skipped_tools: [], dismissed: false } },
+      path: "/fresh/tools.json",
+      stale: [],
+    });
+    await Promise.all([pStatus2, pSuite2, pConfig2]);
+
+    // Stale tickets fail / return stale payloads afterwards and must be dropped.
+    firstStatus.reject(new Error("stale status error"));
+    firstSuite.reject(new Error("stale suite error"));
+    firstConfig.resolve({
+      config: { version: 1, devmap: { source_root: "/stale" }, manvi: {}, onboarding: { skipped_tools: [], dismissed: false } },
+      path: "/stale/tools.json",
+      stale: [],
+    });
+    await Promise.all([pStatus1, pSuite1, pConfig1]);
+
+    expect(get(onboardingStore.status)?.devmap.installed).toBe(true);
+    expect(get(onboardingStore.suite)?.suite.complete).toBe(true);
+    expect(get(onboardingStore.config)?.path).toBe("/fresh/tools.json");
+    expect(get(onboardingStore.wizardLoadState)).toEqual({
+      status: { phase: "ready", error: null },
+      suite: { phase: "ready", error: null },
+      config: { phase: "ready", error: null },
+      ladder: { phase: "idle", error: null },
+    });
+    expect(get(onboardingStore.loadError)).toBeNull();
   });
 });

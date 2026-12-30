@@ -33,6 +33,7 @@
     setWizardPreset,
     setWizardStep,
     setWizardTool,
+    type WizardLoadDomain,
     type WizardStep,
   } from "../../tools/onboardingStore";
   import {
@@ -76,8 +77,18 @@
   const verifyByTool = onboardingStore.verifyByTool;
   const verify = onboardingStore.verify;
   const verifying = onboardingStore.verifying;
-  const loadError = onboardingStore.loadError;
+  const wizardLoadState = onboardingStore.wizardLoadState;
   const actionError = onboardingStore.actionError;
+
+  const STEP_REQUIRED_DOMAINS: Record<WizardStep, readonly WizardLoadDomain[]> = {
+    explain: ["status", "suite"],
+    source: ["status"],
+    preflight: ["ladder"],
+    install: ["status", "suite", "ladder"],
+    verify: [],
+    connect: [],
+    done: ["status", "config"],
+  };
 
   const steps: { id: WizardStep; label: string }[] = [
     { id: "explain", label: t("setup.step.explain") },
@@ -97,41 +108,62 @@
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
+  const statusReady = $derived($wizardLoadState.status.phase === "ready" && $status !== null);
+  const statusLoading = $derived($wizardLoadState.status.phase === "loading");
+  const suiteReady = $derived($wizardLoadState.suite.phase === "ready" && $suite !== null);
+  const ladderLoading = $derived($wizardLoadState.ladder.phase === "loading");
+  const ladderReady = $derived($wizardLoadState.ladder.phase === "ready" && $ladder !== null);
+  const preflightReady = $derived($wizardLoadState.ladder.phase === "ready" && $preflight !== null);
+  const stepReadError = $derived.by(() => {
+    const required = STEP_REQUIRED_DOMAINS[$wizard.step];
+    const errors = required
+      .map((domain) => ($wizardLoadState[domain].phase === "error" ? $wizardLoadState[domain].error : null))
+      .filter((msg): msg is string => Boolean(msg));
+    if (errors.length === 0) return null;
+    return Array.from(new Set(errors)).join(" ");
+  });
+
   const toolStatus = $derived(
-    $status ? ($wizard.tool === "devmap" ? $status.devmap : $status.manvi) : null,
+    statusReady && $status ? ($wizard.tool === "devmap" ? $status.devmap : $status.manvi) : null,
   );
   const readyCount = $derived(
-    ($status?.devmap?.installed ? 1 : 0) + ($status?.manvi?.installed ? 1 : 0),
+    statusReady && $status
+      ? ($status.devmap.installed ? 1 : 0) + ($status.manvi.installed ? 1 : 0)
+      : 0,
   );
-  const coreDevcouncilReady = $derived(Boolean($status?.devmap?.installed));
-  const manviReady = $derived(Boolean($status?.manvi?.installed));
-  const coreStackReady = $derived(coreDevcouncilReady && manviReady);
+  const coreDevcouncilReady = $derived(statusReady && Boolean($status?.devmap?.installed));
+  const manviReady = $derived(statusReady && Boolean($status?.manvi?.installed));
+  const coreStackReady = $derived(statusReady && coreDevcouncilReady && manviReady);
   const analysisComponents = $derived(
-    $suite?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
+    suiteReady && $suite
+      ? $suite.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id))
+      : [],
   );
   const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
   const analysisComplete = $derived(
-    $suite ? analysisComponents.length === 4 && analysisReadyCount === 4 : coreDevcouncilReady,
+    suiteReady && analysisComponents.length === 4 && analysisReadyCount === 4,
   );
-  const analysisInstallReady = $derived(Boolean($status?.devmap?.analysis_install_ready));
-  const analysisInstallBlock = $derived($status?.devmap?.analysis_install_block ?? null);
+  const analysisInstallReady = $derived(statusReady && Boolean($status?.devmap?.analysis_install_ready));
+  const analysisInstallBlock = $derived(statusReady ? ($status?.devmap?.analysis_install_block ?? null) : null);
   const quickInstallPreset = $derived<DevcouncilInAppPreset>(
     analysisInstallReady ? "analysis" : "devmap",
   );
   const quickInstallReady = $derived(
-    analysisInstallReady ? coreStackReady && analysisComplete : coreStackReady,
+    statusReady && (analysisInstallReady ? coreStackReady && analysisComplete : coreStackReady),
   );
-  const bestRung = $derived(bestInstallRung($ladder));
+  const bestRung = $derived(ladderReady ? bestInstallRung($ladder) : null);
   const selectedPresetBlocked = $derived(
     $wizard.tool === "devmap" && $wizard.preset === "analysis" && !analysisInstallReady,
   );
   const anyMissingInstallReady = $derived(
-    (!coreDevcouncilReady && ($status?.devmap?.install_ready ?? true)) ||
-      (analysisInstallReady && !analysisComplete) ||
-      (!manviReady && ($status?.manvi?.install_ready ?? true)),
+    statusReady &&
+      Boolean($status) &&
+      ((!coreDevcouncilReady && $status!.devmap.install_ready) ||
+        (analysisInstallReady && suiteReady && !analysisComplete) ||
+        (!manviReady && $status!.manvi.install_ready)),
   );
   const missingBlockedTools = $derived.by(() => {
-    if (!$status) return [];
+    if (!statusReady || !$status) return [];
     const blocked = [];
     if (!coreDevcouncilReady && !$status.devmap.install_ready) blocked.push($status.devmap);
     if (!manviReady && !$status.manvi.install_ready) blocked.push($status.manvi);
@@ -151,7 +183,7 @@
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
   const otherStatus = $derived(
-    $status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null,
+    statusReady && $status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null,
   );
 
   const installSpec = $derived(
@@ -259,7 +291,7 @@
   <div class="gp-notice" data-tone="danger" role="alert" data-testid="setup-read-error">
     <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1 space-y-1.5">
-      <p class="text-meta">Couldn't read the install options. {$loadError}</p>
+      <p class="text-meta">Couldn't read the install options. {stepReadError}</p>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => retryWizardLoad($wizard.tool)}>
         Try again
       </button>
@@ -290,7 +322,7 @@
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-sm font-semibold text-textPrimary">{t("setup.title")}</h2>
-            {#if $status}
+            {#if statusReady}
               <span class="gp-chip text-micro" data-tone={readyCount === 2 ? "ok" : "neutral"} data-kind="label">
                 {readyCount}/2 ready
               </span>
@@ -335,7 +367,7 @@
 
         <div class="flex flex-wrap items-center gap-2">
           {#each (["devmap", "manvi"] as ExternalTool[]) as t (t)}
-            {@const rowStatus = $status ? (t === "devmap" ? $status.devmap : $status.manvi) : null}
+            {@const rowStatus = statusReady && $status ? (t === "devmap" ? $status.devmap : $status.manvi) : null}
             <button
               type="button"
               class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool === t
@@ -365,6 +397,10 @@
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textMuted">
+        {#if stepReadError}
+          {@render readFailure()}
+        {/if}
+
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
@@ -399,20 +435,22 @@
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
-                {#if $status}
+                {#if statusReady}
                   <span class="gp-chip text-micro" data-tone={coreDevcouncilReady ? "ok" : "warn"} data-kind="label">
                     DevMap {coreDevcouncilReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
-                {#if $suite}
+                {#if suiteReady}
                   <span class="gp-chip text-micro" data-tone={analysisComplete ? "ok" : "neutral"} data-kind="label">
                     Analysis {analysisReadyCount}/4
                   </span>
                 {/if}
-                {#if $status}
+                {#if statusReady}
                   <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"} data-kind="label">
                     manvi {manviReady ? "Ready" : "Missing"}
                   </span>
+                {:else if statusLoading}
+                  <span class="text-micro text-textMuted">{t("setup.checking")}</span>
                 {/if}
               </div>
             </div>
@@ -448,7 +486,7 @@
                 <button
                   type="button"
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
-                  disabled={$stackInstall.active || $installing !== null || !anyMissingInstallReady}
+                  disabled={$stackInstall.active || $installing !== null || !statusReady || !anyMissingInstallReady}
                   onclick={() => void runInstallStack({ devcouncilPreset: quickInstallPreset })}
                 >
                   <Download size={12} />
@@ -460,7 +498,7 @@
                   Check prerequisites
                 </button>
               </div>
-              {#if $status && !anyMissingInstallReady}
+              {#if statusReady && !anyMissingInstallReady}
                 <p class="text-warn text-micro">
                   {#if missingCheckoutBlock && missingToolchainBlock}
                     Clone a local checkout in the Source step and install Rust/Cargo or Go in Check prerequisites, or copy a shell command in the Install step.
@@ -473,7 +511,7 @@
               {/if}
             {/if}
 
-            {#if !analysisComplete && !analysisInstallReady}
+            {#if statusReady && !analysisComplete && !analysisInstallReady}
               <p class="text-micro text-textMuted" data-testid="setup-analysis-prereq-note">
                 Optional analysis suite: <span class="font-mono">dcstore</span> enables Manvi workbench runs and requires Cargo plus a local checkout until prebuilt analysis bundles ship.{#if analysisInstallBlock} ({analysisInstallBlock}){/if}
               </p>
@@ -512,7 +550,7 @@
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      disabled={$stackInstall.active || $installing !== null || ($status ? !$status.devmap.install_ready : false)}
+                      disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.devmap.install_ready}
                       onclick={() => void runInstall("devmap", null, "devmap")}
                     >
                       Install DevMap
@@ -538,7 +576,7 @@
                 Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
                 Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
               </p>
-              {#if !analysisComplete && !analysisInstallReady}
+              {#if statusReady && !analysisComplete && !analysisInstallReady}
                 <p class="text-micro text-textMuted mt-1">
                   <span class="font-mono">dcstore</span> enables Manvi workbench runs and requires Cargo plus a local checkout until prebuilt analysis bundles ship.
                 </p>
@@ -551,15 +589,15 @@
                   <span>Manvi (<span class="font-mono">manvi</span>)</span>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
-                    {$status?.manvi?.installed ? "Installed" : "Policy & AI"}
+                  <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "neutral"} data-kind="label">
+                    {manviReady ? "Installed" : "Policy & AI"}
                   </span>
-                  {#if !$status?.manvi?.installed}
+                  {#if !manviReady}
                     <button
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      disabled={$stackInstall.active || $installing !== null || ($status ? !$status.manvi.install_ready : false)}
+                      disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.manvi.install_ready}
                       onclick={() => void runInstall("manvi")}
                     >
                       Install
@@ -589,7 +627,15 @@
 
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
-            {#if toolStatus?.source_checkout}
+            {#if !statusReady}
+              {#if statusLoading}
+                <p class="text-meta text-textMuted">{t("setup.checking")}</p>
+              {:else}
+                <p class="text-meta text-textMuted">
+                  Local source checkout status is unavailable until the status check succeeds.
+                </p>
+              {/if}
+            {:else if toolStatus?.source_checkout}
               <div class="text-meta font-medium text-textPrimary">Local source checkout detected</div>
               <p class="font-mono text-micro text-textMuted break-all">{toolStatus.source_checkout}</p>
               <p class="text-meta text-textMuted">
@@ -619,7 +665,7 @@
           {/if}
 
         {:else if $wizard.step === "preflight"}
-          {#if $preflight}
+          {#if preflightReady && $preflight}
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
             <ul class="space-y-2">
               {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
@@ -664,19 +710,14 @@
                 </li>
               {/each}
             </ul>
-          {:else if $loadError}
-            {@render readFailure()}
-          {:else}
+          {:else if ladderLoading}
             <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
           <OtherTools />
 
         {:else if $wizard.step === "install"}
           {#if $wizard.tool !== "devmap" || $wizard.preset !== "all"}
-            {#if !$ladder && $loadError}
-              {@render readFailure()}
-            {/if}
-            {#if $ladder}
+            {#if ladderReady && $ladder}
               <ul class="space-y-1.5">
                 {#each $ladder.rungs as rung, i (`${rung.rung}#${i}`)}
                   {@const info = RUNG_LABELS[rung.rung]}
@@ -701,6 +742,8 @@
                   </li>
                 {/each}
               </ul>
+            {:else if ladderLoading}
+              <p class="text-textMuted">{t("setup.checking")}</p>
             {/if}
             {#if toolStatus}
               <p class="font-mono text-micro text-textMuted break-all">{toolStatusSummary(toolStatus)}</p>
@@ -731,6 +774,7 @@
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
                   disabled={$installing !== null ||
                     !$ladder ||
+                    !ladderReady ||
                     !bestRung ||
                     $stackInstall.active ||
                     selectedPresetBlocked}
@@ -965,7 +1009,7 @@
             </p>
           {/if}
 
-          {#if $status}
+          {#if statusReady && $status}
             <div class="grid gap-2 sm:grid-cols-2">
               {#each (["devmap", "manvi"] as ExternalTool[]) as toolId (toolId)}
                 {@const st = toolId === "devmap" ? $status.devmap : $status.manvi}
@@ -989,6 +1033,8 @@
                 </div>
               {/each}
             </div>
+          {:else if statusLoading}
+            <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
 
           <div class="flex flex-wrap gap-2 pt-1">
