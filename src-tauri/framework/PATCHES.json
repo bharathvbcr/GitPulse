@@ -385,7 +385,7 @@
         "src/custom_protocol_workaround.rs": "935978a09fb1cef8ce8f02983289314cac0e6b0cb939368f354f9a7369baf5ff",
         "src/error.rs": "249043dca8048eac1e16dcd4eaea4382023c7914aa74c28397a453927e254965",
         "src/inject_initialization_scripts.rs": "841aa0089a7eac7734db8578910648beae018e0a4e2919a823d5ffdd12d2e587",
-        "src/lib.rs": "a452f209cabf1c813cf66e89d69239702e8c057bf1df34eb7f1e83cd2d9c7e05",
+        "src/lib.rs": "56e66ab3694c73e3a77f3910c341f760ce043cff637209da24cde448ba144a3e",
         "src/permissions.rs": "4d933418850508a0423cdbe45fd091d0f8eeb3ccab06c9ee70dbf354032552ea",
         "src/proxy.rs": "c72606d68787704fa91088d81f6b495fc05ce92ba77845339819b4d0c004a8f0",
         "src/util.rs": "5f1b64eab6c81dea1c6ce7f955d2a7888b368ef9fcbe574bb1187e4046135e98",
@@ -401,7 +401,7 @@
         "src/wkwebview/class/mod.rs": "f20048d06e0098d25eee0c549eb7fe26b20d041ada2fe1daf7771125fd44a7b8",
         "src/wkwebview/class/url_scheme_handler.rs": "cf844d0f14b676e59da898a68ec7098cdce5bd145993b8e16d4e6fe53e76d2cf",
         "src/wkwebview/class/wry_download_delegate.rs": "4bccb4cbd037a5b704c1ce6633ef64614cf9340cb930285bccc63a6846dfe8dd",
-        "src/wkwebview/class/wry_navigation_delegate.rs": "910165f5234cef00bf32f2164423998473644d1e9af2d2624452af08cc5a6803",
+        "src/wkwebview/class/wry_navigation_delegate.rs": "4f2cf1d109931dbf0fbd26ef9a9754494b839a9f89205c5f7de377bf9d05cb96",
         "src/wkwebview/class/wry_web_view.rs": "22ce804dfaf482a3d1ff8d54b6b253206e4b2fac4547177971fb042eeeb1e24d",
         "src/wkwebview/class/wry_web_view_delegate.rs": "c9b134859f730a9f7bf40657dd7ef021825b21dbb545f5add2be6341236dfc9b",
         "src/wkwebview/class/wry_web_view_parent.rs": "bf92ae18560a56ee0821f4d74da543ac499f91b4fcaefa076225ed317437085a",
@@ -410,8 +410,8 @@
         "src/wkwebview/drag_drop.rs": "d0ab5dea78c705133f17137fe570161abd45d978f0d3d9b1ed4ba0c191845cc0",
         "src/wkwebview/ios/WKWebView.rs": "6948d0428e07f94c3a54192a450f64cea4b4d145adbf14cf4c918f1dc65c96cc",
         "src/wkwebview/ios/mod.rs": "03823ce7c572f1ed345ae4ef6ec63e8ce4df1f0a7d3ad0efebb36dd6a7c18dd1",
-        "src/wkwebview/mod.rs": "a39678166c42e6db85df70bba5e24b7fd71f2240a3fac93a58acb7cbaf1f5104",
-        "src/wkwebview/navigation.rs": "d8b300068ab5f3772ba61a2c3886693dfe022c5b547fae214b29c993e91eb153",
+        "src/wkwebview/mod.rs": "5bfa98f1a990d6b0780bbe1f85fb50bd93c02f98bfbd0d8aee1f5ebeaaaef79d",
+        "src/wkwebview/navigation.rs": "ad907341b365d301d85fb8adb08f537aa602816aeff459652cfd0f70ce1e0aeb",
         "src/wkwebview/proxy.rs": "af9b9ef830b2528d0be667ce899fd33997a615002f2904dafe90d3195ed821b9",
         "src/wkwebview/synthetic_mouse_events.rs": "1a59d449b985266c58a296cb2bf40fb40fb1e37e27ccae40042253d7faad432b",
         "src/wkwebview/util.rs": "c7be7b4421d3d4ba06a61d39f4efc3ada0eb3e2d691078aa842c3ae76f95e755"
@@ -431,7 +431,7 @@
         },
         "src/lib.rs": {
           "upstream": "5f3eac316360056174fa9e7492a3628060dee53f9881bcf38934e368312d8336",
-          "patched": "a452f209cabf1c813cf66e89d69239702e8c057bf1df34eb7f1e83cd2d9c7e05"
+          "patched": "56e66ab3694c73e3a77f3910c341f760ce043cff637209da24cde448ba144a3e"
         },
         "src/webkitgtk/mod.rs": {
           "upstream": "a2b2640f34d99fdec40127a8f6f6386e1efd0bae8be772fadf749446d0ffd172",
@@ -441,13 +441,21 @@
           "upstream": "e928ecad26924d354db0bd769d3d525da36cde17ed6cee95ca78029d9ee54c8d",
           "patched": "a8137c050317490b6da055370c7470521391f11a1b4345a35eea09483c77a148"
         },
+        "src/wkwebview/class/wry_navigation_delegate.rs": {
+          "upstream": "910165f5234cef00bf32f2164423998473644d1e9af2d2624452af08cc5a6803",
+          "patched": "4f2cf1d109931dbf0fbd26ef9a9754494b839a9f89205c5f7de377bf9d05cb96"
+        },
         "src/wkwebview/download.rs": {
           "upstream": "0d6ed2562fbf1fec2afe1a474a5a45c0bb4cbbdcecdb491a88efed5409a1f6d9",
           "patched": "39791ac318890e0fa5b9d9f569f664cf6a746a68ce29c5d552dc1a9003e4161b"
         },
         "src/wkwebview/mod.rs": {
           "upstream": "4924238c832e40ed132c8a04e5aeccf21fc2b6fcd2ea578a3126de6a1a5b0b42",
-          "patched": "a39678166c42e6db85df70bba5e24b7fd71f2240a3fac93a58acb7cbaf1f5104"
+          "patched": "5bfa98f1a990d6b0780bbe1f85fb50bd93c02f98bfbd0d8aee1f5ebeaaaef79d"
+        },
+        "src/wkwebview/navigation.rs": {
+          "upstream": "d8b300068ab5f3772ba61a2c3886693dfe022c5b547fae214b29c993e91eb153",
+          "patched": "ad907341b365d301d85fb8adb08f537aa602816aeff459652cfd0f70ce1e0aeb"
         }
       }
     },

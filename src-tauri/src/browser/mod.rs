@@ -2018,18 +2018,19 @@ pub enum PageEvent {
     /// The OS web content process crashed or was terminated.
     Terminated,
     /// Nothing accepted a connection at the address a load was asked for.
-    /// Checked before the load (`local_servers::answers`): wry reports no
-    /// failed navigation, so a refused one is otherwise silent.
+    /// Loopback URLs are checked before the load (`local_servers::answers`);
+    /// external load failures are reported natively via `WKNavigationDelegate`.
     Unreachable { url: String },
 }
 
 /// The event telling pane `id` that nothing answers at `url`, or `None` when
-/// something does or the URL is not one a pane loads. Sent before the load,
-/// since wry reports no failed navigation (`PageEvent::Unreachable`). Blocks
-/// for up to `local_servers::SITE_WAIT`: call it off the async runtime. It
-/// does not judge the URL's reach; the command has, before asking.
+/// something does, the URL is not a loopback address, or it is not one a pane
+/// loads. Sent before the load for loopback dev servers (`policy::check_loopback`),
+/// bounded by `portless::PROBE_TIMEOUT`; non-loopback external URLs return `None`
+/// immediately without DNS or TCP probing and rely on `WKNavigationDelegate` load
+/// errors instead.
 pub fn unreachable_event(id: &str, url: &str) -> Option<PaneEvent> {
-    let parsed = policy::check_url(url, policy::Reach::AnySite).ok()?;
+    let parsed = policy::check_loopback(url).ok()?;
     if local_servers::answers(&parsed) {
         return None;
     }
@@ -2163,6 +2164,19 @@ mod tests {
         // Not a page a pane loads: the policy answers it, not this check.
         assert_eq!(unreachable_event("t1", "file:///etc/passwd"), None);
         assert_eq!(unreachable_event("t1", "about:blank"), None);
+        // External URLs skip pre-flight probing and rely on WKNavigationDelegate.
+        for external in [
+            "https://nonexistent.example.invalid/",
+            "http://192.0.2.1:8080/",
+            "https://example.com/",
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(unreachable_event("t1", external), None);
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(50),
+                "external URL {external} should not block in unreachable_event"
+            );
+        }
     }
 
     #[test]
