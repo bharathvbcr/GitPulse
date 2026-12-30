@@ -1086,18 +1086,50 @@ fn spellings(path: &str) -> Vec<String> {
 /// `fixtures/home/me/app`. Other text that runs into a path is a flag (`-I/home`), a URL
 /// (`file:///home`, `vscode://file/home`), another root (`/mnt/home`) or prose, and the path is
 /// there.
+///
+/// In JSON text a line break is `\n`, which reads as a part of the word. So a path is relative only
+/// if it is also relative where each such escape ends one.
 fn ends_a_relative_path(before: &str) -> bool {
     let word = before
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./\\~+%".contains(c))
         .next()
         .unwrap_or("");
-    !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
+    let is_relative = |word: &str| {
+        !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
+    };
+    let after_escapes = word
+        .match_indices('\\')
+        .filter_map(|(at, _)| after_json_escape(&word[at + 1..]));
+    std::iter::once(word).chain(after_escapes).all(is_relative)
+}
+
+/// What follows a JSON escape of a character that no path has, given the text behind its backslash.
+fn after_json_escape(rest: &str) -> Option<&str> {
+    if rest.starts_with(['n', 'r', 't', 'b', 'f']) {
+        return Some(&rest[1..]);
+    }
+    let (code, after) = rest.strip_prefix('u')?.split_at_checked(4)?;
+    code.bytes().all(|b| b.is_ascii_hexdigit()).then_some(after)
+}
+
+/// Whether what follows `before` is in the path of a web address. `/c/chromium/src` is how Git Bash
+/// writes a checkout, and is in the address of every change to that project.
+fn is_in_web_address(before: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#".contains(c))
+        .next()
+        .unwrap_or("");
+    word.rsplit_once("://").is_some_and(|(scheme, address)| {
+        (scheme.ends_with("http") || scheme.ends_with("https")) && !address.starts_with('/')
+    })
 }
 
 /// `text` with every whole occurrence of `path` written as `shown`. `/home/me/app2` and
 /// `x/home/me/app` are not `/home/me/app`.
 fn replace_path(text: &str, path: &str, shown: &str) -> String {
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let of_git_bash =
+        matches!(path.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic());
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
     while let Some(offset) = text[start..].find(path) {
@@ -1111,7 +1143,9 @@ fn replace_path(text: &str, path: &str, shown: &str) -> String {
             Some(c) => !in_name(c),
             None => true,
         };
-        let whole = ends && !ends_a_relative_path(&text[..at]);
+        let before = &text[..at];
+        let whole =
+            ends && !ends_a_relative_path(before) && !(of_git_bash && is_in_web_address(before));
         out.push_str(if whole { shown } else { path });
         start = after;
     }

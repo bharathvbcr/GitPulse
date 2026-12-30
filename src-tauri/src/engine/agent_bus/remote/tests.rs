@@ -1237,6 +1237,13 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
         ("fixtures/Users/alice/app", "fixtures/Users/alice/app"),
         ("./tests/Users/alice/app", "./tests/Users/alice/app"),
         ("/Users/alice2/app", "/Users/alice2/app"),
+        // In JSON text.
+        (r"Look at\n/Users/alice/app", r"Look at\n~/app"),
+        (r"a\u2014/Users/alice/app", r"a\u2014~/app"),
+        (
+            r"at\nfixtures/Users/alice/app",
+            r"at\nfixtures/Users/alice/app",
+        ),
     ] {
         assert_eq!(replace_path(text, home, "~"), clean, "{text}");
     }
@@ -1268,10 +1275,42 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
             // The body of a structured ask, and of a post with a title, is JSON.
             let json = serde_json::to_string(&text).expect("JSON");
             assert_eq!(masked(&json), "\"see . now\"", "{json} of {known}");
+            for before in [
+                "Look at\n",
+                "a:\r\n",
+                "in\t",
+                "x\u{b}",
+                "cc\n-I",
+                "at\n/mnt",
+            ] {
+                let json = serde_json::to_string(&format!("{before}{path}\nnow")).expect("JSON");
+                let clean = serde_json::to_string(&format!("{before}.\nnow")).expect("JSON");
+                assert_eq!(masked(&json), clean, "{json} of {known}");
+            }
         }
-        for other in ["src/d/work/app", "/d/work/app2"] {
+        for other in [
+            "src/d/work/app",
+            "/d/work/app2",
+            r"at\nsrc/d/work/app",
+            r"src\new/d/work/app",
+            "https://example.com/d/work/app/+/123",
+            "see (http://example.com:8080/#/d/work/app)",
+            "https://example.com/a/d/work/app",
+        ] {
             assert_eq!(masked(other), other, "{known}");
         }
+    }
+    let of_git_bash = "/d/work/app";
+    for (text, clean) in [
+        ("https://a.example, /d/work/app", "https://a.example, ."),
+        (r"https://a.example\n/d/work/app", r"https://a.example\n."),
+        (
+            "https://a.example/?at=/d/work/app",
+            "https://a.example/?at=.",
+        ),
+        ("file:///d/work/app", "file://."),
+    ] {
+        assert_eq!(replace_path(text, of_git_bash, "."), clean, "{text}");
     }
     assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
 }
