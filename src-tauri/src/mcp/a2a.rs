@@ -7793,6 +7793,28 @@ mod unit_tests {
         });
     }
 
+    /// A record need not name the terminal its agent is seen in. Mail for that terminal goes to the
+    /// agent, so its id is no other agent's name.
+    #[test]
+    fn the_terminal_an_agent_is_seen_in_is_no_name_for_another() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555549{n:02}");
+        with_registrations(|register, repo_str| {
+            let [worker, other] = [(); 2].map(|()| StandInProcess::spawn());
+            let _scan = ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                terminal_session_id: Some("term-3".into()),
+                ..scanned_claude(repo_str, &sid(1), worker.pid())
+            }]));
+            hook_records(repo_str, worker.pid(), &sid(1), "idle", None);
+            let before = agent_bus::list_stored_peers(repo_str).unwrap();
+            assert!(before[0].terminal_session_id.is_none(), "{before:?}");
+            let err = register(&other, "term-3", &sid(2), json!({}))
+                .expect_err("mail for the terminal would go to this one alone");
+            assert!(err.contains("name_taken"));
+            assert_eq!(agent_bus::list_stored_peers(repo_str).unwrap(), before);
+            register(&worker, "term-3", &sid(1), json!({})).expect("its own terminal");
+        });
+    }
+
     /// An agent has two names for as long as it runs under a second one after a `/clear`. What was
     /// offered to the second, or by it, is still its own once it has the first one back.
     #[test]
