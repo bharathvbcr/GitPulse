@@ -1269,6 +1269,122 @@ fn the_preflight_says_whether_the_merge_gate_lets_it_through() {
     });
 }
 
+/// Auto-merge allows open PRs waiting on branch protection or required reviews
+/// without an override when `allow_auto_merge` is enabled, while still refusing
+/// draft PRs, CHANGES_REQUESTED, and stale heads.
+#[cfg(unix)]
+#[test]
+fn auto_merge_allows_waiting_states_without_override_and_exposes_auto_merge_gate_passes() {
+    let answers = tempfile::TempDir::new().unwrap();
+    let view = answers.path().join("view.json");
+    let script = format!(
+        r#"case "$2" in view) cat {};; esac"#,
+        crate::test_support::sh_quote(&view)
+    );
+    with_stub_gh(&script, |repo, log| {
+        crate::test_support::git_in(repo, &["commit", "--allow-empty", "-m", "base"]);
+        crate::test_support::git_in(repo, &["branch", "-M", "main"]);
+        let head = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let write_pr = |draft: bool, merge_state: &str, review_decision: &str| {
+            std::fs::write(
+                &view,
+                format!(
+                    r#"{{"number":7,"title":"t","state":"OPEN","url":"u","isDraft":{draft},"headRefName":"fix","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"{merge_state}","reviewDecision":"{review_decision}"}}"#
+                ),
+            )
+            .unwrap();
+        };
+        let preflight = || {
+            crate::github::pr_preflight::preflight_pull_request(
+                &repo.to_string_lossy(),
+                Some(7),
+                None,
+            )
+            .unwrap()
+        };
+        let send = |action: crate::github::PrAction| {
+            tauri::async_runtime::block_on(cmd_github_pr_action(
+                repo.to_string_lossy().into_owned(),
+                action,
+                "me/app".to_string(),
+            ))
+            .map(|_| ())
+            .map_err(|e| e.message)
+        };
+        let enable =
+            |head_oid: &str, override_preflight: bool| crate::github::PrAction::EnableAutoMerge {
+                number: 7,
+                method: crate::github::PrMergeMethod::Squash,
+                head_oid: head_oid.to_string(),
+                override_preflight,
+                override_reason: None,
+            };
+
+        // Waiting on branch protection + required review, with allow_auto_merge off by default.
+        write_pr(false, "BLOCKED", "REVIEW_REQUIRED");
+        let off_report = preflight();
+        assert!(!off_report.auto_merge_allowed);
+        assert!(!off_report.merge_gate_passes);
+        assert!(!off_report.auto_merge_gate_passes);
+
+        // Turn allow_auto_merge on: immediate merge stays blocked, auto-merge passes without override.
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse/pr-gate-policy.json"),
+            r#"{"allow_auto_merge":true}"#,
+        )
+        .unwrap();
+        let waiting_report = preflight();
+        assert!(waiting_report.auto_merge_allowed);
+        assert!(!waiting_report.merge_gate_passes);
+        assert!(
+            waiting_report.auto_merge_gate_passes,
+            "{:?}",
+            waiting_report.blockers
+        );
+        send(enable(&head, false))
+            .expect("auto-merge should succeed on waiting PR without override");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(
+            calls.contains(&format!(
+                "pr merge 7 --auto --squash --match-head-commit {head} --repo me/app"
+            )),
+            "{calls}"
+        );
+
+        // CHANGES_REQUESTED still blocks auto-merge.
+        write_pr(false, "BLOCKED", "CHANGES_REQUESTED");
+        let changes_report = preflight();
+        assert!(!changes_report.auto_merge_gate_passes);
+        let err = send(enable(&head, false)).unwrap_err();
+        assert!(err.contains("CHANGES_REQUESTED"), "{err}");
+
+        // Stale head still blocks auto-merge.
+        write_pr(false, "BLOCKED", "REVIEW_REQUIRED");
+        let stale = "b".repeat(40);
+        let err = send(enable(&stale, false)).unwrap_err();
+        assert!(err.contains("stale"), "{err}");
+
+        // Draft PR still blocks auto-merge, and overriding records action="auto_merge".
+        write_pr(true, "BLOCKED", "REVIEW_REQUIRED");
+        assert!(!preflight().auto_merge_gate_passes);
+        let err = send(enable(&head, false)).unwrap_err();
+        assert!(err.contains("draft"), "{err}");
+        send(enable(&head, true)).expect("override admits draft auto-merge");
+        let coord = crate::github::pr_coordinator::PrCoordinator::for_repo(&repo.to_string_lossy());
+        let audits = coord.override_audit_records();
+        assert!(
+            audits
+                .iter()
+                .any(|r| r.action == "auto_merge" && r.target == "#7"),
+            "{audits:?}"
+        );
+    });
+}
+
 /// gh 2.108 refuses to print a job log with colors in it unless told to, and
 /// older ones do not know the flag, so it is passed only after such a refusal.
 #[cfg(unix)]

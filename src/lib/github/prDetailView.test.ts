@@ -7,10 +7,12 @@ import {
   branchProtectionBlocks,
   buildBranchProtectionChecklist,
   checksSummary,
+  detailBlocksAutoMerge,
   detailBlocksMerge,
   newCommitsArrived,
   patchHeadState,
   preflightBlocks,
+  preflightBlocksAutoMerge,
 } from "./prDetailView";
 import { webAddress } from "./webAddress";
 import type { PrBranchProtectionSummary, PrPreflightReport, PullRequestCheckRun } from "./types";
@@ -124,6 +126,104 @@ describe("a repository whose gate policy makes branch protection advisory", () =
     const earlier = report({ merge_gate_passes: true, merge_state: "CLEAN", review_decision: "APPROVED" });
     expect(detailBlocksMerge(detail, earlier)).toBe(true);
     expect(detailBlocksMerge({ ...detail, mergeable: "CONFLICTING" }, advisory)).toBe(true);
+  });
+});
+
+describe("detailBlocksAutoMerge & preflightBlocksAutoMerge", () => {
+  const waitingDetail = {
+    mergeable: "MERGEABLE",
+    merge_state: "BLOCKED",
+    review_decision: "REVIEW_REQUIRED",
+  };
+
+  it("allows waiting states without override and trusts auto_merge_gate_passes for matching head and state", () => {
+    expect(detailBlocksAutoMerge(waitingDetail, null)).toBe(false);
+    expect(
+      detailBlocksAutoMerge(
+        { mergeable: "MERGEABLE", merge_state: "BEHIND", review_decision: "REVIEW_REQUIRED" },
+        null,
+      ),
+    ).toBe(false);
+    const waitingReport = preflight({
+      verdict: "blocked",
+      merge_state: "BLOCKED",
+      review_decision: "REVIEW_REQUIRED",
+      merge_gate_passes: false,
+      auto_merge_gate_passes: true,
+      blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+    });
+    expect(preflightBlocks(waitingReport, "aaa")).toBe(true);
+    expect(preflightBlocksAutoMerge(waitingReport, "aaa")).toBe(false);
+    expect(detailBlocksAutoMerge(waitingDetail, waitingReport)).toBe(false);
+    expect(
+      preflightBlocksAutoMerge(
+        preflight({
+          verdict: "warn",
+          merge_state: "BLOCKED",
+          review_decision: "REVIEW_REQUIRED",
+          branch_protection: {
+            available: true,
+            required_checks: ["CI"],
+            required_approving_review_count: 1,
+            approving_review_count: 0,
+            requires_code_owner_reviews: true,
+            code_owner_approval_satisfied: false,
+            requires_conversation_resolution: true,
+            unresolved_thread_count: 2,
+            unresolved_threads_truncated: false,
+            fallback_notice: null,
+          },
+        }),
+        "aaa",
+      ),
+    ).toBe(false);
+  });
+
+  it("blocks auto-merge on hard blockers and refuses stale head or auto_merge_gate_passes=false", () => {
+    expect(detailBlocksAutoMerge({ ...waitingDetail, mergeable: "CONFLICTING" }, null)).toBe(true);
+    expect(detailBlocksAutoMerge({ ...waitingDetail, merge_state: "DIRTY" }, null)).toBe(true);
+    expect(detailBlocksAutoMerge({ ...waitingDetail, review_decision: "CHANGES_REQUESTED" }, null)).toBe(true);
+
+    const passingReport = preflight({
+      verdict: "blocked",
+      merge_state: "BLOCKED",
+      review_decision: "REVIEW_REQUIRED",
+      auto_merge_gate_passes: true,
+    });
+    // Stale head always blocks even when auto_merge_gate_passes is true.
+    expect(preflightBlocksAutoMerge(passingReport, "bbb")).toBe(true);
+    // Detail conflicts always block even when auto_merge_gate_passes is true.
+    expect(detailBlocksAutoMerge({ ...waitingDetail, mergeable: "CONFLICTING" }, passingReport)).toBe(true);
+    // State mismatch does not trust stale auto_merge_gate_passes for CHANGES_REQUESTED.
+    expect(
+      detailBlocksAutoMerge({ ...waitingDetail, review_decision: "CHANGES_REQUESTED" }, passingReport),
+    ).toBe(true);
+
+    // Explicit host refusal blocks auto-merge.
+    expect(preflightBlocksAutoMerge(preflight({ verdict: "blocked", auto_merge_gate_passes: false }), "aaa")).toBe(true);
+    expect(preflightBlocksAutoMerge(preflight({ verdict: "blocked" }), "aaa")).toBe(true);
+    expect(preflightBlocksAutoMerge(preflight({ verdict: "unknown" }), "aaa")).toBe(true);
+    expect(
+      preflightBlocksAutoMerge(
+        preflight({ mergeability: { state: "conflict", conflict_paths: ["a.ts"], conflict_paths_total: 1, reason: null } }),
+        "aaa",
+      ),
+    ).toBe(true);
+    expect(
+      preflightBlocksAutoMerge(
+        preflight({ mergeability: { state: "unknown", conflict_paths: [], conflict_paths_total: 0, reason: "no gh" } }),
+        "aaa",
+      ),
+    ).toBe(true);
+    expect(preflightBlocksAutoMerge(preflight({ failing_checks: [check("CI", "fail")] }), "aaa")).toBe(true);
+    expect(
+      preflightBlocksAutoMerge(
+        preflight({ ci_note: { status: "failed", verdict: "fail", checked_by: null, verified_at: null, reason: null } }),
+        "aaa",
+      ),
+    ).toBe(true);
+    expect(preflightBlocksAutoMerge(preflight({ review_decision: "CHANGES_REQUESTED" }), "aaa")).toBe(true);
+    expect(preflightBlocksAutoMerge(preflight({ merge_state: "DIRTY" }), "aaa")).toBe(true);
   });
 });
 

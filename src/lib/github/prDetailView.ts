@@ -121,6 +121,51 @@ export function preflightBlocks(preflight: PrPreflightReport, headOid: string): 
 }
 
 /**
+ * Whether the loaded PR detail itself has a hard blocker that GitHub
+ * auto-merge cannot wait out (conflicts or requested changes). Waiting states
+ * like BLOCKED, BEHIND, or REVIEW_REQUIRED do not block enabling auto-merge.
+ */
+export function detailBlocksAutoMerge(
+  detail: Pick<PullRequestDetail, "mergeable" | "merge_state" | "review_decision">,
+  preflight: PrPreflightReport | null = null,
+): boolean {
+  const mergeable = detail.mergeable.trim().toUpperCase();
+  const mergeState = detail.merge_state.trim().toUpperCase();
+  if (mergeable === "CONFLICTING" || mergeState === "DIRTY") return true;
+  if (
+    preflight?.auto_merge_gate_passes === true &&
+    preflight.merge_state === detail.merge_state &&
+    preflight.review_decision === detail.review_decision
+  ) {
+    return false;
+  }
+  return detail.review_decision.trim().toUpperCase() === "CHANGES_REQUESTED";
+}
+
+/**
+ * Whether preflight, run for `headOid`, blocks enabling GitHub auto-merge
+ * without an override. Trusts `auto_merge_gate_passes` for matching head, and
+ * otherwise blocks only on hard blockers rather than branch-protection waiting
+ * states.
+ */
+export function preflightBlocksAutoMerge(preflight: PrPreflightReport, headOid: string): boolean {
+  if (preflight.head_oid !== "" && preflight.head_oid !== headOid) return true;
+  if (preflight.auto_merge_gate_passes === true) return false;
+  if (preflight.auto_merge_gate_passes === false) return true;
+  const ms = (preflight.merge_state ?? "").trim().toUpperCase();
+  const rd = (preflight.review_decision ?? "").trim().toUpperCase();
+  return (
+    preflight.verdict === "blocked" ||
+    (preflight.verdict !== "ready" && preflight.verdict !== "warn") ||
+    preflight.mergeability.state !== "clean" ||
+    preflight.failing_checks.length > 0 ||
+    preflight.ci_note.status === "failed" ||
+    ms === "DIRTY" ||
+    rd === "CHANGES_REQUESTED"
+  );
+}
+
+/**
  * Builds the structured branch-protection checklist displayed inside the Local
  * Preflight panel, degrading gracefully to `merge_state` and `review_decision`
  * when GraphQL ruleset details are unavailable.

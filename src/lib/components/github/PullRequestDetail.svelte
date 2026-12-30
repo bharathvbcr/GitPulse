@@ -87,10 +87,12 @@
     arrangeChecks,
     buildBranchProtectionChecklist,
     checksSummary,
+    detailBlocksAutoMerge,
     detailBlocksMerge,
     newCommitsArrived,
     patchHeadState,
     preflightBlocks,
+    preflightBlocksAutoMerge,
     type CheckRow,
   } from "../../github/prDetailView";
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
@@ -678,10 +680,17 @@
   );
   const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
   const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));
+  const autoMergeBlocked = $derived(
+    (preflight !== null && detail !== null && preflightBlocksAutoMerge(preflight, detail.head_oid)) ||
+      (detail !== null && detailBlocksAutoMerge(detail, preflight)),
+  );
   /** Overriding is offered when preflight/branch protection said no, and when preflight could not say anything. */
   const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));
   const mergeDisabled = $derived(
     busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight),
+  );
+  const autoMergeDisabled = $derived(
+    busy || locked || Boolean(detail?.is_draft) || (autoMergeBlocked && !overridePreflight),
   );
   const branchProtectionChecklist = $derived(
     detail ? buildBranchProtectionChecklist(detail, preflight) : null,
@@ -824,14 +833,19 @@
     }
     const hasStaleHead =
       Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
-    const isBlocked = latestPreflight !== null && preflightBlocks(latestPreflight, target.headOid);
+    const isBlocked =
+      latestPreflight !== null &&
+      (when === "auto"
+        ? preflightBlocksAutoMerge(latestPreflight, target.headOid)
+        : preflightBlocks(latestPreflight, target.headOid));
     if (isBlocked && !overridePreflight) {
+      const actionLabel = when === "auto" ? "auto-merge" : "merge";
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
-        actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
       } else {
-        actionError = `Preflight blocked merge: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
       }
       return;
     }
@@ -2890,11 +2904,11 @@
             class="gp-btn"
             data-size="sm"
             data-testid="pr-auto-merge-btn"
-            disabled={mergeDisabled}
+            disabled={autoMergeDisabled}
             title={detail.is_draft
               ? "Mark ready for review before enabling auto-merge"
-              : mergeDisabled
-                ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
+              : autoMergeDisabled
+                ? "Auto-merge is blocked by a conflict, failing check, requested changes, or stale head; resolve blockers or check Override preflight"
                 : "GitHub merges it once the base branch's requirements are met"}
             onclick={() => void merge("auto")}
           >Enable auto-merge…</button>
