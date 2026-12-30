@@ -3291,6 +3291,9 @@ impl PlannedClaimTransfer {
 
 /// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
 /// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
+///
+/// `worktree_path` is where the files are to be worked on. With `moves_lane`, the receiver's lane
+/// goes there with the claims it already has. Without, a lane it has stays where it is.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
@@ -3300,6 +3303,7 @@ fn plan_lanes_claims_transfer_locked(
     files_clean: &[String],
     symbols_clean: &[String],
     worktree_path: Option<&str>,
+    moves_lane: bool,
     now: u64,
 ) -> Result<PlannedClaimTransfer, CommandError> {
     let claims_path = lanes_dir.join(CLAIMS_FILE);
@@ -3409,11 +3413,17 @@ fn plan_lanes_claims_transfer_locked(
     let existing_to_wt = to_idx
         .and_then(|i| state.lanes[i].worktree_path.clone())
         .filter(|s| !s.trim().is_empty());
-    let to_wt = worktree_path
+    // One that is not there would drop the lane with its next reading, and every claim in it.
+    let given_wt = worktree_path
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(existing_to_wt)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(str::to_string);
+    let to_wt = if moves_lane {
+        given_wt.or(existing_to_wt)
+    } else {
+        existing_to_wt.or(given_wt)
+    };
+    let to_wt = to_wt
         .or_else(|| {
             to_record
                 .map(|r| r.worktree_path.trim().to_string())
@@ -3463,9 +3473,7 @@ fn plan_lanes_claims_transfer_locked(
             handed.sort();
             handed.dedup();
         }
-        if worktree_path.is_some_and(|w| !w.trim().is_empty()) || lane.worktree_path.is_none() {
-            lane.worktree_path = Some(to_wt.clone());
-        }
+        lane.worktree_path = Some(to_wt.clone());
         lane.updated_at_ms = now;
         lane.expires_at_ms = Some(now.saturating_add(LANE_CLAIM_TTL_MS));
         if lane.owner_pid.is_none() {
@@ -3614,6 +3622,9 @@ fn finish_claim_transfer_unlocked(
 ///    `from_peer.worktree_path != to_peer.worktree_path` to populate `dirty_files_warning`.
 /// 3. Under `file-claims.jsonl` lock (never nested): revoke `from_peer`'s claims and
 ///    record `to_peer`'s `Declared` claims.
+///
+/// Only the receiver of the claims or the person may move its lane to `worktree_path`
+/// (`moves_lane`): a lane whose worktree is not there is dropped, with every claim in it.
 pub fn transfer_claims_atomic(
     repo_path: &str,
     from_peer: &str,
@@ -3621,6 +3632,7 @@ pub fn transfer_claims_atomic(
     files: &[String],
     symbols: &[String],
     worktree_path: Option<&str>,
+    moves_lane: bool,
 ) -> Result<ClaimTransferResult, CommandError> {
     let from_clean = sanitize_token("from_peer", from_peer, 128)?;
     let to_clean = sanitize_token("to_peer", to_peer, 128)?;
@@ -3651,6 +3663,7 @@ pub fn transfer_claims_atomic(
             &files_clean,
             &symbols_clean,
             worktree_path,
+            moves_lane,
             now,
         )?
         .write()
@@ -3680,7 +3693,8 @@ pub fn transfer_claims_atomic(
     })
 }
 
-/// Struct-input convenience wrapper around [`transfer_claims_atomic`].
+/// Struct-input convenience wrapper around [`transfer_claims_atomic`], for the person and for the
+/// receiver of the claims: it moves the receiver's lane.
 pub fn execute_claim_transfer(
     req: ClaimTransferRequest,
 ) -> Result<ClaimTransferResult, CommandError> {
@@ -3691,6 +3705,7 @@ pub fn execute_claim_transfer(
         &req.files,
         &req.symbols,
         req.worktree_path.as_deref(),
+        true,
     )
 }
 
@@ -9037,6 +9052,7 @@ pub fn transition_work_handoff(
                 &updated.files,
                 &updated.symbols,
                 updated.worktree_path.as_deref(),
+                true,
                 now,
             )?)
         } else {
@@ -19376,6 +19392,53 @@ mod tests {
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         fs::write(repo.join(name), "x\n").unwrap();
         repo
+    }
+
+    /// The lane of the receiver goes to another worktree on the word of the receiver or a person
+    /// only, and never to one that is not there: a lane without its worktree is dropped.
+    #[test]
+    fn a_claim_transfer_moves_a_lane_only_when_told_to_and_to_a_worktree_that_is_there() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other = other.path().to_str().unwrap();
+        let claim = |agent: &str, file: &str| {
+            let files = [file.to_string()];
+            register_or_update_lane(anchor, agent, "main", Some(anchor), &[], &files, &[]).unwrap();
+        };
+        claim("claude:to", "src/own.rs");
+        for (n, (given, moves_lane, stays)) in [
+            (other, false, true),
+            ("/nonexistent", false, true),
+            ("/nonexistent", true, true),
+            (other, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = format!("src/{n}.rs");
+            claim("claude:from", &file);
+            transfer_claims_atomic(
+                anchor,
+                "claude:from",
+                "claude:to",
+                std::slice::from_ref(&file),
+                &[],
+                Some(given),
+                moves_lane,
+            )
+            .unwrap();
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == "claude:to").unwrap();
+            assert!(lane.claimed_files.contains(&file), "{given}: {lane:?}");
+            assert!(lane.claimed_files.iter().any(|f| f == "src/own.rs"));
+            let expected = if stays { anchor } else { other };
+            assert_eq!(
+                lane.worktree_path.as_deref(),
+                Some(expected),
+                "{given} {moves_lane}"
+            );
+        }
     }
 
     /// A worktree whose status cannot be read is reported as unchecked.

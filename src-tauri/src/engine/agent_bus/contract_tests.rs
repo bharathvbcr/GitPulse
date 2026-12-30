@@ -2437,6 +2437,7 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         &files,
         &[],
         None,
+        false,
     )
     .unwrap_err();
     assert!(refused.message().starts_with("bus_file_full:"));
@@ -2449,6 +2450,7 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         &files,
         &[],
         None,
+        false,
     )
     .expect("there is room again");
 }
@@ -2486,6 +2488,7 @@ fn a_transfer_takes_the_file_from_whichever_lane_of_a_renamed_peer_has_it() {
         &["src/b.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -2512,6 +2515,7 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
         &["src/a.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
@@ -2525,6 +2529,7 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
         &["src/a.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
@@ -2550,7 +2555,7 @@ fn a_transfer_leaves_the_lane_that_another_providers_peer_had_before_it_was_rena
         claim_file(&bus, "cursor:shared", "src/a.rs");
         let gives = |from: &str, to: &str| {
             let files = ["src/a.rs".to_string()];
-            transfer_claims_atomic(bus.repo(), from, to, &files, &[], None).unwrap();
+            transfer_claims_atomic(bus.repo(), from, to, &files, &[], None, false).unwrap();
             let holders = claimed(&bus).into_iter().map(|(id, _)| id);
             holders.collect::<Vec<_>>()
         };
@@ -2587,7 +2592,8 @@ fn a_transfer_leaves_the_lane_another_providers_peer_has_under_its_earlier_id() 
     let holders = || -> Vec<String> { claimed(&bus).into_iter().map(|(id, _)| id).collect() };
     assert_eq!(holders(), ["cursor:shared", "zz-codex"]);
     let give = |from: &str, to: &str| {
-        transfer_claims_atomic(bus.repo(), from, to, &["src/a.rs".into()], &[], None).unwrap();
+        transfer_claims_atomic(bus.repo(), from, to, &["src/a.rs".into()], &[], None, false)
+            .unwrap();
     };
     give("cursor:shared", "claude:taker");
     assert_eq!(holders(), ["claude:taker", "zz-codex"]);

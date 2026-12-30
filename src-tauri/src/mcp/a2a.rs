@@ -19,9 +19,9 @@ use crate::engine::agent_bus::identity::{
 };
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
 use crate::engine::agent_bus::{
-    self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
-    PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
-    PeerWriter, ReconciledPeer, SelectorClass,
+    self, AgentBusMessage, ClaimConflict, PeerCapabilities, PeerDeliveryReceipt, PeerPresence,
+    PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert, PeerWriter, ReconciledPeer,
+    SelectorClass,
 };
 use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
@@ -5493,17 +5493,23 @@ fn wait_response(
 pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
+    if let Some(ref wt_path) = a.worktree_path {
+        crate::engine::worktree::resolve_worktree_family(&a.repo_path, wt_path)
+            .map_err(CommandError::into_message)?;
+    }
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
     require_claims_owner(&a.repo_path, &a.from_peer)?;
 
-    let res = agent_bus::execute_claim_transfer(ClaimTransferRequest {
-        repo_path: a.repo_path.clone(),
-        from_peer: a.from_peer,
-        to_peer: a.to_peer,
-        files: a.files.unwrap_or_default(),
-        symbols: a.symbols.unwrap_or_default(),
-        worktree_path: a.worktree_path,
-    })
+    let res = agent_bus::transfer_claims_atomic(
+        &a.repo_path,
+        &a.from_peer,
+        &a.to_peer,
+        &a.files.unwrap_or_default(),
+        &a.symbols.unwrap_or_default(),
+        a.worktree_path.as_deref(),
+        // The caller answers for its own claims only, not for where the other one works.
+        false,
+    )
     .map_err(CommandError::into_message)?;
     notify_in_process_waiters();
 
@@ -7497,6 +7503,38 @@ mod unit_tests {
         )
         .expect_err("another agent's record");
         assert_eq!(stored(), before);
+    }
+
+    /// Files may be given to any agent. Where that agent works is not the giver's to say: a lane
+    /// whose worktree is not there is dropped, with every claim in it.
+    #[test]
+    fn a_claim_transfer_does_not_move_the_lane_of_a_running_peer() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let victim = StandInProcess::spawn();
+        {
+            let _ancestor = TestAncestor::bind(victim.pid());
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": "claude:victim",
+                    "provider_session_id": "55555555-5555-4555-8555-555555554001",
+                    "claimed_files": ["src/a.rs"] }),
+            )
+            .expect("a first registration");
+        }
+        let before = agent_bus::list_lanes(&repo_str).unwrap();
+        assert_eq!(before.len(), 1, "{before:?}");
+        let elsewhere = crate::test_support::git_repo();
+        for path in ["/nonexistent", &elsewhere.path().to_string_lossy()] {
+            super::super::handle_tool_call(
+                "waylode_claim_transfer",
+                &json!({ "repo_path": repo_str, "from_peer": "nobody",
+                    "to_peer": "claude:victim", "files": ["x"], "worktree_path": path }),
+            )
+            .expect_err("no worktree of this repository");
+            assert_eq!(agent_bus::list_lanes(&repo_str).unwrap(), before, "{path}");
+        }
     }
 
     fn claude_caller(pid: u32) -> CallerIdentity {
