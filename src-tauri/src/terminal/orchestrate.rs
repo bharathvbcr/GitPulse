@@ -12059,6 +12059,12 @@ pub(crate) mod tests {
     /// Whether a send to `term-100-b` with `if_idle` finds it at work.
     #[cfg(unix)]
     fn not_idle(state: &TerminalSessions, repo: &str, token: &str) -> bool {
+        why_not_sent(state, repo, token).contains("child_not_idle")
+    }
+
+    /// Why a send to `term-100-b` with `if_idle` did not go through; empty when it did.
+    #[cfg(unix)]
+    fn why_not_sent(state: &TerminalSessions, repo: &str, token: &str) -> String {
         let sent = execute(
             state,
             &TestUiSink::default(),
@@ -12076,7 +12082,7 @@ pub(crate) mod tests {
                 allow_raw_multiline: Some(true),
             },
         );
-        sent.err().is_some_and(|why| why.contains("child_not_idle"))
+        sent.err().unwrap_or_default()
     }
 
     /// Closes `term-100-b` as a caller that does not force it.
@@ -12168,16 +12174,21 @@ pub(crate) mod tests {
                             terminal_session_id: Some("term-100-b".into()),
                             ..scanned_claude(&repo, own, process.pid())
                         }]));
-                    assert!(not_idle(&state, &repo, &token), "{case}");
+                    let why = why_not_sent(&state, &repo, &token);
+                    assert!(why.contains("human_typing_active"), "{case}: {why}");
                     person_presses(&state, b"\r");
-                    assert!(!not_idle(&state, &repo, &token), "{case}");
+                    let why = why_not_sent(&state, &repo, &token);
+                    assert!(!why.contains("human_typing_active"), "{case}: {why}");
+                    assert!(!why.contains("child_not_idle"), "{case}: {why}");
                 }
             }
 
             // With no turn to interrupt, Escape holds nothing back.
             let (state, _guard, repo, token) = idle_agent("claude");
             person_presses(&state, escape);
-            assert!(!not_idle(&state, &repo, &token), "{escape:?}");
+            let why = why_not_sent(&state, &repo, &token);
+            assert!(!why.contains("human_typing_active"), "{escape:?}: {why}");
+            assert!(state.orchestration.can_deliver_peer_wake("term-100-b"));
         }
     }
 
