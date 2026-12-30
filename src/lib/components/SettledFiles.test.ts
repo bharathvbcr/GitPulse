@@ -67,4 +67,14 @@ describe("where settled files are listed", () => {
     expect(source(file)).toContain(`<SettledFiles ${shown} />`);
     expect(source(file)).toContain(filled);
   });
+
+  it("knows the merged repository's worktrees before it waits for anything", () => {
+    const panel = source("./WorktreesPanel.svelte");
+    const merge = panel.slice(0, panel.indexOf("repoStore.worktreeMergeTeardown("));
+    const body = merge.slice(merge.lastIndexOf("async function "));
+    const family = body.indexOf("const family = new Set(worktrees.map((one) => one.path));");
+    expect(family).toBeGreaterThan(-1);
+    expect(family).toBeLessThan(body.indexOf("await "));
+    expect(panel.split("const family = ")).toHaveLength(2);
+  });
 });

@@ -1071,6 +1071,9 @@
     const squash = mergeSquash;
     if (!target) return;
     const epoch = tabScope.epoch;
+    // The worktrees of the repository that is merged, read before anything is waited
+    // for: by the time the merge answers, the panel can show another repository.
+    const family = new Set(worktrees.map((one) => one.path));
     mergingPath = wt.path;
     error = null;
     mergeSettled = null;
@@ -1114,7 +1117,6 @@
       const settled = merged.auto_resolved?.length
         ? { branch: merged.merged_branch, target: merged.target_branch, files: merged.auto_resolved }
         : null;
-      const family = new Set(worktrees.map((one) => one.path));
       if (tabScope.isCurrent(epoch)) mergeSettled = settled;
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
