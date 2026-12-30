@@ -2192,10 +2192,9 @@ fn program_word(command: &str) -> Option<std::ops::Range<usize>> {
     loop {
         from += command[from..].find(|c: char| !c.is_whitespace())?;
         let end = from + shell_word_len(&command[from..])?;
-        let is_assignment = command[from..end].split_once('=').is_some_and(|(name, _)| {
-            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
+        let is_assignment = command[from..end]
+            .split_once('=')
+            .is_some_and(|(name, _)| is_variable_name(name));
         if !is_assignment {
             return Some(from..end);
         }
@@ -2203,16 +2202,32 @@ fn program_word(command: &str) -> Option<std::ops::Range<usize>> {
     }
 }
 
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether the `$` before `after` starts more than the value of a variable: `$(...)`, or a
+/// `${...}` that holds anything but a name.
+fn starts_substitution(after: &str) -> bool {
+    match after.strip_prefix('{') {
+        Some(braced) => !braced
+            .split_once('}')
+            .is_some_and(|(name, _)| is_variable_name(name)),
+        None => after.starts_with('('),
+    }
+}
+
 /// The length of the shell word `text` starts with, for [`program_word`].
 fn shell_word_len(text: &str) -> Option<usize> {
     let mut quote = None;
-    let mut chars = text.char_indices().peekable();
+    let mut chars = text.char_indices();
     while let Some((at, c)) = chars.next() {
         match (quote, c) {
             (Some(open), _) if c == open => quote = None,
             (Some('\''), _) => {}
             (_, '`') => return None,
-            (_, '$') if matches!(chars.peek(), Some((_, '(' | '{'))) => return None,
+            (_, '$') if starts_substitution(&text[at + 1..]) => return None,
             (_, '\\') => {
                 chars.next();
             }
@@ -4631,6 +4646,17 @@ mod tests {
                 None,
                 Some("\"$HOME\"/bin/ssh -o BatchMode=yes -v"),
             ),
+            // The value of a variable is part of the word, in either spelling.
+            (
+                Some("${HOME}/bin/ssh -i k"),
+                None,
+                Some("${HOME}/bin/ssh -o BatchMode=yes -i k"),
+            ),
+            (
+                Some("SSH_AUTH_SOCK=\"${XDG_RUNTIME_DIR}/s\" \"${HOME}/my bin/ssh\" -v"),
+                None,
+                Some("SSH_AUTH_SOCK=\"${XDG_RUNTIME_DIR}/s\" \"${HOME}/my bin/ssh\" -o BatchMode=yes -v"),
+            ),
             // The variant is the person's word that it is OpenSSH, whatever starts it.
             (
                 Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"),
@@ -4641,6 +4667,8 @@ mod tests {
             (Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"), None, None),
             (Some("A=`find ssh ` ssh"), None, None),
             (Some("A=\"${B:-c d}\" ssh"), None, None),
+            (Some("${B:-/a b}/ssh -v"), None, None),
+            (Some("${B/ssh -v"), None, None),
             (Some("cd /a; ssh -v"), None, None),
             (Some("A=b; ssh -v"), None, None),
             (Some("A='b ssh"), None, None),

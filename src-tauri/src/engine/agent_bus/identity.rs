@@ -217,7 +217,7 @@ pub(crate) fn provider_session_key(raw: &str, terminal_id: Option<&str>) -> Opti
 }
 
 /// Whether `name` is the `<provider>:<session>` form of this peer's own session.
-fn is_session_form(p: &PeerRecord, name: &str) -> bool {
+pub(super) fn is_session_form(p: &PeerRecord, name: &str) -> bool {
     let Some(sid) = p.provider_session_id.as_deref() else {
         return false;
     };

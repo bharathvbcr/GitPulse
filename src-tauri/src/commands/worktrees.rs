@@ -1520,33 +1520,150 @@ pub struct InboxMessageReceipt {
     pub note: Option<String>,
 }
 
-/// Hands a person's post to the agent it names, and says what became of it. A name that reaches
-/// nobody is not an error, since the agent may register later, but the person is told.
-fn posted_receipt(
-    repo_path: &str,
-    thread_key: Option<String>,
-    recipient: &crate::mcp::a2a::Recipient,
-    message: crate::engine::agent_bus::AgentBusMessage,
-) -> InboxMessageReceipt {
-    let delivery = crate::mcp::a2a::deliver_to_recipient(repo_path, recipient, &message);
-    let outcome = delivery["delivery_outcome"].as_str();
+/// Why nobody was handed a message, when its delivery says so.
+fn why_not_delivered(delivery: &serde_json::Value) -> Option<&str> {
     let on_another_host = delivery["to_peer"]
         .as_str()
         .is_some_and(crate::engine::agent_bus::remote::is_remote_peer_id);
     // An agent of another host is found, so nothing is unresolved: why the message stays here is
     // said of its mailbox.
-    let why = if on_another_host && outcome == Some("bus_only") {
-        &delivery["mailbox"]["detail"]
+    let said = if on_another_host && delivery["delivery_outcome"] == "bus_only" {
+        &delivery["mailbox"]
     } else {
-        &delivery["unresolved_target"]["detail"]
+        &delivery["unresolved_target"]
     };
-    InboxMessageReceipt {
+    said["detail"].as_str()
+}
+
+/// Hands the rows of a person's post to the agents they name, and says what became of them. The
+/// receipt is the first row's; its note also names every other agent that nothing could be handed
+/// to. A name that reaches nobody is not an error, since the agent may register later, but the
+/// person is told.
+fn handed_over(
+    repo_path: &str,
+    thread_key: Option<String>,
+    messages: Vec<crate::engine::agent_bus::AgentBusMessage>,
+    note: Option<String>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    let mut delivery_outcome = None;
+    let mut notes: Vec<String> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let delivery = crate::mcp::a2a::deliver_posted_message(repo_path, message);
+        let outcome = delivery["delivery_outcome"].as_str();
+        let why = why_not_delivered(&delivery);
+        match (index, &message.to_agent) {
+            // The app says of the first one that it was not delivered, from its outcome.
+            (0, _) => {
+                delivery_outcome = outcome.map(str::to_string);
+                notes.extend(why.map(str::to_string));
+            }
+            (_, Some(to)) if outcome == Some("bus_only") => {
+                let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+                notes.push(format!("Not delivered to {to}{why}."));
+            }
+            _ => {}
+        }
+    }
+    notes.extend(note);
+    let message = messages
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::plain("the message was not stored"))?;
+    Ok(InboxMessageReceipt {
         ok: true,
         thread_key,
         message,
-        delivery_outcome: outcome.map(str::to_string),
-        note: why.as_str().map(str::to_string),
+        delivery_outcome,
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
+    })
+}
+
+/// What a person posts from the app.
+struct PersonsPost<'a> {
+    from_agent: &'a str,
+    to_agent: Option<&'a str>,
+    thread_key: Option<&'a str>,
+    kind: &'a str,
+    body: &'a str,
+    branch: Option<&'a str>,
+    /// Which asks it ends, when it is a reply on a thread.
+    ends: crate::engine::agent_bus::ReplyEnds,
+}
+
+/// Posts it and hands it over. A reply on a thread, and a note there that is addressed to the
+/// person, go to whom [`crate::engine::agent_bus::post_persons_reply`] says; anything else goes
+/// where it is addressed.
+fn post_from_person(
+    repo_path: &str,
+    post: &PersonsPost<'_>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    use crate::engine::agent_bus;
+
+    let on_thread = match post.kind.trim() {
+        "reply" | "answer" => true,
+        "note" => post
+            .to_agent
+            .is_some_and(agent_bus::is_reserved_person_name),
+        _ => false,
+    };
+    let thread_key = post.thread_key.map(str::trim).filter(|key| !key.is_empty());
+    if let Some(thread_key) = thread_key.filter(|_| on_thread) {
+        return reply_from_person(repo_path, thread_key, post);
     }
+    let recipient = crate::mcp::a2a::recipient_of(repo_path, post.to_agent);
+    let message = agent_bus::post_thread_message(
+        repo_path,
+        agent_bus::MessageOrigin::Person,
+        post.from_agent,
+        recipient.stored.as_deref(),
+        post.thread_key,
+        post.kind,
+        post.body,
+        post.branch,
+    )?;
+    let thread_key = message.thread_key.clone();
+    handed_over(repo_path, thread_key, vec![message], None)
+}
+
+fn reply_from_person(
+    repo_path: &str,
+    thread_key: &str,
+    post: &PersonsPost<'_>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    use crate::engine::agent_bus::{
+        is_reserved_person_name, post_persons_reply, PersonsReply, ReplyEnds,
+    };
+
+    // Stored under the agent's own id, as any other post is: `<name>@<host>` reaches an agent of
+    // another host only that way. A person's name stays, since it addresses the thread.
+    let named = post.to_agent.map(|name| {
+        let known = (!is_reserved_person_name(name))
+            .then(|| crate::mcp::a2a::recipient_of(repo_path, Some(name)).stored);
+        known.flatten().unwrap_or_else(|| name.to_string())
+    });
+    let reply = PersonsReply {
+        to: named.as_deref(),
+        ends: post.ends,
+    };
+    let answer = post_persons_reply(
+        repo_path,
+        post.from_agent,
+        thread_key,
+        post.kind.trim(),
+        post.body,
+        post.branch,
+        reply,
+    )?;
+    // Only the answer form of an ask expects one to be open.
+    let expects_ask = post.ends == ReplyEnds::AskedByOthers;
+    let note = crate::mcp::a2a::answer_note(&answer)
+        .filter(|_| expects_ask || answer.incomplete.is_some());
+    handed_over(
+        repo_path,
+        Some(thread_key.to_string()),
+        answer.messages,
+        note,
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -1653,29 +1770,25 @@ pub async fn cmd_inbox_post(
             } else {
                 body
             };
-        let recipient = crate::mcp::a2a::recipient_of(&repo_path, to_agent.as_deref());
-        let message = crate::engine::agent_bus::post_thread_message(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            recipient.stored.as_deref(),
-            Some(&thread_key),
-            effective_kind,
-            &effective_body,
-            branch.as_deref(),
-        )?;
-        Ok(posted_receipt(
-            &repo_path,
-            Some(thread_key),
-            &recipient,
-            message,
-        ))
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: to_agent.as_deref(),
+            thread_key: Some(&thread_key),
+            kind: effective_kind,
+            body: &effective_body,
+            branch: branch.as_deref(),
+            ends: Default::default(),
+        };
+        post_from_person(&repo_path, &post)
     })
     .await
 }
 
-/// Posts a reply or direct/broadcast coordination message onto `messages.json`.
+/// Posts a reply or direct/broadcast coordination message onto `messages.json`. A reply on a thread
+/// answers the agents that wait for a person there (see [`post_from_person`]); with `settle` it
+/// ends every ask there.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_worktree_send_message(
     repo_path: String,
     from_agent: String,
@@ -1684,24 +1797,25 @@ pub async fn cmd_worktree_send_message(
     kind: Option<String>,
     body: String,
     branch: Option<String>,
+    settle: Option<bool>,
 ) -> Result<InboxMessageReceipt, IpcError> {
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let effective_kind = kind.as_deref().unwrap_or("note");
-        let recipient = crate::mcp::a2a::recipient_of(&repo_path, to_agent.as_deref());
-        let message = crate::engine::agent_bus::post_thread_message(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            recipient.stored.as_deref(),
-            thread_key.as_deref(),
-            effective_kind,
-            &body,
-            branch.as_deref(),
-        )?;
-        let thread_key = message.thread_key.clone();
-        Ok(posted_receipt(&repo_path, thread_key, &recipient, message))
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: to_agent.as_deref(),
+            thread_key: thread_key.as_deref(),
+            kind: kind.as_deref().unwrap_or("note"),
+            body: &body,
+            branch: branch.as_deref(),
+            ends: if settle.unwrap_or(false) {
+                crate::engine::agent_bus::ReplyEnds::All
+            } else {
+                Default::default()
+            },
+        };
+        post_from_person(&repo_path, &post)
     })
     .await
 }
@@ -1743,7 +1857,8 @@ pub async fn cmd_inbox_withdraw(
     .await
 }
 
-/// Posts a developer answer onto an open structured ask thread (`thread_key`).
+/// Posts what a person entered in the answer form of a structured ask on `thread_key`. It ends every
+/// ask that somebody else has open there.
 #[tauri::command(async)]
 pub async fn cmd_inbox_answer(
     repo_path: String,
@@ -1754,27 +1869,16 @@ pub async fn cmd_inbox_answer(
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let answer = crate::engine::agent_bus::answer_open_ask(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            &thread_key,
-            &body,
-            Default::default(),
-        )?;
-        let delivery = crate::mcp::a2a::deliver_answer(&repo_path, &answer);
-        let message = answer
-            .messages
-            .into_iter()
-            .next()
-            .ok_or_else(|| CommandError::plain("the answer was not stored"))?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: Some(thread_key),
-            message,
-            delivery_outcome: delivery["delivery_outcome"].as_str().map(str::to_string),
-            note: delivery["note"].as_str().map(str::to_string),
-        })
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: None,
+            thread_key: Some(&thread_key),
+            kind: "reply",
+            body: &body,
+            branch: None,
+            ends: crate::engine::agent_bus::ReplyEnds::AskedByOthers,
+        };
+        reply_from_person(&repo_path, &thread_key, &post)
     })
     .await
 }
@@ -2067,28 +2171,49 @@ mod tests {
         }]});
         std::fs::write(lanes.join("remote_peers.json"), known.to_string()).unwrap();
 
-        for to in ["remote:0123456789abcdef:claude:bob", "bob@laptop"] {
-            let recipient = crate::mcp::a2a::recipient_of(repo, Some(to));
-            let message = crate::engine::agent_bus::post_thread_message(
-                repo,
-                crate::engine::agent_bus::MessageOrigin::Person,
-                "developer",
-                recipient.stored.as_deref(),
-                Some("plan"),
-                "reply",
-                "use 8080",
-                None,
-            )
-            .unwrap();
-            let receipt = posted_receipt(repo, message.thread_key.clone(), &recipient, message);
-            assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
-            assert_eq!(
-                receipt.message.to_agent.as_deref(),
-                Some("remote:0123456789abcdef:claude:bob")
-            );
-            let note = receipt.note.expect("the reason");
-            assert!(note.starts_with("not_an_agent:"), "{note}");
+        let bob = "remote:0123456789abcdef:claude:bob";
+        let post = |to: &str, thread: &str, kind: &str| {
+            let post = PersonsPost {
+                from_agent: "developer",
+                to_agent: Some(to),
+                thread_key: Some(thread),
+                kind,
+                body: "use 8080",
+                branch: None,
+                ends: Default::default(),
+            };
+            post_from_person(repo, &post).unwrap()
+        };
+        for to in [bob, "bob@laptop"] {
+            for kind in ["reply", "note"] {
+                let receipt = post(to, "plan", kind);
+                assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
+                assert_eq!(receipt.message.to_agent.as_deref(), Some(bob));
+                let note = receipt.note.expect("the reason");
+                assert!(note.starts_with("not_an_agent:"), "{note}");
+            }
         }
+
+        // The same is said when another agent, who waits on the thread, gets the reply first.
+        crate::engine::agent_bus::post_peer_message(
+            repo,
+            crate::engine::agent_bus::MessageOrigin::Agent,
+            "claude:waits",
+            Some("developer"),
+            Some("port"),
+            "ask",
+            "which port?",
+            None,
+            None,
+            1,
+            crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        let receipt = post("bob@laptop", "port", "reply");
+        assert_eq!(receipt.message.to_agent.as_deref(), Some("claude:waits"));
+        let note = receipt.note.expect("the reason");
+        let expected = format!("Not delivered to {bob} (not_an_agent:");
+        assert!(note.contains(&expected), "{note}");
     }
 
     #[test]

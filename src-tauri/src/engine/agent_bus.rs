@@ -51,11 +51,15 @@ pub(crate) mod restack_hold;
 pub(crate) mod run_siblings;
 pub mod split_groups;
 
-pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
+pub use asks::{
+    answer_open_ask, post_persons_reply, withdraw_open_ask, AskAnswer, AskWithdrawal, PersonsReply,
+    ReplyEnds,
+};
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
-    first_free, fitted_peer_id, identity_token, is_sender, job_id_from, name_clash, names_on_rows,
-    reserved_selector, role_sender_note, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
+    first_free, fitted_peer_id, identity_token, is_sender, is_session_form, job_id_from,
+    name_clash, names_on_rows, reserved_selector, role_sender_note, HeldAs, NameUse,
+    MAX_FORMER_IDS, MAX_ROLE_LEN,
 };
 pub use identity::{
     is_group_selector, job_id_for_task, live_peers_except, resolve_peer_class, selector_class_of,
@@ -3315,12 +3319,14 @@ fn plan_lanes_claims_transfer_locked(
     let to_record = find_peer_for_selector(&peers_state.peers, to_peer);
 
     // A lane can match by its session alone, and an id that is no UUID may be a session of another
-    // provider too: a lane under an id such a peer has, or had before a rename, is that peer's.
+    // provider too: a lane under the id of such a peer, or one it had before, is that peer's.
+    let had_id = |p: &PeerRecord, id: &String| p.former_ids.contains(id) || is_session_form(p, id);
     let is_anothers = |lane: &AgentLaneClaim, record: Option<&PeerRecord>| {
         record.is_some_and(|own| {
-            let was_own = own.former_ids.contains(&lane.agent_id);
+            let id = &lane.agent_id;
+            let is_own = own.peer_id == *id || had_id(own, id);
             peers_state.peers.iter().any(|p| {
-                (p.peer_id == lane.agent_id || (!was_own && p.former_ids.contains(&lane.agent_id)))
+                (p.peer_id == *id || (!is_own && had_id(p, id)))
                     && p.peer_id != own.peer_id
                     && !own
                         .provider_session_id
@@ -3745,7 +3751,7 @@ impl MessageOrigin {
 
 /// Sender names the UI uses for a person. An agent may not post under one, because the
 /// receiving agent and the inbox view read them as "the person using GitPulse".
-fn is_reserved_person_name(name: &str) -> bool {
+pub(crate) fn is_reserved_person_name(name: &str) -> bool {
     let name = name.trim();
     ["developer", "human", "human-dev", "user"]
         .iter()
@@ -4078,8 +4084,7 @@ struct PreparedBusMessage {
     remote: Option<remote::RemoteOrigin>,
     /// [`AgentBusMessage::send_id`], set after the checks here. Only on a row with a thread.
     send_id: Option<String>,
-    /// The asks [`withdraw_open_ask`] settled that this row ends. Any other row's are worked out
-    /// when it is stored ([`asks::closed_by`]).
+    /// The asks the row ends, when [`asks`] has settled that. Else [`asks::closed_by`] says.
     closes: Option<Vec<u64>>,
 }
 
@@ -4448,9 +4453,9 @@ fn append_bus_message_in_lock(
     let (stored_hop, ceiling) = turn.unwrap_or((stored_hop, ceiling));
 
     let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
-    let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
+    let thread_key = prepared.t_key.as_deref().filter(|_| ends_or_opens);
     let closes = prepared.closes.clone().or_else(|| {
-        let key = closes?;
+        let key = thread_key?;
         // Without the registry a name is only itself.
         let peers: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
@@ -4552,15 +4557,21 @@ fn post_message_locked(
     with_bus_lock(&lanes_dir, true, || {
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
-    .inspect(show_in_app_inbox)
+    .inspect(|stored| show_in_app_inbox(&lanes_dir, stored))
 }
 
-/// Adds a stored row to the app's own inbox: an ask opens an entry and what ends it removes one.
-fn show_in_app_inbox(persisted: &AgentBusMessage) {
+/// Adds a stored row to the app's own inbox: an ask opens an entry, and what ends the last ask of
+/// a thread removes it. Call it after the bus lock is released.
+fn show_in_app_inbox(lanes_dir: &Path, persisted: &AgentBusMessage) {
     #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(persisted);
+    crate::workbench::notifications::sync_graft_inbox_message(
+        persisted,
+        asks::still_waiting(lanes_dir, persisted)
+            .as_ref()
+            .map(|(ask, ended_newer)| (ask, *ended_newer)),
+    );
     #[cfg(any(test, not(feature = "gui")))]
-    let _ = persisted;
+    let _ = (lanes_dir, persisted);
 }
 
 /// Reads `messages.json` for a path that cannot repair it. An over-cap or corrupt file is
@@ -8903,8 +8914,7 @@ pub fn create_work_handoff(
         Ok((handoff, msg))
     })?;
 
-    #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(&msg);
+    show_in_app_inbox(&lanes_dir, &msg);
     Ok((handoff, msg))
 }
 
@@ -9129,8 +9139,7 @@ pub fn transition_work_handoff(
     }
 
     release_work_ref_if_ended(&repo, &handoff);
-    #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(&msg);
+    show_in_app_inbox(&lanes_dir, &msg);
     Ok((handoff, msg))
 }
 

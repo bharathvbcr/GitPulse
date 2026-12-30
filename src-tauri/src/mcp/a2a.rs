@@ -2271,6 +2271,19 @@ pub(crate) fn deliver_posted_message(repo_path: &str, message: &AgentBusMessage)
     deliver_to_recipient(repo_path, &recipient, message)
 }
 
+/// What whoever answered should know about it, when there is something.
+pub(crate) fn answer_note(answer: &agent_bus::AskAnswer) -> Option<String> {
+    if let Some(why) = &answer.incomplete {
+        return Some(format!(
+            "Not every agent that asked was answered: {}. The rest still wait, and answering again reaches just those.",
+            why.message()
+        ));
+    }
+    (!answer.open_ask).then(|| {
+        "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it.".to_string()
+    })
+}
+
 /// Delivers every row of an answer. The first row's outcome is the answer's own; `deliveries`
 /// has each one when several agents had asked.
 pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> Value {
@@ -2280,15 +2293,8 @@ pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> 
         .map(|message| deliver_posted_message(repo_path, message))
         .collect();
     let mut out = each.first().cloned().unwrap_or_else(|| json!({}));
-    if let Some(why) = &answer.incomplete {
-        out["note"] = json!(format!(
-            "Not every agent that asked was answered: {}. The rest still wait, and answering again reaches just those.",
-            why.message()
-        ));
-    } else if !answer.open_ask {
-        out["note"] = json!(
-            "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it."
-        );
+    if let Some(note) = answer_note(answer) {
+        out["note"] = json!(note);
     }
     out["open_ask"] = json!(answer.open_ask);
     for (row, message) in each.iter_mut().zip(&answer.messages) {

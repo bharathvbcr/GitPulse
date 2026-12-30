@@ -210,6 +210,8 @@ export interface BatchResolveResult {
   resolvedKeys: string[];
   skippedCount: number;
   errors: string[];
+  /** What the receipts say besides, such as an agent that was not reached, by thread. */
+  notes: string[];
   updatedThreads: AgentInboxThread[];
 }
 
@@ -233,6 +235,7 @@ export async function batchResolveThreadsWithNote(
   const invokeFn = deps.invoke ?? invoke;
   const resolvedKeys: string[] = [];
   const errors: string[] = [];
+  const notes: string[] = [];
   let skippedCount = 0;
 
   const updatedThreads = params.threads.map((t) => ({
@@ -258,8 +261,12 @@ export async function batchResolveThreadsWithNote(
           threadKey: thread.thread_key,
           kind,
           body: trimmed,
+          // Resolving ends every ask on the thread, also the person's own.
+          settle: thread.status === "open",
         });
         persistedMsg = receipt?.message ?? null;
+        const problem = undeliveredNote(receipt);
+        if (problem) notes.push(`${thread.thread_key}: ${problem}`);
       }
 
       const now = Date.now();
@@ -285,7 +292,7 @@ export async function batchResolveThreadsWithNote(
     }
   }
 
-  return { resolvedKeys, skippedCount, errors, updatedThreads };
+  return { resolvedKeys, skippedCount, errors, notes, updatedThreads };
 }
 
 export function extractTaskIdFromThreadKey(threadKey: string): string | null {
@@ -640,11 +647,11 @@ export async function replyToTaskThread(
     body: string;
   },
   deps: CollaborationDeps = {}
-): Promise<AgentBusMessage | null> {
+): Promise<InboxMessageReceipt> {
   const trimmed = params.body.trim();
   if (!trimmed) throw new Error("Reply text is required.");
   const invokeFn = deps.invoke ?? invoke;
-  const receipt = await invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
+  return invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
     repoPath: params.repoPath,
     fromAgent: "developer",
     toAgent: params.toAgent ?? undefined,
@@ -652,7 +659,6 @@ export async function replyToTaskThread(
     kind: "reply",
     body: trimmed,
   });
-  return receipt?.message ?? null;
 }
 
 export async function postTaskAgentAsk(
@@ -933,6 +939,29 @@ export async function answerInboxAsk(params: {
     threadKey: params.threadKey,
     body: params.body,
   });
+}
+
+/**
+ * Sends what a person wrote on a thread. Only the answer form of an open structured ask
+ * (`answersAsk`) ends every ask others have there; free text is a reply like any other, so it
+ * leaves the person's own ask, and one agent's question to another, open.
+ */
+export async function respondToThread(params: {
+  repoPath: string;
+  thread: Pick<AgentInboxThread, "thread_key" | "from_agent" | "ask_type" | "status">;
+  body: string;
+  answersAsk: boolean;
+}): Promise<InboxMessageReceipt> {
+  const { repoPath, thread, body } = params;
+  if (params.answersAsk && thread.ask_type !== null && thread.status === "open") {
+    return answerInboxAsk({ repoPath, threadKey: thread.thread_key, body });
+  }
+  return replyToTaskThread({ repoPath, threadKey: thread.thread_key, toAgent: thread.from_agent, body });
+}
+
+/** Whether the backend takes `name` for a person, not for an agent. */
+export function isPersonName(name: string | null | undefined): boolean {
+  return ["developer", "human", "human-dev", "user"].includes(name?.trim().toLowerCase() ?? "");
 }
 
 /**
