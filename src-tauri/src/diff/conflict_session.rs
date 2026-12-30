@@ -1173,6 +1173,20 @@ pub fn list_conflicted_paths(repo_path: &str) -> Result<Vec<String>, CommandErro
     Ok(paths)
 }
 
+/// Whether [`extract_stage_blobs`] reads this side.
+fn readable(entry: &&ConflictStage) -> bool {
+    entry.mode != "160000" && entry.size <= MAX_BYTES as u64
+}
+
+/// The bytes [`extract_stage_blobs`] would read.
+pub(crate) fn stage_bytes(snap: &ConflictSnapshot) -> usize {
+    snap.stages
+        .iter()
+        .filter(readable)
+        .map(|entry| entry.size as usize)
+        .sum()
+}
+
 /// A conflict file key with its `base`, `ours` and `theirs` stage blobs, each
 /// `None` when that index stage is absent.
 pub type StageBlobs = (
@@ -1190,8 +1204,6 @@ pub fn extract_stage_blobs(
 ) -> Result<StageBlobs, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stage = |num: u8| snap.stages.iter().find(|s| s.stage == num);
-    let readable =
-        |entry: &&ConflictStage| entry.mode != "160000" && entry.size <= MAX_BYTES as u64;
     // Every side that is read is read in one `cat-file --batch` (three sides
     // of at most 16 MiB each fit its 64 MiB output bound); a side git did
     // not name in full is read on its own, as all of them used to be.

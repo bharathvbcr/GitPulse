@@ -3453,6 +3453,9 @@ pub struct ToolConfigView {
     pub config: ToolConfig,
     pub path: String,
     pub stale: Vec<StalePath>,
+    /// See [`auto_resolve_unavailable`]: the saved setting has no effect then.
+    #[serde(default)]
+    pub auto_resolve_unavailable: Option<String>,
 }
 
 /// What the cached copy was read from: path plus the file's modification time
@@ -6092,6 +6095,7 @@ pub fn view() -> Result<ToolConfigView, String> {
         config,
         path: path.display().to_string(),
         stale,
+        auto_resolve_unavailable: auto_resolve_unavailable().map(str::to_string),
     })
 }
 
@@ -6211,8 +6215,9 @@ pub(crate) fn personal_auto_resolve_conflicts() -> bool {
 /// Why turning on [`LandQueueSettings::auto_resolve_conflicts`] would do nothing.
 pub(crate) fn auto_resolve_unavailable() -> Option<&'static str> {
     (is_redirected() || crate::path_layout::folders_moved_by_environment()).then_some(
-        "Conflicts are not settled by rule while an environment variable says where Waylode \
-         keeps its settings or its state. Start Waylode without it to turn this on",
+        "A merge or restack of one branch settles no conflicts by rule while an environment \
+         variable says where Waylode keeps its settings or its state. Start Waylode without \
+         it to use this",
     )
 }
 
@@ -8037,6 +8042,7 @@ mod tests {
             assert!(land_queue().auto_resolve_conflicts, "{variable}");
             assert!(!personal_auto_resolve_conflicts(), "{variable}");
             assert!(auto_resolve_unavailable().is_some(), "{variable}");
+            assert!(view().unwrap().auto_resolve_unavailable.is_some());
         }
     }
 

@@ -202,6 +202,8 @@ export interface ToolConfigView {
   };
   path: string;
   stale: Array<{ field: string; path: string; reason: string; detail: string }>;
+  /** Why `auto_resolve_conflicts` has no effect in this run, whatever is saved. */
+  auto_resolve_unavailable?: string | null;
 }
 
 export interface PreflightReport {

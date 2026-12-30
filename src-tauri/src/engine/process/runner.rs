@@ -1660,6 +1660,9 @@ fn admit_and_spawn(
         Some(cancelled) if refusal == Refusal::Cancelled => cancelled,
         _ => refusal_message_at(label, refusal, level),
     })?;
+    // The wait for the slot took from what `within_deadline` leaves too.
+    let timeout = cut_to_deadline(timeout);
+    validate_spawn_timeout(label, timeout)?;
     gate.note_admitted_label(label);
     on_admitted();
 

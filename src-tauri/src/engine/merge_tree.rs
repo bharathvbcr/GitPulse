@@ -356,8 +356,8 @@ pub(crate) fn prepare_with_message(
         None if squash => format!("Merge branch '{branch}' (squashed)"),
         None => format!("Merge branch '{branch}' into {target}"),
     };
-    let message =
-        crate::engine::conflict_service::name_settled(&message, &auto.files).map_err(refused)?;
+    let message = crate::engine::conflict_service::name_settled(repo, &message, &auto.files)
+        .map_err(refused)?;
     let second = if squash { None } else { Some(branch_sha) };
     commit_tree(repo, &merged_tree, target_sha, second, &message, gate)
 }
