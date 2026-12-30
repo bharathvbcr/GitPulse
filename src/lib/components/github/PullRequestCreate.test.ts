@@ -80,4 +80,30 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     expect(source).toContain('"cmd_github_pr_fill_from_commits"');
     expect(source).toContain('"cmd_github_generate_pr_draft"');
   });
+
+  it("adapts labels and metadata inputs for GitLab merge requests and never calls Bitbucket PRs MRs", () => {
+    const gitlabHtml = render(PullRequestCreate, {
+      props: {
+        repoPath: "/repo",
+        repository: "gitlab.com/acme/app",
+        forgeKind: "git_lab",
+        headBranch: "feat/gl",
+        unpublished: false,
+        defaultBase: "main",
+        onCreated: () => {},
+        onCancel: () => {},
+      },
+    }).body;
+    expect(gitlabHtml).toContain("Open merge request…");
+    expect(gitlabHtml).toContain('aria-label="Merge Request title"');
+    expect(gitlabHtml).toContain('aria-label="Labels"');
+    expect(gitlabHtml).not.toContain('aria-label="Reviewers"');
+    expect(gitlabHtml).not.toContain('aria-label="Assignees"');
+
+    // Remote panel banner must use forgePrNoun (Pull Requests for Bitbucket, Merge Requests for GitLab).
+    expect(panel).toContain("Open {forgeKindLabel(discoveredForge.kind)} {forgePrNoun(discoveredForge.kind)}s");
+    expect(panel).not.toContain("Open {forgeKindLabel(discoveredForge.kind)} MRs");
+    expect(panel).toContain("{#if capabilities.create}");
+    expect(panel).toContain("{#if capabilities.view_detail}");
+  });
 });

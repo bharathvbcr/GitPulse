@@ -171,7 +171,15 @@
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    defaultForgeCapabilities,
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    type ForgeCapabilities,
+    type ForgeKind,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   let { active = true }: { active?: boolean } = $props();
   // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
@@ -209,6 +217,18 @@
 
   // Replaced whole by each read, never edited in place.
   let ctx = $state.raw<GitHubContext | null>(null);
+
+  const forgeKind = $derived<ForgeKind>(ctx?.forge_kind ?? discoveredForge?.kind ?? "git_hub");
+  const capabilities = $derived<ForgeCapabilities>(ctx?.capabilities ?? defaultForgeCapabilities(forgeKind));
+  const isGitHub = $derived(forgeKind === "git_hub");
+  const prNoun = $derived(forgePrNoun(forgeKind));
+  const prNounLower = $derived(prNoun.toLowerCase());
+  const prSectionHeading = $derived.by(() => {
+    if (forgeKind === "git_lab") {
+      return prState === "all" ? "All Merge Requests" : `${PR_STATE_LABELS[prState]} Merge Requests`;
+    }
+    return PR_STATE_HEADINGS[prState];
+  });
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -1402,6 +1422,7 @@
    * the detail reads any number on its own.
    */
   async function revealPr(number: number, tab: PullRequestTab = "overview") {
+    if (!capabilities.view_detail) return;
     const listed = listedPrs.some((pr) => pr.number === number);
     const next = revealPullRequest(placement, { number, tab }, listed);
     // A row the filter hides draws no detail.
@@ -1416,6 +1437,7 @@
   }
 
   function togglePr(number: number) {
+    if (!capabilities.view_detail) return;
     placement = togglePullRequestRow(placement, number);
   }
 
@@ -1719,6 +1741,8 @@
     {number}
     slug={prSlug}
     {showTitle}
+    {forgeKind}
+    {capabilities}
     initialTab={tab}
     listHeadOid={pr?.head_oid}
     revision={pr ? `${pr.updated_at}\u0000${pr.ci_status}` : String(pinnedRevision)}
@@ -1747,7 +1771,7 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeKindLabel(forgeKind)}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -1770,7 +1794,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if isGitHub && prCreateUrl}
         <button
           type="button"
           class="gp-btn"
@@ -1783,7 +1807,7 @@
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url}
+      {#if isGitHub && ctx?.html_url}
         <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
           Actions
         </button>
@@ -1829,7 +1853,7 @@
         data-size="sm"
         onclick={() => (forgeModalOpen = true)}
       >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
+        Open {forgeKindLabel(discoveredForge.kind)} {forgePrNoun(discoveredForge.kind)}s
       </button>
     </div>
   {/if}
@@ -2032,7 +2056,8 @@
         <section>
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
-              <h3 class="gp-label">{prViewMode === "inbox" ? "Cross-repository PR inbox" : PR_STATE_HEADINGS[prState]}</h3>
+              <h3 class="gp-label">{prViewMode === "inbox" && isGitHub ? "Cross-repository PR inbox" : prSectionHeading}</h3>
+              {#if isGitHub}
               <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view" data-testid="pr-view-switcher">
                 <button
                   type="button"
@@ -2073,6 +2098,7 @@
                   <span>Cross-repository inbox</span>
                 </button>
               </div>
+              {/if}
             </div>
             <div class="flex items-center gap-2">
               {#if prViewMode === "repo" && prFilterOn && !prSearch}
@@ -2080,14 +2106,17 @@
                   {visiblePrs.length} of {activePrs.length}
                 </span>
               {/if}
-              {#if prViewMode === "repo"}
+              {#if prViewMode === "repo" || !isGitHub}
+                {#if capabilities.create}
                 <button
                   type="button"
                   class="gp-btn flex items-center gap-1"
                   data-size="sm"
+                  data-testid="pr-create-toggle"
                   aria-expanded={creatingPr}
                   onclick={() => (creatingPr = !creatingPr)}
-                ><Plus size={12} /> New pull request</button>
+                ><Plus size={12} /> New {prNounLower}</button>
+                {/if}
               {:else}
                 <button
                   type="button"
@@ -2198,10 +2227,12 @@
               </div>
             {/if}
           {:else}
-          {#if creatingPr && $currentRepoPath}
+          {#if creatingPr && capabilities.create && $currentRepoPath}
             <PullRequestCreate
               repoPath={$currentRepoPath}
               repository={repositoryRef(ctx.host, ctx.owner, ctx.repo)}
+              {forgeKind}
+              {capabilities}
               headBranch={currentBranch}
               unpublished={currentUnpublished}
               remotes={ctx.remotes}
@@ -2245,7 +2276,7 @@
             </div>
           {/if}
 
-          {#if prState === "open" && ctx.pull_requests.length > 0 && $currentRepoPath}
+          {#if isGitHub && prState === "open" && ctx.pull_requests.length > 0 && $currentRepoPath}
             <div class="mb-3" data-testid="repo-merge-queue-orchestration">
               <PrOrchestrationPanel
                 repoPath={$currentRepoPath}
@@ -2378,14 +2409,14 @@
                 }}
               />
             </label>
-            {#if directLookupAvailable && directLookupNumber !== null}
+            {#if capabilities.view_detail && directLookupAvailable && directLookupNumber !== null}
               <button
                 type="button"
                 class="gp-btn border-accent/35 text-accent"
                 data-size="sm"
                 onclick={openDirectPrLookup}
               >
-                Open PR #{directLookupNumber}
+                Open {forgeKind === "git_lab" ? "MR" : "PR"} #{directLookupNumber}
               </button>
             {/if}
             {#if prSearchOffered}
@@ -2504,7 +2535,7 @@
                     data-focused={rowFocused ? "true" : undefined}
                     data-stack-depth={row.depth}
                     role="group"
-                    aria-label="Pull request #{pr.number}"
+                    aria-label="{prNoun} #{pr.number}"
                     tabindex="-1"
                     onfocusin={() => (focusedPrNumber = pr.number)}
                   >
@@ -2512,14 +2543,18 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <button
-                          type="button"
-                          class="min-w-0 truncate text-left hover:text-accent"
-                          aria-expanded={rowOpen}
-                          data-tip-pr={pr.number}
-                          data-tip-pr-repo={$currentRepoPath}
-                          onclick={() => togglePr(pr.number)}
-                        >#{pr.number} {pr.title}</button>
+                        {#if capabilities.view_detail}
+                          <button
+                            type="button"
+                            class="min-w-0 truncate text-left hover:text-accent"
+                            aria-expanded={rowOpen}
+                            data-tip-pr={pr.number}
+                            data-tip-pr-repo={$currentRepoPath}
+                            onclick={() => togglePr(pr.number)}
+                          >#{pr.number} {pr.title}</button>
+                        {:else}
+                          <span class="min-w-0 truncate text-left">#{pr.number} {pr.title}</span>
+                        {/if}
                         {#if groupByStack && row.stackSize > 1}
                           <span
                             class="gp-chip font-mono"
@@ -2627,16 +2662,19 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
+                      {#if capabilities.view_detail}
                       <button
                         type="button"
                         onclick={() => togglePr(pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={rowOpen}
                         title={rowOpen ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${rowOpen ? "Hide" : "Show"} details for pull request #${pr.number}`}
+                        aria-label={`${rowOpen ? "Hide" : "Show"} details for ${prNounLower} #${pr.number}`}
                       >
                         {#if rowOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
+                      {/if}
+                      {#if isGitHub}
                       <button
                         type="button"
                         onclick={() => void openPrWorktree(pr.number)}
@@ -2657,12 +2695,13 @@
                       >
                         <GitBranch size={14} />
                       </button>
+                      {/if}
                       <button
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeKindLabel(forgeKind)}"
+                        aria-label={`Open ${prNoun} #${pr.number} on ${forgeKindLabel(forgeKind)}`}
                       >
                         <ExternalLink size={14} />
                       </button>

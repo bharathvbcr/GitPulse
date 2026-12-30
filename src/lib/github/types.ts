@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { ForgeRepoRef } from "../forge/client";
+import type { ForgeCapabilities, ForgeKind, ForgeRepoRef } from "../forge/client";
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 
 export type { ReleaseInfo };
@@ -1039,6 +1039,10 @@ export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
   host: string;
   html_url: string;
+  /** Which forge backs this context (`git_hub`, `git_lab`, `bitbucket`). */
+  forge_kind?: ForgeKind;
+  /** Capability matrix declared by the active forge provider. */
+  capabilities?: ForgeCapabilities;
   /** The Git remote the repository was found on (`origin`); empty when there is none. */
   remote_name?: string;
   /** Login `gh` is signed in as; null when it could not be read, which is "unknown", not "nobody". */
