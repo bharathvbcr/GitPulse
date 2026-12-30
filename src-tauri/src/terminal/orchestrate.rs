@@ -492,7 +492,8 @@ impl AgentsHere {
                 agent.interrupted = None;
                 agent.in_doubt = false;
                 agent.heard = number;
-                let had_line = std::mem::replace(&mut agent.line, agent.line || takes_line);
+                let had_line = agent.line;
+                agent.line |= takes_line;
                 self.prompt_put_back &= !had_line;
             }
             "tool_finished" | "permission_request" => {
