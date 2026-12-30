@@ -113,6 +113,7 @@ fn sample_clean_pr_report() -> PrPreflightReport {
         branch_protection: None,
         auto_merge_allowed: false,
         merge_gate_passes: false,
+        auto_merge_gate_passes: false,
         warnings: Vec::new(),
         blockers: Vec::new(),
     }

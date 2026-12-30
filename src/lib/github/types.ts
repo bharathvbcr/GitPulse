@@ -387,6 +387,8 @@ export interface PrPreflightReport {
   auto_merge_allowed?: boolean;
   /** Whether the host's merge gate, under that policy, lets this report through without an override. */
   merge_gate_passes?: boolean;
+  /** Whether the host's auto-merge gate, under that policy, lets this report through without an override. */
+  auto_merge_gate_passes?: boolean;
   warnings: string[];
   blockers: string[];
 }

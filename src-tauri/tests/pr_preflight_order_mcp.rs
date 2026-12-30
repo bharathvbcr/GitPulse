@@ -515,6 +515,7 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
         branch_protection: None,
         auto_merge_allowed: false,
         merge_gate_passes: false,
+        auto_merge_gate_passes: false,
         warnings: vec![],
         blockers: vec!["Local merge-tree detected 1 conflicting path(s) against main".into()],
     };
