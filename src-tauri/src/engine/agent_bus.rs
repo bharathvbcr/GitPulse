@@ -3504,9 +3504,12 @@ fn plan_lanes_claims_transfer_locked(
     }
     .or(process_wt)
     .or(recorded_wt);
+    // One that repeats the giver's checkout although the offer names another does not work there, and
+    // its lane with all that it holds is not to go with that worktree.
+    let is_repeated = !has_a_place && named_wt.is_some() && lane_wt.as_ref().is_some_and(is_givers);
     let to_wt = lane_wt
         .clone()
-        .filter(|own| has_a_place || named_wt.is_none() || !is_givers(own))
+        .filter(|_| !is_repeated)
         .or(named_wt)
         .or_else(|| {
             to_record
@@ -3515,6 +3518,10 @@ fn plan_lanes_claims_transfer_locked(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| lasting_checkout(lanes_dir, repo_path.trim()));
+    let lane_wt = lane_wt.map(|own| match is_repeated {
+        true => lasting_checkout(lanes_dir, &own),
+        false => own,
+    });
 
     let LaneOwnerFromPeer {
         pid: to_pid,
@@ -20180,6 +20187,55 @@ mod tests {
             assert_eq!(lane.branch, branch);
             release_lane(anchor, to).unwrap();
         }
+    }
+
+    /// A receiver that repeats the giver's linked worktree when it accepts, while the offer names
+    /// another, keeps its claims when the giver's is removed.
+    #[test]
+    fn a_receiver_that_repeats_the_givers_worktree_does_not_go_with_it() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [givers, workers] = ["givers", "workers"].map(|name| dir.path().join(name));
+        let [givers_wt, workers_wt] = [&givers, &workers].map(|path| path.to_str().unwrap());
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "--detach", givers_wt],
+            &["worktree", "add", "-q", "--detach", workers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        let (from, to, given) = ("claude:from", "claude:to", ["src/given.rs".to_string()]);
+        let own = ["src/own.rs".to_string()];
+        register_or_update_lane(anchor, to, "feat/own", None, &[], &own, &[]).unwrap();
+        register_or_update_lane(anchor, from, "main", Some(givers_wt), &[], &given, &[]).unwrap();
+        let (_, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let path = Some(workers_wt);
+        let moved = with_bus_lock(&lanes_dir, true, || {
+            plan_lanes_claims_transfer_locked(
+                &lanes_dir,
+                givers_wt,
+                true,
+                from,
+                to,
+                &given,
+                &[],
+                path,
+                false,
+                now_epoch_ms(),
+            )?
+            .write()
+        })
+        .unwrap();
+        assert_eq!(moved.to_worktree, workers_wt);
+        // The branch is the one that the receiver named itself.
+        assert_eq!(moved.to_lane.branch, "feat/own");
+        std::fs::remove_dir_all(&givers).unwrap();
+        let lanes = list_live_lanes(anchor).unwrap();
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        assert_eq!(lanes[0].claimed_files, ["src/given.rs", "src/own.rs"]);
+        let lane = lanes[0].worktree_path.as_deref().unwrap();
+        assert!(same_worktree_path(lane, anchor), "{lane}");
     }
 
     /// A lane that names no worktree keeps naming none, but the answer says where the files went, and
