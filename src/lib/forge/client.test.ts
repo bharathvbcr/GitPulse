@@ -12,12 +12,16 @@ const recordVerdict = vi.hoisted(() => vi.fn());
 vi.mock("../stores/harnessStore", () => ({ harnessStore: { recordVerdict } }));
 
 import {
+  BITBUCKET_CAPABILITIES,
   buildWorkbenchTaskFromImport,
+  defaultForgeCapabilities,
   deleteIntegrationToken,
   discoverForgeRemote,
   forgeCount,
   forgeKindLabel,
   forgePrNoun,
+  GITHUB_CAPABILITIES,
+  GITLAB_CAPABILITIES,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
@@ -45,6 +49,33 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrNoun("git_hub")).toBe("Pull Request");
+  });
+
+  it("declares accurate default capabilities per forge kind", () => {
+    expect(defaultForgeCapabilities("git_hub")).toEqual(GITHUB_CAPABILITIES);
+    expect(defaultForgeCapabilities("git_lab")).toEqual(GITLAB_CAPABILITIES);
+    expect(defaultForgeCapabilities("bitbucket")).toEqual(BITBUCKET_CAPABILITIES);
+    expect(GITLAB_CAPABILITIES).toEqual({
+      view_detail: true,
+      view_diff: true,
+      create: true,
+      approve: true,
+      merge: true,
+      inline_threads: false,
+      check_logs: false,
+      update_branch: false,
+    });
+    expect(BITBUCKET_CAPABILITIES).toEqual({
+      view_detail: false,
+      view_diff: false,
+      create: false,
+      approve: false,
+      merge: false,
+      inline_threads: false,
+      check_logs: false,
+      update_branch: false,
+    });
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {

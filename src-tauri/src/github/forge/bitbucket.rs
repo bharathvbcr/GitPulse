@@ -8,8 +8,9 @@
 
 use super::{
     forge_http_request, is_valid_forge_segment, lookup_forge_token, validate_forge_note_body,
-    validate_https_api_base, ForgeIssue, ForgeKind, ForgeListing, ForgeNoteReceipt,
-    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage, ForgeRepoRef,
+    validate_https_api_base, ForgeCapabilities, ForgeIssue, ForgeKind, ForgeListing,
+    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage,
+    ForgeRepoRef,
 };
 use crate::github::{PrState, PR_PAGE_MAX_SIZE};
 use crate::ipc_error::CommandError;
@@ -134,6 +135,10 @@ impl ForgeProvider for BitbucketProvider {
         ForgeKind::Bitbucket
     }
 
+    fn capabilities(&self) -> ForgeCapabilities {
+        ForgeCapabilities::bitbucket()
+    }
+
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -222,9 +227,17 @@ struct BbBranch {
 }
 
 #[derive(Debug, Deserialize)]
+struct BbCommit {
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BbEndpoint {
     #[serde(default)]
     branch: Option<BbBranch>,
+    #[serde(default)]
+    commit: Option<BbCommit>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -395,15 +408,18 @@ fn map_bitbucket_prs(values: Vec<BbPrRaw>) -> Vec<ForgePullRequest> {
                     }
                 })
                 .unwrap_or_default();
+            let (head_ref, head_oid) = match pr.source {
+                Some(s) => (
+                    s.branch.map(|b| b.name).unwrap_or_default(),
+                    s.commit.map(|c| c.hash).unwrap_or_default(),
+                ),
+                None => (String::new(), String::new()),
+            };
             ForgePullRequest {
                 number: pr.id,
                 title: pr.title,
                 state: pr.state.to_ascii_uppercase(),
-                head_ref: pr
-                    .source
-                    .and_then(|s| s.branch)
-                    .map(|b| b.name)
-                    .unwrap_or_default(),
+                head_ref,
                 base_ref: pr
                     .destination
                     .and_then(|d| d.branch)
@@ -419,6 +435,7 @@ fn map_bitbucket_prs(values: Vec<BbPrRaw>) -> Vec<ForgePullRequest> {
                 created_at: pr.created_on,
                 updated_at: pr.updated_on,
                 author,
+                head_oid,
             }
         })
         .collect()

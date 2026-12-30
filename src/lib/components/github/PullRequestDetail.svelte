@@ -3,6 +3,13 @@
 
 <script lang="ts">
   import { preflightForMerge, type MergePreflight } from "./mergePreflight";
+  import {
+    defaultForgeCapabilities,
+    forgeKindLabel,
+    forgePrNoun,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../../forge/client";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -159,6 +166,8 @@
     initialTab = undefined,
     listHeadOid = undefined,
     showTitle = false,
+    forgeKind = "git_hub",
+    capabilities = undefined,
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
@@ -183,6 +192,10 @@
     listHeadOid?: string;
     /** Set when it stands without the list row that already carries its title. */
     showTitle?: boolean;
+    /** Active forge kind (`git_hub`, `git_lab`, `bitbucket`). */
+    forgeKind?: ForgeKind;
+    /** Capability matrix declared by the active forge provider. */
+    capabilities?: ForgeCapabilities;
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -207,6 +220,11 @@
      */
     revision?: string;
   } = $props();
+
+  const effectiveCapabilities = $derived(capabilities ?? defaultForgeCapabilities(forgeKind));
+  const isGitHub = $derived(forgeKind === "git_hub");
+  const prNoun = $derived(forgePrNoun(forgeKind));
+  const prNounLower = $derived(prNoun.toLowerCase());
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
   let detail = $state<PullRequestDetail | null>(null);
@@ -544,6 +562,7 @@
   }
 
   function toggleCheckDiagnostics(row: CheckRow) {
+    if (!effectiveCapabilities.check_logs) return;
     if (expandedCheckKey === row.key) {
       expandedCheckKey = null;
       return;
@@ -570,7 +589,7 @@
         listHeadAtRead = listHead;
         if (next.state === "OPEN") {
           void loadPreflight();
-          if (sharedPrOrder === undefined) {
+          if (isGitHub && sharedPrOrder === undefined) {
             void loadPrOrder();
           }
         }
@@ -850,6 +869,15 @@
     else void run({ kind: "merge", ...pinned, delete_branch: deleteBranch }, `Merged #${target.number}.`);
   }
   const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
+  const visibleTabs = $derived<readonly PullRequestTab[]>(
+    TABS.filter((id) =>
+      id === "conversation"
+        ? effectiveCapabilities.inline_threads
+        : id === "files"
+          ? effectiveCapabilities.view_diff
+          : true,
+    ),
+  );
   /** Unique per instance: a pinned detail can stand beside the same number's row. */
   const uid = $props.id();
   const tabGroup = $derived(`pr-${number}-${uid}`);
@@ -1044,6 +1072,7 @@
   }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
+    if (!effectiveCapabilities.inline_threads) return;
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
 
@@ -1133,6 +1162,7 @@
   }
 
   async function loadThreads(force = false) {
+    if (!effectiveCapabilities.inline_threads) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key && threads !== null) return;
     threadsGuard?.cancel();
@@ -1155,6 +1185,7 @@
 
   /** Reads the viewed marks of the head on screen; a moved head starts over with its own. */
   function loadViewed() {
+    if (!isGitHub) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (viewedKey === key) return;
     viewedSync?.dispose();
@@ -1180,6 +1211,7 @@
   }
 
   async function loadCommits() {
+    if (!isGitHub) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (commitsLoadedKey === key) return;
     commitsGuard?.cancel();
@@ -1442,6 +1474,7 @@
   }
 
   async function loadTimeline(options: { append?: boolean; force?: boolean; pageSize?: number } = {}) {
+    if (!effectiveCapabilities.inline_threads) return;
     const { append = false, force = false, pageSize = 25 } = options;
     if (!append && !force && (timelineLoaded || timelineLoading)) return;
     if (append && !timelineCursor) return;
@@ -1481,18 +1514,19 @@
   }
 
   function selectTab(tab: PullRequestTab) {
-    activeTab = tab;
-    if (tab !== "conversation") return;
+    const resolved: PullRequestTab = visibleTabs.includes(tab) ? tab : "overview";
+    activeTab = resolved;
+    if (resolved !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
     void loadThreads();
   }
 
   function onTabKeydown(event: KeyboardEvent) {
-    const move = handleTablistKeydown(event.key, TABS.indexOf(activeTab), TABS.length);
+    const move = handleTablistKeydown(event.key, visibleTabs.indexOf(activeTab), visibleTabs.length);
     if (!move) return;
     event.preventDefault();
-    selectTab(TABS[move.index]);
+    selectTab(visibleTabs[move.index]);
     void tick().then(() => focusTabAt(tablist, move.index));
   }
 
@@ -1653,6 +1687,7 @@
       <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
         {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
       </span>
+      {#if effectiveCapabilities.check_logs}
       <button
         type="button"
         class="gp-btn"
@@ -1663,6 +1698,7 @@
       >
         {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
       </button>
+      {/if}
       {#if offers.rerun}
         {@const rerun = offers.rerun}
         <button
@@ -1955,7 +1991,7 @@
               class="gp-btn"
               data-size="sm"
               onclick={() => detail && void openWebAddress(detail.url)}
-            >Open on GitHub</button>
+            >Open on {forgeKindLabel(forgeKind)}</button>
           {/if}
         </span>
       </div>
@@ -2017,7 +2053,7 @@
       role="tablist"
       aria-label="Pull request view"
     >
-      {#each TABS as id (id)}{@render tab(id)}{/each}
+      {#each visibleTabs as id (id)}{@render tab(id)}{/each}
     </div>
     <div role="tabpanel" id={panelId(tabGroup, "conversation")} aria-labelledby="{tabGroup}-tab-conversation" hidden={activeTab !== "conversation"}>
       {#if conversationOpened}
@@ -2470,15 +2506,15 @@
           comments={prComments}
           onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}
           onRemoveComment={removePrComment}
-          reviewThreads={threads?.threads ?? []}
+          reviewThreads={effectiveCapabilities.inline_threads ? (threads?.threads ?? []) : []}
           threadsBusy={busy || locked}
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
-          onReplyThread={replyToThread}
-          onResolveThread={resolveThread}
+          onReplyThread={effectiveCapabilities.inline_threads ? replyToThread : undefined}
+          onResolveThread={effectiveCapabilities.inline_threads ? resolveThread : undefined}
           onApplySuggestion={applySuggestion}
-          viewedPaths={viewedFiles?.viewed}
-          changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={rangeFiles ? undefined : (path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
+          viewedPaths={isGitHub ? viewedFiles?.viewed : undefined}
+          changedSinceViewed={isGitHub ? viewedFiles?.changed : undefined}
+          onToggleViewed={rangeFiles ? undefined : (path, viewed, sha) => { if (isGitHub) viewedSync?.toggle(path, viewed, sha); }}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
@@ -2625,6 +2661,7 @@
         {/if}
       </div>
 
+      {#if isGitHub}
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-order-panel">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -2679,8 +2716,10 @@
           <div class="text-meta text-textMuted">Not analyzed: the open pull requests haven't been listed. Refresh to analyze them now.</div>
         {/if}
       </div>
+      {/if}
     {/if}
 
+    {#if isGitHub}
     <div class="flex flex-wrap gap-1.5">
       <button
         type="button"
@@ -2697,6 +2736,7 @@
         onclick={() => void checkoutInPlace()}
       >Checkout in place</button>
     </div>
+    {/if}
 
     <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-2" data-testid="pr-local-triage">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2815,18 +2855,25 @@
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("request_changes")}>Request changes…</button>
+          {#if effectiveCapabilities.approve}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-approve-btn" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+          {/if}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-comment-btn" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("comment")}>Comment…</button>
+          {#if isGitHub}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-request-changes-btn" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("request_changes")}>Request changes…</button>
+          {/if}
         </div>
       </div>
+      {#if effectiveCapabilities.merge}
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
           <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
+            {#if isGitHub}
             <option value="rebase">rebase</option>
+            {/if}
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
@@ -2864,7 +2911,8 @@
           onclick={() => void merge("now")}
         >Merge…</button>
       </div>
-      {#if editing}
+      {/if}
+      {#if isGitHub && editing}
         <PullRequestEditForm
           {detail}
           disabled={busy || locked}
@@ -2872,49 +2920,57 @@
           onCancel={() => (editing = false)}
         />
       {/if}
+      {#if isGitHub || effectiveCapabilities.update_branch}
       <div class="flex flex-wrap gap-1.5" data-testid="pr-lifecycle">
-        {#if !editing}
+        {#if isGitHub && !editing}
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => (editing = true)}>Edit</button>
         {/if}
-        {#if detail.is_draft}
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
-        {:else}
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+        {#if isGitHub}
+          {#if detail.is_draft}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
+          {:else}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+          {/if}
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
-        {#if detail.auto_merge_enabled}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="pr-auto-merge-btn"
-            disabled={busy || locked}
-            onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
-          >Disable auto-merge…</button>
-        {:else if preflight?.auto_merge_allowed}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="pr-auto-merge-btn"
-            disabled={mergeDisabled}
-            title={detail.is_draft
-              ? "Mark ready for review before enabling auto-merge"
-              : mergeDisabled
-                ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
-                : "GitHub merges it once the base branch's requirements are met"}
-            onclick={() => void merge("auto")}
-          >Enable auto-merge…</button>
+        {#if effectiveCapabilities.update_branch}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on {forgeKindLabel(forgeKind)}" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on {forgeKindLabel(forgeKind)}" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
         {/if}
-        <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+        {#if isGitHub}
+          {#if detail.auto_merge_enabled}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-auto-merge-btn"
+              disabled={busy || locked}
+              onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
+            >Disable auto-merge…</button>
+          {:else if preflight?.auto_merge_allowed}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-auto-merge-btn"
+              disabled={mergeDisabled}
+              title={detail.is_draft
+                ? "Mark ready for review before enabling auto-merge"
+                : mergeDisabled
+                  ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
+                  : "GitHub merges it once the base branch's requirements are met"}
+              onclick={() => void merge("auto")}
+            >Enable auto-merge…</button>
+          {/if}
+          <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+        {/if}
       </div>
-      {#if preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
+      {/if}
+      {#if isGitHub && preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
         <div class="text-meta text-textMuted" data-testid="pr-auto-merge-off">
           Auto-merge is off for this repository. Its <code>.gitpulse/pr-gate-policy.json</code> can allow it.
         </div>
       {/if}
-    {:else if detail.state === "CLOSED"}
+    {:else if isGitHub && detail.state === "CLOSED"}
       <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
     </div>
