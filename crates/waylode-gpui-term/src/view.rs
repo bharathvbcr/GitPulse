@@ -1339,6 +1339,76 @@ fn edge_drag_scroll_delta(
     }
 }
 
+/// Returns `true` when `pos` falls within non-degenerate `bounds`
+/// (`origin.x <= pos.x < origin.x + size.width` and
+/// `origin.y <= pos.y < origin.y + size.height`).
+///
+/// Returns `false` for degenerate (zero/negative/non-finite) bounds or non-finite positions.
+fn point_in_bounds(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let px_x = f32::from(pos.x);
+    let px_y = f32::from(pos.y);
+    if !ox.is_finite()
+        || !oy.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !px_x.is_finite()
+        || !px_y.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return false;
+    }
+    px_x >= ox && px_x < ox + w && px_y >= oy && px_y < oy + h
+}
+
+/// Returns `true` when a mouse-move event should be forwarded as SGR mouse motion.
+///
+/// Active SGR button drags continue reporting outside `bounds` (clamped to the
+/// edge cell), while non-drag any-event motion (`report_motion`) is gated to
+/// positions inside `bounds`.
+fn should_forward_sgr_motion(
+    bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+    report_motion: bool,
+    report_drag: bool,
+    pressed: Option<MouseButton>,
+    mouse_reported_down: Option<MouseButton>,
+) -> bool {
+    let drag_button_pressed = pressed.and_then(sgr_mouse_button_code).is_some();
+    let should_report = report_motion || (report_drag && drag_button_pressed);
+    if !should_report {
+        return false;
+    }
+    let active_sgr_drag = mouse_reported_down.is_some() || (report_drag && drag_button_pressed);
+    active_sgr_drag || point_in_bounds(bounds, pos)
+}
+
+/// Returns `true` when a mouse-up event should be forwarded as an SGR release.
+///
+/// Releases matching a previously reported press (`was_reported`) always forward
+/// so the PTY never gets stuck with a pressed button; unpressed releases are
+/// ignored when `shift` is held or `pos` falls outside `bounds`.
+fn should_forward_sgr_mouse_up(
+    bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+    was_reported: bool,
+    shift: bool,
+    mouse_reporting_active: bool,
+    sgr_mouse: bool,
+) -> bool {
+    if !mouse_reporting_active || !sgr_mouse {
+        return false;
+    }
+    if was_reported {
+        return true;
+    }
+    !shift && point_in_bounds(bounds, pos)
+}
+
 fn pixel_to_grid_with_state(
     state: &TerminalPaneState,
     last_bounds: Bounds<Pixels>,
@@ -1750,6 +1820,9 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if !point_in_bounds(self.last_bounds, event.position) {
+            return;
+        }
 
         let forward_sgr = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1896,9 +1969,14 @@ impl TerminalPaneView {
         }
 
         let pressed = event.pressed_button.or(self.mouse_reported_down);
-        let should_report =
-            report_motion || (report_drag && pressed.and_then(sgr_mouse_button_code).is_some());
-        if !should_report {
+        if !should_forward_sgr_motion(
+            self.last_bounds,
+            event.position,
+            report_motion,
+            report_drag,
+            pressed,
+            self.mouse_reported_down,
+        ) {
             return;
         }
 
@@ -1939,13 +2017,18 @@ impl TerminalPaneView {
             self.last_mouse_cell = None;
         }
 
-        let forward_sgr = {
+        let (mouse_reporting_active, sgr_mouse) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            (was_reported || !event.modifiers.shift)
-                && state.mouse_reporting_active()
-                && state.sgr_mouse()
+            (state.mouse_reporting_active(), state.sgr_mouse())
         };
-        if forward_sgr {
+        if should_forward_sgr_mouse_up(
+            self.last_bounds,
+            event.position,
+            was_reported,
+            event.modifiers.shift,
+            mouse_reporting_active,
+            sgr_mouse,
+        ) {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
             if let Some(seq) = encode_sgr_mouse_button(
                 event.button,
@@ -2101,90 +2184,160 @@ impl Render for TerminalPaneView {
             focus_handle: self.focus_handle.clone(),
         };
 
+        let grid_wrapper = div()
+            .id("waylode-gpui-terminal-grid-wrapper")
+            .size_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .child(grid_element);
+
         let mut root = div()
             .id("waylode-gpui-terminal-pane")
             .track_focus(&self.focus_handle)
             .size_full()
-            .flex()
-            .flex_col()
+            .relative()
             .bg(rgb(0x0d1117))
             .text_color(rgb(0xe6edf3))
             .font_family(self.font_config.family.clone())
             .text_size(px(self.font_config.font_size_px))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up));
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .child(grid_wrapper);
 
-        if find_open {
-            let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
-                ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
-            } else {
-                ("[aa]", rgb(0x21262d), rgb(0x8b949e))
-            };
-            let case_badge = div()
-                .id("waylode-find-case-toggle")
-                .px_1()
-                .rounded_sm()
-                .bg(badge_bg)
-                .text_color(badge_fg)
-                .cursor_pointer()
+        if find_open || session_status.is_some() || scrolled_back {
+            let mut overlay = div()
+                .id("waylode-gpui-terminal-banners")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         cx.stop_propagation();
-                        {
-                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                            toggle_find_case_sensitive(&mut state);
-                        }
-                        cx.notify();
                     }),
                 )
-                .child(badge_label);
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, _event, _window, cx| {
+                    if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                );
 
-            root = root.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x161b22))
-                    .text_color(rgb(0xe6edf3))
-                    .child("Find ")
-                    .child(case_badge)
-                    .child(SharedString::from(find_query_and_counts)),
-            );
+            if find_open {
+                let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
+                    ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
+                } else {
+                    ("[aa]", rgb(0x21262d), rgb(0x8b949e))
+                };
+                let case_badge = div()
+                    .id("waylode-find-case-toggle")
+                    .px_1()
+                    .rounded_sm()
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                            {
+                                let mut state =
+                                    this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                toggle_find_case_sensitive(&mut state);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(badge_label);
+
+                overlay = overlay.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x161b22))
+                        .text_color(rgb(0xe6edf3))
+                        .child("Find ")
+                        .child(case_badge)
+                        .child(SharedString::from(find_query_and_counts)),
+                );
+            }
+
+            if let Some(status) = session_status {
+                overlay = overlay.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x3b1d1d))
+                        .text_color(rgb(0xfca5a5))
+                        .child(SharedString::from(status)),
+                );
+            }
+
+            if scrolled_back {
+                overlay = overlay.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x1f2937))
+                        .text_color(rgb(0x93c5fd))
+                        .child("Scrolled back (bottom-pin guard active)"),
+                );
+            }
+
+            root = root.child(overlay);
         }
 
-        if let Some(status) = session_status {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x3b1d1d))
-                    .text_color(rgb(0xfca5a5))
-                    .child(SharedString::from(status)),
-            );
-        }
-
-        if scrolled_back {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x1f2937))
-                    .text_color(rgb(0x93c5fd))
-                    .child("Scrolled back (bottom-pin guard active)"),
-            );
-        }
-
-        root.child(grid_element)
+        root
     }
 }
 
@@ -3199,5 +3352,180 @@ mod tests {
             .tag_value_list()
             .iter()
             .any(|(tag, val)| tag == "liga" && *val == 1));
+    }
+
+    #[test]
+    fn mouse_bounds_guard_rejects_out_of_bounds_clicks_motion_and_unpressed_releases() {
+        let grid_bounds = Bounds::new(point(px(10.0), px(28.0)), size(px(640.0), px(384.0)));
+        let inside = point(px(10.0), px(28.0));
+        let inside_far = point(px(649.9), px(411.9));
+        let above_top = point(px(50.0), px(12.0)); // negative rel_y (banner region)
+        let left_of_grid = point(px(9.9), px(50.0));
+        let right_edge = point(px(650.0), px(50.0));
+        let bottom_edge = point(px(50.0), px(412.0));
+
+        // point_in_bounds accepts interior points and rejects outside/edge/degenerate bounds.
+        assert!(point_in_bounds(grid_bounds, inside));
+        assert!(point_in_bounds(grid_bounds, inside_far));
+        assert!(!point_in_bounds(grid_bounds, above_top));
+        assert!(!point_in_bounds(grid_bounds, left_of_grid));
+        assert!(!point_in_bounds(grid_bounds, right_edge));
+        assert!(!point_in_bounds(grid_bounds, bottom_edge));
+        assert!(!point_in_bounds(Bounds::default(), inside));
+        assert!(!point_in_bounds(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0))),
+            point(px(0.0), px(10.0))
+        ));
+        assert!(!point_in_bounds(grid_bounds, point(px(f32::NAN), px(50.0))));
+
+        // Non-drag SGR motion is rejected outside bounds, accepted inside bounds.
+        assert!(!should_forward_sgr_motion(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            None,
+            None,
+        ));
+        assert!(should_forward_sgr_motion(
+            grid_bounds,
+            inside,
+            true,
+            false,
+            None,
+            None,
+        ));
+
+        // Active SGR drag continues reporting outside bounds (e.g. dragging upward over overlay).
+        assert!(should_forward_sgr_motion(
+            grid_bounds,
+            above_top,
+            false,
+            true,
+            Some(MouseButton::Left),
+            Some(MouseButton::Left),
+        ));
+        assert!(should_forward_sgr_motion(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            Some(MouseButton::Left),
+            Some(MouseButton::Left),
+        ));
+
+        // Unpressed SGR releases outside bounds are rejected; inside bounds (without shift) accepted.
+        assert!(!should_forward_sgr_mouse_up(
+            grid_bounds,
+            above_top,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(should_forward_sgr_mouse_up(
+            grid_bounds,
+            inside,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_forward_sgr_mouse_up(
+            grid_bounds,
+            inside,
+            false,
+            true,
+            true,
+            true,
+        ));
+
+        // Releases for a previously reported press always forward even outside bounds or with shift.
+        assert!(should_forward_sgr_mouse_up(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            true,
+            true,
+        ));
+        assert!(should_forward_sgr_mouse_up(
+            grid_bounds,
+            above_top,
+            true,
+            true,
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn active_edge_drag_continues_scrolling_and_selecting_above_last_bounds() {
+        let mut state = TerminalPaneState::new(6, 40, false, Some(200));
+        state.set_cell_metrics(8.0, 16.0);
+        for i in 0..20 {
+            state.feed(format!("line {i:02}\r\n").as_bytes());
+        }
+        assert_eq!(state.display_offset(), 0);
+
+        let last_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(96.0)));
+        let anchor_pos = point(px(24.0), px(36.0));
+        assert!(point_in_bounds(last_bounds, anchor_pos));
+        let anchor = pixel_to_grid_with_state(&state, last_bounds, anchor_pos);
+
+        // Drag upward above last_bounds (into overlay / above top edge).
+        let drag_above = point(px(24.0), px(-12.0));
+        assert!(!point_in_bounds(last_bounds, drag_above));
+
+        let scroll_delta = edge_drag_scroll_delta(
+            f32::from(drag_above.y),
+            f32::from(last_bounds.origin.y),
+            f32::from(last_bounds.size.height),
+            state.cell_height_px,
+            state.is_alt_screen(),
+        );
+        assert!(scroll_delta > 0);
+        state.scroll_lines(scroll_delta);
+        assert!(state.display_offset() > 0);
+
+        let cur = pixel_to_grid_with_state(&state, last_bounds, drag_above);
+        assert!(cur.line < anchor.line);
+        let range = SelectionRange::ordered(anchor, cur);
+        state.set_selection(Some(range));
+        let selected = state.selected_text().unwrap_or_default();
+        assert!(!selected.is_empty());
+    }
+
+    #[test]
+    fn resize_controller_stays_stable_when_overlay_banners_keep_grid_bounds_unchanged() {
+        let t0 = Instant::now();
+        let pane_width_px = 640.0;
+        let pane_height_px = 384.0;
+        let cell_w = 8.0;
+        let cell_h = 16.0;
+
+        let (initial_rows, initial_cols) =
+            bounds_to_grid_size(pane_width_px, pane_height_px, cell_w, cell_h).unwrap();
+        assert_eq!((initial_rows, initial_cols), (24, 80));
+
+        let mut ctrl = ResizeController::new(initial_rows, initial_cols, Duration::from_millis(50));
+
+        // Repeated prepaints while Find Bar, session status, and scrollback banners
+        // toggle as overlays report identical full-pane grid bounds -> zero resizes or SIGWINCH.
+        for step in 1..=6 {
+            let (rows, cols) =
+                bounds_to_grid_size(pane_width_px, pane_height_px, cell_w, cell_h).unwrap();
+            let decision = ctrl.on_bounds(rows, cols, t0 + Duration::from_millis(step * 100));
+            assert_eq!(
+                decision,
+                ResizeDecision {
+                    resize_grid: false,
+                    notify_pty: None,
+                    schedule_flush: false,
+                },
+                "overlay toggle step {step} must not resize VtCore or emit PTY SIGWINCH"
+            );
+        }
+        assert_eq!(ctrl.flush_pending(t0 + Duration::from_secs(1)), None);
     }
 }
