@@ -505,7 +505,7 @@ fn a_session_id_of_another_providers_agent_opens_none_of_its_mail() {
                    "provider_session_id": "shared"}),
         )
         .expect_err("the session is codex's");
-    assert!(taken.contains("peer_takeover_refused"), "{taken}");
+    assert!(taken.contains("peer_takeover_refused"));
     let read = |who: &Agent, name: &str| -> Vec<String> {
         let page = who.call(
             "waylode_agent_inbox",
@@ -597,7 +597,7 @@ fn the_session_given_beside_a_shared_name_decides_whose_inbox_is_read() {
                        "ack": false}),
             )
             .expect_err("the twin of either provider could be meant");
-        assert!(refused.starts_with("ambiguous_peer:"), "{refused}");
+        assert!(refused.starts_with("ambiguous_peer:"));
         who.call(
             "waylode_agent_inbox",
             json!({"repo_path": repo, "for_peer": who.peer_id, "provider_session_id": "twin",
@@ -636,7 +636,7 @@ fn an_agent_registers_the_session_its_own_hook_could_not_name() {
     let own = register("ses_x").expect("its own session");
     assert_eq!(own["peer"]["provider"], "grok", "{own}");
     let taken = register("ses_y").expect_err("the session is codex's");
-    assert!(taken.contains("peer_takeover_refused"), "{taken}");
+    assert!(taken.contains("peer_takeover_refused"));
 }
 
 #[test]
