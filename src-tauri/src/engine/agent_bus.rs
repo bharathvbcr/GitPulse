@@ -5633,11 +5633,13 @@ pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) ->
 }
 
 /// The peer id that the agent registered as `reader` has as an agent of `provider`, when it has
-/// another record under that name. See [`names_of_agent`].
+/// another record under that name. See [`names_of_agent`]. A UUID names the session by itself.
 pub(crate) fn other_name_of(peers: &[PeerRecord], reader: &str, provider: &str) -> Option<String> {
     let own = peers.iter().find(|p| p.peer_id == reader)?;
     let sid = own.provider_session_id.as_deref()?;
-    if providers_match(&own.provider, provider) {
+    if providers_match(&own.provider, provider)
+        || crate::workbench::terminal_command::is_canonical_uuid(sid)
+    {
         return None;
     }
     let other = peers.iter().find(|p| {

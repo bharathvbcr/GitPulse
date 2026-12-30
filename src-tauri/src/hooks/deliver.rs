@@ -339,13 +339,13 @@ pub(crate) fn acknowledge_read(
         } => (
             msg_id.as_str(),
             prov_repo_root.as_str(),
-            to_provider.as_str(),
+            Some(to_provider.as_str()),
         ),
         EnvelopeProvenance::SystemSteward {
             msg_id,
             repo_root: prov_repo_root,
             ..
-        } => (msg_id.as_str(), prov_repo_root.as_str(), ""),
+        } => (msg_id.as_str(), prov_repo_root.as_str(), None),
         // Its id counts here only when this clone gave it: any other was chosen by the sender,
         // and acknowledging it would mark whatever message has that id here as read.
         EnvelopeProvenance::TeammatePeerAgent {
@@ -368,7 +368,7 @@ pub(crate) fn acknowledge_read(
             (
                 msg_id.as_str(),
                 prov_repo_root.as_str(),
-                to_provider.as_str(),
+                Some(to_provider.as_str()),
             )
         }
         EnvelopeProvenance::HumanConfirmed => return,
@@ -381,10 +381,12 @@ pub(crate) fn acknowledge_read(
     };
     use crate::engine::agent_bus::{ack_messages, list_stored_peers, other_name_of};
     let root = root.to_string_lossy();
-    let addressed = (!to_provider.is_empty())
-        .then(|| list_stored_peers(&root).ok())
-        .flatten()
-        .and_then(|peers| other_name_of(&peers, reader, to_provider));
+    // Mail for an agent of Claude Code does not say whom it is for: see `addressed_provider`.
+    let to_provider = to_provider.map(|to| if to.is_empty() { "claude" } else { to });
+    let addressed = to_provider.and_then(|to_provider| {
+        let peers = list_stored_peers(&root).ok()?;
+        other_name_of(&peers, reader, to_provider)
+    });
     for name in addressed.as_deref().into_iter().chain([reader]) {
         let _ = ack_messages(&root, name, &[msg_id.to_string()]);
     }
