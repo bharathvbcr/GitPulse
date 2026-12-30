@@ -18,6 +18,7 @@ use waylode_vt::alacritty_terminal::term::TermMode;
 use waylode_vt::alacritty_terminal::vte::ansi::{Color, NamedColor};
 use waylode_vt::VtCore;
 
+use crate::osc52::Osc52Gate;
 use crate::replies::{FrameProbe, QueryContext, ReplyScanner};
 
 /// Minimum allowed scrollback history in rows (`src/lib/terminal/viewControls.ts`).
@@ -600,12 +601,14 @@ pub fn grapheme_cluster_width(cluster: &str, mode_2027: bool) -> u8 {
 /// Full Stage 1 terminal pane state wrapping `waylode_vt::VtCore`.
 pub struct TerminalPaneState {
     core: VtCore,
+    is_agent: bool,
     scrollback_limit: usize,
     display_offset: usize,
     selection: Option<SelectionRange>,
     pub select_to_copy: SelectToCopyController,
     pub find_bar: FindBarState,
     pub ime: ImeCompositionState,
+    pub osc52: Osc52Gate,
     scanner: ReplyScanner,
     pub frame_probe: FrameProbe,
     pub cell_width_px: f32,
@@ -627,12 +630,14 @@ impl TerminalPaneState {
         let scrollback_limit = scrollback_for_session(is_agent, configured_scrollback);
         Self {
             core: VtCore::new(rows, cols, scrollback_limit),
+            is_agent,
             scrollback_limit,
             display_offset: 0,
             selection: None,
             select_to_copy: SelectToCopyController::new(false),
             find_bar: FindBarState::default(),
             ime: ImeCompositionState::default(),
+            osc52: Osc52Gate::default(),
             scanner: ReplyScanner::default(),
             frame_probe: FrameProbe::default(),
             cell_width_px: DEFAULT_CELL_WIDTH_PX,
@@ -640,6 +645,11 @@ impl TerminalPaneState {
             session_status: None,
             session_ended: false,
         }
+    }
+
+    /// Returns `true` when this pane hosts a coding-agent CLI session.
+    pub fn is_agent(&self) -> bool {
+        self.is_agent
     }
 
     pub fn core(&self) -> &VtCore {
@@ -738,6 +748,20 @@ impl TerminalPaneState {
         self.core.term().mode().intersects(TermMode::MOUSE_MODE)
     }
 
+    /// Returns true when DEC private mode 1004 (`FOCUS_IN_OUT`) is enabled.
+    pub fn focus_in_out_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    /// Returns the `DECSET 1004` focus-in (`\x1b[I`) or focus-out (`\x1b[O`)
+    /// report bytes when `TermMode::FOCUS_IN_OUT` is active, or `None` otherwise.
+    pub fn encode_focus_event(&self, focused: bool) -> Option<&'static [u8]> {
+        if !self.focus_in_out_mode() {
+            return None;
+        }
+        Some(if focused { b"\x1b[I" } else { b"\x1b[O" })
+    }
+
     pub fn cursor_point(&self) -> (usize, usize) {
         let pt = self.core.term().grid().cursor.point;
         (pt.line.0.max(0) as usize, pt.column.0)
@@ -766,6 +790,11 @@ impl TerminalPaneState {
             self.core.feed(&bytes[cursor..]);
         }
 
+        // Route any OSC 52 clipboard-write payloads through the per-pane consent gate.
+        for payload in self.core.drain_clipboard_writes() {
+            self.osc52.handle_write(payload);
+        }
+
         // Bottom-pin guard: if the user is scrolled back (display_offset > 0) and
         // new lines entered history while streaming, advance display_offset by the
         // growth delta so the viewport stays anchored on the same historical lines.
@@ -792,6 +821,7 @@ impl TerminalPaneState {
     pub fn feed_replay(&mut self, bytes: &[u8]) {
         let history_before = self.history_size();
         self.core.feed(bytes);
+        let _ = self.core.drain_clipboard_writes();
         self.scanner = ReplyScanner::default();
 
         let history_after = self.history_size();
@@ -1980,6 +2010,54 @@ mod tests {
         assert!(!pane.mouse_motion());
         assert!(!pane.sgr_mouse());
         assert!(!pane.mouse_reporting_active());
+
+        // DECSET 1004 focus-in / focus-out reporting.
+        assert!(!pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), None);
+        assert_eq!(pane.encode_focus_event(false), None);
+
+        pane.feed(b"\x1b[?1004h");
+        assert!(pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), Some(b"\x1b[I".as_slice()));
+        assert_eq!(pane.encode_focus_event(false), Some(b"\x1b[O".as_slice()));
+
+        pane.feed(b"\x1b[?1004l");
+        assert!(!pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), None);
+        assert_eq!(pane.encode_focus_event(false), None);
+    }
+
+    #[test]
+    fn feed_routes_osc52_through_consent_gate_and_replay_discards_it() {
+        use crate::osc52::Osc52Answer;
+
+        // Untrusted / unknown foreground holds OSC 52 payload until answered.
+        let mut pane = TerminalPaneState::new(10, 40, false, Some(100));
+        pane.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(pane.osc52.is_asking());
+        assert_eq!(pane.osc52.held_write(), Some("hello"));
+        assert_eq!(pane.osc52.take_ready_to_copy(), None);
+        assert_eq!(
+            pane.osc52.answer(Osc52Answer::Allow).as_deref(),
+            Some("hello")
+        );
+        assert!(!pane.osc52.is_asking());
+
+        // Trusted local launcher auto-copies OSC 52 payloads.
+        let mut agent_pane = TerminalPaneState::new(10, 40, true, Some(100));
+        agent_pane.osc52.set_foreground(Some("claude".to_owned()));
+        agent_pane.feed(b"\x1b]52;c;d29ybGQ=\x07");
+        assert!(!agent_pane.osc52.is_asking());
+        assert_eq!(
+            agent_pane.osc52.take_ready_to_copy().as_deref(),
+            Some("world")
+        );
+
+        // Historical attach replay must never trigger clipboard writes or prompts.
+        let mut replay_pane = TerminalPaneState::new(10, 40, false, Some(100));
+        replay_pane.feed_replay(b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(!replay_pane.osc52.is_asking());
+        assert_eq!(replay_pane.osc52.take_ready_to_copy(), None);
     }
 
     #[test]
