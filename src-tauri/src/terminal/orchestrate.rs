@@ -4229,9 +4229,9 @@ impl AgentsInTerminals {
 ///
 /// A tab launched straight into an agent has no shell to mark a command as
 /// running, so its telemetry can read as idle through a whole turn. The peer
-/// listing has the terminal and the state from the session scan where it sees
-/// the agent, else from what its hooks or registration recorded. An agent that
-/// reports nothing counts as at work.
+/// listing has the terminal from the session scan where it sees the agent, and
+/// for Claude Code the state too, else from what its hooks or registration
+/// recorded. An agent that reports nothing counts as at work.
 fn agents_in_terminals(
     state: &TerminalSessions,
     repo_path: &str,
@@ -13653,6 +13653,67 @@ pub(crate) mod tests {
             let forced = crate::mcp::a2a::refuse_forced_close(&repo, Some(tab));
             assert_eq!(forced.is_err(), refused, "{tab}: {forced:?}");
         }
+    }
+
+    /// One Antigravity process can have started several conversations. The scan knows them by the
+    /// process, and calls each of them idle, whatever the agent is doing.
+    #[cfg(unix)]
+    #[test]
+    fn an_antigravity_agent_at_work_is_not_idle_for_an_earlier_conversation() {
+        use crate::insights::live_sessions::{
+            scanned_claude, KindObservation, ObservationOverride,
+        };
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let tab = "term-96000-1";
+        let process = crate::mcp::a2a::StandInProcess::spawn();
+        let [now, earlier] = [1, 2].map(|n| format!("55555555-5555-4555-8555-55555555513{n}"));
+        let says = |turn: &str| {
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some("antigravity:worker".into()),
+                    provider: "antigravity".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(now.clone()),
+                    terminal_session_id: Some(tab.into()),
+                    worktree_path: repo.clone(),
+                    turn_state: Some(turn.into()),
+                    pid: Some(process.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                        process.pid(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        let conversation = |sid: &str, status: &str| crate::insights::LiveSession {
+            kind: "antigravity".into(),
+            status: status.into(),
+            ..scanned_claude(&repo, sid, process.pid())
+        };
+        register_idle_child(&state, &repo, tab, "agy");
+        let _seen = ObservationOverride::set(vec![KindObservation {
+            kind: "antigravity".into(),
+            ok: true,
+            live: vec![conversation(&now, ""), conversation(&earlier, "idle")],
+            ..Default::default()
+        }]);
+
+        says("running");
+        let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
+        assert!(
+            err.contains("may be at work"),
+            "it is in the middle of a turn"
+        );
+        let swept =
+            teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
+        assert_eq!(swept["closed_terminals"], json!([]), "{swept}");
+        // Its own hooks say when the turn is over.
+        says("idle");
+        close_repo_session(&state, &ui, &repo, tab, None, None, false).expect("it is idle");
     }
 
     /// `--resume` can open one session in two tabs. It is one peer, in the tab its record names, and

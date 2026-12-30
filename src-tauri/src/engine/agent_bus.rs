@@ -3294,6 +3294,22 @@ impl PlannedClaimTransfer {
     }
 }
 
+/// The main checkout when `repo_path` is a linked worktree, which goes when its agent is done, else
+/// `repo_path` itself. `lanes_dir` is in the Git directory that all worktrees share.
+fn lasting_checkout(lanes_dir: &Path, repo_path: &str) -> String {
+    let is_linked = Path::new(repo_path).join(".git").is_file();
+    lanes_dir
+        .ancestors()
+        .nth(LANES_SUBDIR.split('/').count())
+        .filter(|common| is_linked && common.file_name().is_some_and(|name| name == ".git"))
+        .and_then(Path::parent)
+        .filter(|main| main.is_dir())
+        .map_or_else(
+            || repo_path.to_string(),
+            |main| main.to_string_lossy().into_owned(),
+        )
+}
+
 /// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
 /// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
 ///
@@ -3437,7 +3453,7 @@ fn plan_lanes_claims_transfer_locked(
     // A record without a process may have been made by another agent, for a worker that is still to
     // come, and then it names the worktree of that agent. So the path says more than such a record.
     let process_wt = registered_wt(|r| r.pid.is_some());
-    let session_wt = registered_wt(|r| r.provider_session_id.is_some());
+    let recorded_wt = registered_wt(|_| true);
     // Once the lease is over, a lane is kept only while its agent is seen in the worktree it names,
     // and one whose worktree is removed goes with it. So a running receiver's own worktree comes
     // before the giver's, and before none at all.
@@ -3449,15 +3465,16 @@ fn plan_lanes_claims_transfer_locked(
             .or(given_wt.filter(|_| to_idx.is_none()))
     }
     .or(process_wt)
-    .or(session_wt);
+    .or(recorded_wt);
     let to_wt = lane_wt
         .clone()
         .or_else(|| {
             to_record
-                .map(|r| r.worktree_path.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .map(|r| r.worktree_path.trim())
+                .filter(is_there)
+                .map(str::to_string)
         })
-        .unwrap_or_else(|| repo_path.trim().to_string());
+        .unwrap_or_else(|| lasting_checkout(lanes_dir, repo_path.trim()));
 
     let LaneOwnerFromPeer {
         pid: to_pid,
@@ -7537,10 +7554,12 @@ fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
                 .and_then(|t| t.strip_prefix("session:"))
                 .map(str::to_string)
         }),
+        // Only Claude Code has a registry that says. Of an Antigravity conversation, the scan calls
+        // every one idle whose process is alive, also those the process has left for another.
         turn_state: Some(crate::insights::live_sessions::normalize_registry_status(
             &sess.status,
         ))
-        .filter(|state| *state != "unknown"),
+        .filter(|state| sess.kind == "claude" && *state != "unknown"),
         outlives_session: false,
         leftover: false,
     }
@@ -19684,8 +19703,9 @@ mod tests {
 
     /// A lead names its worker before that one starts, and the record then has the lead's worktree
     /// and no process. The worktree given with the claims is where the worker will be, so the lane
-    /// goes there and is kept while the worker is seen in it. A lane that the name has already gets
-    /// no worktree from a record that only has a name.
+    /// goes there and is kept while the worker is seen in it. A lane that the name has already, and
+    /// that names no worktree, gets the recorded one: an agent that registers by its name alone has no
+    /// process in its record either, and it is seen there.
     #[test]
     fn a_receiver_without_a_process_holds_a_new_lane_in_the_given_worktree() {
         use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
@@ -19756,7 +19776,7 @@ mod tests {
             let expected = match (has_lane, names_a_path) {
                 (false, true) => Some(workers_wt),
                 (false, false) => Some(leads_wt),
-                (true, _) => has_session.then_some(leads_wt),
+                (true, _) => Some(leads_wt),
             };
             assert_eq!(lanes[0].worktree_path.as_deref(), expected, "{case}");
             if expected == Some(workers_wt) {
@@ -19765,6 +19785,56 @@ mod tests {
                 assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
                 assert_eq!(lanes[0].claimed_files, held, "{case}");
             }
+        }
+    }
+
+    /// The worktree of a receiver that has ended can be gone, and a lane that names it is dropped with
+    /// its next reading. What it is given is held in the main checkout then, until the next agent under
+    /// its name starts, and not in the giver's worktree, which goes as well.
+    #[test]
+    fn an_ended_receiver_whose_worktree_is_gone_holds_what_it_is_given() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                peer_id: Some("claude:to".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("55555555-5555-4555-8555-555555554903".into()),
+                worktree_path: own.path().to_str().unwrap().into(),
+                turn_state: Some("exited".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let givers = tempfile::tempdir().unwrap();
+        let givers_wt = givers.path().join("wt");
+        let givers_wt = givers_wt.to_str().unwrap();
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "--detach", givers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        crate::test_support::trust_repo(Path::new(givers_wt));
+        drop(own);
+        let (from, to) = ("claude:from", "claude:to");
+        for (n, called_in) in [anchor, givers_wt].into_iter().enumerate() {
+            let given = [format!("src/given{n}.rs")];
+            register_or_update_lane(anchor, from, "main", None, &[], &given, &[]).unwrap();
+            let moved =
+                transfer_claims_atomic(called_in, from, to, &given, &[], None, false).unwrap();
+            let lane = moved.to_lane.worktree_path.expect("a worktree");
+            assert!(same_worktree_path(&lane, anchor), "{lane}");
+            if called_in == givers_wt {
+                std::fs::remove_dir_all(givers_wt).unwrap();
+            }
+            let lanes = list_live_lanes(anchor).unwrap();
+            assert_eq!(lanes.len(), 1, "{lanes:?}");
+            assert_eq!(lanes[0].claimed_files, given);
+            release_lane(anchor, to).unwrap();
         }
     }
 

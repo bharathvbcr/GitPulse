@@ -136,16 +136,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   had. The path has to be a worktree of the repository now, and a lane the receiver has
   stays where it is. So it does when the receiver accepts a handoff, whatever worktree the
   offer names, and accepting one takes no claims that the offer did not give. A running
-  agent holds what it is given in the worktree it registered in. Before, it lost all its
-  claims after four hours when its lane named no worktree, or with the giver's worktree
-  when it had no lane yet. Where no process is recorded for the receiver, as for a worker
-  that was only named so far, a new lane still goes to the given worktree. The mail of a
-  session that another Claude Code process runs in another repository can only be peeked
-  at. A registration that only says that a running peer is there no longer changes its
-  provider or surface, also when that peer has just changed the surface itself. And a
-  message sent to a terminal id is refused as ambiguous when one peer registered that
-  terminal and another is seen to run in it, where it went to the first alone. An agent
-  cannot take such a terminal id as its own `peer_id` either.
+  agent holds what it is given in the worktree it registered in. Before, when it had no
+  lane yet and the giver named its own worktree, it lost them with that worktree. Where no
+  process is recorded for the receiver, as for a worker that was only named so far, a new
+  lane still goes to the given worktree. Files given to an agent that has ended and whose
+  worktree is gone are no longer held by nobody. The mail of a session that another Claude
+  Code process runs in another repository can only be peeked at. A registration that only
+  says that a running peer is there no longer changes its provider or surface, also when
+  that peer has just changed the surface itself. And a message sent to a terminal id is
+  refused as ambiguous when one peer registered that terminal and another is seen to run
+  in it, where it went to the first alone. An agent cannot take such a terminal id as its
+  own `peer_id` either.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without

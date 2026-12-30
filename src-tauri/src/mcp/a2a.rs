@@ -1384,7 +1384,7 @@ fn refuse_name_of_a_peer_elsewhere(
         let by_terminal = !has_name(held);
         if let Some(pid) = session_runs_elsewhere(caller, observation, sid) {
             let instead = if by_terminal {
-                "its record has the terminal_session_id you gave, so leave that out, or give your own provider_session_id with it"
+                "register with your own provider_session_id, or with a peer_id of your own and no terminal_session_id: its record has the one that this call goes by"
             } else {
                 "register under a peer_id of your own"
             };
@@ -1401,7 +1401,7 @@ fn refuse_name_of_a_peer_elsewhere(
         {
             // A provider_session_id does not help here: this scan cannot confirm that one either.
             let instead = if by_terminal {
-                "register without terminal_session_id, which its record has"
+                "register with a peer_id of your own and no terminal_session_id: its record has the one that this call goes by"
             } else {
                 "register under a peer_id of your own"
             };
@@ -7879,7 +7879,7 @@ mod unit_tests {
         let sid = |n: u8| format!("55555555-5555-4555-8555-5555555553{n:02}");
         for can_look in [true, false] {
             with_registrations(|register, repo_str| {
-                let [first, resumed, newcomer] = [(); 3].map(|()| StandInProcess::spawn());
+                let [first, resumed, newcomer, another] = [(); 4].map(|()| StandInProcess::spawn());
                 let in_the_tab = json!({ "terminal_session_id": "term-old" });
                 {
                     let _scan = ObservationOverride::set(claude_scan(Vec::new()));
@@ -7895,34 +7895,49 @@ mod unit_tests {
                 };
                 scan[0].ok = can_look;
                 let _scan = ObservationOverride::set(scan);
-                let by_name = |args: Value| {
-                    let _ancestor = TestAncestor::bind(newcomer.pid());
+                let call = |process: &StandInProcess, args: Value| {
+                    let _ancestor = TestAncestor::bind(process.pid());
                     let mut args = args;
                     args["repo_path"] = json!(repo_str);
                     args["provider"] = json!("claude");
-                    args["peer_id"] = json!("claude:me");
                     super::super::handle_tool_call("waylode_agent_register", &args)
                 };
-                let refusal = by_name(in_the_tab.clone())
-                    .expect_err("the terminal leads to the record of another agent");
+                let refusal = call(
+                    &newcomer,
+                    json!({ "peer_id": "claude:me", "terminal_session_id": "term-old" }),
+                )
+                .expect_err("the terminal leads to the record of another agent");
                 assert!(refusal.contains("terminal_session_id"), "{can_look}");
-                assert!(!refusal.contains("a peer_id of your own"), "{can_look}");
+                assert!(refusal.contains("a peer_id of your own and no terminal_session_id"));
                 assert_eq!(
                     refusal.contains("provider_session_id"),
                     can_look,
                     "a session helps only while the sessions can be read"
                 );
+                {
+                    // The tab's own environment names the terminal when the call gives no id at all.
+                    let serial = crate::test_support::env::env_serial();
+                    let _env = crate::test_support::env::bind_env(&serial)
+                        .set("WAYLODE_TERMINAL_SESSION", "term-old")
+                        .remove("WAYLODE_SESSION_ID");
+                    let same = call(&newcomer, json!({})).expect_err("the same record");
+                    assert_eq!(same, refusal);
+                    let _ = call(&newcomer, json!({ "peer_id": "claude:me" }))
+                        .expect("the terminal is not taken from the environment then");
+                    agent_bus::deregister_peer(repo_str, "claude:me").unwrap();
+                }
                 let peer = if can_look {
                     register(&newcomer, "claude:me", &sid(2), in_the_tab)
                 } else {
-                    by_name(json!({}))
+                    call(&newcomer, json!({ "peer_id": "claude:me" }))
                 };
                 assert_eq!(
                     peer.expect("as the refusal says")["peer"]["peer_id"],
                     json!("claude:me")
                 );
                 if can_look {
-                    by_name(json!({})).expect("the other way that the refusal names");
+                    call(&another, json!({ "peer_id": "claude:another" }))
+                        .expect("the other way that the refusal names");
                 }
                 let stored = agent_bus::list_stored_peers(repo_str).unwrap();
                 let worker = stored.iter().find(|p| p.peer_id == "claude:worker");
