@@ -1335,6 +1335,38 @@ fn a_windows_path_in_the_json_body_of_an_ask_is_rewritten() {
     }
 }
 
+/// Whichever way this machine names a Windows checkout, no way to write it leaves in a packet.
+#[test]
+fn a_windows_checkout_is_masked_however_it_is_written() {
+    for (known, written) in [
+        ("D:/work/app", [r"D:\work\app", "D:/work/app"]),
+        (r"D:\work\app", [r"D:\work\app", "D:/work/app"]),
+        (r"\\?\D:\work\app", [r"D:\work\app", "D:/work/app"]),
+        (
+            r"\\?\UNC\host\share\app",
+            [r"\\host\share\app", "//host/share/app"],
+        ),
+    ] {
+        let mut paths = spellings(known);
+        paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+        // Also as JSON text spells each, as in the body of a structured ask.
+        let plain: Vec<String> = written
+            .into_iter()
+            .chain([known])
+            .map(String::from)
+            .collect();
+        let json = plain.iter().map(|path| path.replace('\\', r"\\"));
+        for path in json.chain(plain.iter().cloned()) {
+            let mut text = format!("see {path} now");
+            for known in &paths {
+                text = replace_path(&text, known, ".", false);
+            }
+            assert_eq!(text, "see . now", "{path} of {known}");
+        }
+    }
+    assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
+}
+
 #[test]
 fn a_host_with_much_to_say_about_itself_stops_no_receipt_and_no_message() {
     let (desk, laptop) = acquainted();

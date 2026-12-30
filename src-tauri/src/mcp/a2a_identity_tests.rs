@@ -707,6 +707,77 @@ fn a_session_id_of_another_providers_agent_opens_none_of_its_mail() {
     assert_eq!(read(&codex, &codex.peer_id), ["for codex"]);
 }
 
+/// A codex and a grok agent whose hosts came up with one session id. No agent may register the
+/// session of another, so the second record is its hook's.
+fn twins(repo: &str) -> (Agent, Agent) {
+    let codex = Agent::join(repo, "twin", json!({"provider": "codex"}));
+    let process = StandInProcess::spawn();
+    agent_bus::upsert_peer_with_meta(
+        repo,
+        agent_bus::PeerRichUpsert {
+            base: agent_bus::PeerUpsert {
+                provider: "grok".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some("twin".into()),
+                pid: Some(process.pid()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(process.pid()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let grok = Agent {
+        process,
+        sid: "twin".into(),
+        peer_id: "grok:twin".into(),
+    };
+    (codex, grok)
+}
+
+/// Where a name is that of two providers' agents, the session given beside it says whose inbox is
+/// meant, and where they have the session in common too, nothing does.
+#[test]
+fn the_session_given_beside_a_shared_name_decides_whose_inbox_is_read() {
+    let (_dir, repo) = trusted_git_repo();
+    let pane = |provider: &str| json!({"provider": provider, "terminal_session_id": "pane-7"});
+    let codex = Agent::join(&repo, "ses-codex", pane("codex"));
+    let grok = Agent::join(&repo, "ses-grok", pane("grok"));
+    let lead = Agent::join(&repo, "1d000025-0000-4000-8000-000000000001", json!({}));
+    for who in [&codex, &grok] {
+        lead.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": lead.peer_id, "to_peer": who.peer_id,
+                   "body": format!("for {}", who.sid)}),
+        );
+    }
+    for who in [&codex, &grok] {
+        let page = who.call(
+            "waylode_agent_inbox",
+            json!({"repo_path": repo, "for_peer": "pane-7", "provider_session_id": who.sid,
+                   "ack": false}),
+        );
+        assert_eq!(bodies(&page), [format!("for {}", who.sid)], "{page}");
+    }
+
+    let (codex_twin, grok_twin) = twins(&repo);
+    for who in [&codex_twin, &grok_twin] {
+        let refused = who
+            .try_call(
+                "waylode_agent_inbox",
+                json!({"repo_path": repo, "for_peer": "twin", "provider_session_id": "twin",
+                       "ack": false}),
+            )
+            .expect_err("the twin of either provider could be meant");
+        assert!(refused.starts_with("ambiguous_peer:"), "{refused}");
+        who.call(
+            "waylode_agent_inbox",
+            json!({"repo_path": repo, "for_peer": who.peer_id, "provider_session_id": "twin",
+                   "ack": false}),
+        );
+    }
+}
+
 /// The hook of a host that Waylode does not know registers the session as "claude", with the
 /// process that started it. The agent can still say who it is.
 #[test]
@@ -989,6 +1060,7 @@ fn a_coordination_message_on_a_thread_takes_the_next_hop_and_a_persons_takes_non
         Some("t-pong".into()),
         None,
         "go on".into(),
+        None,
         None,
     ));
     let from_person = from_person.expect("a person is not held by the limit");
@@ -1355,6 +1427,46 @@ fn a_post_or_an_answer_from_the_app_reaches_the_agent() {
         Some(worker.peer_id.as_str())
     );
     assert_eq!(answered.note, None);
+    assert_eq!(worker.pending(), 2);
+}
+
+/// A reply that goes to several agents says of each one that it could not be handed to.
+#[test]
+fn a_reply_from_the_app_names_every_agent_it_did_not_reach() {
+    let (_dir, repo) = trusted_git_repo();
+    let worker = Agent::join(&repo, "1d000013-0000-4000-8000-000000000001", json!({}));
+    let reply = |to: &str| {
+        tauri::async_runtime::block_on(crate::commands::cmd_worktree_send_message(
+            repo.clone(),
+            "developer".into(),
+            Some(to.into()),
+            Some("t-several".into()),
+            Some("reply".into()),
+            "Yes.".into(),
+            None,
+            None,
+        ))
+        .expect("reply")
+    };
+    ask(&repo, &worker, None, "t-several", "May I?");
+    let sent = reply("nobody-here");
+    assert_eq!(
+        sent.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    assert_ne!(sent.delivery_outcome.as_deref(), Some("bus_only"));
+    let note = sent.note.unwrap_or_default();
+    assert!(note.contains("Not delivered to nobody-here"));
+    assert!(note.contains("peer_not_found"));
+    assert_eq!(worker.pending(), 1);
+
+    // The only recipient, and it cannot be reached.
+    let lost = reply("nobody-here");
+    assert_eq!(lost.delivery_outcome.as_deref(), Some("bus_only"));
+    assert!(lost.note.is_some_and(|n| n.contains("peer_not_found")));
+
+    let reached = reply(&worker.peer_id);
+    assert_eq!(reached.note, None);
     assert_eq!(worker.pending(), 2);
 }
 

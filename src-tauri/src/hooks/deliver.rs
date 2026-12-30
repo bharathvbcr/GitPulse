@@ -659,8 +659,9 @@ pub(super) fn run_in_pool(
     }
     let provider = super::peer_provider_and_surface(input).0;
     let fallback_reader = format!("{provider}:{sid_key}");
+    let names = super::names_of_reader(input, trusted_root);
     match mailbox.wait_in_pool_filtered(&sid_key, wait, pool, |prov| {
-        wake_filter(prov) && prov.is_for(provider)
+        wake_filter(prov) && prov.is_for_any(&names)
     }) {
         Ok(EnvelopeWait::Message(envelope)) => {
             let _ = mailbox.bump_turn_epoch(&sid_key);

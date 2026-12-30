@@ -214,6 +214,101 @@ fn bound_env<'a>(
         .remove(AGENT_KIND_ENV)
 }
 
+/// Registers session `sid` as codex, from an agent running in process `pid`.
+fn register_as_codex(repo: &str, sid: &str, pid: u32) {
+    let _ancestor = crate::mcp::a2a::TestAncestor::bind(pid);
+    let args = json!({
+        "repo_path": repo, "provider": "codex", "surface": "terminal",
+        "provider_session_id": sid,
+    });
+    crate::mcp::parse::<crate::mcp::AgentRegisterArgs>("waylode_agent_register", &args)
+        .and_then(crate::mcp::a2a::handle_agent_register)
+        .expect("its own session");
+}
+
+fn recorded_pid(repo: &str, peer_id: &str) -> Option<u32> {
+    crate::engine::agent_bus::list_stored_peers(repo)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.peer_id == peer_id)
+        .expect(peer_id)
+        .pid
+}
+
+/// The hooks of an agent in a Manvi tab go by the tab, and the agent registers as what it is.
+#[test]
+fn a_message_to_the_name_an_agent_gave_itself_is_shown_by_its_hooks() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = bound_env(&serial, home.path()).set(AGENT_KIND_ENV, "manvi");
+    let repo = git_repo();
+    let root = repo.path().to_string_lossy().into_owned();
+    let mailbox = Mailbox::at_default().expect("mailbox");
+    // Before the hook records the process of this test as another agent's.
+    register(&root, "claude", CLAUDE_SID);
+    let (claude_id, _) = peer_ids();
+    let hook = hook_input(HostKind::Claude, "PostToolUse", "tab-session", &root);
+    let shown = || envelopes(&text_of(&peer_inbox_in(&mailbox, &hook)));
+    assert!(shown().is_empty());
+    let pid = recorded_pid(&root, "manvi:tab-session").expect("the hook records its process");
+    register_as_codex(&root, "tab-session", pid);
+
+    for (to, id) in [
+        ("codex:tab-session", "tab-1"),
+        ("manvi:tab-session", "tab-2"),
+    ] {
+        let sent = send(
+            &root,
+            json!({ "from_peer": claude_id, "to_peer": to, "msg_id": id }),
+        );
+        assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+        assert_eq!(shown(), [(id.to_string(), claude_id.clone())], "{to}");
+        assert!(shown().is_empty(), "{to}: once");
+    }
+}
+
+/// An agent can name itself before its first hook, or have been resumed in another process since.
+#[test]
+fn mail_that_waited_for_an_agents_other_name_is_shown_by_its_next_hook() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = bound_env(&serial, home.path()).set(AGENT_KIND_ENV, "manvi");
+    let repo = git_repo();
+    let root = repo.path().to_string_lossy().into_owned();
+    let mailbox = Mailbox::at_default().expect("mailbox");
+    register(&root, "claude", CLAUDE_SID);
+    let (claude_id, _) = peer_ids();
+    for (sid, had_hooks) in [("unhooked", false), ("resumed", true)] {
+        let hook = hook_input(HostKind::Claude, "PostToolUse", sid, &root);
+        let ended = crate::mcp::a2a::StandInProcess::spawn();
+        if had_hooks {
+            let start = crate::workbench::process_birth::started_unix_nanos(ended.pid());
+            upsert_hook_peer_on(
+                repo.path(),
+                &hook,
+                "working",
+                "manvi",
+                "terminal",
+                Some(ended.pid()),
+                start,
+                None,
+                &[],
+            )
+            .expect("the hook of the first run");
+        }
+        register_as_codex(&root, sid, ended.pid());
+        drop(ended);
+        let to = format!("codex:{sid}");
+        let sent = send(
+            &root,
+            json!({ "from_peer": claude_id, "to_peer": to, "msg_id": sid }),
+        );
+        assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+        let shown = envelopes(&text_of(&peer_inbox_in(&mailbox, &hook)));
+        assert_eq!(shown, [(sid.to_string(), claude_id.clone())], "{sid}");
+    }
+}
+
 #[test]
 fn two_auto_replying_peers_whose_turns_alternate_stop_at_the_hop_limit() {
     let serial = crate::test_support::env::env_serial();
