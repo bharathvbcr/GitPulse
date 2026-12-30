@@ -101,12 +101,19 @@ the folders and the file the permissions above, and look at `wl policy status`.
 | `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |
 | `turn_checkpoints.enabled` | `true` or `false` |
 | `land_queue.post_land_restack` | `"off"` or `"suggest"`. A policy cannot turn automatic restacking on, because it rewrites the person's branches |
-| `land_queue.auto_resolve_conflicts` | `false`. A policy cannot turn settling conflicts by rule on, because it commits text nobody has read |
+| `land_queue.auto_resolve_conflicts` | `false`: conflicts in single merges and restacks are not settled by rule. A policy cannot turn it on, because it commits text nobody has read. See below for what it does not cover |
 
 Any other setting is **not** locked and is reported as not in force. Its value still
 replaces the one in `tools.json`, but something else may override it. The list is
 short on purpose: a value that an environment variable or a single launch can
 override is not accepted, so that a lock is never claimed where it would not hold.
+
+The lock on `land_queue.auto_resolve_conflicts` covers single merges and restacks, and nothing
+else. In a repository a person has approved, it does not stop `waylode_resolve_conflicts` or
+`waylode conflict apply`, which write and stage files in a checkout (refused where Manvi is
+installed); landing a batch or the winner of a race, which settle conflicts by the same rules and
+run the repository's checks on the result; or `waylode_land_proposals`, which lands the caller's
+own text after those checks. More in [Security](SECURITY.md#settling-conflicts).
 
 One exception: `auto_verify` and `manvi_steward.claude_allowed` can only be `false`.
 A yes to sending something to a model is the person's, and a policy does not give it.

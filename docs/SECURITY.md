@@ -235,14 +235,18 @@ flowchart TD
     read-only too, since it only proposes a restack, but still needs the approval, so
     it is refused. No tool rewrites a stack or saves the person's choice about it
     (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
-    asks in a system dialog. The same holds for settling conflicts by rule
-    (`land_queue.auto_resolve_conflicts`, off by default): no tool or repository
-    turns it on, and once it is on, `waylode_worktree_merge` follows it and names
-    the files it settled. It counts as off while an environment variable names the
-    settings or state folder (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on
-    Linux an `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because
-    whoever starts a command chooses its environment. A program that runs as the person can still write that
-    file, as it can any other. Refused with
+    asks in a system dialog. The same holds for the switch that settles conflicts by
+    rule in single merges and restacks (`land_queue.auto_resolve_conflicts`, off by
+    default): no tool or repository turns it on, and once it is on,
+    `waylode_worktree_merge` follows it and names the files it settled. What agents can
+    do without it is under [Settling conflicts](#settling-conflicts). It counts as off
+    while an environment variable names the settings or state folder
+    (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on Linux an
+    `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because whoever
+    starts a command chooses its environment. `HOME` (`APPDATA` on Windows) is not
+    counted, because it moves the approved repositories together with the settings. A
+    program that runs as the person can still write that file, as it can any other.
+    Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
     read-only. On a machine with no task board at all, those two answer "no
@@ -1056,6 +1060,26 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - **Waylode's own settings**: a guarded agent may read, and may not write by a file tool or by the command forms above, the files in Waylode's data folders that say what agents may do: `tools.json`, `isolation-policy.json`, `spend-breakers.json`, `external-sources.json`, `runners.json`, `cloud-vms.json`, `managed/policy.json`, and the `repository-trust-v1`, `worktree-hook-approvals-v1`, `runner-approvals-v1`, `runner-ssh-configs` and `runner-known-hosts` folders. The folders are known by their usual names, including those of the earlier product name, by `WAYLODE_HOME`, the folder variables and `WAYLODE_TOOL_CONFIG`, and through links. It holds outside a repository too. As with the files above, in Claude Code's bypass mode the guard only says what it would have refused, and a session without the guard is not held. This stops the file tools and those command forms from writing these files. It is not a sandbox: deleting or moving the whole data folder is not covered. The guard judges the command, not the programs it starts; isolation, where it is on, is what limits those.
 - **Undoing a whole operation is a person's**: `waylode_checkpoint_restore` refuses an operation snapshot (`op_snapshot_ref`), with or without `force`, before it reads or changes anything and whether or not Manvi is installed, because that moves every branch and tag back and deletes the ones made since. A person does it in the app under Graph › HEAD moves. Agents can still list the snapshots and restore a turn checkpoint.
 - **What `waylode-rustc` will and will not reuse**: it hands rustc, untouched, build scripts, tests, incremental units, `dylib`/`cdylib`/`staticlib` crates, `--sysroot`, `-Z` and custom target files, nested wrappers and any proc-macro not on its list, which names registry crates at the versions whose source was read. Debug information in a reused artifact can carry the paths of the worktree that first built it. A compiler wrapper from the environment (`CARGO_BUILD_RUSTC_WRAPPER`) or from cargo's configuration for the folder you build in (`build.rustc-wrapper`) is run in its place; one set with `cargo --config`, or configured only for a folder cargo was started in without the shell changing into it, is not seen. A hit re-verifies every `.d` file dependency and `# env-dep:` variable and every blob digest. The cache is a per-user folder (`build-cache` in Waylode's state folder, mode 0700, refused if others may write it). The cache is not a boundary against programs running as you. A proc-macro reached only through another crate's re-export may not be checked. **If the app is moved or removed** while a terminal is open, Rust builds there fail on the missing wrapper (and may for a moment while an update replaces it): open a new terminal, or `unset RUSTC_WRAPPER` in that one.
+
+### Settling conflicts
+The switch `land_queue.auto_resolve_conflicts`, and an organization's lock on it, cover
+**single merges and restacks** only. In a repository a person has approved, these work
+whether it is on, off or locked:
+
+- **In a checkout**: `waylode_resolve_conflicts` with `apply: true` and `waylode conflict apply`
+  write the files the rules settle and stage them. They commit nothing, take only the revisions
+  a preview showed, and ask the file check and the command check for each file. Where Manvi is
+  installed it refuses the write, so both only preview.
+- **Landing a batch, and landing the winner of a race**: conflicts are settled by the same rules,
+  the repository's checks run on the result, and the files are named. An agent can land a batch
+  with `waylode_worktree_merge_batch`; only a person decides a race.
+- **Landing a parked proposal**: `waylode_land_proposals` lands a side, the proposal or the
+  caller's own text for each conflicting file, after the repository's checks pass on the result.
+  Each file that gets the caller's own text is put to the file check first, as a write of that
+  file, and one refusal refuses the whole landing.
+
+On a command line, `waylode proposals` and `waylode-worktree proposals` put every ref they move or
+delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installed it refuses them.
 
 ### Spend Caps That Stop Agents
 - Off until the person turns on **Settings → Agents → Stop agents at these caps** (`enforce` in `spend-breakers.json`); a file saved before that switch existed, or one that cannot be parsed, never turns it on.
