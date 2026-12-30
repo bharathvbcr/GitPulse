@@ -226,6 +226,27 @@ fn register_as_codex(repo: &str, sid: &str, pid: u32) {
         .expect("its own session");
 }
 
+/// Whether the sender of `msg_id` is told that `reader` read it, and what an inbox read of `reader`
+/// still returns.
+fn read_state(repo: &str, msg_id: &str, reader: &str) -> (bool, Vec<String>) {
+    let args = json!({ "repo_path": repo, "msg_id": msg_id });
+    let status = crate::mcp::parse::<crate::mcp::AgentStatusArgs>("waylode_agent_status", &args)
+        .and_then(crate::mcp::a2a::handle_agent_status)
+        .expect("status");
+    let read = status["messages"][0]["recipients"][0]["read"].as_bool();
+    let args = json!({ "repo_path": repo, "for_peer": reader, "ack": false });
+    let inbox = crate::mcp::parse::<crate::mcp::AgentInboxArgs>("waylode_agent_inbox", &args)
+        .and_then(crate::mcp::a2a::handle_agent_inbox)
+        .expect("inbox");
+    let unread = inbox["messages"].as_array().expect("messages").iter();
+    (
+        read.expect("the recipient's state"),
+        unread
+            .map(|m| m["msg_id"].as_str().expect("an id").to_string())
+            .collect(),
+    )
+}
+
 fn recorded_pid(repo: &str, peer_id: &str) -> Option<u32> {
     crate::engine::agent_bus::list_stored_peers(repo)
         .unwrap()
@@ -262,9 +283,54 @@ fn a_message_to_the_name_an_agent_gave_itself_is_shown_by_its_hooks() {
             json!({ "from_peer": claude_id, "to_peer": to, "msg_id": id }),
         );
         assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+        assert_eq!(read_state(&root, id, to), (false, vec![id.to_string()]));
         assert_eq!(shown(), [(id.to_string(), claude_id.clone())], "{to}");
         assert!(shown().is_empty(), "{to}: once");
+        assert_eq!(read_state(&root, id, to), (true, vec![]), "{to}");
     }
+}
+
+/// A hook that cannot tell its host is shown what another agent with its session id was sent. That
+/// agent runs in a process of its own and has not read it.
+#[test]
+fn what_a_hook_shows_of_another_agents_mail_is_still_unread_by_that_agent() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = bound_env(&serial, home.path());
+    let repo = git_repo();
+    let root = repo.path().to_string_lossy().into_owned();
+    let mailbox = Mailbox::at_default().expect("mailbox");
+    register(&root, "claude", CLAUDE_SID);
+    let (claude_id, _) = peer_ids();
+    let hook = hook_input(HostKind::Claude, "PostToolUse", "shared", &root);
+    let others = ["codex", "grok"].map(|kind| (kind, crate::mcp::a2a::StandInProcess::spawn()));
+    for (kind, process) in &others {
+        let start = crate::workbench::process_birth::started_unix_nanos(process.pid());
+        upsert_hook_peer_on(
+            repo.path(),
+            &hook,
+            "working",
+            kind,
+            "terminal",
+            Some(process.pid()),
+            start,
+            None,
+            &[],
+        )
+        .expect(kind);
+    }
+    let sent = send(
+        &root,
+        json!({ "from_peer": claude_id, "to_peer": "codex:shared", "msg_id": "theirs" }),
+    );
+    assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+    let shown = envelopes(&text_of(&peer_inbox_in(&mailbox, &hook)));
+    assert_eq!(shown, [("theirs".to_string(), claude_id)]);
+    assert!(recorded_pid(&root, "claude:shared").is_some());
+    assert_eq!(
+        read_state(&root, "theirs", "codex:shared"),
+        (false, vec!["theirs".to_string()])
+    );
 }
 
 /// An agent can name itself before its first hook, or have been resumed in another process since.

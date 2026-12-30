@@ -5629,6 +5629,23 @@ pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) ->
     names
 }
 
+/// The peer id that the agent registered as `reader` has as an agent of `provider`, when it has
+/// another record under that name. See [`names_of_agent`].
+pub(crate) fn other_name_of(peers: &[PeerRecord], reader: &str, provider: &str) -> Option<String> {
+    let own = peers.iter().find(|p| p.peer_id == reader)?;
+    let sid = own.provider_session_id.as_deref()?;
+    if providers_match(&own.provider, provider) {
+        return None;
+    }
+    let other = peers.iter().find(|p| {
+        let held = p.provider_session_id.as_deref();
+        held.is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            && providers_match(&p.provider, provider)
+            && !run_apart(own, p)
+    });
+    other.map(|p| p.peer_id.clone())
+}
+
 fn is_one_process(a: &PeerRecord, b: &PeerRecord) -> bool {
     let identity = |p: &PeerRecord| p.proc_identity.clone().filter(|id| !id.is_empty());
     let same_birth = match (identity(a), identity(b)) {
