@@ -273,20 +273,71 @@ fn a_mark_names_the_row_it_was_printed_on_though_later_bytes_scrolled_it() {
 #[test]
 fn a_find_shows_its_match_and_reports_where_it_is() {
     let mut pane = filled(100);
-    pane.find("line 7", false, false, false, 1.0);
+    pane.find("line 7", false, false, false, false, false, 1.0);
     let found = pane
         .take_notices()
         .into_iter()
         .find_map(|notice| match notice {
-            Notice::Found { count, range, .. } => Some((count, range)),
+            Notice::Found {
+                count,
+                range,
+                invalid,
+                ..
+            } => Some((count, range, invalid)),
             _ => None,
         });
-    let (count, range) = found.expect("answered");
+    let (count, range, invalid) = found.expect("answered");
+    assert!(!invalid);
     assert_eq!(count, 11, "7 and 70 to 79");
     let [row, from, end_row, to] = range.expect("a match");
     assert_eq!((from, end_row, to), (0, row, 6));
     let [.., first, _, _, _, _, _, _, _] = pane.state().0;
     assert!((first..first + ROWS as i32).contains(&row));
+
+    // Whole-word restricts "line 7" to only row 7, excluding 70..=79.
+    pane.find("line 7", false, false, false, false, true, 2.0);
+    let found = pane
+        .take_notices()
+        .into_iter()
+        .find_map(|notice| match notice {
+            Notice::Found {
+                count,
+                range,
+                invalid,
+                ..
+            } => Some((count, range, invalid)),
+            _ => None,
+        });
+    let (count, range, invalid) = found.expect("whole-word answered");
+    assert!(!invalid);
+    assert_eq!(count, 1);
+    assert!(range.is_some());
+
+    // Regex matches digits, and invalid regex reports invalid without panicking.
+    pane.find(r"line 7[0-4]", false, false, false, true, true, 3.0);
+    let found = pane
+        .take_notices()
+        .into_iter()
+        .find_map(|notice| match notice {
+            Notice::Found { count, invalid, .. } => Some((count, invalid)),
+            _ => None,
+        });
+    assert_eq!(found, Some((5, false)));
+
+    pane.find("[invalid", false, false, false, true, false, 4.0);
+    let found = pane
+        .take_notices()
+        .into_iter()
+        .find_map(|notice| match notice {
+            Notice::Found {
+                index,
+                count,
+                range,
+                invalid,
+            } => Some((index, count, range, invalid)),
+            _ => None,
+        });
+    assert_eq!(found, Some((-1, 0, None, true)));
 }
 
 #[test]

@@ -132,4 +132,6 @@ pub struct Found {
     pub count: u32,
     /// Where the active one is.
     pub range: Option<CellRange>,
+    /// Whether the query failed to compile as a regular expression.
+    pub invalid: bool,
 }

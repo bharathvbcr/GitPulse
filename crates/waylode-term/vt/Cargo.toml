@@ -14,6 +14,8 @@ path = "src/lib.rs"
 [dependencies]
 # The grid trait only: without its default feature this crate has no dependencies.
 waylode-term-core = { path = "../core", default-features = false }
+# Linear-time regex engine without Unicode tables, keeping the Wasm build small and backtrack-free.
+regex-lite = "0.1"
 
 # A module for the browser benchmark, scripts/term-engine-bench.mjs.
 [[example]]

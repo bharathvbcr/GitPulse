@@ -211,9 +211,24 @@ fn nothing_panics_and_the_state_fits_together() {
                 8 => term.select_extend(line, col, half),
                 9 => term.select_rows(random.below(600), random.below(600)),
                 10 => {
-                    let query = *random.pick(&["", "t", "text", "\u{4e2d}", " ", "\u{301}"]);
-                    let found = term.find(query, half, line > 0, col > 160);
+                    let query = *random.pick(&[
+                        "",
+                        "t",
+                        "text",
+                        "\u{4e2d}",
+                        " ",
+                        "\u{301}",
+                        "a*",
+                        "[unclosed",
+                        "(?:t|e)+",
+                    ]);
+                    let regex = random.below(2) == 0;
+                    let whole_word = random.below(2) == 0;
+                    let found = term.find(query, half, line > 0, col > 160, regex, whole_word);
                     assert_eq!(found.index < 0, found.range.is_none());
+                    if found.invalid {
+                        assert_eq!((found.index, found.count, found.range), (-1, 0, None));
+                    }
                 }
                 11 => {
                     let mut out = Vec::new();

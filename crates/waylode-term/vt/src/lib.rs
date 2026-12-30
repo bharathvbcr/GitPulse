@@ -355,10 +355,18 @@ impl Terminal {
         case_sensitive: bool,
         backwards: bool,
         incremental: bool,
+        regex: bool,
+        whole_word: bool,
     ) -> Found {
         self.screen.revision += 1;
-        self.screen
-            .find(query, case_sensitive, backwards, incremental)
+        self.screen.find(
+            query,
+            case_sensitive,
+            backwards,
+            incremental,
+            regex,
+            whole_word,
+        )
     }
 
     /// Calls `each` with start, end and whether it is the active one, for every match in a line.
