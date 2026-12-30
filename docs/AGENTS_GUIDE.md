@@ -274,6 +274,12 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    clones counts too: `remote_branches` lists the remote-tracking branches it compared (tips under 30 days old, at most 32), how many it left out, and the age of the last fetch.
    It never fetches, so fetch first when that is old. After the
    fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase or tree, meaning the content is already present).
+7. **Settle the conflicts.** The switch **Settle simple conflicts by rule** in the Worktrees panel, and an organization's lock on it,
+   cover single merges and restacks only. In a repository you approved, agents can do these without it: `waylode_resolve_conflicts` and
+   `waylode conflict apply` write and stage what the rules settle in a checkout, and are refused where Manvi is installed;
+   `waylode_worktree_merge_batch` settles by the same rules and runs the repository's checks on the result, as landing the winner of a race
+   does (a person decides that one); `waylode_land_proposals` lands the agent's own text for a parked conflict after those checks. See
+   [Security](SECURITY.md#settling-conflicts).
 
 An empty overlap list is not proof of no collision when `unscanned_worktrees` is non-zero or `sessions_ok`
 is false: check each facet's `ok` field. Two sessions in the same checkout never show in `overlapping_files`,

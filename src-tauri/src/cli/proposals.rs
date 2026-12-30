@@ -392,7 +392,12 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
                 PROPOSAL_SWEEP_TIMEOUT,
             );
             let report = sweeper
-                .sweep_branch(&repo, &target_branch)
+                .sweep_branch_with_gate(&repo, &target_branch, &mut |argv| {
+                    BY_COMMAND_LINE
+                        .guard(&repo_path, argv)
+                        .map(drop)
+                        .map_err(CommandError::plain)
+                })
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -458,4 +463,71 @@ fn read_resolutions(path: &str) -> std::io::Result<String> {
         )));
     }
     Ok(text)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::engine::land_proposals::{
+        create_proposal, CreateProposalRequest, ProposedFileInput,
+    };
+    use crate::harness::host_route::tests::sent::{
+        recorder, recorder_unless, HOST_ACTION, NOT_AN_AGENTS,
+    };
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+
+    #[test]
+    fn a_sweep_is_judged_like_a_drop() {
+        let repo = crate::test_support::git_repo();
+        let first = ["commit", "-q", "--allow-empty", "-m", "first"];
+        crate::test_support::git_in(repo.path(), &first);
+        let head = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim().to_string();
+        let parked = create_proposal(
+            repo.path(),
+            &CreateProposalRequest {
+                branch: "main".into(),
+                tip_oid: head.clone(),
+                source_commit_oid: head,
+                resolver: "test".into(),
+                requested_by: "test".into(),
+                files: vec![ProposedFileInput {
+                    path: "a.txt".into(),
+                    mode: "100644".into(),
+                    bytes: b"a\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+        let sweep = || {
+            execute_json(&ProposalsCommand::Sweep(Box::new(ProposalsOptions {
+                repo: Some(repo.path().to_str().unwrap().into()),
+                branch: Some("main".into()),
+                max_per_branch: Some(0),
+                ..Default::default()
+            })))
+        };
+        let held = || {
+            read_proposal_by_ref(repo.path(), &parked.ref_name)
+                .unwrap()
+                .is_some()
+        };
+
+        let serial = test_serial();
+        let refusing = tempfile::tempdir().unwrap();
+        let binary = bind_test_binary(
+            &serial,
+            recorder_unless(refusing.path(), HOST_ACTION, "update-ref", NOT_AN_AGENTS),
+        );
+        let why = sweep().expect_err("deleted past the gate");
+        assert!(why.contains("waylode_land_proposals"), "{why}");
+        assert!(held());
+        drop(binary);
+
+        let allowing = tempfile::tempdir().unwrap();
+        let _binary = bind_test_binary(&serial, recorder(allowing.path(), HOST_ACTION));
+        assert_eq!(sweep().unwrap()["report"]["deleted_excess"], 1);
+        assert!(!held());
+    }
 }

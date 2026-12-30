@@ -991,6 +991,18 @@ pub fn parse_proposal_resolution_input(
     })
 }
 
+/// Whether `choice` puts text into the file that is in neither side of the
+/// conflict nor in the parked proposal.
+fn brings_own_text(choice: &ProposalResolutionChoice) -> bool {
+    match choice {
+        ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Content(_)) => true,
+        ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(chunks)) => chunks
+            .iter()
+            .any(|chunk| matches!(chunk, ConflictResolutionChoice::Custom(_))),
+        _ => false,
+    }
+}
+
 /// Request for landing a parked conflict proposal via the shared service.
 pub struct LandProposalServiceRequest {
     pub repo_path: String,
@@ -1128,6 +1140,14 @@ pub(crate) fn land_proposal_with_resolutions(
             item.file_path.clone(),
             (item.choice.as_str(), item.hold_reason.clone()),
         );
+    }
+
+    // Text of the caller's own is judged as a write of that file, as it is when a
+    // conflict is saved in a checkout. One refusal refuses the whole landing.
+    for item in &parsed_resolutions {
+        if brings_own_text(&item.choice) {
+            crate::harness::guard_file(&req.repo_path, &item.file_path, "modify")?;
+        }
     }
 
     let built = build_proposal_tree_for_landing(

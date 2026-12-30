@@ -22,6 +22,8 @@
 //! - **CAS safety**: Ref writes and sweeper/drop deletions always pass exact
 //!   expected old OIDs (`update-ref --no-deref`), leaving concurrent newer
 //!   overwrites intact and ignoring already-absent refs on post-land drop.
+//!   A deletion somebody asked for runs the line the policy gate judged, which
+//!   has no old OID, so the ref is read again right before it.
 //! - **Auto-land safety gate (`decide_land`)**: Model-originated resolutions
 //!   NEVER auto-land without exact `verified_tree_oid == candidate_tree_oid`;
 //!   held resolutions (e.g. dual-model disagreement) NEVER auto-land even when
@@ -1515,23 +1517,41 @@ pub(crate) fn drop_proposal_with_gate(
     ref_name: &str,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
+    match delete_with_gate(repo, ref_name, None, gate)? {
+        CasDeleteOutcome::Deleted => Ok(true),
+        CasDeleteOutcome::AlreadyGone => Ok(false),
+        CasDeleteOutcome::Moved => {
+            Err(format!("{ref_name} changed while it was being dropped").into())
+        }
+    }
+}
+
+/// Deletes `ref_name` once `gate` has allowed the line that does it, as long as it
+/// still is at `expected`, or without one at what it was before the gate was asked.
+fn delete_with_gate(
+    repo: &Path,
+    ref_name: &str,
+    expected: Option<&str>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> Result<CasDeleteOutcome, CommandError> {
     validate_proposal_ref(ref_name)?;
     let delete = HostCommand::git(["update-ref", "-d"]).reference(ref_name);
     let lock = repo_mutation_lock(repo);
     let _guard = lock.lock()?;
     let Some((seen, _)) = read_exact_proposal_ref(repo, ref_name)? else {
-        return Ok(false);
+        return Ok(CasDeleteOutcome::AlreadyGone);
     };
+    if expected.is_some_and(|expected| expected != seen) {
+        return Ok(CasDeleteOutcome::Moved);
+    }
     gate(&delete.args())?;
     match read_exact_proposal_ref(repo, ref_name)? {
-        None => return Ok(false),
-        Some((now, _)) if now != seen => {
-            return Err(format!("{ref_name} changed while it was being dropped").into());
-        }
+        None => return Ok(CasDeleteOutcome::AlreadyGone),
+        Some((now, _)) if now != seen => return Ok(CasDeleteOutcome::Moved),
         Some(_) => {}
     }
     git_text(repo, &delete.args())?;
-    Ok(true)
+    Ok(CasDeleteOutcome::Deleted)
 }
 
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
@@ -1604,11 +1624,21 @@ impl ProposalSweeper {
     /// Guarantees that any caller returning `Ok` was covered by a sweep that
     /// started listing *after* the caller arrived.
     pub fn sweep_branch(&self, repo: &Path, branch: &str) -> Result<SweepReport, CommandError> {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs() as i64;
-        self.sweep_branch_coalesced_at(repo, branch, now_unix)
+        self.sweep_branch_coalesced_at(repo, branch, now_unix())
+    }
+
+    /// [`Self::sweep_branch`] for somebody who asked for it: `gate` judges each
+    /// deletion, and one it refuses ends the sweep. It does not join a sweep that is
+    /// already running, whose deletions were not asked about.
+    pub(crate) fn sweep_branch_with_gate(
+        &self,
+        repo: &Path,
+        branch: &str,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<SweepReport, CommandError> {
+        self.sweep_deleting_with(repo, branch, now_unix(), &mut |ref_name, observed_oid| {
+            delete_with_gate(repo, ref_name, Some(observed_oid), gate)
+        })
     }
 
     /// Coalesced sweep at an explicit unix timestamp (in seconds).
@@ -1708,6 +1738,20 @@ impl ProposalSweeper {
         now_unix: i64,
         mut before_delete: impl FnMut(&str, &str),
     ) -> Result<SweepReport, CommandError> {
+        self.sweep_deleting_with(repo, branch, now_unix, &mut |ref_name, observed_oid| {
+            before_delete(ref_name, observed_oid);
+            cas_delete_proposal_ref(repo, ref_name, observed_oid)
+        })
+    }
+
+    /// The sweep itself. `delete(ref_name, observed_oid)` removes one proposal.
+    fn sweep_deleting_with(
+        &self,
+        repo: &Path,
+        branch: &str,
+        now_unix: i64,
+        delete: &mut dyn FnMut(&str, &str) -> Result<CasDeleteOutcome, CommandError>,
+    ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
         let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
         let raw = git_text(
@@ -1756,8 +1800,7 @@ impl ProposalSweeper {
             let expired =
                 now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
             if expired {
-                before_delete(ref_name, oid);
-                match cas_delete_proposal_ref(repo, ref_name, oid)? {
+                match delete(ref_name, oid)? {
                     CasDeleteOutcome::Deleted => report.deleted_expired += 1,
                     CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                     CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1782,8 +1825,7 @@ impl ProposalSweeper {
         let keep_count = self.max_per_branch.min(survivors.len());
         report.kept = keep_count;
         for excess in survivors.into_iter().skip(keep_count) {
-            before_delete(&excess.ref_name, &excess.oid);
-            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
+            match delete(&excess.ref_name, &excess.oid)? {
                 CasDeleteOutcome::Deleted => report.deleted_excess += 1,
                 CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                 CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1792,6 +1834,13 @@ impl ProposalSweeper {
 
         Ok(report)
     }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs() as i64
 }
 
 enum CasDeleteOutcome {
@@ -2441,6 +2490,51 @@ mod tests {
             })
         });
         assert!(dropped.unwrap());
+        seen.assert_only_what_was_allowed_ran();
+        assert_eq!(seen.allowed, [format!("update-ref -d {ref_name}")]);
+        assert!(held().is_none());
+    }
+
+    #[test]
+    fn a_requested_sweep_deletes_only_what_the_gate_allows() {
+        let (_dir, repo) = init_test_repo();
+        let first = commit_file(&repo, "a.txt", "a\n", "a");
+        let second = commit_file(&repo, "a.txt", "b\n", "b");
+        let ref_name = proposal_ref_name("main", &first).unwrap();
+        let point = |oid: &str| crate::test_support::git_in(&repo, &["update-ref", &ref_name, oid]);
+        let held = || read_exact_proposal_ref(&repo, &ref_name).unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        let keep_none = ProposalSweeper::new(day, 0, PROPOSAL_SWEEP_TIMEOUT);
+        point(&first);
+
+        keep_none
+            .sweep_branch_with_gate(&repo, "main", &mut |_| Err("no".into()))
+            .unwrap_err();
+        assert!(held().is_some(), "refused, and deleted all the same");
+
+        // Another process proposes something newer while the gate is asked.
+        let report = keep_none
+            .sweep_branch_with_gate(&repo, "main", &mut |_| {
+                point(&second);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((report.deleted_excess, report.cas_conflicts), (0, 1));
+        assert_eq!(held().unwrap().0, second);
+
+        // Nothing to delete, so nothing to ask.
+        let report = ProposalSweeper::default()
+            .sweep_branch_with_gate(&repo, "main", &mut |_| panic!("asked for nothing"))
+            .unwrap();
+        assert_eq!(report.kept, 1);
+
+        let (report, seen) = crate::harness::same_folder::during(|| {
+            keep_none.sweep_branch_with_gate(&repo, "main", &mut |argv| {
+                crate::harness::same_folder::allowed(argv);
+                Ok(())
+            })
+        });
+        assert_eq!(report.unwrap().deleted_excess, 1);
         seen.assert_only_what_was_allowed_ran();
         assert_eq!(seen.allowed, [format!("update-ref -d {ref_name}")]);
         assert!(held().is_none());
