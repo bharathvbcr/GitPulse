@@ -16797,25 +16797,32 @@ some-future-field whatever
         );
     }
 
+    /// [`teardown_fixture`] where both branches add an import: a conflict a rule settles.
+    fn both_import_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let source = |name: &str| format!("use std::{name};\n\nfn main() {{}}\n");
+        std::fs::write(repo.join("src.rs"), source("fmt")).unwrap();
+        crate::test_support::git_in(repo, &["add", "src.rs"]);
+        crate::test_support::git_in(repo, &["commit", "-qm", "source"]);
+        crate::test_support::git_in(wt.path(), &["merge", "-q", "--no-edit", "main"]);
+        for (at, name) in [
+            (repo, "fmt;\nuse std::fs"),
+            (wt.path(), "fmt;\nuse std::io"),
+        ] {
+            std::fs::write(at.join("src.rs"), source(name)).unwrap();
+            crate::test_support::git_in(at, &["commit", "-qam", "an import"]);
+        }
+        (dir, wt)
+    }
+
     /// The conflict is one that a rule settles, and that changes nothing until the
     /// setting is on.
     #[test]
     fn a_conflict_is_settled_by_rule_only_when_the_setting_is_on() {
         for (on, squash) in [(false, false), (true, false), (true, true)] {
-            let (dir, wt) = teardown_fixture(None);
+            let (dir, wt) = both_import_fixture();
             let repo = dir.path();
-            let source = |name: &str| format!("use std::{name};\n\nfn main() {{}}\n");
-            std::fs::write(repo.join("src.rs"), source("fmt")).unwrap();
-            crate::test_support::git_in(repo, &["add", "src.rs"]);
-            crate::test_support::git_in(repo, &["commit", "-qm", "source"]);
-            crate::test_support::git_in(wt.path(), &["merge", "-q", "--no-edit", "main"]);
-            for (at, name) in [
-                (repo, "fmt;\nuse std::fs"),
-                (wt.path(), "fmt;\nuse std::io"),
-            ] {
-                std::fs::write(at.join("src.rs"), source(name)).unwrap();
-                crate::test_support::git_in(at, &["commit", "-qam", "an import"]);
-            }
             let before = rev(repo, "HEAD");
             let merged = merge_and_teardown_configured(
                 repo.to_str().unwrap(),
@@ -16852,6 +16859,66 @@ some-future-field whatever
             assert_eq!(files, ["src.rs"]);
             let note = merged.checkout_note.unwrap();
             assert!(note.contains("settled by rule"), "{note}");
+        }
+    }
+
+    /// A repository with commit hooks lands through its checkout, where git would
+    /// stop at the same conflict. So the conflict is reported before that.
+    #[test]
+    fn a_repository_with_commit_hooks_keeps_the_conflict_and_its_checkout() {
+        for (require_write_tree, squash) in [(false, false), (false, true), (true, false)] {
+            let (dir, wt) = both_import_fixture();
+            let repo = dir.path();
+            crate::test_support::write_git_script(
+                &repo.join(".git/hooks/pre-commit"),
+                "#!/bin/sh\nexit 0\n",
+                true,
+            );
+            let before = rev(repo, "HEAD");
+            let written = || {
+                let meta = std::fs::metadata(repo.join("src.rs")).unwrap();
+                meta.modified().unwrap()
+            };
+            let written_before = written();
+            let mut asked: Vec<String> = Vec::new();
+            let merged = merge_and_teardown_configured(
+                repo.to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                Some("main"),
+                squash,
+                None,
+                HookCaller::Person,
+                crate::engine::merge_tree::IntegrateConfig {
+                    auto_resolve: true,
+                    ..object_config(require_write_tree, true)
+                },
+                None,
+                &mut |argv: &GateArgv<'_>| {
+                    asked.push(argv.join(" "));
+                    Ok(())
+                },
+                &mut |_| {},
+                &mut delete_dir_tree,
+            );
+            let Err(MergeTeardownError::Conflict { message, .. }) = merged else {
+                panic!("{merged:?}");
+            };
+            assert!(
+                message.contains(
+                    "Nothing was settled by rule: this repository has commit hooks (pre-commit"
+                ),
+                "{message}"
+            );
+            assert!(
+                !asked
+                    .iter()
+                    .any(|a| a.split(' ').any(|word| word == "merge")),
+                "{asked:?}"
+            );
+            assert_eq!(written(), written_before, "the checkout was written to");
+            assert_eq!(rev(repo, "HEAD"), before);
+            main_checkout_is_idle(repo);
+            assert!(wt.path().exists() && branch_exists(repo, "feature-x"));
         }
     }
 

@@ -283,6 +283,11 @@ pub(crate) fn prepare_with_message(
         GitWriter::require_commit_identity(repo).map_err(refused)?;
     }
 
+    // `commit-tree` runs no hooks. The in-checkout merge ran pre-commit,
+    // pre-merge-commit and commit-msg (secret scanners live there), so a
+    // repository that has any of them active does not get its commit written
+    // behind them. Asked once: before a conflict is settled, or before the commit.
+    let mut hooks_known_absent = false;
     let merged_tree = match merge_trees(repo, target_sha, branch_sha, gate)? {
         MergeOutcome::Clean { tree } => tree,
         MergeOutcome::Conflicted {
@@ -291,10 +296,28 @@ pub(crate) fn prepare_with_message(
             paths_total,
         } => {
             let mut message = conflict_message(branch, target, &paths, paths_total);
-            match auto.settle(repo, target_sha, branch_sha) {
-                Some(Ok(settled)) => settled,
+            // With hooks the merge would go to the checkout, where git stops at
+            // the same conflict, so there it stays one and no file is touched.
+            let settled = if auto.is_on() {
+                match active_commit_hooks(repo, gate) {
+                    Ok(hooks) if hooks.is_empty() => {
+                        hooks_known_absent = true;
+                        auto.settle(repo, target_sha, branch_sha)
+                    }
+                    Ok(hooks) => Some(Err(format!(
+                        "this repository has commit hooks ({})",
+                        hooks.join(", ")
+                    ))),
+                    Err(error) => Some(Err(error.into_message())),
+                }
+            } else {
+                None
+            };
+            match settled {
+                Some(Ok(tree)) => tree,
                 refused => {
                     if let Some(Err(why)) = refused {
+                        let why = why.trim_end_matches('.');
                         message.push_str(&format!(" Nothing was settled by rule: {why}."));
                     }
                     return Err(IntegrateFailure::Conflict {
@@ -320,13 +343,11 @@ pub(crate) fn prepare_with_message(
         // in-checkout path deletes instead of committing.
         return Ok(target_sha.to_string());
     }
-    // `commit-tree` runs no hooks. The in-checkout merge ran pre-commit,
-    // pre-merge-commit and commit-msg (secret scanners live there), so a
-    // repository that has any of them active does not get its commit written
-    // behind them.
-    let hooks = active_commit_hooks(repo, gate).map_err(refused)?;
-    if !hooks.is_empty() {
-        return Err(IntegrateFailure::CommitHooks { hooks });
+    if !hooks_known_absent {
+        let hooks = active_commit_hooks(repo, gate).map_err(refused)?;
+        if !hooks.is_empty() {
+            return Err(IntegrateFailure::CommitHooks { hooks });
+        }
     }
     let message = match commit_message.filter(|m| !m.trim().is_empty()) {
         Some(custom) => custom.to_string(),
