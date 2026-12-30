@@ -168,8 +168,8 @@ pub(crate) fn is_key_owner() -> bool {
 }
 
 /// Whether this process is the desktop app, the one program the app's own
-/// Keychain items open to without a prompt, and the only one that signs
-/// approval tickets ([`super::approval_ticket`]).
+/// Keychain items open to without a prompt.
+#[cfg(target_os = "macos")]
 pub(crate) fn is_desktop_app() -> bool {
     key_owner_capability() == OWNER_DESKTOP
 }

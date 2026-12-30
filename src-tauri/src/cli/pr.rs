@@ -761,7 +761,6 @@ pub fn run(cmd: PrCommand) -> i32 {
                 expected_head_shas,
                 rate_limit_delay_ms,
                 admin,
-                approval_ticket: None,
             };
             match execute_plan(&req) {
                 Ok(res) => {

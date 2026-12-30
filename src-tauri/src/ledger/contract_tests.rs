@@ -234,8 +234,6 @@ fn verdict(status: PolicyStatus) -> PolicyVerdict {
         } else {
             "not_installed".into()
         },
-        ticket_id: String::new(),
-        key_id: String::new(),
     }
 }
 

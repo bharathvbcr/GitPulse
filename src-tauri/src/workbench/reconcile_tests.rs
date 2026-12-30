@@ -580,8 +580,6 @@ fn allow_merge(_repo: &str, _argv: &GateArgv<'_>) -> Result<crate::harness::Poli
         task_id: String::new(),
         detail: String::new(),
         detail_code: String::new(),
-        ticket_id: String::new(),
-        key_id: String::new(),
     })
 }
 

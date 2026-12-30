@@ -932,8 +932,6 @@ fn blocked_verdict(target: &str, reason: String, detail_code: &str) -> PolicyVer
             "GitPulse blocked this destructive branch command before invoking the MANVI sidecar."
                 .to_string(),
         detail_code: detail_code.to_string(),
-        ticket_id: String::new(),
-        key_id: String::new(),
     }
 }
 

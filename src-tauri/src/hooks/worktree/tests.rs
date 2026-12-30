@@ -30,8 +30,6 @@ fn verdict(status: PolicyStatus, detail_code: &str) -> PolicyVerdict {
         task_id: String::new(),
         detail: String::new(),
         detail_code: detail_code.into(),
-        ticket_id: String::new(),
-        key_id: String::new(),
     }
 }
 

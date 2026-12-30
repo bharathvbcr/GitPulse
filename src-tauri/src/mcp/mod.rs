@@ -3131,103 +3131,6 @@ tool_args! {
 }
 
 tool_args! {
-    struct ApprovalTicketItemArgs {
-        number: u64 = Spec::int("Pull request number (0 for create, >0 otherwise)", 0, u32::MAX as u64),
-        action: String = Spec::one_of(
-            "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
-            &["create", "review", "api_mutation", "merge", "close"],
-        ),
-        head_oid: Option<String> = Spec::bytes(
-            "Pinned 40- or 64-character hex head commit SHA (required for merge/close)",
-            0,
-            64,
-        ),
-        method: Option<String> = Spec::one_of(
-            "Merge strategy when action is 'merge'",
-            &["merge", "squash", "rebase"],
-        ),
-        delete_branch: Option<bool> = Spec::flag("Whether head branch deletion is authorized"),
-        comment: Option<String> = Spec::chars("Optional comment bound to the item", 0, 1024),
-    }
-}
-
-tool_args! {
-    struct ApprovalTicketArgs {
-        version: u64 = Spec::int("Approval ticket schema version (1)", 1, 1),
-        ticket_id: String = Spec::bytes("Unique ticket identifier", 1, 128),
-        nonce: String = Spec::bytes("Single-use cryptographic nonce", 1, 128),
-        repo: String = Spec::chars("Target GitHub repository slug (owner/name)", 1, 256),
-        plan_digest: String = Spec::bytes("Canonical SHA-256 hex digest over repo and items", 64, 64),
-        items: Vec<ApprovalTicketItemArgs> = Spec::ObjArray {
-            desc: "Ordered list of PR mutations authorized by this ticket",
-            min_items: 1,
-            max_items: 256,
-            item: ApprovalTicketItemArgs::object_schema,
-        },
-        issued_at: String = Spec::bytes("RFC3339 UTC issue timestamp", 1, 64),
-        expires_at: String = Spec::bytes("RFC3339 UTC expiry timestamp", 1, 64),
-        issued_by: String = Spec::chars("Approver identity", 1, 256),
-        key_id: String = Spec::bytes("16-char hex Ed25519 public key fingerprint", 16, 16),
-        signature: String = Spec::bytes("Base64 Ed25519 signature over canonical ticket message", 1, 256),
-    }
-}
-
-impl ApprovalTicketArgs {
-    fn into_ticket(self) -> crate::harness::approval_ticket::ApprovalTicket {
-        crate::harness::approval_ticket::ApprovalTicket {
-            version: self.version as i32,
-            ticket_id: self.ticket_id,
-            nonce: self.nonce,
-            repo: self.repo,
-            plan_digest: self.plan_digest,
-            items: self
-                .items
-                .into_iter()
-                .map(|i| crate::harness::approval_ticket::BulkPlanItem {
-                    number: i.number,
-                    action: i.action,
-                    head_oid: i.head_oid.unwrap_or_default(),
-                    method: i.method.unwrap_or_default(),
-                    delete_branch: i.delete_branch.unwrap_or(false),
-                    comment: i.comment.unwrap_or_default(),
-                })
-                .collect(),
-            issued_at: self.issued_at,
-            expires_at: self.expires_at,
-            issued_by: self.issued_by,
-            key_id: self.key_id,
-            signature: self.signature,
-        }
-    }
-}
-
-fn approval_ticket_spec() -> Spec {
-    Spec::Obj {
-        desc: if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
-            "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)"
-        } else {
-            "Do not send. The Manvi this build is made for takes no approval tickets, so a call with one is refused"
-        },
-        schema: ApprovalTicketArgs::object_schema,
-    }
-}
-
-/// The ticket a call came with. One that could not be passed on is refused here,
-/// so its caller does not read Manvi's refusal as a verdict on the ticket.
-fn given_ticket(
-    ticket: Option<Box<ApprovalTicketArgs>>,
-) -> Result<Option<crate::harness::approval_ticket::ApprovalTicket>, String> {
-    if ticket.is_some() && !crate::harness::protocol::CONTRACT_TAKES_TICKETS {
-        return Err(
-            "This build's Manvi takes no approval tickets, so `approval_ticket` cannot allow \
-             this. Nothing was sent to GitHub. Ask a person to do it in Waylode."
-                .into(),
-        );
-    }
-    Ok(ticket.map(|t| t.into_ticket()))
-}
-
-tool_args! {
     struct PrCreateArgs {
         repo_path: String = repo_spec(),
         title: String = Spec::chars("Pull request title", 1, 256),
@@ -3247,7 +3150,6 @@ tool_args! {
             1,
             256,
         ),
-        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3274,7 +3176,6 @@ tool_args! {
             1,
             256,
         ),
-        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3307,7 +3208,6 @@ tool_args! {
             1,
             256,
         ),
-        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3440,7 +3340,6 @@ tool_args! {
             1,
             256,
         ),
-        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -9872,7 +9771,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_create" => {
             let a: PrCreateArgs = parse(name, arguments)?;
-            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9921,12 +9819,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let policy = match ticket.as_ref() {
-                Some(ticket) => {
-                    crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
-                }
-                None => crate::harness::guard_command(&a.repo_path, &refs)?,
-            };
+            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -9938,7 +9831,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_review" => {
             let a: PrReviewArgs = parse(name, arguments)?;
-            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9972,11 +9864,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::github::ensure_approval_head(&a.repo_path, &remote, &action)
                 .map_err(CommandError::into_message)?;
             let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
-            let policy = crate::github::judge_pr_action(&lines, |words| match ticket.as_ref() {
-                Some(ticket) => {
-                    crate::harness::guard_command_with_ticket(&a.repo_path, words, ticket)
-                }
-                None => crate::harness::guard_command(&a.repo_path, words),
+            let policy = crate::github::judge_pr_action(&lines, |words| {
+                crate::harness::guard_command(&a.repo_path, words)
             })?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv, stdin.as_deref())
                 .map_err(CommandError::into_message)?;
@@ -9993,7 +9882,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_merge" => {
             let a: PrMergeArgs = parse(name, arguments)?;
-            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let remote =
@@ -10029,12 +9917,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let policy = match ticket.as_ref() {
-                Some(ticket) => {
-                    crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
-                }
-                None => crate::harness::guard_command(&a.repo_path, &refs)?,
-            };
+            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
@@ -10136,7 +10019,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_execute_plan" => {
             let a: PrExecutePlanArgs = parse(name, arguments)?;
-            let approval_ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let merge_method = match a.merge_method.as_deref() {
@@ -10163,7 +10045,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 expected_head_shas,
                 rate_limit_delay_ms: a.rate_limit_delay_ms,
                 admin: a.admin.unwrap_or(false),
-                approval_ticket,
             };
             // The command gate, the merge gate and the receipt check all live in
             // `execute_plan`, the one function every surface calls: each merge
@@ -13471,92 +13352,6 @@ mod tests {
         }
     }
 
-    /// Every argument under `properties` has a bound, at any depth.
-    fn assert_bounded(name: &str, properties: &serde_json::Map<String, Value>) {
-        for (argument, schema) in properties {
-            match schema["type"].as_str() {
-                // An unbounded integer argument is how `limit: 4294967295`
-                // becomes a single unbounded read.
-                Some("integer" | "number") => {
-                    assert!(
-                        schema["minimum"].is_number() && schema["maximum"].is_number(),
-                        "{name}.{argument} is numeric with no bounds"
-                    );
-                }
-                Some("string") => {
-                    assert!(
-                        schema["maxLength"].is_number(),
-                        "{name}.{argument} is a string with no maxLength"
-                    );
-                }
-                Some("array") => {
-                    assert!(
-                        schema["maxItems"].is_number(),
-                        "{name}.{argument} is an array with no maxItems"
-                    );
-                    if schema["items"]["type"] == "object" {
-                        assert_closed_object(&format!("{name}.{argument}[]"), &schema["items"]);
-                    }
-                }
-                Some("object") => assert_closed_object(&format!("{name}.{argument}"), schema),
-                Some("boolean") => {}
-                other => panic!("{name}.{argument} has unexpected type {other:?}"),
-            }
-        }
-    }
-
-    /// An object argument takes only the fields it names, each with a bound.
-    fn assert_closed_object(name: &str, schema: &Value) {
-        assert_eq!(
-            schema["additionalProperties"], false,
-            "{name} takes fields it does not name"
-        );
-        assert_bounded(name, schema["properties"].as_object().unwrap());
-    }
-
-    /// A ticket the pinned Manvi cannot read is refused with that reason, before
-    /// anything is checked or sent. The folder is no repository, so an answer about
-    /// it would show that the call went on.
-    #[test]
-    fn a_ticket_this_build_cannot_pass_on_is_refused_before_anything_runs() {
-        if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let ticket = json!({
-            "version": 1, "ticket_id": "tkt_1", "nonce": "n".repeat(32), "repo": "a/b",
-            "plan_digest": "d".repeat(64), "items": [{"number": 1, "action": "merge"}],
-            "issued_at": "2026-12-29T00:00:00Z", "expires_at": "2026-12-29T00:05:00Z",
-            "issued_by": "me", "key_id": "0".repeat(16), "signature": "c2ln",
-        });
-        let head = "a".repeat(40);
-        let plan = "d".repeat(64);
-        for (name, more) in [
-            ("waylode_pr_create", json!({"title": "t", "base": "main"})),
-            (
-                "waylode_pr_review",
-                json!({"number": 1, "verdict": "comment", "body": "b"}),
-            ),
-            (
-                "waylode_pr_merge",
-                json!({"number": 1, "method": "merge", "head_oid": head}),
-            ),
-            (
-                "waylode_pr_execute_plan",
-                json!({"plan_hash": plan, "approval_receipt": format!("approve {plan}")}),
-            ),
-        ] {
-            let mut arguments = more;
-            arguments["repo_path"] = json!(dir.path().to_str().unwrap());
-            arguments["approval_ticket"] = ticket.clone();
-            let refused = handle_tool_call(name, &arguments).unwrap_err();
-            assert!(
-                refused.contains("takes no approval tickets"),
-                "{name}: {refused}"
-            );
-        }
-    }
-
     #[test]
     fn every_tool_declares_an_output_schema_and_bounds_every_numeric_argument() {
         for tool in tools() {
@@ -13565,7 +13360,33 @@ mod tests {
                 tool["outputSchema"]["type"], "object",
                 "{name} declares no outputSchema"
             );
-            assert_bounded(name, tool["inputSchema"]["properties"].as_object().unwrap());
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            for (argument, schema) in properties {
+                match schema["type"].as_str() {
+                    // An unbounded integer argument is how `limit: 4294967295`
+                    // becomes a single unbounded read.
+                    Some("integer" | "number") => {
+                        assert!(
+                            schema["minimum"].is_number() && schema["maximum"].is_number(),
+                            "{name}.{argument} is numeric with no bounds"
+                        );
+                    }
+                    Some("string") => {
+                        assert!(
+                            schema["maxLength"].is_number(),
+                            "{name}.{argument} is a string with no maxLength"
+                        );
+                    }
+                    Some("array") => {
+                        assert!(
+                            schema["maxItems"].is_number(),
+                            "{name}.{argument} is an array with no maxItems"
+                        );
+                    }
+                    Some("boolean") => {}
+                    other => panic!("{name}.{argument} has unexpected type {other:?}"),
+                }
+            }
         }
     }
 

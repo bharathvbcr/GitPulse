@@ -72,11 +72,8 @@ describe("native mutation policy contract", () => {
       // test below pins that it asks `guard_file` before it writes.
       // `guard_argv` is `guard` for the words a gate closure was handed, pinned
       // the same way below. It is called, or passed as the gate itself.
-      // `guard_confirmed_pr_line` is `guard` for a pull request line a person
-      // confirmed, with or without a ticket; pinned below too.
       const judged = body.includes("guard(") || /\bguard_argv\(|&guard_argv\b/.test(body) || body.includes("guard_file(") || body.includes("guard_move(")
-        || body.includes("guard_background(") || body.includes("save_file(")
-        || body.includes("guard_confirmed_pr_line(");
+        || body.includes("guard_background(") || body.includes("save_file(");
       expect(judged, `${name} returns Guarded<..> but never calls the write gate`).toBe(true);
     }
   });
@@ -116,19 +113,6 @@ describe("native mutation policy contract", () => {
       /let verdict = super::judge_marked\(\s*repo_path,\s*argv\.root\(repo_path\)\?,\s*&argv\.full\(\),/,
     );
     expect(judged).toContain("super::gated(verdict)");
-  });
-
-  it("keeps the confirmed pull request delegate a real gate call on both ways out", () => {
-    const start = source.indexOf("fn guard_confirmed_pr_line(");
-    expect(start).toBeGreaterThanOrEqual(0);
-    const body = source.slice(start, source.indexOf("\n}\n", start));
-    // The only ways out: a gate's answer, or the error of a ticket not signed.
-    expect(body.match(/\breturn\b[^;]*;/g)).toEqual(["return guard_with_ticket(repo_path, words, &ticket);"]);
-    expect(body.trimEnd().endsWith("\n    guard(repo_path, words)")).toBe(true);
-    const at = source.indexOf("fn guard_with_ticket(");
-    expect(at).toBeGreaterThanOrEqual(0);
-    expect(source.slice(at, source.indexOf("\n}\n", at)))
-      .toContain("crate::harness::guard_ticketed_command_naming_rule(repo_path, argv, Some(ticket))");
   });
 
   it("keeps the background delegate a real gate call", () => {

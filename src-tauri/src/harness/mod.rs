@@ -14,7 +14,6 @@
 
 pub(crate) mod absence_memo;
 pub(crate) mod anthropic_account;
-pub mod approval_ticket;
 pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
@@ -125,17 +124,6 @@ pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, St
     guard_command_allowing(repo_path, argv, &[])
 }
 
-/// [`guard_command`] carrying a signed, single-use human approval ticket for a
-/// remote PR mutation. Local fail-closed guards (`review::gate`,
-/// `branch_protection::gate_argv`) still run first and are never waived.
-pub fn guard_command_with_ticket(
-    repo_path: &str,
-    argv: &[&str],
-    ticket: &approval_ticket::ApprovalTicket,
-) -> Result<PolicyVerdict, String> {
-    judge_marked_with_ticket(repo_path, repo_path, argv, &[], None, Some(ticket)).and_then(gated)
-}
-
 /// [`guard_command`] for a gate closure: judges the whole line `argv` stands
 /// for, whether or not its words name the program.
 pub fn guard_argv(repo_path: &str, argv: &GateArgv<'_>) -> Result<PolicyVerdict, String> {
@@ -171,17 +159,7 @@ pub(crate) fn guard_command_naming_rule(
     repo_path: &str,
     argv: &[&str],
 ) -> Result<PolicyVerdict, CommandError> {
-    guard_ticketed_command_naming_rule(repo_path, argv, None)
-}
-
-/// [`guard_command_naming_rule`] with the approval ticket signed for the action,
-/// when there is one. Every local check runs as it does without a ticket.
-pub(crate) fn guard_ticketed_command_naming_rule(
-    repo_path: &str,
-    argv: &[&str],
-    ticket: Option<&approval_ticket::ApprovalTicket>,
-) -> Result<PolicyVerdict, CommandError> {
-    let verdict = judge_marked_with_ticket(repo_path, repo_path, argv, &[], None, ticket)?;
+    let verdict = judge_marked(repo_path, repo_path, argv, &[], None)?;
     if verdict.checked && verdict.blocks() && is_github_change_rule(&verdict.rule) {
         return Err(CommandError::typed_with_detail(
             crate::ipc_error::IpcErrorKind::Unclassified,
@@ -252,17 +230,6 @@ fn judge_marked(
     allowed: &[String],
     mark: Option<&host_route::Mark<'_>>,
 ) -> Result<PolicyVerdict, String> {
-    judge_marked_with_ticket(repo_path, root, argv, allowed, mark, None)
-}
-
-fn judge_marked_with_ticket(
-    repo_path: &str,
-    root: &str,
-    argv: &[&str],
-    allowed: &[String],
-    mark: Option<&host_route::Mark<'_>>,
-    ticket: Option<&approval_ticket::ApprovalTicket>,
-) -> Result<PolicyVerdict, String> {
     let command = render_command(argv);
     // Resolved once: the scope this action is judged under and the ledger row
     // that records the judgement are addressed by the same answer.
@@ -294,12 +261,7 @@ fn judge_marked_with_ticket(
         return Ok(refused);
     }
     let verdict = match scope_at(&address) {
-        Ok(scope) => match ticket {
-            Some(ticket) => {
-                policy::check_command_with_ticket(root, &command, scope.as_ref(), allowed, ticket)
-            }
-            None => policy::check_own_command(root, &command, scope.as_ref(), allowed, mark),
-        },
+        Ok(scope) => policy::check_own_command(root, &command, scope.as_ref(), allowed, mark),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
             return Err(failure.missing_checkout(&command));
         }
@@ -1776,8 +1738,6 @@ fn unresolved_git_c_verdict(command: &str, clause: &str, task_id: &str) -> Polic
                  so the target worktree can be resolved."
                 .to_string(),
         detail_code: "git_c_unresolved".to_string(),
-        ticket_id: String::new(),
-        key_id: String::new(),
     }
 }
 
@@ -3096,8 +3056,6 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
         task_id: String::new(),
         detail,
         detail_code: "protected_path".to_string(),
-        ticket_id: String::new(),
-        key_id: String::new(),
     }
 }
 
@@ -3420,8 +3378,6 @@ pub(crate) fn check_file_in_other_checkout(
                              another checkout of this repository."
                         .to_string(),
                     detail_code: "other_checkout".to_string(),
-                    ticket_id: String::new(),
-                    key_id: String::new(),
                 };
                 return FileScopeCheck::Judged(Box::new(ScopedVerdict {
                     bound: true,
@@ -3835,8 +3791,6 @@ impl ScopeFailure {
                      checkout is bound to could not be resolved."
                 .to_string(),
             detail_code: "scope_unavailable".to_string(),
-            ticket_id: String::new(),
-            key_id: String::new(),
         }
     }
 
@@ -4001,21 +3955,17 @@ fn record_gate(
 
     // Which route marked the command, and whether that is what allowed it:
     // `verdict_json` carries Manvi's own words for the same thing.
-    let mut detail_obj = match mark {
-        Some(mark) => serde_json::json!({
-            "phase": "gate",
-            "marked_by": mark.route(),
-            "host_action": verdict.is_host_action(),
-        }),
-        None => serde_json::json!({ "phase": "gate" }),
-    };
-    if !verdict.ticket_id.is_empty() {
-        detail_obj["ticket_id"] = serde_json::Value::String(verdict.ticket_id.clone());
-    }
-    if !verdict.key_id.is_empty() {
-        detail_obj["key_id"] = serde_json::Value::String(verdict.key_id.clone());
-    }
-    let detail = detail_obj.to_string();
+    let detail = mark.map_or_else(
+        || r#"{"phase":"gate"}"#.to_string(),
+        |mark| {
+            serde_json::json!({
+                "phase": "gate",
+                "marked_by": mark.route(),
+                "host_action": verdict.is_host_action(),
+            })
+            .to_string()
+        },
+    );
 
     // A refusal and a gate that could not run are both "this did not happen".
     // `gated` turns each into an `Err`, and the ledger must agree with it —
@@ -4284,50 +4234,6 @@ mod ledger_seam_tests {
             crate::ledger::action_for_argv(&["git", "cherry-pick"]),
             "git.cherry_pick"
         );
-    }
-
-    #[test]
-    fn approval_ticket_verdict_is_recorded_in_local_ledger() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path().to_str().expect("utf8 path");
-        let before = crate::ledger::latest_cursor(repo).expect("cursor");
-
-        let cmd = "gh pr merge 42 --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567 -R acme/gitpulse";
-        let verdict = PolicyVerdict::from_decision(
-            cmd,
-            protocol::RawDecision {
-                action: "allow".to_string(),
-                rule: String::new(),
-                severity: "none".to_string(),
-                reason: "allowed by signed approval ticket tkt_audit123 (key deadbeef01234567)"
-                    .to_string(),
-                target: cmd.to_string(),
-                task_id: String::new(),
-                demoted: String::new(),
-                grant_id: String::new(),
-                granted_by: String::new(),
-                widened: String::new(),
-                degraded: Vec::new(),
-                ticket_id: "tkt_audit123".to_string(),
-                key_id: "deadbeef01234567".to_string(),
-            },
-        );
-
-        record_gate(repo, None, "command.run", cmd, None, &verdict, None);
-
-        let events = crate::ledger::tail(repo, before, 10).expect("tail");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].outcome, "ok");
-        let detail: serde_json::Value =
-            serde_json::from_str(events[0].detail_json.as_deref().expect("detail_json"))
-                .expect("parse detail_json");
-        assert_eq!(detail["ticket_id"], "tkt_audit123");
-        assert_eq!(detail["key_id"], "deadbeef01234567");
-        let verdict_json: serde_json::Value =
-            serde_json::from_str(events[0].verdict_json.as_deref().expect("verdict_json"))
-                .expect("parse verdict_json");
-        assert_eq!(verdict_json["ticket_id"], "tkt_audit123");
-        assert_eq!(verdict_json["key_id"], "deadbeef01234567");
     }
 }
 
