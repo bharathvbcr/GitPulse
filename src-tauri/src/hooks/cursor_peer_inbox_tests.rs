@@ -164,34 +164,34 @@ fn no_hook_opens_the_mailbox_of_another_providers_agent() {
     }
     git_in(&repo, &["init", "-b", "main"]);
     let mailbox = Mailbox::new(dir.path().join("mail"));
-    let input = HookInput {
+    let input = |sid: &str| HookInput {
         hook_event_name: "PostToolUse".into(),
-        session_id: "shared".into(),
+        session_id: sid.into(),
         cwd: repo.to_string_lossy().into_owned(),
         ..HookInput::default()
     };
-    let as_agent = |kind: &str, run: &dyn Fn() -> bool| {
+    let as_agent = |kind: &str, run: &dyn Fn(&HookInput) -> bool, sid: &str| {
         let _env = crate::test_support::env::bind_env(&serial)
             .set("HOME", &home)
             .set("XDG_CONFIG_HOME", home.join(".config"))
             .set(AGENT_KIND_ENV, kind)
             .remove(crate::alerts::bridge::SESSION_ENV)
             .remove(crate::alerts::bridge::LEGACY_SESSION_ENV);
-        run()
+        run(&input(sid))
     };
-    let inbox = || {
-        let said = peer_inbox_in(&mailbox, &input).render_for_host_kind(input.host, "PostToolUse");
+    let inbox = |input: &HookInput| {
+        let said = peer_inbox_in(&mailbox, input).render_for_host_kind(input.host, "PostToolUse");
         said.is_some_and(|text| text.contains("for codex"))
     };
-    let stopped = || {
+    let stopped = |input: &HookInput| {
         let limit = Duration::from_millis(50);
-        let ended = deliver::run_in_pool(&mailbox, &input, limit, WaitPool::Hosted, Some(&repo));
+        let ended = deliver::run_in_pool(&mailbox, input, limit, WaitPool::Hosted, Some(&repo));
         matches!(ended, Err(HookError::Wake(text)) if text.contains("for codex"))
     };
-    let leave = |id: &str| {
+    let leave = |sid: &str, id: &str| {
         mailbox
             .deposit_with_provenance(
-                "shared",
+                sid,
                 id,
                 "for codex",
                 EnvelopeProvenance::PeerAgent {
@@ -213,14 +213,37 @@ fn no_hook_opens_the_mailbox_of_another_providers_agent() {
             .unwrap();
     };
 
-    assert!(!as_agent("codex", &inbox), "nothing waits yet");
-    let hooks: [(&str, &dyn Fn() -> bool); 2] = [("msg-inbox", &inbox), ("msg-stop", &stopped)];
-    for (id, hook) in hooks {
-        leave(id);
-        assert!(!as_agent("cursor", hook), "{id}: not cursor's");
-        assert_eq!(mailbox.pending("shared"), 1, "{id}");
-        assert!(as_agent("codex", hook), "{id}: codex reads its own");
-        assert_eq!(mailbox.pending("shared"), 0, "{id}");
+    assert!(!as_agent("codex", &inbox, "quiet"), "nothing waits yet");
+    let processes = [
+        ("codex", crate::mcp::a2a::StandInProcess::spawn()),
+        ("cursor", crate::mcp::a2a::StandInProcess::spawn()),
+    ];
+    type Hook<'a> = &'a dyn Fn(&HookInput) -> bool;
+    let hooks: [(&str, Hook); 2] = [("shared-inbox", &inbox), ("shared-stop", &stopped)];
+    for (sid, hook) in hooks {
+        // Two agents, so two processes. The hooks of a test all run below one.
+        for (kind, process) in &processes {
+            let pid = process.pid();
+            let start = crate::workbench::process_birth::started_unix_nanos(pid);
+            let (repo, input, pid) = (&repo, input(sid), Some(pid));
+            upsert_hook_peer_on(
+                repo,
+                &input,
+                "idle",
+                kind,
+                "terminal",
+                pid,
+                start,
+                None,
+                &[],
+            )
+            .expect(kind);
+        }
+        leave(sid, "msg-1");
+        assert!(!as_agent("cursor", hook, sid), "{sid}: not cursor's");
+        assert_eq!(mailbox.pending(sid), 1, "{sid}");
+        assert!(as_agent("codex", hook, sid), "{sid}: codex reads its own");
+        assert_eq!(mailbox.pending(sid), 0, "{sid}");
     }
 }
 
@@ -267,4 +290,102 @@ fn a_hook_updates_the_peer_of_its_own_provider() {
         stored(),
         [codex, ("cursor:shared".to_string(), "cursor".to_string())]
     );
+}
+
+/// After a compaction an agent is told what it had claimed and what waits for it, and nothing of
+/// another provider's agent with the same session id.
+#[test]
+fn the_compaction_capsule_leaves_out_another_providers_agent_with_the_session_id() {
+    use crate::engine::agent_bus::{self, PeerRichUpsert, PeerUpsert};
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("other");
+    for made in [&home, &repo] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["commit", "--allow-empty", "-m", "init"]);
+    let other_path = other.to_string_lossy().into_owned();
+    git_in(&repo, &["worktree", "add", "-b", "side", &other_path]);
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("HOME", &home)
+        .set("XDG_CONFIG_HOME", home.join(".config"))
+        .set(AGENT_KIND_ENV, "codex")
+        .remove(crate::alerts::bridge::SESSION_ENV)
+        .remove(crate::alerts::bridge::LEGACY_SESSION_ENV);
+    let root = repo.to_string_lossy().into_owned();
+
+    // Both work in the other checkout, so only the session says which claims are whose.
+    let processes = [
+        crate::mcp::a2a::StandInProcess::spawn(),
+        crate::mcp::a2a::StandInProcess::spawn(),
+    ];
+    let agents = [("grok", "src/theirs.rs"), ("codex", "src/ours.rs")];
+    for ((provider, file), process) in agents.into_iter().zip(&processes) {
+        agent_bus::upsert_peer_with_meta(
+            &root,
+            PeerRichUpsert {
+                base: PeerUpsert {
+                    provider: provider.into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some("shared".into()),
+                    worktree_path: other_path.clone(),
+                    pid: Some(process.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                        process.pid(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lane = agent_bus::register_or_update_lane(
+            &root,
+            &format!("{provider}:shared"),
+            "side",
+            Some(&other_path),
+            &[],
+            &[file.to_string()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(lane.session_id.as_deref(), Some("shared"));
+    }
+    let send = |to: &str, id: &str| {
+        let args = json!({
+            "repo_path": root, "from_peer": "claude:lead", "to_peer": format!("{to}:shared"),
+            "body": format!("for {to}"), "msg_id": id,
+        });
+        let sent = crate::mcp::parse::<crate::mcp::AgentSendArgs>("waylode_agent_send", &args)
+            .and_then(crate::mcp::a2a::handle_agent_send)
+            .expect("send");
+        assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+    };
+    // More than the capsule shows, and older.
+    for n in 0..5 {
+        send("grok", &format!("theirs-{n}"));
+    }
+    send("codex", "ours-1");
+
+    let input = HookInput {
+        hook_event_name: SESSION_START.into(),
+        session_id: "shared".into(),
+        cwd: root.clone(),
+        source: "compact".into(),
+        ..HookInput::default()
+    };
+    let brief = run_session_brief_with(&input, Duration::from_secs(5), Duration::from_millis(50))
+        .hook_specific_output
+        .and_then(|said| said.additional_context)
+        .expect("a brief");
+    let (capsule, _) = brief
+        .split_once("</waylode-compaction-capsule>")
+        .expect("the capsule comes first");
+    assert!(capsule.contains("src/ours.rs"), "{capsule}");
+    assert!(!capsule.contains("src/theirs.rs"), "{capsule}");
+    assert!(capsule.contains("[mailbox id=ours-1 "), "{capsule}");
+    assert!(!capsule.contains("for grok"), "{capsule}");
 }

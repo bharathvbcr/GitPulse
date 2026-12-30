@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import type { AgentInboxThread } from "../agents/inboxTypes";
@@ -143,6 +144,13 @@ function withoutComments(html: string): string {
 }
 
 describe("AgentInbox", () => {
+  it("sends the free-text composer as a reply and only the answer forms as answers", () => {
+    const source = readFileSync(new URL("./AgentInbox.svelte", import.meta.url), "utf8");
+    const composer = source.slice(source.indexOf("function handleSendCustomReply()"));
+    expect(composer.slice(0, composer.indexOf("\n  }"))).toContain("sendResponse(body, false)");
+    expect(source.match(/void sendResponse\(.*, true\);/g)).toHaveLength(4);
+  });
+
   it("renders the inbox root element with data-testid", () => {
     const html = render(AgentInbox, { props: { initialThreads: [] } }).body;
     expect(html).toContain('data-testid="agent-inbox"');
@@ -182,6 +190,17 @@ describe("AgentInbox", () => {
     expect(html).toContain("JSON Lines");
     expect(html).toContain("Recommended");
     expect(html).toContain('data-testid="confirm-decision-btn"');
+  });
+
+  it("shows no answer form for an ask of the person's own", () => {
+    for (const from of ["developer", "human-dev"]) {
+      const thread = structuredClone(mockThreads[1]);
+      thread.messages[0].from_agent = from;
+      const html = render(AgentInbox, { props: { initialThreads: [thread] } }).body;
+      expect(html).toContain("Perform verification checklist before release");
+      expect(html).toContain("Withdraw ask");
+      expect(html).not.toContain('data-testid="structured-ask-box"');
+    }
   });
 
   it("renders thread status pills and withdraw trigger button", () => {

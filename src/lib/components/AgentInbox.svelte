@@ -50,8 +50,8 @@
   } from "../agents/inboxTypes";
   import {
     KICKOFF_PROVIDERS,
-    answerInboxAsk,
     batchResolveThreadsWithNote,
+    isPersonName,
     batchWithdrawOpenThreads,
     extractTaskIdFromThreadKey,
     fetchAgentPeers,
@@ -62,10 +62,12 @@
     parseMobileTaskBreakdown,
     hiddenPeerTotal,
     partitionPeersByLiveness,
+    respondToThread,
     selectVisibleThreads,
     toggleThreadSelection,
     transferPeerClaims,
     undeliveredNote,
+    withdrawalNote,
     visibleSelectionState,
     type KickoffMode,
     type KickoffProvider,
@@ -421,16 +423,21 @@
 
   const selectedFrom = $derived(selectedThread ? threadIdentity(selectedThread, peers) : null);
 
-  const currentAsk = $derived.by(() => {
+  const currentAskRow = $derived.by(() => {
     if (!selectedThread) return null;
     for (let i = selectedThread.messages.length - 1; i >= 0; i -= 1) {
-      if (selectedThread.messages[i].kind === "ask") {
-        const parsed = parseStructuredAsk(selectedThread.messages[i].body);
-        if (parsed) return parsed;
-      }
+      const row = selectedThread.messages[i];
+      if (row.kind === "ask" && parseStructuredAsk(row.body)) return row;
     }
-    return selectedThread.latest_msg?.body ? parseStructuredAsk(selectedThread.latest_msg.body) : null;
+    return selectedThread.latest_msg;
   });
+
+  const currentAsk = $derived(currentAskRow?.body ? parseStructuredAsk(currentAskRow.body) : null);
+
+  /** A person's own ask is for an agent to answer, so it has no answer form. */
+  const showsAnswerForm = $derived(
+    selectedThread?.status === "open" && currentAsk !== null && !isPersonName(currentAskRow?.from_agent)
+  );
 
   const currentDoSteps = $derived.by(() => {
     if (!currentAsk || currentAsk.ask_type !== "do") return null;
@@ -456,7 +463,8 @@
     replyText = "";
   }
 
-  async function sendAnswer(body: string) {
+  /** Sends a reply on the selected thread or, with `answersAsk`, what the answer form of its ask holds. */
+  async function sendResponse(body: string, answersAsk: boolean) {
     const targetThread = selectedThread;
     if (!targetThread) return;
     const targetRepo = repoPath;
@@ -467,27 +475,12 @@
     try {
       const targetKey = targetThread.thread_key;
       const targetAgent = targetThread.from_agent;
-      let persistedMsg: BusMessage | null = null;
+      let sentTo: string | null = targetAgent;
       let problem = "";
 
       if (targetRepo) {
-        const receipt =
-          targetThread.ask_type !== null && targetThread.status === "open"
-            ? await answerInboxAsk({
-                repoPath: targetRepo,
-                fromAgent: "developer",
-                threadKey: targetKey,
-                body,
-              })
-            : await invoke<InboxMessageReceipt>("cmd_worktree_send_message", {
-                repoPath: targetRepo,
-                fromAgent: "developer",
-                toAgent: targetAgent,
-                threadKey: targetKey,
-                kind: "reply",
-                body,
-              });
-        persistedMsg = receipt?.message ?? null;
+        const receipt = await respondToThread({ repoPath: targetRepo, thread: targetThread, body, answersAsk });
+        sentTo = receipt?.message?.to_agent ?? null;
         problem = undeliveredNote(receipt);
       }
 
@@ -496,26 +489,34 @@
         return;
       }
 
-      const now = Date.now();
-      const newMsg: BusMessage = persistedMsg ?? {
-        seq: (targetThread.latest_msg?.seq ?? 0) + 1,
-        from_agent: "developer",
-        to_agent: targetAgent,
-        kind: "reply",
-        body,
-        branch: null,
-        created_at_ms: now,
-        thread_key: targetKey,
-      };
-
-      targetThread.status = "answered";
-      targetThread.updated_at_ms = newMsg.created_at_ms;
-      targetThread.latest_msg = newMsg;
-      targetThread.messages = [...targetThread.messages, newMsg];
-      threads = [...threads];
+      let expectedEpoch = startEpoch;
+      if (targetRepo) {
+        // Only the backend knows which asks the reply ended.
+        expectedEpoch = refreshEpoch + 1;
+        await refreshInbox();
+      } else {
+        const newMsg: BusMessage = {
+          seq: (targetThread.latest_msg?.seq ?? 0) + 1,
+          from_agent: "developer",
+          to_agent: targetAgent,
+          kind: "reply",
+          body,
+          branch: null,
+          created_at_ms: Date.now(),
+          thread_key: targetKey,
+        };
+        targetThread.status = "answered";
+        targetThread.updated_at_ms = newMsg.created_at_ms;
+        targetThread.latest_msg = newMsg;
+        targetThread.messages = [...targetThread.messages, newMsg];
+        threads = [...threads];
+      }
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+        return;
+      }
 
       undelivered = problem;
-      notice = problem || "Response sent to agent";
+      notice = problem || (sentTo ? "Response sent to agent" : "Response posted on the thread");
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("send", "the response", err);
@@ -528,7 +529,7 @@
   }
 
   function handleAnswerDecision(opt: string) {
-    void sendAnswer(`Decision selected: ${opt}`);
+    void sendResponse(`Decision selected: ${opt}`, true);
   }
 
   function handleCompleteSteps() {
@@ -537,21 +538,21 @@
       .filter((_, idx) => completedSteps[idx])
       .map((s) => `[x] ${s}`)
       .join("\n");
-    void sendAnswer(`Completed checklist steps:\n${completedList || "All steps marked done"}`);
+    void sendResponse(`Completed checklist steps:\n${completedList || "All steps marked done"}`, true);
   }
 
   function handleSubmitAnswer() {
     if (!textAnswer.trim()) return;
     const answerBody = textAnswer.trim();
     textAnswer = "";
-    void sendAnswer(answerBody);
+    void sendResponse(answerBody, true);
   }
 
   function handleSubmitReview(approved: boolean) {
     const verdict = approved ? "Approved" : "Changes Requested";
     const body = reviewNotes.trim() ? `${verdict}:\n${reviewNotes.trim()}` : verdict;
     reviewNotes = "";
-    void sendAnswer(body);
+    void sendResponse(body, true);
   }
 
   async function handleWithdraw() {
@@ -578,8 +579,7 @@
           }
         );
         persistedMsg = receipt?.message ?? null;
-        // A withdrawal is not a message to deliver: only a copy that could not be taken back counts.
-        problem = receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
+        problem = withdrawalNote(receipt);
       }
 
       notifyInboxChanged();
@@ -801,7 +801,7 @@
     if (!replyText.trim()) return;
     const body = replyText.trim();
     replyText = "";
-    void sendAnswer(body);
+    void sendResponse(body, false);
   }
 
   const linkedTaskId = $derived(
@@ -860,6 +860,10 @@
       } else {
         notice = `Withdrew ${res.withdrawnKeys.length} open ${res.withdrawnKeys.length === 1 ? "ask" : "asks"}${res.skippedCount > 0 ? ` (${res.skippedCount} already settled skipped)` : ""}`;
       }
+      if (res.notes.length > 0) {
+        notice = [notice, ...res.notes].filter(Boolean).join("; ");
+        undelivered = notice;
+      }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("withdraw", "the selected asks", err);
@@ -891,13 +895,27 @@
       if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
         return;
       }
-      threads = res.updatedThreads;
       selectedKeys = new Set();
       batchNote = "";
+      let expectedEpoch = startEpoch;
+      if (targetRepo) {
+        // Only the backend knows which asks the notes ended.
+        expectedEpoch = refreshEpoch + 1;
+        await refreshInbox();
+      } else {
+        threads = res.updatedThreads;
+      }
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+        return;
+      }
       if (res.errors.length > 0) {
         error = `Resolved ${res.resolvedKeys.length}. Couldn't resolve the rest: ${res.errors.join("; ")}`;
       } else {
         notice = `Posted resolution note across ${res.resolvedKeys.length} ${res.resolvedKeys.length === 1 ? "thread" : "threads"}`;
+      }
+      if (res.notes.length > 0) {
+        notice = [notice, ...res.notes].filter(Boolean).join("; ");
+        undelivered = notice;
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
@@ -2055,7 +2073,7 @@
         {/if}
 
         <!-- Interactive Structured Ask Widget (when ask is Open) -->
-        {#if selectedThread.status === "open" && currentAsk}
+        {#if showsAnswerForm && currentAsk}
           <section class="structured-ask-box gp-card" data-testid="structured-ask-box" data-waylode-protected="true">
             <div class="ask-header">
               <div class="ask-type-label {currentAsk.ask_type}">

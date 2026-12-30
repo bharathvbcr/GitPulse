@@ -6510,16 +6510,51 @@ pub(crate) fn compaction_state_capsule(
 
     let trusted = crate::repository_trust::require(root).is_ok();
     let session_norm = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let provider = peer_provider_and_surface(input).0;
+    let peers: Vec<crate::engine::agent_bus::PeerRecord> = if trusted {
+        crate::engine::agent_bus::list_reconciled_peers(&here)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.record)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let names = crate::engine::agent_bus::names_of_agent(&peers, provider, &input.session_id);
+    let is_own = |peer: &crate::engine::agent_bus::PeerRecord, sid: &str| {
+        names.iter().any(|name| {
+            crate::engine::agent_bus::may_be_same_session(
+                &peer.provider,
+                peer.provider_session_id.as_deref(),
+                name,
+                sid,
+            )
+        })
+    };
+    // Whether what `agent_id` claimed in session `held` was claimed in this one. Another provider's
+    // agent can have the same id, where it is no UUID, and its claims name the peer it is.
+    let is_this_session = |held: Option<&str>, agent_id: Option<&str>| {
+        let Some(sid) = session_norm.as_deref() else {
+            return false;
+        };
+        let has_it = |session: Option<&str>| session.is_some_and(|s| s.eq_ignore_ascii_case(sid));
+        let is_anothers = agent_id.is_some_and(|id| {
+            let by_id = peers.iter().find(|p| p.peer_id == id);
+            by_id
+                .or_else(|| peers.iter().find(|p| p.former_ids.iter().any(|f| f == id)))
+                .is_some_and(|p| has_it(p.provider_session_id.as_deref()) && !is_own(p, sid))
+        });
+        has_it(held) && !is_anothers
+    };
 
     // Claimed files for this session/worktree (from snapshot claims + live lanes).
     let mut claimed: Vec<String> = Vec::new();
     for claim in &snapshot.collisions.file_claims {
-        let same_session = session_norm.as_deref().is_some_and(|sid| {
-            claim
-                .session_id
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(sid))
-        });
+        let holder = claim.run_id.as_deref();
+        let same_session = is_this_session(
+            claim.session_id.as_deref(),
+            holder.map(|id| id.strip_prefix("lane:").unwrap_or(id)),
+        );
         let same_wt = !claim.worktree.is_empty() && same_path(&claim.worktree, &here);
         if (same_session || same_wt) && !claimed.contains(&claim.path) {
             claimed.push(claim.path.clone());
@@ -6531,16 +6566,13 @@ pub(crate) fn compaction_state_capsule(
         if crate::workbench::terminal_command::is_canonical_uuid(sid) {
             lane_aliases.push(sid.clone());
         }
-        lane_aliases.push(format!("{}:{sid}", peer_provider_and_surface(input).0));
+        lane_aliases.push(format!("{provider}:{sid}"));
     }
     if trusted {
         if let Ok(lanes) = crate::engine::agent_bus::list_live_lanes(&here) {
             for lane in lanes {
-                let matches_session = session_norm.as_deref().is_some_and(|sid| {
-                    lane.session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
-                });
+                let matches_session =
+                    is_this_session(lane.session_id.as_deref(), Some(&lane.agent_id));
                 let matches_wt = lane
                     .worktree_path
                     .as_deref()
@@ -6557,19 +6589,11 @@ pub(crate) fn compaction_state_capsule(
                 }
             }
         }
-        if let Ok(peers) = crate::engine::agent_bus::list_reconciled_peers(&here) {
-            for peer in peers {
-                let matches = session_norm.as_deref().is_some_and(|sid| {
-                    crate::engine::agent_bus::may_be_same_session(
-                        &peer.record.provider,
-                        peer.record.provider_session_id.as_deref(),
-                        peer_provider_and_surface(input).0,
-                        sid,
-                    )
-                }) || same_path(&peer.record.worktree_path, &here);
-                if matches && !lane_aliases.contains(&peer.record.peer_id) {
-                    lane_aliases.push(peer.record.peer_id);
-                }
+        for peer in &peers {
+            let matches = session_norm.as_deref().is_some_and(|sid| is_own(peer, sid))
+                || same_path(&peer.worktree_path, &here);
+            if matches && !lane_aliases.contains(&peer.peer_id) {
+                lane_aliases.push(peer.peer_id.clone());
             }
         }
     }
@@ -6675,12 +6699,16 @@ pub(crate) fn compaction_state_capsule(
     }
     if trusted && session_norm.is_some() {
         if let Ok(mb) = crate::agent_mailbox::Mailbox::at_default() {
-            if let Ok(pending) = mb.peek_pending(&input.session_id, 4, std::time::SystemTime::now())
-            {
-                let provider = peer_provider_and_surface(input).0;
+            // All of them, since the oldest may be for another provider's agent.
+            if let Ok(pending) = mb.peek_pending(
+                &input.session_id,
+                crate::agent_mailbox::MAX_PENDING,
+                std::time::SystemTime::now(),
+            ) {
                 for env in pending
                     .into_iter()
-                    .filter(|e| e.provenance.is_for(provider))
+                    .filter(|e| e.provenance.is_for_any(&names))
+                    .take(4)
                 {
                     let preview: String = env
                         .claim
@@ -7731,8 +7759,23 @@ fn advance_turn_boundary(mailbox: &crate::agent_mailbox::Mailbox, input: &HookIn
 /// hop limit included (only a `Stop` waiter pauses at the limit, see
 /// [`deliver::wake_filter`]; this hook runs while the agent is already working).
 /// The one filter both for choosing what to prepare and for gating the claim.
-fn peer_inbox_filter(provider: &'static str) -> PeerInboxFilter {
-    Box::new(move |provenance| provenance.is_for(provider))
+fn peer_inbox_filter(names: Vec<String>) -> PeerInboxFilter {
+    Box::new(move |provenance| provenance.is_for_any(&names))
+}
+
+/// The names that mail for the agent running this hook may be addressed to. Read before the mailbox
+/// is locked: whoever writes the bus may be waiting for that lock.
+fn names_of_reader(input: &HookInput, root: Option<&Path>) -> Vec<String> {
+    use crate::engine::agent_bus::{list_stored_peers, names_of_agent};
+    let peers = root
+        .filter(|_| !crate::workbench::terminal_command::is_canonical_uuid(&input.session_id))
+        .and_then(|root| list_stored_peers(&root.to_string_lossy()).ok())
+        .unwrap_or_default();
+    names_of_agent(
+        &peers,
+        peer_provider_and_surface(input).0,
+        &input.session_id,
+    )
 }
 
 type PeerInboxFilter = Box<dyn Fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool + Send>;
@@ -7876,7 +7919,7 @@ fn peer_inbox_prepare(
         &sid_key,
         8,
         std::time::SystemTime::now(),
-        peer_inbox_filter(provider),
+        peer_inbox_filter(names_of_reader(input, Some(&root))),
         |envelope| {
             if !announced.replace(true) {
                 checkpoint();
@@ -8068,10 +8111,10 @@ pub(crate) fn claim_stop_continuation(
     if mailbox.continuation_count(&sid_key)? >= crate::agent_mailbox::MAX_CONTINUATIONS {
         return Ok(None);
     }
-    let provider = peer_provider_and_surface(input).0;
+    let names = names_of_reader(input, root);
     let claimed =
         mailbox.try_claim_batch_filtered(&sid_key, 8, std::time::SystemTime::now(), |prov| {
-            deliver::wake_filter(prov) && prov.is_for(provider)
+            deliver::wake_filter(prov) && prov.is_for_any(&names)
         })?;
     if claimed.is_empty() {
         return Ok(None);

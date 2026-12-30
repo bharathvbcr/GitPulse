@@ -2271,6 +2271,19 @@ pub(crate) fn deliver_posted_message(repo_path: &str, message: &AgentBusMessage)
     deliver_to_recipient(repo_path, &recipient, message)
 }
 
+/// What whoever answered should know about it, when there is something.
+pub(crate) fn answer_note(answer: &agent_bus::AskAnswer) -> Option<String> {
+    if let Some(why) = &answer.incomplete {
+        return Some(format!(
+            "Not every agent that asked was answered: {}. The rest still wait, and answering again reaches just those.",
+            why.message()
+        ));
+    }
+    (!answer.open_ask).then(|| {
+        "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it.".to_string()
+    })
+}
+
 /// Delivers every row of an answer. The first row's outcome is the answer's own; `deliveries`
 /// has each one when several agents had asked.
 pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> Value {
@@ -2280,15 +2293,8 @@ pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> 
         .map(|message| deliver_posted_message(repo_path, message))
         .collect();
     let mut out = each.first().cloned().unwrap_or_else(|| json!({}));
-    if let Some(why) = &answer.incomplete {
-        out["note"] = json!(format!(
-            "Not every agent that asked was answered: {}. The rest still wait, and answering again reaches just those.",
-            why.message()
-        ));
-    } else if !answer.open_ask {
-        out["note"] = json!(
-            "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it."
-        );
+    if let Some(note) = answer_note(answer) {
+        out["note"] = json!(note);
     }
     out["open_ask"] = json!(answer.open_ask);
     for (row, message) in each.iter_mut().zip(&answer.messages) {
@@ -4088,16 +4094,41 @@ fn resolve_inbox_reader(
         .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
     // An id that is no UUID can also be the session of another provider's peer, which is not this
     // reader, nor is what waits for it in the mailbox under that id.
-    let reader_provider = reconciled
+    // A name can be several peers' (a terminal, a run or a session they share), and the given
+    // session says which. It says nothing where two agents have both the name and the session:
+    // then every peer with the session is matched below, and refused as ambiguous.
+    let named: Vec<&PeerRecord> = reconciled
         .iter()
-        .find(|p| answers_to_name(&p.record, clean_peer))
-        .map(|p| p.record.provider.clone())
-        .or_else(|| {
-            let (provider, rest) = clean_peer.split_once(':')?;
-            let sid = resolved_session_id.as_deref()?;
-            rest.eq_ignore_ascii_case(sid)
-                .then(|| agent_bus::canonical_provider(provider))
+        .map(|p| &p.record)
+        .filter(|record| answers_to_name(record, clean_peer))
+        .collect();
+    let holders: Vec<&PeerRecord> = named
+        .iter()
+        .filter(|record| {
+            resolved_session_id.is_some() && record.provider_session_id == resolved_session_id
+        })
+        .copied()
+        .collect();
+    let by_id = named.iter().find(|record| record.peer_id == clean_peer);
+    let is_undecided = by_id.is_none()
+        && holders.iter().any(|record| {
+            !agent_bus::providers_match(&record.provider, &holders[0].provider)
+                && agent_bus::run_apart(record, holders[0])
         });
+    let reader_provider = if is_undecided {
+        None
+    } else {
+        by_id
+            .or(holders.first())
+            .or(named.first())
+            .map(|record| record.provider.clone())
+            .or_else(|| {
+                let (provider, rest) = clean_peer.split_once(':')?;
+                let sid = resolved_session_id.as_deref()?;
+                rest.eq_ignore_ascii_case(sid)
+                    .then(|| agent_bus::canonical_provider(provider))
+            })
+    };
     let has_session = |p: &PeerRecord, sid: &Option<String>| match (sid, &reader_provider) {
         (Some(sid), Some(provider)) => agent_bus::may_be_same_session(
             &p.provider,
