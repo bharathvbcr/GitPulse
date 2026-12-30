@@ -25515,7 +25515,7 @@ done
                 let (tool, line) = with_policy(policy, || {
                     (
                         handle_resolve_conflicts(
-                            serde_json::from_value(arguments.clone()).unwrap(),
+                            parse("waylode_resolve_conflicts", &arguments).unwrap(),
                         ),
                         execute_json(&apply),
                     )
