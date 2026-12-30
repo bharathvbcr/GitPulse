@@ -1101,15 +1101,6 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         );
     };
 
-    let surface = a.surface.clone().unwrap_or_else(|| {
-        if terminal_session_id.is_some() {
-            "terminal".to_string()
-        } else if a.run_id.is_some() {
-            "managed".to_string()
-        } else {
-            "external_cli".to_string()
-        }
-    });
     let auto_wake = a.wake_mode.as_deref().map(|mode| mode == "auto");
     let capabilities = parse_capabilities_tags(a.capabilities.as_deref(), auto_wake);
 
@@ -1123,7 +1114,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         base: PeerUpsert {
             peer_id,
             provider,
-            surface,
+            surface: a.surface.clone().unwrap_or_default(),
             provider_session_id: provider_session_id.clone(),
             terminal_session_id: terminal_session_id.clone(),
             run_id: a.run_id.clone(),
@@ -1171,6 +1162,17 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             || rich.current_task_summary.is_some()
             || rich.workspace_paths.is_some(),
     )?;
+    // The surface is worked out for the caller. Another's record keeps the one it has.
+    if !matched_another && rich.base.surface.trim().is_empty() {
+        rich.base.surface = if terminal_session_id.is_some() {
+            "terminal"
+        } else if a.run_id.is_some() {
+            "managed"
+        } else {
+            "external_cli"
+        }
+        .to_string();
+    }
     agent_bus::refuse_names_of_listed_peers(&reconciled, &rich.base, &|p| {
         let given = &rich.base;
         given.peer_id.as_deref() == Some(p.record.peer_id.as_str())
@@ -1501,6 +1503,10 @@ fn refuse_peer_takeover(
         // A session or terminal alone never renames the record it matches (see the upsert).
         let renames = given(&update.peer_id).is_some_and(|id| id != held.peer_id);
         let unchanged = !renames
+            && agent_bus::providers_match(&held.provider, &provider)
+            && (update.surface.trim().is_empty()
+                || agent_bus::canonical_surface(&update.surface)
+                    == agent_bus::canonical_surface(&held.surface))
             && keeps(&sid, &held.provider_session_id)
             && keeps(&tid, &held.terminal_session_id)
             && keeps(&given(&update.run_id), &held.run_id)
@@ -4024,8 +4030,14 @@ fn resolve_inbox_reader(
     let mut canonical_reader = clean_peer.to_string();
     let mut resolved_session_id = explicit_session_id.and_then(|s| provider_session_key(s, None));
 
-    let reconciled = agent_bus::list_reconciled_peers(repo_path)
-        .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
+    let observed = crate::insights::live_sessions::observe();
+    let reconciled = agent_bus::list_reconciled_peers_beside(
+        repo_path,
+        &observed,
+        &agent_bus::list_worktrees_for_peers,
+    )
+    .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?
+    .peers;
     // An id that is no UUID can also be the session of another provider's peer, which is not this
     // reader, nor is what waits for it in the mailbox under that id.
     // A name can be several peers' (a terminal, a run or a session they share), and the given
@@ -4183,12 +4195,28 @@ fn resolve_inbox_reader(
             from_aliases
         });
 
-    let caller_may_acknowledge = caller_may_acknowledge_reader(
-        &resolve_caller_identity(),
-        &reconciled,
-        &canonical_reader,
-        resolved_session_id.as_deref(),
-    );
+    let caller = resolve_caller_identity();
+    // A mailbox goes by the session alone, and this repository's peers do not name one that runs
+    // in another.
+    let runs_elsewhere = resolved_session_id
+        .as_deref()
+        .filter(|sid| {
+            !caller_sessions(&caller, &reconciled)
+                .iter()
+                .any(|own| own == sid)
+        })
+        .and_then(|sid| session_runs_elsewhere(&caller, &observed, sid));
+    let caller_may_acknowledge = match runs_elsewhere {
+        Some(pid) => Err(format!(
+            "reader_spoof_refused: the session of '{canonical_reader}' runs in process {pid}, which is not the caller's; the caller may only peek at its inbox"
+        )),
+        None => caller_may_acknowledge_reader(
+            &caller,
+            &reconciled,
+            &canonical_reader,
+            resolved_session_id.as_deref(),
+        ),
+    };
     let provider = reconciled
         .iter()
         .find(|p| p.record.peer_id == canonical_reader)
@@ -7727,6 +7755,40 @@ mod unit_tests {
         }
     }
 
+    /// A mailbox goes by the session alone, and a repository lists only the peers in it. So what
+    /// runs elsewhere is asked too, or anyone could empty a mailbox through another repository.
+    #[test]
+    fn a_session_that_runs_in_another_repository_is_only_peeked_at() {
+        let (theirs, other) = (
+            crate::test_support::git_repo(),
+            crate::test_support::git_repo(),
+        );
+        crate::test_support::trust_repo(other.path());
+        let other = other.path().to_string_lossy().into_owned();
+        let sid = "55555555-5555-4555-8555-555555554201";
+        let [victim, stranger] = [(); 2].map(|()| StandInProcess::spawn());
+        let _scan = ObservationOverride::set(claude_scan(vec![scanned_claude(
+            &theirs.path().to_string_lossy(),
+            sid,
+            victim.pid(),
+        )]));
+        let read = |session: &str, ack: bool| {
+            let args = json!({ "repo_path": other, "for_peer": "claude:x",
+                "provider_session_id": session, "ack": ack });
+            super::super::handle_tool_call("waylode_agent_inbox", &args)
+        };
+        for bound in [false, true] {
+            let _ancestor = bound.then(|| TestAncestor::bind(stranger.pid()));
+            let err = read(sid, true).expect_err("another agent's mail");
+            assert!(err.contains("reader_spoof_refused"), "known: {bound}");
+            read(sid, false).expect("a peek");
+        }
+        let _ancestor = TestAncestor::bind(victim.pid());
+        read(sid, true).expect("its own mail");
+        drop(_ancestor);
+        read("55555555-5555-4555-8555-555555554202", true).expect("nobody runs that one");
+    }
+
     /// Without a hook nothing records that a `/clear` ended the session. The session list shows
     /// another one in the process, and mail to the old name waits where nobody reads, so whoever
     /// kicks off is told how the agent gets its name and claims back.
@@ -7995,11 +8057,15 @@ mod unit_tests {
             json!({ "wake_mode": "auto" }),
             json!({ "status_note": "done here" }),
             json!({ "model": "other" }),
+            json!({ "surface": "managed" }),
+            json!({ "provider": "codex", "provider_session_id": null, "pid": victim.pid() }),
         ] {
             let err = register(change.clone()).expect_err(&change.to_string());
             assert!(err.contains("peer_takeover_refused"), "{change}: {err}");
             assert_eq!(stored(), before, "{change}");
         }
+        register(json!({})).expect("it may say that the peer is there");
+        assert_eq!(stored(), before, "and the surface the peer has stays");
         drop(_ancestor);
         let _ancestor = TestAncestor::bind(victim.pid());
         register(json!({ "role": "reviewer" })).expect("the peer itself may");

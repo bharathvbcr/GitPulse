@@ -8265,9 +8265,13 @@ pub(crate) fn resolve_target_from_list(
         });
     }
 
+    // The terminal a peer is seen in counts as one it registered: its record need not name one, and
+    // another peer that says it runs there does not make that terminal its own.
     let by_id: Vec<&ReconciledPeer> = peers
         .iter()
-        .filter(|p| answers_to_id(&p.record, clean))
+        .filter(|p| {
+            answers_to_id(&p.record, clean) || (!p.is_leftover() && p.terminal() == Some(clean))
+        })
         .collect();
     if let Some(answer) = best_named_peer(&by_id, clean) {
         return answer;

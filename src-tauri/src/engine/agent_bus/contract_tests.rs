@@ -896,6 +896,33 @@ fn a_callsign_is_found_with_or_without_the_at_sign_and_before_a_role() {
     ));
 }
 
+/// A terminal is where its agent runs, whether or not the agent said so. A peer that names it as its
+/// own gets no mail for it alone, unless it is the only one there.
+#[test]
+fn a_terminal_an_agent_is_seen_in_is_no_other_peers_alone() {
+    let seen_in = |leftover: bool| {
+        let mut peer = known("claude:victim", "live", None);
+        peer.seen = Some(SeenSession {
+            terminal_session_id: Some("term-2".into()),
+            leftover,
+            ..Default::default()
+        });
+        peer
+    };
+    let mut says_so = known("claude:other", "live", None);
+    says_so.record.terminal_session_id = Some("term-2".into());
+    let found = |peers: &[ReconciledPeer]| {
+        resolve_target_from_list(peers, "term-2").map(|p| p.record.peer_id)
+    };
+    assert_eq!(found(&[seen_in(false)]).unwrap(), "claude:victim");
+    let both = found(&[says_so.clone(), seen_in(false)]).unwrap_err();
+    assert!(
+        matches!(&both, PeerResolutionError::AmbiguousPeer { candidates, .. }
+        if candidates.len() == 2)
+    );
+    assert_eq!(found(&[says_so, seen_in(true)]).unwrap(), "claude:other");
+}
+
 // Files of other builds
 
 #[test]

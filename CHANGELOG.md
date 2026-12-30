@@ -121,6 +121,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   refused in a registration. A peer that gave no session id has no such protection: any agent can
   still remove its record. An agent is also still known after a clock step on Linux, which
   moves the recorded start of every process.
+- **One agent can no longer change what another has through a claim transfer, an inbox or
+  a registration.** `waylode_claim_transfer` moved the receiver's lane to the
+  `worktree_path` it was given, and one that did not exist dropped every claim that agent
+  had. The path has to be a worktree of the repository now, and a lane the receiver has
+  stays where it is. The mail of a session that another Claude Code process runs in
+  another repository can only be peeked at. A registration that only says that a running
+  peer is there no longer changes its provider or surface. And a message sent to a
+  terminal id is refused as ambiguous when one peer registered that terminal and another
+  is seen to run in it, where it went to the first alone.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without
