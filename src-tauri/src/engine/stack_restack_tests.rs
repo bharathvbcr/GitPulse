@@ -1425,7 +1425,12 @@ fn a_conflict_stops_the_restack_until_the_person_lets_rules_settle_it() {
         assert_eq!(settled.matches(line).count(), 1, "{settled}");
     }
     assert!(!settled.contains("<<<<<<<"), "{settled}");
-    let note = done.note.unwrap();
+    let files = |at: usize| -> Vec<&str> {
+        let settled = done.moved[at].settled.iter();
+        settled.map(|file| file.path.as_str()).collect()
+    };
+    assert_eq!((files(0), files(1)), (vec!["src.rs"], vec![]));
+    let note = done.note.as_deref().unwrap();
     assert!(
         note.contains("'feat/x': ") && note.contains("src.rs (added imports)"),
         "{note}"

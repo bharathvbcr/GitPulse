@@ -79,6 +79,8 @@
   import { LAYERS } from "../../ui/layers";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import Checkbox from "../Checkbox.svelte";
+  import SettledFiles from "../SettledFiles.svelte";
+  import type { AutoResolvedFile } from "../../branches/types";
 
   let {
     active = true,
@@ -108,6 +110,8 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let warning = $state<string | null>(null);
+  /** The files a promotion settled by rule, shown with its `warning`. */
+  let settled = $state<AutoResolvedFile[]>([]);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
 
@@ -808,6 +812,7 @@
       const outcome = formatPromotionOutcome(updated.title, report);
       notice = outcome.notice;
       warning = outcome.warning;
+      settled = outcome.settled;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -867,7 +872,12 @@
     <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
   {/if}
   {#if warning}
-    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="promotion-removal-warning">{warning}</div>
+    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="promotion-removal-warning">
+      <div class="min-w-0 flex-1">
+        {warning}
+        <SettledFiles files={settled} />
+      </div>
+    </div>
   {/if}
   {#if notice}
     <div class="gp-notice text-meta" data-tone="ok" role="status" data-testid="promotion-notice">{notice}</div>

@@ -4,6 +4,8 @@
 import { invoke } from "../ipc/invoke";
 import type { CompareFiles } from "../diff/compareTypes";
 import type { DiffPayload } from "../repos/storeTypes";
+import type { AutoResolvedFile } from "../branches/types";
+import { withUnseenShown } from "../workbench/postLandRestack";
 
 /** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
 export type NodeRole = "author" | "verifier";
@@ -267,6 +269,8 @@ export interface PromotionMergeResult {
   checkout_fallback?: boolean;
   checkout_note?: string | null;
   scan_note?: string | null;
+  /** The winner's conflicted files settled by rule; `checkout_note` names the first ones. */
+  auto_resolved?: AutoResolvedFile[];
 }
 
 /** Mirrors Rust engine::best_of_n::RetiredCandidateOutcome. */
@@ -300,13 +304,14 @@ export interface BestOfNPromoteResponse {
 /**
  * Formats a [`PromotionReport`] into a user-facing status notice (with
  * `commits_merged` and target branch) plus an optional warning when
- * `removal_error` or `branch_error` indicates incomplete teardown, or a losing
- * lane could not be retired.
+ * `removal_error` or `branch_error` indicates incomplete teardown, the checkout
+ * needs a look, or a losing lane could not be retired. `settled` is every file
+ * of the winner that was settled by rule; the warning names the first ones.
  */
 export function formatPromotionOutcome(
   raceTitle: string,
   report: PromotionReport,
-): { notice: string; warning: string | null } {
+): { notice: string; warning: string | null; settled: AutoResolvedFile[] } {
   const count = report.merge.commits_merged;
   const commitLabel = count === 1 ? "1 commit" : `${count} commits`;
   const notice = `Promoted winner ${report.winner_id} for race "${raceTitle}" (${commitLabel} merged into ${report.target_branch}).`;
@@ -319,6 +324,8 @@ export function formatPromotionOutcome(
   if (branchError) {
     warnings.push(`Branch cleanup warning: ${branchError}`);
   }
+  const checkoutNote = report.merge.checkout_note?.trim();
+  if (checkoutNote) warnings.push(withUnseenShown(checkoutNote));
   const scanNote = report.merge.scan_note?.trim();
   if (scanNote) warnings.push(scanNote);
   for (const lane of report.retired) {
@@ -327,7 +334,7 @@ export function formatPromotionOutcome(
     }
   }
   const warning = warnings.length > 0 ? warnings.join(" ") : null;
-  return { notice, warning };
+  return { notice, warning, settled: report.merge.auto_resolved ?? [] };
 }
 
 /**

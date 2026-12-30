@@ -10,6 +10,7 @@
     withUnseenShown,
     type PostLandRestackStep,
   } from "../workbench/postLandRestack";
+  import SettledFiles from "./SettledFiles.svelte";
 
   interface Props {
     steps: PostLandRestackStep[];
@@ -55,4 +56,5 @@
   {#if step.note}
     <div class="text-micro text-textMuted">{withUnseenShown(step.note)}</div>
   {/if}
+  <SettledFiles files={step.settled} />
 {/each}

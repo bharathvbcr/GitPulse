@@ -281,7 +281,12 @@ export async function reviewAttemptChanges(run: Pick<TaskRun, "id" | "cwd">): Pr
 }
 
 /** The outcome of an after-run action, as the row says it. `null`: the reader declined. */
-export type WorktreeActionResult = { message: string; worktreeRemoved: boolean } | null;
+export type WorktreeActionResult = {
+  message: string;
+  worktreeRemoved: boolean;
+  /** Every file the merge settled by rule, when there are any. `message` names the first ones. */
+  settled?: AutoResolvedFile[];
+} | null;
 
 const SQUASH_MODE = MERGE_MODES.find((mode) => mode.mode === "squash");
 
@@ -342,7 +347,11 @@ export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedT
   if (merged.cleanup_error) parts.push(merged.cleanup_error);
   if (merged.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${merged.sweep_problems.join("; ")}`);
   if (merged.hook_error) parts.push(`The post-merge hook failed: ${merged.hook_error}`);
-  return { message: parts.join(" "), worktreeRemoved: merged.worktree_removed === true };
+  return {
+    message: parts.join(" "),
+    worktreeRemoved: merged.worktree_removed === true,
+    ...(merged.auto_resolved?.length ? { settled: merged.auto_resolved } : {}),
+  };
 }
 
 /**
