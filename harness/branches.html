@@ -24,7 +24,7 @@ import Tooltip from "../src/lib/components/Tooltip.svelte";
 import { promptState, completePrompt } from "../src/lib/stores/modalStore";
 const params = new URLSearchParams(location.search);
 await setThemeAndLand(themeStore, params.get("theme") === "light" ? "light" : "dark");
-const results = [], crashes = [], merges = [], copies = [], unexpected = [], transfers = [];
+const results = [], crashes = [], merges = [], copies = [], unexpected = [], transfers = [], pushQuestions = [];
 const branchDeletes = [], tagDeletes = [], branchCreates = [], wtRemovals = [], wtCreates = [], hookApprovals = [];
 // The repository's hooks file as the host would read it; `approved` follows the last approval.
 let hooksFile = {file:".gitpulse/hooks",content:"post_create: make setup",approved:false};
@@ -108,6 +108,8 @@ const fixture = {
   cmd_task_view: () => {if(taskMode==="down")throw Error("Fixture task store unreachable");return {available:taskMode!=="off",store_path:"",leases:[],error:""};},
   cmd_worktree_task: a => {if(taskMode==="partial"&&a.worktreePath.includes(LONG_WORKTREE))throw Error("Fixture binding unreadable");return null;},
   ...restackFixtures,
+  // One remote, so the host names it and has nothing to confirm.
+  cmd_push_destination: a => {pushQuestions.push(a);return {remote:"origin",url:"https://example.test/fixture.git"};},
   cmd_push: a => {transfers.push({kind:"push",branch:a.branch});return "";},
   cmd_pull: a => {transfers.push({kind:"pull",branch:a.branch});return "";},
   cmd_merge_branch: async a => {merges.push(a);if(pendingMerge)await new Promise(resolve => {pendingMerge(resolve);});if(failMerge)throw Error("Fixture merge failed");return "Merged";},
@@ -764,6 +766,8 @@ if(params.has("check")) {
     check(`menu Push and Pull act on the branch the menu was opened for (${crashes.slice(crashesBeforeTransfer).join(" | ")})`,
       crashes.length===crashesBeforeTransfer&&transfers.length===2
       &&transfers.every(t=>t.branch==="feature/branch-selection")&&transfers[0].kind==="push"&&transfers[1].kind==="pull");
+    check("menu Push first asks where that branch goes, and with one remote asks the person nothing",
+      pushQuestions.length===1&&pushQuestions[0].branch==="feature/branch-selection"&&pushQuestions[0].unconfirmed===true&&!dialog());
     // --- delete, tags and create: the prompts that guard a write ----------
     const prompt = () => get(promptState)?.options;
     const answer = async value => {completePrompt(value);await settle();await settle();};
