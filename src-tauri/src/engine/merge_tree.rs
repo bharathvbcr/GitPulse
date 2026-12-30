@@ -1182,7 +1182,7 @@ fn verify_unchanged(
         return Ok(Err(why));
     }
     let after = differences()?;
-    let files: Vec<&str> = after
+    let files: Vec<String> = after
         .iter()
         .filter(|change| !before.contains(*change))
         .filter(|change| !is_as_checked_out(checkout, candidate, change, alternate_objects))
@@ -1210,7 +1210,7 @@ fn verify_unchanged(
 }
 
 /// How the tracked files at `checkout` differ from `candidate`, one part per file.
-fn differences(
+pub(super) fn differences(
     checkout: &Path,
     candidate: &str,
     alternate_objects: Option<&std::ffi::OsStr>,
@@ -1242,14 +1242,14 @@ fn differences(
 /// Whether the file of `change` holds the very bytes a checkout of `candidate` writes.
 /// Git compares a file with its commit only once its times have changed, so one that a
 /// checkout filter rewrites can first show up when a step writes it again unchanged.
-fn is_as_checked_out(
+pub(super) fn is_as_checked_out(
     checkout: &Path,
     candidate: &str,
     change: &str,
     alternate_objects: Option<&std::ffi::OsStr>,
 ) -> bool {
     let path = changed_path(change);
-    let file = checkout.join(path);
+    let file = checkout.join(&path);
     if change.contains("\nold mode ")
         || !std::fs::symlink_metadata(&file).is_ok_and(|found| found.is_file())
     {
@@ -1276,10 +1276,12 @@ fn per_file(diff: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// The path a part of [`per_file`] is about: without prefixes the header names it twice.
-fn changed_path(change: &str) -> &str {
+/// The path a part of [`per_file`] is about: without prefixes the header names it twice,
+/// in quotes where the name has a character that Git escapes.
+fn changed_path(change: &str) -> String {
     let header = change.lines().next().unwrap_or_default();
-    header.get(..header.len() / 2).unwrap_or(header)
+    let path = header.get(..header.len() / 2).unwrap_or(header);
+    crate::engine::git_reader::unquote_c_style(path).unwrap_or_else(|| path.to_string())
 }
 
 fn verify_in_detached_temp_dir(

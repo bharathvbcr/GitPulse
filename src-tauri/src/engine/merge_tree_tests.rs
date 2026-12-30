@@ -1633,6 +1633,40 @@ fn a_check_that_changes_the_candidate_does_not_pass() {
     }
 }
 
+/// Git escapes such a name and puts it in quotes, and Windows has no such file.
+#[cfg(unix)]
+#[test]
+fn a_file_is_compared_with_a_checkout_whatever_its_name() {
+    use crate::engine::merge_tree::{differences, is_as_checked_out};
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let names = ["plain.txt", "é.txt", "a\"b.txt", "a\\b.txt", "a\tb.txt"];
+    let write = |text: &str| {
+        for name in names {
+            std::fs::write(repo.join(name), text).unwrap();
+        }
+    };
+    write("one\r\n");
+    git(repo, &["-c", "core.autocrlf=false", "add", "."]);
+    std::fs::write(repo.join(".gitattributes"), "*.txt text\n").unwrap();
+    git(repo, &["add", ".gitattributes"]);
+    git(repo, &["commit", "-q", "-m", "files"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    for (text, same) in [("one\r\n", true), ("two\r\n", false)] {
+        write(text);
+        let changes = differences(repo, &head, None).unwrap();
+        assert_eq!(changes.len(), names.len(), "{changes:?}");
+        for change in &changes {
+            assert_eq!(
+                is_as_checked_out(repo, &head, change, None),
+                same,
+                "{change}"
+            );
+        }
+    }
+}
+
 /// The pool itself does not reach into a submodule. What the last check left there is
 /// neither held against the next one nor taken for how that one found it.
 #[test]
