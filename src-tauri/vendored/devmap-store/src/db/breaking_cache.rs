@@ -2,7 +2,8 @@
 //!
 //! Stores two caches:
 //! 1. `breaking_file_decl_cache`: per-file declaration hash snapshots keyed by
-//!    `(file_path, content_sha256, extractor_mode)`. Unchanged files across
+//!    `(file_path, content_sha256, extractor_mode)`, where the last column also
+//!    holds the extractor's version. Unchanged files across
 //!    stacked or rebased PRs reuse cached declarations without re-parsing.
 //! 2. `breaking_range_verdict_cache`: evaluated commit-range verdicts keyed by
 //!    `(base_sha, head_sha, generation_id, extractor_mode)`.

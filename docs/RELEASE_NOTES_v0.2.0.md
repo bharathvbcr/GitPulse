@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED: gitpulse-v020-stack-status -->
 > **Stack manifest parity (`protocols/release-train/v1.json`):**
 > - Latest published GitHub pre-release: [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only); `v0.2.0-beta.2` is pending cross-platform release publication.
-> - Current `main` schemas: workbench schema **20**, `dc-store` schema **12**, `MIN_READER_SCHEMA_VERSION` **30** (DevMap store **48**), and host contract **4**.
+> - Current `main` schemas: workbench schema **20**, `dc-store` schema **12**, `MIN_READER_SCHEMA_VERSION` **48** (DevMap store **48**), and host contract **4**.
 > - Upstream published tags: DevCouncil `v0.2.3` (target `v0.2.5`), Manvi `v0.0.5` (target `v0.1.0`).
 <!-- END GENERATED: gitpulse-v020-stack-status -->
 
@@ -83,7 +83,7 @@ These are the most important changes. Several of them stop Waylode from removing
 1. Download the installer for your computer from the [release page](https://github.com/bharathvbcr/GitPulse/releases). Beta 1 cannot install it for you. [Install](INSTALLATION.md) says which file you need.
 2. On macOS, beta 1 is called `GitPulse.app` and this version is `Waylode.app`. Remove the old app when the new one works.
 3. At the first start Waylode copies your settings, tasks and approvals from the old `GitPulse` folder. The old folder is not changed. macOS asks again for notifications and for access to protected folders, because it sees a new app.
-4. Update a separately installed `devmap`. The code index moves to store schema 48, and a program needs reader schema 30 or newer to open it. The `devmap` from beta 1 cannot.
+4. Update a separately installed `devmap`. The code index moves to store schema 48, and a program needs reader schema 48 or newer to open it. The `devmap` from beta 1 cannot.
 5. Open **Settings → Agents → Connect your agent** again, so that your agents start the programs that come with this version. If you built them yourself, run `bun run mcp:install`.
 6. On Windows, run `waylode-hook install` once more, with the options you used before, if you set up the hooks with an earlier build. This also removes duplicate entries.
 
@@ -114,6 +114,7 @@ These are the most important changes. Several of them stop Waylode from removing
 - Waylode does not land where a Git commit hook is set up, because the hook would not run. It says so; merge with Git instead.
 - Waylode remembers that a change failed its tests only within the same batch. If you submit it again, a smaller selection of tests may run. To run all tests every time, set `scratch_verification_policy = "require_full_suite"` under `[land_queue]` in `.waylode/ci.toml`.
 - Automatic conflict resolution cannot see that two edits depend on each other if the text does not show it. Only your tests can find that.
+- If you turn on "Settle simple conflicts by rule" (off by default), merging a single branch does not run the repository checks on the result first. The Land Queue does. Check the files Waylode names. A fix is planned for beta 3.
 
 **With Manvi installed**
 
@@ -131,7 +132,15 @@ Manvi refuses these actions, also when you click them. Waylode shows the refusal
 
 - When several agents tried one task, files that Git ignores are not saved with the attempts you did not pick. A program that an agent started and detached can still write after the last check. Stop such programs before you pick a winner or cancel.
 - A rebase that would run a command is not continued by Waylode. Continue it in a terminal, or use Abort.
+- An agent that registered under another name than its terminal's, for example Codex in a Manvi tab, now sees messages from other agents, but Waylode may keep listing them as unread for the sender and in that agent's inbox. A fix is planned for beta 3.
 - The policy check tools of the separate `devcouncil` program give advice only; the gate in Manvi decides.
+
+**Code index**
+
+- In very large projects (over 5,000 files, 64 MB or 2,000 API calls), `devmap breaking-check` now searches the changed files first and answers `degraded` if one of them was left out. Unchanged clients past these limits are still not searched. Files over 1 MB are not in the index and are left out without a message.
+- `devmap breaking-check` compares API responses only when the client file changed. If you change only the server side, it does not check whether a client still reads a field you removed.
+- DevMap can, rarely, give a wrong link for a Python function under a called decorator such as `@many()` when the file is read from its cache. Earlier versions have the same fault. A fix is planned for after beta 2.
+- An index of Go's own source code misses many links between its packages. If the index is rooted at Go's src folder, it has about 8 % fewer links than before this release. DevCouncil and Waylode are not affected. There is no workaround; a fix is planned for after beta 2.
 
 **Terminals**
 
@@ -211,7 +220,7 @@ Manvi refuses these actions, also when you click them. Waylode shows the refusal
 ## Breaking Changes & Upgrade
 
 - **Task profile migrates one way to `dc-store` store schema 11 and workbench schema 17 in beta 1, and to 12 and 20 in beta 2.** Hosts built against older schemas refuse migrated profiles (`schema_unsupported`); backups are kept beside the profile (e.g., `<profile>.pre-schema-14.bak`). Schema 16 rewrites `inbox` tasks to `backlog` (archived and deleted included), and schema 17 adds cross-repo queues, GitHub issue sync outbox, and DAG readiness. Rebuild Waylode, Manvi, `dcstore`, and DevCouncil from the same `dc-store` together before opening the profile.
-- **DevMap store migrates one way to schema 29 in beta 1 (`zstd`-compressed) and to schema 48 in beta 2, which programs with reader schema 30 or newer can open, and `devmap_*` MCP tools default to depth 3 (down from 10).** Rebuild/reinstall the `devmap` CLI alongside Waylode.
+- **DevMap store migrates one way to schema 29 in beta 1 (`zstd`-compressed) and to schema 48 in beta 2, which programs with reader schema 48 or newer can open, and `devmap_*` MCP tools default to depth 3 (down from 10).** Rebuild/reinstall the `devmap` CLI alongside Waylode.
 - **Ledger schema bumps to writer generation 2 (OD 1).** Rebuild and reinstall `wayloded` and `waylode-mcp` together; gen-1 writers refuse migrated ledgers.
 - **Reinstall `waylode-mcp` and `waylode-hook` (`bun run mcp:install`)** so hooks (`deliver`, `worktree-create`, `worktree-remove`, `peer-inbox`, `stop-or-notify`) and store schemas match, and verify all 5 binaries build cleanly (including `waylode-ptyd` on Unix, now unconditional under protocol 3, with hosted Manvi `keep_terminals_running` defaulting on). In released apps, a missing `waylode-hook` now blocks guarded agent calls instead of letting them through.
 - **Toolchains & Git floors:** Building from source requires **Rust 1.100+** and **Go 1.27.5+** for the DevCouncil and Manvi parts (`waylode-rustc` supports Cargo 1.100's `build/<pkg>/<hash>/` layout). Runtime requires **Git 2.36+** (with **2.45.1+** for clones and **2.50.1+** for recursive submodules; force push uses `--force-with-lease --force-if-includes`). With Git 2.48+, creating a worktree sets `extensions.relativeWorktrees` on the repository; it stays after the worktree is removed, and Git older than 2.48 then refuses to open that repository ([how to undo it](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git)).

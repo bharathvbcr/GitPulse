@@ -70,6 +70,50 @@ pub fn parse_go_mod(rel_path: &str, source: &str) -> Option<GoModule> {
     })
 }
 
+/// The order resolution reads modules in: longest prefix first, then by
+/// directory, so equal claims resolve the same way however they were found.
+fn sort_go_modules(modules: &mut [GoModule]) {
+    modules.sort_by(|left, right| {
+        right
+            .prefix
+            .len()
+            .cmp(&left.prefix.len())
+            .then_with(|| left.prefix.cmp(&right.prefix))
+            .then_with(|| left.dir.cmp(&right.dir))
+    });
+}
+
+/// The modules whose `go.mod` sits in one of `dirs` (repo-relative, `""` for
+/// the root), in the order [`collect_go_modules`] returns them, without
+/// walking the tree. One that cannot be read or names no module is left out,
+/// as the walk leaves it out.
+pub fn go_modules_in_dirs<'a>(
+    root: &Path,
+    dirs: impl IntoIterator<Item = &'a str>,
+) -> Vec<GoModule> {
+    let repo = RepoReader::new(root);
+    let mut modules: Vec<GoModule> = dirs
+        .into_iter()
+        .filter_map(|dir| {
+            let rel = if dir.is_empty() {
+                "go.mod".to_string()
+            } else {
+                format!("{dir}/go.mod")
+            };
+            // Most directories have none; a stat is cheaper than a refused read.
+            if !root.join(&rel).is_file() {
+                return None;
+            }
+            match read_manifest(&repo, &rel, crate::MAX_SOURCE_BYTES) {
+                ManifestRead::Read(source) => parse_go_mod(&rel, &source),
+                ManifestRead::Absent | ManifestRead::Skipped | ManifestRead::Refused(_) => None,
+            }
+        })
+        .collect();
+    sort_go_modules(&mut modules);
+    modules
+}
+
 fn strip_go_line_comment(line: &str) -> &str {
     match line.find("//") {
         Some(index) => &line[..index],
@@ -1268,14 +1312,7 @@ pub(crate) fn finalize_project_manifests(
             .into_iter()
             .map(|(path, reason)| (path, DiscoverySkipReason::Unreadable { reason })),
     );
-    modules.sort_by(|left, right| {
-        right
-            .prefix
-            .len()
-            .cmp(&left.prefix.len())
-            .then_with(|| left.prefix.cmp(&right.prefix))
-            .then_with(|| left.dir.cmp(&right.dir))
-    });
+    sort_go_modules(&mut modules);
     ts_configs.sort();
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);

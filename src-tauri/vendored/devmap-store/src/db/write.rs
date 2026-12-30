@@ -1,4 +1,6 @@
 #[cfg(feature = "parse")]
+use super::integrity::StoredSummary;
+#[cfg(feature = "parse")]
 use super::interned::{
     close_edges, close_ledger_rows, insert_clone_block, insert_literals, intern_ledger_texts,
     literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
@@ -1526,8 +1528,19 @@ impl Store {
         {
             // A second commit, with its own sync: the first one's span is closed.
             let _charge = charge(&mut spent.commit);
-            if index_was_whole {
-                self.vouch_for_fts(&conn, gen_id)?;
+            if let Some(seen) = index_was_whole {
+                #[cfg(test)]
+                super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
+                // Leaving WAL and coming back moves this connection's own
+                // `data_version`, so the first load of an empty store is held to
+                // the one it came back at: a commit by another connection between
+                // that load and this line is the one a save cannot see.
+                let seen = if used_rollback_journal {
+                    Self::connection_stamp(&conn)?.data_version
+                } else {
+                    seen
+                };
+                self.vouch_for_fts(&conn, gen_id, seen, StoredSummary::Keep)?;
             } else {
                 self.withhold_fts_vouch();
             }
