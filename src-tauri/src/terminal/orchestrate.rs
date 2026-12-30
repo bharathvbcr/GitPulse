@@ -341,8 +341,10 @@ struct AgentHere {
     /// When a key that can interrupt an agent was last pressed in that turn. No hook of Claude Code
     /// or Codex reports an interruption, and the key can also have closed a menu.
     interrupted: Option<Instant>,
-    /// The person pressed Escape before it had reported anything since its prompt, and nothing has
-    /// ended the line since. Claude Code puts a prompt that it cancels before any answer back there.
+    /// Escape was pressed before it had reported anything since its prompt, and nothing has ended the
+    /// line since. Claude Code puts a prompt that it cancels before any answer back there. Text it
+    /// had begun to answer with, or a first call still running, is reported by nothing, so the line
+    /// can also be empty: Ctrl-C settles it.
     prompt_back: bool,
     /// What another agent reported, or the shell, says that this one may be gone or interrupted.
     /// The reports alone then no longer count it as at work ([`agent_reports_work`]).
@@ -449,14 +451,14 @@ impl AgentsHere {
         }
     }
 
-    /// The person pressed Escape and nothing else.
-    fn person_cancels(&mut self) {
+    /// Escape was pressed and nothing else.
+    fn prompt_cancelled(&mut self) {
         for agent in self.list.iter_mut().filter(|a| a.line && a.turn.is_some()) {
             agent.prompt_back |= agent.prompted == Some(agent.heard);
         }
     }
 
-    /// The person typed on the line, or ended it.
+    /// A person typed on the line, or it was ended.
     fn line_typed_on(&mut self) {
         for agent in &mut self.list {
             agent.prompt_back = false;
@@ -2194,6 +2196,7 @@ impl OrchestrationRegistry {
                 if interrupts_agent(bytes) {
                     rec.agents.key_pressed(Instant::now());
                 }
+                let cancels = rec.launcher == "claude" && matches!(bytes, b"\x1b" | b"\x1b[27u");
                 match origin {
                     InputOrigin::Human => {
                         rec.last_human_input_ms = Some(now);
@@ -2225,13 +2228,17 @@ impl OrchestrationRegistry {
                         } else if let Some(dirty) = line_after(bytes, rec.launcher == "shell") {
                             rec.human_dirty_prompt = dirty;
                             rec.agents.line_typed_on();
-                        } else if rec.launcher == "claude" && matches!(bytes, b"\x1b" | b"\x1b[27u")
-                        {
-                            rec.agents.person_cancels();
+                        } else if cancels {
+                            rec.agents.prompt_cancelled();
                         }
                     }
                     InputOrigin::Orchestrator | InputOrigin::PeerWake => {
                         rec.last_agent_input_ms = Some(now);
+                        if cancels {
+                            rec.agents.prompt_cancelled();
+                        } else if line_after(bytes, false) == Some(false) {
+                            rec.agents.line_typed_on();
+                        }
                     }
                 }
             }
@@ -3803,7 +3810,7 @@ fn line_after(bytes: &[u8], shell: bool) -> Option<bool> {
     if bytes.windows(6).any(|w| w == b"\x1b[200~") && !bytes.ends_with(b"\r") {
         return Some(true);
     }
-    // Escape alone types nothing. What it may bring back is for `AgentsHere::person_cancels`.
+    // Escape alone types nothing. What it may bring back is for `AgentsHere::prompt_cancelled`.
     if matches!(bytes, b"\x1b") {
         return None;
     }
@@ -3841,11 +3848,15 @@ fn typing_hold(
         );
     }
     let typing = rec.human_dirty_prompt
-        || rec.agents.holds_cancelled_prompt()
         || rec
             .last_human_input_ms
             .is_some_and(|ms| now_ms.saturating_sub(ms) < HUMAN_TYPING_GRACE_MS);
-    typing.then_some("human_typing_active: a human user is actively typing in this child terminal")
+    if typing {
+        return Some("human_typing_active: a human user is actively typing in this child terminal");
+    }
+    rec.agents.holds_cancelled_prompt().then_some(
+        "input_pending: Escape was pressed after the last prompt, and the agent may have put that prompt back on its line, where this would be submitted behind it; read the terminal, and if the agent is not at work send key ctrl+c first",
+    )
 }
 
 /// How long the first `send` into a shell just started waits for its prompt.
@@ -10753,6 +10764,7 @@ pub(crate) mod tests {
         answer.contains("child_needs_human_input")
             || answer.contains("child_state_unseen")
             || answer.contains("human_typing_active")
+            || answer.contains("input_pending")
     }
 
     /// A child of `term-100-a` running `launcher`.
@@ -11953,6 +11965,35 @@ pub(crate) mod tests {
             }
             let free = state.orchestration.can_deliver_peer_wake("term-100-b");
             assert_eq!(!free, held, "{case}");
+        }
+    }
+
+    /// Whoever pressed Escape. Nothing says whether the line is empty, so an agent is told how to
+    /// make it so.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_can_clear_a_line_that_may_hold_a_cancelled_prompt() {
+        for origin in [InputOrigin::Human, InputOrigin::Orchestrator] {
+            let (state, _guard, repo, token) = idle_agent("claude");
+            for event in ["session_start", "prompt_submitted"] {
+                state
+                    .orchestration
+                    .note_hook_lifecycle(&hook_report("term-100-b", event, None));
+            }
+            let press = |keys: &[u8], origin| match origin {
+                InputOrigin::Human => person_presses(&state, keys),
+                _ => state
+                    .orchestration
+                    .note_input_with_origin("term-100-b", keys, origin),
+            };
+            assert!(!held(&line_into(&state, &repo, &token)));
+            press(b"\x1b", origin);
+            let answer = line_into(&state, &repo, &token);
+            assert!(answer.contains("input_pending"), "{origin:?}: {answer}");
+            assert!(answer.contains("ctrl+c"), "{origin:?}: {answer}");
+            press(b"\x03", InputOrigin::Orchestrator);
+            let answer = line_into(&state, &repo, &token);
+            assert!(!held(&answer), "{origin:?}: {answer}");
         }
     }
 

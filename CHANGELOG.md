@@ -165,7 +165,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   for that: press Escape or Ctrl-C there before its next prompt, or close the terminal with
   `force_busy` once Antigravity has ended. A
   send with `if_idle` finds out the same way, so an interrupted Claude Code turn no longer
-  holds it back until the next prompt. A terminal where you interrupted Codex and started
+  holds it back until the next prompt. After Escape in a Claude Code turn in which no tool
+  call has finished yet, any send is refused with `input_pending`: Claude Code may have put
+  the prompt back on its line, and the text would be submitted behind it. To send there, clear
+  the line first, as an agent does with the key `ctrl+c`. A terminal where you interrupted Codex and started
   a new conversation can be closed once that one is idle.
 - **A result that arrives after its handoff ran out is shown**, also when the handoff's
   record has made room for newer ones.
