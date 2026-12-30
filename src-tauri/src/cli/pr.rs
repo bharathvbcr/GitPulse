@@ -3,6 +3,7 @@
 
 //! `waylode pr <sync|list|cluster|plan|execute>` headless CLI subcommands.
 
+use crate::engine::conflict_service::AutoResolvedFile;
 use crate::github::orchestrate::{
     cluster_prs, execute_plan, list_prs, plan_dry_run, sync_pr_refs, PrClusterMatchKind,
     PrClusterRequest, PrExecuteRequest, PrListRequest, PrMergeMethod, PrPlanActionKind,
@@ -729,6 +730,9 @@ pub fn run(cmd: PrCommand) -> i32 {
                                 "  {}. #{} [{}] {}{}",
                                 step.order, step.pr_number, label, step.reason, suffix
                             );
+                            for line in settled_lines(&step.auto_resolvable) {
+                                let _ = writeln!(out, "     {line}");
+                            }
                         }
                         0
                     }
@@ -801,6 +805,13 @@ pub fn run(cmd: PrCommand) -> i32 {
             }
         }
     }
+}
+
+/// One line for each file the rules would settle.
+fn settled_lines(files: &[AutoResolvedFile]) -> impl Iterator<Item = String> + '_ {
+    files
+        .iter()
+        .map(|file| format!("{} ({})", file.path.escape_debug(), file.tier.label()))
 }
 
 #[cfg(test)]
@@ -968,5 +979,15 @@ mod tests {
         for offered in ["dependency-policy", "stacked_only"] {
             assert!(!PR_USAGE.contains(offered), "{offered} is offered");
         }
+    }
+
+    #[test]
+    fn the_plan_names_each_file_the_rules_would_settle() {
+        let files = [AutoResolvedFile {
+            path: "src/a\u{1b}.rs".into(),
+            tier: crate::engine::conflict_resolver::ResolutionTier::Tier1Imports,
+        }];
+        let lines: Vec<String> = settled_lines(&files).collect();
+        assert_eq!(lines, ["src/a\\u{1b}.rs (added imports)"]);
     }
 }

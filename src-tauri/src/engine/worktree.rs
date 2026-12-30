@@ -7449,12 +7449,13 @@ fn integrate_branch_locked<'a>(
                             let relocked = repo_lock.lock();
                             verdict.map_err(|failure| match map_integrate_failure(failure) {
                                 MergeTeardownError::CandidateFailed { message, candidate }
-                                    if checks_added =>
+                                    if !auto.files.is_empty() =>
                                 {
                                     MergeTeardownError::CandidateFailed {
                                         message:
                                             crate::engine::conflict_service::settled_but_failed(
                                                 &auto.files,
+                                                checks_added,
                                                 &message,
                                             ),
                                         candidate,

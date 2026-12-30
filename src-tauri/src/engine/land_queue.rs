@@ -7022,6 +7022,7 @@ impl LandQueueRegistry {
                 let enabled = *trailers_enabled
                     .get_or_insert_with(|| quarantine.provenance_trailers_enabled());
                 let message = apply_provenance_trailers_with_enabled(
+                    repo,
                     enabled,
                     &raw_message,
                     effective_session.as_ref().map(|session| &session.context),
@@ -7031,10 +7032,11 @@ impl LandQueueRegistry {
                 } else {
                     Some(req.source_oid.as_str())
                 };
-                let message = crate::engine::conflict_service::name_settled(&message, &settled)
-                    .map_err(|e| LandError::Failed {
-                        message: e.into_message(),
-                    })?;
+                let message =
+                    crate::engine::conflict_service::name_settled(repo, &message, &settled)
+                        .map_err(|e| LandError::Failed {
+                            message: e.into_message(),
+                        })?;
                 quarantine.commit_tree(&merged_tree, &cur, second, &message)?
             };
 

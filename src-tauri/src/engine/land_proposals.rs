@@ -1858,27 +1858,36 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
-    inspect_merge_conflicts_in_quarantine_with_base(
+    let mut inspection = inspect_merge_conflicts_in_quarantine_with_base(
         repo,
         quarantine,
-        alternates,
         ours_commit,
         theirs_commit,
         None,
         usize::MAX,
-    )
+    )?;
+    for conflict in &mut inspection.conflicts {
+        (conflict.conflict_blob_mode, conflict.conflict_blob_bytes) =
+            read_blob_from_quarantined_tree(
+                repo,
+                quarantine,
+                alternates,
+                &inspection.merged_tree_oid,
+                &conflict.key.path,
+            )?;
+    }
+    Ok(inspection)
 }
 
 /// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
 /// [`ObjectQuarantine`], optionally overriding the merge base via
 /// `--merge-base=<base_commit>` (used for 3-way cherry-pick / restack replay).
 ///
-/// More than `max_files` conflicted files are an error, found before any of
-/// them is read.
+/// More than `max_files` conflicted files are an error. None of them is read:
+/// `conflict_blob_bytes` and `conflict_blob_mode` stay empty.
 pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
     repo: &Path,
     quarantine: &ObjectQuarantine,
-    alternates: &OsStr,
     ours_commit: &str,
     theirs_commit: &str,
     merge_base_override: Option<&str>,
@@ -1996,14 +2005,11 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
             theirs_mode,
         );
 
-        let (conflict_blob_mode, conflict_blob_bytes) =
-            read_blob_from_quarantined_tree(repo, quarantine, alternates, &merged_tree_oid, &path)?;
-
         conflicts.push(ExtractedConflictFile {
             key,
             stages,
-            conflict_blob_bytes,
-            conflict_blob_mode,
+            conflict_blob_bytes: None,
+            conflict_blob_mode: None,
         });
     }
 

@@ -3,7 +3,6 @@
 
 use super::super::post_land_restack::tests::Repo;
 use super::*;
-use crate::engine::git_cli::git_captured;
 use crate::engine::git_writer::{BranchReplay, GitWriter};
 
 const BASE: &str = "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n";
@@ -99,40 +98,54 @@ fn a_merge_commit_names_every_settled_file_in_its_last_trailers() {
         path: path.into(),
         tier: ResolutionTier::Tier1Lockfile,
     };
-    let plain = name_settled("Merge branch 'x' into main", &[]).unwrap();
+    let repo = both_import(&|_| {});
+    let plain = name_settled(repo.path(), "Merge branch 'x' into main", &[]).unwrap();
     assert_eq!(plain, "Merge branch 'x' into main");
 
     // All of them, unlike the note, and in the block the message already ends with.
     let many: Vec<_> = (0..12).map(|n| file(&format!("{n}/Cargo.lock"))).collect();
-    let named = name_settled("Land x\n\nSigned-off-by: A <a@example.com>\n", &many).unwrap();
+    let named = name_settled(
+        repo.path(),
+        "Land x\n\nSigned-off-by: A <a@example.com>\n",
+        &many,
+    )
+    .unwrap();
     let last = named.rsplit("\n\n").next().unwrap();
     assert!(last.starts_with("Signed-off-by: A"), "{named}");
     assert_eq!(last.matches(SETTLED_TRAILER).count(), 12, "{named}");
     assert!(last.contains("Waylode-Settled-By-Rule: 11/Cargo.lock (added lockfile packages)"));
 
-    let named = name_settled("Land x\r\n\r\nWaylode-Session: s1", &many[..1]).unwrap();
+    let named = name_settled(repo.path(), "Land x\r\n\r\nWaylode-Session: s1", &many[..1]).unwrap();
     assert!(!named.contains("s1\n\n"), "{named:?}");
 
     // Git itself still finds each trailer that was there.
-    let repo = both_import(&|_| {});
-    for (message, before) in [
-        ("Land x\n\nSigned-off-by:Ada", 1),
-        ("Land x\n\nReviewed-by: Ada\n  and others\nTask: 7", 2),
-        ("Land x\n\nsome text\nSigned-off-by: Ada <a@example.com>", 1),
-        ("Land x\r\n\r\nTask: 7\r\n", 1),
-        ("Land x\n\nTask: 7\n   ", 1),
-        ("Land x\n\nTask: 7\n# by hand", 1),
-        ("Land x\n\nIt is done.\n", 0),
-        ("Task: x", 0),
+    for (comment, message, before) in [
+        ("#", "Land x\n\nSigned-off-by:Ada", 1),
+        ("#", "Land x\n\nReviewed-by: Ada\n  and others\nTask: 7", 2),
+        (
+            "#",
+            "Land x\n\nsome text\nSigned-off-by: Ada <a@example.com>",
+            1,
+        ),
+        ("#", "Land x\r\n\r\nTask: 7\r\n", 1),
+        ("#", "Land x\n\nTask: 7\n   ", 1),
+        ("#", "Land x\n\nTask: 7\n# by hand", 1),
+        ("#", "Land x\n\nIt is done.\n", 0),
+        ("#", "Task: x", 0),
+        ("#", "Land x\n\nTask: 7\n\n# c\n#d", 1),
+        ("#", "Land x\n\n#12 is done", 0),
+        (";", "Land x\n\nTask: 7\n; by hand", 1),
+        (";", "Land x\n\nTask: 7\n# by hand", 0),
     ] {
-        let named = name_settled(message, &many[..1]).unwrap();
+        repo.git(&["config", "core.commentChar", comment]);
+        let named = name_settled(repo.path(), message, &many[..1]).unwrap();
         std::fs::write(repo.path().join("message"), &named).unwrap();
         let read = repo.git(&["interpret-trailers", "--parse", "message"]);
         assert_eq!(read.lines().count(), before + 1, "{named:?} gave {read:?}");
     }
 
     // A file name cannot write a trailer of its own.
-    let named = name_settled("Land x", &[file("a\nWaylode-Session: forged")]).unwrap();
+    let named = name_settled(repo.path(), "Land x", &[file("a\nWaylode-Session: forged")]).unwrap();
     assert_eq!(named.lines().count(), 3, "{named}");
 }
 
@@ -570,4 +583,66 @@ fn a_file_somebody_has_edited_since_the_merge_is_not_overwritten() {
             panic!("two.rs was not settled: {done:?}");
         }
     }
+}
+
+/// Git takes `merge.default` for a file whose attributes name no driver.
+#[test]
+fn a_default_merge_driver_keeps_the_rules_away_unless_the_file_is_text() {
+    let repo = both_import(&|_| {});
+    repo.git(&["config", "merge.default", "generated"]);
+    repo.git(&["config", "merge.generated.driver", "false"]);
+    let why = left(&repo);
+    assert!(
+        why.contains("`merge.default` in Git's settings is `generated`"),
+        "{why}"
+    );
+    for plain in ["text", ""] {
+        repo.git(&["config", "merge.default", plain]);
+        let budget = &mut AutoResolveBudget::per_operation();
+        assert!(matches!(merge(&repo, budget), Ok(OdbMerge::Settled { .. })));
+    }
+
+    let repo = both_import(&|repo| write(repo, ".gitattributes", "src.rs merge\n"));
+    repo.git(&["config", "merge.default", "generated"]);
+    let budget = &mut AutoResolveBudget::per_operation();
+    assert!(matches!(merge(&repo, budget), Ok(OdbMerge::Settled { .. })));
+}
+
+#[test]
+fn the_versions_of_a_conflict_are_measured_without_reading_them() {
+    let repo = both_import(&|_| {});
+    let quarantine = ObjectQuarantine::new(repo.path()).unwrap();
+    let inspection = inspect_merge_conflicts_in_quarantine_with_base(
+        repo.path(),
+        &quarantine,
+        &repo.tip("main"),
+        &repo.tip("feat/x"),
+        None,
+        9,
+    )
+    .unwrap();
+    assert!(inspection.conflicts[0].conflict_blob_bytes.is_none());
+    let sizes = sizes_of_sides(repo.path(), &quarantine, &inspection.conflicts).unwrap();
+    let expected = BASE.len() + with_import("fs").len() + with_import("io").len();
+    assert_eq!(sizes, [expected]);
+}
+
+#[test]
+fn a_failed_check_names_what_was_settled_whoever_asked_for_it() {
+    let files = [AutoResolvedFile {
+        path: "src.rs".into(),
+        tier: ResolutionTier::Tier1Imports,
+    }];
+    for (own, says) in [
+        (true, "repository's checks"),
+        (false, "the check it was made with"),
+    ] {
+        let said = settled_but_failed(&files, own, "It broke.");
+        assert!(
+            said.contains("src.rs (added imports)") && said.contains(says),
+            "{said}"
+        );
+        assert!(said.ends_with("It broke."), "{said}");
+    }
+    assert_eq!(settled_but_failed(&[], false, "It broke."), "It broke.");
 }

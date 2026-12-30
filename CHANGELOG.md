@@ -21,8 +21,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   one branch. It is off until you turn it on and confirm, no agent tool or repository
   can turn it on, and an organization's policy can forbid it. It covers imports, manifest keys and
   lockfile packages that both sides added, and edits to separate functions. If any file is
-  left over, nothing is merged. Every file it settles is named in the result and in the
-  merge commit. Such a merge has to pass the repository's checks first; a restack does
+  left over, nothing is merged. Every file it settles is named in the
+  merge commit, or in the record of the restack; the message about a restack names the first
+  ten of each branch and counts the rest. Such a merge has to pass the repository's checks first; a restack does
   not run them.
 - **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
   the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
@@ -42,9 +43,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   app, in `waylode_worktree_merge_batch`, in `waylode-worktree` and in the merge commit.
   It used to settle them without saying so.
 
-- **A check that rewrites tracked files no longer passes a merge.** The Land Queue and
-  the other checks before a merge used to accept one whose steps changed the code and
-  then passed, and landed the code as it was before. The refusal names the files.
+- **A check that leaves tracked files changed no longer passes a merge.** The Land Queue
+  and the other checks before a merge used to accept one whose steps changed the code and
+  then passed, and landed the code as it was before. The refusal names the files. A change
+  that a later step takes back is not noticed.
 - **`waylode proposals sweep`** asks Manvi before each deletion, as `drop` does, and stops
   when the default branch cannot be read instead of sweeping `main`.
 

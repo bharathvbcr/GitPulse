@@ -241,7 +241,8 @@ flowchart TD
     the files it settled, in its answer and in the merge commit. Such a merge first has
     to pass the CI steps the merged tree itself defines, as in the Land Queue; a lane
     merged for a task has to pass the task's own verification instead. A check that
-    changes a tracked file or moves `HEAD` does not pass. It counts as off
+    leaves a tracked file changed or `HEAD` moved does not pass; the checkout is compared
+    after the last step, so a change that a step takes back is not noticed. It counts as off
     while an environment variable names the settings or state folder (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on
     Linux an `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because
     whoever starts a command chooses its environment. A program that runs as the person can still write that
