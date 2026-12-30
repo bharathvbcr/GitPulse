@@ -32,6 +32,7 @@ export const MOD_META = 8;
 export const OPTION_META_IS_ALT = 1;
 export const OPTION_SMOOTH = 2;
 export const OPTION_MAC = 4;
+export const OPTION_LIGATURES = 8;
 
 export type ToWorker =
   /** A display frame of the page, sent when asked for. */

@@ -29,6 +29,16 @@ export interface Metrics {
   atlasPx: number;
 }
 
+export interface AtlasRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** `slotRects` lookup texture dimensions: 256 x 256 holds all 65,536 `u16` slots. */
+const SLOT_TABLE_SIDE = 256;
+
 export type CursorShape = "bar" | "underline" | "hollow";
 
 export interface Frame {
@@ -81,16 +91,18 @@ flat in vec4 colour; out vec4 o;
 void main() { o = colour; }`;
 
 const GLYPH_VS = `${COMMON}
-uniform ivec2 slotPx, pad; uniform int perRow;
+uniform ivec2 pad; uniform int slotH;
+uniform highp usampler2D slotRects;
 flat out vec4 colour; flat out int tint; out vec2 texel;
 void main() {
   vec2 at; int slot = int(cell.x & 0xffffu);
   if (slot == 0 || !origin(at)) { gl_Position = NOWHERE; return; }
-  bool wide = (cell.x & 0x20000u) != 0u;
-  // A narrow glyph's ink box ends a pad past its own cell, not at the slot's edge.
-  vec2 box = vec2(float(pad.x * 2) + cellPx.x * (wide ? 2.0 : 1.0), float(slotPx.y));
+  int span = int((cell.x >> 18u) & 0xfu) + 1;
+  if (span == 1 && (cell.x & 0x20000u) != 0u) span = 2;
+  vec2 box = vec2(float(pad.x * 2) + cellPx.x * float(span), float(slotH));
   vec2 c = corner() * box;
-  texel = vec2(ivec2(slot % perRow, slot / perRow) * slotPx) + c;
+  uvec2 rectOrigin = texelFetch(slotRects, ivec2(slot & 255, slot >> 8), 0).rg;
+  texel = vec2(rectOrigin) + c;
   colour = rgba(cell.y);
   tint = (cell.x & 0x10000u) != 0u ? 0 : 1;
   gl_Position = place(at + c - vec2(pad));
@@ -165,10 +177,10 @@ export interface GlRenderer {
   resize(widthPx: number, heightPx: number): void;
   /** New cell size or an emptied atlas: every slot is re-uploaded by the frame that follows. */
   setMetrics(metrics: Metrics, baselinePx: number): void;
-  /** Coverage of one slot, `slotW * slotH` bytes. */
-  uploadMask(slot: number, coverage: Uint8Array): void;
+  /** Coverage of one atlas rectangle (`rect.w * rect.h` bytes). */
+  uploadMask(slot: number, coverage: Uint8Array, rect?: AtlasRect): void;
   /** A colour glyph (emoji), premultiplied RGBA of the same size. */
-  uploadInk(slot: number, rgba: Uint8Array): void;
+  uploadInk(slot: number, rgba: Uint8Array, rect?: AtlasRect): void;
   draw(frame: Frame): void;
   /** Whether the frames before are still being drawn, so that another one would only wait. */
   behind(): boolean;
@@ -240,11 +252,13 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
   let bufferBytes = 0;
   let mask: WebGLTexture | null = null;
   let ink: WebGLTexture | null = null;
+  let slotRects: WebGLTexture | null = null;
+  const slotRectPair = new Uint16Array(2);
   const rows = new Int32Array(MAX_SLOTS);
   let gone = false;
   const ahead = createFramesAhead(gl);
 
-  function texture(unit: number, internal: number): WebGLTexture {
+  function texture(unit: number, internal: number, side = metrics!.atlasPx): WebGLTexture {
     const made = gl!.createTexture();
     gl!.activeTexture(gl!.TEXTURE0 + unit);
     gl!.bindTexture(gl!.TEXTURE_2D, made);
@@ -252,14 +266,23 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, gl!.NEAREST);
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_S, gl!.CLAMP_TO_EDGE);
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_T, gl!.CLAMP_TO_EDGE);
-    gl!.texStorage2D(gl!.TEXTURE_2D, 1, internal, metrics!.atlasPx, metrics!.atlasPx);
+    gl!.texStorage2D(gl!.TEXTURE_2D, 1, internal, side, side);
     return made;
   }
 
-  function slotOrigin(slot: number): [number, number] {
+  function slotRect(slot: number, rect?: AtlasRect): AtlasRect {
+    if (rect) return rect;
     const m = metrics!;
     const perRow = Math.floor(m.atlasPx / m.slotW);
-    return [(slot % perRow) * m.slotW, Math.floor(slot / perRow) * m.slotH];
+    return { x: (slot % perRow) * m.slotW, y: Math.floor(slot / perRow) * m.slotH, w: m.slotW, h: m.slotH };
+  }
+
+  function recordSlotRect(slot: number, x: number, y: number) {
+    slotRectPair[0] = x;
+    slotRectPair[1] = y;
+    gl!.activeTexture(gl!.TEXTURE2);
+    gl!.bindTexture(gl!.TEXTURE_2D, slotRects);
+    gl!.texSubImage2D(gl!.TEXTURE_2D, 0, slot & 255, slot >> 8, 1, 1, gl!.RG_INTEGER, gl!.UNSIGNED_SHORT, slotRectPair);
   }
 
   /** What all three cell passes share. */
@@ -316,22 +339,24 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
       baseline = baselinePx;
       if (mask) gl.deleteTexture(mask);
       if (ink) gl.deleteTexture(ink);
+      if (slotRects) gl.deleteTexture(slotRects);
       ink = null;
       mask = texture(0, gl.R8);
+      slotRects = texture(2, gl.RG16UI, SLOT_TABLE_SIDE);
       bufferBytes = 0;
     },
-    uploadMask(slot, coverage) {
-      const m = metrics!;
-      const [x, y] = slotOrigin(slot);
+    uploadMask(slot, coverage, rect) {
+      const { x, y, w, h } = slotRect(slot, rect);
       gl.activeTexture(gl.TEXTURE0);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, m.slotW, m.slotH, gl.RED, gl.UNSIGNED_BYTE, coverage);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RED, gl.UNSIGNED_BYTE, coverage);
+      recordSlotRect(slot, x, y);
     },
-    uploadInk(slot, rgba) {
-      const m = metrics!;
+    uploadInk(slot, rgba, rect) {
       ink ??= texture(1, gl.RGBA8);
-      const [x, y] = slotOrigin(slot);
+      const { x, y, w, h } = slotRect(slot, rect);
       gl.activeTexture(gl.TEXTURE1);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, m.slotW, m.slotH, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      recordSlotRect(slot, x, y);
     },
     draw(frame) {
       if (gone || gl.isContextLost()) return;
@@ -365,11 +390,11 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
 
       setCells(glyph, frame);
-      gl.uniform2i(glyph.at("slotPx"), m.slotW, m.slotH);
+      gl.uniform1i(glyph.at("slotH"), m.slotH);
       gl.uniform2i(glyph.at("pad"), m.padX, m.padY);
-      gl.uniform1i(glyph.at("perRow"), Math.floor(m.atlasPx / m.slotW));
       gl.uniform1i(glyph.at("mask"), 0);
       gl.uniform1i(glyph.at("ink"), ink ? 1 : 0);
+      gl.uniform1i(glyph.at("slotRects"), 2);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
 
       setCells(deco, frame);
@@ -384,7 +409,8 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
     behind: () => ahead.full(),
     gpuBytes() {
       const atlas = metrics ? metrics.atlasPx ** 2 : 0;
-      return bufferBytes + (mask ? atlas : 0) + (ink ? atlas * 4 : 0);
+      const table = slotRects ? SLOT_TABLE_SIDE * SLOT_TABLE_SIDE * 4 : 0;
+      return bufferBytes + (mask ? atlas : 0) + (ink ? atlas * 4 : 0) + table;
     },
     forget() { gone = true; },
     isLost: () => gl.isContextLost(),
