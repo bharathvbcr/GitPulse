@@ -1459,7 +1459,14 @@ fn refuse_peer_takeover(
         let on_its_process =
             !may_share && update.pid.is_some() && peer.process().map(|(pid, _)| pid) == update.pid;
         let bound = held.provider_session_id.is_some() || held.pid.is_some();
-        if !(matched || on_its_process)
+        // Mailboxes, proofs and claims go by the session id alone, so an agent of another provider
+        // does not get the id of one that runs. A hook that cannot tell its host records it as
+        // "claude", whose own ids are UUIDs: that record may be the caller's.
+        let holds_session = !matched
+            && sid.is_some()
+            && held.provider_session_id == sid
+            && agent_bus::canonical_provider(&held.provider) != "claude";
+        if !(matched || holds_session || on_its_process)
             || !bound
             || !(peer.is_running() || peer.liveness == "unknown")
         {
@@ -1472,6 +1479,13 @@ fn refuse_peer_takeover(
             || (proven_sid.is_some() && held.provider_session_id == proven_sid)
         {
             continue;
+        }
+        if holds_session {
+            return Err(format!(
+                "peer_takeover_refused: session '{}' is that of '{}', a running peer the caller does not prove to be",
+                sid.as_deref().unwrap_or_default(),
+                held.peer_id
+            ));
         }
         if !matched {
             return Err(format!(
@@ -2436,8 +2450,14 @@ pub(super) fn deliver_existing_bus_message_to_target(
         hop,
         max_hops,
         truncated_in_bus: truncated_in_mailbox,
+        withdrawal: matches!(message.kind.as_str(), "withdraw" | "withdrawn"),
         labels: agent_bus::MessageLabels::on(message),
         repo_root: root_repo.to_string(),
+        to_provider: agent_bus::mailbox_addressee(
+            root_repo,
+            &target.peer_id,
+            target.session_id.as_deref(),
+        ),
     };
     let at_limit = hop >= max_hops;
     // A message at the limit is the last turn of the thread. A reply to it is past the limit and
@@ -3878,6 +3898,8 @@ struct InboxReader {
     own: BTreeSet<String>,
     canonical_reader: String,
     session_id: Option<String>,
+    /// Who runs the reader, where that is known.
+    provider: Option<String>,
     from_aliases: Option<BTreeSet<String>>,
     /// Whether the caller may claim and acknowledge this reader's messages: the same identity
     /// evidence that guards a send, applied to the peer being read. `Err` carries the refusal.
@@ -3993,12 +4015,42 @@ fn resolve_inbox_reader(
 
     let mut aliases = BTreeSet::new();
     let mut shared_role: Option<String> = None;
+    let mut matched_session: Option<String> = None;
     aliases.insert(clean_peer.to_string());
     let mut canonical_reader = clean_peer.to_string();
     let mut resolved_session_id = explicit_session_id.and_then(|s| provider_session_key(s, None));
 
     let reconciled = agent_bus::list_reconciled_peers(repo_path)
         .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
+    // An id that is no UUID can also be the session of another provider's peer, which is not this
+    // reader, nor is what waits for it in the mailbox under that id.
+    let reader_provider = reconciled
+        .iter()
+        .find(|p| answers_to_name(&p.record, clean_peer))
+        .map(|p| p.record.provider.clone())
+        .or_else(|| {
+            let (provider, rest) = clean_peer.split_once(':')?;
+            let sid = resolved_session_id.as_deref()?;
+            rest.eq_ignore_ascii_case(sid)
+                .then(|| agent_bus::canonical_provider(provider))
+        });
+    let has_session = |p: &PeerRecord, sid: &Option<String>| match (sid, &reader_provider) {
+        (Some(sid), Some(provider)) => agent_bus::may_be_same_session(
+            &p.provider,
+            p.provider_session_id.as_deref(),
+            provider,
+            sid,
+        ),
+        (sid, _) => sid.is_some() && p.provider_session_id == *sid,
+    };
+    if reconciled.iter().any(|p| {
+        resolved_session_id.is_some() && p.record.provider_session_id == resolved_session_id
+    }) && !reconciled
+        .iter()
+        .any(|p| has_session(&p.record, &resolved_session_id))
+    {
+        resolved_session_id = None;
+    }
     {
         // A peer's own name is that peer's, whoever else has it as a role.
         let own_name = reconciled
@@ -4009,21 +4061,18 @@ fn resolve_inbox_reader(
             .filter(|p| {
                 answers_to_name(&p.record, clean_peer)
                     || (!own_name && p.record.role.as_deref() == Some(clean_peer))
-                    || (resolved_session_id.is_some()
-                        && p.record.provider_session_id == resolved_session_id)
+                    || has_session(&p.record, &resolved_session_id)
             })
             .collect();
         // A named session id is the disambiguator the refusal below asks for, so it narrows
         // several matches down to the peer that owns that session.
         if matching.iter().any(|p| p.record.peer_id == clean_peer) {
             matching.retain(|p| {
-                p.record.peer_id == clean_peer
-                    || (resolved_session_id.is_some()
-                        && p.record.provider_session_id == resolved_session_id)
+                p.record.peer_id == clean_peer || has_session(&p.record, &resolved_session_id)
             });
         }
         if matching.len() > 1 && resolved_session_id.is_some() {
-            matching.retain(|p| p.record.provider_session_id == resolved_session_id);
+            matching.retain(|p| has_session(&p.record, &resolved_session_id));
         }
         if matching.len() > 1 {
             let ids: Vec<&str> = matching.iter().map(|p| p.record.peer_id.as_str()).collect();
@@ -4036,10 +4085,10 @@ fn resolve_inbox_reader(
         if matching.len() == 1 {
             let m = &matching[0].record;
             canonical_reader = m.peer_id.clone();
+            matched_session.clone_from(&m.provider_session_id);
             aliases.insert(m.peer_id.clone());
             aliases.extend(m.former_ids.iter().cloned());
             if let Some(ref sid) = m.provider_session_id {
-                aliases.insert(sid.clone());
                 if resolved_session_id.is_none() {
                     resolved_session_id = Some(sid.clone());
                 }
@@ -4065,8 +4114,15 @@ fn resolve_inbox_reader(
             }
         }
     }
-    if let Some(ref sid) = resolved_session_id {
-        aliases.insert(sid.clone());
+    // The bare id would name another provider's peer that has it as well.
+    for sid in matched_session.iter().chain(&resolved_session_id) {
+        let shared = reconciled.iter().any(|p| {
+            p.record.provider_session_id.as_ref() == Some(sid)
+                && !has_session(&p.record, &Some(sid.clone()))
+        });
+        if !shared {
+            aliases.insert(sid.clone());
+        }
     }
     let mut own = aliases.clone();
     if let Some(ref role) = shared_role {
@@ -4104,7 +4160,13 @@ fn resolve_inbox_reader(
         &canonical_reader,
         resolved_session_id.as_deref(),
     );
+    let provider = reconciled
+        .iter()
+        .find(|p| p.record.peer_id == canonical_reader)
+        .map(|p| p.record.provider.clone())
+        .or(reader_provider);
     Ok(InboxReader {
+        provider,
         aliases,
         own,
         canonical_reader,
@@ -4133,6 +4195,7 @@ fn collect_deduped_peer_inbox(
         own,
         canonical_reader,
         session_id: resolved_session_id,
+        provider: reader_provider,
         from_aliases,
         caller_may_acknowledge,
     } = reader;
@@ -4193,6 +4256,13 @@ fn collect_deduped_peer_inbox(
             .peek_pending(sid, crate::agent_mailbox::MAX_PENDING, now)
             .map_err(|e| format!("mailbox_read_failed: {e}"))?;
         for env in envelopes {
+            // Another provider's agent can have a mailbox of the same name.
+            if reader_provider
+                .as_deref()
+                .is_some_and(|provider| !env.provenance.is_for(provider))
+            {
+                continue;
+            }
             let env_repo_root = match &env.provenance {
                 EnvelopeProvenance::PeerAgent { repo_root, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { repo_root, .. }
@@ -4238,16 +4308,18 @@ fn collect_deduped_peer_inbox(
                 now_ms
             };
             if !seen_ids.contains(&env_id) {
-                // What another host's message says of its kind counts only if this clone imported it.
-                let kept_kind = match &env.provenance {
-                    EnvelopeProvenance::PeerAgent { labels, .. } => labels.kind.clone(),
-                    _ => None,
-                };
                 let sender_labels = match &env.provenance {
                     EnvelopeProvenance::PeerAgent { labels, .. }
                     | EnvelopeProvenance::TeammatePeerAgent { labels, .. } => labels.clone(),
                     _ => agent_bus::MessageLabels::default(),
                 };
+                let takes_back = matches!(
+                    env.provenance,
+                    EnvelopeProvenance::PeerAgent {
+                        withdrawal: true,
+                        ..
+                    }
+                );
                 let (synthesized, from_bus, has_bus_seq) = match env.provenance {
                     EnvelopeProvenance::PeerAgent {
                         ref msg_id,
@@ -4281,7 +4353,7 @@ fn collect_deduped_peer_inbox(
                                     from_agent: from_peer.clone(),
                                     to_agent: Some(canonical_reader.clone()),
                                     kind: imported.as_ref().map_or_else(
-                                        || kept_kind.unwrap_or_else(|| "note".to_string()),
+                                        || if takes_back { "withdraw" } else { "note" }.to_string(),
                                         |origin| agent_bus::remote::local_kind(&origin.kind),
                                     ),
                                     body: env.claim.text,
@@ -4747,11 +4819,17 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                                 hop: limit,
                                 max_hops: limit,
                                 truncated_in_bus: false,
+                                withdrawal: false,
                                 labels: agent_bus::MessageLabels {
                                     job_id,
                                     ..Default::default()
                                 },
                                 repo_root: repo_root.to_string(),
+                                to_provider: agent_bus::mailbox_addressee(
+                                    repo_path,
+                                    &notice.from_peer,
+                                    Some(&session),
+                                ),
                             },
                             now,
                         )
@@ -5643,6 +5721,7 @@ mod unit_tests {
             own: BTreeSet::new(),
             canonical_reader: "claude:owner".into(),
             session_id: None,
+            provider: None,
             from_aliases: None,
             caller_may_acknowledge: caller_may_acknowledge_reader(
                 &anonymous_caller(),

@@ -2212,8 +2212,6 @@ fn incoming(
             .as_deref()
             .and_then(|c| identity::callsign_from(c).ok()),
         change: None,
-        // The import record keeps it.
-        kind: None,
     };
     let in_reply_to = m
         .in_reply_to
@@ -2763,6 +2761,7 @@ fn deposit(peer: &PeerRecord, row: &AgentBusMessage, root: &Path) -> Result<(), 
         repo_root: root.to_string_lossy().into_owned(),
         truncated_in_bus: truncated,
         labels: MessageLabels::on(row),
+        to_provider: super::addressed_provider(peer),
     };
     match mailbox.deposit_with_provenance(&session, &msg_id, &preview, provenance, now) {
         Ok(_) => Ok(()),

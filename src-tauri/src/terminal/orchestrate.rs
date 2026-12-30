@@ -13161,6 +13161,44 @@ pub(crate) mod tests {
         assert_eq!(status(), Some(HerdrState::Working));
         prints(ends);
         assert_eq!(status(), None);
+
+        // An agent in the background goes on, whatever other command runs when it reports.
+        let report = |event: &'static str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some("aside".into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        report("session_start");
+        prints(starts);
+        report("prompt_submitted");
+        prints(ends);
+        assert_eq!(status(), Some(HerdrState::Working));
+
+        // Resumed as a command of its own it is in the foreground, and killed there.
+        prints(starts);
+        report("session_start");
+        report("prompt_submitted");
+        prints(ends);
+        assert_eq!(status(), None);
+
+        // One that ends hands the status back to the agent in the foreground, which has it no
+        // longer than its command.
+        let report_as = |event: &'static str, session: &str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        report_as("session_start", "aside");
+        prints(starts);
+        prints(ends);
+        prints(starts);
+        report_as("session_start", "front");
+        report_as("prompt_submitted", "front");
+        report_as("prompt_submitted", "aside");
+        report_as("session_ended", "aside");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(ends);
+        assert_eq!(status(), None);
         close_child(&state, &repo).expect("nobody works there");
     }
 

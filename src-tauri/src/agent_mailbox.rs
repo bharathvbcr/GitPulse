@@ -143,8 +143,10 @@ pub(crate) fn downgraded_peer_provenance(request_id: &str) -> EnvelopeProvenance
         hop: 0,
         max_hops: 1,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: String::new(),
+        to_provider: String::new(),
     }
 }
 
@@ -369,6 +371,13 @@ pub(crate) enum EnvelopeProvenance {
         max_hops: u32,
         #[serde(default)]
         truncated_in_bus: bool,
+        /// The message takes asks back, which its reader has to learn also when the bus no longer
+        /// holds it. Left out otherwise, so an older build reads the file.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withdrawal: bool,
+        /// The provider of the agent it is for, where the session id does not say it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        to_provider: String,
         #[serde(default)]
         repo_root: String,
         /// What the sender calls itself and the job it wrote about, as the bus row carries them:
@@ -404,6 +413,9 @@ pub(crate) enum EnvelopeProvenance {
         /// message this clone imported itself (`agent_bus::remote::is_imported_message`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         truncated_in_bus: bool,
+        /// The provider of the agent it is for, where the session id does not say it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        to_provider: String,
         /// What the sender calls itself, as on `PeerAgent`.
         #[serde(
             default,
@@ -425,6 +437,43 @@ pub(crate) enum EnvelopeProvenance {
 }
 
 impl EnvelopeProvenance {
+    /// Whether this is the envelope `held` left again. One of an earlier build says neither whom it
+    /// is for nor that it is a withdrawal.
+    fn is_retry_of(&self, held: &Self) -> bool {
+        let plain = |envelope: &Self| {
+            let mut envelope = envelope.clone();
+            let mut to = String::new();
+            match &mut envelope {
+                Self::PeerAgent {
+                    to_provider,
+                    withdrawal,
+                    ..
+                } => {
+                    *withdrawal = false;
+                    to = std::mem::take(to_provider);
+                }
+                Self::TeammatePeerAgent { to_provider, .. } => to = std::mem::take(to_provider),
+                Self::HumanConfirmed | Self::SystemSteward { .. } => {}
+            }
+            (envelope, to)
+        };
+        let ((own, to), (held, held_to)) = (plain(self), plain(held));
+        own == held && (to == held_to || to.is_empty() || held_to.is_empty())
+    }
+
+    /// Whether an agent of `provider` that opens the mailbox may have the message. "claude" is also
+    /// what a hook calls a host it cannot tell, and is taken for the one addressed.
+    pub(crate) fn is_for(&self, provider: &str) -> bool {
+        let to = match self {
+            Self::PeerAgent { to_provider, .. } | Self::TeammatePeerAgent { to_provider, .. } => {
+                to_provider
+            }
+            Self::HumanConfirmed | Self::SystemSteward { .. } => return true,
+        };
+        let provider = crate::engine::agent_bus::canonical_provider(provider);
+        to.is_empty() || provider == "claude" || *to == provider
+    }
+
     /// Whether delivering this envelope may wake or continue a host that is idle: a person's
     /// message always, a peer's only while it is under its hop limit (the message at the limit is
     /// shown to a running turn and is never a reason to start one), and a steward directive
@@ -1493,7 +1542,7 @@ impl Mailbox {
                         read_message(&dir.join(name)).is_ok_and(|held| held == normalized.as_ref());
                     let same_prov = self
                         .read_provenance(&key, request_id)
-                        .is_ok_and(|held| held == provenance);
+                        .is_ok_and(|held| provenance.is_retry_of(&held));
                     if !same_text || !same_prov {
                         return Err(MailboxError::Invalid(
                             "That request id already carried a different message.".into(),
@@ -1611,17 +1660,19 @@ impl Mailbox {
         provenance: EnvelopeProvenance,
         now: SystemTime,
     ) -> Result<PeerDeposit, MailboxError> {
-        let (repo_root, max_hops) = match &provenance {
+        let (repo_root, max_hops, addressee) = match &provenance {
             EnvelopeProvenance::PeerAgent {
                 repo_root,
                 max_hops,
+                to_provider,
                 ..
             }
             | EnvelopeProvenance::TeammatePeerAgent {
                 repo_root,
                 max_hops,
+                to_provider,
                 ..
-            } => (repo_root.clone(), *max_hops),
+            } => (repo_root.clone(), *max_hops, to_provider.clone()),
             _ => {
                 return self
                     .deposit_with_provenance(session, request_id, text, provenance, now)
@@ -1648,8 +1699,10 @@ impl Mailbox {
             hop: 0,
             max_hops,
             truncated_in_bus: false,
+            withdrawal: false,
             labels: Default::default(),
             repo_root,
+            to_provider: addressee,
         };
         Ok(PeerDeposit::Overflowed {
             notice: self.deposit_with_provenance(session, &notice_id, &notice_text, notice, now),

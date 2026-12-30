@@ -667,10 +667,6 @@ pub struct MessageLabels {
     /// only. Taken from the stored message, never from a caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
-    /// The kind of the message, for a mailbox copy that outlasts its bus row. Taken from the
-    /// stored message, never from a caller, and missing on a copy that an older build left.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
 }
 
 impl MessageLabels {
@@ -680,7 +676,6 @@ impl MessageLabels {
             && self.from_role.is_none()
             && self.from_callsign.is_none()
             && self.change.is_none()
-            && self.kind.is_none()
     }
 
     /// The labels a stored message carries.
@@ -694,7 +689,6 @@ impl MessageLabels {
                 .change_brief
                 .as_ref()
                 .map(crate::insights::change_brief::ChangeBrief::headline),
-            kind: Some(message.kind.clone()),
         }
     }
 
@@ -707,7 +701,6 @@ impl MessageLabels {
             from_role: peer.role.clone(),
             from_callsign: peer.callsign.clone(),
             change: None,
-            kind: None,
         }
     }
 
@@ -723,7 +716,6 @@ impl MessageLabels {
                 .map(|c| identity_token("from_callsign", &c, MAX_CALLSIGN_LEN))
                 .transpose()?,
             change: None,
-            kind: None,
         })
     }
 }
@@ -1066,7 +1058,6 @@ mod tests {
             from_role: Some(" ".into()),
             from_callsign: Some("amber-otter".into()),
             change: None,
-            kind: None,
         }
         .checked()
         .unwrap();

@@ -95,7 +95,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A cloud session is told which `devmap` it has.** The session hook said that a
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
-  does not know no longer stops the session from starting, unless you pass `--strict`.
+  does not know no longer stops the session from starting, but `devmap` is not
+  installed then. With `--strict` or `DEVMAP_SETUP_STRICT=1` it still ends in an error.
 - **A kickoff no longer gives a worker the claims of its last task.**
   `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
   the name still held, even from another branch. It now keeps what another agent

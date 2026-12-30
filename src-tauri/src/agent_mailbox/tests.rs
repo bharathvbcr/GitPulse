@@ -752,8 +752,10 @@ fn peer_provenance_and_large_preview_pointers_round_trip_without_spoofing_human_
         hop: 2,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: truncated,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/tmp/repo".into(),
+        to_provider: String::new(),
     };
     mailbox
         .deposit_with_provenance(SESSION, "msg-99", &preview, prov.clone(), now)
@@ -863,8 +865,10 @@ fn mark_claimed_by_id_and_hop_filter_preserve_exact_delivery_invariants() {
                 hop: 6,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: String::new(),
+                to_provider: String::new(),
             },
             now,
         )
@@ -903,8 +907,10 @@ fn a_waiter_claims_through_its_filter_so_a_hop_limited_message_stays_pending() {
         hop,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/tmp/repo".into(),
+        to_provider: String::new(),
     };
     // The oldest envelope has lost its sidecar, so the claim drops it (an unreadable origin is
     // not a refusal); the next one is a peer message at its hop limit.
@@ -965,8 +971,10 @@ fn a_lost_provenance_sidecar_never_reads_as_human_confirmed() {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/tmp/repo".into(),
+        to_provider: String::new(),
     };
     mailbox
         .deposit_with_provenance(SESSION, "lost-1", "an agent message", provenance, now)
@@ -997,8 +1005,10 @@ fn peer_provenance(id: &str, hop: u32, max_hops: u32) -> EnvelopeProvenance {
         hop,
         max_hops,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/tmp/repo".into(),
+        to_provider: String::new(),
     }
 }
 
@@ -1310,8 +1320,10 @@ fn peer(msg_id: &str, repo: &str) -> EnvelopeProvenance {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: repo.to_owned(),
+        to_provider: String::new(),
     }
 }
 
@@ -2021,8 +2033,10 @@ fn the_overflow_notice_names_the_paging_arguments_that_lose_nothing() {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/repo".into(),
+        to_provider: String::new(),
     };
     for i in 0..MAX_PEER_PENDING {
         let id = format!("peer-{i}");
@@ -2179,8 +2193,10 @@ fn an_unread_peer_message_that_expires_leaves_one_record_for_its_sender_and_a_hu
         hop: 2,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: "/tmp/repo".into(),
+        to_provider: String::new(),
     };
     mailbox
         .deposit_with_provenance(SESSION, "exp-1", "peer body", provenance.clone(), now)
@@ -2350,6 +2366,7 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
             repo_root: "/repo".into(),
             truncated_in_bus: false,
             labels: Default::default(),
+            to_provider: String::new(),
         };
 
     // 1. TeammatePeerAgent with allow_auto_wake=false is skipped by wake_filter.
@@ -2520,4 +2537,34 @@ fn an_envelope_with_damaged_provenance_is_still_dropped_when_it_is_claimed() {
     for id in ["cut", "other", "empty"] {
         assert_eq!(mailbox.status(SESSION, id), Delivery::Absent, "{id}");
     }
+}
+
+/// An envelope of an earlier build says neither whom it is for nor that it is a withdrawal. The
+/// message left again is still the same one, unless it is for somebody else.
+#[test]
+fn a_message_left_again_for_the_same_agent_is_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = Mailbox::new(dir.path().join("mail"));
+    let leave = |to: &str, withdrawal: bool| {
+        let mut envelope = downgraded_peer_provenance("msg-1");
+        if let EnvelopeProvenance::PeerAgent {
+            to_provider,
+            withdrawal: takes_back,
+            ..
+        } = &mut envelope
+        {
+            *to_provider = to.into();
+            *takes_back = withdrawal;
+        }
+        mailbox
+            .deposit_with_provenance("shared", "msg-1", "body", envelope, SystemTime::now())
+            .map(|deposit| deposit.duplicate)
+    };
+    assert_eq!(leave("", false).ok(), Some(false));
+    assert_eq!(leave("grok", true).ok(), Some(true));
+
+    mailbox.withdraw_pending("shared", "msg-1").unwrap();
+    assert_eq!(leave("grok", false).ok(), Some(false));
+    assert_eq!(leave("", false).ok(), Some(true));
+    assert!(leave("codex", false).is_err());
 }
