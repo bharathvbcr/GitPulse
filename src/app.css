@@ -2453,23 +2453,6 @@ html.macos [data-gp-thumb-x] {
   border-bottom: 11px solid transparent;
 }
 
-.gp-scroll-thumb-track {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  z-index: 10;
-}
-
-.gp-scroll-thumb-track[data-axis="y"] {
-  top: 0;
-  width: 11px;
-}
-
-.gp-scroll-thumb-track[data-axis="x"] {
-  left: 0;
-  height: 11px;
-}
-
 /* Two bars leave the corner between them free. */
 [data-gp-thumb-x] ~ .gp-scroll-thumb-track[data-axis="y"] {
   bottom: 11px;
@@ -2487,8 +2470,7 @@ html.macos [data-gp-thumb-x] {
   background: rgb(var(--c-border)) padding-box;
 }
 
-.gp-scroll-thumb-track:hover .gp-scroll-thumb,
-.gp-scroll-thumb-track[data-dragging] .gp-scroll-thumb {
+.gp-scroll-thumb-track:is(:hover, [data-dragging]) > * {
   background-color: rgb(var(--c-text-muted) / 0.55);
 }
 

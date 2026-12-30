@@ -13,6 +13,7 @@
   import { observeOverflow, type OverflowAxis } from "../dom/overflowHint";
   import { ownScroll, scrollForThumb, thumbFor } from "../dom/ownedScroll";
   import { isMacOS } from "../platform";
+  import { LAYERS } from "../ui/layers";
 
   let {
     target,
@@ -111,7 +112,8 @@
 {#if mac}
   <div
     bind:this={track}
-    class="gp-scroll-thumb-track"
+    class="gp-scroll-thumb-track absolute {axis === "y" ? "inset-y-0 right-0" : "inset-x-0 bottom-0"}"
+    style:z-index={LAYERS.STICKY}
     data-axis={axis}
     data-dragging={dragging ? "" : undefined}
     aria-hidden="true"

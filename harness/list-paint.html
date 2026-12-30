@@ -26,7 +26,7 @@ const list = () => document.querySelector("[data-list] .gp-scroll");
 window.selected = () => JSON.stringify({ top: Math.round(list().scrollTop), left: Math.round(list().scrollLeft), chars: String(getSelection()).length });
 window.go = (share) => { list().scrollTop = share; };
 window.rects = () => { const r = list().getBoundingClientRect(); return JSON.stringify({ list: [r.left, r.top, r.width - 20, r.height] }); };
-window.state = () => JSON.stringify({ top: list().scrollTop, owned: list().hasAttribute("data-gp-wheel-owned-y"), thumb: document.querySelector(".gp-scroll-thumb")?.getBoundingClientRect().height ?? 0, width: list().clientWidth });
+window.state = () => JSON.stringify({ top: list().scrollTop, owned: list().hasAttribute("data-gp-wheel-owned-y"), thumb: document.querySelector(".gp-scroll-thumb")?.getBoundingClientRect().height ?? 0, width: list().clientWidth, view: list().clientHeight, bars: [...document.querySelectorAll(".gp-scroll-thumb-track")].map((bar) => { const b = bar.getBoundingClientRect(); return [bar.dataset.axis, bar.hidden, b.left, b.top, b.width, b.height, getComputedStyle(bar).zIndex]; }) });
 let frames = null;
 window.record = () => { frames = []; let last = 0; requestAnimationFrame(function step(t) { if (last) frames?.push(t - last); last = t; if (frames) requestAnimationFrame(step); }); return 0; };
 window.recorded = () => { const f = [...frames].sort((a, b) => a - b); frames = null; return `frames=${f.length} median=${f[f.length >> 1]} p95=${f[Math.floor(f.length * 0.95)]} over25ms=${f.filter((v) => v > 25).length}`; };
