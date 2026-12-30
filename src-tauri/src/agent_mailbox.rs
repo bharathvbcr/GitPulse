@@ -474,6 +474,11 @@ impl EnvelopeProvenance {
         to.is_empty() || provider == "claude" || *to == provider
     }
 
+    /// [`Self::is_for`] an agent that goes by any of `names`.
+    pub(crate) fn is_for_any(&self, names: &[String]) -> bool {
+        names.iter().any(|name| self.is_for(name))
+    }
+
     /// Whether delivering this envelope may wake or continue a host that is idle: a person's
     /// message always, a peer's only while it is under its hop limit (the message at the limit is
     /// shown to a running turn and is never a reason to start one), and a steward directive

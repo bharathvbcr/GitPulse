@@ -2542,10 +2542,15 @@ fn outlives_its_session(
 /// Whether a peer is over: it said so, or its recorded process is gone. Asked under the bus lock,
 /// where no scan may run, so an ended session is judged by the records alone.
 fn peer_has_ended(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
-    use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
     if peer.turn_state == "exited" {
-        return !outlives_its_session(peers, peer, false, &running_since);
+        let running_since = &crate::workbench::process_birth::running_since;
+        return !outlives_its_session(peers, peer, false, running_since);
     }
+    recorded_process_is_gone(peer)
+}
+
+fn recorded_process_is_gone(peer: &PeerRecord) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
     peer.pid.is_some_and(|pid| match peer.proc_start_ns {
         Some(start_ns) => matches!(
             recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), &running_since),
@@ -5575,6 +5580,60 @@ pub(crate) fn addressed_provider(peer: &PeerRecord) -> String {
     } else {
         String::new()
     }
+}
+
+/// The providers that a message for the agent of `provider` in session `sid` may be addressed to.
+///
+/// One agent can have a record under each of two names: its hooks go by the kind of its terminal,
+/// and it may have registered itself as something else. So every record of the session counts,
+/// except that of another agent which is running: a message shown to one agent too many is better
+/// than one that nobody is shown.
+pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) -> Vec<String> {
+    let mut names = vec![canonical_provider(provider)];
+    if crate::workbench::terminal_command::is_canonical_uuid(sid) {
+        return names;
+    }
+    let of_session: Vec<&PeerRecord> = peers
+        .iter()
+        .filter(|p| {
+            p.provider_session_id
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(sid))
+        })
+        .collect();
+    let own = of_session
+        .iter()
+        .find(|p| providers_match(&p.provider, provider));
+    if let Some(own) = own {
+        let others = of_session.iter().filter(|p| !run_apart(own, p));
+        names.extend(others.map(|p| canonical_provider(&p.provider)));
+        // That name opens every message, and no message is addressed to it.
+        names.retain(|name| name != "claude" || providers_match(provider, "claude"));
+    }
+    names
+}
+
+fn is_one_process(a: &PeerRecord, b: &PeerRecord) -> bool {
+    let identity = |p: &PeerRecord| p.proc_identity.clone().filter(|id| !id.is_empty());
+    let same_birth = match (identity(a), identity(b)) {
+        // A clock step moves the start, and never this.
+        (Some(a_id), Some(b_id)) => a_id == b_id,
+        _ => match (a.proc_start_ns, b.proc_start_ns) {
+            // A start read by the process scan counts in microseconds.
+            (Some(a_start), Some(b_start)) => a_start / 1_000 == b_start / 1_000,
+            _ => true,
+        },
+    };
+    a.pid.is_some() && a.pid == b.pid && same_birth
+}
+
+/// Whether two records are of two processes that both run. One without a pid can be of any.
+pub(crate) fn run_apart(a: &PeerRecord, b: &PeerRecord) -> bool {
+    a.pid.is_some()
+        && b.pid.is_some()
+        && !is_one_process(a, b)
+        && !recorded_process_is_gone(a)
+        && !recorded_process_is_gone(b)
 }
 
 /// Probes whether an Antigravity `<home>/presence/<conversationId>.lock` file is
