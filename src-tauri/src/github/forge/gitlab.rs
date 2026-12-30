@@ -337,11 +337,12 @@ impl ForgeProvider for GitLabProvider {
         // mismatch rather than an older SHA vouching for newer hunks.
         diff.head_oid = match self.fetch_mr_raw(repo, number) {
             Ok(mr) => mr.resolved_head_sha(),
-            Err(err) => {
+            Err(_) => {
+                // Avoid logging `err.message()` (which can contain remote host/path
+                // or transport details) to satisfy cleartext-logging rules.
                 log::warn!(
                     target: "forge",
-                    "GitLab MR !{number}: could not read head SHA after diff: {}",
-                    err.message()
+                    "GitLab MR !{number}: could not read head SHA after diff"
                 );
                 String::new()
             }
