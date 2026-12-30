@@ -108,12 +108,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and the next one gets the name with them when it registers with its own session id,
   also a name the ended worker had before it took another. Until now the name stayed closed
   to it. It stays closed while the worker runs on in another repository, and while the
-  running Claude Code sessions cannot be read, which is answered with
-  `session_unverified`. It can stay closed where neither a hook nor its recorded process
-  shows that it ended. The next one gets the name alone, also from a worker whose session
-  was recorded and its process was not: until now the role, run id, terminal and wake mode
-  came with it. A name recorded without a session is that of a worker still to come, so
-  the first agent that registers under it gets what was recorded for it.
+  running Claude Code sessions cannot be read. It can stay closed where neither a hook nor
+  its recorded process shows that it ended. The next one gets the name alone, also from a
+  worker whose session was recorded and its process was not: until now the role, run id,
+  terminal and wake mode came with it. A name recorded without a session is that of a
+  worker still to come, so the first agent that registers under it gets what was recorded
+  for it.
 - **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
   session, or a resumed one whose record no Waylode hook updated, was refused as an
   impostor of itself: it could not register, read its inbox or send. It can now, and its

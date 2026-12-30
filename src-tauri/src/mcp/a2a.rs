@@ -7868,6 +7868,7 @@ mod unit_tests {
                 let back = by_name("claude:taker").expect("its name from before the `/clear`");
                 assert_eq!(back["peer"]["provider_session_id"], json!(sid(4)), "{back}");
             }
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
             register(&newcomer, "claude:worker", &sid(3), json!({})).expect("it has ended");
         });
     }

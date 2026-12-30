@@ -3306,13 +3306,14 @@ fn lasting_checkout(lanes_dir: &Path, repo_path: &str) -> String {
         .filter(|main| main.is_dir())
         .map_or_else(
             || repo_path.to_string(),
-            |main| main.to_string_lossy().into_owned(),
+            |main| crate::engine::process::plain_path_text(&main.to_string_lossy()),
         )
 }
 
 /// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
 /// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
 ///
+/// `repo_path` is the checkout of the caller: the receiver's, or that of the giver or the person.
 /// `worktree_path` is where the files are to be worked on. With `moves_lane`, the receiver's lane
 /// goes there with the claims it already has. Without, a lane that names a worktree stays there,
 /// and any other lane of a running receiver goes where that one is registered: the path counts only
@@ -3321,6 +3322,7 @@ fn lasting_checkout(lanes_dir: &Path, repo_path: &str) -> String {
 fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
     repo_path: &str,
+    repo_is_receivers: bool,
     from_peer: &str,
     to_peer: &str,
     files_clean: &[String],
@@ -3475,6 +3477,8 @@ fn plan_lanes_claims_transfer_locked(
         let is_same = |own: &String| same_worktree_path(own, given);
         moves_lane && !existing_to_wt.as_ref().is_some_and(is_same)
     });
+    // A lane that names no worktree does not get this one, but the files go there all the same.
+    let named_wt = given_wt.clone().filter(|given| !is_givers(given));
     // Once the lease is over, a lane is kept only while its agent is seen in the worktree it names,
     // and one whose worktree is removed goes with it. So a running receiver's own worktree comes
     // before the giver's, and before none at all.
@@ -3490,11 +3494,15 @@ fn plan_lanes_claims_transfer_locked(
     .or(recorded_wt);
     let to_wt = lane_wt
         .clone()
+        .or(named_wt)
         .or_else(|| {
             to_record
                 .map(|r| r.worktree_path.trim())
                 .filter(is_there)
                 .map(str::to_string)
+        })
+        .or_else(|| {
+            Some(repo_path.trim().to_string()).filter(|own| repo_is_receivers && !is_givers(own))
         })
         .unwrap_or_else(|| lasting_checkout(lanes_dir, repo_path.trim()));
 
@@ -3737,6 +3745,7 @@ pub fn transfer_claims_atomic(
         plan_lanes_claims_transfer_locked(
             &lanes_dir,
             repo_path,
+            false,
             &from_clean,
             &to_clean,
             &files_clean,
@@ -9234,6 +9243,8 @@ pub fn transition_work_handoff(
             Some(plan_lanes_claims_transfer_locked(
                 &lanes_dir,
                 repo_path,
+                // Only its addressee can accept a handoff as an agent, and says where it is itself.
+                origin == MessageOrigin::Agent,
                 &updated.from_peer,
                 &updated.to_peer,
                 &updated.files,
@@ -20052,6 +20063,73 @@ mod tests {
             );
             release_lane(anchor, to).unwrap();
         }
+    }
+
+    /// A receiver without a record accepts from the checkout it works in, so its lane goes there and
+    /// not to the main one, which stands in for a giver's.
+    #[test]
+    fn an_unregistered_receiver_holds_what_it_accepts_where_it_accepts_it() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workers = dir.path().join("worker");
+        let workers_wt = workers.to_str().unwrap();
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "-b", "feat/worker", workers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        crate::test_support::trust_repo(&workers);
+        let (from, to) = ("claude:from", "claude:to");
+        for (n, accepted_in) in [workers_wt, anchor].into_iter().enumerate() {
+            let files = [format!("src/{n}.rs")];
+            register_or_update_lane(anchor, from, "main", Some(anchor), &[], &files, &[]).unwrap();
+            let id = format!("hoff-{n}");
+            let offer = WorkHandoffOffer {
+                handoff_id: Some(id.clone()),
+                title: "title".into(),
+                summary: "summary".into(),
+                from_peer: from.into(),
+                to_peer: to.into(),
+                files: files.to_vec(),
+                acceptance: vec!["done".into()],
+                transfer_claims: true,
+                ..Default::default()
+            };
+            let agent = MessageOrigin::Agent;
+            create_work_handoff(anchor, agent, offer).unwrap();
+            let accepted = HandoffStatus::Accepted;
+            transition_work_handoff(accepted_in, agent, to, &id, accepted, None, None).unwrap();
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == to).unwrap();
+            let worktree = lane.worktree_path.as_deref().unwrap();
+            assert!(same_worktree_path(worktree, accepted_in), "{worktree}");
+            let branch = if n == 0 { "feat/worker" } else { "main" };
+            assert_eq!(lane.branch, branch);
+            release_lane(anchor, to).unwrap();
+        }
+    }
+
+    /// A lane that names no worktree keeps naming none, but the answer says where the files went, and
+    /// that they have uncommitted changes where they were.
+    #[test]
+    fn a_transfer_answers_with_the_worktree_it_was_given() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/given.rs"), "").unwrap();
+        let workers = tempfile::tempdir().unwrap();
+        let workers_wt = workers.path().to_str().unwrap();
+        let (from, to, given) = ("claude:from", "claude:to", ["src/given.rs".to_string()]);
+        let own = ["src/own.rs".to_string()];
+        register_or_update_lane(anchor, to, "main", None, &[], &own, &[]).unwrap();
+        register_or_update_lane(anchor, from, "main", Some(anchor), &[], &given, &[]).unwrap();
+        let moved =
+            transfer_claims_atomic(anchor, from, to, &given, &[], Some(workers_wt), false).unwrap();
+        assert_eq!(moved.to_lane.worktree_path, None);
+        assert_eq!(moved.to_worktree.as_deref(), Some(workers_wt));
+        assert!(!moved.dirty_files_warning.is_empty());
     }
 
     /// The lane of a receiver that is not registered need not name a worktree, and the giver does not
