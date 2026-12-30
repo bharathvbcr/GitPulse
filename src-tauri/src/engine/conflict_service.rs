@@ -671,6 +671,10 @@ impl AutoResolve {
         }
     }
 
+    pub(crate) fn is_on(&self) -> bool {
+        self.on
+    }
+
     /// The tree of `theirs` merged into `ours`, after git found conflicts there.
     /// `None` when it is off, and `Err` with the reason when it stays a conflict.
     pub(crate) fn settle(

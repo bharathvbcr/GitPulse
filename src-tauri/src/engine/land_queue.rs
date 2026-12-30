@@ -13300,7 +13300,8 @@ mod tests {
         let ts_text = String::from_utf8(ts_file.bytes.clone()).unwrap();
         assert_eq!(
             ts_text,
-            "import { alphaFn } from './alpha';\nimport { baseFn } from './base';\nimport { oursFn } from './ours';\n\nexport const ok = true;\n"
+            "import { baseFn } from './base';\nimport { oursFn } from './ours';\nimport { alphaFn } from './alpha';\n\nexport const ok = true;\n",
+            "each side's imports stay in the order it wrote them"
         );
 
         let lock_file = pkg
