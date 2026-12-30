@@ -476,6 +476,33 @@ pub(crate) fn auto_resolved_note(files: &[AutoResolvedFile]) -> Option<String> {
     ))
 }
 
+/// The trailer a merge commit names each file with that a rule settled. It is written
+/// before the target moves, so the names last whoever merged and whatever stops after.
+pub(crate) const SETTLED_TRAILER: &str = "Waylode-Settled-By-Rule";
+
+/// `message` with one [`SETTLED_TRAILER`] for each of `files`.
+pub(crate) fn name_settled(
+    message: &str,
+    files: &[AutoResolvedFile],
+) -> Result<String, CommandError> {
+    let lines = files
+        .iter()
+        .map(|file| {
+            let path = land_proposals::sanitize_proposal_trailer_value(&file.path)?;
+            Ok(format!("{SETTLED_TRAILER}: {path} ({})", file.tier.label()))
+        })
+        .collect::<Result<Vec<_>, CommandError>>()?;
+    Ok(crate::engine::git_writer::append_trailers(message, &lines))
+}
+
+/// Why a merge that rules settled was not made: `why` is what its check said.
+pub(crate) fn settled_but_failed(files: &[AutoResolvedFile], why: &str) -> String {
+    format!(
+        "{} Such a merge has to pass the repository's checks first, and it did not. {why}",
+        auto_resolved_note(files).unwrap_or_default()
+    )
+}
+
 struct SettledFile {
     tier: ResolutionTier,
     mode: String,

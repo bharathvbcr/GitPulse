@@ -1763,7 +1763,7 @@
           <div class="basis-full" data-testid="worktrees-auto-resolve">
             <Toggle
               label="Settle simple conflicts by rule"
-              description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards."
+              description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards, and runs the repository's checks before such a merge, not before a restack."
               checked={autoResolveSetting === true}
               disabled={autoResolveSetting === null || restackSettingBusy}
               onchange={(next) => void saveAutoResolveSetting(next)}

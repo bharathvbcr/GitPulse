@@ -4604,7 +4604,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge",
             "Merge worktree",
-            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it",
+            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it. When the person turned on settling conflicts by rule and a rule settled one, the repository's CI steps run on the result first: a failure, or a repository with none, merges nothing. That can outlast this call, and a server that keeps running still finishes the merge, so read the target branch before you try again",
             WorktreeMergeArgs::properties(),
             &WorktreeMergeArgs::required(),
             json!({
@@ -4619,7 +4619,7 @@ fn build_tools() -> Vec<Value> {
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
                     "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
                     "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
-                    "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files that were settled by rule, each with its path and tier; empty when there are none. Only happens when the person turned that on. Read each of them" },
+                    "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files that were settled by rule, each with its path and tier; empty when there are none. Only happens when the person turned that on, and only after the repository's checks passed. The merge commit names them too. Read each of them" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]

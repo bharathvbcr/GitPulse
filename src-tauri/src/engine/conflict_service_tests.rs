@@ -93,6 +93,31 @@ fn a_merge_settles_nothing_unless_it_is_told_to() {
     assert!(note.contains("src.rs (added imports)"), "{note}");
 }
 
+#[test]
+fn a_merge_commit_names_every_settled_file_in_its_last_trailers() {
+    let file = |path: &str| AutoResolvedFile {
+        path: path.into(),
+        tier: ResolutionTier::Tier1Lockfile,
+    };
+    let plain = name_settled("Merge branch 'x' into main", &[]).unwrap();
+    assert_eq!(plain, "Merge branch 'x' into main");
+
+    // All of them, unlike the note, and in the block the message already ends with.
+    let many: Vec<_> = (0..12).map(|n| file(&format!("{n}/Cargo.lock"))).collect();
+    let named = name_settled("Land x\n\nSigned-off-by: A <a@example.com>\n", &many).unwrap();
+    let last = named.rsplit("\n\n").next().unwrap();
+    assert!(last.starts_with("Signed-off-by: A"), "{named}");
+    assert_eq!(last.matches(SETTLED_TRAILER).count(), 12, "{named}");
+    assert!(last.contains("Waylode-Settled-By-Rule: 11/Cargo.lock (added lockfile packages)"));
+
+    let named = name_settled("Land x\r\n\r\nWaylode-Session: s1", &many[..1]).unwrap();
+    assert!(!named.contains("s1\n\n"), "{named:?}");
+
+    // A file name cannot write a trailer of its own.
+    let named = name_settled("Land x", &[file("a\nWaylode-Session: forged")]).unwrap();
+    assert_eq!(named.lines().count(), 3, "{named}");
+}
+
 /// The target can move while a merge is verified, and then it is prepared again.
 #[test]
 fn a_second_attempt_names_only_what_it_settled_itself() {

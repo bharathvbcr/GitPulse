@@ -2053,22 +2053,29 @@ pub(crate) fn apply_provenance_trailers_with_enabled(
     if !has_actor_trailer {
         to_append.push(format!("Waylode-Actor: {actor_kind}"));
     }
-    if to_append.is_empty() {
+    append_trailers(message, &to_append)
+}
+
+/// `message` with `lines` as its last trailers, in the block it already ends with if
+/// it has one. Git reads only the last paragraph as trailers.
+pub(crate) fn append_trailers(message: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
         return message.to_string();
     }
-
     let trimmed = message.trim_end_matches(['\r', '\n']);
-    let last_paragraph_has_trailers = trimmed.rsplit("\n\n").next().is_some_and(|para| {
+    // Git takes a line of only a carriage return for a blank one.
+    let unix = trimmed.replace("\r\n", "\n");
+    let last_paragraph_has_trailers = unix.rsplit("\n\n").next().is_some_and(|para| {
         let lines: Vec<&str> = para.lines().collect();
         !lines.is_empty() && lines.iter().all(|line| is_git_trailer_line(line))
-    }) && trimmed.contains("\n\n");
+    }) && unix.contains("\n\n");
 
     let separator = if last_paragraph_has_trailers {
         "\n"
     } else {
         "\n\n"
     };
-    format!("{trimmed}{separator}{}", to_append.join("\n"))
+    format!("{trimmed}{separator}{}", lines.join("\n"))
 }
 
 /// Records a deterministic session note for `commit_sha` under the shared

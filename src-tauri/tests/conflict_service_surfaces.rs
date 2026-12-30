@@ -764,6 +764,12 @@ fn a_merge_settles_imports_only_after_the_person_turned_it_on_and_never_an_overl
     assert!(merged_src.contains("use std::fs;"), "{merged_src}");
     assert!(merged_src.contains("use std::io;"), "{merged_src}");
     assert!(!merged_src.contains("<<<<<<<"), "{merged_src}");
+    // and so does the commit, for a person who never sees this answer
+    let message = run_git(repo, &["log", "-1", "--format=%B", "main"]);
+    assert!(
+        message.contains("Waylode-Settled-By-Rule: src.rs (added imports)"),
+        "{message}"
+    );
 
     // 3. An overlap stays a conflict
     let (overlap_err, overlap_resp) = call_mcp_tool(

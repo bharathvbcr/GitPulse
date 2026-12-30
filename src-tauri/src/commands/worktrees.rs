@@ -597,7 +597,16 @@ pub(crate) fn merge_teardown_guarded(
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
     let mut policy = None;
+    let lane = std::fs::canonicalize(worktree_path).ok();
     let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        // Asked again right before the lane goes: a check of the merge can run for
+        // many minutes, and somebody may have started to work there meanwhile.
+        if args.starts_with(&["worktree", "remove"])
+            && lane.is_some()
+            && args.last().and_then(|at| std::fs::canonicalize(at).ok()) == lane
+        {
+            workbench.refuse_if_in_use(worktree_path)?;
+        }
         let verdict = judge(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
@@ -2914,8 +2923,8 @@ mod tests {
             res.expect("batch").outcomes.remove(0)
         };
         let out = land(true);
-        let mut child = program.take().expect("it was started");
         assert!(out.ok, "{out:?}");
+        let mut child = program.take().expect("it was started");
         assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
         let why = out.removal_error.as_deref().unwrap_or("");
         assert!(why.contains("still using this worktree"), "{out:?}");
@@ -2926,6 +2935,56 @@ mod tests {
         child.wait().unwrap();
         let out = land(false);
         assert!(out.worktree_removed && out.branch_deleted, "{out:?}");
+    }
+
+    /// The same for a merge of one worktree, whose check can run for minutes.
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_worktree_that_is_in_use_by_now_is_kept() {
+        use crate::procguard::LockedSpawn as _;
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("lane");
+        let path = at.to_str().unwrap();
+        git_in(repo, &["worktree", "add", "-q", "-b", "lane", path]);
+        git_in(&at, &["commit", "-q", "--allow-empty", "-m", "work"]);
+
+        // Starts to work there while the merge is made, until its input closes.
+        let program = std::cell::RefCell::new(None);
+        let merged = merge_teardown_guarded(
+            &crate::workbench::WorkbenchState::default(),
+            repo.to_str().unwrap(),
+            path,
+            Some("scratch/target"),
+            false,
+            None,
+            false,
+            None,
+            &|r, argv| {
+                program.borrow_mut().get_or_insert_with(|| {
+                    std::process::Command::new("cat")
+                        .current_dir(&at)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .spawn_locked()
+                        .unwrap()
+                });
+                guard_argv(r, argv)
+            },
+        );
+        let out = merged.unwrap().output;
+        let mut child = program.take().expect("it was started");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(out.merged, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        assert!(at.is_dir());
     }
 
     #[test]

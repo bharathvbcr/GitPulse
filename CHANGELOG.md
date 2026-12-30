@@ -17,7 +17,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   one branch. It is off until you turn it on and confirm, no agent tool or repository
   can turn it on, and an organization's policy can forbid it. It covers imports, manifest keys and
   lockfile packages that both sides added, and edits to separate functions. If any file is
-  left over, nothing is merged. Every file it settles is named in the result.
+  left over, nothing is merged. Every file it settles is named in the result and in the
+  merge commit. Such a merge has to pass the repository's checks first; a restack does
+  not run them.
 - **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
   the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
   file you have edited since the merge is left alone. Where Manvi is installed both only
@@ -33,8 +35,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Changed
 
 - **Landing a batch or the winner of a race names the files it settled by rule**, in the
-  app, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used to settle
-  them without saying so.
+  app, in `waylode_worktree_merge_batch`, in `waylode-worktree` and in the merge commit.
+  It used to settle them without saying so.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
