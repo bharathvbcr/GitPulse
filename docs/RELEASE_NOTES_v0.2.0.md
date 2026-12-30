@@ -137,10 +137,10 @@ Manvi refuses these actions, also when you click them. Waylode shows the refusal
 
 **Code index**
 
-- In very large projects (over 5,000 files, 64 MB or 2,000 API calls), `devmap breaking-check` now searches the changed files first and answers `degraded` if one of them was left out. Unchanged clients past these limits are still not searched. Files over 1 MB are not in the index and are left out without a message.
+- In very large projects (over 5,000 files, 64 MB or 2,000 API calls), `devmap breaking-check` now searches the changed files first. If one of them was left out and nothing breaking was found, it answers `degraded`. Unchanged clients past these limits are still not searched. Files over 1 MB are not in the index and are left out without a message.
 - `devmap breaking-check` compares API responses only when the client file changed. If you change only the server side, it does not check whether a client still reads a field you removed.
-- DevMap can, rarely, give a wrong link for a Python function under a called decorator such as `@many()` when the file is read from its cache. Earlier versions have the same fault. A fix is planned for after beta 2.
-- An index of Go's own source code misses many links between its packages. If the index is rooted at Go's src folder, it has about 8 % fewer links than before this release. DevCouncil and Waylode are not affected. There is no workaround; a fix is planned for after beta 2.
+- DevMap can, rarely, link a call to the wrong Python function. This needs a function with a written return type under a called decorator such as `@many()`, a call on what that function returns, and a file that DevMap reads from its cache. A fix is planned for after beta 2.
+- An index of Go's own source code misses many links between its packages. Rooted at Go's src folder, it had about 8 % fewer links in our test than with a slightly older DevMap. Ordinary Go projects are not affected. There is no workaround; a fix is planned for after beta 2.
 
 **Terminals**
 
