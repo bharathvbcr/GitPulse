@@ -857,6 +857,8 @@
   let tablist = $state<HTMLElement | null>(null);
   /** The conversation is read when its tab is first opened, and then kept. */
   let conversationOpened = $state(false);
+  /** The files tab stays mounted after first open so AI and Manvi reviews survive tab switches. */
+  let filesOpened = $state(false);
   /** Comments GitHub hides that the reader opened, by id. */
   const shownHidden = new SvelteSet<string>();
 
@@ -1482,6 +1484,10 @@
 
   function selectTab(tab: PullRequestTab) {
     activeTab = tab;
+    if (tab === "files") {
+      filesOpened = true;
+      return;
+    }
     if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
@@ -1505,6 +1511,7 @@
     commitsGuard?.cancel();
     rangeGuard?.cancel();
     conversationOpened = false;
+    filesOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
     includeInlineComments = true;
@@ -2184,7 +2191,7 @@
       {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "files")} aria-labelledby="{tabGroup}-tab-files" hidden={activeTab !== "files"}>
-    {#if activeTab === "files"}
+    {#if filesOpened}
       <!-- Outside the diff: threads are shown nowhere else, and are read on their own. -->
       {#if threadsError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
