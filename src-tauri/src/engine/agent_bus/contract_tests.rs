@@ -1855,6 +1855,7 @@ fn a_thread_stays_open_while_another_askers_ask_waits() {
     assert_eq!(thread_status(&bus, "t"), "open");
     let open = list_inbox_threads(bus.repo(), None, Some("open")).unwrap();
     assert_eq!(open.len(), 1);
+    assert_eq!(open[0].open_asks, [waits.seq]);
     let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
     let pinned = pinned_message_seqs(&rows, u64::MAX, &HashSet::new());
     assert!(pinned.contains(&waits.seq) && !pinned.contains(&gone.seq));

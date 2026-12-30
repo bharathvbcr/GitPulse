@@ -1200,6 +1200,9 @@ pub struct AgentInboxThread {
     pub from_agent: String,
     pub to_agent: Option<String>,
     pub updated_at_ms: u64,
+    /// The seqs of the asks that still wait on it.
+    #[serde(default)]
+    pub open_asks: Vec<u64>,
 }
 
 /// Pre-edit file or symbol claim collision between two parallel agent lanes.
@@ -9779,7 +9782,8 @@ pub fn list_inbox_threads_reporting(
             }
 
             // It ended one asker's ask, and another's may still wait.
-            if ended && !asks::open_asks(msgs.iter()).is_empty() {
+            let open_asks: Vec<u64> = asks::open_asks(msgs.iter()).iter().map(|m| m.seq).collect();
+            if ended && !open_asks.is_empty() {
                 status = "open".to_string();
             }
 
@@ -9843,6 +9847,7 @@ pub fn list_inbox_threads_reporting(
                 from_agent,
                 to_agent,
                 updated_at_ms: latest.created_at_ms,
+                open_asks,
             });
         }
 

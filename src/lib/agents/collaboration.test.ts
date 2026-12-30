@@ -1004,4 +1004,9 @@ describe("undeliveredNote", () => {
     const note = "The thread has no open ask";
     expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "woken_immediately", note }))).toBe(note);
   });
+
+  it("says that the recipient's session is over", () => {
+    const note = "The session of claude:a is over: it reads this once that session is resumed.";
+    expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "requires_resume", note }))).toBe(note);
+  });
 });

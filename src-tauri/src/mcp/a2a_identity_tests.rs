@@ -1328,6 +1328,44 @@ fn a_reply_from_the_app_names_every_agent_it_did_not_reach() {
     assert_eq!(worker.pending(), 2);
 }
 
+/// The mailbox of a session that is over takes the message, and nobody reads it until the session is
+/// resumed. The app says so of each such agent, whether it is the first recipient or a later one.
+#[test]
+fn a_reply_from_the_app_says_which_agents_session_is_over() {
+    let (_dir, repo) = trusted_git_repo();
+    let worker = Agent::join(&repo, "1d000014-0000-4000-8000-000000000001", json!({}));
+    let gone = Agent::join(&repo, "1d000014-0000-4000-8000-000000000002", json!({}));
+    let gone_id = gone.peer_id.clone();
+    drop(gone);
+    let reply = |thread: &str, to: &str| {
+        tauri::async_runtime::block_on(crate::commands::cmd_worktree_send_message(
+            repo.clone(),
+            "developer".into(),
+            Some(to.into()),
+            Some(thread.into()),
+            Some("reply".into()),
+            "Yes.".into(),
+            None,
+            None,
+        ))
+        .expect("reply")
+    };
+    let over = format!("The session of {gone_id} is over");
+    let alone = reply("t-over", &gone_id);
+    assert_eq!(alone.delivery_outcome.as_deref(), Some("requires_resume"));
+    assert!(alone.note.is_some_and(|note| note.contains(&over)));
+
+    ask(&repo, &worker, None, "t-both", "May I?");
+    let both = reply("t-both", &gone_id);
+    assert_eq!(
+        both.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    let note = both.note.unwrap_or_default();
+    assert!(note.contains(&over), "{note}");
+    assert!(!note.contains(&worker.peer_id), "{note}");
+}
+
 /// MCP-2: the server reads what the sender changed; the message, the hook text and the status all
 /// say so, and reading it does not make an inbox answer incomplete.
 #[test]

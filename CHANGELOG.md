@@ -71,7 +71,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them, your own included, and tells the agent you had asked. The inbox and a task's page
   name each agent that a reply or a note did not reach. A copy of an ask on a paired phone
   stays until the last ask of an agent on its thread ends, and your own asks are no longer
-  copied there.
+  copied there. The app also says whose session is over, since that agent reads a reply only
+  once the session is resumed. The answer form is shown only for an ask that still waits, so
+  a second click no longer answers an ended one or, instead, what an agent asked another.
 - **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
   id of the agent that wrote it, not the role it gave. One that an agent made under its
   role before this update cannot be told from another agent's with that name, so the agent
