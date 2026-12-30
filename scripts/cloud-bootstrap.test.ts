@@ -1077,18 +1077,47 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, and retires redundant gnu archive uploads", () => {
-    const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
-    expect(wf).toContain("file: Containerfile.headless");
-    expect(wf).toContain("platforms: linux/amd64,linux/arm64");
-    expect(wf).toContain("ghcr.io/bharathvbcr/waylode-headless");
-    expect(wf).toContain("packages: write");
-    expect(wf).toContain("startsWith(github.ref, 'refs/tags/v')");
-    expect(wf).toContain(
-      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+  it("headless-release.yml publishes and attests multi-arch images on v* tags only, while headless-pr.yml validates Containerfile.headless read-only on PRs", () => {
+    const releaseWf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
+    expect(releaseWf).not.toMatch(/^\s*pull_request:/m);
+    expect(releaseWf).toContain("group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}");
+    expect(releaseWf).toContain("cancel-in-progress: false");
+    expect(releaseWf).toContain("github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)");
+    expect(releaseWf).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(releaseWf).toContain("file: Containerfile.headless");
+    expect(releaseWf).toContain("platforms: linux/amd64,linux/arm64");
+    expect(releaseWf).toContain("ghcr.io/bharathvbcr/waylode-headless");
+    expect(releaseWf).toContain("packages: write");
+    expect(releaseWf).toContain("id-token: write");
+    expect(releaseWf).toContain("attestations: write");
+    expect(releaseWf).toContain("id: build");
+    expect(releaseWf).toContain("push: true");
+    expect(releaseWf).not.toContain("cache-from:");
+    expect(releaseWf).not.toContain("cache-to:");
+    expect(releaseWf).toContain("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8");
+    expect(releaseWf).toContain("subject-name: ghcr.io/bharathvbcr/waylode-headless");
+    expect(releaseWf).toContain("subject-digest: ${{ steps.build.outputs.digest }}");
+    expect(releaseWf).toContain(
+      "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
-    expect(wf).not.toContain("{{is_default_branch}}");
-    expect(wf).not.toContain("waylode-headless-*.tar.gz");
+    expect(releaseWf).not.toContain("{{is_default_branch}}");
+    expect(releaseWf).not.toContain("waylode-headless-*.tar.gz");
+
+    const prWf = readFileSync(path.join(root, ".github/workflows/headless-pr.yml"), "utf8");
+    expect(prWf).toMatch(/^\s*pull_request:/m);
+    expect(prWf).toContain("'Containerfile.headless'");
+    expect(prWf).toContain("'sidecar-pins.json'");
+    expect(prWf).toContain("'scripts/cloud/**'");
+    expect(prWf).toContain("'.github/workflows/headless-pr.yml'");
+    expect(prWf).toContain("'.github/workflows/headless-release.yml'");
+    expect(prWf).toContain("cancel-in-progress: true");
+    expect(prWf).toContain("contents: read");
+    expect(prWf).not.toMatch(/:\s*write\b/);
+    expect(prWf).toContain("file: Containerfile.headless");
+    expect(prWf).toContain("platforms: linux/amd64,linux/arm64");
+    expect(prWf).toContain("push: false");
+    expect(prWf).toContain("cache-from: type=gha");
+    expect(prWf).toContain("cache-to: type=gha,mode=max");
   });
 });
 

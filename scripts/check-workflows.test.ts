@@ -1472,17 +1472,34 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(workflowsMissingPermissions(dir)).toEqual([]);
   });
 
-  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml :latest tag rules, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml, headless-pr.yml, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const headlessWf = readFileSync(path.join(dir, "headless-release.yml"), "utf8");
+    expect(headlessWf).not.toMatch(/^\s*pull_request:/m);
+    expect(headlessWf).toContain("group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}");
+    expect(headlessWf).toContain("cancel-in-progress: false");
+    expect(headlessWf).toContain("github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)");
     expect(headlessWf).toContain("images: ghcr.io/bharathvbcr/waylode-headless");
     expect(headlessWf).toContain("type=semver,pattern={{version}}");
     expect(headlessWf).toContain("type=semver,pattern={{major}}.{{minor}}");
     expect(headlessWf).toContain(
-      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+      "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
+    expect(headlessWf).toContain("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8");
+    expect(headlessWf).toContain("subject-name: ghcr.io/bharathvbcr/waylode-headless");
+    expect(headlessWf).toContain("subject-digest: ${{ steps.build.outputs.digest }}");
     expect(headlessWf).not.toContain("{{is_default_branch}}");
     expect(headlessWf).not.toContain("waylode-headless-*.tar.gz");
+
+    const headlessPrWf = readFileSync(path.join(dir, "headless-pr.yml"), "utf8");
+    expect(headlessPrWf).toMatch(/^\s*pull_request:/m);
+    expect(headlessPrWf).toContain("cancel-in-progress: true");
+    expect(headlessPrWf).toContain("contents: read");
+    expect(headlessPrWf).not.toMatch(/:\s*write\b/);
+    expect(headlessPrWf).toContain("push: false");
+    expect(headlessPrWf).toContain("cache-from: type=gha");
+    expect(headlessPrWf).toContain("cache-to: type=gha,mode=max");
+
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
 

@@ -482,6 +482,7 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   const cloudRs = readText("src-tauri/src/runner/cloud.rs");
   const provisionRs = readText("src-tauri/src/runner/provision.rs");
   const headlessWf = readText(".github/workflows/headless-release.yml");
+  const headlessPrWf = readText(".github/workflows/headless-pr.yml");
   const releaseWf = readText(".github/workflows/release.yml");
   const bootstrapSh = readText("scripts/cloud/bootstrap.sh");
   const cloudInitYaml = readText("scripts/cloud/cloud-init.yaml");
@@ -503,10 +504,16 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     if (!headlessWf.includes(`images: ${imageRepo}`)) {
       violations.push(`.github/workflows/headless-release.yml images does not match DEFAULT_OCI_IMAGE repo (${imageRepo})`);
     }
+    if (!headlessWf.includes(`subject-name: ${imageRepo}`)) {
+      violations.push(`.github/workflows/headless-release.yml must attest build provenance for ${imageRepo}`);
+    }
   }
 
-  // headless-release.yml: publish :latest on stable refs/tags/v* pushes (excluding prereleases with `-`),
-  // never gated on is_default_branch, and without redundant gnu archive uploads.
+  // headless-release.yml: tag-only release workflow publishing :latest on stable refs/tags/v*
+  // (excluding prereleases with `-`), attesting build provenance, and without redundant gnu archive uploads.
+  if (/^\s*pull_request:/m.test(headlessWf)) {
+    violations.push(".github/workflows/headless-release.yml must not trigger on pull_request");
+  }
   if (headlessWf.includes("{{is_default_branch}}")) {
     violations.push(".github/workflows/headless-release.yml must not gate :latest on {{is_default_branch}}");
   }
@@ -514,10 +521,30 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     violations.push(".github/workflows/headless-release.yml must publish semver {{version}} and {{major}}.{{minor}} tags");
   }
   if (!/type=raw,value=latest,enable=\$\{\{[^\n]*refs\/tags\/v[^\n]*!contains\(github\.ref_name,\s*'-'\)/.test(headlessWf)) {
-    violations.push(".github/workflows/headless-release.yml must enable :latest on stable refs/tags/v* pushes excluding prereleases");
+    violations.push(".github/workflows/headless-release.yml must enable :latest on stable refs/tags/v* tags excluding prereleases");
+  }
+  if (
+    !headlessWf.includes("uses: actions/attest-build-provenance@") ||
+    !headlessWf.includes("subject-digest: ${{ steps.build.outputs.digest }}")
+  ) {
+    violations.push(".github/workflows/headless-release.yml must attest the pushed image digest with actions/attest-build-provenance");
   }
   if (headlessWf.includes("waylode-headless-*.tar.gz") || headlessWf.includes("package-headless-linux.sh")) {
     violations.push(".github/workflows/headless-release.yml must not upload redundant gnu archives");
+  }
+
+  // headless-pr.yml: read-only pull_request validation of Containerfile.headless.
+  if (!/^\s*pull_request:/m.test(headlessPrWf)) {
+    violations.push(".github/workflows/headless-pr.yml must trigger on pull_request");
+  }
+  if (!headlessPrWf.includes("file: Containerfile.headless") || !headlessPrWf.includes("platforms: linux/amd64,linux/arm64")) {
+    violations.push(".github/workflows/headless-pr.yml must validate multi-arch Containerfile.headless builds");
+  }
+  if (!headlessPrWf.includes("push: false")) {
+    violations.push(".github/workflows/headless-pr.yml must set push: false");
+  }
+  if (/:\s*write\b/.test(headlessPrWf)) {
+    violations.push(".github/workflows/headless-pr.yml must not grant any write permissions");
   }
 
   // release.yml: authoritative publisher of static Linux musl waylode-suite archives and SHA256SUMS.
