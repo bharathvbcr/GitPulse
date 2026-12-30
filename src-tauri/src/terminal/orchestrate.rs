@@ -341,6 +341,9 @@ struct AgentHere {
     /// When a key that can interrupt an agent was last pressed in that turn. No hook of Claude Code
     /// or Codex reports an interruption, and the key can also have closed a menu.
     interrupted: Option<Instant>,
+    /// The person sent a line after that key, and it reported nothing since. With a prompt of
+    /// another agent they have left it for a new conversation, as far as can be told.
+    sent_after: bool,
     /// What another agent reported, or the shell, says that this one may be gone or interrupted.
     /// The reports alone then no longer count it as at work ([`agent_reports_work`]).
     in_doubt: bool,
@@ -412,6 +415,7 @@ impl AgentsHere {
                 in_command: false,
                 in_background: None,
                 interrupted: None,
+                sent_after: false,
                 in_doubt: false,
                 heard: 0,
                 prompted: None,
@@ -462,17 +466,28 @@ impl AgentsHere {
     /// The person pressed Escape with no dialog open. It was for the agent that has their line, if
     /// that is in a turn. A new conversation does not have the line in its first turn, so with no
     /// such agent it can have been for any that is in one, and for one that has the line and whose
-    /// turn is only in doubt.
+    /// turn is only in doubt, unless they sent a line since they interrupted it.
     fn escape_pressed(&mut self) {
         let has_line = self.list.iter().any(|agent| agent.line && agent.in_turn());
         for agent in &self.list {
             let meant = if agent.line {
-                agent.turn.is_some()
+                agent.in_turn() || (agent.turn.is_some() && !agent.sent_after)
             } else {
                 !has_line && agent.in_turn()
             };
             if meant && !self.prompt_put_back.contains(&agent.session) {
                 self.prompt_put_back.push(agent.session.clone());
+            }
+        }
+    }
+
+    /// The person typed on the line, or sent it or cleared it (`done`): no interrupted prompt is on
+    /// it that they do not know of.
+    fn line_typed_on(&mut self, done: bool) {
+        self.prompt_put_back.clear();
+        if done {
+            for agent in self.list.iter_mut().filter(|a| a.turn.is_some()) {
+                agent.sent_after |= agent.interrupted.is_some();
             }
         }
     }
@@ -515,6 +530,7 @@ impl AgentsHere {
                 agent.turn = Some(now);
                 agent.in_command = running && agent.in_background != Some(true);
                 agent.interrupted = None;
+                agent.sent_after = false;
                 agent.in_doubt = false;
                 agent.heard = number;
                 agent.line |= takes_line;
@@ -532,6 +548,7 @@ impl AgentsHere {
                 // running stays in doubt: should it be killed later, nothing would say so.
                 if !stopped {
                     agent.interrupted = None;
+                    agent.sent_after = false;
                     agent.in_doubt &= !agent.line;
                     agent.heard = number;
                     self.nothing_put_back_by(session);
@@ -543,6 +560,7 @@ impl AgentsHere {
                 };
                 let (turn, line) = (agent.turn.take(), agent.line);
                 agent.interrupted = None;
+                agent.sent_after = false;
                 agent.in_doubt = false;
                 // That an agent waits for the person is also said after an interruption.
                 if event != "idle_prompt" {
@@ -2237,7 +2255,7 @@ impl OrchestrationRegistry {
                             rec.agents.escape_pressed();
                         } else if let Some(dirty) = line_after(bytes, rec.launcher == "shell") {
                             rec.human_dirty_prompt = dirty;
-                            rec.agents.prompt_put_back.clear();
+                            rec.agents.line_typed_on(!dirty);
                         }
                     }
                     InputOrigin::Orchestrator | InputOrigin::PeerWake => {
@@ -12941,6 +12959,46 @@ pub(crate) mod tests {
             note(&mut agents, "tool_finished", "own");
             assert!(!held(&agents), "{other_is_done}");
         }
+    }
+
+    /// A conversation that the person interrupted and left for a new one reports nothing more. The
+    /// Escapes that follow are not for it, or the tab would take no message until somebody types.
+    #[test]
+    fn the_hold_after_escape_is_not_for_a_conversation_that_was_left() {
+        let start = Instant::now();
+        let later = start + INTERRUPTED_CALL_GRACE;
+        let note = |agents: &mut AgentsHere, event: &str, session: &str| {
+            agents.note(event, session, false, false, later);
+        };
+        let escape = |agents: &mut AgentsHere| {
+            agents.key_pressed(start);
+            agents.escape_pressed();
+        };
+        let held = |agents: &AgentsHere| !agents.prompt_put_back.is_empty();
+
+        let mut agents = AgentsHere::default();
+        note(&mut agents, "prompt_submitted", "left");
+        escape(&mut agents);
+        assert!(held(&agents));
+        agents.line_typed_on(false);
+        agents.line_typed_on(true);
+        assert!(!held(&agents));
+        for turn in ["first", "second"] {
+            note(&mut agents, "prompt_submitted", "next");
+            escape(&mut agents);
+            assert!(held(&agents), "{turn}");
+            note(&mut agents, "turn_finished", "next");
+            assert!(!held(&agents), "{turn}");
+            // It waits for the person: this Escape can only have closed a menu.
+            escape(&mut agents);
+            assert!(!held(&agents), "{turn}");
+        }
+
+        // One that went on after all is again one that an Escape can be for.
+        note(&mut agents, "tool_finished", "left");
+        note(&mut agents, "prompt_submitted", "left");
+        escape(&mut agents);
+        assert!(held(&agents));
     }
 
     /// An agent waits in the background while a command of the shell runs any number of others.
