@@ -9,7 +9,11 @@
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { offerBranchUndo } from "../repos/branchUndo";
-  import { offerForceMoveUndo } from "../branches/commitActions";
+  import {
+    exportArchiveAction,
+    offerForceMoveUndo,
+    suggestedArchiveName,
+  } from "../branches/commitActions";
   import { confirmForcePush, planForcePush } from "../branches/forcePush";
   import {
     canDeleteRemoteBranch,
@@ -83,6 +87,7 @@
   import Checkbox from "./Checkbox.svelte";
   import ChurnBar from "./ChurnBar.svelte";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Archive from "@lucide/svelte/icons/archive";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Cloud from "@lucide/svelte/icons/cloud";
@@ -1986,6 +1991,18 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(b.name)}>
         <Copy size={12} /> Copy name
       </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const name = b.name;
+          const repoPath = $currentRepoPath;
+          closeMenu();
+          void exportArchiveAction(name, suggestedArchiveName(repoPath, name));
+        }}
+      >
+        <Archive size={12} /> Export archive…
+      </button>
       {#if !b.is_remote && b.tip_commit_id}
         <button
           role="menuitem"
@@ -2011,6 +2028,18 @@
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(t.name)}>
         <Copy size={12} /> Copy name
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const name = t.name;
+          const repoPath = $currentRepoPath;
+          closeMenu();
+          void exportArchiveAction(name, suggestedArchiveName(repoPath, name));
+        }}
+      >
+        <Archive size={12} /> Export archive…
       </button>
       <button
         role="menuitem"

@@ -340,3 +340,60 @@ export async function restoreFileFromCommitAction(
   );
   return true;
 }
+
+/**
+ * Builds a suggested archive stem (`<repo>-<ref>`) with path separators
+ * replaced by `-` so branch names such as `feat/login` produce clean file
+ * names and top-level archive folder prefixes.
+ */
+export function suggestedArchiveName(
+  repoPath: string | null | undefined,
+  refLabel: string,
+): string {
+  const sanitizedRef = refLabel.trim().replace(/[/\\:]+/g, "-");
+  const normalizedPath = repoPath?.replace(/[/\\]+$/, "") ?? "";
+  const repoName = normalizedPath
+    ? normalizedPath.slice(Math.max(normalizedPath.lastIndexOf("/"), normalizedPath.lastIndexOf("\\")) + 1)
+    : "";
+  if (repoName && sanitizedRef) return `${repoName}-${sanitizedRef}`;
+  return sanitizedRef || repoName || "archive";
+}
+
+/**
+ * Exports a commit, branch, or tag as a `.zip` or `.tar.gz` archive via
+ * `cmd_export_archive`.
+ *
+ * Captures the active repository before opening the native save panel so a tab
+ * switch cannot redirect the export, shows progress feedback while `git archive`
+ * runs, and surfaces success or error toasts (treating a cancelled dialog as a
+ * silent no-op).
+ */
+export async function exportArchiveAction(
+  rev: string,
+  suggestedName?: string,
+): Promise<boolean> {
+  const trimmedRev = rev.trim();
+  if (!trimmedRev) return false;
+  const target = repoStore.captureTarget();
+  const repoPath = target?.path ?? get(repoStore).currentPath;
+  if (!repoPath) return false;
+  const cleanSuggested = (
+    suggestedName?.trim() || suggestedArchiveName(repoPath, trimmedRev)
+  ).replace(/[/\\:]+/g, "-");
+  const progressId = toastStore.info("Exporting archive…", undefined, 0);
+  try {
+    const savedName = await invoke<string | null>("cmd_export_archive", {
+      repoPath,
+      rev: trimmedRev,
+      suggestedName: cleanSuggested,
+    });
+    if (savedName === null) return false;
+    toastStore.success(`Exported archive ${savedName}`);
+    return true;
+  } catch (err) {
+    toastStore.error(`Couldn't export archive: ${formatError(err)}`);
+    return false;
+  } finally {
+    toastStore.dismiss(progressId);
+  }
+}

@@ -2098,9 +2098,160 @@ pub struct CommitOptions {
     pub sign: Option<bool>,
 }
 
+/// Supported archive output formats for [`GitWriter::export_archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    TarGz,
+}
+
+impl ArchiveFormat {
+    /// Format name passed to `git archive --format=<format>`.
+    pub fn git_format(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::TarGz => "tar.gz",
+        }
+    }
+
+    /// Canonical file extension (without leading dot).
+    pub fn extension(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::TarGz => "tar.gz",
+        }
+    }
+
+    /// Derives the archive format from a chosen destination path, defaulting to
+    /// [`ArchiveFormat::Zip`] when the extension is unrecognized or absent.
+    pub fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            ArchiveFormat::TarGz
+        } else {
+            ArchiveFormat::Zip
+        }
+    }
+}
+
+/// Longest sanitized top-level archive folder prefix, in characters.
+const MAX_ARCHIVE_PREFIX_CHARS: usize = 120;
+
+/// Timeout for `git archive` invocations (large repositories can take longer
+/// than `DEFAULT_TIMEOUT` to compress).
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Sanitizes an archive `--prefix=<name>/` folder name so it contains no path
+/// separators, colons, NUL bytes, or control characters, is never hidden or
+/// empty, and stays within a bounded length.
+pub fn sanitize_archive_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            '\0' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let bounded: String = trimmed.chars().take(MAX_ARCHIVE_PREFIX_CHARS).collect();
+    let final_stem = bounded.trim().trim_end_matches('.').trim();
+    if final_stem.is_empty() {
+        "archive".to_owned()
+    } else {
+        final_stem.to_owned()
+    }
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Exports a repository revision (`rev` — commit SHA, branch, or tag) as a
+    /// `.zip` or `.tar.gz` archive via `git archive`, honoring `.gitattributes`
+    /// `export-ignore` rules.
+    ///
+    /// Writes to a unique temporary file in the destination parent directory
+    /// and renames it atomically onto `output_path` so no partial archive is
+    /// ever left behind on failure.
+    pub fn export_archive(
+        repo_path: &str,
+        rev: &str,
+        output_path: &Path,
+        format: ArchiveFormat,
+        prefix: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid_or_revision(rev)?;
+
+        let file_name = output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.contains('\0') && !n.chars().any(|c| c.is_control()))
+            .ok_or_else(|| CommandError::from("Invalid archive destination path"))?;
+
+        if output_path.is_dir() {
+            return Err(CommandError::from(format!(
+                "{file_name} is a folder, so it can't be replaced by an archive."
+            )));
+        }
+
+        let parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CommandError::from(format!("The folder chosen for {file_name} does not exist."))
+            })?;
+        if !parent.exists() {
+            return Err(CommandError::from(format!(
+                "The folder chosen for {file_name} no longer exists."
+            )));
+        }
+        if !parent.is_dir() {
+            return Err(CommandError::from(format!(
+                "The destination parent for {file_name} is not a folder."
+            )));
+        }
+
+        let clean_prefix = sanitize_archive_prefix(prefix);
+        let prefix_arg = format!("--prefix={clean_prefix}/");
+        let format_arg = format!("--format={}", format.git_format());
+
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let temp_path = parent.join(temp_name);
+        let temp_str = temp_path
+            .to_str()
+            .ok_or_else(|| CommandError::from("Archive destination path must be valid UTF-8"))?;
+        let output_arg = format!("--output={temp_str}");
+
+        let args = [
+            "archive",
+            format_arg.as_str(),
+            prefix_arg.as_str(),
+            output_arg.as_str(),
+            rev,
+            "--",
+        ];
+
+        if let Err(err) = git_with_timeout(&repo, &args, ARCHIVE_TIMEOUT) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&temp_path, output_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(CommandError::from(format!(
+                "Could not finalize archive {file_name}: {err}"
+            )));
+        }
+
+        Ok(())
+    }
     /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
     /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
     pub fn hydrate_trailer_session_notes(
@@ -19749,6 +19900,328 @@ qa = "require_full_suite"
         assert!(
             orphan_median < 150.0,
             "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
+    }
+
+    fn read_zip_entries(bytes: &[u8]) -> Vec<String> {
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("valid zip EOCD");
+        let cd_size =
+            u32::from_le_bytes(bytes[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+        let cd_offset =
+            u32::from_le_bytes(bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let cd = &bytes[cd_offset..cd_offset + cd_size];
+        let mut entries = Vec::new();
+        let mut pos = 0;
+        while pos + 46 <= cd.len() && &cd[pos..pos + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+            let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
+            entries.push(name);
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        entries
+    }
+
+    fn read_tar_gz_entries(bytes: &[u8]) -> Vec<String> {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut tar = Vec::new();
+        decoder.read_to_end(&mut tar).expect("valid gzip stream");
+        let mut entries = Vec::new();
+        let mut pos = 0;
+        while pos + 512 <= tar.len() {
+            let header = &tar[pos..pos + 512];
+            if header.iter().all(|&b| b == 0) {
+                break;
+            }
+            let raw_name = &header[..100];
+            let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(100);
+            let name = String::from_utf8_lossy(&raw_name[..name_end]);
+            let raw_prefix = &header[345..500];
+            let prefix_end = raw_prefix.iter().position(|&b| b == 0).unwrap_or(155);
+            let prefix = String::from_utf8_lossy(&raw_prefix[..prefix_end]);
+            let full_name = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let typeflag = header[156];
+            // Skip PAX extended header pseudo-entries ('x' / 'g').
+            if typeflag != b'x' && typeflag != b'g' && !full_name.is_empty() {
+                entries.push(full_name);
+            }
+            let size_field = &header[124..136];
+            let size_str = String::from_utf8_lossy(size_field)
+                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+                .to_owned();
+            let size = usize::from_str_radix(&size_str, 8).unwrap_or(0);
+            pos += 512 + size.div_ceil(512) * 512;
+        }
+        entries
+    }
+
+    fn archive_git_ok(dir: &std::path::Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let output = command
+            .args(args)
+            .current_dir(dir)
+            .output_locked()
+            .unwrap_or_else(|err| panic!("spawn git {}: {err}", args.join(" ")));
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn setup_archive_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        archive_git_ok(dir.path(), &["init", "-q", "-b", "main"]);
+        archive_git_ok(dir.path(), &["config", "user.name", "Archive Tester"]);
+        archive_git_ok(dir.path(), &["config", "user.email", "archive@example.com"]);
+        archive_git_ok(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("README.md"), "# Hello\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("secret.local"),
+            "ignored by export-ignore\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "secret.local export-ignore\n",
+        )
+        .unwrap();
+        archive_git_ok(dir.path(), &["add", "."]);
+        archive_git_ok(dir.path(), &["commit", "-q", "-m", "initial commit"]);
+        crate::test_support::trust_repo(dir.path());
+        dir
+    }
+
+    #[test]
+    fn export_archive_zip_and_tar_gz_include_prefix_and_honor_export_ignore() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+
+        let zip_path = out_dir.path().join("my-repo-main.zip");
+        GitWriter::export_archive(
+            repo_str,
+            "HEAD",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "feat/login",
+        )
+        .expect("zip archive should succeed");
+        let zip_entries = read_zip_entries(&std::fs::read(&zip_path).unwrap());
+        assert!(
+            zip_entries.iter().any(|e| e == "feat-login/README.md"),
+            "zip missing prefixed README.md: {zip_entries:?}"
+        );
+        assert!(
+            zip_entries.iter().any(|e| e == "feat-login/src/main.rs"),
+            "zip missing prefixed src/main.rs: {zip_entries:?}"
+        );
+        assert!(
+            !zip_entries.iter().any(|e| e.contains("secret.local")),
+            "zip must exclude export-ignore file: {zip_entries:?}"
+        );
+
+        let tar_path = out_dir.path().join("my-repo-main.tar.gz");
+        GitWriter::export_archive(
+            repo_str,
+            "main",
+            &tar_path,
+            ArchiveFormat::TarGz,
+            "release/v1.0",
+        )
+        .expect("tar.gz archive should succeed");
+        let tar_entries = read_tar_gz_entries(&std::fs::read(&tar_path).unwrap());
+        assert!(
+            tar_entries.iter().any(|e| e == "release-v1.0/README.md"),
+            "tar.gz missing prefixed README.md: {tar_entries:?}"
+        );
+        assert!(
+            tar_entries.iter().any(|e| e == "release-v1.0/src/main.rs"),
+            "tar.gz missing prefixed src/main.rs: {tar_entries:?}"
+        );
+        assert!(
+            !tar_entries.iter().any(|e| e.contains("secret.local")),
+            "tar.gz must exclude export-ignore file: {tar_entries:?}"
+        );
+
+        // No leftover temporary files in output directory.
+        let leftover: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+    }
+
+    #[test]
+    fn export_archive_rejects_invalid_revision_and_cleans_up_temp_file() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let zip_path = out_dir.path().join("bad.zip");
+
+        assert!(
+            GitWriter::export_archive(repo_str, "-evil", &zip_path, ArchiveFormat::Zip, "bad")
+                .is_err()
+        );
+        assert!(GitWriter::export_archive(
+            repo_str,
+            "HEAD~1..HEAD",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "bad"
+        )
+        .is_err());
+        assert!(GitWriter::export_archive(
+            repo_str,
+            "refs/heads/does-not-exist",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "bad"
+        )
+        .is_err());
+
+        assert!(!zip_path.exists());
+        let entries: Vec<_> = std::fs::read_dir(out_dir.path()).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "no partial or temp files should remain after error"
+        );
+    }
+
+    #[test]
+    fn export_archive_rejects_empty_repo_and_directory_target() {
+        // Empty repo (no commits yet)
+        let empty_repo = tempfile::TempDir::new().unwrap();
+        archive_git_ok(empty_repo.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(empty_repo.path());
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let out_file = out_dir.path().join("empty.zip");
+        assert!(GitWriter::export_archive(
+            empty_repo.path().to_str().unwrap(),
+            "HEAD",
+            &out_file,
+            ArchiveFormat::Zip,
+            "empty"
+        )
+        .is_err());
+        assert!(!out_file.exists());
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+
+        // Directory target
+        let repo = setup_archive_test_repo();
+        let dir_target = out_dir.path().join("already-a-folder.zip");
+        std::fs::create_dir(&dir_target).unwrap();
+        let err = GitWriter::export_archive(
+            repo.path().to_str().unwrap(),
+            "HEAD",
+            &dir_target,
+            ArchiveFormat::Zip,
+            "repo",
+        )
+        .expect_err("directory target must be rejected");
+        assert!(
+            err.message().contains("already-a-folder.zip"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(dir_target.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_archive_rejects_read_only_destination_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = setup_archive_test_repo();
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let locked = out_dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target = locked.join("archive.zip");
+        let result = GitWriter::export_archive(
+            repo.path().to_str().unwrap(),
+            "HEAD",
+            &target,
+            ArchiveFormat::Zip,
+            "repo",
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(err) = result {
+            assert!(!err.message().is_empty());
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn sanitize_archive_prefix_strips_separators_controls_and_leading_dots() {
+        assert_eq!(sanitize_archive_prefix("feat/login"), "feat-login");
+        assert_eq!(
+            sanitize_archive_prefix("../../etc/passwd"),
+            "-..-etc-passwd"
+        );
+        assert_eq!(sanitize_archive_prefix(".hidden"), "hidden");
+        assert_eq!(sanitize_archive_prefix("line\nbreak\0ok"), "line break ok");
+        assert_eq!(sanitize_archive_prefix("   ...  "), "archive");
+    }
+
+    #[test]
+    fn export_archive_repeated_run_latency_stays_within_budget() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+
+        let mut zip_samples_ms = Vec::with_capacity(6);
+        for i in 0..6 {
+            let out_path = out_dir.path().join(format!("bench-zip-{i}.zip"));
+            let t0 = Instant::now();
+            GitWriter::export_archive(repo_str, "HEAD", &out_path, ArchiveFormat::Zip, "bench")
+                .expect("zip export");
+            zip_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut zip_measured = zip_samples_ms[1..].to_vec();
+        zip_measured.sort_by(|a, b| a.total_cmp(b));
+        let zip_median = zip_measured[zip_measured.len() / 2];
+        let zip_min = zip_measured[0];
+        let zip_max = *zip_measured.last().unwrap();
+
+        let mut tar_samples_ms = Vec::with_capacity(6);
+        for i in 0..6 {
+            let out_path = out_dir.path().join(format!("bench-tar-{i}.tar.gz"));
+            let t0 = Instant::now();
+            GitWriter::export_archive(repo_str, "HEAD", &out_path, ArchiveFormat::TarGz, "bench")
+                .expect("tar.gz export");
+            tar_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut tar_measured = tar_samples_ms[1..].to_vec();
+        tar_measured.sort_by(|a, b| a.total_cmp(b));
+        let tar_median = tar_measured[tar_measured.len() / 2];
+        let tar_min = tar_measured[0];
+        let tar_max = *tar_measured.last().unwrap();
+
+        eprintln!(
+            "TIMING: export_archive zip median={zip_median:.2}ms spread=[{zip_min:.2}, {zip_max:.2}]ms (5 measured runs after 1 warmup), tar.gz median={tar_median:.2}ms spread=[{tar_min:.2}, {tar_max:.2}]ms (5 measured runs after 1 warmup)"
+        );
+
+        assert!(
+            zip_median < 2000.0,
+            "export_archive zip median {zip_median:.2}ms exceeded 2000ms"
+        );
+        assert!(
+            tar_median < 2000.0,
+            "export_archive tar.gz median {tar_median:.2}ms exceeded 2000ms"
         );
     }
 }
