@@ -31,8 +31,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode proposals`** lists, reads, lands and drops parked conflict proposals.
   `waylode_land_proposals` and `waylode-worktree proposals` now take your own text or a
   choice per conflict as well, and record the sessions that wrote and resolved it. Where
-  Manvi is installed it refuses to land or drop from a command line, as it does other
-  Git plumbing there; use the app or the MCP tool.
+  Manvi is installed it refuses to land, drop or sweep from a command line, as it does
+  other Git plumbing there; use the app or the MCP tool.
 - **`wl pr plan --auto-resolve`** and `auto_resolve` in `waylode_pr_plan_dry_run` say which
   conflicting pull requests the rules would settle. The plan and its hash stay the same.
 
@@ -41,6 +41,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Landing a batch or the winner of a race names the files it settled by rule**, in the
   app, in `waylode_worktree_merge_batch`, in `waylode-worktree` and in the merge commit.
   It used to settle them without saying so.
+
+- **A check that rewrites tracked files no longer passes a merge.** The Land Queue and
+  the other checks before a merge used to accept one whose steps changed the code and
+  then passed, and landed the code as it was before. The refusal names the files.
+- **`waylode proposals sweep`** asks Manvi before each deletion, as `drop` does, and stops
+  when the default branch cannot be read instead of sweeping `main`.
 
 ### Fixed
 

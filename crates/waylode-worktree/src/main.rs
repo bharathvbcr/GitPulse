@@ -3442,7 +3442,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     }))
                 }
                 // One implementation with `waylode proposals`.
-                "read" | "land" | "drop" => {
+                "read" | "land" | "drop" | "sweep" => {
                     use waylode_lib::cli::proposals::{
                         execute_json, ProposalsCommand, ProposalsOptions,
                     };
@@ -3464,42 +3464,16 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         session_json,
                         resolver_session_json,
                         held,
+                        ttl_secs,
+                        max_per_branch,
                         ..Default::default()
                     });
                     execute_json(&match action.as_str() {
                         "read" => ProposalsCommand::Read(options),
                         "land" => ProposalsCommand::Land(options),
+                        "sweep" => ProposalsCommand::Sweep(options),
                         _ => ProposalsCommand::Drop(options),
                     })
-                }
-                "sweep" => {
-                    let target_branch = match branch {
-                        Some(b) => b,
-                        None => compute_default_base(&anchor)
-                            .checked()
-                            .ok()
-                            .and_then(|d| d.base.map(|(n, _)| n))
-                            .unwrap_or_else(|| "main".to_string()),
-                    };
-                    let sweeper = waylode_lib::engine::land_proposals::ProposalSweeper::new(
-                        Duration::from_secs(
-                            ttl_secs
-                                .unwrap_or(waylode_lib::engine::land_proposals::PROPOSAL_TTL_SECS),
-                        ),
-                        max_per_branch.unwrap_or(
-                            waylode_lib::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH,
-                        ),
-                        waylode_lib::engine::land_proposals::PROPOSAL_SWEEP_TIMEOUT,
-                    );
-                    let report = sweeper
-                        .sweep_branch(&anchor, &target_branch)
-                        .map_err(CommandError::into_message)?;
-                    Ok(json!({
-                        "ok": true,
-                        "action": "sweep",
-                        "branch": target_branch,
-                        "report": report,
-                    }))
                 }
                 other => Err(format!("unknown proposals action {other:?}")),
             }

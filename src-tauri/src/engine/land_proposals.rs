@@ -1603,20 +1603,27 @@ impl ProposalSweeper {
     /// Coalesced sweep for `branch` using the current wall-clock time.
     /// Guarantees that any caller returning `Ok` was covered by a sweep that
     /// started listing *after* the caller arrived.
-    pub fn sweep_branch(&self, repo: &Path, branch: &str) -> Result<SweepReport, CommandError> {
+    /// `gate` is asked before each deletion, and its refusal ends the sweep.
+    pub(crate) fn sweep_branch(
+        &self,
+        repo: &Path,
+        branch: &str,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<SweepReport, CommandError> {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs() as i64;
-        self.sweep_branch_coalesced_at(repo, branch, now_unix)
+        self.sweep_branch_coalesced_at(repo, branch, now_unix, gate)
     }
 
     /// Coalesced sweep at an explicit unix timestamp (in seconds).
-    pub fn sweep_branch_coalesced_at(
+    pub(crate) fn sweep_branch_coalesced_at(
         &self,
         repo: &Path,
         branch: &str,
         now_unix: i64,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
         let coord = coordinator_for(repo, &branch_hash);
@@ -1668,7 +1675,7 @@ impl ProposalSweeper {
             state.arrivals.max(ticket)
         };
 
-        let result = self.sweep_branch_at(repo, branch, now_unix);
+        let result = self.sweep_branch_at(repo, branch, now_unix, gate);
 
         let mut state = coord
             .state
@@ -1688,25 +1695,14 @@ impl ProposalSweeper {
         result
     }
 
-    /// Direct sweep for `branch` at explicit `now_unix` seconds.
-    pub fn sweep_branch_at(
+    /// Sweeps expired and over-cap proposals for `branch` at `now_unix`, asking
+    /// `gate` right before each CAS delete.
+    pub(crate) fn sweep_branch_at(
         &self,
         repo: &Path,
         branch: &str,
         now_unix: i64,
-    ) -> Result<SweepReport, CommandError> {
-        self.sweep_branch_with_hook(repo, branch, now_unix, |_, _| {})
-    }
-
-    /// Sweeps expired and over-cap proposals for `branch` at `now_unix`,
-    /// invoking `before_delete(ref_name, observed_oid)` right before each CAS delete
-    /// (used in tests to inject a concurrent overwrite race).
-    pub(crate) fn sweep_branch_with_hook(
-        &self,
-        repo: &Path,
-        branch: &str,
-        now_unix: i64,
-        mut before_delete: impl FnMut(&str, &str),
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
         let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
@@ -1756,8 +1752,7 @@ impl ProposalSweeper {
             let expired =
                 now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
             if expired {
-                before_delete(ref_name, oid);
-                match cas_delete_proposal_ref(repo, ref_name, oid)? {
+                match cas_delete_proposal_ref(repo, ref_name, oid, gate)? {
                     CasDeleteOutcome::Deleted => report.deleted_expired += 1,
                     CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                     CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1782,8 +1777,7 @@ impl ProposalSweeper {
         let keep_count = self.max_per_branch.min(survivors.len());
         report.kept = keep_count;
         for excess in survivors.into_iter().skip(keep_count) {
-            before_delete(&excess.ref_name, &excess.oid);
-            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
+            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid, gate)? {
                 CasDeleteOutcome::Deleted => report.deleted_excess += 1,
                 CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                 CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1806,15 +1800,13 @@ fn cas_delete_proposal_ref(
     repo: &Path,
     ref_name: &str,
     observed_oid: &str,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<CasDeleteOutcome, CommandError> {
-    let zero_oid = absent_oid_for_len(observed_oid.len());
-    let stdin = format!("update {ref_name}\0{zero_oid}\0{observed_oid}\0");
-    let run = git_captured_with_stdin(
-        repo,
-        &["update-ref", "--no-deref", "--stdin", "-z"],
-        stdin.as_bytes(),
-    )?
-    .require_complete("git update-ref --stdin")?;
+    let delete = HostCommand::git(["update-ref", "-d", "--no-deref"])
+        .reference(ref_name)
+        .oid(observed_oid);
+    gate(&delete.args())?;
+    let run = git_captured(repo, &delete.args())?.require_complete("git update-ref -d")?;
     if run.success {
         return Ok(CasDeleteOutcome::Deleted);
     }
@@ -2656,7 +2648,8 @@ mod tests {
         let mut raced_new_oid: Option<String> = None;
 
         let report = sweeper
-            .sweep_branch_with_hook(&repo, "main", now_within_ttl, |ref_name, _observed_oid| {
+            .sweep_branch_at(&repo, "main", now_within_ttl, &mut |args| {
+                let ref_name = args.iter().find(|word| word.starts_with("refs/")).unwrap();
                 if raced_ref.is_none() {
                     let src_oid = ref_name.rsplit('/').next().unwrap().to_string();
                     let updated = create_proposal(
@@ -2679,6 +2672,7 @@ mod tests {
                     raced_ref = Some(ref_name.to_string());
                     raced_new_oid = Some(updated.proposal_commit_oid);
                 }
+                Ok(())
             })
             .unwrap();
 
@@ -2700,9 +2694,22 @@ mod tests {
         assert_eq!(Some(pkg.summary.proposal_commit_oid), raced_new_oid);
         assert_eq!(pkg.files[0].bytes, b"fresh-concurrent-overwrite\n");
 
+        // One the gate refuses deletes nothing, whatever it was asked to keep.
+        let mut asked = 0;
+        let refused = ProposalSweeper::new(sweeper.ttl, 0, sweeper.timeout)
+            .sweep_branch(&repo, "main", &mut |args| {
+                assert!(args.starts_with(&["update-ref", "-d"]), "{args:?}");
+                asked += 1;
+                Err("not by this route".into())
+            })
+            .unwrap_err();
+        assert!(refused.message().contains("not by this route"));
+        assert_eq!(asked, 1);
+        assert_eq!(list_proposals(&repo, Some("main")).unwrap().len(), 21);
+
         // Second sweep (without race) settles to exact MaxPerBranch = 20.
         let report2 = sweeper
-            .sweep_branch_at(&repo, "main", now_within_ttl)
+            .sweep_branch_at(&repo, "main", now_within_ttl, &mut |_| Ok(()))
             .unwrap();
         assert_eq!(report2.deleted_excess, 1);
         assert_eq!(report2.kept, 20);
@@ -2722,13 +2729,15 @@ mod tests {
             .unwrap();
         let just_before_ttl = min_created + PROPOSAL_TTL_SECS as i64 - 1;
         let pre_ttl = sweeper
-            .sweep_branch_at(&repo, "main", just_before_ttl)
+            .sweep_branch_at(&repo, "main", just_before_ttl, &mut |_| Ok(()))
             .unwrap();
         assert_eq!(pre_ttl.deleted_expired, 0);
         assert_eq!(list_proposals(&repo, Some("main")).unwrap().len(), 20);
 
         let past_ttl = max_created + PROPOSAL_TTL_SECS as i64 + 1;
-        let post_ttl = sweeper.sweep_branch_at(&repo, "main", past_ttl).unwrap();
+        let post_ttl = sweeper
+            .sweep_branch_at(&repo, "main", past_ttl, &mut |_| Ok(()))
+            .unwrap();
         assert_eq!(post_ttl.deleted_expired, 20);
         assert_eq!(list_proposals(&repo, Some("main")).unwrap().len(), 0);
     }

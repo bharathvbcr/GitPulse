@@ -3094,12 +3094,9 @@ impl LandQueueRegistry {
         }
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut check_failed = false;
         let mut gate = |args: &GateArgv<'_>| self.ask_policy_gate(route, repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
-            let outcome = self
-                .verify_candidate(scratch, candidate, policy, Some(&manifest))
-                .inspect_err(|_| check_failed = true)?;
+            let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
             Ok(())
         };
@@ -3139,6 +3136,8 @@ impl LandQueueRegistry {
                 })
             }
             Err(failure) => {
+                // Also a check that passed on something else than the candidate.
+                let check_failed = matches!(failure, IntegrateFailure::CandidateFailed { .. });
                 let err = map_integrate_failure(failure);
                 if let Some(tree_oid) = candidate_tree_oid.filter(|_| check_failed) {
                     failed_trees
@@ -16433,7 +16432,8 @@ qa = "require_full_suite"
     /// just failed. Once lane 0 has landed, landing lane 1 would publish it.
     #[test]
     fn a_lane_that_skips_checks_cannot_land_a_tree_that_failed() {
-        for scratch_pool_capacity in [1, 2] {
+        // Failed by the check, or refused after it for changing what it checked.
+        for (scratch_pool_capacity, edits) in [(1, false), (2, false), (1, true)] {
             let lanes = LaneSet::new(2);
             let mut reqs = lanes.requests("train");
             reqs[1].verify_in_scratch = false;
@@ -16442,19 +16442,28 @@ qa = "require_full_suite"
                     scratch_pool_capacity,
                     ..one_batch_of(2)
                 },
-                Arc::new(|scratch, _| {
-                    let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
-                    if has(0) && has(1) {
+                Arc::new(move |scratch, _| {
+                    let lane = |i: usize| scratch.join(format!("lane-{i}.txt"));
+                    if lane(0).exists() && lane(1).exists() {
+                        if edits {
+                            std::fs::write(lane(1), "made to pass").unwrap();
+                            return Ok(());
+                        }
                         return Err("the two lanes do not work together".into());
                     }
                     Ok(())
                 }),
             ));
+            let why = if edits {
+                "changed files that the repository tracks"
+            } else {
+                "the two lanes do not work together"
+            };
             let outcomes = submit_batch_within_limit(&registry, reqs);
             assert_eq!(lanes.landed("train"), [0], "{outcomes:?}");
             assert!(
                 matches!(&outcomes[1], Err(LandError::Failed { message })
-                    if message.contains("the two lanes do not work together")
+                    if message.contains(why)
                         && message.contains("already failed")),
                 "{:?}",
                 outcomes[1]

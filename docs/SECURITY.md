@@ -240,7 +240,8 @@ flowchart TD
     turns it on, and once it is on, `waylode_worktree_merge` follows it and names
     the files it settled, in its answer and in the merge commit. Such a merge first has
     to pass the CI steps the merged tree itself defines, as in the Land Queue; a lane
-    merged for a task has to pass the task's own verification instead. It counts as off
+    merged for a task has to pass the task's own verification instead. A check that
+    changes a tracked file or moves `HEAD` does not pass. It counts as off
     while an environment variable names the settings or state folder (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on
     Linux an `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because
     whoever starts a command chooses its environment. A program that runs as the person can still write that

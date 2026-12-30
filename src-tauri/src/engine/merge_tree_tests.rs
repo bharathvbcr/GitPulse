@@ -1372,7 +1372,7 @@ fn a_link_left_by_the_checked_code_is_not_followed() {
 
     // The pooled one, cleaned and reset before the next check.
     let plenty = |_: &Path| Reading::Value(u64::MAX);
-    verify_in_scratch_with_free_space(
+    let refused = verify_in_scratch_with_free_space(
         repo,
         &head,
         Some(&mut |scratch: &Path, _: &str| {
@@ -1381,8 +1381,9 @@ fn a_link_left_by_the_checked_code_is_not_followed() {
         }),
         &mut allow_all,
         plenty,
-    )
-    .unwrap();
+    );
+    assert!(refused.is_err(), "the candidate is not what is there now");
+    intact();
     verify_in_scratch_with_free_space(
         repo,
         &head,
@@ -1553,4 +1554,128 @@ fn staged_work_is_not_a_checkout_left_behind() {
     git(&sibling, &["rm", "-q", "-f", "y.txt"]);
     let behind = behind().expect("as it was before the landing");
     assert!(behind.message.contains("y.txt"), "{}", behind.message);
+}
+
+/// A step can make the later ones pass by changing the code, and what lands is the
+/// candidate as it was. Files that are new are no part of it.
+#[test]
+fn a_check_that_changes_the_candidate_does_not_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    std::fs::write(repo.join("code.txt"), "as it lands\n").unwrap();
+    std::fs::write(repo.join("crlf.txt"), "one\r\n").unwrap();
+    git(repo, &["-c", "core.autocrlf=false", "add", "."]);
+    git(repo, &["commit", "-q", "-m", "code"]);
+    // From here on crlf.txt differs from its commit in every checkout.
+    std::fs::write(repo.join(".gitattributes"), "crlf.txt text\n").unwrap();
+    git(repo, &["add", ".gitattributes"]);
+    git(repo, &["commit", "-q", "-m", "attributes"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+
+    let rewrite_changed = |scratch: &std::path::Path| {
+        std::fs::write(scratch.join("crlf.txt"), "two\r\n").unwrap();
+    };
+    let new_file = |scratch: &std::path::Path| {
+        std::fs::write(scratch.join("report.txt"), "new").unwrap();
+    };
+    let rewrite = |scratch: &std::path::Path| {
+        std::fs::write(scratch.join("code.txt"), "made to pass\n").unwrap();
+    };
+    let commit = |scratch: &std::path::Path| {
+        git(
+            scratch,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "more"],
+        );
+    };
+    type Step<'a> = &'a dyn Fn(&std::path::Path);
+    // Git looks at the text again, and it is still what a checkout writes.
+    let write_again = |scratch: &std::path::Path| {
+        std::fs::write(scratch.join("crlf.txt"), "one\r\n").unwrap();
+    };
+    git(repo, &["config", "diff.orderFile", "no-such-file"]);
+    let steps: [(Step<'_>, Option<&str>); 5] = [
+        (&write_again, None),
+        (&new_file, None),
+        (&rewrite, Some("would be merged: code.txt). ")),
+        (&rewrite_changed, Some("would be merged: crlf.txt). ")),
+        (&commit, Some("moved HEAD")),
+    ];
+    // In the pool, and in the folder that stands in for it when the disk is nearly full.
+    let nearly_full: crate::sysload::FreeSpace =
+        |_| crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR - 1);
+    for free in [crate::sysload::free_bytes, nearly_full] {
+        for (step, refused) in steps {
+            let ran = crate::engine::merge_tree::verify_in_scratch_with_free_space(
+                repo,
+                &head,
+                Some(&mut |scratch: &std::path::Path, _: &str| {
+                    step(scratch);
+                    Ok(())
+                }),
+                &mut allow_all,
+                free,
+            );
+            match refused {
+                None => assert!(ran.unwrap().verified),
+                Some(why) => {
+                    let Err(crate::engine::merge_tree::IntegrateFailure::CandidateFailed {
+                        message,
+                        ..
+                    }) = ran
+                    else {
+                        panic!("{why}: it passed, or failed for another reason");
+                    };
+                    assert!(message.contains(why), "{message}");
+                }
+            }
+        }
+    }
+}
+
+/// The pool itself does not reach into a submodule. What the last check left there is
+/// neither held against the next one nor taken for how that one found it.
+#[test]
+fn a_check_can_bring_a_submodule_to_the_recorded_commit_and_to_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, library) = (dir.path().join("repo"), dir.path().join("library"));
+    for made in [&repo, &library] {
+        std::fs::create_dir(made).unwrap();
+        init_repo(made);
+    }
+    let commits = [1, 2].map(|_| {
+        git(&library, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        git(&library, &["rev-parse", "HEAD"])
+    });
+    let ignored = "[submodule \"vendor\"]\n\tpath = vendor\n\turl = ../library\n\tignore = all\n";
+    std::fs::write(repo.join(".gitmodules"), ignored).unwrap();
+    git(&repo, &["add", ".gitmodules"]);
+    let candidates = commits.each_ref().map(|commit| {
+        let link = format!("160000,{commit},vendor");
+        git(&repo, &["update-index", "--add", "--cacheinfo", &link]);
+        git(&repo, &["commit", "-q", "-m", "vendor"]);
+        git(&repo, &["rev-parse", "HEAD"])
+    });
+    let check = |candidate: &str, commit: &str| {
+        crate::engine::merge_tree::verify_in_scratch(
+            &repo,
+            candidate,
+            &mut |scratch, _| {
+                let vendor = scratch.join("vendor");
+                if !vendor.join(".git").exists() {
+                    let from = library.to_str().unwrap();
+                    git(scratch, &["clone", "-q", from, "vendor"]);
+                }
+                git(&vendor, &["checkout", "-q", "--detach", commit]);
+                Ok(())
+            },
+            &mut allow_all,
+        )
+    };
+    check(&candidates[0], &commits[0]).unwrap();
+    check(&candidates[1], &commits[1]).unwrap();
+    for _ in 0..2 {
+        assert!(check(&candidates[1], &commits[0]).is_err());
+    }
+    check(&candidates[1], &commits[1]).unwrap();
 }

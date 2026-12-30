@@ -515,7 +515,7 @@ fn deadbranch_inventory_and_proposal_sweeper_leave_handoff_refs_alone() {
         "the inventory does not list a handoff ref as stray: {inventory:?}"
     );
     crate::engine::land_proposals::ProposalSweeper::default()
-        .sweep_branch(fx.dir.path(), "main")
+        .sweep_branch(fx.dir.path(), "main", &mut |_| Ok(()))
         .expect("proposal sweep");
     assert_eq!(
         git(&fx, &["rev-parse", "refs/waylode/handoffs/ho-scan-1"]),
