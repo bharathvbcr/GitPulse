@@ -4,6 +4,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { scriptBlocks } from "../dom/markupText";
 import { FIXED_SHORTCUT_CATALOG, UNIFIED_ACTION_CATALOG } from "./keymap";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
@@ -210,8 +211,9 @@ describe("shortcut catalog cross-layer guard", () => {
       const source = readFileSync(fullPath, "utf8");
       if (!GLOBAL_KEYDOWN_LISTENER.test(source)) continue;
 
-      const scriptMatch = source.match(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g);
-      const scripts = (scriptMatch ?? []).join("\n");
+      const scripts = scriptBlocks(source)
+        .map((block) => block.inner)
+        .join("\n");
       for (const line of scripts.split("\n")) {
         if (OS_EDIT_KEY.test(line)) continue;
         if (RAW_ACTION_CHORD.test(line)) {
