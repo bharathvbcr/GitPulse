@@ -61,6 +61,7 @@ pub mod restack_facts;
 pub mod restore_loss;
 pub mod retired_lane;
 pub mod scope_inference;
+pub mod sparse_checkout;
 pub mod sqlite_wal;
 pub mod stack_restack;
 pub mod stash;

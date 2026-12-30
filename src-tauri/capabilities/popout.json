@@ -533,6 +533,10 @@
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle",
     "allow-cmd-lfs-read-object-preview",
-    "allow-cmd-lfs-pull"
+    "allow-cmd-lfs-pull",
+    "allow-cmd-sparse-checkout-status",
+    "allow-cmd-sparse-checkout-set",
+    "allow-cmd-sparse-checkout-add",
+    "allow-cmd-sparse-checkout-disable"
   ]
 }

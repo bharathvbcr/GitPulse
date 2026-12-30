@@ -331,3 +331,40 @@ describe("RepoPanel clearing the stash list", () => {
     expect(source).toContain("{BACKUPS_STAY}");
   });
 });
+
+describe("RepoPanel sparse checkout", () => {
+  it("renders the Sparse Checkout heading", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Sparse Checkout");
+  });
+
+  it("loads sparse-checkout status independently and resets state on repository switch", () => {
+    const loadBlock = source.slice(source.indexOf("await Promise.all(["));
+    expect(loadBlock.slice(0, loadBlock.indexOf("]);"))).toContain("repoStore.sparseCheckoutStatus()");
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    expect(reset).toContain("sparseStatus =");
+    expect(reset).toContain("sparseError = null;");
+    expect(reset).toContain("sparseLoaded = false;");
+    expect(reset).toContain('sparsePathInput = "";');
+  });
+
+  it("validates folder paths before calling sparseCheckoutAdd or sparseCheckoutSet", () => {
+    expect(source).toContain("parseSparsePathInput(");
+    expect(source).toContain("repoStore.sparseCheckoutAdd(");
+    expect(source).toContain("repoStore.sparseCheckoutSet(");
+  });
+
+  it("requires two-stage confirmation before disabling sparse checkout", () => {
+    expect(source).toContain('kind: "sparse-disable"');
+    expect(source).toContain("Confirm disable");
+    expect(source).toContain("sparseDisableConsequence(");
+    expect(source).toContain("repoStore.sparseCheckoutDisable()");
+  });
+
+  it("displays non-cone patterns read-only and warns before switching to cone mode", () => {
+    expect(source).toContain("!sparseStatus.cone_mode");
+    expect(source).toContain("sparseSwitchToConeConsequence(");
+    expect(source).toContain('kind: "sparse-cone-switch"');
+  });
+});
+
