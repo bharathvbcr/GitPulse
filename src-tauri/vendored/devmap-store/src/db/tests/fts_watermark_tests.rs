@@ -1,5 +1,5 @@
+use super::integrity::{StampStep, StoredSummary, STAMP_INTERLEAVE};
 use super::*;
-use crate::schema::MIN_READER_SCHEMA_VERSION;
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
@@ -31,6 +31,11 @@ impl Drop for TestTempDir {
     }
 }
 
+fn data_version(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+        .expect("data_version")
+}
+
 fn build_sample_store(dir: &Path) -> (PathBuf, PathBuf, u32) {
     let repo = dir.join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
@@ -57,8 +62,8 @@ fn build_sample_store(dir: &Path) -> (PathBuf, PathBuf, u32) {
 }
 
 #[test]
-fn min_reader_schema_version_stays_at_30() {
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+fn the_watermark_table_did_not_move_the_reader_floor_of_v45() {
+    assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(45, 30)));
 }
 
 #[test]
@@ -280,8 +285,15 @@ fn analysis_status_reads_additive_metadata_and_falls_back_on_legacy_stores() {
             rusqlite::params![gen_id],
         )
         .expect("replace analysis_json");
-        Store::record_fts_watermark(&raw, Some(&db_path), gen_id, true)
-            .expect("restamp watermark for meta fast-path proof");
+        Store::record_fts_watermark(
+            &raw,
+            Some(&db_path),
+            gen_id,
+            true,
+            data_version(&raw),
+            StoredSummary::Keep,
+        )
+        .expect("restamp watermark for meta fast-path proof");
         original
     };
 
@@ -643,7 +655,16 @@ fn a_position_that_was_never_confirmed_is_not_met_by_a_later_write() {
     let (_repo, db_path, gen_id) = build_sample_store(dir.path());
     let (writer, _reader) = store_with_a_blocked_checkpoint(&db_path);
     leave_an_unpublished_commit(&writer, &db_path, 3);
-    Store::record_fts_watermark(&writer, Some(&db_path), gen_id, true).unwrap();
+    let seen = data_version(&writer);
+    Store::record_fts_watermark(
+        &writer,
+        Some(&db_path),
+        gen_id,
+        true,
+        seen,
+        StoredSummary::Keep,
+    )
+    .unwrap();
     let recorded_at = published_frame(&writer);
     for n in 2..10 {
         writer.execute("UPDATE later SET n = ?1", [n]).unwrap();
@@ -666,10 +687,705 @@ fn a_position_without_its_confirmation_is_refused() {
     let dir = TestTempDir::new("fts_wm_unconfirmed");
     let (_repo, db_path, gen_id) = build_sample_store(dir.path());
     let (writer, _reader) = store_with_a_blocked_checkpoint(&db_path);
-    Store::record_fts_watermark(&writer, Some(&db_path), gen_id, true).unwrap();
+    let seen = data_version(&writer);
+    Store::record_fts_watermark(
+        &writer,
+        Some(&db_path),
+        gen_id,
+        true,
+        seen,
+        StoredSummary::Keep,
+    )
+    .unwrap();
     let matches = || Store::fts_watermark_matches(&writer, Some(&db_path), gen_id, true).unwrap();
     assert!(published_frame(&writer) > 0, "control: the WAL is in use");
     assert!(matches(), "control: a confirmed position is accepted");
     std::fs::remove_file(crate::seed::sidecar(&db_path, ".fts-watermark")).unwrap();
     assert!(!matches());
+}
+
+/// Commit a write that leaves the index alone, from a connection of its own.
+fn foreign_unrelated_write(db_path: &Path) {
+    let raw = Connection::open(db_path).expect("raw open");
+    let moved = raw
+        .execute("UPDATE pending_state SET revision = revision + 1", [])
+        .expect("unrelated write");
+    assert_eq!(moved, 1, "the write must commit a row, or nothing moved");
+}
+
+/// Take the last symbol out of the index and leave the rest readable. The first
+/// symbol is the one `status` probes for by name, so losing the last is what only
+/// a count can see.
+const LOSE_THE_LAST_SYMBOL: &str =
+    "DELETE FROM nodes_fts WHERE rowid = (SELECT MAX(rowid) FROM nodes_fts)";
+
+fn foreign_partial_loss(db_path: &Path) {
+    let raw = Connection::open(db_path).expect("raw open");
+    let lost = raw.execute(LOSE_THE_LAST_SYMBOL, []).expect("partial loss");
+    assert_eq!(lost, 1, "one symbol must leave the index");
+}
+
+/// Why `status` calls the store degraded, if it calls its index damaged.
+fn degraded(store: &Store, db_path: &Path) -> Option<String> {
+    let status = store.status(&db_path.to_string_lossy()).expect("status");
+    status
+        .search_index_damaged
+        .then(|| status.degraded_reason.expect("damage carries its reason"))
+}
+
+/// The reason of a partial loss: the index, how much of it, and the remedy.
+fn names_a_partial_loss(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| {
+        reason.contains("full-text index reaches") && reason.contains("devmap repair --fts")
+    })
+}
+
+/// A long-lived handle (`devmap serve`) counted the index once per generation, so
+/// a loss another process caused after that count was reported healthy, and the
+/// healthy answer was then stamped into the store for every later process.
+#[test]
+fn a_partial_loss_by_another_process_is_reported_by_a_handle_that_had_counted() {
+    let dir = TestTempDir::new("fts_wm_long_lived");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open daemon");
+    foreign_unrelated_write(&db_path);
+    assert_eq!(degraded(&daemon, &db_path), None, "control: still whole");
+
+    foreign_partial_loss(&db_path);
+    let same_handle = [degraded(&daemon, &db_path), degraded(&daemon, &db_path)];
+    let fresh = degraded(&Store::open(&db_path).expect("open fresh"), &db_path);
+    let read_only = degraded(
+        &Store::open_read_only(&db_path).expect("open read-only"),
+        &db_path,
+    );
+    for (who, reason) in [
+        ("the same handle", &same_handle[0]),
+        ("the same handle again", &same_handle[1]),
+        ("a fresh handle", &fresh),
+        ("a fresh read-only handle", &read_only),
+    ] {
+        assert!(
+            names_a_partial_loss(reason.as_deref()),
+            "{who} said {reason:?}; all four: {same_handle:?} {fresh:?} {read_only:?}"
+        );
+    }
+}
+
+/// The same through `search_index_damage`, which `build` asks and which stamps
+/// through `vouch_for_fts`.
+#[test]
+fn a_partial_loss_by_another_process_is_reported_by_the_build_probe() {
+    let dir = TestTempDir::new("fts_wm_long_lived_build");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    assert_eq!(store.search_index_damage().expect("check"), None);
+    foreign_partial_loss(&db_path);
+    let same_handle = store.search_index_damage().expect("check");
+    let fresh = degraded(&Store::open(&db_path).expect("open fresh"), &db_path);
+    assert!(
+        names_a_partial_loss(same_handle.as_deref()) && names_a_partial_loss(fresh.as_deref()),
+        "same handle: {same_handle:?}; fresh: {fresh:?}"
+    );
+}
+
+/// A reader cannot stamp the store, so it is the handle that lives off its memo.
+#[test]
+fn a_read_only_handle_reports_a_loss_that_follows_its_count() {
+    let dir = TestTempDir::new("fts_wm_long_lived_ro");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    foreign_unrelated_write(&db_path);
+    let reader = Store::open_read_only(&db_path).expect("open read-only");
+    assert_eq!(degraded(&reader, &db_path), None, "control: still whole");
+    foreign_partial_loss(&db_path);
+    let reason = degraded(&reader, &db_path);
+    assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
+}
+
+/// `data_version` does not move for a connection's own commits.
+#[test]
+fn a_loss_through_the_handle_itself_is_reported() {
+    let dir = TestTempDir::new("fts_wm_own_write");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    assert_eq!(degraded(&store, &db_path), None, "control: still whole");
+    let lost = lock_conn(&store.conn)
+        .expect("connection")
+        .execute(LOSE_THE_LAST_SYMBOL, [])
+        .expect("partial loss");
+    assert_eq!(lost, 1);
+    let reason = degraded(&store, &db_path);
+    assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
+}
+
+/// An in-memory store has no file to stamp, so its memo is all it has.
+#[test]
+fn a_loss_in_a_store_without_a_file_is_reported() {
+    let store = Store::open_in_memory().expect("open");
+    save_edit(&store, 2);
+    let damage = |store: &Store| store.search_index_damage().expect("check");
+    assert_eq!(damage(&store), None, "control: whole");
+    lock_conn(&store.conn)
+        .expect("connection")
+        .execute(LOSE_THE_LAST_SYMBOL, [])
+        .expect("partial loss");
+    let reason = damage(&store);
+    assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
+}
+
+thread_local! {
+    static LOSE_DURING_CHECK: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn lose_a_symbol_once() {
+    if let Some(db_path) = LOSE_DURING_CHECK.with(|slot| slot.borrow_mut().take()) {
+        foreign_partial_loss(&db_path);
+    }
+}
+
+/// The check reads one snapshot and the stamp names the file as it is afterwards.
+/// A commit between the two was never looked at.
+#[test]
+fn a_loss_committed_during_the_check_is_not_stamped_as_verified() {
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            set_generation_read_pause(None);
+        }
+    }
+    let dir = TestTempDir::new("fts_wm_during");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open daemon");
+    foreign_unrelated_write(&db_path);
+    LOSE_DURING_CHECK.with(|slot| *slot.borrow_mut() = Some(db_path.clone()));
+    let _clear = ClearHook;
+    set_generation_read_pause(Some(lose_a_symbol_once));
+    assert_eq!(
+        degraded(&daemon, &db_path),
+        None,
+        "control: the snapshot this status answered from was whole"
+    );
+    set_generation_read_pause(None);
+    assert!(
+        LOSE_DURING_CHECK.with(|slot| slot.borrow().is_none()),
+        "control: the loss was committed while status ran"
+    );
+    let fresh = degraded(&Store::open(&db_path).expect("open fresh"), &db_path);
+    let same_handle = degraded(&daemon, &db_path);
+    assert!(
+        names_a_partial_loss(fresh.as_deref()) && names_a_partial_loss(same_handle.as_deref()),
+        "fresh: {fresh:?}; same handle: {same_handle:?}"
+    );
+}
+
+/// The analysis verdict is health too, and `store_health` reads it afresh after
+/// another connection's commit: the two must not disagree.
+#[test]
+fn an_analysis_verdict_rewritten_by_another_connection_is_read_again() {
+    let dir = TestTempDir::new("fts_wm_analysis_verdict");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open daemon");
+    let verdict = || daemon.latest_analysis_status().expect("read");
+    assert!(
+        matches!(verdict(), Some(AnalysisStatus::Ok)),
+        "control: a complete analysis"
+    );
+    let changed = Connection::open(&db_path)
+        .expect("raw open")
+        .execute(
+            "UPDATE generations SET analysis_json =
+                 json_set(analysis_json, '$.status', json('{\"Partial\":{\"reason\":\"cut\"}}'))",
+            [],
+        )
+        .expect("rewrite the verdict");
+    assert_eq!(changed, 1);
+    let after = verdict();
+    assert!(
+        matches!(after, Some(AnalysisStatus::Partial { .. })),
+        "{after:?}"
+    );
+}
+
+/// How many times `ask` counted the whole generation through the index.
+fn counts_during(ask: impl FnOnce()) -> usize {
+    use super::generation::FTS_REACHABLE_COUNTS;
+    let before = FTS_REACHABLE_COUNTS.with(std::cell::Cell::get);
+    ask();
+    FTS_REACHABLE_COUNTS.with(std::cell::Cell::get) - before
+}
+
+/// `status` is polled. A store nobody has written is counted once: a handle that
+/// can stamp it reads its own stamp afterwards, and one that cannot holds the
+/// count until the store or the clock ends it.
+#[test]
+fn an_unchanged_store_is_counted_once() {
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            MEMO_CLOCK_SKEW.with(|skew| skew.set(std::time::Duration::ZERO));
+        }
+    }
+    let _reset = ResetClock;
+    let dir = TestTempDir::new("fts_wm_counted_once");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let poll = |store: &Store| {
+        for _ in 0..5 {
+            assert_eq!(degraded(store, &db_path), None);
+        }
+    };
+
+    foreign_unrelated_write(&db_path);
+    let reader = Store::open_read_only(&db_path).expect("open read-only");
+    assert_eq!(counts_during(|| poll(&reader)), 1, "a reader");
+    assert_eq!(counts_during(|| poll(&reader)), 0, "a reader, polled again");
+    foreign_unrelated_write(&db_path);
+    assert_eq!(counts_during(|| poll(&reader)), 1, "after a commit");
+    MEMO_CLOCK_SKEW.with(|skew| skew.set(GENERATION_CHECK_MAX_AGE));
+    assert_eq!(counts_during(|| poll(&reader)), 1, "past the age bound");
+    MEMO_CLOCK_SKEW.with(|skew| skew.set(std::time::Duration::ZERO));
+
+    let writer = Store::open(&db_path).expect("open writer");
+    let deep_before = writer.fts_deep_check_calls();
+    assert_eq!(counts_during(|| poll(&writer)), 1, "a writer");
+    assert_eq!(writer.fts_deep_check_calls() - deep_before, 1);
+    assert_eq!(counts_during(|| poll(&reader)), 0, "a reader of its stamp");
+    assert_eq!(counts_during(|| poll(&writer)), 0, "a writer, polled again");
+
+    let memory = Store::open_in_memory().expect("open");
+    save_edit(&memory, 2);
+    let ask = || {
+        for _ in 0..5 {
+            assert_eq!(memory.search_index_damage().expect("check"), None);
+        }
+    };
+    assert_eq!(counts_during(ask), 1, "a store without a file");
+}
+
+/// A stamp may only cover what was read, in each of the three ways it is written:
+/// over an emptied WAL, over a WAL a reader keeps, and in a rollback journal.
+#[test]
+fn a_stamp_is_refused_once_another_connection_has_committed() {
+    for mode in ["wal", "wal held by a reader", "delete"] {
+        let dir = TestTempDir::new("fts_wm_seen");
+        let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+        let writer = Connection::open(&db_path).expect("raw open");
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        if mode == "delete" {
+            let now: String = writer
+                .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+                .expect("leave WAL");
+            assert_eq!(now, "delete");
+        }
+        let _reader = (mode == "wal held by a reader").then(|| {
+            foreign_unrelated_write(&db_path);
+            let reader = Connection::open(&db_path).expect("raw open");
+            reader.execute_batch("BEGIN").unwrap();
+            let _: i64 = reader
+                .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+                .unwrap();
+            foreign_unrelated_write(&db_path);
+            reader
+        });
+        let stamp = |seen| {
+            Store::record_fts_watermark(
+                &writer,
+                Some(&db_path),
+                gen_id,
+                true,
+                seen,
+                StoredSummary::Keep,
+            )
+            .unwrap();
+            Store::fts_watermark_matches(&writer, Some(&db_path), gen_id, true).unwrap()
+        };
+        let seen = data_version(&writer);
+        assert!(stamp(seen), "{mode}: control: nothing else committed");
+        assert_eq!(
+            data_version(&writer),
+            seen,
+            "{mode}: control: stamping is not another connection's commit"
+        );
+        foreign_partial_loss(&db_path);
+        let bystander = Connection::open(&db_path).expect("raw open");
+        let on_disk = || {
+            let token: i64 = bystander
+                .query_row(
+                    "SELECT watermark_token FROM fts_integrity_watermark",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("the stamp that stood");
+            let sidecar = std::fs::read(crate::seed::sidecar(&db_path, ".fts-watermark"));
+            (token, sidecar.expect("sidecar"), data_version(&bystander))
+        };
+        let before = on_disk();
+        assert!(!stamp(seen), "{mode}: the loss was never looked at");
+        assert_eq!(on_disk(), before, "{mode}: a refused stamp writes nothing");
+    }
+}
+
+/// The remedy the reason names works on the handle that reported the loss, and
+/// the handle notices a loss that follows the repair.
+#[test]
+fn a_repair_clears_the_loss_and_does_not_hide_the_next_one() {
+    let dir = TestTempDir::new("fts_wm_repair");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open daemon");
+    for round in 0..2 {
+        foreign_partial_loss(&db_path);
+        let reason = degraded(&daemon, &db_path);
+        assert!(
+            names_a_partial_loss(reason.as_deref()),
+            "{round}: {reason:?}"
+        );
+        daemon.repair_fts().expect("repair");
+        assert_eq!(
+            deep_checks_for_a_reader(&db_path),
+            0,
+            "{round}: a repair stamps the index it rebuilt"
+        );
+        assert_eq!(degraded(&daemon, &db_path), None, "{round}");
+    }
+}
+
+/// A handle that can stamp counts for itself, whatever count it might be holding:
+/// a stamp written from a held one would outlive the handle.
+#[test]
+fn a_held_count_is_never_what_a_stamp_is_written_from() {
+    let dir = TestTempDir::new("fts_wm_held_count");
+    let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open");
+    {
+        let conn = lock_conn(&store.conn).expect("connection");
+        let symbols: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))
+            .expect("count");
+        conn.execute(LOSE_THE_LAST_SYMBOL, [])
+            .expect("partial loss");
+        let stamp = Store::connection_stamp(&conn).expect("stamp");
+        let whole = usize::try_from(symbols).expect("count");
+        *store.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
+    }
+    let reason = degraded(&store, &db_path);
+    assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
+    let conn = lock_conn(&store.conn).expect("connection");
+    assert!(!Store::fts_watermark_matches(&conn, Some(&db_path), gen_id, true).expect("read"));
+}
+
+/// The analysis verdict sits in a document of megabytes, so an unchanged store is
+/// not asked for it twice.
+#[test]
+fn an_unchanged_analysis_verdict_is_answered_from_memory() {
+    let store = Store::open_in_memory().expect("open");
+    save_edit(&store, 2);
+    let ask = || {
+        let (verdict, statements) = count_sql_statements(|| store.latest_analysis_status());
+        assert!(matches!(verdict.expect("read"), Some(AnalysisStatus::Ok)));
+        statements
+    };
+    let (first, second) = (ask(), ask());
+    assert!(second > 0, "control: statements are counted");
+    assert!(second < first, "first {first}, second {second}");
+}
+
+thread_local! {
+    static DURING_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ask `store` for its status, and run `act` once in the middle of it: after the
+/// snapshot it answers from is fixed, before it stamps.
+fn status_interrupted_by(store: &Store, db_path: &Path, act: impl FnOnce() + 'static) {
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            set_generation_read_pause(None);
+            DURING_CHECK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    fn act_once() {
+        if let Some(act) = DURING_CHECK.with(|slot| slot.borrow_mut().take()) {
+            act();
+        }
+    }
+    DURING_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(act)));
+    let _clear = ClearHook;
+    set_generation_read_pause(Some(act_once));
+    assert_eq!(degraded(store, db_path), None, "control: a whole index");
+    assert!(
+        DURING_CHECK.with(|slot| slot.borrow().is_none()),
+        "control: the interruption ran"
+    );
+}
+
+/// Deep checks a fresh read-only process needs for one `status`.
+fn deep_checks_for_a_reader(db_path: &Path) -> u64 {
+    let reader = Store::open_read_only(db_path).expect("open read-only");
+    assert_eq!(degraded(&reader, db_path), None);
+    reader.fts_deep_check_calls()
+}
+
+/// Two handles that check at once: the one that comes second has nothing to add,
+/// and must not take the first one's stamp away.
+#[test]
+fn a_refused_stamp_leaves_the_stamp_of_another_handle() {
+    let dir = TestTempDir::new("fts_wm_two_handles");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let first = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    let path = db_path.clone();
+    status_interrupted_by(&first, &db_path, move || {
+        let second = Store::open(&path).expect("open second");
+        assert_eq!(degraded(&second, &path), None);
+        assert_eq!(second.fts_deep_check_calls(), 1, "control: it had to check");
+    });
+    assert_eq!(deep_checks_for_a_reader(&db_path), 0);
+    assert_eq!(degraded(&first, &db_path), None);
+    assert_eq!(
+        first.fts_deep_check_calls(),
+        1,
+        "the refused handle reads the stamp that stands"
+    );
+}
+
+/// The summary row is trusted only under a stamp, so a handle that may not stamp
+/// may not drop the row either: that is a commit, and it ends the stamp.
+#[test]
+fn a_refused_stamp_leaves_the_analysis_summary_of_a_build() {
+    let dir = TestTempDir::new("fts_wm_refused_meta");
+    let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    let path = db_path.clone();
+    status_interrupted_by(&daemon, &db_path, move || {
+        // What a no-op build leaves: its stamp, over a summary it knows is current.
+        let build = Connection::open(&path).expect("raw open");
+        Store::record_fts_watermark(
+            &build,
+            Some(&path),
+            gen_id,
+            true,
+            data_version(&build),
+            StoredSummary::Keep,
+        )
+        .expect("stamp");
+    });
+    let summaries: i64 = Connection::open(&db_path)
+        .expect("raw open")
+        .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
+            row.get(0)
+        })
+        .expect("count");
+    assert_eq!((summaries, deep_checks_for_a_reader(&db_path)), (1, 0));
+}
+
+/// Polling handles settle: whoever stamps first is the one the rest read.
+#[test]
+fn handles_polled_in_lockstep_check_an_unchanged_store_once() {
+    let dir = TestTempDir::new("fts_wm_lockstep");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    foreign_unrelated_write(&db_path);
+    let handles = [(); 3].map(|()| Store::open(&db_path).expect("open"));
+    let round = std::sync::Barrier::new(handles.len());
+    std::thread::scope(|scope| {
+        for store in &handles {
+            let (round, db_path) = (&round, &db_path);
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    round.wait();
+                    let status = store.status(&db_path.to_string_lossy()).expect("status");
+                    assert!(!status.search_index_damaged);
+                }
+            });
+        }
+    });
+    let checks = handles.each_ref().map(Store::fts_deep_check_calls);
+    assert!(checks.iter().all(|&calls| calls <= 1), "{checks:?}");
+}
+
+/// The daemon queues an edit and then asks for the verdict, on every drain. Its
+/// own queue writes say nothing about a verdict no store method rewrites.
+#[test]
+fn a_handles_own_queue_writes_do_not_reread_the_analysis_verdict() {
+    let dir = TestTempDir::new("fts_wm_verdict_drain");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let daemon = Store::open(&db_path).expect("open");
+    let ask = || {
+        let (verdict, statements) = count_sql_statements(|| daemon.latest_analysis_status());
+        assert!(matches!(verdict.expect("read"), Some(AnalysisStatus::Ok)));
+        statements
+    };
+    let (cold, warm) = (ask(), ask());
+    assert!(warm < cold, "control: cold {cold}, warm {warm}");
+    daemon
+        .enqueue_pending_paths(&["src/alpha.rs".to_string()])
+        .expect("queue an edit");
+    assert_eq!(ask(), warm, "cold {cold}");
+    foreign_unrelated_write(&db_path);
+    assert!(
+        ask() > warm,
+        "control: another connection's commit is looked into"
+    );
+}
+
+type AtStep = (StampStep, Box<dyn FnOnce()>);
+
+thread_local! {
+    static AT_STEP: std::cell::RefCell<Option<AtStep>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `ask`, and `act` once in the middle of the stamp it makes, at `step`.
+fn stamp_interrupted_by<T>(
+    step: StampStep,
+    act: impl FnOnce() + 'static,
+    ask: impl FnOnce() -> T,
+) -> T {
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            STAMP_INTERLEAVE.with(|slot| slot.set(None));
+            AT_STEP.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    fn act_once(reached: StampStep) {
+        let act = AT_STEP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.take_if(|(step, _)| *step == reached)
+        });
+        if let Some((_, act)) = act {
+            act();
+        }
+    }
+    AT_STEP.with(|slot| *slot.borrow_mut() = Some((step, Box::new(act))));
+    let _clear = ClearHook;
+    STAMP_INTERLEAVE.with(|slot| slot.set(Some(act_once)));
+    let answer = ask();
+    assert!(
+        AT_STEP.with(|slot| slot.borrow().is_none()),
+        "control: the stamp reached {step:?}"
+    );
+    answer
+}
+
+/// Every route to a stamp hands on the `data_version` its check was made at. One
+/// that asked again just before stamping would vouch for this loss.
+#[test]
+fn a_loss_between_the_check_and_the_stamp_is_never_vouched_for() {
+    type Route = (&'static str, fn(&Store));
+    let routes: [Route; 5] = [
+        ("status", |store| {
+            store.status("index.sqlite").expect("status");
+        }),
+        ("the build probe", |store| {
+            assert_eq!(store.search_index_damage().expect("check"), None);
+        }),
+        ("a save", |store| {
+            save_edit(store, 7);
+        }),
+        ("a repair", |store| store.repair_fts().expect("repair")),
+        ("a migration", |store| {
+            store.vouch_for_a_migrated_index().expect("vouch");
+        }),
+    ];
+    for (route, ask) in routes {
+        let dir = TestTempDir::new("fts_wm_between");
+        let (_repo, db_path, _) = build_sample_store(dir.path());
+        let store = Store::open(&db_path).expect("open");
+        foreign_unrelated_write(&db_path);
+        let path = db_path.clone();
+        stamp_interrupted_by(
+            StampStep::Checked,
+            move || foreign_partial_loss(&path),
+            || ask(&store),
+        );
+        let fresh = degraded(
+            &Store::open_read_only(&db_path).expect("open fresh"),
+            &db_path,
+        );
+        // The handle would carry what it wrongly learnt into its next stamp.
+        store.renew_fts_watermark().expect("renew");
+        let renewed = degraded(
+            &Store::open_read_only(&db_path).expect("open fresh"),
+            &db_path,
+        );
+        assert!(
+            names_a_partial_loss(fresh.as_deref()) && names_a_partial_loss(renewed.as_deref()),
+            "{route}: fresh: {fresh:?}; after a renewal: {renewed:?}"
+        );
+    }
+}
+
+/// A commit that follows the row ends the stamp, and only this handle's row goes.
+#[test]
+fn a_commit_that_follows_the_row_decides_who_stamped() {
+    let row = |db_path: &Path| -> i64 {
+        Connection::open(db_path)
+            .expect("raw open")
+            .query_row("SELECT COUNT(*) FROM fts_integrity_watermark", [], |row| {
+                row.get(0)
+            })
+            .expect("count")
+    };
+    let dir = TestTempDir::new("fts_wm_row_loss");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    let path = db_path.clone();
+    stamp_interrupted_by(
+        StampStep::RowWritten,
+        move || foreign_partial_loss(&path),
+        || assert_eq!(degraded(&store, &db_path), None, "control: it was whole"),
+    );
+    assert_eq!(row(&db_path), 0, "a row nothing confirmed is taken back");
+    let reason = degraded(&store, &db_path);
+    assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
+
+    let dir = TestTempDir::new("fts_wm_row_stamp");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open");
+    foreign_unrelated_write(&db_path);
+    let path = db_path.clone();
+    stamp_interrupted_by(
+        StampStep::RowWritten,
+        move || {
+            let other = Store::open(&path).expect("open other");
+            assert_eq!(degraded(&other, &path), None);
+        },
+        || assert_eq!(degraded(&store, &db_path), None),
+    );
+    assert_eq!(
+        deep_checks_for_a_reader(&db_path),
+        0,
+        "the later stamp stands"
+    );
+}
+
+/// A repair rebuilds the index and has not looked at the analysis, so its stamp
+/// may not make readers trust a summary that no longer matches the document.
+#[test]
+fn a_repair_does_not_vouch_for_the_analysis_summary() {
+    let dir = TestTempDir::new("fts_wm_repair_summary");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    Connection::open(&db_path)
+        .expect("raw open")
+        .execute(
+            "UPDATE generations SET analysis_json =
+                 json_set(analysis_json, '$.status', json('{\"Partial\":{\"reason\":\"cut\"}}'))",
+            [],
+        )
+        .expect("rewrite the verdict");
+    Store::open(&db_path)
+        .expect("open")
+        .repair_fts()
+        .expect("repair");
+    let verdict = Store::open_read_only(&db_path)
+        .expect("open fresh")
+        .latest_analysis_status()
+        .expect("read");
+    assert!(
+        matches!(verdict, Some(AnalysisStatus::Partial { .. })),
+        "{verdict:?}"
+    );
 }

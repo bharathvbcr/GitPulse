@@ -1,3 +1,4 @@
+use super::imports::{apply_go_replace, INFERRED_GO_MODULE_DIR};
 use super::*;
 use devmap_extract::GoModule;
 
@@ -385,6 +386,16 @@ fn python_relative_imports_resolve_in_the_importing_package_only() {
 /// Fixture spanning every tier of the Go import ladder.    /// Fixture spanning every tier of the Go import ladder.
 #[cfg(feature = "parse")]
 fn go_fixture() -> Resolver {
+    go_fixture_with_modules(&[
+        module("", "example.com/app", &[("example.com/lib", "./local/lib")]),
+        module("othersub", "example.com/app/sub", &[]),
+        // A duplicate prefix of equal length, declared second.
+        module("dup", "example.com/app/sub", &[]),
+    ])
+}
+
+#[cfg(feature = "parse")]
+fn go_fixture_with_modules(modules: &[GoModule]) -> Resolver {
     use devmap_extract::extract_file;
     let files = [
         ("internal/svc/a.go", "package svc\nfunc A() {}\n"),
@@ -413,12 +424,7 @@ fn go_fixture() -> Resolver {
         .collect();
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
-    resolver.index_go_modules(&[
-        module("", "example.com/app", &[("example.com/lib", "./local/lib")]),
-        module("othersub", "example.com/app/sub", &[]),
-        // A duplicate prefix of equal length, declared second.
-        module("dup", "example.com/app/sub", &[]),
-    ]);
+    resolver.index_go_modules(modules);
     resolver
 }
 
@@ -434,7 +440,10 @@ fn probe_extended() {
         "other.com/a/deep/nested/pkg",
         "other.com/q/x",
     ] {
-        println!("spec {spec:?} -> {:?}", r.resolve_go_import(spec));
+        println!(
+            "spec {spec:?} -> {:?}",
+            r.resolve_go_import("cmd/tool/main.go", spec)
+        );
     }
     println!("dir_root -> {:?}", r.go_files_in_dir(""));
     println!("dir_internal -> {:?}", r.go_files_in_dir("internal"));
@@ -458,73 +467,73 @@ fn the_go_import_ladder_resolves_each_tier_in_order() {
     let resolver = go_fixture();
 
     // Tier 0 — abstention. `C` is cgo's pseudo-package and has no files.
-    assert!(resolver.resolve_go_import("").is_empty());
-    assert!(resolver.resolve_go_import("   ").is_empty());
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "")
+        .is_empty());
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "   ")
+        .is_empty());
     assert!(
-        resolver.resolve_go_import("C").is_empty(),
+        resolver
+            .resolve_go_import("cmd/tool/main.go", "C")
+            .is_empty(),
         "cgo's pseudo-package must resolve to nothing, not to a directory named C"
     );
 
     // A specifier arrives quoted from the Go grammar and must be trimmed.
     assert_eq!(
-        resolver.resolve_go_import("\"example.com/app/internal/svc\""),
+        resolver.resolve_go_import("cmd/tool/main.go", "\"example.com/app/internal/svc\""),
         ["internal/svc/a.go", "internal/svc/b.go"],
         "a quoted specifier resolves exactly as its bare form does"
     );
 
     // Tier 2 — module prefix. Test files are excluded from the surface.
     assert_eq!(
-        resolver.resolve_go_import("example.com/app/internal/svc"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/app/internal/svc"),
         ["internal/svc/a.go", "internal/svc/b.go"],
         "an import under the module prefix resolves to that directory"
     );
 
     // Tier 1 — a `replace` directive outranks the module prefix.
     assert_eq!(
-        resolver.resolve_go_import("example.com/lib"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/lib"),
         ["local/lib/l.go"],
         "a replace directive redirects the import"
     );
 
     // Tier 3 — vendored copy.
     assert_eq!(
-        resolver.resolve_go_import("example.com/ext"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/ext"),
         ["vendor/example.com/ext/e.go"],
         "an import with no module match falls back to vendor/"
     );
 
-    // Tier 4 — directory suffix, for repositories whose module path is not
-    // reflected on disk.
-    assert_eq!(
-        resolver.resolve_go_import("other.com/x/deep/nested/pkg"),
-        ["deep/nested/pkg/n.go"],
-        "a directory that is a suffix of the import resolves it"
-    );
-
-    // Tier 4 requires at least two path components, so a single-segment
-    // directory can never be claimed by an unrelated import.
-    assert!(
-        resolver.resolve_go_import("other.com/x/tool").is_empty(),
-        "a one-component directory is too weak a signal to match on"
-    );
+    // Nothing maps it and a `go.mod` covers the importer: a dependency, even
+    // though the repository has a `deep/nested/pkg` of its own.
     assert!(
         resolver
-            .resolve_go_import("other.com/x/nested/pkg")
+            .resolve_go_import("cmd/tool/main.go", "other.com/x/deep/nested/pkg")
             .is_empty(),
-        "a partial suffix must not match"
+        "an import outside every module must not bind to a directory its path ends with"
     );
 
     // A bare specifier with no slash is a standard-library package.
     assert!(
-        resolver.resolve_go_import("fmt").is_empty(),
+        resolver
+            .resolve_go_import("cmd/tool/main.go", "fmt")
+            .is_empty(),
         "a stdlib import has no files in this repository"
     );
-    assert!(resolver.resolve_go_import("pkg").is_empty());
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "pkg")
+        .is_empty());
 
     // The module root itself holds no Go files here.
-    assert!(resolver.resolve_go_import("example.com/app").is_empty());
     assert!(resolver
-        .resolve_go_import("unknown.com/nope/deep")
+        .resolve_go_import("cmd/tool/main.go", "example.com/app")
+        .is_empty());
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "unknown.com/nope/deep")
         .is_empty());
 }
 
@@ -541,13 +550,15 @@ fn the_go_import_ladder_resolves_each_tier_in_order() {
 fn the_module_tier_resolves_what_no_weaker_tier_reaches() {
     let resolver = go_fixture();
     assert_eq!(
-        resolver.resolve_go_import("example.com/app/x"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/app/x"),
         ["x/y.go"],
         "a one-component package under the module prefix resolves only via the \
              module tier"
     );
     assert!(
-        resolver.resolve_go_import("other.com/q/x").is_empty(),
+        resolver
+            .resolve_go_import("cmd/tool/main.go", "other.com/q/x")
+            .is_empty(),
         "and without the prefix it must not resolve at all"
     );
 }
@@ -565,10 +576,189 @@ fn the_module_tier_resolves_what_no_weaker_tier_reaches() {
 fn the_longest_matching_module_prefix_wins() {
     let resolver = go_fixture();
     assert_eq!(
-        resolver.resolve_go_import("example.com/app/sub/inner"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/app/sub/inner"),
         ["othersub/inner/i.go"],
         "the nested module maps `sub/` to `othersub/`; the outer module would \
              have produced `sub/inner`, which holds nothing"
+    );
+}
+
+/// The suffix guess answers only for a file no `go.mod` covers.
+///
+/// Such a tree has nothing else to bind by. A `go.mod` in a subdirectory
+/// (`tools/go.mod` over a GOPATH-style root) covers its own files only, and
+/// must not take the guess away from the rest.
+#[test]
+#[cfg(feature = "parse")]
+fn the_suffix_tier_answers_only_for_files_no_go_mod_covers() {
+    let spec = "other.com/x/deep/nested/pkg";
+    for resolver in [
+        go_fixture_with_modules(&[]),
+        go_fixture_with_modules(&[module("othersub", "example.com/tools", &[])]),
+    ] {
+        assert_eq!(
+            resolver.resolve_go_import("cmd/tool/main.go", spec),
+            ["deep/nested/pkg/n.go"],
+            "a directory that is a suffix of the import resolves it"
+        );
+        // Tier 4 requires at least two path components, so a single-segment
+        // directory can never be claimed by an unrelated import.
+        assert!(
+            resolver
+                .resolve_go_import("cmd/tool/main.go", "other.com/x/tool")
+                .is_empty(),
+            "a one-component directory is too weak a signal to match on"
+        );
+        assert!(
+            resolver
+                .resolve_go_import("cmd/tool/main.go", "other.com/x/nested/pkg")
+                .is_empty(),
+            "a partial suffix must not match"
+        );
+    }
+
+    let nested = go_fixture_with_modules(&[module("othersub", "example.com/tools", &[])]);
+    assert!(
+        nested
+            .resolve_go_import("othersub/inner/i.go", spec)
+            .is_empty(),
+        "the nested module's own files are covered"
+    );
+    assert_eq!(
+        nested.resolve_go_import("othersub2/i.go", spec),
+        ["deep/nested/pkg/n.go"],
+        "a sibling whose name merely starts with the module's directory is not"
+    );
+}
+
+/// An import under a module's path whose directory holds no Go files is
+/// missing, not a namesake elsewhere in the tree.
+#[test]
+#[cfg(feature = "parse")]
+fn a_missing_package_of_a_module_does_not_bind_to_a_namesake() {
+    let resolver = go_fixture_with_modules(&[
+        module(
+            "",
+            "example.com/app",
+            &[("example.com/gone", "./not/there")],
+        ),
+        module("othersub", "example.com/app/sub", &[]),
+    ]);
+    for spec in [
+        "example.com/app/sub/deep/nested/pkg",
+        "example.com/app/v2/deep/nested/pkg",
+        "example.com/gone/deep/nested/pkg",
+        // Only a prefix that ends at a path separator is the module's.
+        "example.com/application/deep/nested/pkg",
+    ] {
+        assert!(
+            resolver
+                .resolve_go_import("cmd/tool/main.go", spec)
+                .is_empty(),
+            "{spec} is not in this repository"
+        );
+    }
+}
+
+/// `github.com/pkg/errors` beside an in-repo `pkg/errors`, end to end: no
+/// import edge, no call edge, and the call is filed as external, while the
+/// module's own import of the same directory still binds.
+#[test]
+#[cfg(feature = "parse")]
+fn a_dependency_does_not_bind_to_an_in_repo_directory_of_the_same_tail() {
+    use devmap_extract::extract_file;
+
+    let extractions = [
+        extract_file(
+            "cmd/ext.go",
+            "package cmd\nimport \"github.com/pkg/errors\"\nfunc Ext() error { return errors.New(\"x\") }\n",
+        ),
+        extract_file(
+            "cmd/own.go",
+            "package cmd\nimport \"example.com/app/pkg/errors\"\nfunc Own() error { return errors.New(\"x\") }\n",
+        ),
+        // The wrapper that imports the library it is named after.
+        extract_file(
+            "pkg/errors/errors.go",
+            "package errors\nimport base \"github.com/pkg/errors\"\nfunc New(m string) error { return base.New(m) }\n",
+        ),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_go_modules(&[module("", "example.com/app", &[])]);
+    resolver.index_extractions(&extractions);
+    let resolved = resolver.resolve_all(&extractions).unwrap();
+    let targets = |source: &str, kind: EdgeKind| -> Vec<&str> {
+        resolved
+            .edges
+            .iter()
+            .filter(|edge| edge.source_file == source && edge.edge_kind == kind)
+            .map(|edge| edge.target_file.as_str())
+            .collect()
+    };
+
+    assert_eq!(
+        targets("cmd/own.go", EdgeKind::Imports),
+        ["package:pkg/errors/errors"]
+    );
+    assert_eq!(
+        targets("cmd/own.go", EdgeKind::Calls),
+        ["pkg/errors/errors.go"]
+    );
+    for source in ["cmd/ext.go", "pkg/errors/errors.go"] {
+        assert_eq!(
+            targets(source, EdgeKind::Imports),
+            Vec::<&str>::new(),
+            "{source}"
+        );
+        assert_eq!(
+            targets(source, EdgeKind::Calls),
+            Vec::<&str>::new(),
+            "{source}"
+        );
+        assert!(
+            resolved.unresolved.iter().any(|site| {
+                site.source_file == source
+                    && site.callee_name == "New"
+                    && matches!(site.class, UnresolvedClass::External { .. })
+            }),
+            "{source}: errors.New belongs to the dependency: {:?}",
+            resolved.unresolved
+        );
+    }
+}
+
+/// Adding a `go.mod` that states the prefix already inferred changes answers
+/// (the suffix guess stops), so it must change the fingerprint reuse is keyed on.
+#[test]
+#[cfg(feature = "parse")]
+fn declaring_the_inferred_module_is_a_change_of_manifests() {
+    use devmap_extract::extract_file;
+
+    let extractions: Vec<_> = ["a.go", "b.go"]
+        .iter()
+        .map(|path| {
+            extract_file(
+                path,
+                "package zap\nimport \"go.uber.org/zap/zapcore\"\nvar _ = zapcore.Write\n",
+            )
+        })
+        .chain([extract_file(
+            "zapcore/core.go",
+            "package zapcore\nfunc Write() {}\n",
+        )])
+        .collect();
+    let mut inferred = Resolver::new();
+    inferred.index_extractions(&extractions);
+    assert_eq!(inferred.go_modules.len(), 1, "fixture precondition");
+    assert_eq!(inferred.go_modules[0].prefix, "go.uber.org/zap");
+    assert_eq!(inferred.go_modules[0].dir, INFERRED_GO_MODULE_DIR);
+
+    let mut declared = Resolver::new();
+    declared.index_go_modules(&[module("", "go.uber.org/zap", &[])]);
+    declared.index_extractions(&extractions);
+    assert_ne!(
+        inferred.compute_current_manifests_fingerprint(),
+        declared.compute_current_manifests_fingerprint()
     );
 }
 
@@ -584,9 +774,9 @@ fn the_longest_matching_module_prefix_wins() {
 #[test]
 #[cfg(feature = "parse")]
 fn only_go_files_contribute_suffix_tier_candidates() {
-    let resolver = go_fixture();
+    let resolver = go_fixture_with_modules(&[]);
     assert_eq!(
-        resolver.resolve_go_import("other.com/a/deep/nested/pkg"),
+        resolver.resolve_go_import("cmd/tool/main.go", "other.com/a/deep/nested/pkg"),
         ["deep/nested/pkg/n.go"],
         "a longer non-Go directory must not outrank the real Go package"
     );
@@ -652,10 +842,14 @@ fn cgos_pseudo_package_never_binds_to_a_real_directory() {
         "fixture precondition: a directory named C really is vendored"
     );
     assert!(
-        resolver.resolve_go_import("C").is_empty(),
+        resolver
+            .resolve_go_import("cmd/tool/main.go", "C")
+            .is_empty(),
         "`import \"C\"` must resolve to nothing even when `vendor/C/` exists"
     );
-    assert!(resolver.resolve_go_import("\"C\"").is_empty());
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "\"C\"")
+        .is_empty());
 }
 
 /// Equal-length module prefixes resolve deterministically, first declared.
@@ -670,7 +864,7 @@ fn cgos_pseudo_package_never_binds_to_a_real_directory() {
 fn equal_length_module_prefixes_resolve_deterministically() {
     let resolver = go_fixture();
     assert_eq!(
-        resolver.resolve_go_import("example.com/app/sub/inner"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/app/sub/inner"),
         ["othersub/inner/i.go"],
         "on a tie the first declared module wins, not the last"
     );
@@ -952,8 +1146,7 @@ fn go_replace_prefers_the_longest_matching_prefix() {
 
     // `apply_go_replace` returns (original spec, replacement target); the
     // replacement is the second element.
-    let (_, specific) = resolver
-        .apply_go_replace("example.com/lib/inner/pkg")
+    let (_, specific) = apply_go_replace(&resolver.go_modules, "example.com/lib/inner/pkg")
         .expect("replacement stays in the repository");
     assert_eq!(
         specific.as_deref(),
@@ -961,8 +1154,7 @@ fn go_replace_prefers_the_longest_matching_prefix() {
         "the longer prefix must win"
     );
 
-    let (_, general) = resolver
-        .apply_go_replace("example.com/lib/other")
+    let (_, general) = apply_go_replace(&resolver.go_modules, "example.com/lib/other")
         .expect("replacement stays in the repository");
     assert_eq!(
         general.as_deref(),
@@ -971,8 +1163,7 @@ fn go_replace_prefers_the_longest_matching_prefix() {
     );
 
     // A specifier matching neither prefix yields no replacement at all.
-    let (spec, untouched) = resolver
-        .apply_go_replace("other.com/thing")
+    let (spec, untouched) = apply_go_replace(&resolver.go_modules, "other.com/thing")
         .expect("replacement stays in the repository");
     assert_eq!(spec, "other.com/thing");
     assert_eq!(untouched, None, "a non-matching spec must not be rewritten");
@@ -993,8 +1184,7 @@ fn equal_length_replace_prefixes_resolve_to_the_first_declared() {
         module("sub", "m2", &[("example.com/dup", "./second")]),
     ]);
 
-    let (_, target) = resolver
-        .apply_go_replace("example.com/dup")
+    let (_, target) = apply_go_replace(&resolver.go_modules, "example.com/dup")
         .expect("replacement stays in the repository");
     assert_eq!(
         target.as_deref(),
@@ -1004,8 +1194,7 @@ fn equal_length_replace_prefixes_resolve_to_the_first_declared() {
 
     // Repeat: the answer must not depend on iteration order across calls.
     for _ in 0..3 {
-        let (_, again) = resolver
-            .apply_go_replace("example.com/dup")
+        let (_, again) = apply_go_replace(&resolver.go_modules, "example.com/dup")
             .expect("replacement stays in the repository");
         assert_eq!(again.as_deref(), Some("first"), "resolution must be stable");
     }
@@ -1020,8 +1209,7 @@ fn equal_length_replace_prefixes_resolve_to_the_first_declared() {
 fn local_replace_targets_are_recognised_by_either_marker() {
     let mut dot = Resolver::new();
     dot.index_go_modules(&[module("", "m", &[("example.com/a", "./local/a")])]);
-    let (_, dot_target) = dot
-        .apply_go_replace("example.com/a")
+    let (_, dot_target) = apply_go_replace(&dot.go_modules, "example.com/a")
         .expect("replacement stays in the repository");
     assert_eq!(
         dot_target.as_deref(),
@@ -1032,7 +1220,7 @@ fn local_replace_targets_are_recognised_by_either_marker() {
     let mut slash = Resolver::new();
     slash.index_go_modules(&[module("", "m", &[("example.com/b", "/abs/b")])]);
     assert_eq!(
-        slash.apply_go_replace("example.com/b"),
+        apply_go_replace(&slash.go_modules, "example.com/b"),
         None,
         "an absolute target has no repository-relative identity"
     );
@@ -1040,8 +1228,7 @@ fn local_replace_targets_are_recognised_by_either_marker() {
     // A module-path target (neither marker) stays a module path.
     let mut remote = Resolver::new();
     remote.index_go_modules(&[module("", "m", &[("example.com/c", "other.com/c")])]);
-    let (_, remote_target) = remote
-        .apply_go_replace("example.com/c")
+    let (_, remote_target) = apply_go_replace(&remote.go_modules, "example.com/c")
         .expect("replacement stays in the repository");
     assert_eq!(
         remote_target.as_deref(),
@@ -1092,21 +1279,21 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
     assert_eq!(resolver.go_files_in_dir("."), ["buffer.go", "handle.go"]);
     assert_eq!(resolver.go_files_in_dir("/"), ["buffer.go", "handle.go"]);
     assert_eq!(
-        resolver.resolve_go_import("example.com/pkg"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/pkg"),
         ["buffer.go", "handle.go"],
         "importing a root Go module must resolve root `.go` files"
     );
     assert_eq!(
-        resolver.resolve_go_import("example.com/pkg/sub"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/pkg/sub"),
         ["sub/sub.go"]
     );
     assert_eq!(
-        resolver.resolve_go_import("example.com/replaced"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/replaced"),
         ["buffer.go", "handle.go"],
         "a replace directive targeting `.` must resolve root `.go` files"
     );
     assert_eq!(
-        resolver.resolve_go_import("example.com/replaced/sub"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/replaced/sub"),
         ["sub/sub.go"],
         "a replace directive targeting `.` with a subpackage suffix must not prepend `/`"
     );
@@ -1130,7 +1317,7 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
     test_only_resolver.index_go_modules(&[module("", "example.com/pkg", &[])]);
     assert!(test_only_resolver.go_files_in_dir("").is_empty());
     assert!(test_only_resolver
-        .resolve_go_import("example.com/pkg")
+        .resolve_go_import("cmd/tool/main.go", "example.com/pkg")
         .is_empty());
     assert!(test_only_resolver.go_package_dirs().next().is_none());
 }
@@ -1195,18 +1382,18 @@ fn moduleless_go_repo_infers_prefix_from_shared_imports_cold_and_warm_identical(
 
     for (label, resolver) in [("cold", &cold_resolver), ("warm", &warm_resolver)] {
         assert_eq!(
-            resolver.resolve_go_import("go.uber.org/zap"),
+            resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap"),
             ["doc.go", "field.go", "logger.go"],
             "{label}: shared intra-repo imports must infer root module prefix"
         );
         assert_eq!(
-            resolver.resolve_go_import("go.uber.org/zap/zapcore"),
+            resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap/zapcore"),
             ["zapcore/core.go"],
             "{label}: shared intra-repo imports must resolve one-level subpackage"
         );
         assert!(
             resolver
-                .resolve_go_import("github.com/thirdparty/zapcore")
+                .resolve_go_import("cmd/tool/main.go", "github.com/thirdparty/zapcore")
                 .is_empty(),
             "{label}: unrelated third-party import must stay external"
         );
@@ -1331,18 +1518,18 @@ fn moduleless_go_repo_does_not_rely_on_source_code_import_comment_alone() {
     warm_resolver.index_extractions(&warm);
 
     assert_eq!(
-        cold_resolver.resolve_go_import("go.uber.org/zap"),
-        warm_resolver.resolve_go_import("go.uber.org/zap"),
+        cold_resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap"),
+        warm_resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap"),
         "cold and warm builds must agree on root import"
     );
     assert_eq!(
-        cold_resolver.resolve_go_import("go.uber.org/zap/zapcore"),
-        warm_resolver.resolve_go_import("go.uber.org/zap/zapcore"),
+        cold_resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap/zapcore"),
+        warm_resolver.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap/zapcore"),
         "cold and warm builds must agree on subpackage import"
     );
     assert!(
         cold_resolver
-            .resolve_go_import("go.uber.org/zap")
+            .resolve_go_import("cmd/tool/main.go", "go.uber.org/zap")
             .is_empty(),
         "must not read Extraction.source_code for canonical import comments"
     );
@@ -1381,7 +1568,7 @@ fn moduleless_go_repo_does_not_bind_colliding_third_party_leaf_directory() {
 
     assert!(
         resolver
-            .resolve_go_import("github.com/pkg/errors")
+            .resolve_go_import("cmd/tool/main.go", "github.com/pkg/errors")
             .is_empty(),
         "third-party github.com/pkg/errors must not be bound to local errors/ package"
     );
@@ -1429,13 +1616,13 @@ fn explicit_go_mod_skips_synthetic_module_inference() {
     resolver.index_extractions(&extractions);
 
     assert_eq!(
-        resolver.resolve_go_import("example.com/custom/zapcore"),
+        resolver.resolve_go_import("cmd/tool/main.go", "example.com/custom/zapcore"),
         ["zapcore/core.go"],
         "real go.mod prefix must resolve"
     );
     assert!(
         resolver
-            .resolve_go_import("go.uber.org/zap/zapcore")
+            .resolve_go_import("cmd/tool/main.go", "go.uber.org/zap/zapcore")
             .is_empty(),
         "synthetic inference must be skipped when go.mod is present"
     );
@@ -1477,12 +1664,12 @@ fn moduleless_go_repo_snapshot_roundtrip_preserves_synthetic_module() {
         .expect("deserialize snapshot with unchanged empty manifests");
 
     assert_eq!(
-        restored.resolve_go_import("go.uber.org/zap/zapcore"),
+        restored.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap/zapcore"),
         ["zapcore/core.go"],
         "snapshot restore must preserve synthetic Go module for subpackage imports"
     );
     assert_eq!(
-        restored.resolve_go_import("go.uber.org/zap"),
+        restored.resolve_go_import("cmd/tool/main.go", "go.uber.org/zap"),
         ["logger.go", "sugar.go"],
         "snapshot restore must preserve synthetic Go module for root imports"
     );

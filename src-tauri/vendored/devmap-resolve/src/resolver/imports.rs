@@ -1,5 +1,140 @@
 use super::*;
 
+/// The `dir` of the root module [`Resolver::infer_synthetic_go_module`] makes up.
+///
+/// A `go.mod` at the root has `""`. The two spellings name the same directory
+/// and must stay distinct: an inferred prefix maps the imports it matches but
+/// says nothing about the rest, and because the module list is fingerprinted
+/// as written, adding a real `go.mod` with the prefix that had been inferred
+/// invalidates the resolutions made under the guess.
+pub(super) const INFERRED_GO_MODULE_DIR: &str = ".";
+
+/// Where a Go import path leads, as far as the repository's `go.mod` files say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoImport {
+    /// The package in this directory (`""` or `"."` for the root).
+    Package(String),
+    /// Nothing in this repository: the standard library, cgo, or a dependency.
+    Outside,
+    /// No rule matched and no `go.mod` covers the importing file, so the
+    /// import may still name a directory of the repository.
+    Undeclared,
+}
+
+/// Resolve `spec`, imported by the file `importer`, the way the go command
+/// does: `replace` directives, then the longest module path that prefixes it,
+/// then `vendor/`. An import none of them maps, written in a file that a
+/// declared module covers, is outside the repository, whatever its path
+/// happens to end with.
+///
+/// `holds_go` says whether a repo-relative directory has importable Go files.
+/// The full build and the stacked lane both answer through this function, so
+/// they cannot disagree about which imports leave the repository.
+pub fn go_import(
+    modules: &[GoModule],
+    importer: &str,
+    spec: &str,
+    holds_go: impl Fn(&str) -> bool,
+) -> GoImport {
+    if spec.is_empty() || spec == "C" {
+        return GoImport::Outside;
+    }
+    let Some((_, replaced)) = apply_go_replace(modules, spec) else {
+        return GoImport::Outside;
+    };
+    if let Some(dir) = replaced.filter(|dir| holds_go(dir)) {
+        return GoImport::Package(dir);
+    }
+
+    let mut best: Option<(&GoModule, &str)> = None;
+    for module in modules {
+        let Some(rel) = go_path_under(spec, &module.prefix) else {
+            continue;
+        };
+        if best.is_none_or(|(current, _)| module.prefix.len() > current.prefix.len()) {
+            best = Some((module, rel));
+        }
+    }
+    if let Some((module, rel)) = best {
+        let module_is_root = module.dir.is_empty() || module.dir == ".";
+        let dir = if rel.is_empty() {
+            module.dir.clone()
+        } else if module_is_root {
+            rel.to_string()
+        } else {
+            format!("{}/{rel}", module.dir)
+        };
+        if holds_go(&dir) {
+            return GoImport::Package(dir);
+        }
+    }
+
+    let vendored = format!("vendor/{spec}");
+    if holds_go(&vendored) {
+        return GoImport::Package(vendored);
+    }
+
+    let covered = modules.iter().any(|module| {
+        module.dir != INFERRED_GO_MODULE_DIR
+            && (module.dir.is_empty() || go_path_under(importer, &module.dir).is_some())
+    });
+    if covered {
+        GoImport::Outside
+    } else {
+        GoImport::Undeclared
+    }
+}
+
+/// `path` relative to `base` when it is `base` or lies under it.
+fn go_path_under<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(base)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix('/')
+}
+
+pub(super) fn apply_go_replace(
+    modules: &[GoModule],
+    spec: &str,
+) -> Option<(String, Option<String>)> {
+    let mut best: Option<(&GoModule, &(String, String))> = None;
+    for module in modules {
+        for replace in &module.replaces {
+            if spec == replace.0 || spec.starts_with(&format!("{}/", replace.0)) {
+                let better = best.is_none_or(|(_, current)| replace.0.len() > current.0.len());
+                if better {
+                    best = Some((module, replace));
+                }
+            }
+        }
+    }
+    let Some((module, (from, to))) = best else {
+        return Some((spec.to_string(), None));
+    };
+    let suffix = spec[from.len()..].trim_start_matches('/');
+    let joined = if to.starts_with('.') || to.starts_with('/') {
+        let base = if module.dir.is_empty() {
+            "."
+        } else {
+            module.dir.as_str()
+        };
+        let replaced = crate::importpath::normalize_rel(base, to)?;
+        if suffix.is_empty() {
+            replaced
+        } else if replaced.is_empty() {
+            suffix.to_string()
+        } else {
+            format!("{replaced}/{suffix}")
+        }
+    } else if suffix.is_empty() {
+        to.clone()
+    } else {
+        format!("{to}/{suffix}")
+    };
+    Some((spec.to_string(), Some(joined)))
+}
+
 impl Resolver {
     pub(super) fn go_import_edge_targets(&self, files: &[String]) -> Vec<String> {
         let mut nodes = BTreeSet::new();
@@ -73,7 +208,7 @@ impl Resolver {
 
     /// The package identifier implied by the trailing segment of a Go import
     /// path, ignoring a major-version suffix such as `/v2`.
-    fn go_import_trailing_package(spec: &str) -> Option<&str> {
+    pub fn go_import_trailing_package(spec: &str) -> Option<&str> {
         let mut parts = spec.rsplit('/').filter(|part| !part.is_empty());
         let last = parts.next()?;
         if last.len() > 1 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit())
@@ -225,105 +360,35 @@ impl Resolver {
         }
         Some(GoModule {
             prefix: best_prefix.clone(),
-            dir: String::new(),
+            dir: INFERRED_GO_MODULE_DIR.to_string(),
             replaces: Vec::new(),
         })
     }
 
-    pub(super) fn apply_go_replace(&self, spec: &str) -> Option<(String, Option<String>)> {
-        let mut best: Option<(&GoModule, &(String, String))> = None;
-        for module in &self.go_modules {
-            for replace in &module.replaces {
-                if spec == replace.0 || spec.starts_with(&format!("{}/", replace.0)) {
-                    let better = best.is_none_or(|(_, current)| replace.0.len() > current.0.len());
-                    if better {
-                        best = Some((module, replace));
-                    }
-                }
-            }
-        }
-        let Some((module, (from, to))) = best else {
-            return Some((spec.to_string(), None));
-        };
-        let suffix = spec[from.len()..].trim_start_matches('/');
-        let joined = if to.starts_with('.') || to.starts_with('/') {
-            let base = if module.dir.is_empty() {
-                "."
-            } else {
-                module.dir.as_str()
-            };
-            let replaced = Self::normalize_rel(base, to)?;
-            if suffix.is_empty() {
-                replaced
-            } else if replaced.is_empty() {
-                suffix.to_string()
-            } else {
-                format!("{replaced}/{suffix}")
-            }
-        } else if suffix.is_empty() {
-            to.clone()
-        } else {
-            format!("{to}/{suffix}")
-        };
-        Some((spec.to_string(), Some(joined)))
-    }
-
-    pub(super) fn resolve_go_import(&self, specifier: &str) -> Vec<String> {
+    /// The importable files of the package `specifier` names in `importer`.
+    ///
+    /// The `go.mod` files decide first ([`go_import`]). Only an importer that
+    /// none of them covers falls back to the unique longest directory that is a
+    /// suffix of the import path, which is a guess: it is how a tree without a
+    /// readable `go.mod` binds at all, and in a declared module it would bind
+    /// `github.com/pkg/errors` to the module's own `pkg/errors`.
+    pub(super) fn resolve_go_import(&self, importer: &str, specifier: &str) -> Vec<String> {
         let spec = specifier.trim_matches('"').trim();
-        if spec.is_empty() || spec == "C" {
-            return Vec::new();
+        match go_import(&self.go_modules, importer, spec, |dir| {
+            !self.go_files_in_dir(dir).is_empty()
+        }) {
+            GoImport::Package(dir) => return self.go_files_in_dir(&dir),
+            GoImport::Outside => return Vec::new(),
+            GoImport::Undeclared => {}
         }
-        let Some((original, replaced)) = self.apply_go_replace(spec) else {
-            return Vec::new();
-        };
-        if let Some(replaced_dir) = replaced {
-            let files = self.go_files_in_dir(&replaced_dir);
-            if !files.is_empty() {
-                return files;
-            }
-        }
-
-        let mut best_module: Option<&GoModule> = None;
-        for module in &self.go_modules {
-            if original == module.prefix || original.starts_with(&format!("{}/", module.prefix)) {
-                let better =
-                    best_module.is_none_or(|current| module.prefix.len() > current.prefix.len());
-                if better {
-                    best_module = Some(module);
-                }
-            }
-        }
-        if let Some(module) = best_module {
-            let rel = original[module.prefix.len()..].trim_start_matches('/');
-            let module_is_root = module.dir.is_empty() || module.dir == ".";
-            let target_dir = if rel.is_empty() {
-                module.dir.clone()
-            } else if module_is_root {
-                rel.to_string()
-            } else {
-                format!("{}/{}", module.dir, rel)
-            };
-            let files = self.go_files_in_dir(&target_dir);
-            if !files.is_empty() {
-                return files;
-            }
-        }
-
-        let vendor = format!("vendor/{original}");
-        let vendor_files = self.go_files_in_dir(&vendor);
-        if !vendor_files.is_empty() {
-            return vendor_files;
-        }
-
-        if !original.contains('/') {
+        if !spec.contains('/') {
             return Vec::new();
         }
         let mut matches: Vec<(usize, String)> = self
             .go_package_dirs()
             .filter(|dir| {
                 let components = dir.split('/').filter(|part| !part.is_empty()).count();
-                components >= 2
-                    && (original == dir.as_str() || original.ends_with(&format!("/{dir}")))
+                components >= 2 && (spec == dir.as_str() || spec.ends_with(&format!("/{dir}")))
             })
             .map(|dir| (dir.len(), dir))
             .collect();
@@ -346,7 +411,7 @@ impl Resolver {
     ) -> Vec<ResolvedImportTarget> {
         if lang == "go" {
             return self
-                .resolve_go_import(specifier)
+                .resolve_go_import(current_file, specifier)
                 .into_iter()
                 .map(ResolvedImportTarget::exact)
                 .collect();

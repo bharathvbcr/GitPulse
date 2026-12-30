@@ -16,14 +16,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Upgrade
 
 - **The DevMap store moves one way from schema 29 to schema 48.** Each repository's
-  index is rebuilt once. The reader floor is 30: a `devmap` CLI or `waylode-mcp` that
-  reads only schema 29 (including the beta.1 builds) cannot read the new index, and an
-  earlier `devmap` that can read it refuses to write it. After updating the app, update
+  index is rebuilt once. The reader floor is 48: a `devmap` CLI or `waylode-mcp` below
+  schema 48, beta.1 builds included, can neither read nor write it. After updating, update
   a separately installed `devmap` CLI too. Run **Settings → Agents → Connect your
   agent** again so agents start the `waylode-mcp` that ships with this version.
 - **The task board moves one way to dc-store schema 12 and workbench schema 20**
   (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
   and DevCouncil together. Waylode keeps a backup beside the board.
+- **DevCouncil and Manvi are pinned for beta 2.** Each index is resolved once more
+  (resolution epoch 51), and some Go import links change. While a worktree record cannot
+  be read, only a program you cannot change is run, and a `.devcouncil` in your home
+  folder no longer makes the folders under it one project.
 
 ### Added
 

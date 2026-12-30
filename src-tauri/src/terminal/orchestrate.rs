@@ -373,7 +373,8 @@ struct AgentsHere {
     reports: u64,
     /// The person pressed Escape in a turn, and nothing since says that the turn went on or that
     /// a line was sent: the agent may have put the interrupted prompt back on the person's line.
-    prompt_put_back: bool,
+    /// These are the sessions whose turn it may have been; empty when nothing is held back.
+    prompt_put_back: Vec<String>,
 }
 
 impl AgentsHere {
@@ -398,8 +399,13 @@ impl AgentsHere {
             if self.list.len() >= MAX_AGENTS_HERE {
                 self.forget_one();
             }
-            // Either the turn went on and ran it, or the person sent something that started it.
-            self.prompt_put_back = false;
+            // Either the turn went on and ran it, or the person sent something that started it. With
+            // another agent at work beside it, that one may have run it, which says nothing.
+            let held = &self.prompt_put_back;
+            let beside = |a: &AgentHere| a.in_turn() && !held.contains(&a.session);
+            if held.len() < 2 && !self.list.iter().any(beside) {
+                self.prompt_put_back.clear();
+            }
             self.list.push(AgentHere {
                 session: session.to_owned(),
                 turn: None,
@@ -453,9 +459,28 @@ impl AgentsHere {
         }
     }
 
-    /// The person pressed Escape with no dialog open.
+    /// The person pressed Escape with no dialog open. It was for the agent that has their line, if
+    /// that is in a turn. A new conversation does not have the line in its first turn, so with no
+    /// such agent it can have been for any that is in one, and for one that has the line and whose
+    /// turn is only in doubt.
     fn escape_pressed(&mut self) {
-        self.prompt_put_back |= self.list.iter().any(|agent| agent.turn.is_some());
+        let has_line = self.list.iter().any(|agent| agent.line && agent.in_turn());
+        for agent in &self.list {
+            let meant = if agent.line {
+                agent.turn.is_some()
+            } else {
+                !has_line && agent.in_turn()
+            };
+            if meant && !self.prompt_put_back.contains(&agent.session) {
+                self.prompt_put_back.push(agent.session.clone());
+            }
+        }
+    }
+
+    /// Agent `session` went on with its turn, ended it, or is gone: nothing of it is on the
+    /// person's line. That says nothing about another agent that the Escape can have been for.
+    fn nothing_put_back_by(&mut self, session: &str) {
+        self.prompt_put_back.retain(|held| held != session);
     }
 
     /// Takes in what agent `session` reported, not a subagent of it. `runs_again` is set for an
@@ -492,9 +517,8 @@ impl AgentsHere {
                 agent.interrupted = None;
                 agent.in_doubt = false;
                 agent.heard = number;
-                let had_line = agent.line;
                 agent.line |= takes_line;
-                self.prompt_put_back &= !had_line;
+                self.nothing_put_back_by(session);
             }
             "tool_finished" | "permission_request" => {
                 let Some(agent) = self.find(session).filter(|agent| agent.turn.is_some()) else {
@@ -510,7 +534,7 @@ impl AgentsHere {
                     agent.interrupted = None;
                     agent.in_doubt &= !agent.line;
                     agent.heard = number;
-                    self.prompt_put_back &= !agent.line;
+                    self.nothing_put_back_by(session);
                 }
             }
             "turn_finished" | "agent_completed" | "idle_prompt" | "error" => {
@@ -521,8 +545,8 @@ impl AgentsHere {
                 agent.interrupted = None;
                 agent.in_doubt = false;
                 // That an agent waits for the person is also said after an interruption.
-                if matches!(event, "turn_finished" | "agent_completed") {
-                    self.prompt_put_back &= !line;
+                if event != "idle_prompt" {
+                    self.nothing_put_back_by(session);
                 }
                 // What it ran as a tool call is over with the turn, also when it was killed. What it
                 // left running in the background is not, now or in an earlier turn.
@@ -540,9 +564,8 @@ impl AgentsHere {
     fn end(&mut self, session: &str) -> bool {
         let at = self.list.iter().position(|a| a.session == session);
         at.is_some_and(|at| {
-            let agent = self.list.remove(at);
-            self.prompt_put_back &= !agent.line;
-            agent.turn.is_some()
+            self.nothing_put_back_by(session);
+            self.list.remove(at).turn.is_some()
         })
     }
 }
@@ -1445,6 +1468,9 @@ fn doubt_killed_agents(session_id: &str, record: &mut OrchestratedRecord) -> Opt
             agent.line = false;
         }
     }
+    for session in &left {
+        record.agents.nothing_put_back_by(session);
+    }
     let says_work = tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state));
     if lost_turn && says_work && !record.agents.any_in_turn() {
         crate::terminal::apply_telemetry_events(
@@ -2211,7 +2237,7 @@ impl OrchestrationRegistry {
                             rec.agents.escape_pressed();
                         } else if let Some(dirty) = line_after(bytes, rec.launcher == "shell") {
                             rec.human_dirty_prompt = dirty;
-                            rec.agents.prompt_put_back = false;
+                            rec.agents.prompt_put_back.clear();
                         }
                     }
                     InputOrigin::Orchestrator | InputOrigin::PeerWake => {
@@ -3819,7 +3845,7 @@ fn typing_hold(
         );
     }
     let typing = rec.human_dirty_prompt
-        || rec.agents.prompt_put_back
+        || !rec.agents.prompt_put_back.is_empty()
         || rec
             .last_human_input_ms
             .is_some_and(|ms| now_ms.saturating_sub(ms) < HUMAN_TYPING_GRACE_MS);
@@ -12811,6 +12837,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// The hold after Escape ends with the turn it was for, whoever has the line, and an Escape that
+    /// no turn can have been meant by starts none.
+    #[test]
+    fn the_hold_after_escape_ends_with_the_turn_it_was_for() {
+        let now = Instant::now();
+        let note = |agents: &mut AgentsHere, event: &str, session: &str| {
+            agents.note(event, session, false, false, now);
+        };
+        let held = |agents: &AgentsHere| !agents.prompt_put_back.is_empty();
+
+        // A new conversation does not have the line in its first turn: the one before it does.
+        for ends in ["tool_finished", "turn_finished", "error", "gone"] {
+            let mut agents = AgentsHere::default();
+            for event in ["prompt_submitted", "turn_finished"] {
+                note(&mut agents, event, "one");
+            }
+            note(&mut agents, "prompt_submitted", "two");
+            assert!(!agents.has_line(Some("two")));
+            agents.escape_pressed();
+            assert!(held(&agents), "{ends}");
+            note(&mut agents, "idle_prompt", "one");
+            assert!(held(&agents), "{ends}");
+            if ends == "gone" {
+                agents.end("two");
+            } else {
+                note(&mut agents, ends, "two");
+            }
+            assert!(!held(&agents), "{ends}");
+        }
+
+        // One that was killed as a tool call is in no turn, once the agent that ran it is done.
+        let mut agents = AgentsHere::default();
+        note(&mut agents, "prompt_submitted", "main");
+        note(&mut agents, "prompt_submitted", "killed");
+        note(&mut agents, "turn_finished", "main");
+        agents.escape_pressed();
+        assert!(!held(&agents));
+
+        // What an agent at work beside it starts says nothing about the person's line.
+        let mut agents = AgentsHere::default();
+        note(&mut agents, "prompt_submitted", "own");
+        note(&mut agents, "prompt_submitted", "aside");
+        agents.escape_pressed();
+        note(&mut agents, "session_start", "run by aside");
+        assert!(held(&agents));
+        note(&mut agents, "turn_finished", "own");
+        assert!(!held(&agents));
+    }
+
+    /// Where the Escape can have been for more than one agent, what one of them reports says nothing
+    /// about the line of another: the hold stays until each of them has shown that it is not on it.
+    #[test]
+    fn the_hold_after_escape_stays_for_every_agent_it_can_have_been_for() {
+        let start = Instant::now();
+        let later = start + INTERRUPTED_CALL_GRACE;
+        let note = |agents: &mut AgentsHere, event: &str, session: &str| {
+            agents.note(event, session, false, false, later);
+        };
+        let escape = |agents: &mut AgentsHere| {
+            agents.key_pressed(start);
+            agents.escape_pressed();
+        };
+        let held = |agents: &AgentsHere| !agents.prompt_put_back.is_empty();
+
+        // A new conversation without the line, and another agent at work beside it.
+        for ends in ["tool_finished", "turn_finished", "error", "gone"] {
+            let mut agents = AgentsHere::default();
+            for event in ["prompt_submitted", "turn_finished"] {
+                note(&mut agents, event, "one");
+            }
+            note(&mut agents, "prompt_submitted", "two");
+            note(&mut agents, "prompt_submitted", "aside");
+            escape(&mut agents);
+            // What one of them starts does not say that the other went on.
+            note(&mut agents, "session_start", "run by aside");
+            assert!(held(&agents), "{ends}");
+            if ends == "gone" {
+                agents.end("aside");
+            } else {
+                note(&mut agents, ends, "aside");
+            }
+            assert!(held(&agents), "{ends}");
+            note(&mut agents, "turn_finished", "two");
+            assert!(!held(&agents), "{ends}");
+        }
+
+        // A prompt of another agent after a first Escape puts the one that has the line in doubt.
+        // The next Escape can still have been for it, whether the other one is in its turn or not.
+        for other_is_done in [false, true] {
+            let mut agents = AgentsHere::default();
+            note(&mut agents, "prompt_submitted", "own");
+            escape(&mut agents);
+            note(&mut agents, "prompt_submitted", "other");
+            assert!(agents.find("own").unwrap().in_doubt);
+            if other_is_done {
+                note(&mut agents, "turn_finished", "other");
+            }
+            escape(&mut agents);
+            assert!(held(&agents), "{other_is_done}");
+            note(&mut agents, "turn_finished", "other");
+            assert!(held(&agents), "{other_is_done}");
+            note(&mut agents, "tool_finished", "own");
+            assert!(!held(&agents), "{other_is_done}");
+        }
+    }
+
     /// An agent waits in the background while a command of the shell runs any number of others.
     /// That it is in the background is not forgotten for them: its next prompt comes while that
     /// command runs, and the turn is not over with the command.
@@ -12867,6 +12999,16 @@ pub(crate) mod tests {
         assert!(in_turn(true));
         assert!(!in_turn(false));
 
+        // An interrupted prompt that it put back on its line is gone with it.
+        let held = || {
+            !state.orchestration.lock().sessions["term-100-b"]
+                .agents
+                .prompt_put_back
+                .is_empty()
+        };
+        person_presses(&state, b"\x1b");
+        assert!(held());
+
         // The next agent is not one it started, and leaves nothing of it behind.
         let prints = |bytes: &[u8]| {
             state
@@ -12877,6 +13019,7 @@ pub(crate) mod tests {
             assert!(sync.caught_up);
         };
         prints(b"\x1b]133;D;137\x07\x1b]133;A\x07\x1b]6973;prompt;key\x07");
+        assert!(!held());
         prints(b"\x1b]133;C\x07");
         for event in ["session_start", "prompt_submitted", "session_ended"] {
             let mut notice = hook_report("term-100-b", event, None);
