@@ -6659,6 +6659,11 @@ fn upsert_peer_checked(
     with_bus_lock(&lanes_dir, true, || {
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
+        if let Some(ended) = writer.and_then(|w| {
+            ended_holder(&state.peers, w, asked_id.as_deref()?, asked_sid.as_deref()?)
+        }) {
+            state.peers.remove(ended);
+        }
         let edit = match decide(&state.peers, now) {
             Err(refusal) => return Ok(Err(refusal)),
             Ok(PeerChange::Unchanged(record)) => return Ok(Ok(*record)),
@@ -6707,6 +6712,42 @@ fn upsert_peer_checked(
         })?;
         Ok(Ok(record))
     })?
+}
+
+/// The record of the peer that had the id `peer_id` before, when that id is free to an agent that
+/// proves itself and gives `session` as its own: the session it is bound to is over for good. The
+/// claims made for the id since then wait for the next agent under it, and a record that stayed
+/// would keep them from it. Nothing else in the record is about the new agent, so it goes as a
+/// whole. The ended session is not to be had this way: a record that has `session` and is not the
+/// writer's keeps the id closed.
+fn ended_holder(
+    peers: &[PeerRecord],
+    writer: &PeerWriter,
+    peer_id: &str,
+    session: &str,
+) -> Option<usize> {
+    let mine = match writer {
+        PeerWriter::Session {
+            provider_session_id,
+        } => std::slice::from_ref(provider_session_id),
+        PeerWriter::Process {
+            provider_session_ids,
+        } => provider_session_ids.as_slice(),
+        PeerWriter::Person | PeerWriter::Unproven => return None,
+    };
+    let is_mine = |held: &str| mine.iter().any(|own| own.trim().eq_ignore_ascii_case(held));
+    let another_has =
+        |p: &PeerRecord| p.provider_session_id.as_deref() == Some(session) && !is_mine(session);
+    if peers.iter().any(another_has) {
+        return None;
+    }
+    peers.iter().position(|p| {
+        p.peer_id == peer_id
+            && p.provider_session_id
+                .as_deref()
+                .is_some_and(|held| held != session && !is_mine(held))
+            && peer_has_ended(peers, p)
+    })
 }
 
 /// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
@@ -7812,13 +7853,24 @@ pub(crate) fn list_reconciled_peers_with_tree(
         let runs_in = sid_lower
             .as_deref()
             .filter(|_| peer.provider == "claude")
-            .and_then(|sid| claude_by_sid.get(sid).map(|sess| (sid, *sess)))
-            .filter(|(sid, sess)| {
-                let seen = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
-                related_cover.get(&idx) == Some(&sess.pid)
-                    || !recorded_process_may_run(&peer, sid, seen, alive_probe)
-            })
-            .map(|(_, sess)| sess);
+            .and_then(|sid| {
+                let in_its_pid = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
+                // Seen there itself, with another start than the recorded one: on Linux a clock
+                // step moves the start of every process. A caller reads its own as the scan does.
+                if let Some(sess) = in_its_pid.filter(|sess| {
+                    !same_start(peer.proc_start_ns, sess)
+                        && sess
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|runs| runs.eq_ignore_ascii_case(sid))
+                }) {
+                    return Some(sess);
+                }
+                claude_by_sid.get(sid).copied().filter(|sess| {
+                    related_cover.get(&idx) == Some(&sess.pid)
+                        || !recorded_process_may_run(&peer, sid, in_its_pid, alive_probe)
+                })
+            });
         let mut seen = runs_in
             .or_else(|| {
                 let (sess, _) = live_by_pid.get(&peer.pid?)?;

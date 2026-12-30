@@ -102,13 +102,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the name still held, even from another branch. It now keeps what another agent
   transferred to it and what it holds for the same branch, and says in `warnings` when
   others were dropped. An empty list now means none. Claims for a worker that has ended
-  are no longer bound to its old process, which dropped them before the next one started.
+  are no longer bound to its old process, which dropped them before the next one started,
+  and the next one gets the name with them when it registers with its own session id.
+  Until now the name stayed closed to it.
 - **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
   session, or a resumed one whose record no Waylode hook updated, was refused as an
   impostor of itself: it could not register, read its inbox or send. It can now, and its
   claims come with it. While its process runs, a kickoff does not replace those claims,
   also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
-  names the session the agent has now, and how to free the name. An agent that took
+  says how the agent goes on with them, and how to free the name. An agent that took
   another name meanwhile gets the first one back by registering under it, and answers to
   both. A registration no longer shows an ended session as running unless its agent runs
   it again, and a session whose end no hook could record does not cost the agent its name
@@ -117,7 +119,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   session now speaks for it, in whichever repository that is, and the session of another
   running Claude Code process, or the process of a running peer that cannot share it, is
   refused in a registration. A peer that gave no session id has no such protection: any agent can
-  still remove its record.
+  still remove its record. An agent is also still known after a clock step on Linux, which
+  moves the recorded start of every process.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without

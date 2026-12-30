@@ -43,7 +43,7 @@ Use Waylode's A2A tools to coordinate parallel agents in the worktrees of one cl
 - **`callsign`**: one agent's unique short name, given by Waylode or chosen at registration. Address `amber-otter` or `@amber-otter`.
 - **`role`** (what it does) and **`job_id`** (which job): several agents may share one. An empty string clears it; both filter `waylode_agent_peers`.
 - An exact id wins over a callsign, and a callsign over a role that one live peer holds. **`role:<name>` and `job:<id>`** reach every live peer that has it except you, at most 32, and refuse rather than send to nobody.
-- All of it is self-claimed. `name_taken` comes with a free name; a dead peer's is free after 2 hours.
+- All of it is self-claimed. `name_taken` comes with a free name; a dead peer's is free after 2 hours, its `peer_id` at once to a session of your own.
 
 ## 2. Direct, multi-peer, and broadcast messaging
 
