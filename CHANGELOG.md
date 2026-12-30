@@ -13,6 +13,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Follow a finding of a Manvi pull request review to its line.** The place of a
+  finding is a button that opens the diff there. It is plain text while the files
+  shown are of another commit than the pull request, or when the line is not one of
+  the commit reviewed.
 - **Settle simple conflicts by rule** in the Worktrees panel, for merging or restacking
   one branch. It is off until you turn it on and confirm, no agent tool or repository
   can turn it on, and an organization's policy can forbid it. It covers imports, manifest keys and
@@ -37,6 +41,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Landing a batch or the winner of a race names the files it settled by rule**, in the
   app, in `waylode_worktree_merge_batch`, in `waylode-worktree` and in the merge commit.
   It used to settle them without saying so.
+
+### Fixed
+
+- **A weakened Manvi pull request review says so.** The result now names what Manvi
+  reported: a dropped answer format, unreadable notes from earlier reviews, limits
+  that findings or reviewers reached, and findings it couldn't place on a line. Before,
+  these were left out without a word.
+- **A Manvi pull request review that runs out of time says that.** The message also
+  says that the review may still have used credits when it went to the Claude API.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
@@ -1061,7 +1074,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   "Collisions unverified" and the tooltip says what was left out. They say so too
   when the check itself failed. An overlap it did find shows as a minimum,
   such as "3+ cross-worktree collisions".
-- **A file claim could be lost after a crash.** If a crash had cut off the last claim
+- **The last line of a terminal could be missing.** On Linux, and perhaps on a Mac, what a program
+  printed right before it exited was sometimes left out of the terminal and its saved output.
+- **A file claim could be lost after a crash, on Mac and Linux.** If a crash had cut off the last claim
   on file, the next one was lost too when another repository's claims were being
   compacted at that moment.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
@@ -1088,6 +1103,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Manvi over ssh.** Resuming a conversation first ends an agent left running for it
   on the host. "Reconnected" shows only once the host has answered, a turn cut off by
   a drop is closed, and a changed host key is told apart from an unknown one.
+- **File names on an SSH host.** A changed file with a quote in its name could run a
+  command on a host whose login shell is fish when you opened its diff. It cannot any
+  more, and names with a quote, a backslash or a `!` open under fish and csh.
+- **One unknown menu entry no longer freezes the native menu.** The menu bar, tray and
+  status popover refused a whole update over a single entry they did not know, and logged
+  it on every refresh. That entry is now left out, named once in Diagnostics, and the
+  rest of the menu stays current.
 - The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
   page refreshes while it is being worked out.
 - A refresh whose pull request listing failed keeps the list and the open pull

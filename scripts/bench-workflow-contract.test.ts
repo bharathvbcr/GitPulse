@@ -180,7 +180,11 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier1).not.toMatch(/\bneeds:\s*benches-dedicated-macos/);
     expect(tier2).not.toMatch(/\bneeds:\s*benches\b/);
 
-    // Hardened self-hosted trigger: trusted repo + main ref + schedule or explicit dispatch only.
+    // Hardened self-hosted trigger: trusted repo + main ref + explicit dispatch only.
+    // Never on a schedule: a run waits a day for a runner that is not online, then counts as cancelled.
+    const tier2If = tier2.slice(tier2.indexOf("if: >-"), tier2.indexOf("runs-on:"));
+    expect(tier2If).toMatch(/github\.event_name == 'workflow_dispatch' &&\s+inputs\.run_dedicated_macos == true/);
+    expect(tier2If).not.toMatch(/schedule/);
     expect(tier2).toMatch(/github\.repository == 'bharathvbcr\/GitPulse'/);
     expect(tier2).toMatch(/github\.ref == 'refs\/heads\/main'/);
     expect(tier2).toMatch(/runs-on:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*dedicated-macos-aarch64\]/);

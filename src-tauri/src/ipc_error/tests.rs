@@ -125,6 +125,15 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             assert_eq!(stopped.message(), message, "the committed message");
             run_command(|| Err::<(), _>(stopped)).expect_err("the body failed")
         }
+        IpcErrorKind::MenuActionRefused => {
+            let mut state = crate::desktop::state::MenuState::default();
+            state.enabled.push("section:insights:retired".into());
+            let refused = state
+                .validate_for_ipc()
+                .expect_err("an unknown id is refused");
+            assert_eq!(refused.message, message, "the committed message");
+            refused
+        }
         _ => written_as(kind, message),
     }
 }
@@ -168,7 +177,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::RemoteCancelled
             | IpcErrorKind::NotAGitRepository
             | IpcErrorKind::PreRemoveHookFailed
-            | IpcErrorKind::HostPressure => {}
+            | IpcErrorKind::HostPressure
+            | IpcErrorKind::MenuActionRefused => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
