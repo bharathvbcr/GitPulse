@@ -21,6 +21,8 @@ pub mod bench;
 pub mod diff;
 pub mod explorer;
 pub mod lappi_settings;
+pub mod repo_tabs;
+mod strip;
 #[cfg(feature = "waylode-backend")]
 pub mod waylode_backend;
 

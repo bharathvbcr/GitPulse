@@ -185,3 +185,26 @@ Keys: `n`/`p` next and previous change, `]`/`[` next and previous file, `s` unif
 | | word diff, first screen | 109.638 | 20.828 | 5.3× |
 
 The native view alone, headless, takes 2.1, 25.6 and 26.7 ms to open those three and 1.1, 1.3 and 23.5 ms per page down. That excludes the GPU and text shaping, so a real window costs more. On long changed lines a page down does not fit a 60 Hz frame. There is no measurement against `DiffViewer.svelte` itself.
+
+## 9. Repository Strip (`RepoTabsView`)
+
+A fourth view, under the same gate: `RepoTabBar.svelte` stays the shipping strip, and its TypeScript rules are deleted only when this view replaces it.
+
+**Why.** On macOS, WebKit scrolls an `overflow: auto` box in the app's process while a separate web process paints it. On a loaded machine the strip moved past what had been painted, and its tabs were blank until the web process ran again. GPUI scrolls and paints in one process.
+
+| Layer | Where | Ported from |
+| --- | --- | --- |
+| Rules, no GPUI | `src/repo_tabs/model.rs`, `arrange.rs`, `color.rs`, `logo.rs` | `tabGroups.ts`, `repoFamily.ts`, `paths.ts`, `activationStops` in `stripNav.ts`, and the moving, colour and logo rules beside them |
+| View | `src/repo_tabs/view.rs`, `menu.rs` | the strip, its "N more" menu and its context menus in `RepoTabBar.svelte` |
+| Scrolling, shared with the explorer's file tabs | `src/strip.rs` | the reveal rule of `RepoTabBar.svelte` |
+| Real repositories (`waylode-backend`) | `src/repo_tabs/waylode.rs` | - |
+
+The view draws a `StripState` and reports what was chosen as a `RepoTabsEvent`. It owns no tabs: open repositories, their groups and their order are only in the Svelte store today, and moving that to Rust is a separate step that the shipping switch needs.
+
+**Ported**: tabs with branch, conflicts, terminals and changes; groups and their collapses; several checkouts under one head; close by button, middle click and Delete; the active tab brought into view when it changes and not otherwise; "N more" with a menu, counted after layout so that it follows the window and the wheel. Keys: arrows, Home, End, Enter or Space, Delete, `+`/`-` to unfold or fold, Ctrl+Shift+arrows to move, `p` to pin, Shift+F10 for the menu, Tab to the "N more" button. Dragging a tab or a stack to either side of another, onto a group, or over a collapsed group until it opens. A context menu on tabs, stacks and groups. Tab and group colours. The repository's own logo, or its letters.
+
+**Not ported**: Fleet, Agents and Tasks tabs; the hover card; logos picked by hand, which only the Svelte store holds; "Revoke repository trust…"; agent requests; the Open button with recent repositories; the window drag zone. Closing a group does not ask first: its row says how many tabs go.
+
+**Parity.** `src/lib/repos/repoTabsParityFixtures.test.ts` writes `fixtures/repo-tabs-parity-fixtures.json` (300 generated strips, moves and drops on every sixth of them, names, paths, labels, colours and logo choices) and `tests/repo_tabs_parity.rs` runs it. The Rust half is not in CI, like the rest of this crate. The two known differences are at the top of `model.rs`.
+
+**Mounting.** `waylode-gpui-shell --repo-tabs REPO...` opens a window with the strip over the explorer. It was opened on macOS over 15 real repositories and checked by screenshot. That showed two faults the headless tests cannot see, which also affected `--explorer`: the shell did not start on macOS for want of the Swift runtime path, and no text was drawn without `gpui_platform`'s `font-kit` feature. Logos and stacks were seen in a real window on 2026-12-30; dragging and the context menus only in headless tests. Not checked: scrolling with a real trackpad, a screen reader, Windows, Linux, and frame times.

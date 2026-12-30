@@ -14,7 +14,7 @@ mod code_line;
 pub mod diff_pane;
 pub mod document;
 pub mod editor;
-mod filter_input;
+pub(crate) mod filter_input;
 pub mod guards;
 pub mod history;
 mod input;
