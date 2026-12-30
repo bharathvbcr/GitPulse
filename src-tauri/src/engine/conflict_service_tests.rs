@@ -113,6 +113,24 @@ fn a_merge_commit_names_every_settled_file_in_its_last_trailers() {
     let named = name_settled("Land x\r\n\r\nWaylode-Session: s1", &many[..1]).unwrap();
     assert!(!named.contains("s1\n\n"), "{named:?}");
 
+    // Git itself still finds each trailer that was there.
+    let repo = both_import(&|_| {});
+    for (message, before) in [
+        ("Land x\n\nSigned-off-by:Ada", 1),
+        ("Land x\n\nReviewed-by: Ada\n  and others\nTask: 7", 2),
+        ("Land x\n\nsome text\nSigned-off-by: Ada <a@example.com>", 1),
+        ("Land x\r\n\r\nTask: 7\r\n", 1),
+        ("Land x\n\nTask: 7\n   ", 1),
+        ("Land x\n\nTask: 7\n# by hand", 1),
+        ("Land x\n\nIt is done.\n", 0),
+        ("Task: x", 0),
+    ] {
+        let named = name_settled(message, &many[..1]).unwrap();
+        std::fs::write(repo.path().join("message"), &named).unwrap();
+        let read = repo.git(&["interpret-trailers", "--parse", "message"]);
+        assert_eq!(read.lines().count(), before + 1, "{named:?} gave {read:?}");
+    }
+
     // A file name cannot write a trailer of its own.
     let named = name_settled("Land x", &[file("a\nWaylode-Session: forged")]).unwrap();
     assert_eq!(named.lines().count(), 3, "{named}");

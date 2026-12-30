@@ -1988,13 +1988,46 @@ fn sanitize_trailer_value(raw: &str) -> String {
         .to_string()
 }
 
-fn is_git_trailer_line(line: &str) -> bool {
-    let Some((key, value)) = line.split_once(':') else {
+/// Whether Git reads the last paragraph of `message` as trailers, so that more can join
+/// it. The rules are those of `git interpret-trailers`: a space after the colon is not
+/// needed, an indented line continues the one before, and a block with a trailer Git
+/// writes itself may hold other lines. The first paragraph is the title and never one.
+fn ends_with_trailers(message: &str) -> bool {
+    let lines: Vec<&str> = message.trim_end().lines().map(str::trim_end).collect();
+    let Some(blank) = lines.iter().rposition(|line| line.is_empty()) else {
         return false;
     };
-    !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && value.starts_with(' ')
+    if lines[..blank].iter().all(|line| line.is_empty()) {
+        return false;
+    }
+    let (mut trailers, mut others, mut from_git) = (0, 0, false);
+    // Lines that continue nothing yet, or an ordinary line.
+    let mut in_trailer = false;
+    for line in &lines[blank + 1..] {
+        // A comment to Git, which counts for neither.
+        if line.starts_with('#') {
+            in_trailer = false;
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            others += usize::from(!in_trailer);
+            continue;
+        }
+        let by_git =
+            line.starts_with("Signed-off-by: ") || line.starts_with("(cherry picked from commit ");
+        in_trailer = by_git
+            || line.split_once(':').is_some_and(|(key, value)| {
+                let key = key.trim_end_matches([' ', '\t']);
+                !key.is_empty()
+                    && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    // Git takes a bare link for a trailer. Nothing is lost by not.
+                    && !value.starts_with("//")
+            });
+        from_git |= by_git;
+        trailers += usize::from(in_trailer);
+        others += usize::from(!in_trailer);
+    }
+    trailers > 0 && (others == 0 || (from_git && trailers * 3 >= others))
 }
 
 /// Appends structured plain-Git provenance trailers (`Waylode-Session`,
@@ -2063,15 +2096,8 @@ pub(crate) fn append_trailers(message: &str, lines: &[String]) -> String {
     if lines.is_empty() {
         return message.to_string();
     }
-    let trimmed = message.trim_end_matches(['\r', '\n']);
-    // Git takes a line of only a carriage return for a blank one.
-    let unix = trimmed.replace("\r\n", "\n");
-    let last_paragraph_has_trailers = unix.rsplit("\n\n").next().is_some_and(|para| {
-        let lines: Vec<&str> = para.lines().collect();
-        !lines.is_empty() && lines.iter().all(|line| is_git_trailer_line(line))
-    }) && unix.contains("\n\n");
-
-    let separator = if last_paragraph_has_trailers {
+    let trimmed = message.trim_end();
+    let separator = if ends_with_trailers(trimmed) {
         "\n"
     } else {
         "\n\n"

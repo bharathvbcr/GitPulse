@@ -17,8 +17,9 @@
 use crate::engine::conflict_service::AutoResolve;
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, git_text_with_alternate_objects, resolve_git_common_dir,
-    resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+    git_captured, git_captured_with_alternate_objects, git_supports, git_text,
+    git_text_with_alternate_objects, resolve_git_common_dir, resolve_git_dir, without_lazy_fetch,
+    HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
@@ -864,14 +865,14 @@ fn verify_in_scratch_with_slot_mode(
             verified: false,
         });
     };
-    let verdict = verify(&checkout_dir, candidate);
+    let verdict = verify_unchanged(&checkout_dir, candidate, verify, alternate_objects);
     if alternate_objects.is_some() {
         // Point the pooled worktree's detached HEAD back at a real commit in
         // the main ODB so dropping the temporary quarantine directory never
         // leaves a dangling HEAD reference.
         reset_pooled_head_to_repo_head(repo, &common, &checkout_dir, gate);
     }
-    match verdict {
+    match verdict.map_err(refused)? {
         Ok(()) => {
             record_verified_candidate(repo, candidate);
             Ok(ScratchReport {
@@ -1141,7 +1142,144 @@ fn reset_pooled_worktree(
         return Ok(false);
     }
 
-    Ok(true)
+    // None of this reaches into a submodule, and what a check left there would pass for
+    // how the next one found it.
+    match differences(checkout_dir, candidate, alternate_objects) {
+        Ok(changes) => Ok(!changes
+            .iter()
+            .any(|change| change.contains("\n+Subproject commit "))),
+        Err(err) => {
+            log::warn!(
+                "Pooled verify checkout could not be read ({}); recreating it",
+                err.message()
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Runs `verify` on `candidate`, checked out at `checkout`. A pass counts only while the
+/// candidate is still what is there: a step that rewrites a tracked file, or commits,
+/// has the later ones pass on text that does not land. New files are no part of it.
+///
+/// The outer error is a checkout that could not be read, which says nothing about the
+/// candidate.
+fn verify_unchanged(
+    checkout: &Path,
+    candidate: &str,
+    verify: &mut CandidateVerifier<'_>,
+    alternate_objects: Option<&std::ffi::OsStr>,
+) -> Result<Result<(), String>, CommandError> {
+    let unread = |e: CommandError| {
+        e.wrap(|e| {
+            format!("The checkout of {candidate} could not be read, so nothing was merged: {e}")
+        })
+    };
+    let differences = || differences(checkout, candidate, alternate_objects).map_err(unread);
+    // Some can be there from the start: a file that a checkout filter rewrites.
+    let before = differences()?;
+    if let Err(why) = verify(checkout, candidate) {
+        return Ok(Err(why));
+    }
+    let after = differences()?;
+    let files: Vec<&str> = after
+        .iter()
+        .filter(|change| !before.contains(*change))
+        .filter(|change| !is_as_checked_out(checkout, candidate, change, alternate_objects))
+        .map(|change| changed_path(change))
+        .collect();
+    if !files.is_empty() {
+        let more = match files.len().saturating_sub(5) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return Ok(Err(format!(
+            "the check changed files that the repository tracks, so it did not pass on what \
+             would be merged: {}{more}",
+            files[..files.len().min(5)].join(", ")
+        )));
+    }
+    let head = git_text_with_alternate_objects(checkout, &["rev-parse", "HEAD"], alternate_objects)
+        .map_err(unread)?;
+    if head.trim() != candidate {
+        return Ok(Err(
+            "the check moved HEAD, so it did not pass on what would be merged".into(),
+        ));
+    }
+    Ok(Ok(()))
+}
+
+/// How the tracked files at `checkout` differ from `candidate`, one part per file.
+fn differences(
+    checkout: &Path,
+    candidate: &str,
+    alternate_objects: Option<&std::ffi::OsStr>,
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    git_text_with_alternate_objects(
+        checkout,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--submodule=short",
+            // Over a setting that hides a moved submodule. A build in one is no change.
+            "--ignore-submodules=untracked",
+            "--src-prefix=",
+            "--dst-prefix=",
+            // Over a `diff.orderFile`, which need not exist in this checkout.
+            "-O/dev/null",
+            candidate,
+            "--",
+        ],
+        alternate_objects,
+    )
+    .map(|text| per_file(&text))
+}
+
+/// Whether the file of `change` holds the very bytes a checkout of `candidate` writes.
+/// Git compares a file with its commit only once its times have changed, so one that a
+/// checkout filter rewrites can first show up when a step writes it again unchanged.
+fn is_as_checked_out(
+    checkout: &Path,
+    candidate: &str,
+    change: &str,
+    alternate_objects: Option<&std::ffi::OsStr>,
+) -> bool {
+    let path = changed_path(change);
+    let file = checkout.join(path);
+    if change.contains("\nold mode ")
+        || !std::fs::symlink_metadata(&file).is_ok_and(|found| found.is_file())
+    {
+        return false;
+    }
+    let object = format!("{candidate}:{path}");
+    let written = git_captured_with_alternate_objects(
+        checkout,
+        &["cat-file", "--filters", &object],
+        alternate_objects,
+    )
+    .and_then(|run| run.require_complete("git cat-file"));
+    matches!((written, std::fs::read(&file)),
+        (Ok(run), Ok(bytes)) if run.success && run.stdout == bytes)
+}
+
+/// The parts of a `git diff`, one per file, without those that only say a file was touched.
+fn per_file(diff: &str) -> std::collections::HashSet<String> {
+    format!("\n{diff}")
+        .split("\ndiff --git ")
+        .map(str::trim_end)
+        .filter(|change| change.contains('\n'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The path a part of [`per_file`] is about: without prefixes the header names it twice.
+fn changed_path(change: &str) -> &str {
+    let header = change.lines().next().unwrap_or_default();
+    header.get(..header.len() / 2).unwrap_or(header)
 }
 
 fn verify_in_detached_temp_dir(
@@ -1180,8 +1318,8 @@ fn verify_in_detached_temp_dir(
 
     let ran = verify.is_some();
     let verdict = match verify {
-        Some(verify) => verify(Path::new(path), candidate),
-        None => Ok(()),
+        Some(verify) => verify_unchanged(Path::new(path), candidate, verify, alternate_objects),
+        None => Ok(Ok(())),
     };
 
     let removed = match &made {
@@ -1201,6 +1339,8 @@ fn verify_in_detached_temp_dir(
         ),
         Ok(_) => String::new(),
     };
+    let verdict =
+        verdict.map_err(|error| refused_text(format!("{}.{leftover}", error.into_message())))?;
     match verdict {
         Err(why) => Err(IntegrateFailure::CandidateFailed {
             message: format!(
