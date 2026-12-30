@@ -208,3 +208,23 @@ The view draws a `StripState` and reports what was chosen as a `RepoTabsEvent`. 
 **Parity.** `src/lib/repos/repoTabsParityFixtures.test.ts` writes `fixtures/repo-tabs-parity-fixtures.json` (300 generated strips, moves and drops on every sixth of them, names, paths, labels, colours and logo choices) and `tests/repo_tabs_parity.rs` runs it. The Rust half is not in CI, like the rest of this crate. The two known differences are at the top of `model.rs`.
 
 **Mounting.** `waylode-gpui-shell --repo-tabs REPO...` opens a window with the strip over the explorer. It was opened on macOS over 15 real repositories and checked by screenshot. That showed two faults the headless tests cannot see, which also affected `--explorer`: the shell did not start on macOS for want of the Swift runtime path, and no text was drawn without `gpui_platform`'s `font-kit` feature. Logos and stacks were seen in a real window on 2026-12-30; dragging and the context menus only in headless tests. Not checked: scrolling with a real trackpad, a screen reader, Windows, Linux, and frame times.
+
+## 10. Sidebar (`SidebarView`)
+
+A fifth view, under the same gate: `Sidebar.svelte` and `BranchList.svelte` stay the shipping sidebar. It is native for the reason in section 9: the web list went blank in the same way.
+
+| Layer | Where | Ported from |
+| --- | --- | --- |
+| Rules, no GPUI | `src/sidebar/model.rs` | `groupBranches.ts`, `flattenRows.ts`, `hasUnstagedChanges` in `fileStatus.ts` |
+| View | `src/sidebar/view.rs` | the changed files of `Sidebar.svelte`, the list of `BranchList.svelte` |
+| Real repositories (`waylode-backend`) | `src/sidebar/waylode.rs` | - |
+
+**Ported**: staged and unstaged files with their counts; local, remote, pinned and tag sections with folders; the text filter and the branch tabs; ahead, behind, default, gone, age, author, summary and size of a branch. Only the rows in sight are made. New rows above do not move what is being read. The three reads fail apart and each says so. A branch that is not measured yet is kept apart from one with no changes, but both are drawn without a size. Keys: arrows, Home, End, Enter or Space, `p` to pin, `/` to filter.
+
+**It only reads.** Checkout, stage, discard, create, delete, merge and push go through the app's guard and are not here, and neither is the commit composer. Choosing a file opens its changes in the explorer, whose diff is the same one from "Staged" and from "Changes". Choosing a branch only marks it: this window has no history to narrow.
+
+**Not ported**: context menus; pull request chips; freshness and signature badges; the worktrees panel; row density and layout settings; keeping pins, which the Svelte app stores in the web view.
+
+**Parity.** `src/lib/branches/sidebarParityFixtures.test.ts` writes `fixtures/sidebar-parity-fixtures.json` (80 generated lists, six views of each) and `tests/sidebar_parity.rs` runs it. One difference is known: names outside ASCII sort by code point, not by the browser's collation tables.
+
+**Mounting.** `waylode-gpui-shell --repo-tabs REPO...` shows it beside the explorer. The active repository is read every five seconds, and never while a read is still running. It was seen on macOS over real repositories, by screenshot. Not checked: a real trackpad, a screen reader, Windows, Linux, and frame times.

@@ -18,6 +18,8 @@ use waylode_gpui_views::repo_tabs::waylode::{
     open_tab, read_logo, TabStatus, CASE_INSENSITIVE_PATHS,
 };
 use waylode_gpui_views::repo_tabs::{RepoTab, RepoTabsEvent, RepoTabsView, StripState};
+use waylode_gpui_views::sidebar::waylode::{read_churn, read_state};
+use waylode_gpui_views::sidebar::{SidebarEvent, SidebarView};
 
 /// How often each open repository's marks are read again.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
@@ -78,6 +80,9 @@ pub struct RepoWindow {
     strip: Entity<RepoTabsView>,
     /// Made when a repository is first shown, and kept while it is open.
     explorers: HashMap<String, Entity<ExplorerView>>,
+    sidebars: HashMap<String, Entity<SidebarView>>,
+    /// Reads the active sidebar; replaced, and so stopped, by the next one.
+    reading: Task<()>,
     _status: Task<()>,
     _logos: Task<()>,
 }
@@ -93,6 +98,8 @@ impl RepoWindow {
             state,
             strip,
             explorers: HashMap::new(),
+            sidebars: HashMap::new(),
+            reading: Task::ready(()),
             _status: cx.spawn(async move |this, cx| keep_status(this, cx).await),
             _logos: cx.spawn(async move |this, cx| load_logos(this, cx).await),
         };
@@ -113,10 +120,16 @@ impl RepoWindow {
         self.explorers.get(self.state.active_id()?)
     }
 
+    /// The branches and changed files of the active repository.
+    pub fn sidebar(&self) -> Option<&Entity<SidebarView>> {
+        self.sidebars.get(self.state.active_id()?)
+    }
+
     fn answer(&mut self, event: &RepoTabsEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.state.apply(event);
         let open: HashSet<&String> = self.state.tabs.iter().map(|tab| &tab.id).collect();
         self.explorers.retain(|id, _| open.contains(id));
+        self.sidebars.retain(|id, _| open.contains(id));
         self.show_active(window, cx);
         self.redraw(cx);
     }
@@ -129,6 +142,68 @@ impl RepoWindow {
             let backend = Arc::new(WaylodeExplorerBackend::new(id.clone()));
             let view = cx.new(|cx| ExplorerView::new(backend, window, cx));
             self.explorers.insert(id.clone(), view);
+        }
+        if !self.sidebars.contains_key(id) {
+            let id = id.clone();
+            let view = cx.new(SidebarView::new);
+            cx.subscribe_in(&view, window, |this, view, event, window, cx| {
+                this.answer_sidebar(view, event, window, cx);
+            })
+            .detach();
+            self.sidebars.insert(id, view);
+            self.read_sidebar(cx);
+        }
+    }
+
+    fn answer_sidebar(
+        &mut self,
+        view: &Entity<SidebarView>,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SidebarEvent::OpenChange { path, .. } => {
+                if let Some(explorer) = self.explorer().cloned() {
+                    explorer.update(cx, |explorer, cx| explorer.open_changes(path, window, cx));
+                }
+            }
+            SidebarEvent::SetPinned { name, pinned } => view.update(cx, |view, cx| {
+                view.set_pinned(name, *pinned, cx);
+            }),
+            // There is no history view in this window to narrow to it.
+            SidebarEvent::SelectRef { .. } => {}
+        }
+    }
+
+    /// Reads the active repository's branches and files, then the size of any
+    /// branch that is new, which can take seconds.
+    fn read_sidebar(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(view)) = (self.state.active_id().cloned(), self.sidebar()) else {
+            return;
+        };
+        let view = view.downgrade();
+        self.reading = cx.spawn(async move |_, cx| {
+            let path = id.clone();
+            let read = cx.background_spawn(async move { read_state(&path) }).await;
+            let shown = view.update(cx, |view, cx| {
+                view.set_state(read, cx);
+                view.needs_churn()
+            });
+            if !matches!(shown, Ok(true)) {
+                return;
+            }
+            let churn = cx.background_spawn(async move { read_churn(&id) }).await;
+            // The repository was closed meanwhile: there is nothing to show it in.
+            let _ = view.update(cx, |view, cx| view.set_churn(churn, cx));
+        });
+    }
+
+    /// Not while one runs: on a loaded machine a read can outlast the interval,
+    /// and starting again each time would never finish.
+    fn read_sidebar_if_idle(&mut self, cx: &mut Context<Self>) {
+        if self.reading.is_ready() {
+            self.read_sidebar(cx);
         }
     }
 
@@ -190,6 +265,10 @@ async fn keep_status(window: WeakEntity<RepoWindow>, cx: &mut AsyncApp) {
                 return;
             }
         }
+        let shown = window.update(cx, |this, cx| this.read_sidebar_if_idle(cx));
+        if shown.is_err() {
+            return;
+        }
         cx.background_executor().timer(STATUS_INTERVAL).await;
     }
 }
@@ -201,7 +280,14 @@ impl Render for RepoWindow {
             .flex()
             .flex_col()
             .child(self.strip.clone())
-            .child(div().flex_1().min_h_0().children(self.explorer().cloned()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(self.sidebar().cloned())
+                    .child(div().flex_1().min_w_0().children(self.explorer().cloned())),
+            )
     }
 }
 
@@ -216,12 +302,13 @@ impl Render for RepoWindow {
 ))]
 pub fn launch_repo_window(paths: &[PathBuf]) -> Result<(), String> {
     use gpui::Focusable;
-    use waylode_gpui_views::{explorer, repo_tabs};
+    use waylode_gpui_views::{explorer, repo_tabs, sidebar};
 
     let state = open_repositories(paths)?;
     crate::explorer::run_window("Waylode", move |window, cx| {
         explorer::bind_keys(cx);
         repo_tabs::bind_keys(cx);
+        sidebar::bind_keys(cx);
         cx.new(|cx| {
             let view = RepoWindow::new(state, window, cx);
             let focus = view.strip.focus_handle(cx);
