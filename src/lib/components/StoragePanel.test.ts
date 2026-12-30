@@ -148,4 +148,10 @@ describe("StoragePanel design-language contracts", () => {
     expect(source).not.toMatch(/text-\[\d+px\]/);
     expect(source).not.toMatch(/\bborder-[tblr]\b/);
   });
+
+  it("surfaces sparse-checkout status from report.tuning and links to RepoPanel", () => {
+    expect(source).toContain("report.tuning.report.sparse_checkout");
+    expect(source).toContain('repoStore.setActiveTab("work", "overview")');
+    expect(source).toContain("Sparse checkout");
+  });
 });

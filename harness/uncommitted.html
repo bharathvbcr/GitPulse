@@ -76,7 +76,7 @@ const fixtures={
  // Overview's local facets arrive in one call, assembled from the per-facet fixtures here.
  cmd_work_snapshot:async a=>(await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures,a),
  // The Repository panel's config card and exclude editor: nothing set, nothing excluded.
- cmd_list_repo_config:()=>[],cmd_read_git_exclude:()=>"",
+ cmd_list_repo_config:()=>[],cmd_read_git_exclude:()=>"",cmd_sparse_checkout_status:()=>({enabled:false,cone_mode:false,paths:[]}),
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:2,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),

@@ -115,6 +115,9 @@ const DERIVED_ARGV = Object.freeze({
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
   cmd_runner_quarantine_accept: "runner::bundle::quarantine_accept hands the gate the one HostCommand update-ref that writes the branch, before it runs that same value; runner_tests pins the judged line",
   cmd_lfs_pull: "engine::lfs::pull_argv builds the git lfs pull argv that run_pull_with hands to the gate before running git_text_network under the repository mutation lock",
+  cmd_sparse_checkout_set: "engine::sparse_checkout builds init_cone_argv and set_cone_argv HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
+  cmd_sparse_checkout_add: "engine::sparse_checkout builds init_cone_argv and add_argv HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
+  cmd_sparse_checkout_disable: "engine::sparse_checkout builds disable_argv HostCommand, hands it to the gate before running git_text under the repository mutation lock and dirty-tree check",
 });
 
 function production(source: string): string {
