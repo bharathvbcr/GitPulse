@@ -147,7 +147,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   interrupted, or never says it is idle, is left open.
 - **An agent that starts another in its own terminal still counts as at work.** When the
   second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
-  `if_idle` could type into the first one's turn, and a close could end it. Each agent in a
+  `if_idle` could type into the first one's turn, a close could end it, and
+  `waylode_terminal_wait` reported the terminal as finished. Each agent in a
   terminal now has its own turn, and the terminal is busy while any of them is in one.
   Where the reports cannot tell whether an agent works on, was interrupted or was killed,
   Waylode looks at its record in the repository and at its process. One without a record,
@@ -160,7 +161,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   background, or once the agent is seen to be gone. Its question goes once the command is
   over; in the background, or in a shell that marks no commands, a key pressed there closes
   it. An agent killed there without a record counts as at work until another one there gets
-  a second prompt. A
+  a second prompt. Antigravity does not report when it starts, so its prompts do not count
+  for that: press Escape or Ctrl-C there before its next prompt, or close the terminal with
+  `force_busy` once Antigravity has ended. A
   send with `if_idle` finds out the same way, so an interrupted Claude Code turn no longer
   holds it back until the next prompt. A terminal where you interrupted Codex and started
   a new conversation can be closed once that one is idle.
