@@ -17,7 +17,7 @@
   import { untrack } from "svelte";
   import { get } from "svelte/store";
   import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
-  import { createCommitHover } from "../diff/commitHover";
+  import { commitNoteChanges, createCommitHover } from "../diff/commitHover";
   import type { CommitBody, CommitNote } from "../diff/compareTypes";
   import { buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "../graph/graphDecorations";
   import { invoke } from "../ipc/invoke";
@@ -143,6 +143,13 @@
     rows;
     $currentRepoPath;
     untrack(() => commitHover.reset());
+  });
+  // An in-app note edit or removal invalidates that commit's cached note
+  // immediately without waiting for a full graph reload.
+  $effect(() => {
+    const change = $commitNoteChanges;
+    if (!change) return;
+    untrack(() => commitHover.invalidateNote(change.repoPath, change.commitId));
   });
 
   const freshness = untrack(() => freshnessStore.consumer(consumer));
