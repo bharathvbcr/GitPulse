@@ -3805,6 +3805,7 @@ fn numbered_config_and_transport_overrides_are_injected_env() {
         "GIT_SSH_COMMAND",
         "GIT_SSH_VARIANT",
         "GIT_ASKPASS",
+        "SSH_ASKPASS",
         "GIT_CREDHELPER",
         "GIT_EXTERNAL_DIFF",
         "GIT_SEQUENCE_EDITOR",

@@ -908,6 +908,31 @@ pub fn should_pin_fsmonitor_false(args: &[&str]) -> bool {
     )
 }
 
+/// Returns true when `-c core.sshCommand=ssh -o BatchMode=yes` should be
+/// injected ahead of `args`: for every git command except `git config` and
+/// `git version`.
+///
+/// GitPulse spawns git with `Stdio::null()` stdin, so OpenSSH must never wait
+/// for a passphrase, password, or host-key prompt (which would stall for the
+/// full 30-minute `NETWORK_TIMEOUT` while holding `repo_mutation_lock`). Using
+/// `-c core.sshCommand=ssh -o BatchMode=yes` ahead of caller arguments instead
+/// of `GIT_SSH_COMMAND` lets runner callers that pass `-c core.sshCommand=...`
+/// still win (Git applies the last `-c`), preserves `~/.ssh/config` (no
+/// `-F /dev/null`), and stays compatible with macOS, Linux, and Windows OpenSSH
+/// (no `/usr/bin/env`).
+///
+/// `config` and `version` are excluded so `git config --list` reports the
+/// repository's true config and `git version` stays a bare probe.
+pub fn should_pin_non_interactive_ssh(args: &[&str]) -> bool {
+    if args.contains(&"--version") {
+        return false;
+    }
+    !matches!(
+        subcommand_index(args).map(|at| args[at]),
+        Some("config" | "version")
+    )
+}
+
 /// The one porcelain status read: NUL-separated records, raw UTF-8 paths, and
 /// every untracked file listed individually (`-u`) rather than collapsed into
 /// its directory. The engine status reader and worktree scans both read
@@ -1194,6 +1219,9 @@ fn git_command_with_env(
     }
     if should_pin_fsmonitor_false(args) {
         cmd.args(["-c", "core.fsmonitor=false"]);
+    }
+    if should_pin_non_interactive_ssh(args) {
+        cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]);
     }
     match subcommand_index(args) {
         Some(at) if TEXTCONV_SUBCOMMANDS.contains(&args[at]) => {
@@ -2502,7 +2530,9 @@ fn git_run_inner(
                 );
                 continue;
             }
-            return Err(clamp_failure_message(diagnosis, sub).into());
+            let message = classify_ssh_git_failure(diagnosis)
+                .unwrap_or_else(|| clamp_failure_message(diagnosis, sub));
+            return Err(message.into());
         }
         return Err(format!("git {} failed with status {}", sub, out.status_code).into());
     }
@@ -2600,6 +2630,80 @@ fn clamp_failure_message(diagnosis: &str, sub: &str) -> String {
         tail_start - head_end,
         &diagnosis[tail_start..],
     )
+}
+
+const SSH_HOST_KEY_CHANGED_PREFIX: &str =
+    "SSH host key has changed and does not match known_hosts.";
+const SSH_HOST_KEY_ALGORITHM_PREFIX: &str =
+    "SSH and the remote host share no common host key algorithm, so the connection was refused before any key could be checked.";
+const SSH_HOST_KEY_UNKNOWN_PREFIX: &str = "The remote's SSH host key is not in known_hosts.";
+const SSH_AUTH_FAILED_PREFIX: &str = "SSH authentication failed without a prompt.";
+
+/// True when `message` was already formatted by [`classify_ssh_git_failure`],
+/// so downstream wrappers like `remote_error::explain` do not prepend a second
+/// SSH explanation.
+pub(crate) fn is_classified_ssh_git_failure(message: &str) -> bool {
+    [
+        SSH_HOST_KEY_CHANGED_PREFIX,
+        SSH_HOST_KEY_ALGORITHM_PREFIX,
+        SSH_HOST_KEY_UNKNOWN_PREFIX,
+        SSH_AUTH_FAILED_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
+/// Classifies OpenSSH host-key and authentication failures from Git stderr and
+/// returns actionable remediation guidance plus the clamped, redacted stderr
+/// tail. Matches changed host keys, host-key algorithm mismatches, unknown
+/// host keys, and publickey/passphrase auth failures in that order (mirroring
+/// `runner::ssh::classify_failure`) while leaving non-SSH errors untouched.
+pub(crate) fn classify_ssh_git_failure(diagnosis: &str) -> Option<String> {
+    let trimmed = diagnosis.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+    let clamped = clamp_failure_message(trimmed, "ssh");
+    let tail = crate::ledger::redact::text(&clamped);
+    let said = format!(" OpenSSH said: {tail}");
+
+    if has("remote host identification has changed") || (has("offending") && has("key in")) {
+        return Some(format!(
+            "{SSH_HOST_KEY_CHANGED_PREFIX} Verify the remote host's fingerprint before updating \
+             known_hosts (for example, ssh-keygen -R <host>), then try again.{said}"
+        ));
+    }
+    if has("no matching host key type") || has("no matching host key") {
+        return Some(format!(
+            "{SSH_HOST_KEY_ALGORITHM_PREFIX} This is a configuration mismatch (an old OpenSSH on \
+             one side, or a HostKeyAlgorithms setting in ~/.ssh/config), not an unknown key.{said}"
+        ));
+    }
+    if has("host key verification failed") || has("strict checking") || has("is not known") {
+        return Some(format!(
+            "{SSH_HOST_KEY_UNKNOWN_PREFIX} Connect to the host once with ssh in a terminal to \
+             verify its fingerprint and add it to known_hosts, then try again.{said}"
+        ));
+    }
+    let ssh_auth_failure = has("permission denied (publickey")
+        || has("permission denied (keyboard-interactive")
+        || has("permission denied (password")
+        || has("permission denied (hostbased")
+        || has("permission denied (gssapi")
+        || has("too many authentication failures")
+        || has("enter passphrase for key")
+        || has("sign_and_send_pubkey: signing failed")
+        || (has("permission denied") && (has("publickey") || has("ssh:")))
+        || (has("authentication failed") && (has("publickey") || has("ssh:")));
+    if ssh_auth_failure {
+        return Some(format!(
+            "{SSH_AUTH_FAILED_PREFIX} Load your key into the SSH agent (ssh-add) or use a key \
+             without a passphrase, then try again.{said}"
+        ));
+    }
+    None
 }
 
 pub fn upstream_is_gone(track: &str) -> bool {
@@ -4152,6 +4256,7 @@ mod tests {
             "LC_MESSAGES",
             "LANGUAGE",
             "GCM_INTERACTIVE",
+            "SSH_ASKPASS_REQUIRE",
             "GIT_OPTIONAL_LOCKS",
             "GIT_TERMINAL_PROMPT",
             "GIT_EDITOR",
@@ -4169,6 +4274,7 @@ mod tests {
         }
         assert_eq!(git["LC_MESSAGES"].as_deref(), Some("C"));
         assert_eq!(git["LANGUAGE"].as_deref(), Some("C"));
+        assert_eq!(git["SSH_ASKPASS_REQUIRE"].as_deref(), Some("never"));
         // `LC_ALL` is explicitly removed (Some(None)), never set: it would
         // override the user's LC_CTYPE for every hook and tool git execs.
         assert_eq!(git.get("LC_ALL"), Some(&None), "git_command removes LC_ALL");
@@ -4189,6 +4295,8 @@ mod tests {
             "GIT_SSH",
             "GIT_SSH_COMMAND",
             "GIT_PROXY_COMMAND",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
             "GIT_DIFF_OPTS",
         ] {
             assert_eq!(git.get(key), Some(&None), "git_command must remove {key}");
@@ -5597,5 +5705,274 @@ mod tests {
                 args_of(args)
             );
         }
+    }
+
+    #[test]
+    fn non_interactive_ssh_pin_is_injected_for_every_git_but_config_and_version() {
+        let args_of = |args: &[&str]| -> Vec<String> {
+            git_command_with_env(None, args, None, None, LEFT_OUT)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let pinned = |args: &[&str]| {
+            args_of(args)
+                .windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "core.sshCommand=ssh -o BatchMode=yes")
+        };
+        for args in [
+            &["fetch", "origin"][..],
+            &["pull", "--ff-only"][..],
+            &["push", "origin", "main"][..],
+            &["clone", "git@example.test:org/repo.git", "/tmp/dst"][..],
+            &["ls-remote", "origin"][..],
+            &["status", "--porcelain=v1"][..],
+        ] {
+            assert!(
+                pinned(args),
+                "{args:?} must pin core.sshCommand=ssh -o BatchMode=yes: {:?}",
+                args_of(args)
+            );
+        }
+        for args in [
+            &["config", "--list"][..],
+            &["version"][..],
+            &["--version"][..],
+        ] {
+            assert!(
+                !pinned(args),
+                "{args:?} must not pin core.sshCommand: {:?}",
+                args_of(args)
+            );
+        }
+    }
+
+    #[test]
+    fn caller_core_ssh_command_overrides_default_batch_pin() {
+        let custom = "core.sshCommand=/opt/custom/ssh -o BatchMode=yes -T";
+        let argv: Vec<String> = git_command_with_env(
+            None,
+            &["-c", custom, "fetch", "origin"],
+            None,
+            None,
+            LEFT_OUT,
+        )
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        let default_pos = argv
+            .windows(2)
+            .position(|pair| pair[0] == "-c" && pair[1] == "core.sshCommand=ssh -o BatchMode=yes")
+            .expect("default batch pin must be present");
+        let caller_pos = argv
+            .windows(2)
+            .position(|pair| pair[0] == "-c" && pair[1] == custom)
+            .expect("caller core.sshCommand must be present");
+        assert!(
+            default_pos < caller_pos,
+            "default pin ({default_pos}) must precede caller override ({caller_pos}): {argv:?}"
+        );
+
+        // Confirm with real git that the last -c core.sshCommand wins.
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.sshCommand=ssh -o BatchMode=yes",
+                "-c",
+                custom,
+                "config",
+                "--get",
+                "core.sshCommand",
+            ])
+            .output()
+            .expect("run git config --get");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "/opt/custom/ssh -o BatchMode=yes -T"
+        );
+    }
+
+    #[test]
+    fn classify_ssh_git_failure_handles_host_key_and_auth_errors_in_order() {
+        // Changed host key wins over the trailing "Host key verification failed." line.
+        let changed = classify_ssh_git_failure(
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+             @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             Offending ED25519 key in /home/u/.ssh/known_hosts:12\n\
+             Host key verification failed.\n\
+             fatal: Could not read from remote repository.",
+        )
+        .expect("changed host key classified");
+        assert!(changed.contains("known_hosts"), "{changed}");
+        assert!(changed.contains("has changed"), "{changed}");
+        assert!(is_classified_ssh_git_failure(&changed));
+
+        // Algorithm mismatch wins over "Host key verification failed." too.
+        let algo = classify_ssh_git_failure(
+            "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. Their offer: ssh-rsa\n\
+             Host key verification failed.",
+        )
+        .expect("algorithm mismatch classified");
+        assert!(algo.contains("HostKeyAlgorithms"), "{algo}");
+        assert!(is_classified_ssh_git_failure(&algo));
+
+        // Unknown host key points to known_hosts.
+        let unknown = classify_ssh_git_failure(
+            "Host key verification failed.\nfatal: Could not read from remote repository.",
+        )
+        .expect("unknown host key classified");
+        assert!(unknown.contains("known_hosts"), "{unknown}");
+        assert!(is_classified_ssh_git_failure(&unknown));
+
+        // Publickey / passphrase auth failures point to ssh-add.
+        for stderr in [
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+            "git@github.com: Permission denied (publickey,keyboard-interactive).",
+            "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures",
+            "Enter passphrase for key '/home/u/.ssh/id_ed25519':",
+        ] {
+            let auth = classify_ssh_git_failure(stderr).expect(stderr);
+            assert!(auth.contains("ssh-add"), "{stderr} -> {auth}");
+            assert!(is_classified_ssh_git_failure(&auth));
+        }
+
+        // Non-SSH errors remain untouched.
+        for non_ssh in [
+            "",
+            "error: unable to unlink old 'file.txt': Permission denied",
+            "fatal: Authentication failed for 'https://github.com/org/repo.git/'",
+            "fatal: not a git repository (or any of the parent directories): .git",
+        ] {
+            assert_eq!(
+                classify_ssh_git_failure(non_ssh),
+                None,
+                "must not misclassify non-SSH error: {non_ssh}"
+            );
+        }
+    }
+
+    /// End-to-end regression test: a fake `ssh` on `PATH` rejects missing
+    /// `BatchMode=yes`, leaked `SSH_ASKPASS`, or missing
+    /// `SSH_ASKPASS_REQUIRE=never`, and otherwise exits 255 with OpenSSH
+    /// auth/host-key stderr. Verifies fast failure and classified `ssh-add` /
+    /// `known_hosts` guidance across `fetch`, `pull`, `push`, and `clone`.
+    #[cfg(unix)]
+    #[test]
+    fn ssh_network_commands_fail_fast_with_classified_guidance() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = tempfile::tempdir().expect("bin tempdir");
+        let mode_file = bin_dir.path().join("mode");
+        let fake_ssh = bin_dir.path().join("ssh");
+        let script = format!(
+            "#!/bin/sh\n\
+             has_batch=0\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"BatchMode=yes\" ]; then\n\
+                 has_batch=1\n\
+               fi\n\
+             done\n\
+             if [ \"$has_batch\" != \"1\" ]; then\n\
+               echo 'FAKE_SSH_ERROR: missing BatchMode=yes' >&2\n\
+               exit 99\n\
+             fi\n\
+             if [ -n \"${{SSH_ASKPASS:-}}\" ]; then\n\
+               echo 'FAKE_SSH_ERROR: SSH_ASKPASS leaked' >&2\n\
+               exit 98\n\
+             fi\n\
+             if [ \"${{SSH_ASKPASS_REQUIRE:-}}\" != \"never\" ]; then\n\
+               echo 'FAKE_SSH_ERROR: SSH_ASKPASS_REQUIRE not never' >&2\n\
+               exit 97\n\
+             fi\n\
+             mode=$(cat '{0}' 2>/dev/null || echo auth)\n\
+             if [ \"$mode\" = \"hostkey\" ]; then\n\
+               echo 'Host key verification failed.' >&2\n\
+             else\n\
+               echo 'git@example.test: Permission denied (publickey).' >&2\n\
+             fi\n\
+             exit 255\n",
+            mode_file.display()
+        );
+        crate::procguard::with_inheritance_lock(|| {
+            std::fs::write(&fake_ssh, script).expect("write fake ssh");
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh");
+        });
+
+        // Build a minimal trusted git repo with an SSH remote and one commit.
+        let repo_dir = tempfile::tempdir().expect("repo tempdir");
+        let repo = repo_dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").expect("write readme");
+        crate::test_support::git_in(repo, &["add", "README.md"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        crate::test_support::git_in(
+            repo,
+            &["remote", "add", "origin", "git@example.test:org/repo.git"],
+        );
+
+        let base_path = std::env::var_os("PATH").unwrap_or_default();
+        let with_fake_ssh = std::env::join_paths(
+            std::iter::once(bin_dir.path().to_path_buf()).chain(std::env::split_paths(&base_path)),
+        )
+        .expect("join PATH");
+
+        with_test_git_path(&with_fake_ssh, || {
+            for (mode, expected_hint) in [("auth", "ssh-add"), ("hostkey", "known_hosts")] {
+                std::fs::write(&mode_file, mode).expect("write mode");
+
+                for args in [
+                    &["fetch", "origin"][..],
+                    &["pull", "origin", "main"][..],
+                    &["push", "origin", "main"][..],
+                ] {
+                    let started = Instant::now();
+                    let err = git_text_network(repo, args)
+                        .expect_err(&format!("{args:?} ({mode}) must fail"));
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_secs(2),
+                        "{args:?} ({mode}) took {elapsed:?}, expected fast failure"
+                    );
+                    let msg = err.message();
+                    assert!(
+                        !msg.contains("FAKE_SSH_ERROR"),
+                        "{args:?} ({mode}) failed guard check: {msg}"
+                    );
+                    assert!(
+                        msg.contains(expected_hint),
+                        "{args:?} ({mode}) missing {expected_hint} guidance: {msg}"
+                    );
+                }
+
+                // Also verify `clone` through `GitWriter::clone_repo` (`clone_failure`).
+                let clone_parent = tempfile::tempdir().expect("clone parent");
+                let clone_dst = clone_parent.path().join("cloned");
+                let started = Instant::now();
+                let err = crate::engine::git_writer::GitWriter::clone_repo(
+                    "git@example.test:org/repo.git",
+                    &clone_dst.to_string_lossy(),
+                )
+                .expect_err(&format!("clone ({mode}) must fail"));
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "clone ({mode}) took {elapsed:?}, expected fast failure"
+                );
+                let msg = err.message();
+                assert!(
+                    !msg.contains("FAKE_SSH_ERROR"),
+                    "clone ({mode}) failed guard check: {msg}"
+                );
+                assert!(
+                    msg.contains(expected_hint),
+                    "clone ({mode}) missing {expected_hint} guidance: {msg}"
+                );
+            }
+        });
     }
 }

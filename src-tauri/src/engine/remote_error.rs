@@ -35,6 +35,9 @@ pub(crate) fn explain(error: CommandError) -> CommandError {
     }
     error.wrap(|raw| {
         let shown = crate::ledger::redact::text(raw);
+        if crate::engine::git_cli::is_classified_ssh_git_failure(raw) {
+            return shown;
+        }
         match reason(raw) {
             Some(why) => format!("{why}\n\n{shown}"),
             None => shown,
@@ -200,5 +203,15 @@ mod tests {
         assert!(shown.message().starts_with(AUTH_FAILED), "{shown:?}");
         assert!(!shown.message().contains("hunter2pass"), "{shown:?}");
         assert!(shown.message().contains("git.corp/a.git"), "{shown:?}");
+    }
+
+    #[test]
+    fn already_classified_ssh_git_failure_is_not_double_wrapped() {
+        let classified = crate::engine::git_cli::classify_ssh_git_failure(
+            "git@github.com: Permission denied (publickey).\nHost key verification failed.",
+        )
+        .expect("classified");
+        let explained = explain(CommandError::plain(&classified));
+        assert_eq!(explained.message(), classified);
     }
 }

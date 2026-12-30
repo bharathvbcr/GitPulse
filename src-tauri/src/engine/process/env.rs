@@ -21,7 +21,7 @@ use std::time::Duration;
 /// - the config channels, `GIT_CONFIG_PARAMETERS` being the shell-quoted one
 ///   (`'alias.st=!sh -c …'` outranks even repo-local config);
 /// - transport and credential redirection: `GIT_SSH`, `GIT_SSH_COMMAND`,
-///   `GIT_PROXY_COMMAND`, `GIT_ASKPASS` and friends;
+///   `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS` and friends;
 /// - output and matching behaviour: `GIT_DIFF_OPTS` overrides `-U3`, and the
 ///   pathspec switches (`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`,
 ///   `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`) retarget the `:(literal)`
@@ -50,6 +50,7 @@ pub(super) const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_SSH_VARIANT",
     "GIT_PROXY_COMMAND",
     "GIT_ASKPASS",
+    "SSH_ASKPASS",
     "GIT_DIFF_OPTS",
     "GIT_LITERAL_PATHSPECS",
     "GIT_GLOB_PATHSPECS",
@@ -125,6 +126,7 @@ pub(crate) fn lc_ctype_from_inherited(
 pub(crate) fn pin_git_environment(cmd: &mut Command) {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_MESSAGES", "C")
         .env("LANGUAGE", "C");
