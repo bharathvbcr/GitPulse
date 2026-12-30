@@ -397,6 +397,18 @@
               total_bytes: 0,
               error: "No Actions job logs available in fixture.",
             };
+          case "cmd_tool_config_get":
+            return { config: { manvi_pr_review: true } };
+          case "cmd_ai_status":
+            return { ready: true, detail: "", harness: { available: true, ops: [], error: "" }, manvi: { state: "ready", mode: "local", model: "m", selection: { mode: "local", model: "m" }, unsupported: "" } };
+          case "cmd_github_manvi_review":
+            return {
+              number: args.number, head_oid: args.headOid, target: args.confirmed, recommendation: "changes_required", withheld: null,
+              summary: "Two problems.", files_reviewed: 1, files_omitted: [], spent_usd: null, warnings: [],
+              findings: [2, 40].map(line => ({
+                severity: "high", summary: `Bad line ${line}`, note: "", quote: "", persona: "", path: "src/search.ts", line, line_at_head: true,
+              })),
+            };
           case "cmd_lappi_pr_triage":
             return {
               deterministic_risk: "low",
@@ -417,6 +429,7 @@
       const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");
       const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+      const { harnessStore } = await import("../src/lib/stores/harnessStore");
       const { createChecks } = await import("./checks.ts");
       const Host = (await import("./PullRequestHost.svelte")).default;
       const Detail = (await import("../src/lib/components/github/PullRequestDetail.svelte")).default;
@@ -535,6 +548,26 @@
           check("one on a shown line opens the diff at that line", () => {
             const row = open.querySelector('[data-jump-target="true"]');
             return row.dataset.lineNew === "2" && !!row.querySelector('[data-testid="pr-diff-line-annotation"]') && !inDiff("pr-diff-jump-notice");
+          });
+
+          await harnessStore.refreshAi();
+          await until(() => inDiff("manvi-pr-review-start")?.disabled === false);
+          inDiff("manvi-pr-review-start").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          const findingLinks = () => open.querySelectorAll('[data-testid="manvi-pr-review-jump"]');
+          await until(() => findingLinks().length === 2);
+          findingLinks()[1].click();
+          await until(() => !!inDiff("pr-diff-jump-notice"));
+          check("a finding on a line the diff leaves out says so", () =>
+            inDiff("pr-diff-jump-notice").textContent.includes("line 40 of src/search.ts"));
+          findingLinks()[0].click();
+          await until(() => !inDiff("pr-diff-jump-notice") && !!inDiff("manvi-pr-review-jump"));
+          check("a finding opens the diff at its line, from a named button the keyboard reaches", () => {
+            const [link] = findingLinks();
+            link.focus();
+            return open.querySelector('[data-jump-target="true"]')?.dataset.lineNew === "2" && document.activeElement === link &&
+              link.tagName === "BUTTON" && link.getAttribute("aria-label") === "src/search.ts:2, show in the diff";
           });
           open.querySelector('[role="tab"]').click(); await tick();
           diagnostics()[0].click(); await tick();
