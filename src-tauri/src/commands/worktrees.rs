@@ -1520,6 +1520,21 @@ pub struct InboxMessageReceipt {
     pub note: Option<String>,
 }
 
+/// Why nobody was handed a message, when its delivery says so.
+fn why_not_delivered(delivery: &serde_json::Value) -> Option<&str> {
+    let on_another_host = delivery["to_peer"]
+        .as_str()
+        .is_some_and(crate::engine::agent_bus::remote::is_remote_peer_id);
+    // An agent of another host is found, so nothing is unresolved: why the message stays here is
+    // said of its mailbox.
+    let said = if on_another_host && delivery["delivery_outcome"] == "bus_only" {
+        &delivery["mailbox"]
+    } else {
+        &delivery["unresolved_target"]
+    };
+    said["detail"].as_str()
+}
+
 /// Hands the rows of a person's post to the agents they name, and says what became of them. The
 /// receipt is the first row's; its note also names every other agent that nothing could be handed
 /// to. A name that reaches nobody is not an error, since the agent may register later, but the
@@ -1535,16 +1550,7 @@ fn handed_over(
     for (index, message) in messages.iter().enumerate() {
         let delivery = crate::mcp::a2a::deliver_posted_message(repo_path, message);
         let outcome = delivery["delivery_outcome"].as_str();
-        let on_another_host = delivery["to_peer"]
-            .as_str()
-            .is_some_and(crate::engine::agent_bus::remote::is_remote_peer_id);
-        // An agent of another host is found, so nothing is unresolved: why the message stays here
-        // is said of its mailbox.
-        let why = if on_another_host && outcome == Some("bus_only") {
-            delivery["mailbox"]["detail"].as_str()
-        } else {
-            delivery["unresolved_target"]["detail"].as_str()
-        };
+        let why = why_not_delivered(&delivery);
         match (index, &message.to_agent) {
             // The app says of the first one that it was not delivered, from its outcome.
             (0, _) => {
@@ -1624,10 +1630,17 @@ fn reply_from_person(
     thread_key: &str,
     post: &PersonsPost<'_>,
 ) -> Result<InboxMessageReceipt, CommandError> {
-    use crate::engine::agent_bus::{post_persons_reply, PersonsReply, ReplyEnds};
+    use crate::engine::agent_bus::{
+        is_reserved_person_name, post_persons_reply, PersonsReply, ReplyEnds,
+    };
 
-    // By its id, also when the app names an agent of another host by its callsign there.
-    let named = crate::mcp::a2a::recipient_of(repo_path, post.to_agent).stored;
+    // Stored under the agent's own id, as any other post is: `<name>@<host>` reaches an agent of
+    // another host only that way. A person's name stays, since it addresses the thread.
+    let named = post.to_agent.map(|name| {
+        let known = (!is_reserved_person_name(name))
+            .then(|| crate::mcp::a2a::recipient_of(repo_path, Some(name)).stored);
+        known.flatten().unwrap_or_else(|| name.to_string())
+    });
     let reply = PersonsReply {
         to: named.as_deref(),
         ends: post.ends,
@@ -2158,25 +2171,49 @@ mod tests {
         }]});
         std::fs::write(lanes.join("remote_peers.json"), known.to_string()).unwrap();
 
-        for to in ["remote:0123456789abcdef:claude:bob", "bob@laptop"] {
+        let bob = "remote:0123456789abcdef:claude:bob";
+        let post = |to: &str, thread: &str, kind: &str| {
             let post = PersonsPost {
                 from_agent: "developer",
                 to_agent: Some(to),
-                thread_key: Some("plan"),
-                kind: "reply",
+                thread_key: Some(thread),
+                kind,
                 body: "use 8080",
                 branch: None,
                 ends: Default::default(),
             };
-            let receipt = post_from_person(repo, &post).unwrap();
-            assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
-            assert_eq!(
-                receipt.message.to_agent.as_deref(),
-                Some("remote:0123456789abcdef:claude:bob")
-            );
-            let note = receipt.note.expect("the reason");
-            assert!(note.starts_with("not_an_agent:"), "{note}");
+            post_from_person(repo, &post).unwrap()
+        };
+        for to in [bob, "bob@laptop"] {
+            for kind in ["reply", "note"] {
+                let receipt = post(to, "plan", kind);
+                assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
+                assert_eq!(receipt.message.to_agent.as_deref(), Some(bob));
+                let note = receipt.note.expect("the reason");
+                assert!(note.starts_with("not_an_agent:"), "{note}");
+            }
         }
+
+        // The same is said when another agent, who waits on the thread, gets the reply first.
+        crate::engine::agent_bus::post_peer_message(
+            repo,
+            crate::engine::agent_bus::MessageOrigin::Agent,
+            "claude:waits",
+            Some("developer"),
+            Some("port"),
+            "ask",
+            "which port?",
+            None,
+            None,
+            1,
+            crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        let receipt = post("bob@laptop", "port", "reply");
+        assert_eq!(receipt.message.to_agent.as_deref(), Some("claude:waits"));
+        let note = receipt.note.expect("the reason");
+        let expected = format!("Not delivered to {bob} (not_an_agent:");
+        assert!(note.contains(&expected), "{note}");
     }
 
     #[test]

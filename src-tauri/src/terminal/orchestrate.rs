@@ -371,6 +371,9 @@ struct AgentsHere {
     list: Vec<AgentHere>,
     /// How many reports were taken in.
     reports: u64,
+    /// The person pressed Escape in a turn, and nothing since says that the turn went on or that
+    /// a line was sent: the agent may have put the interrupted prompt back on the person's line.
+    prompt_put_back: bool,
 }
 
 impl AgentsHere {
@@ -395,6 +398,8 @@ impl AgentsHere {
             if self.list.len() >= MAX_AGENTS_HERE {
                 self.forget_one();
             }
+            // Either the turn went on and ran it, or the person sent something that started it.
+            self.prompt_put_back = false;
             self.list.push(AgentHere {
                 session: session.to_owned(),
                 turn: None,
@@ -415,7 +420,9 @@ impl AgentsHere {
     /// and then the one that has the person's line, if it is in no turn. Of the rest, those not
     /// heard of for the longest go first: a killed agent reports nothing more. The one that has the
     /// line and the first one, which the others are likeliest to belong to, stay the longest, and
-    /// so does the next one in a turn where the turn of the one that has the line is in doubt.
+    /// so does the next one in a turn where the turn of the one that has the line is in doubt. Of
+    /// those in no turn, one in the background stays longer than the others: a command that runs
+    /// beside it when it gets its next prompt would else pass for its own.
     fn forget_one(&mut self) {
         let mut holders = self.list.iter().filter(|agent| agent.line);
         let doubted = holders.any(|agent| agent.turn.is_some() && agent.in_doubt);
@@ -431,7 +438,8 @@ impl AgentsHere {
                 (true, _) => 3,
             };
             let has_line = agent.line || Some(*n) == heir;
-            (kept, has_line, *n == 0, agent.heard)
+            let aside = agent.turn.is_none() && agent.in_background == Some(true);
+            (kept, has_line, aside, *n == 0, agent.heard)
         };
         if let Some((over, _)) = self.list.iter().enumerate().min_by_key(order) {
             self.list.remove(over);
@@ -443,6 +451,11 @@ impl AgentsHere {
         for agent in self.list.iter_mut().filter(|a| a.turn.is_some()) {
             agent.interrupted = Some(now);
         }
+    }
+
+    /// The person pressed Escape with no dialog open.
+    fn escape_pressed(&mut self) {
+        self.prompt_put_back |= self.list.iter().any(|agent| agent.turn.is_some());
     }
 
     /// Takes in what agent `session` reported, not a subagent of it. `runs_again` is set for an
@@ -479,7 +492,9 @@ impl AgentsHere {
                 agent.interrupted = None;
                 agent.in_doubt = false;
                 agent.heard = number;
+                let had_line = agent.line;
                 agent.line |= takes_line;
+                self.prompt_put_back &= !had_line;
             }
             "tool_finished" | "permission_request" => {
                 let Some(agent) = self.find(session).filter(|agent| agent.turn.is_some()) else {
@@ -495,6 +510,7 @@ impl AgentsHere {
                     agent.interrupted = None;
                     agent.in_doubt &= !agent.line;
                     agent.heard = number;
+                    self.prompt_put_back &= !agent.line;
                 }
             }
             "turn_finished" | "agent_completed" | "idle_prompt" | "error" => {
@@ -504,6 +520,10 @@ impl AgentsHere {
                 let (turn, line) = (agent.turn.take(), agent.line);
                 agent.interrupted = None;
                 agent.in_doubt = false;
+                // That an agent waits for the person is also said after an interruption.
+                if matches!(event, "turn_finished" | "agent_completed") {
+                    self.prompt_put_back &= !line;
+                }
                 // What it ran as a tool call is over with the turn, also when it was killed. What it
                 // left running in the background is not, now or in an earlier turn.
                 if let Some(began) = turn {
@@ -519,7 +539,11 @@ impl AgentsHere {
     /// Agent `session` reported the end of its session. Whether it was in a turn.
     fn end(&mut self, session: &str) -> bool {
         let at = self.list.iter().position(|a| a.session == session);
-        at.is_some_and(|at| self.list.remove(at).turn.is_some())
+        at.is_some_and(|at| {
+            let agent = self.list.remove(at);
+            self.prompt_put_back &= !agent.line;
+            agent.turn.is_some()
+        })
     }
 }
 
@@ -2183,8 +2207,11 @@ impl OrchestrationRegistry {
                             } else if !ends && crate::terminal::moves_in_dialog(bytes) {
                                 rec.dialog_typed = true;
                             }
+                        } else if is_escape(bytes) {
+                            rec.agents.escape_pressed();
                         } else if let Some(dirty) = line_after(bytes, rec.launcher == "shell") {
                             rec.human_dirty_prompt = dirty;
+                            rec.agents.prompt_put_back = false;
                         }
                     }
                     InputOrigin::Orchestrator | InputOrigin::PeerWake => {
@@ -3738,7 +3765,12 @@ fn refuse_unseen_dialog(
 /// Whether the keystrokes can interrupt an agent's turn: Escape or Ctrl-C, also as a terminal that
 /// reports keys by number sends them.
 fn interrupts_agent(bytes: &[u8]) -> bool {
-    bytes.contains(&0x03) || matches!(bytes, b"\x1b" | b"\x1b[27u" | b"\x1b[99;5u")
+    bytes.contains(&0x03) || is_escape(bytes) || matches!(bytes, b"\x1b[99;5u")
+}
+
+/// Whether the keystrokes are Escape alone, in either spelling.
+fn is_escape(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\x1b" | b"\x1b[27u")
 }
 
 /// Whether a person's keystrokes leave something on the line: `None` when they
@@ -3749,8 +3781,8 @@ fn line_after(bytes: &[u8], shell: bool) -> Option<bool> {
     if bytes.windows(6).any(|w| w == b"\x1b[200~") && !bytes.ends_with(b"\r") {
         return Some(true);
     }
-    // Escape alone types nothing.
-    if matches!(bytes, b"\x1b") {
+    // Escape alone types nothing. What an agent may do about it: [`AgentsHere::prompt_put_back`].
+    if is_escape(bytes) {
         return None;
     }
     let ended = bytes.iter().rposition(ends_line);
@@ -3787,6 +3819,7 @@ fn typing_hold(
         );
     }
     let typing = rec.human_dirty_prompt
+        || rec.agents.prompt_put_back
         || rec
             .last_human_input_ms
             .is_some_and(|ms| now_ms.saturating_sub(ms) < HUMAN_TYPING_GRACE_MS);
@@ -11837,6 +11870,7 @@ pub(crate) mod tests {
         assert_eq!(line_after(b"\x1b[C", true), None);
         assert_eq!(line_after(b"\x1b", true), None);
         assert_eq!(line_after(b"\x1b", false), None);
+        assert_eq!(line_after(b"\x1b[27u", false), None);
         // An agent's own menu is walked with the same keys.
         assert_eq!(line_after(b"\x1b[A", false), None);
     }
@@ -12025,6 +12059,12 @@ pub(crate) mod tests {
     /// Whether a send to `term-100-b` with `if_idle` finds it at work.
     #[cfg(unix)]
     fn not_idle(state: &TerminalSessions, repo: &str, token: &str) -> bool {
+        why_not_sent(state, repo, token).contains("child_not_idle")
+    }
+
+    /// Why a send to `term-100-b` with `if_idle` did not go through; empty when it did.
+    #[cfg(unix)]
+    fn why_not_sent(state: &TerminalSessions, repo: &str, token: &str) -> String {
         let sent = execute(
             state,
             &TestUiSink::default(),
@@ -12042,7 +12082,7 @@ pub(crate) mod tests {
                 allow_raw_multiline: Some(true),
             },
         );
-        sent.err().is_some_and(|why| why.contains("child_not_idle"))
+        sent.err().unwrap_or_default()
     }
 
     /// Closes `term-100-b` as a caller that does not force it.
@@ -12069,6 +12109,86 @@ pub(crate) mod tests {
         let agents = &mut inner.sessions.get_mut(id).unwrap().agents;
         for agent in agents.list.iter_mut().filter(|a| a.turn.is_some()) {
             agent.turn = then;
+        }
+    }
+
+    /// After Escape in a turn the agent may put the interrupted prompt back on the line. Nothing
+    /// is added to it until the person sends or clears the line, or the turn is seen to go on.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_prompt_back_on_the_line_is_not_added_to() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let own = "55555555-5555-4555-8555-555555555191";
+        let aside = "55555555-5555-4555-8555-555555555192";
+        for escape in [&b"\x1b"[..], b"\x1b[27u"] {
+            // What comes after the key: (key of the person, agent, its report, line free again).
+            for (key, agent, event, free) in [
+                ("", own, "", false),
+                // It waits for the person, as also after an interruption.
+                ("", own, "idle_prompt", false),
+                // An agent at work beside it says nothing about the person's line.
+                ("", aside, "turn_finished", false),
+                ("", aside, "prompt_submitted", false),
+                ("\x1b[C", own, "", false),
+                ("\r", own, "", true),
+                ("\x03", own, "", true),
+                ("\x15", own, "", true),
+                ("", own, "tool_finished", true),
+                ("", own, "turn_finished", true),
+                ("", own, "prompt_submitted", true),
+                ("", own, "session_ended", true),
+            ] {
+                let case = format!("{escape:?} {key:?} {agent} {event}");
+                let (state, _guard, repo, token) = idle_agent("claude");
+                let report = |event: &'static str, session: &str| {
+                    let mut notice = hook_report("term-100-b", event, None);
+                    notice.provider_session_id = Some(session.into());
+                    state.orchestration.note_hook_lifecycle(&notice);
+                };
+                let held = || !state.orchestration.can_deliver_peer_wake("term-100-b");
+                for session in [own, aside] {
+                    report("session_start", session);
+                    report("prompt_submitted", session);
+                }
+                assert!(!held(), "{case}");
+                person_presses(&state, escape);
+                assert!(held(), "{case}");
+                interrupted_calls_are_over(&state);
+                if !key.is_empty() {
+                    person_presses(&state, key.as_bytes());
+                }
+                if !event.is_empty() {
+                    report(event, agent);
+                }
+                assert_eq!(!held(), free, "{case}");
+
+                // That the scan sees the agent idle does not empty the line.
+                if key.is_empty() && event.is_empty() {
+                    let process = StandInProcess::spawn();
+                    report("turn_finished", aside);
+                    began_a_minute_ago(&state, "term-100-b");
+                    let _seen =
+                        ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                            status: "idle".into(),
+                            terminal_session_id: Some("term-100-b".into()),
+                            ..scanned_claude(&repo, own, process.pid())
+                        }]));
+                    let why = why_not_sent(&state, &repo, &token);
+                    assert!(why.contains("human_typing_active"), "{case}: {why}");
+                    person_presses(&state, b"\r");
+                    let why = why_not_sent(&state, &repo, &token);
+                    assert!(!why.contains("human_typing_active"), "{case}: {why}");
+                    assert!(!why.contains("child_not_idle"), "{case}: {why}");
+                }
+            }
+
+            // With no turn to interrupt, Escape holds nothing back.
+            let (state, _guard, repo, token) = idle_agent("claude");
+            person_presses(&state, escape);
+            let why = why_not_sent(&state, &repo, &token);
+            assert!(!why.contains("human_typing_active"), "{escape:?}: {why}");
+            assert!(state.orchestration.can_deliver_peer_wake("term-100-b"));
         }
     }
 
@@ -12689,6 +12809,34 @@ pub(crate) mod tests {
             said(&mut agents, "background", &["turn_finished"]);
             assert!(works(&agents, "own"), "{ended}");
         }
+    }
+
+    /// An agent waits in the background while a command of the shell runs any number of others.
+    /// That it is in the background is not forgotten for them: its next prompt comes while that
+    /// command runs, and the turn is not over with the command.
+    #[test]
+    fn a_full_list_of_agents_still_knows_which_wait_in_the_background() {
+        let now = Instant::now();
+        let mut agents = AgentsHere::default();
+        // The first one has the person's line, which would keep it in the list by itself.
+        for waits in ["first", "aside"] {
+            agents.note("session_start", waits, false, false, now);
+        }
+        for n in 0..MAX_AGENTS_HERE + 4 {
+            let nested = format!("nested-{n}");
+            for event in ["session_start", "prompt_submitted", "turn_finished"] {
+                agents.note(event, &nested, false, true, now);
+            }
+        }
+        assert_eq!(agents.list.len(), MAX_AGENTS_HERE);
+        agents.note("prompt_submitted", "aside", false, true, now);
+        let aside = agents.find("aside").expect("it got a prompt");
+        assert!(aside.in_turn());
+        assert!(!aside.in_command);
+        // One that ran in the command is over with it.
+        let last = format!("nested-{}", MAX_AGENTS_HERE + 3);
+        agents.note("prompt_submitted", &last, false, true, now);
+        assert!(agents.find(&last).is_some_and(|agent| agent.in_command));
     }
 
     /// An agent killed in a shell reports no end of its turn. The shell's next prompt says it.

@@ -708,16 +708,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   yourself stays in this clone. When several agents asked on one thread, it stays open
   until each of them is answered or takes its ask back. If an answer could be stored for
   only some of them, those still get it, and the note says that the rest are waiting.
-  Your reply in the app does the same for every agent on the thread that waits for you, also
-  on one you started. The agent it is addressed to gets it too. With nobody waiting, a reply
-  on a thread you started goes to the last agent there, where it used to reach nobody. Your
-  own ask, and what one agent asked another, stay open: a reply typed in the inbox used to
-  end both. The answer form of a structured ask still ends what one agent asked another,
-  and your own asks no longer show one. Resolving threads with a note ends every ask on
-  them, your own included, and tells the agent you had asked. The inbox and a task's page
-  name each agent that a reply or a note did not reach. A copy of an ask on a paired phone
-  stays until the last ask of an agent on its thread ends, and your own asks are no longer
-  copied there.
+- **Your reply in the app reaches every agent that waits for you.** It went only to
+  whoever started the thread, so an agent that had asked back stayed unanswered while the
+  app said "Replied". The agent it is addressed to gets it too. With nobody waiting, a
+  reply on a thread you started goes to the last agent there. Your own ask, and what one
+  agent asked another, stay open. A question sent to several, you among them, ends for all
+  of them with your reply. Resolving a thread with a note ends every ask on it. The
+  app names each agent that was not reached. A copy of an ask on a paired phone stays
+  until the last ask of an agent on its thread ends.
 - **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
   id of the agent that wrote it, not the role it gave. One that an agent made under its
   role before this update cannot be told from another agent's with that name, so the agent
@@ -991,23 +989,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   interrupted, or never says it is idle, is left open.
 - **An agent that starts another in its own terminal still counts as at work.** When the
   second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
-  `if_idle` could type into the first one's turn, and a close could end it. Each agent in a
-  terminal now has its own turn, and the terminal is busy while any of them is in one.
-  Where the reports cannot tell whether an agent works on, was interrupted or was killed,
-  Waylode looks at its record in the repository and at its process. One without a record,
-  because it runs in another repository, counts as idle then. An interrupted Codex turn is
-  reported by nothing: the terminal counts as busy until the next
-  turn of it, or of a new conversation there, ends.
-- **A killed agent keeps no terminal open.** After an agent was killed in a shell you
-  opened, also at a permission question, or together with the interrupted turn of the
-  agent that ran it, closing the terminal was refused with `agent_at_work`. It now closes
-  once the shell says that the command is over, unless the agent is seen to work on in the
-  background, or once the agent is seen to be gone. Its question goes once the command is
-  over; in the background, or in a shell that marks no commands, a key pressed there closes
-  it. An agent killed there without a record counts as at work until another one there gets
-  a second prompt. A send with `if_idle` finds out the same way, so an interrupted Claude Code turn no longer
-  holds it back until the next prompt. A terminal where you interrupted Codex and started
-  a new conversation can be closed once that one is idle.
+  `if_idle` could type into the first one's turn, and a close could end it. Each agent in
+  a terminal now has its own turn, and the terminal is busy while any of them is in one.
+  Where the reports cannot tell, Waylode looks at the agent's record and its process. An
+  interrupted Codex turn is reported by nothing, so the terminal counts as busy until the
+  next turn there ends.
+- **A killed agent keeps no terminal open.** Closing was refused with `agent_at_work` after
+  an agent was killed in a shell you opened. The terminal now closes once its command is
+  over or the agent is seen to be gone, unless it works on in the background. A
+  Claude Code turn that you interrupted with Ctrl-C no longer holds back a send with
+  `if_idle`. After Escape the send waits until you send or clear the line, because the
+  agent may have put your prompt back there.
+- **An agent that waits in the background keeps its status**, also after many other agents
+  ran in the same terminal.
 - **A result that arrives after its handoff ran out is shown**, also when the handoff's
   record has made room for newer ones.
 - **`waylode_insights` answers in time while the agent bus is busy.** Its `coordination`

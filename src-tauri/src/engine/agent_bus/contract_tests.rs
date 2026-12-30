@@ -2398,6 +2398,58 @@ fn a_late_answer_of_a_person_goes_to_the_last_asker() {
     assert_eq!(open_askers(&bus, "t2"), ["developer"]);
 }
 
+/// The copies of an ask to several are one ask for a person's reply too: it goes to the asker once
+/// and ends them all, or leaves them all open.
+#[test]
+fn a_persons_reply_ends_every_copy_of_an_ask_or_none() {
+    let bus = Bus::new();
+    let open = || open_askers(&bus, "t").len();
+    ask_three(&bus, "one");
+    let answer = reply_on(&bus, "t", None, ReplyEnds::WaitingForAPerson);
+    assert_eq!(told(&answer), [Some("claude:lead")]);
+    assert_eq!(answer.messages[0].closes, Some(vec![]));
+    assert_eq!(open(), 3, "a question to agents is theirs to answer");
+    let more = ask_copy(&bus, "one", "claude:d").expect("its ask is open");
+    assert_eq!((more.hop, open()), (Some(1), 4));
+
+    let answer = reply_on(&bus, "t", None, ReplyEnds::AskedByOthers);
+    assert_eq!(told(&answer), [Some("claude:lead")]);
+    assert_eq!(answer.messages[0].closes.as_ref().map(Vec::len), Some(4));
+    assert_eq!(open(), 0);
+
+    // One copy went to the person, so the person's reply answers the ask.
+    ask_copy(&bus, "two", "claude:a").unwrap();
+    ask_copy(&bus, "two", "developer").unwrap();
+    ask_copy(&bus, "two", "claude:b").unwrap();
+    let answer = reply_on(&bus, "t", None, ReplyEnds::WaitingForAPerson);
+    assert_eq!(told(&answer), [Some("claude:lead")]);
+    assert_eq!(answer.messages[0].closes.as_ref().map(Vec::len), Some(3));
+    assert_eq!(open(), 0);
+    assert_eq!(thread_status(&bus, "t"), "answered");
+    let late = ask_copy(&bus, "two", "claude:late").unwrap_err();
+    assert!(late.message().starts_with("ask_ended:"));
+}
+
+/// The app goes on showing the ask that is left, whichever copy of the other one ended last.
+#[test]
+fn the_ask_that_still_waits_is_known_when_every_copy_of_another_is_withdrawn() {
+    let bus = Bus::new();
+    ask_copy(&bus, "one", "claude:a").unwrap();
+    let left = ask_on(&bus, "claude:two", "t");
+    ask_copy(&bus, "one", "claude:b").unwrap();
+    let done = withdraw_on(&bus, MessageOrigin::Agent, "claude:lead", "t");
+    let waiting: Vec<_> = done
+        .messages
+        .iter()
+        .map(|row| asks::still_waiting(&bus.lanes(), row).map(|(ask, newer)| (ask.seq, newer)))
+        .collect();
+    assert_eq!(
+        waiting,
+        [Some((left.seq, false)), Some((left.seq, true))],
+        "the last row ends the copy the app shows"
+    );
+}
+
 /// An ask posted without a key is a thread of its own, listed as `msg-<seq>`.
 #[test]
 fn an_ask_without_a_thread_key_is_answered_and_withdrawn_by_the_key_the_inbox_lists() {
@@ -2474,22 +2526,6 @@ fn the_ask_that_still_waits_is_known_when_another_ends() {
     let answer = reply_on(&bus, "t", None, ReplyEnds::WaitingForAPerson);
     assert_eq!(waiting(&answer.messages[0]), None);
     assert_eq!(open_askers(&bus, "t"), ["developer"]);
-}
-
-/// The copies of one ask are one question: the answer form ends them all with one reply to whoever
-/// asked, and a reply typed in the inbox leaves them all to the agents they went to.
-#[test]
-fn a_persons_reply_ends_every_copy_of_an_ask_or_none() {
-    let bus = Bus::new();
-    ask_three(&bus, "one");
-    let reply = reply_on(&bus, "t", None, ReplyEnds::WaitingForAPerson);
-    assert_eq!(told(&reply), [Some("claude:lead")]);
-    assert_eq!(open_askers(&bus, "t").len(), 3);
-
-    let answer = reply_on(&bus, "t", None, ReplyEnds::AskedByOthers);
-    assert_eq!(told(&answer), [Some("claude:lead")]);
-    assert_eq!(answer.messages[0].closes.as_ref().map(Vec::len), Some(3));
-    assert_eq!(thread_status(&bus, "t"), "answered");
 }
 
 /// An asker reads its inbox by the job it asked for, so the answer has to carry that one.

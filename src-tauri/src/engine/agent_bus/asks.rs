@@ -266,6 +266,9 @@ pub struct PersonsReply<'a> {
 /// | an agent's, to another agent         | left open             | ended             | ended   |
 /// | the person's own, whoever it was to  | left open             | left open         | ended   |
 ///
+/// The copies of an ask sent to several at once are one ask: one that went to a person, as any of
+/// them, is ended with every copy.
+///
 /// An ask of an earlier build, or one stored under a role, is read the same way. One addressed to a
 /// group, such as `all`, was handed to no agent and is one to nobody.
 ///
@@ -288,13 +291,19 @@ fn persons_rows(
     let is_person = |name: &str| is_reserved_person_name(name) || same(name, from);
     let is_group = |name: &str| is_group_selector(name) || split_groups::is_split_selector(name);
     let open = open_asks(thread.iter().copied());
-    let ends = |ask: &AgentBusMessage| match reply.ends {
+    let copy_ends = |ask: &AgentBusMessage| match reply.ends {
         ReplyEnds::All => true,
         ReplyEnds::AskedByOthers => !is_person(&ask.from_agent),
         ReplyEnds::WaitingForAPerson => {
             let to = ask.to_agent.as_deref();
             !is_person(&ask.from_agent) && to.is_none_or(|to| is_person(to) || is_group(to))
         }
+    };
+    let ends = |ask: &AgentBusMessage| {
+        copy_ends(ask)
+            || open.iter().any(|copy| {
+                one_send(copy.send_id.as_deref(), ask.send_id.as_deref()) && copy_ends(copy)
+            })
     };
     let (own, others): (Vec<&AgentBusMessage>, Vec<&AgentBusMessage>) = open
         .iter()
