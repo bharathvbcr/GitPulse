@@ -969,11 +969,7 @@ impl Cleaner {
                 let text = text.trim_end_matches(['/', '\\']);
                 // "/" or a bare drive would rewrite every path there is.
                 if text.len() > 3 {
-                    // As a URL spells a Windows path.
-                    if text.contains('\\') {
-                        paths.insert((text.replace('\\', "/"), shown));
-                    }
-                    paths.insert((text.to_string(), shown));
+                    paths.extend(spellings(text).into_iter().map(|path| (path, shown)));
                 }
             }
         };
@@ -1053,6 +1049,27 @@ impl Cleaner {
 /// masked like text: one of these is never put in a packet.
 fn credential_shaped(id: &str) -> bool {
     crate::ledger::redact::full_text(id) != id
+}
+
+/// The ways a text may write `path`. Git and a URL write a Windows path as `D:/x`, a program or a
+/// person as `D:\x`, and the canonical form is `\\?\D:\x`.
+fn spellings(path: &str) -> Vec<String> {
+    let plain = match path.strip_prefix(r"\\?\") {
+        Some(share) if share.starts_with(r"UNC\") => format!(r"\\{}", &share[4..]),
+        Some(rest) => rest.to_string(),
+        None => path.to_string(),
+    };
+    let of_windows = plain.contains('\\')
+        || matches!(plain.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    let mut all = vec![path.to_string()];
+    if of_windows {
+        for form in [path, plain.as_str()] {
+            all.push(form.replace('\\', "/"));
+        }
+        all.push(plain.replace('/', "\\"));
+        all.push(plain);
+    }
+    all
 }
 
 /// Whether an absolute path found after `before` is only the end of a longer relative one, as in
