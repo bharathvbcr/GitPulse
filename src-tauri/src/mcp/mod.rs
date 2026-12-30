@@ -2626,6 +2626,17 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct LandQueueStatusArgs {
+        repo_path: String = repo_spec(),
+        target_branch: Option<String> = Spec::bytes(
+            "Optional target branch to inspect (defaults to repository default base branch)",
+            1,
+            256,
+        ),
+    }
+}
+
 const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
 const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
@@ -5889,54 +5900,116 @@ fn build_tools() -> Vec<Value> {
                 ]
             }),
         )),
-        destructive_tool(
-            "waylode_worktree_merge_batch",
-            "DevMap-planned batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch through the ODB batched land_queue using DevMap topological merge-queue planning with fail-closed FIFO fallback (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
-            WorktreeMergeBatchArgs::properties(),
-            &WorktreeMergeBatchArgs::required(),
+        {
+            let restack_step_schema = json!({
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string" },
+                    "onto": { "type": "string" },
+                    "fork_point": { "type": "string" },
+                    "old_tip": { "type": "string" },
+                    "new_tip": { "type": ["string", "null"] },
+                    "status": { "type": "string" },
+                    "note": { "type": ["string", "null"] }
+                },
+                "required": ["branch", "onto", "fork_point", "old_tip", "status"]
+            });
+            let outcome_item_schema = json!({
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string" },
+                    "status": { "type": "string" },
+                    "source_oid": { "type": ["string", "null"] },
+                    "landed_oid": { "type": ["string", "null"] },
+                    "already_landed": { "type": "boolean" },
+                    "reverted_by": { "type": ["string", "null"] },
+                    "worktree_removed": { "type": "boolean" },
+                    "branch_deleted": { "type": "boolean" },
+                    "backup_ref": { "type": ["string", "null"] },
+                    "conflict_paths": { "type": "array", "items": { "type": "string" } },
+                    "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
+                    "error": { "type": ["string", "null"] },
+                    "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
+                    "plan_degraded_reason": { "type": ["string", "null"] },
+                    "proposal_ref": { "type": ["string", "null"] },
+                    "speculative_train_hits": { "type": "integer", "minimum": 0 },
+                    "train_invalidations": { "type": "integer", "minimum": 0 },
+                    "bisection_steps": { "type": "integer", "minimum": 0 },
+                    "bisection_depth": { "type": "integer", "minimum": 0 },
+                    "tree_verify_cache_hits": { "type": "integer", "minimum": 0 },
+                    "cas_attempts": { "type": "integer", "minimum": 0 }
+                },
+                "required": [
+                    "branch", "status", "already_landed",
+                    "worktree_removed", "branch_deleted", "conflict_paths"
+                ]
+            });
+            destructive_tool(
+                "waylode_worktree_merge_batch",
+                "DevMap-planned batched ODB merge landing across parallel worktree lanes",
+                "Coalesce and land 1..=32 parallel worktree branches into target_branch through the ODB batched land_queue using DevMap topological merge-queue planning with fail-closed FIFO fallback (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+                WorktreeMergeBatchArgs::properties(),
+                &WorktreeMergeBatchArgs::required(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "target_branch": { "type": "string" },
+                        "before_oid": { "type": ["string", "null"] },
+                        "after_oid": { "type": ["string", "null"] },
+                        "landed_count": { "type": "integer", "minimum": 0 },
+                        "failed_count": { "type": "integer", "minimum": 0 },
+                        "plan_applied": { "type": "boolean" },
+                        "plan_degraded_reason": { "type": ["string", "null"] },
+                        "effective_speculative_depth": { "type": "integer", "minimum": 0 },
+                        "governor_clamp_reason": { "type": ["string", "null"] },
+                        "post_land_restack_mode": { "type": "string" },
+                        "restack_steps": { "type": "array", "items": restack_step_schema },
+                        "restack_id": { "type": ["string", "null"] },
+                        "restack_note": { "type": ["string", "null"] },
+                        "outcomes": { "type": "array", "items": outcome_item_schema }
+                    },
+                    "required": [
+                        "ok", "target_branch", "before_oid", "after_oid",
+                        "landed_count", "failed_count", "plan_applied",
+                        "effective_speculative_depth", "post_land_restack_mode",
+                        "restack_steps", "outcomes"
+                    ]
+                }),
+            )
+        },
+        tool(
+            "waylode_land_queue_status",
+            "Read-only snapshot of speculative merge-train state and telemetry",
+            "Inspect the current or most recent LandQueueRegistry speculative merge-train state, active slots, telemetry counters, governor clamp status, and effective post-land restack mode for repo_path without mutating repository refs (read-only)",
+            LandQueueStatusArgs::properties(),
+            &LandQueueStatusArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
-                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "repo_key": { "type": "string" },
                     "target_branch": { "type": "string" },
-                    "before_oid": { "type": ["string", "null"] },
-                    "after_oid": { "type": ["string", "null"] },
-                    "landed_count": { "type": "integer", "minimum": 0 },
-                    "failed_count": { "type": "integer", "minimum": 0 },
-                    "plan_applied": { "type": "boolean" },
-                    "plan_degraded_reason": { "type": ["string", "null"] },
-                    "outcomes": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "branch": { "type": "string" },
-                                "status": { "type": "string" },
-                                "source_oid": { "type": ["string", "null"] },
-                                "landed_oid": { "type": ["string", "null"] },
-                                "already_landed": { "type": "boolean" },
-                                "reverted_by": { "type": ["string", "null"] },
-                                "worktree_removed": { "type": "boolean" },
-                                "branch_deleted": { "type": "boolean" },
-                                "backup_ref": { "type": ["string", "null"] },
-                                "conflict_paths": { "type": "array", "items": { "type": "string" } },
-                                "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
-                                "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
-                                "error": { "type": ["string", "null"] },
-                                "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
-                                "plan_degraded_reason": { "type": ["string", "null"] }
-                            },
-                            "required": [
-                                "branch", "status", "already_landed",
-                                "worktree_removed", "branch_deleted", "conflict_paths"
-                            ]
-                        }
-                    }
+                    "active": { "type": "boolean" },
+                    "transition": { "type": "string" },
+                    "effective_depth": { "type": "integer", "minimum": 0 },
+                    "configured_depth": { "type": "integer", "minimum": 0 },
+                    "governor_clamp_reason": { "type": ["string", "null"] },
+                    "speculative_train_hits": { "type": "integer", "minimum": 0 },
+                    "train_invalidations": { "type": "integer", "minimum": 0 },
+                    "bisection_steps": { "type": "integer", "minimum": 0 },
+                    "tree_verify_cache_hits": { "type": "integer", "minimum": 0 },
+                    "cas_attempts": { "type": "integer", "minimum": 0 },
+                    "slots": { "type": "array" },
+                    "post_land_restack_mode": { "type": "string" },
+                    "timestamp_ms": { "type": "integer", "minimum": 0 }
                 },
                 "required": [
-                    "ok", "target_branch", "before_oid", "after_oid",
-                    "landed_count", "failed_count", "outcomes"
+                    "repo_path", "repo_key", "target_branch", "active", "transition",
+                    "effective_depth", "configured_depth", "speculative_train_hits",
+                    "train_invalidations", "bisection_steps", "tree_verify_cache_hits",
+                    "cas_attempts", "slots", "post_land_restack_mode", "timestamp_ms"
                 ]
             }),
         ),
@@ -6627,7 +6700,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (108 canonical tools listed by default: 95 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_land_queue_status, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -9110,6 +9183,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_host_load" => handle_host_load(parse(name, arguments)?),
         "waylode_session_teardown" => handle_session_teardown(parse(name, arguments)?),
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
+        "waylode_land_queue_status" => handle_land_queue_status(parse(name, arguments)?),
         "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
@@ -10419,11 +10493,259 @@ fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
+    use crate::engine::batch_land::{
+        coordinate_batch_land, default_restack_mode, headless_gate, headless_worktree_free,
+        BatchLandHooks, BatchLandLane, BatchLandOutcome,
+    };
+
     let route = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
-    let repo =
-        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+
+    let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let coord_lanes: Vec<BatchLandLane> = a
+        .lanes
+        .iter()
+        .map(|lane| BatchLandLane {
+            worktree_path: lane.worktree_path.clone(),
+            branch: lane.branch.clone(),
+            source_oid: lane.source_oid.clone(),
+            squash: lane.squash.unwrap_or(false),
+            commit_message: lane.commit_message.clone(),
+            hot_files: lane.hot_files.clone().unwrap_or_default(),
+            verify_in_scratch: lane.verify_in_scratch.unwrap_or(true),
+        })
+        .collect();
+
+    let gate_merge = |argv: &crate::harness::GateArgv<'_>| headless_gate(&a.repo_path, argv);
+    let restack_mode_now = || default_restack_mode(&a.repo_path);
+    let restack_gate = |argv: &crate::harness::GateArgv<'_>| headless_gate(&a.repo_path, argv);
+    let worktree_free = |path: &str| headless_worktree_free(&a.repo_path, path);
+
+    let teardown = |repo: &std::path::Path,
+                    repo_path: &str,
+                    lane: &BatchLandLane,
+                    outcome: &mut BatchLandOutcome,
+                    keep_landed: Option<&str>| {
+        let branch = outcome.branch.as_str();
+        let kept =
+            crate::harness::branch_protection::lane_hold(std::path::Path::new(repo_path), branch);
+        if kept.is_some() {
+            outcome.branch_error = kept;
+            return;
+        }
+
+        let mut safe_to_delete_branch = true;
+        let landed_oid = outcome.source_oid.clone().unwrap_or_default();
+        if let Err(moved) =
+            crate::engine::GitWriter::landed_branch_unmoved(repo, branch, &landed_oid)
+        {
+            outcome.branch_error = Some(moved.into_message());
+            safe_to_delete_branch = false;
+        }
+
+        if let Some(wt_path) = lane
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| safe_to_delete_branch && !s.is_empty())
+        {
+            if let Some(hold) =
+                crate::engine::worktree::not_the_lane_of(wt_path, branch).or_else(|| {
+                    crate::engine::worktree::agent_hold(repo_path, wt_path, Some(branch), true)
+                })
+            {
+                outcome.removal_error = Some(hold);
+                safe_to_delete_branch = false;
+            } else {
+                let clean = crate::engine::worktree::user_changed_paths(wt_path)
+                    .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
+                    .unwrap_or(false);
+                if !clean {
+                    outcome.removal_error = Some(
+                        "Worktree has uncommitted changes or could not be checked; kept."
+                            .to_string(),
+                    );
+                    safe_to_delete_branch = false;
+                } else {
+                    let rm_argv = crate::engine::worktree::remove_worktree_argv(wt_path, false);
+                    match route.guard(repo_path, &rm_argv.line()) {
+                        Ok(_) => match crate::engine::worktree::remove_worktree_after_check(
+                            repo_path,
+                            wt_path,
+                            false,
+                            HookCaller::Agent,
+                            &mut |at| {
+                                let at = std::path::Path::new(at);
+                                match crate::engine::worktree::live_process_refusal(at) {
+                                    Some(why) => {
+                                        Err(format!("The worktree was kept: {why}").into())
+                                    }
+                                    None => Ok(()),
+                                }
+                            },
+                        ) {
+                            Ok(removal) => {
+                                outcome.worktree_removed = true;
+                                outcome.hook_notice = removal.hook_error.or(removal.hook_notice);
+                            }
+                            Err(err) => {
+                                outcome.removal_error = Some(err.into_message());
+                                safe_to_delete_branch = false;
+                            }
+                        },
+                        Err(err) => {
+                            outcome.removal_error = Some(err);
+                            safe_to_delete_branch = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(why) = keep_landed {
+            outcome.branch_error.get_or_insert_with(|| why.to_string());
+            safe_to_delete_branch = false;
+        }
+
+        if safe_to_delete_branch {
+            match crate::engine::worktree::create_branch_backup_ref(
+                repo,
+                branch,
+                &landed_oid,
+                &mut |argv| {
+                    route
+                        .guard(repo_path, argv)
+                        .map(drop)
+                        .map_err(CommandError::plain)
+                },
+            ) {
+                Ok(ref_name) => {
+                    outcome.backup_ref = Some(ref_name);
+                    let deleted =
+                        crate::harness::guard_command(repo_path, &["git", "branch", "-D", branch])
+                            .and_then(|_| {
+                                crate::engine::GitWriter::delete_landed_branch(
+                                    repo_path,
+                                    branch,
+                                    true,
+                                    &landed_oid,
+                                )
+                                .map_err(CommandError::into_message)
+                            });
+                    match deleted {
+                        Ok(later) => {
+                            outcome.branch_deleted = true;
+                            outcome.branch_error = later;
+                        }
+                        Err(err) => outcome.branch_error = Some(format!("branch kept: {err}")),
+                    }
+                }
+                Err(err) => {
+                    outcome.branch_error = Some(format!(
+                        "branch kept: backup ref failed: {}",
+                        err.into_message()
+                    ));
+                }
+            }
+        }
+    };
+
+    let mut hooks = BatchLandHooks::new(
+        &gate_merge,
+        &restack_mode_now,
+        &restack_gate,
+        &worktree_free,
+    )
+    .with_route(route);
+    hooks.teardown_lane = Some(&teardown);
+
+    let result = coordinate_batch_land(
+        &a.repo_path,
+        a.target_branch.as_deref(),
+        &coord_lanes,
+        remove_worktrees,
+        &hooks,
+    )
+    .map_err(CommandError::into_message)?;
+
+    let final_outcomes: Vec<Value> = result
+        .outcomes
+        .into_iter()
+        .map(|o| {
+            let status = if o.reverted_by.is_some() {
+                "reverted_previously"
+            } else if o.ok {
+                if o.already_landed {
+                    "already_landed"
+                } else {
+                    "landed"
+                }
+            } else if o.error_code.as_deref() == Some("commit_hooks") {
+                "hooks_rejected"
+            } else {
+                o.error_code.as_deref().unwrap_or("failed")
+            };
+            let error = if o.ok {
+                o.removal_error.or(o.branch_error)
+            } else {
+                o.error
+            };
+            json!({
+                "branch": o.branch,
+                "status": status,
+                "source_oid": o.source_oid,
+                "landed_oid": o.landed_oid,
+                "already_landed": o.already_landed,
+                "reverted_by": o.reverted_by,
+                "worktree_removed": o.worktree_removed,
+                "branch_deleted": o.branch_deleted,
+                "backup_ref": o.backup_ref,
+                "conflict_paths": o.conflict_paths,
+                "scan_note": o.scan_note,
+                "hook_notice": o.hook_notice,
+                "error": error,
+                "plan_batch_index": o.plan_batch_index,
+                "plan_degraded_reason": o.plan_degraded_reason,
+                "proposal_ref": o.proposal_ref,
+                "speculative_train_hits": o.speculative_train_hits,
+                "train_invalidations": o.train_invalidations,
+                "bisection_steps": o.bisection_steps,
+                "bisection_depth": o.bisection_depth,
+                "tree_verify_cache_hits": o.tree_verify_cache_hits,
+                "cas_attempts": o.cas_attempts,
+            })
+        })
+        .collect();
+
+    let landed_count = final_outcomes
+        .iter()
+        .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
+        .count();
+    let failed_count = final_outcomes.len().saturating_sub(landed_count);
+
+    Ok(json!({
+        "ok": failed_count == 0,
+        "target_branch": result.target_branch,
+        "before_oid": result.before_oid,
+        "after_oid": result.after_oid,
+        "landed_count": landed_count,
+        "failed_count": failed_count,
+        "plan_applied": result.plan_applied,
+        "plan_degraded_reason": result.plan_degraded_reason,
+        "effective_speculative_depth": result.effective_speculative_depth,
+        "governor_clamp_reason": result.governor_clamp_reason,
+        "post_land_restack_mode": result.post_land_restack_mode,
+        "restack_steps": result.restack_steps,
+        "restack_id": result.restack_id,
+        "restack_note": result.restack_note,
+        "outcomes": final_outcomes,
+    }))
+}
+
+fn handle_land_queue_status(a: LandQueueStatusArgs) -> Result<Value, String> {
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
     let target = match a
         .target_branch
         .as_deref()
@@ -10433,407 +10755,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         Some(name) => {
             crate::engine::git_writer::validate_ref_name(name)
                 .map_err(CommandError::into_message)?;
-            name.to_string()
+            Some(name)
         }
-        None => crate::engine::git_reader::compute_default_base(&repo)
-            .checked()
-            .ok()
-            .and_then(|d| d.base.map(|(n, _)| n))
-            .unwrap_or_else(|| "main".to_string()),
+        None => None,
     };
-
-    let target_ref = format!("refs/heads/{target}");
-    let before_oid =
-        crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-    let remove_worktrees = a.remove_worktrees.unwrap_or(false);
-
-    let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
-    let mut queued_indices: Vec<usize> = Vec::new();
-    let mut requests: Vec<crate::engine::land_queue::LandRequest> = Vec::new();
-
-    for (idx, lane) in a.lanes.iter().enumerate() {
-        let branch = lane.branch.trim();
-        if branch.is_empty() || crate::engine::git_writer::validate_ref_name(branch).is_err() {
-            outcomes[idx] = Some(json!({
-                "branch": lane.branch,
-                "status": "invalid_argument",
-                "source_oid": lane.source_oid,
-                "landed_oid": Value::Null,
-                "already_landed": false,
-                "reverted_by": Value::Null,
-                "worktree_removed": false,
-                "branch_deleted": false,
-                "backup_ref": Value::Null,
-                "conflict_paths": [],
-                "error": format!("Invalid branch name {:?}", lane.branch),
-                "plan_batch_index": Value::Null,
-                "plan_degraded_reason": Value::Null,
-            }));
-            continue;
-        }
-        if branch == target {
-            outcomes[idx] = Some(json!({
-                "branch": branch,
-                "status": "invalid_argument",
-                "source_oid": lane.source_oid,
-                "landed_oid": Value::Null,
-                "already_landed": false,
-                "reverted_by": Value::Null,
-                "worktree_removed": false,
-                "branch_deleted": false,
-                "backup_ref": Value::Null,
-                "conflict_paths": [],
-                "error": format!("Cannot merge branch {branch:?} into itself"),
-                "plan_batch_index": Value::Null,
-                "plan_degraded_reason": Value::Null,
-            }));
-            continue;
-        }
-        let branch_ref = format!("refs/heads/{branch}");
-        let resolved_oid = match crate::engine::git_cli::git_text(
-            &repo,
-            &["rev-parse", "--verify", &format!("{branch_ref}^{{commit}}")],
-        ) {
-            Ok(oid) => oid.trim().to_string(),
-            Err(err) => {
-                outcomes[idx] = Some(json!({
-                    "branch": branch,
-                    "status": "invalid_argument",
-                    "source_oid": lane.source_oid,
-                    "landed_oid": Value::Null,
-                    "already_landed": false,
-                    "reverted_by": Value::Null,
-                    "worktree_removed": false,
-                    "branch_deleted": false,
-                    "backup_ref": Value::Null,
-                    "conflict_paths": [],
-                    "error": format!("Branch {branch:?} could not be resolved: {}", err.message()),
-                    "plan_batch_index": Value::Null,
-                    "plan_degraded_reason": Value::Null,
-                }));
-                continue;
-            }
-        };
-        if let Some(expected) = lane
-            .source_oid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if expected != resolved_oid {
-                outcomes[idx] = Some(json!({
-                    "branch": branch,
-                    "status": "moved",
-                    "source_oid": resolved_oid,
-                    "landed_oid": Value::Null,
-                    "already_landed": false,
-                    "reverted_by": Value::Null,
-                    "worktree_removed": false,
-                    "branch_deleted": false,
-                    "backup_ref": Value::Null,
-                    "conflict_paths": [],
-                    "error": format!(
-                        "Branch {branch} moved from {} to {} before landing",
-                        &expected[..expected.len().min(12)],
-                        &resolved_oid[..resolved_oid.len().min(12)]
-                    ),
-                    "plan_batch_index": Value::Null,
-                    "plan_degraded_reason": Value::Null,
-                }));
-                continue;
-            }
-        }
-        let squash = lane.squash.unwrap_or(false);
-        let merge_flag = if squash { "--squash" } else { "--no-edit" };
-        crate::harness::guard_command(&a.repo_path, &["git", "merge", merge_flag, branch])?;
-
-        let mut req =
-            crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
-        req.squash = squash;
-        req.commit_message = lane.commit_message.clone();
-        req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
-        req.route = route;
-        queued_indices.push(idx);
-        requests.push(req);
-    }
-
-    let mut plan_applied = false;
-    let mut plan_degraded_reason: Option<String> = None;
-
-    if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
-        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
-            if plan_meta.plan_applied {
-                plan_applied = true;
-            }
-            if plan_degraded_reason.is_none() {
-                plan_degraded_reason = plan_meta.degraded_reason.clone();
-            }
-            let lane = &a.lanes[idx];
-            let branch = lane.branch.trim();
-            let mut entry = match res {
-                Ok(landed) if landed.reverted_by.is_some() => json!({
-                    "branch": branch,
-                    "status": "reverted_previously",
-                    "source_oid": landed.source_oid,
-                    "landed_oid": landed.landed_oid,
-                    "already_landed": true,
-                    "reverted_by": landed.reverted_by,
-                    "worktree_removed": false,
-                    "branch_deleted": false,
-                    "backup_ref": Value::Null,
-                    "conflict_paths": [],
-                    "error": format!(
-                        "{branch} already landed on {} as {}, but that landing was reverted by {}; worktree and branch were kept.",
-                        landed.target_branch,
-                        landed.landed_oid,
-                        landed.reverted_by.as_deref().unwrap_or("")
-                    ),
-                }),
-                Ok(landed) => {
-                    let mut worktree_removed = false;
-                    let mut branch_deleted = false;
-                    let mut backup_ref: Option<String> = None;
-                    let mut note: Option<String> = None;
-                    let mut hook_notice: Option<String> = None;
-
-                    let kept = remove_worktrees
-                        .then(|| {
-                            crate::harness::branch_protection::lane_hold(
-                                std::path::Path::new(&a.repo_path),
-                                branch,
-                            )
-                        })
-                        .flatten();
-                    if kept.is_some() {
-                        note = kept;
-                    } else if remove_worktrees {
-                        let mut safe_to_delete_branch = true;
-                        if let Err(moved) = crate::engine::GitWriter::landed_branch_unmoved(
-                            &repo,
-                            branch,
-                            &landed.source_oid,
-                        ) {
-                            note = Some(moved.into_message());
-                            safe_to_delete_branch = false;
-                        }
-                        if let Some(wt_path) = lane
-                            .worktree_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| safe_to_delete_branch && !s.is_empty())
-                        {
-                            if let Some(hold) = crate::engine::worktree::not_the_lane_of(
-                                wt_path, branch,
-                            )
-                            .or_else(|| {
-                                crate::engine::worktree::agent_hold(
-                                    &a.repo_path,
-                                    wt_path,
-                                    Some(branch),
-                                    true,
-                                )
-                            }) {
-                                note = Some(hold);
-                                safe_to_delete_branch = false;
-                            } else {
-                                let clean = crate::engine::worktree::user_changed_paths(wt_path)
-                                    .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                                    .unwrap_or(false);
-                                if !clean {
-                                    note = Some(
-                                        "Worktree has uncommitted changes or could not be checked; kept."
-                                            .to_string(),
-                                    );
-                                    safe_to_delete_branch = false;
-                                } else {
-                                    let rm_argv = crate::engine::worktree::remove_worktree_argv(
-                                        wt_path, false,
-                                    );
-                                    match route.guard(&a.repo_path, &rm_argv.line()) {
-                                        // An agent's session is asked about above. This
-                                        // is anything else: a server, a shell, a build.
-                                        Ok(_) => match crate::engine::worktree::remove_worktree_after_check(
-                                            &a.repo_path,
-                                            wt_path,
-                                            false,
-                                            HookCaller::Agent,
-                                            &mut |at| {
-                                                let at = std::path::Path::new(at);
-                                                match crate::engine::worktree::live_process_refusal(at) {
-                                                    Some(why) => Err(format!("The worktree was kept: {why}").into()),
-                                                    None => Ok(()),
-                                                }
-                                            },
-                                        ) {
-                                            Ok(removal) => {
-                                                worktree_removed = true;
-                                                hook_notice =
-                                                    removal.hook_error.or(removal.hook_notice);
-                                            }
-                                            Err(err) => {
-                                                note = Some(err.into_message());
-                                                safe_to_delete_branch = false;
-                                            }
-                                        },
-                                        Err(err) => {
-                                            note = Some(err);
-                                            safe_to_delete_branch = false;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if safe_to_delete_branch {
-                            match crate::engine::worktree::create_branch_backup_ref(
-                                &repo,
-                                branch,
-                                &landed.source_oid,
-                                &mut |argv| {
-                                    route
-                                        .guard(&a.repo_path, argv)
-                                        .map(drop)
-                                        .map_err(CommandError::plain)
-                                },
-                            ) {
-                                Ok(ref_name) => {
-                                    backup_ref = Some(ref_name);
-                                    let deleted = crate::harness::guard_command(
-                                        &a.repo_path,
-                                        &["git", "branch", "-D", branch],
-                                    )
-                                    .and_then(|_| {
-                                        crate::engine::GitWriter::delete_landed_branch(
-                                            &a.repo_path,
-                                            branch,
-                                            true,
-                                            &landed.source_oid,
-                                        )
-                                        .map_err(CommandError::into_message)
-                                    });
-                                    match deleted {
-                                        Ok(later) => {
-                                            branch_deleted = true;
-                                            note = later;
-                                        }
-                                        Err(err) => note = Some(format!("branch kept: {err}")),
-                                    }
-                                }
-                                Err(err) => {
-                                    note = Some(format!(
-                                        "branch kept: backup ref failed: {}",
-                                        err.into_message()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    json!({
-                        "branch": branch,
-                        "status": if landed.already_landed { "already_landed" } else { "landed" },
-                        "source_oid": landed.source_oid,
-                        "landed_oid": landed.landed_oid,
-                        "already_landed": landed.already_landed,
-                        "reverted_by": Value::Null,
-                        "worktree_removed": worktree_removed,
-                        "branch_deleted": branch_deleted,
-                        "backup_ref": backup_ref,
-                        "conflict_paths": [],
-                        "scan_note": landed.scan_note,
-                        "hook_notice": hook_notice,
-                        "error": note,
-                    })
-                }
-                Err(crate::engine::land_queue::LandError::Conflict { message, paths, .. }) => {
-                    json!({
-                        "branch": branch,
-                        "status": "conflict",
-                        "source_oid": lane.source_oid,
-                        "landed_oid": Value::Null,
-                        "already_landed": false,
-                        "reverted_by": Value::Null,
-                        "worktree_removed": false,
-                        "branch_deleted": false,
-                        "backup_ref": Value::Null,
-                        "conflict_paths": paths,
-                        "error": message,
-                    })
-                }
-                Err(err) => {
-                    let status = match &err {
-                        crate::engine::land_queue::LandError::Held { .. } => "held",
-                        crate::engine::land_queue::LandError::CommitHooks { .. } => {
-                            "hooks_rejected"
-                        }
-                        crate::engine::land_queue::LandError::CasExhausted { .. } => {
-                            "cas_exhausted"
-                        }
-                        crate::engine::land_queue::LandError::PermissionDenied { .. } => {
-                            "permission_denied"
-                        }
-                        crate::engine::land_queue::LandError::InvalidArgument { .. } => {
-                            "invalid_argument"
-                        }
-                        crate::engine::land_queue::LandError::Rejected { .. } => "rejected",
-                        crate::engine::land_queue::LandError::Canceled => "canceled",
-                        _ => "failed",
-                    };
-                    json!({
-                        "branch": branch,
-                        "status": status,
-                        "source_oid": lane.source_oid,
-                        "landed_oid": Value::Null,
-                        "already_landed": false,
-                        "reverted_by": Value::Null,
-                        "worktree_removed": false,
-                        "branch_deleted": false,
-                        "backup_ref": Value::Null,
-                        "conflict_paths": [],
-                        "error": err.to_string(),
-                    })
-                }
-            };
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("plan_batch_index".to_string(), json!(plan_meta.batch_index));
-                obj.insert(
-                    "plan_degraded_reason".to_string(),
-                    json!(plan_meta.degraded_reason),
-                );
-            }
-            outcomes[idx] = Some(entry);
-        }
-    }
-
-    let final_outcomes: Vec<Value> = outcomes.into_iter().flatten().collect();
-    let landed_count = final_outcomes
-        .iter()
-        .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
-        .count();
-    let failed_count = final_outcomes.len().saturating_sub(landed_count);
-    let after_oid =
-        crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-    Ok(json!({
-        "ok": failed_count == 0,
-        "target_branch": target,
-        "before_oid": before_oid,
-        "after_oid": after_oid,
-        "landed_count": landed_count,
-        "failed_count": failed_count,
-        "plan_applied": plan_applied,
-        "plan_degraded_reason": plan_degraded_reason,
-        "outcomes": final_outcomes,
-    }))
+    let snapshot = crate::engine::land_queue::global_land_queue().status_snapshot(&repo, target);
+    serde_json::to_value(snapshot).map_err(|e| e.to_string())
 }
 
 fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
@@ -13918,6 +13845,10 @@ mod tests {
         (
             "waylode_merge_queue_plan",
             "no fixture repository has both a DevMap store and the branches to plan, so the plan is degraded and empty",
+        ),
+        (
+            "waylode_land_queue_status",
+            "the idle fixture repository has no active merge-train slots",
         ),
         (
             "waylode_pr_execute_plan",
@@ -19576,6 +19507,7 @@ mod tests {
             ("waylode_host_load", HostLoadArgs),
             ("waylode_session_teardown", SessionTeardownArgs),
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+            ("waylode_land_queue_status", LandQueueStatusArgs),
             ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
@@ -19756,6 +19688,7 @@ mod tests {
                 ("waylode_host_load", HostLoadArgs),
                 ("waylode_session_teardown", SessionTeardownArgs),
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+                ("waylode_land_queue_status", LandQueueStatusArgs),
                 ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
                 ("waylode_stack_info", StackInfoArgs),
