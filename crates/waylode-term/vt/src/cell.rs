@@ -296,6 +296,16 @@ impl Small {
     const fn with_pen(self, pen: u16) -> Self {
         Self(self.0 & !(0xffff << 32) | (pen as u64) << 32)
     }
+
+    #[inline(always)]
+    const fn with_width(self, width: u8) -> Self {
+        let role = match width {
+            0 => NO_WIDTH,
+            2 => WIDE,
+            _ => 0,
+        };
+        Self((self.0 & !(WIDTH_MASK as u64)) | role as u64)
+    }
 }
 
 /// The combining marks of a row's cells, in one buffer.
@@ -560,6 +570,12 @@ impl Line {
         self.stored_marks(cell.extra)
     }
 
+    /// Whether column `col` carries any combining marks.
+    #[inline(always)]
+    pub(crate) fn has_marks(&self, col: usize) -> bool {
+        self.cells.get(col).is_some_and(|cell| cell.extra() != 0)
+    }
+
     fn stored_marks(&self, extra: u16) -> &str {
         match &self.marks {
             Some(marks) if extra != 0 => marks.get(extra),
@@ -658,6 +674,15 @@ impl Line {
     pub(crate) fn set(&mut self, col: usize, cell: Cell) {
         let cell = self.small(cell);
         self.fill_to(col + 1)[col] = cell;
+    }
+
+    /// Widens the character in column `col` from 1 cell to 2 cells, keeping its pen and marks.
+    #[inline]
+    pub(crate) fn widen(&mut self, col: usize) {
+        self.touch();
+        if let Some(cell) = self.cells.get_mut(col) {
+            *cell = cell.with_width(2);
+        }
     }
 
     /// An overwritten second half leaves a wide character without it; a blank takes its place. `col` is

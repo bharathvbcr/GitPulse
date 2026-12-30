@@ -17,6 +17,7 @@ mod charset;
 mod colors;
 mod dispatch;
 mod edit;
+mod grapheme;
 mod grid;
 mod history;
 mod input;

@@ -1752,16 +1752,17 @@
     boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
     // cell while the font draws two. Both newer tables are loaded before
-    // anything is written. The terminal starts on Unicode 11, as the Rust engine
-    // counts (crates/waylode-term/vt/src/width.rs): a screen handed over between
-    // the two must not change its columns. A program that measures whole grapheme
-    // clusters turns them on with DEC mode 2027 (`CSI ? 2027 h`).
+    // anything is written. The terminal starts on Unicode 15+ grapheme clusters
+    // (DEC mode 2027 enabled), matching the Rust engine (`waylode-term-vt`) so
+    // a screen handed over between the two keeps identical columns. Legacy
+    // programs that expect Unicode 11 single-scalar widths unset Mode 2027
+    // with `CSI ? 2027 l`.
     graphemeMode?.dispose();
     graphemeMode = installUnicodeGraphemesAndMode2027(
       created,
       Unicode11Addon,
       UnicodeGraphemesAddon,
-      false,
+      true,
     );
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);

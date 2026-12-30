@@ -121,6 +121,24 @@ const HIGH_WIDE: &[(u32, u32)] = &[
     (0x30000, 0x3FFFD),
 ];
 
+#[rustfmt::skip]
+const HIGH_WIDE_15: &[(u32, u32)] = &[
+    (0x16FE0, 0x16FE4), (0x16FF0, 0x16FF1), (0x17000, 0x187F7), (0x18800, 0x18CD5),
+    (0x18D00, 0x18D08), (0x1AFF0, 0x1AFF3), (0x1AFF5, 0x1AFFB), (0x1AFFD, 0x1AFFE),
+    (0x1B000, 0x1B122), (0x1B132, 0x1B132), (0x1B150, 0x1B152), (0x1B155, 0x1B155),
+    (0x1B164, 0x1B167), (0x1B170, 0x1B2FB), (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF),
+    (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F200, 0x1F202), (0x1F210, 0x1F23B),
+    (0x1F240, 0x1F248), (0x1F250, 0x1F251), (0x1F260, 0x1F265), (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335), (0x1F337, 0x1F37C), (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F43E),
+    (0x1F440, 0x1F440), (0x1F442, 0x1F4FC), (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E),
+    (0x1F550, 0x1F567), (0x1F57A, 0x1F57A), (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A4),
+    (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7), (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF), (0x1FA70, 0x1FAFF), (0x20000, 0x2FFFD), (0x30000, 0x3FFFD),
+];
+
 /// Two bits for each code point of the Basic Multilingual Plane, made at compile time.
 #[allow(long_running_const_eval)]
 static BMP: [u8; 0x4000] = {
@@ -155,7 +173,7 @@ fn within(table: &[(u32, u32)], cp: u32) -> bool {
     after > 0 && cp <= table[after - 1].1
 }
 
-/// Cells the code point takes: 0, 1 or 2.
+/// Cells the code point takes under Unicode 11: 0, 1 or 2.
 #[inline(always)]
 pub(crate) fn width(cp: u32) -> u8 {
     if let Some(&packed) = BMP.get((cp >> 2) as usize) {
@@ -169,13 +187,43 @@ pub(crate) fn width(cp: u32) -> u8 {
     }
 }
 
+/// Cells the code point takes under Unicode 15+ (DEC Private Mode 2027 active): 0, 1 or 2.
+#[inline(always)]
+pub(crate) fn width_unicode15(cp: u32) -> u8 {
+    if let Some(&packed) = BMP.get((cp >> 2) as usize) {
+        packed >> ((cp & 3) * 2) & 3
+    } else if within(HIGH_COMBINING, cp) {
+        0
+    } else if within(HIGH_WIDE_15, cp) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Cells the code point takes under the active Mode 2027 state.
+#[inline(always)]
+pub(crate) fn width_for(cp: u32, mode_2027: bool) -> u8 {
+    if mode_2027 {
+        width_unicode15(cp)
+    } else {
+        width(cp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn tables_are_sorted_and_disjoint() {
-        for table in [BMP_COMBINING, BMP_WIDE, HIGH_COMBINING, HIGH_WIDE] {
+        for table in [
+            BMP_COMBINING,
+            BMP_WIDE,
+            HIGH_COMBINING,
+            HIGH_WIDE,
+            HIGH_WIDE_15,
+        ] {
             assert!(table.iter().all(|r| r.0 <= r.1));
             assert!(table.is_sorted_by(|a, b| a.1 < b.0));
         }
@@ -206,5 +254,7 @@ mod tests {
         for (c, cells) in cases {
             assert_eq!(width(c as u32), cells, "{c:?}");
         }
+        assert_eq!(width_unicode15('\u{1fae0}' as u32), 2);
+        assert_eq!(width_unicode15('\u{1f1fa}' as u32), 1);
     }
 }

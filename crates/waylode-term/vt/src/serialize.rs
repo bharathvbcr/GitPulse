@@ -18,7 +18,7 @@ use waylode_term_core::grid::{CursorShape, TermColor};
 use crate::api::Mouse;
 use crate::cell::{Cell, Line, Style, attrs};
 use crate::screen::{Buffer, MouseEncoding, RowRef, Screen};
-use crate::width::width;
+use crate::width::width_for;
 
 /// Most bytes of the result.
 const MAX_BYTES: usize = 32 << 20;
@@ -124,6 +124,9 @@ impl Screen {
     /// Leaves out the rows before `first`. `None`: too many are left.
     fn serialize_from(&self, first: usize) -> Option<Vec<u8>> {
         let mut writer = Writer::default();
+        if !self.flags.grapheme_clustering {
+            writer.out.extend(b"\x1b[?2027l");
+        }
         let normal = if self.alt { &self.other } else { &self.buf };
         let mut room = MAX_LINK_BYTES;
         let alt_links = if self.alt {
@@ -263,7 +266,7 @@ impl Screen {
             if cell.has_content() {
                 writer.style(cell.style);
                 self.write_link(writer, cell.link);
-                if width(cell.code()) == 0 {
+                if width_for(cell.code(), self.flags.grapheme_clustering) == 0 {
                     // A mark that stands alone; after a control it joins nothing.
                     writer.out.push(0);
                 }
@@ -371,6 +374,7 @@ impl Screen {
             (flags.app_keypad, 66),
             (flags.focus_reports, 1004),
             (flags.bracketed_paste, 2004),
+            (flags.grapheme_clustering, 2027),
             (flags.color_reports, 2031),
             (mouse != 0, mouse),
             (encoding != 0, encoding),
@@ -394,6 +398,7 @@ impl Screen {
             (flags.insert, "\x1b[4h"),
             (self.newline, "\x1b[20h"),
             (!flags.autowrap, "\x1b[?7l"),
+            (!flags.grapheme_clustering, "\x1b[?2027l"),
             (self.cursor_hidden, "\x1b[?25l"),
         ] {
             if on {
