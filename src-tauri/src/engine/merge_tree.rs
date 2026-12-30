@@ -340,7 +340,8 @@ pub(crate) fn prepare_with_message(
     if squash && merged_tree == target_tree {
         // Nothing new: the change is already on the target. An empty commit
         // would also leave a parked squash message behind, which the
-        // in-checkout path deletes instead of committing.
+        // in-checkout path deletes instead of committing. No settled text lands.
+        auto.files.clear();
         return Ok(target_sha.to_string());
     }
     if !hooks_known_absent {
@@ -354,6 +355,8 @@ pub(crate) fn prepare_with_message(
         None if squash => format!("Merge branch '{branch}' (squashed)"),
         None => format!("Merge branch '{branch}' into {target}"),
     };
+    let message =
+        crate::engine::conflict_service::name_settled(&message, &auto.files).map_err(refused)?;
     let second = if squash { None } else { Some(branch_sha) };
     commit_tree(repo, &merged_tree, target_sha, second, &message, gate)
 }

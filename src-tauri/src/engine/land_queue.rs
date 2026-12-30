@@ -6962,6 +6962,15 @@ impl LandQueueRegistry {
                     tree
                 }
             };
+            let settled: Vec<AutoResolvedFile> = step_auto_verdicts
+                .iter()
+                .filter_map(|verdict| {
+                    Some(AutoResolvedFile {
+                        path: verdict.key.path.clone(),
+                        tier: verdict.tier?,
+                    })
+                })
+                .collect();
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
@@ -7023,20 +7032,15 @@ impl LandQueueRegistry {
                 } else {
                     Some(req.source_oid.as_str())
                 };
+                let message = crate::engine::conflict_service::name_settled(&message, &settled)
+                    .map_err(|e| LandError::Failed {
+                        message: e.into_message(),
+                    })?;
                 quarantine.commit_tree(&merged_tree, &cur, second, &message)?
             };
 
             cur = next_cur;
             cur_tree_oid = Some(merged_tree);
-            let settled = step_auto_verdicts
-                .iter()
-                .filter_map(|verdict| {
-                    Some(AutoResolvedFile {
-                        path: verdict.key.path.clone(),
-                        tier: verdict.tier?,
-                    })
-                })
-                .collect();
             if !step_auto_verdicts.is_empty() {
                 auto_resolved_verdicts.extend(step_auto_verdicts);
                 auto_resolved_members.insert(orig_idx);
@@ -18236,6 +18240,14 @@ exit 0
                 tier,
             }),
             "the lane names what nobody has read"
+        );
+        let format = "--format=%(trailers:key=Waylode-Settled-By-Rule,valueonly)";
+        assert_eq!(
+            git(repo, &["log", "-1", format, "integration"]).trim(),
+            "Cargo.lock (added lockfile packages)\n\
+             package.json (separate manifest keys)\n\
+             src/main.rs (added imports)",
+            "and so does its commit"
         );
 
         let merged_rs = git(repo, &["show", "refs/heads/integration:src/main.rs"]);

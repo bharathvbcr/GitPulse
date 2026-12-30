@@ -5885,8 +5885,9 @@ fn confirm_auto_resolve(
             "Settle simple conflicts by rule?",
             "When a merge or a restack conflicts, Waylode will settle it without asking if fixed \
              rules cover every conflicting file: imports, manifest keys or lockfile packages that \
-             both sides added, and edits to separate functions. Each file is named afterwards. The \
-             result can still be wrong, so check it.\n\nOnly continue if you chose this.",
+             both sides added, and edits to separate functions. Each file is named afterwards. A \
+             merge also has to pass the repository's checks first; a restack does not run them. \
+             The result can still be wrong, so check it.\n\nOnly continue if you chose this.",
         )
     {
         return Err(
