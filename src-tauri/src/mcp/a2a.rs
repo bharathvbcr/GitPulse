@@ -1380,9 +1380,16 @@ fn refuse_name_of_a_peer_elsewhere(
         let Some(sid) = held.provider_session_id.as_deref() else {
             continue;
         };
+        // The terminal leads to this record whatever peer_id the caller gives.
+        let by_terminal = !has_name(held);
         if let Some(pid) = session_runs_elsewhere(caller, observation, sid) {
+            let instead = if by_terminal {
+                "its record has the terminal_session_id you gave, so leave that out, or give your own provider_session_id with it"
+            } else {
+                "register under a peer_id of your own"
+            };
             return Err(format!(
-                "peer_takeover_refused: '{}' is a running peer in another repository, in process {pid}, and the caller does not prove to be it; register under a peer_id of your own",
+                "peer_takeover_refused: '{}' is a running peer in another repository, in process {pid}, and the caller does not prove to be it; {instead}",
                 held.peer_id
             ));
         }
@@ -1392,8 +1399,14 @@ fn refuse_name_of_a_peer_elsewhere(
         if let Some(kind) = unreadable_claude_scan(observation)
             .filter(|_| has_ended_here && agent_bus::canonical_provider(&held.provider) == "claude")
         {
+            // A provider_session_id does not help here: this scan cannot confirm that one either.
+            let instead = if by_terminal {
+                "register without terminal_session_id, which its record has"
+            } else {
+                "register under a peer_id of your own"
+            };
             return Err(format!(
-                "session_unverified: the running Claude Code sessions could not be read ({}), so whether '{}' runs on in another repository is unknown; try again, or register under a peer_id of your own",
+                "session_unverified: the running Claude Code sessions could not be read ({}), so whether '{}' runs on in another repository is unknown; try again, or {instead}",
                 kind.error, held.peer_id
             ));
         }
@@ -7859,6 +7872,68 @@ mod unit_tests {
         });
     }
 
+    /// Where the terminal leads to the record of an agent that runs, or may run, in another
+    /// repository, another `peer_id` does not help. The refusal says what does, and that works.
+    #[test]
+    fn a_refusal_for_a_terminal_says_how_to_register_in_it() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555553{n:02}");
+        for can_look in [true, false] {
+            with_registrations(|register, repo_str| {
+                let [first, resumed, newcomer] = [(); 3].map(|()| StandInProcess::spawn());
+                let in_the_tab = json!({ "terminal_session_id": "term-old" });
+                {
+                    let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+                    register(&first, "claude:worker", &sid(1), in_the_tab.clone())
+                        .expect("the first one in the tab");
+                }
+                drop(first);
+                let mut scan = if can_look {
+                    let elsewhere = scanned_claude("/tmp/other-repository", &sid(1), resumed.pid());
+                    claude_scan(vec![elsewhere])
+                } else {
+                    claude_scan(Vec::new())
+                };
+                scan[0].ok = can_look;
+                let _scan = ObservationOverride::set(scan);
+                let by_name = |args: Value| {
+                    let _ancestor = TestAncestor::bind(newcomer.pid());
+                    let mut args = args;
+                    args["repo_path"] = json!(repo_str);
+                    args["provider"] = json!("claude");
+                    args["peer_id"] = json!("claude:me");
+                    super::super::handle_tool_call("waylode_agent_register", &args)
+                };
+                let refusal = by_name(in_the_tab.clone())
+                    .expect_err("the terminal leads to the record of another agent");
+                assert!(refusal.contains("terminal_session_id"), "{can_look}");
+                assert!(!refusal.contains("a peer_id of your own"), "{can_look}");
+                assert_eq!(
+                    refusal.contains("provider_session_id"),
+                    can_look,
+                    "a session helps only while the sessions can be read"
+                );
+                let peer = if can_look {
+                    register(&newcomer, "claude:me", &sid(2), in_the_tab)
+                } else {
+                    by_name(json!({}))
+                };
+                assert_eq!(
+                    peer.expect("as the refusal says")["peer"]["peer_id"],
+                    json!("claude:me")
+                );
+                if can_look {
+                    by_name(json!({})).expect("the other way that the refusal names");
+                }
+                let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+                let worker = stored.iter().find(|p| p.peer_id == "claude:worker");
+                assert_eq!(
+                    worker.and_then(|p| p.provider_session_id.clone()),
+                    Some(sid(1))
+                );
+            });
+        }
+    }
+
     /// The name of an ended agent is free, also when somebody else runs in its old terminal by now
     /// and has its old run id: neither comes with the name.
     #[test]
@@ -7917,6 +7992,39 @@ mod unit_tests {
                 assert!(of_the_first.is_none(), "{peer:?}");
             }
             assert!(!peer.auto_wake, "{peer:?}");
+        });
+    }
+
+    /// A record without a session is made for an agent that is still to come, by its lead or by the
+    /// app that starts it. The agent that registers under the name is that one, and has the role,
+    /// the run and the terminal that were recorded for it.
+    #[test]
+    fn an_agent_gets_what_was_recorded_for_it_before_it_started() {
+        with_registrations(|register, repo_str| {
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            agent_bus::upsert_peer(
+                repo_str,
+                PeerUpsert {
+                    peer_id: Some("claude:worker".into()),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    terminal_session_id: Some("term-its-own".into()),
+                    run_id: Some("run-its-own".into()),
+                    role: Some("tester".into()),
+                    auto_wake: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let worker = StandInProcess::spawn();
+            let sid = "55555555-5555-4555-8555-555555555401";
+            let given = register(&worker, "claude:worker", sid, json!({})).expect("it has started");
+            let peer = &given["peer"];
+            assert_eq!(peer["provider_session_id"], json!(sid));
+            assert_eq!(peer["terminal_session_id"], json!("term-its-own"));
+            assert_eq!(peer["run_id"], json!("run-its-own"));
+            assert_eq!(peer["role"], json!("tester"));
+            assert_eq!(peer["auto_wake"], json!(true));
         });
     }
 

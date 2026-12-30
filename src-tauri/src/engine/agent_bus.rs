@@ -3300,7 +3300,7 @@ impl PlannedClaimTransfer {
 /// `worktree_path` is where the files are to be worked on. With `moves_lane`, the receiver's lane
 /// goes there with the claims it already has. Without, a lane that names a worktree stays there,
 /// and any other lane of a running receiver goes where that one is registered: the path counts only
-/// for a new lane of one that has ended or is not registered.
+/// for a new lane of one that has no running process on record.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
@@ -3427,21 +3427,29 @@ fn plan_lanes_claims_transfer_locked(
         .filter(is_there)
         .map(str::to_string);
     // The next agent under the name of one that has ended may work somewhere else.
-    let own_wt = to_record
-        .filter(|r| !peer_has_ended(&peers_state.peers, r))
-        .map(|r| r.worktree_path.trim())
-        .filter(is_there)
-        .map(str::to_string);
+    let registered_wt = |has_it: fn(&PeerRecord) -> bool| {
+        to_record
+            .filter(|r| has_it(r) && !peer_has_ended(&peers_state.peers, r))
+            .map(|r| r.worktree_path.trim())
+            .filter(is_there)
+            .map(str::to_string)
+    };
+    // A record without a process may have been made by another agent, for a worker that is still to
+    // come, and then it names the worktree of that agent. So the path says more than such a record.
+    let process_wt = registered_wt(|r| r.pid.is_some());
+    let session_wt = registered_wt(|r| r.provider_session_id.is_some());
     // Once the lease is over, a lane is kept only while its agent is seen in the worktree it names,
     // and one whose worktree is removed goes with it. So a running receiver's own worktree comes
     // before the giver's, and before none at all.
     let lane_wt = if moves_lane {
-        given_wt.or(existing_to_wt).or(own_wt)
+        given_wt.or(existing_to_wt)
     } else {
         existing_to_wt
-            .or(own_wt)
+            .or_else(|| process_wt.clone())
             .or(given_wt.filter(|_| to_idx.is_none()))
-    };
+    }
+    .or(process_wt)
+    .or(session_wt);
     let to_wt = lane_wt
         .clone()
         .or_else(|| {
@@ -6774,7 +6782,8 @@ fn upsert_peer_checked(
 ///
 /// A record without a process cannot show that its agent has ended. An agent that is not recorded
 /// yet gets its id all the same, once its caller has seen that nobody runs there, and then nothing
-/// else of it either.
+/// else of it either. A record without a session stays as it is: a lead or the app made it for an
+/// agent that is still to come, whose role, run and terminal it names.
 fn free_id_of_ended_peers(
     peers: &mut Vec<PeerRecord>,
     writer: Option<&PeerWriter>,
@@ -19669,6 +19678,92 @@ mod tests {
                 transfer_claims_atomic(anchor, from, to, &more, &[], Some(anchor), true).unwrap();
                 let lanes = list_lanes(anchor).unwrap();
                 assert_eq!(lanes[0].worktree_path.as_deref(), Some(anchor), "{case}");
+            }
+        }
+    }
+
+    /// A lead names its worker before that one starts, and the record then has the lead's worktree
+    /// and no process. The worktree given with the claims is where the worker will be, so the lane
+    /// goes there and is kept while the worker is seen in it. A lane that the name has already gets
+    /// no worktree from a record that only has a name.
+    #[test]
+    fn a_receiver_without_a_process_holds_a_new_lane_in_the_given_worktree() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        let sid = "55555555-5555-4555-8555-555555554902";
+        for case in 0..16 {
+            let [has_lane, by_handoff, names_a_path, has_session] =
+                [8, 4, 2, 1].map(|b| case & b != 0);
+            let case = format!(
+                "lane: {has_lane} handoff: {by_handoff} path: {names_a_path} session: {has_session}"
+            );
+            let repo = crate::test_support::git_repo();
+            let anchor = repo.path().to_str().unwrap();
+            let [leads, workers] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+            let [leads_wt, workers_wt] = [&leads, &workers].map(|d| d.path().to_str().unwrap());
+            let _scan = ObservationOverride::set(claude_scan(vec![scanned_claude(
+                workers_wt,
+                sid,
+                std::process::id(),
+            )]));
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    peer_id: Some("claude:to".into()),
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: has_session.then(|| sid.into()),
+                    worktree_path: leads_wt.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let claim = |agent: &str, file: &str| {
+                let files = [file.to_string()];
+                register_or_update_lane(anchor, agent, "main", None, &[], &files, &[]).unwrap();
+            };
+            let mut held = vec!["src/given.rs"];
+            if has_lane {
+                claim("claude:to", "src/own.rs");
+                held.push("src/own.rs");
+            }
+            claim("claude:from", "src/given.rs");
+            let given = ["src/given.rs".to_string()];
+            let path = names_a_path.then_some(workers_wt);
+            if by_handoff {
+                let offer = WorkHandoffOffer {
+                    handoff_id: Some("hoff-ahead".into()),
+                    title: "title".into(),
+                    summary: "summary".into(),
+                    from_peer: "claude:from".into(),
+                    to_peer: "claude:to".into(),
+                    worktree_path: path.map(str::to_string),
+                    files: given.to_vec(),
+                    transfer_claims: true,
+                    ..Default::default()
+                };
+                let agent = MessageOrigin::Agent;
+                create_work_handoff(anchor, agent, offer).unwrap();
+                let (to, accepted) = ("claude:to", HandoffStatus::Accepted);
+                transition_work_handoff(anchor, agent, to, "hoff-ahead", accepted, None, None)
+                    .unwrap();
+            } else {
+                let (from, to) = ("claude:from", "claude:to");
+                transfer_claims_atomic(anchor, from, to, &given, &[], path, false).unwrap();
+            }
+            let lanes = list_lanes(anchor).unwrap();
+            assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+            assert_eq!(lanes[0].claimed_files, held, "{case}");
+            let expected = match (has_lane, names_a_path) {
+                (false, true) => Some(workers_wt),
+                (false, false) => Some(leads_wt),
+                (true, _) => has_session.then_some(leads_wt),
+            };
+            assert_eq!(lanes[0].worktree_path.as_deref(), expected, "{case}");
+            if expected == Some(workers_wt) {
+                let after_the_lease = now_epoch_ms() + LANE_CLAIM_TTL_MS + 60_000;
+                let lanes = list_live_lanes_at(anchor, after_the_lease).unwrap();
+                assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+                assert_eq!(lanes[0].claimed_files, held, "{case}");
             }
         }
     }
