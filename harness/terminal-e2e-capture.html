@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <title>Waylode terminal E2E release capture</title>
+    <style>
+      body { margin: 0; background: #141a29; color: #e9edf8; font: 12px ui-monospace, monospace; }
+      #host { position: absolute; left: 0; top: 0; width: 1100px; height: 720px; }
+      #result { position: fixed; bottom: 8px; right: 8px; margin: 0; padding: 6px 10px; background: rgba(20, 26, 41, 0.9); z-index: 100; }
+    </style>
+  </head>
+  <body>
+    <div id="host"></div>
+    <pre id="result">Loading…</pre>
+    <script type="module">
+      import { createChecks, CheckFailed } from "./checks.ts";
+
+      const params = new URLSearchParams(location.search);
+      const rounds = Math.max(1, Number(params.get("rounds") ?? 7));
+      const keys = Math.max(1, Number(params.get("keys") ?? 15));
+      const streamLines = Math.max(1, Number(params.get("lines") ?? 40));
+      const controlFrames = Math.max(10, Number(params.get("controlFrames") ?? 60));
+      const allowSoftware = params.get("software") === "1";
+
+      const errors = [];
+      addEventListener("error", (event) => errors.push(event.message));
+      addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+
+      const { results, check, stopped } = createChecks();
+      let rows = [];
+
+      const finish = () => {
+        const payload = { results, errors, diagnostics: JSON.stringify(rows) };
+        document.querySelector("#result").textContent = `${rows.length} rounds`;
+        document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify(payload));
+        const reportPath = params.get("report");
+        if (reportPath?.startsWith("/__gp_result/")) {
+          return fetch(reportPath, { method: "POST", body: document.documentElement.outerHTML });
+        }
+      };
+
+      try {
+        if (allowSoftware && typeof OffscreenCanvas === "function") {
+          await import("./softwareContexts.ts");
+        }
+        const { runCaptureRounds } = await import("./terminalE2eCapture.ts");
+        const host = document.querySelector("#host");
+        rows = await runCaptureRounds(host, rounds, { keys, streamLines, controlFrames });
+        check("completed all requested interleaved E2E rounds", () => rows.length === rounds, () => rows.length);
+        check("every round captured control frames, TTFT, echo, and local reconnect", () =>
+          rows.every(
+            (row) =>
+              row.control_frame_ms.length > 0 &&
+              Number.isFinite(row.ttft_ms) &&
+              row.ttft_ms > 0 &&
+              row.echo_idle_ms.length === keys &&
+              row.echo_streaming_ms.length === keys &&
+              Number.isFinite(row.reconnect_local_ms) &&
+              row.reconnect_local_ms > 0,
+          ),
+        );
+        check("no unhandled runtime errors", () => errors.length === 0, () => errors);
+      } catch (error) {
+        stopped(error);
+        if (!(error instanceof CheckFailed)) console.error(error);
+      } finally {
+        await finish();
+      }
+    </script>
+  </body>
+</html>
