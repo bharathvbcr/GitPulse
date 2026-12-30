@@ -140,6 +140,8 @@ export interface BatchWithdrawResult {
   withdrawnKeys: string[];
   skippedCount: number;
   errors: string[];
+  /** Why a copy of a withdrawn ask may still be delivered, by thread. */
+  notes: string[];
   updatedThreads: AgentInboxThread[];
 }
 
@@ -156,6 +158,7 @@ export async function batchWithdrawOpenThreads(
   const reason = params.reason?.trim() || "Batch withdrawn by developer";
   const withdrawnKeys: string[] = [];
   const errors: string[] = [];
+  const notes: string[] = [];
   let skippedCount = 0;
 
   const updatedThreads = params.threads.map((t) => ({
@@ -180,6 +183,8 @@ export async function batchWithdrawOpenThreads(
           reason,
         });
         persistedMsg = receipt?.message ?? null;
+        const problem = withdrawalNote(receipt);
+        if (problem) notes.push(`${thread.thread_key}: ${problem}`);
       }
 
       const now = Date.now();
@@ -203,7 +208,7 @@ export async function batchWithdrawOpenThreads(
     }
   }
 
-  return { withdrawnKeys, skippedCount, errors, updatedThreads };
+  return { withdrawnKeys, skippedCount, errors, notes, updatedThreads };
 }
 
 export interface BatchResolveResult {
@@ -976,6 +981,14 @@ export function undeliveredNote(receipt: InboxMessageReceipt | null | undefined)
     return `Posted, but not delivered to ${to}: it stays in the inbox for an agent of that name${receipt.note ? ` (${receipt.note})` : ""}`;
   }
   return receipt?.note ?? "";
+}
+
+/**
+ * What a person should be told about an ask they withdrew. It is not a message to deliver, so only
+ * a copy that could not be taken back counts.
+ */
+export function withdrawalNote(receipt: InboxMessageReceipt | null | undefined): string {
+  return receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
 }
 
 /**

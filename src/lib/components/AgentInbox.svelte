@@ -67,6 +67,7 @@
     toggleThreadSelection,
     transferPeerClaims,
     undeliveredNote,
+    withdrawalNote,
     visibleSelectionState,
     type KickoffMode,
     type KickoffProvider,
@@ -578,8 +579,7 @@
           }
         );
         persistedMsg = receipt?.message ?? null;
-        // A withdrawal is not a message to deliver: only a copy that could not be taken back counts.
-        problem = receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
+        problem = withdrawalNote(receipt);
       }
 
       notifyInboxChanged();
@@ -859,6 +859,10 @@
         error = `Withdrew ${res.withdrawnKeys.length}. Couldn't withdraw the rest: ${res.errors.join("; ")}`;
       } else {
         notice = `Withdrew ${res.withdrawnKeys.length} open ${res.withdrawnKeys.length === 1 ? "ask" : "asks"}${res.skippedCount > 0 ? ` (${res.skippedCount} already settled skipped)` : ""}`;
+      }
+      if (res.notes.length > 0) {
+        notice = [notice, ...res.notes].filter(Boolean).join("; ");
+        undelivered = notice;
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
