@@ -37,7 +37,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   lockfile packages that both sides added, and edits to separate functions. If any file is
   left over, or the repository has an active commit hook, nothing is merged. New imports stay
   in the order each side wrote them, unless both sides keep them sorted. Every file it
-  settles is named in the result.
+  settles is named in the result, and in the merge commit or the record of the restack.
+  Such a merge has to pass the repository's checks first; a restack does not run them.
 - **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
   the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
   file you have edited since the merge is left alone. Agents can use
@@ -695,8 +696,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Changed
 
 - **Landing a batch or the winner of a race names the files it settled by rule**, in the
-  app, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used to settle
-  them without saying so.
+  app, in `waylode_worktree_merge_batch`, in `waylode-worktree` and in the merge commit.
+  It used to settle them without saying so.
+- **A check that leaves tracked files changed no longer passes a merge.** The Land Queue
+  and the other checks before a merge used to accept one whose steps changed the code and
+  then passed, and landed the code as it was before. The refusal names the files. A change
+  that a later step takes back is not noticed.
+- **`waylode proposals sweep`** stops when the default branch cannot be read, instead of
+  sweeping `main`.
 - **A push goes where you chose, and says where.** The first push of a branch follows
   `branch.<name>.pushRemote` and `remote.pushDefault`, as git does; Waylode ignored both
   before, so with either set it can now go to another remote. A branch that is not checked

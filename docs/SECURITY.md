@@ -238,7 +238,12 @@ flowchart TD
     asks in a system dialog. The same holds for the switch that settles conflicts by
     rule in single merges and restacks (`land_queue.auto_resolve_conflicts`, off by
     default): no tool or repository turns it on, and once it is on,
-    `waylode_worktree_merge` follows it and names the files it settled. What agents can
+    `waylode_worktree_merge` follows it and names the files it settled, in its answer and
+    in the merge commit. Such a merge first has to pass the CI steps the merged tree itself
+    defines, as in the Land Queue; a lane merged for a task has to pass the task's own
+    verification instead. A check that leaves a tracked file changed or `HEAD` moved does
+    not pass; the checkout is compared after the last step, so a change that a step takes
+    back is not noticed. What agents can
     do without it is under [Settling conflicts](#settling-conflicts). It counts as off
     while an environment variable names the settings or state folder
     (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on Linux an
