@@ -1666,7 +1666,8 @@ fn a_check_can_bring_a_submodule_to_the_recorded_commit_and_to_no_other() {
                     let from = library.to_str().unwrap();
                     git(scratch, &["clone", "-q", from, "vendor"]);
                 }
-                git(&vendor, &["checkout", "-q", "--detach", commit]);
+                // As a check runs git: Waylode's own would ask for the clone to be trusted.
+                crate::test_support::git_in(&vendor, &["checkout", "-q", "--detach", commit]);
                 Ok(())
             },
             &mut allow_all,
