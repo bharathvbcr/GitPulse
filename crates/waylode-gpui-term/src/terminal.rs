@@ -695,6 +695,13 @@ impl TerminalPaneState {
         self.core.term().mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Returns true when DEC private mode 1007 (`ALTERNATE_SCROLL`) is enabled,
+    /// allowing mouse wheel ticks on the alternate screen to translate into
+    /// Up/Down arrow keys when mouse reporting is inactive.
+    pub fn alternate_scroll_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
     /// Returns true when DEC private mode 2004 (`BRACKETED_PASTE`) is enabled.
     pub fn bracketed_paste_mode(&self) -> bool {
         self.core.term().mode().contains(TermMode::BRACKETED_PASTE)
@@ -1980,6 +1987,21 @@ mod tests {
         assert!(!pane.mouse_motion());
         assert!(!pane.sgr_mouse());
         assert!(!pane.mouse_reporting_active());
+    }
+
+    #[test]
+    fn alternate_scroll_mode_toggles_with_decset_1007() {
+        let mut pane = TerminalPaneState::new(10, 40, false, Some(200));
+        // alacritty_terminal enables ALTERNATE_SCROLL by default.
+        assert!(pane.alternate_scroll_mode());
+
+        // DECRST 1007 disables alternate scroll mode.
+        pane.feed(b"\x1b[?1007l");
+        assert!(!pane.alternate_scroll_mode());
+
+        // DECSET 1007 re-enables alternate scroll mode.
+        pane.feed(b"\x1b[?1007h");
+        assert!(pane.alternate_scroll_mode());
     }
 
     #[test]
