@@ -1052,7 +1052,8 @@ fn credential_shaped(id: &str) -> bool {
 }
 
 /// The ways a text may write `path`. Git and a URL write a Windows path as `D:/x`, a program or a
-/// person as `D:\x`, and the canonical form is `\\?\D:\x`.
+/// person as `D:\x`, Git Bash as `/d/x`, and the canonical form is `\\?\D:\x`. In JSON text, which
+/// the body of a structured ask is, each backslash is doubled.
 fn spellings(path: &str) -> Vec<String> {
     let plain = match path.strip_prefix(r"\\?\") {
         Some(share) if share.starts_with(r"UNC\") => format!(r"\\{}", &share[4..]),
@@ -1068,6 +1069,15 @@ fn spellings(path: &str) -> Vec<String> {
         }
         all.push(plain.replace('/', "\\"));
         all.push(plain);
+        for at in 0..all.len() {
+            let form = &all[at];
+            if form.contains('\\') {
+                all.push(form.replace('\\', r"\\"));
+            } else if let Some((drive, rest)) = form.split_once(":/").filter(|(d, _)| d.len() == 1)
+            {
+                all.push(format!("/{}/{rest}", drive.to_ascii_lowercase()));
+            }
+        }
     }
     all
 }

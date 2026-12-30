@@ -1245,23 +1245,32 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
 /// Whichever way this machine names a Windows checkout, no way to write it leaves in a packet.
 #[test]
 fn a_windows_checkout_is_masked_however_it_is_written() {
+    let on_a_drive = &[r"D:\work\app", "D:/work/app", "/d/work/app"][..];
     for (known, written) in [
-        ("D:/work/app", [r"D:\work\app", "D:/work/app"]),
-        (r"D:\work\app", [r"D:\work\app", "D:/work/app"]),
-        (r"\\?\D:\work\app", [r"D:\work\app", "D:/work/app"]),
+        ("D:/work/app", on_a_drive),
+        (r"D:\work\app", on_a_drive),
+        (r"\\?\D:\work\app", on_a_drive),
         (
             r"\\?\UNC\host\share\app",
-            [r"\\host\share\app", "//host/share/app"],
+            &[r"\\host\share\app", "//host/share/app"],
         ),
     ] {
         let mut paths = spellings(known);
         paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-        for path in written.into_iter().chain([known]) {
-            let mut text = format!("see {path} now");
-            for known in &paths {
-                text = replace_path(&text, known, ".");
-            }
-            assert_eq!(text, "see . now", "{path} of {known}");
+        let masked = |text: &str| {
+            paths.iter().fold(text.to_string(), |text, known| {
+                replace_path(&text, known, ".")
+            })
+        };
+        for path in written.iter().copied().chain([known]) {
+            let text = format!("see {path} now");
+            assert_eq!(masked(&text), "see . now", "{path} of {known}");
+            // The body of a structured ask, and of a post with a title, is JSON.
+            let json = serde_json::to_string(&text).expect("JSON");
+            assert_eq!(masked(&json), "\"see . now\"", "{json} of {known}");
+        }
+        for other in ["src/d/work/app", "/d/work/app2"] {
+            assert_eq!(masked(other), other, "{known}");
         }
     }
     assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
