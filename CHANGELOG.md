@@ -76,7 +76,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Inbox rows say whom to trust.** Every tool and resource that shows an agent stored
   messages marks each one as a person's, the steward's, an agent's of this repository,
   or from another host. Only a message verified as yours reads as yours, and an agent gets
-  none that is for another provider's agent with the same session id.
+  none that is for another provider's agent with the same session id while both are known
+  to run.
 - **An ask to several agents is one ask.** Sent on a thread, it reaches up to 32 agents
   as one turn. The first answer ends it, and withdrawing it takes back every unread copy
   and tells each agent that has read one.

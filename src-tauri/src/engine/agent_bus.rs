@@ -5666,8 +5666,9 @@ pub(crate) fn addressed_provider(peer: &PeerRecord) -> String {
 ///
 /// One agent can have a record under each of two names: its hooks go by the kind of its terminal,
 /// and it may have registered itself as something else. So every record of the session counts,
-/// except that of another agent which is running: a message shown to one agent too many is better
-/// than one that nobody is shown.
+/// except that of another agent when both are known to run. Mail for an agent that has ended, or
+/// whose process is not recorded, can so be taken by the one that shares its session id; it stays
+/// unread on the bus for the agent it was addressed to. That is better than mail nobody is shown.
 pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) -> Vec<String> {
     let mut names = vec![canonical_provider(provider)];
     if crate::workbench::terminal_command::is_canonical_uuid(sid) {
