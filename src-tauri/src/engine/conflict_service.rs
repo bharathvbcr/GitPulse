@@ -66,6 +66,25 @@ const MAX_CHECKOUT_BYTES: usize = 128 * 1024 * 1024;
 /// whose commands are marked, and Manvi lets nobody unmarked write past `git add`.
 pub(crate) const CHECKOUT_ROUTE: HostRoute =
     HostRoute::PersonsOwn("Settle the conflicts in the Waylode app instead.");
+
+/// Whether an agent's tool or a command line may write what the rules settle in a
+/// checkout. An organization that locks settling by rule stops these too. While its
+/// policy cannot be applied, what it locks is not known, so nothing is written.
+/// A preview and a person in the app are not asked this.
+pub(crate) fn require_no_lock() -> Result<(), CommandError> {
+    let locks = crate::enterprise_policy::locks::active();
+    if let Some(why) = locks.blocked() {
+        return Err(CommandError::plain(why));
+    }
+    if locks.is_locked("land_queue.auto_resolve_conflicts") {
+        return Err(CommandError::plain(
+            "Your organization's policy forbids settling conflicts by rule \
+             (land_queue.auto_resolve_conflicts). A preview still works.",
+        ));
+    }
+    Ok(())
+}
+
 /// Files named in a note. The structured list has all of them.
 const NAMED_IN_NOTE: usize = 10;
 

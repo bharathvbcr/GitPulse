@@ -13,7 +13,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { isTauri } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -1111,14 +1111,22 @@
       }
       // The merge landed: a cleanup that did not finish is a notice below, not a failure.
       for (const notice of worktreeSetupNotices(merged, "merge")) toastStore.warning(notice);
-      if (tabScope.isCurrent(epoch) && merged.auto_resolved?.length) {
-        mergeSettled = { branch: merged.merged_branch, target: merged.target_branch, files: merged.auto_resolved };
-      }
+      const settled = merged.auto_resolved?.length
+        ? { branch: merged.merged_branch, target: merged.target_branch, files: merged.auto_resolved }
+        : null;
+      const family = new Set(worktrees.map((one) => one.path));
+      if (tabScope.isCurrent(epoch)) mergeSettled = settled;
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
       // that is still there keeps its tab.
       const stranded = merged.worktree_removed ? $repoStore.openTabs.find((tab) => tab.path === wt.path) : undefined;
-      if (stranded) await repoStore.closeTab(stranded.id);
+      if (stranded) {
+        await repoStore.closeTab(stranded.id);
+        // Closing the tab in front clears this panel. The list stays when the next
+        // tab is a worktree of the same repository.
+        await tick();
+        if (settled && family.has($repoStore.currentPath ?? "")) mergeSettled = settled;
+      }
       if (!repoStore.targetIsActive(target)) return;
       await load();
     } finally {

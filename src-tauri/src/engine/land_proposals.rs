@@ -2984,7 +2984,8 @@ mod tests {
 
     #[test]
     fn mechanical_resolver_merges_additive_imports_for_ts_rust_python_go() {
-        // TypeScript additive imports (sorted & deduplicated)
+        // Each side keeps its written order: only groups that are sorted on both sides are sorted.
+        // TypeScript additive imports
         let ts_base = b"import { alpha } from './alpha';\n\nexport const v = 1;\n";
         let ts_ours = b"import { alpha } from './alpha';\nimport { zebra } from './zebra';\nimport { common } from './common';\n\nexport const v = 1;\n";
         let ts_theirs = b"import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\n\nexport const v = 1;\n";
@@ -2993,7 +2994,7 @@ mod tests {
         assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\nimport { zebra } from './zebra';\n\nexport const v = 1;\n"
+            "import { alpha } from './alpha';\nimport { zebra } from './zebra';\nimport { beta } from './beta';\nimport { common } from './common';\n\nexport const v = 1;\n"
         );
 
         // Rust additive `use` statements
@@ -3005,7 +3006,18 @@ mod tests {
         assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "use std::collections::HashMap;\nuse std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n"
+            "use std::path::Path;\nuse std::sync::Mutex;\nuse std::collections::HashMap;\n\nfn main() {}\n"
+        );
+
+        // Both sides sorted: the result is sorted too
+        let sorted_base = b"use std::fmt;\n\nfn main() {}\n";
+        let sorted_ours = b"use std::fmt;\nuse std::sync::Mutex;\n\nfn main() {}\n";
+        let sorted_theirs = b"use std::fmt;\nuse std::path::Path;\n\nfn main() {}\n";
+        let (_, out) = resolve_stages("src/lib.rs", sorted_base, sorted_ours, sorted_theirs)
+            .expect("sorted imports should resolve");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "use std::fmt;\nuse std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n"
         );
 
         // Python additive imports
@@ -3016,7 +3028,7 @@ mod tests {
             .expect("Python additive imports should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "from pathlib import Path\nimport os\nimport sys\n\ndef run():\n    pass\n"
+            "import os\nimport sys\nfrom pathlib import Path\n\ndef run():\n    pass\n"
         );
 
         // Go parenthesized import block
@@ -3028,7 +3040,7 @@ mod tests {
             .expect("Go additive import block should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n"
+            "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"context\"\n)\n\nfunc main() {}\n"
         );
     }
 

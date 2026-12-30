@@ -11701,13 +11701,16 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 
 fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
     use crate::engine::conflict_service::{
-        auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
-        CHECKOUT_ROUTE,
+        auto_resolve_conflicts_with_gate, require_no_lock, AutoResolveAllRequest,
+        AutoResolveBatchFileInput, CHECKOUT_ROUTE,
     };
 
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let apply = a.apply.unwrap_or(false);
+    if apply {
+        require_no_lock().map_err(CommandError::into_message)?;
+    }
     let req = AutoResolveAllRequest {
         apply,
         expected_revisions: a
@@ -25476,7 +25479,64 @@ done
         let still_conflicted = std::fs::read_to_string(repo.join("src.rs")).expect("read src.rs");
         assert!(still_conflicted.contains("<<<<<<<"), "{still_conflicted}");
 
-        // 3. Apply mode with matching revision writes and stages the resolved file
+        // 3. An organization's lock, or a policy that cannot be read, stops the tool and
+        // the command line before anything is written. A preview still answers.
+        {
+            use crate::cli::conflict::{execute_json, ConflictCommand};
+            use crate::enterprise_policy::{locks::with_policy, parse_policy, PolicyLoadOutcome};
+            let locked = PolicyLoadOutcome::Loaded {
+                policy: parse_policy(
+                    r#"{"locked_tool_config":{"land_queue":{"auto_resolve_conflicts":false}}}"#,
+                )
+                .unwrap(),
+                path: "/etc/waylode/policy.json".into(),
+            };
+            let unreadable = PolicyLoadOutcome::Rejected {
+                path: "/etc/waylode/policy.json".into(),
+                reason: "not JSON".into(),
+            };
+            let index = std::fs::read(repo.join(".git/index")).unwrap();
+            let arguments = serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": rev }],
+            });
+            let apply = ConflictCommand::Apply {
+                repo: Some(repo_str.clone()),
+                file: None,
+                expected_revisions: vec![("src.rs".into(), rev.clone())],
+                revisions_json: None,
+                json: true,
+            };
+            for (policy, said) in [
+                (&locked, "land_queue.auto_resolve_conflicts"),
+                (&unreadable, "was refused"),
+            ] {
+                let (tool, line) = with_policy(policy, || {
+                    (
+                        handle_resolve_conflicts(
+                            serde_json::from_value(arguments.clone()).unwrap(),
+                        ),
+                        execute_json(&apply),
+                    )
+                });
+                assert!(tool.unwrap_err().contains(said));
+                assert!(line.unwrap_err().contains(said));
+            }
+            let seen = with_policy(&locked, || {
+                execute_json(&ConflictCommand::Preview {
+                    repo: Some(repo_str.clone()),
+                    file: None,
+                    json: true,
+                })
+            });
+            assert_eq!(seen.unwrap()["resolved_count"], 1);
+            let on_disk = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+            assert_eq!(on_disk, still_conflicted);
+            assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+        }
+
+        // 4. Apply mode with matching revision writes and stages the resolved file
         let applied = handle_tool_call(
             "waylode_resolve_conflicts",
             &serde_json::json!({

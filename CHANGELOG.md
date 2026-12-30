@@ -29,17 +29,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **Follow a finding of a Manvi pull request review to its line.** The place of a
   finding is a button that opens the diff there. It is plain text while the files
-  shown are of another commit than the pull request, or when the line is not one of
-  the commit reviewed.
+  shown are of another commit than the pull request, when the line is not one of the
+  commit reviewed, or when Manvi couldn't confirm the line.
 - **Settle simple conflicts by rule** in the Worktrees panel, for merging or restacking
   one branch. It is off until you turn it on and confirm, no agent tool or repository
   can turn it on, and an organization's policy can forbid it. It covers imports, manifest keys and
   lockfile packages that both sides added, and edits to separate functions. If any file is
-  left over, nothing is merged. Every file it settles is named in the result.
+  left over, or the repository has an active commit hook, nothing is merged. New imports stay
+  in the order each side wrote them, unless both sides keep them sorted. Every file it
+  settles is named in the result.
 - **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
   the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
   file you have edited since the merge is left alone. Agents can use
-  `waylode_resolve_conflicts` without the switch above. Where Manvi is installed both only
+  `waylode_resolve_conflicts` without the switch above; an organization that forbids it
+  stops this too. Where Manvi is installed both only
   preview: it refuses the write, and you settle the file in the app.
 - **`waylode proposals`** lists, reads, lands, drops and sweeps parked conflict proposals.
   `waylode_land_proposals` and `waylode-worktree proposals` now take your own text or a
@@ -915,7 +918,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **A weakened Manvi pull request review says so.** The result now names what Manvi
   reported: a dropped answer format, unreadable notes from earlier reviews, limits
-  that findings or reviewers reached, and findings it couldn't place on a line. Before,
+  that findings or reviewers reached, and findings that are missing from its list. Before,
   these were left out without a word.
 - **A Manvi pull request review that runs out of time says that.** The message also
   says that the review may still have used credits when it went to the Claude API.

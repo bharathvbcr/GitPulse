@@ -56,6 +56,8 @@ describe("where settled files are listed", () => {
   // These rows come from an answer of the host, which a server render does not have.
   it.each([
     ["./WorktreesPanel.svelte", "files={mergeSettled.files}", "files: merged.auto_resolved }"],
+    // Kept when the merged worktree's own tab closes, for a tab of the same repository only.
+    ["./WorktreesPanel.svelte", "files={mergeSettled.files}", 'if (settled && family.has($repoStore.currentPath ?? "")) mergeSettled = settled;'],
     ["./WorktreesPanel.svelte", "files={out.auto_resolved}", "out.auto_resolved?.length"],
     ["./CodeStackViewer.svelte", "files={move.settled} branch={move.branch}", "restackMoved = done.flatMap((one) => one.moved);"],
     ["./campaigns/CampaignsMatrixPanel.svelte", "files={settled}", "settled = outcome.settled;"],

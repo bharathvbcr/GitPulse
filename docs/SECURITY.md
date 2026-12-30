@@ -1062,14 +1062,15 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - **What `waylode-rustc` will and will not reuse**: it hands rustc, untouched, build scripts, tests, incremental units, `dylib`/`cdylib`/`staticlib` crates, `--sysroot`, `-Z` and custom target files, nested wrappers and any proc-macro not on its list, which names registry crates at the versions whose source was read. Debug information in a reused artifact can carry the paths of the worktree that first built it. A compiler wrapper from the environment (`CARGO_BUILD_RUSTC_WRAPPER`) or from cargo's configuration for the folder you build in (`build.rustc-wrapper`) is run in its place; one set with `cargo --config`, or configured only for a folder cargo was started in without the shell changing into it, is not seen. A hit re-verifies every `.d` file dependency and `# env-dep:` variable and every blob digest. The cache is a per-user folder (`build-cache` in Waylode's state folder, mode 0700, refused if others may write it). The cache is not a boundary against programs running as you. A proc-macro reached only through another crate's re-export may not be checked. **If the app is moved or removed** while a terminal is open, Rust builds there fail on the missing wrapper (and may for a moment while an update replaces it): open a new terminal, or `unset RUSTC_WRAPPER` in that one.
 
 ### Settling conflicts
-The switch `land_queue.auto_resolve_conflicts`, and an organization's lock on it, cover
-**single merges and restacks** only. In a repository a person has approved, these work
-whether it is on, off or locked:
+The switch `land_queue.auto_resolve_conflicts` covers **single merges and restacks** only.
+In a repository a person has approved, these work whether it is on or off. An organization's
+lock on it stops the first of them as well, not the other two:
 
 - **In a checkout**: `waylode_resolve_conflicts` with `apply: true` and `waylode conflict apply`
   write the files the rules settle and stage them. They commit nothing, take only the revisions
   a preview showed, and ask the file check and the command check for each file. Where Manvi is
-  installed it refuses the write, so both only preview.
+  installed it refuses the write, so both only preview. The same holds under an organization's
+  lock, and while its policy cannot be applied.
 - **Landing a batch, and landing the winner of a race**: conflicts are settled by the same rules,
   the repository's checks run on the result, and the files are named. An agent can land a batch
   with `waylode_worktree_merge_batch`; only a person decides a race.

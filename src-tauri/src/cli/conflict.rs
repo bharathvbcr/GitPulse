@@ -11,8 +11,8 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::engine::conflict_service::{
-    auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
-    CHECKOUT_ROUTE,
+    auto_resolve_conflicts_with_gate, require_no_lock, AutoResolveAllRequest,
+    AutoResolveBatchFileInput, CHECKOUT_ROUTE,
 };
 use crate::ipc_error::CommandError;
 
@@ -190,6 +190,9 @@ pub fn execute_json(cmd: &ConflictCommand) -> Result<serde_json::Value, String> 
     }
     let repo_path = resolve_repo_arg(repo.as_deref())?;
     crate::repository_trust::require(Path::new(&repo_path)).map_err(CommandError::into_message)?;
+    if apply {
+        require_no_lock().map_err(CommandError::into_message)?;
+    }
     auto_resolve_conflicts_with_gate(
         &repo_path,
         &AutoResolveAllRequest {
