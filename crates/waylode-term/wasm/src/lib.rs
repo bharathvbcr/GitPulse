@@ -137,10 +137,34 @@ exports! {
         pane.find(text(bytes), flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, now);
     }
 
-    /// The scratch buffer holds the key's name, `key_len` bytes, then its code.
-    fn pane_key(pane, bytes: len, key_len: usize, mods: u32, now: f64) -> u32 {
-        let (key, code) = bytes.split_at(key_len.min(bytes.len()));
-        u32::from(pane.key(text(key), text(code), mods_of(mods), now))
+    /// The scratch buffer holds `key` (`key_len` bytes), `code` (`code_len` bytes), and associated
+    /// UTF-8 `text` (remaining bytes). `mods` bits 0..4 hold `Mods`, bits 4..6 hold `KeyEventType`
+    /// (0 or 1 = press, 2 = repeat, 3 = release).
+    fn pane_key(
+        pane,
+        bytes: len,
+        key_len: usize,
+        code_len: usize,
+        mods: u32,
+        shifted_key: u32,
+        base_layout_key: u32,
+        now: f64
+    ) -> u32 {
+        let key_end = key_len.min(bytes.len());
+        let code_end = key_end.saturating_add(code_len).min(bytes.len());
+        let key = text(&bytes[..key_end]);
+        let code = text(&bytes[key_end..code_end]);
+        let assoc_text = text(&bytes[code_end..]);
+        let event = waylode_term_vt::KeyEvent {
+            key,
+            code,
+            mods: mods_of(mods & 0x0f),
+            event_type: waylode_term_vt::KeyEventType::from_u8(((mods >> 4) & 0x03) as u8),
+            shifted_key,
+            base_layout_key,
+            text: assoc_text,
+        };
+        u32::from(pane.key_event(event, now))
     }
 }
 

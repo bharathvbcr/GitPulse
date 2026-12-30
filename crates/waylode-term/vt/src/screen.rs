@@ -63,6 +63,11 @@ impl Default for Saved {
     }
 }
 
+/// Most entries kept on each buffer's Kitty keyboard protocol stack.
+const KITTY_STACK_MAX: usize = 16;
+/// Valid 5-bit mask for Kitty progressive flags (1 | 2 | 4 | 8 | 16).
+pub(crate) const KITTY_FLAGS_MASK: u8 = 0x1f;
+
 /// One screen buffer. `x` is the column the next character goes to, or `cols` when the row is
 /// full and that character will wrap.
 #[derive(Debug, Default)]
@@ -76,6 +81,8 @@ pub(crate) struct Buffer {
     pub(crate) saved: Saved,
     /// Stops keep their place when the screen gets narrower, so this may be longer than a row.
     pub(crate) tabs: Vec<bool>,
+    /// Per-buffer Kitty keyboard protocol progressive enhancement stack (capped at 16 entries).
+    pub(crate) kitty_stack: Vec<u8>,
 }
 
 impl Buffer {
@@ -128,6 +135,8 @@ pub(crate) struct Flags {
     pub(crate) reverse_wrap: bool,
     /// DECSCUSR; `None` is the default, a blinking block.
     pub(crate) cursor: Option<(CursorShape, bool)>,
+    /// xterm `modifyOtherKeys` mode (0 = off, 1 = non-legacy only, 2 = all modified keys).
+    pub(crate) modify_other_keys: u8,
 }
 
 impl Default for Flags {
@@ -143,6 +152,7 @@ impl Default for Flags {
             origin: false,
             reverse_wrap: false,
             cursor: None,
+            modify_other_keys: 0,
         }
     }
 }
@@ -430,6 +440,44 @@ impl Screen {
 
     pub(crate) fn is_tired(&self) -> bool {
         self.work > MAX_WORK
+    }
+
+    /// Active Kitty keyboard protocol progressive flags for the current buffer.
+    pub(crate) fn kitty_flags(&self) -> u8 {
+        self.buf.kitty_stack.last().copied().unwrap_or(0)
+    }
+
+    /// `CSI > flags u`: pushes progressive flags onto the active buffer's stack, evicting the
+    /// oldest entry when the stack already holds `KITTY_STACK_MAX` entries.
+    pub(crate) fn kitty_push(&mut self, flags: u8) {
+        let masked = flags & KITTY_FLAGS_MASK;
+        if self.buf.kitty_stack.len() >= KITTY_STACK_MAX {
+            self.buf.kitty_stack.remove(0);
+        }
+        self.buf.kitty_stack.push(masked);
+    }
+
+    /// `CSI < number u`: pops `count` entries from the active buffer's Kitty stack.
+    pub(crate) fn kitty_pop(&mut self, count: usize) {
+        let keep = self.buf.kitty_stack.len().saturating_sub(count);
+        self.buf.kitty_stack.truncate(keep);
+    }
+
+    /// `CSI = flags ; mode u`: replaces (1), ORs (2), or clears (3) the active buffer's top flags.
+    pub(crate) fn kitty_set(&mut self, flags: u8, mode: i32) {
+        let masked = flags & KITTY_FLAGS_MASK;
+        let current = self.kitty_flags();
+        let next = match mode {
+            1 => masked,
+            2 => current | masked,
+            3 => current & !masked,
+            _ => return,
+        };
+        if let Some(top) = self.buf.kitty_stack.last_mut() {
+            *top = next;
+        } else {
+            self.buf.kitty_stack.push(next);
+        }
     }
 
     /// Clears everything but the history limit, the theme's colours and those the program set.

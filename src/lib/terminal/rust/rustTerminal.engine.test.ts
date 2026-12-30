@@ -168,4 +168,46 @@ describe("a session's Rust terminal", () => {
     expect(await t.text()).toEqual(before);
     expect(before).toContain("bold 終");
   });
+
+  it("negotiates Kitty progressive flags, forwards repeat/release only when flag 2 is active, and falls back cleanly", async () => {
+    const t = await open("\x1b[?u");
+    await until(() => t.sent.join("").includes("\x1b[?0u"));
+    t.sent.length = 0;
+
+    // Push all 5 flags (31).
+    await t.write("\x1b[>31u\x1b[?u");
+    await until(() => t.sent.join("").includes("\x1b[?31u") && t.term.kittyKeyboardFlags === 31);
+    t.sent.length = 0;
+
+    const base = { shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, repeat: false, isComposing: false };
+    t.textarea.fire("keydown", { key: "Enter", code: "Enter", keyCode: 13, ...base, shiftKey: true });
+    t.textarea.fire("keydown", { key: "i", code: "KeyI", keyCode: 73, ...base, ctrlKey: true });
+    t.textarea.fire("keydown", { key: "a", code: "KeyA", keyCode: 65, ...base, repeat: true });
+    t.textarea.fire("keyup", { key: "a", code: "KeyA", keyCode: 65, ...base });
+    await t.term.inputSent(60_000);
+    expect(t.sent.join("")).toBe("\x1b[13;2u\x1b[105;5u\x1b[97;1:2;97u\x1b[97;1:3u");
+
+    // Pop back to legacy mode (0): Shift+Enter returns to legacy \r and keyup sends nothing.
+    t.sent.length = 0;
+    await t.write("\x1b[<1u\x1b[?u");
+    await until(() => t.sent.join("").includes("\x1b[?0u") && t.term.kittyKeyboardFlags === 0);
+    t.sent.length = 0;
+
+    t.textarea.fire("keydown", { key: "Enter", code: "Enter", keyCode: 13, ...base, shiftKey: true });
+    t.textarea.fire("keyup", { key: "a", code: "KeyA", keyCode: 65, ...base });
+    await t.term.inputSent(60_000);
+    expect(t.sent.join("")).toBe("\r");
+  });
+
+  it("negotiates modifyOtherKeys mode 2 and yields when Kitty flags are pushed", async () => {
+    const t = await open("\x1b[>4;2m\x1b[?4m");
+    await until(() => t.sent.join("").includes("\x1b[>4;2m") && t.term.modifyOtherKeysMode === 2);
+    t.sent.length = 0;
+
+    const base = { shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, repeat: false, isComposing: false };
+    t.textarea.fire("keydown", { key: "Enter", code: "Enter", keyCode: 13, ...base, shiftKey: true });
+    t.textarea.fire("keydown", { key: "i", code: "KeyI", keyCode: 73, ...base, ctrlKey: true });
+    await t.term.inputSent(60_000);
+    expect(t.sent.join("")).toBe("\x1b[27;2;13~\x1b[27;5;105~");
+  });
 });
