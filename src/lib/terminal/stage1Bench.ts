@@ -9,10 +9,14 @@
  * solely when `WAYLODE_STAGE1_BENCH_SESSION` is set in the environment).
  * Inactive in all normal user launches.
  */
+/** Explicit terminal engine pinning values supported in gated Stage 1 benchmark mode. */
+export type Stage1BenchEngine = "rust-wasm" | "xterm-webgl";
+
 export interface Stage1BenchParams {
   sessionId: string;
   cols: number | null;
   rows: number | null;
+  engine: Stage1BenchEngine | null;
 }
 
 function parsePositiveInt(raw: string | null): number | null {
@@ -20,6 +24,12 @@ function parsePositiveInt(raw: string | null): number | null {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) return null;
   return n;
+}
+
+function parseStage1BenchEngine(raw: string | null): Stage1BenchEngine | null {
+  const trimmed = raw?.trim();
+  if (trimmed === "rust-wasm" || trimmed === "xterm-webgl") return trimmed;
+  return null;
 }
 
 /**
@@ -35,5 +45,6 @@ export function parseStage1BenchParams(search: string): Stage1BenchParams | null
     sessionId,
     cols: parsePositiveInt(params.get("cols")),
     rows: parsePositiveInt(params.get("rows")),
+    engine: parseStage1BenchEngine(params.get("engine")),
   };
 }
