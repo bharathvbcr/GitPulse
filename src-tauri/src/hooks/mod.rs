@@ -19091,6 +19091,84 @@ done
         }
     }
 
+    /// Same-checkout enforcement through `guard_here`, mirroring the
+    /// cross-worktree claim guard test above so changing `shared_checkout_guard`
+    /// in `tools.json` is verified end-to-end.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_checkout_guard_set_to_enforce_refuses_the_edit_even_in_bypass_mode() {
+        use crate::tool_config;
+        use std::os::unix::fs::PermissionsExt;
+        let repo = crate::test_support::git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let lanes = crate::engine::git_cli::resolve_git_common_dir(&root)
+            .unwrap()
+            .join("gitpulse")
+            .join("lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let now = crate::insights::claims::now_ms();
+        let pid = std::process::id();
+        let holder = "33333333-4444-4555-8666-777777777777";
+        let peers = serde_json::json!({ "peers": [{
+            "peer_id": "claude:peer-lane",
+            "provider": "claude",
+            "surface": "cli",
+            "provider_session_id": holder,
+            "worktree_path": root,
+            "turn_state": "working",
+            "pid": pid,
+            "proc_start_ns": crate::workbench::process_birth::started_unix_nanos(pid),
+            "updated_at_ms": now,
+        }]});
+        let claims = serde_json::json!({ "lanes": [{
+            "agent_id": "peer-lane",
+            "branch": "main",
+            "worktree_path": root,
+            "sparse_cone": [],
+            "claimed_files": ["held.rs"],
+            "claimed_symbols": [],
+            "updated_at_ms": now,
+            "expires_at_ms": now + 600_000,
+            "session_id": holder,
+        }]});
+        std::fs::write(lanes.join("peers.json"), peers.to_string()).unwrap();
+        std::fs::write(lanes.join("claims.json"), claims.to_string()).unwrap();
+
+        let config = tempfile::tempdir().unwrap();
+        let tools = config.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        for (mode, expected) in [("enforce", Some(PermissionDecision::Deny)), ("ask", None)] {
+            std::fs::write(
+                &tools,
+                format!(r#"{{"version":1,"shared_checkout_guard":"{mode}"}}"#),
+            )
+            .unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(tool_config::TOOL_CONFIG_ENV, &tools)
+                .invalidating(tool_config::invalidate_cache);
+            let mut edit = edit_call(
+                root.to_str().unwrap(),
+                root.join("held.rs").to_str().unwrap(),
+            );
+            edit.session_id = "session-b".into();
+            let out = guard_here(&in_mode(edit, BYPASS_PERMISSIONS));
+            assert_eq!(
+                out.hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                expected,
+                "{mode}: {}",
+                said(&out)
+            );
+            assert!(
+                said(&out).contains("peer-lane"),
+                "{mode} does not name who holds the file: {}",
+                said(&out)
+            );
+        }
+    }
+
     #[test]
     fn non_uuid_multi_vendor_peer_inbox_routes_and_acks_without_traversal() {
         let serial = crate::test_support::env::env_serial();

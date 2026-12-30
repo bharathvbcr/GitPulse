@@ -353,7 +353,7 @@ pub fn set_app_hibernated(hibernated: bool) {
 }
 
 pub fn active_agent_work_present(dir: &Path) -> bool {
-    if let Some(shared) = APP_SAMPLER.get() {
+    if let Some(shared) = app_sampler() {
         let procs = shared
             .status
             .lock()
@@ -1318,7 +1318,71 @@ impl StopHandle {
 }
 
 /// The app's own sampler, whose status [`status`] serves.
+#[cfg(not(test))]
 static APP_SAMPLER: OnceLock<Arc<Shared>> = OnceLock::new();
+
+#[cfg(test)]
+static APP_SAMPLER: Mutex<Option<(std::thread::ThreadId, Arc<Shared>)>> = Mutex::new(None);
+
+#[cfg(not(test))]
+fn app_sampler() -> Option<Arc<Shared>> {
+    APP_SAMPLER.get().cloned()
+}
+
+#[cfg(test)]
+fn app_sampler() -> Option<Arc<Shared>> {
+    let slot = APP_SAMPLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.as_ref()
+        .filter(|(tid, _)| *tid == std::thread::current().id())
+        .map(|(_, shared)| Arc::clone(shared))
+}
+
+#[cfg(not(test))]
+fn set_app_sampler(shared: Arc<Shared>) -> bool {
+    APP_SAMPLER.set(shared).is_ok()
+}
+
+#[cfg(test)]
+fn set_app_sampler(shared: Arc<Shared>) -> bool {
+    let mut slot = APP_SAMPLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some((std::thread::current().id(), shared));
+    true
+}
+
+#[cfg(test)]
+struct AppSamplerTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for AppSamplerTestGuard {
+    fn drop(&mut self) {
+        let mut slot = APP_SAMPLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+        governor::clear_app_for_test();
+    }
+}
+
+#[cfg(test)]
+fn lock_app_sampler_for_test() -> AppSamplerTestGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = APP_SAMPLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = None;
+    governor::clear_app_for_test();
+    AppSamplerTestGuard(guard)
+}
 
 /// Starts the app's sampler: the one [`status`] reports. Called once, from
 /// `lib.rs::run`; a second call is refused rather than starting a second
@@ -1347,7 +1411,7 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
         }
     };
     handle.probe = probe;
-    if APP_SAMPLER.set(handle.shared.clone()).is_err()
+    if !set_app_sampler(handle.shared.clone())
         || !governor::register_app(handle.shared.governor.clone())
     {
         handle.stop();
@@ -1390,7 +1454,7 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
 /// Host load as this process can see it: the app's sampler's latest status,
 /// or — in a process that does not sample — what the snapshot says.
 pub fn status() -> HostLoadStatus {
-    if let Some(shared) = APP_SAMPLER.get() {
+    if let Some(shared) = app_sampler() {
         if let Some(status) = shared
             .status
             .lock()
@@ -1458,7 +1522,7 @@ pub fn status() -> HostLoadStatus {
 /// Recent bounded pulse history from the app's sampler, fetched on demand when
 /// the host-load popover opens or Health mounts.
 pub fn history() -> Vec<HostLoadPulse> {
-    if let Some(shared) = APP_SAMPLER.get() {
+    if let Some(shared) = app_sampler() {
         return shared
             .history
             .lock()
@@ -4634,5 +4698,90 @@ mod tests {
             after >= before && after > launch_burst_now_ms().saturating_sub(50),
             "notify_launch_burst must advance the atomic wake deadline"
         );
+    }
+
+    #[test]
+    fn app_host_load_gate_follows_sensor_and_stored_settings() {
+        if Platform::current() == Platform::Unavailable {
+            return;
+        }
+        let _app_lock = lock_app_sampler_for_test();
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let tools_json = dir.path().join("tools.json");
+
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"host_load":{"enabled":true,"govern_launches":true}}"#,
+        )
+        .unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        struct ConstantCriticalSensor;
+        impl Sensor for ConstantCriticalSensor {
+            fn sample(&mut self) -> HostSample {
+                HostSample {
+                    pressure: Reading::Value(Level::Critical),
+                    ..HostSample::default()
+                }
+            }
+        }
+
+        let mut options = crate::host_load_sampler_options(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(20);
+        options.hibernated = Box::new(|| false);
+        options.awake_active = Box::new(|| true);
+        options.sensor_factory = Some(Box::new(|_| Box::new(ConstantCriticalSensor)));
+        options.platform_override = Some(Platform::Governed);
+
+        let handle = start_app(options).expect("start_app with stored host_load settings");
+
+        // Under critical sensor pressure with govern_launches=true, governor::admit refuses.
+        let refused = crate::test_support::wait_until(Duration::from_secs(10), || {
+            governor::admit(governor::Site::PtySpawn, &repo_str).is_err()
+        });
+        assert!(
+            refused,
+            "governor::admit must refuse when start_app sees critical pressure and govern_launches=true; status={:?}",
+            status().governor.verdict
+        );
+
+        // Flipping govern_launches=false in tools.json must be picked up live by the app sampler.
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"host_load":{"enabled":true,"govern_launches":false}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let admitted_when_off = crate::test_support::wait_until(Duration::from_secs(10), || {
+            governor::admit(governor::Site::PtySpawn, &repo_str).is_ok()
+        });
+        assert!(
+            admitted_when_off,
+            "governor::admit must admit once tools.json sets govern_launches=false; status={:?}",
+            status().governor.verdict
+        );
+
+        // Flipping govern_launches=true again must resume refusing launches.
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"host_load":{"enabled":true,"govern_launches":true}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let refused_again = crate::test_support::wait_until(Duration::from_secs(10), || {
+            governor::admit(governor::Site::PtySpawn, &repo_str).is_err()
+        });
+        assert!(
+            refused_again,
+            "governor::admit must refuse again once tools.json restores govern_launches=true; status={:?}",
+            status().governor.verdict
+        );
+
+        handle.stop();
     }
 }

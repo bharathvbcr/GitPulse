@@ -62,6 +62,22 @@ pub fn serve_unix_socket(
     socket_path: &std::path::Path,
     config: DaemonConfig,
 ) -> Result<(), String> {
+    serve_unix_socket_with_peer_uid(socket_path, config, crate::local_socket::peer_uid)
+}
+
+/// Internal seam allowing integration tests to supply deterministic peer UID
+/// readings (mismatched UID and unreadable `None`) without changing the
+/// production [`serve_unix_socket`] credential check.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn serve_unix_socket_with_peer_uid<F>(
+    socket_path: &std::path::Path,
+    config: DaemonConfig,
+    mut read_peer_uid: F,
+) -> Result<(), String>
+where
+    F: FnMut(&std::os::unix::net::UnixStream) -> Option<u32>,
+{
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -73,7 +89,7 @@ pub fn serve_unix_socket(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                match crate::local_socket::peer_uid(&stream) {
+                match read_peer_uid(&stream) {
                     Some(uid) if uid == expected_uid => {}
                     Some(_) => {
                         log::warn!(
