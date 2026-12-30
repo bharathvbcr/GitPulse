@@ -103,8 +103,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   transferred to it and what it holds for the same branch, and says in `warnings` when
   others were dropped. An empty list now means none. Claims for a worker that has ended
   are no longer bound to its old process, which dropped them before the next one started,
-  and the next one gets the name with them when it registers with its own session id.
-  Until now the name stayed closed to it.
+  and the next one gets the name with them when it registers with its own session id,
+  also a name the ended worker had before it took another. Until now the name stayed closed
+  to it. It stays closed while the worker runs on in another repository, and can stay
+  closed where neither a hook nor its recorded process shows that it ended.
 - **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
   session, or a resumed one whose record no Waylode hook updated, was refused as an
   impostor of itself: it could not register, read its inbox or send. It can now, and its
@@ -119,17 +121,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   session now speaks for it, in whichever repository that is, and the session of another
   running Claude Code process, or the process of a running peer that cannot share it, is
   refused in a registration. A peer that gave no session id has no such protection: any agent can
-  still remove its record. An agent is also still known after a clock step on Linux, which
-  moves the recorded start of every process.
+  still remove its record. A Claude Code agent is also still known after a clock step on
+  Linux, which moves the recorded start of every process.
 - **One agent can no longer change what another has through a claim transfer, an inbox or
   a registration.** `waylode_claim_transfer` moved the receiver's lane to the
   `worktree_path` it was given, and one that did not exist dropped every claim that agent
   had. The path has to be a worktree of the repository now, and a lane the receiver has
-  stays where it is. The mail of a session that another Claude Code process runs in
+  stays where it is. So it does when the receiver accepts a handoff, whatever worktree the
+  offer names, and accepting one takes no claims that the offer did not give. The mail of a session that another Claude Code process runs in
   another repository can only be peeked at. A registration that only says that a running
   peer is there no longer changes its provider or surface. And a message sent to a
   terminal id is refused as ambiguous when one peer registered that terminal and another
-  is seen to run in it, where it went to the first alone.
+  is seen to run in it, where it went to the first alone. An agent cannot take such a
+  terminal id as its own `peer_id` either.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without

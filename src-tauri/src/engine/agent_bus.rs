@@ -3293,7 +3293,7 @@ impl PlannedClaimTransfer {
 /// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
 ///
 /// `worktree_path` is where the files are to be worked on. With `moves_lane`, the receiver's lane
-/// goes there with the claims it already has. Without, a lane it has stays where it is.
+/// goes there with the claims it already has. Without, a lane it has stays as it is.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
@@ -3417,13 +3417,11 @@ fn plan_lanes_claims_transfer_locked(
     let given_wt = worktree_path
         .map(str::trim)
         .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .filter(|_| moves_lane || to_idx.is_none())
         .map(str::to_string);
-    let to_wt = if moves_lane {
-        given_wt.or(existing_to_wt)
-    } else {
-        existing_to_wt.or(given_wt)
-    };
-    let to_wt = to_wt
+    let to_wt = given_wt
+        .clone()
+        .or(existing_to_wt)
         .or_else(|| {
             to_record
                 .map(|r| r.worktree_path.trim().to_string())
@@ -3473,7 +3471,10 @@ fn plan_lanes_claims_transfer_locked(
             handed.sort();
             handed.dedup();
         }
-        lane.worktree_path = Some(to_wt.clone());
+        // A lane that stays keeps naming no worktree too: any other could go, and the lane with it.
+        if given_wt.is_some() {
+            lane.worktree_path = given_wt;
+        }
         lane.updated_at_ms = now;
         lane.expires_at_ms = Some(now.saturating_add(LANE_CLAIM_TTL_MS));
         if lane.owner_pid.is_none() {
@@ -3623,8 +3624,8 @@ fn finish_claim_transfer_unlocked(
 /// 3. Under `file-claims.jsonl` lock (never nested): revoke `from_peer`'s claims and
 ///    record `to_peer`'s `Declared` claims.
 ///
-/// Only the receiver of the claims or the person may move its lane to `worktree_path`
-/// (`moves_lane`): a lane whose worktree is not there is dropped, with every claim in it.
+/// Only the person may move the receiver's lane to `worktree_path` (`moves_lane`): a lane whose
+/// worktree is not there is dropped, with every claim in it.
 pub fn transfer_claims_atomic(
     repo_path: &str,
     from_peer: &str,
@@ -3693,8 +3694,8 @@ pub fn transfer_claims_atomic(
     })
 }
 
-/// Struct-input convenience wrapper around [`transfer_claims_atomic`], for the person and for the
-/// receiver of the claims: it moves the receiver's lane.
+/// Struct-input convenience wrapper around [`transfer_claims_atomic`], for the person: it moves the
+/// receiver's lane.
 pub fn execute_claim_transfer(
     req: ClaimTransferRequest,
 ) -> Result<ClaimTransferResult, CommandError> {
@@ -6072,11 +6073,18 @@ pub(crate) fn refuse_names_of_listed_peers(
     update: &PeerUpsert,
     is_own: &dyn Fn(&ReconciledPeer) -> bool,
 ) -> Result<(), CommandError> {
-    let others: Vec<&PeerRecord> = listed
+    let others: Vec<&ReconciledPeer> = listed
         .iter()
         .filter(|p| p.liveness != "exited" && !is_own(p))
-        .map(|p| &p.record)
         .collect();
+    // The terminal a peer is seen in finds it as its ids do (see `resolve_target_from_list`), and
+    // its record need not name one.
+    let clashes = |p: &ReconciledPeer, name: &str, wanted: NameUse| {
+        name_clash(&p.record, name, wanted).or_else(|| {
+            (wanted == NameUse::Id && !p.is_leftover() && p.terminal() == Some(name))
+                .then_some(HeldAs::Id)
+        })
+    };
     let (id, callsign, role) = (&update.peer_id, &update.callsign, &update.role);
     for (field, asked, wanted, max_len) in [
         ("peer_id", id, NameUse::Id, 128),
@@ -6093,14 +6101,14 @@ pub(crate) fn refuse_names_of_listed_peers(
         };
         let clash = others
             .iter()
-            .find_map(|p| name_clash(p, name, wanted).map(|held| (p, held)));
+            .find_map(|p| clashes(p, name, wanted).map(|held| (p, held)));
         if let Some((holder, held)) = clash {
-            let taken = |n: &str| others.iter().any(|p| name_clash(p, n, wanted).is_some());
+            let taken = |n: &str| others.iter().any(|p| clashes(p, n, wanted).is_some());
             return Err(PeerWriteError::NameTaken {
                 field,
                 name: name.escape_debug().take(128).collect(),
                 held_as: held.as_str(),
-                holder: holder.peer_id.clone(),
+                holder: holder.record.peer_id.clone(),
                 suggestion: first_free(name, max_len, &taken),
             }
             .into_command_error());
@@ -6659,10 +6667,11 @@ fn upsert_peer_checked(
     with_bus_lock(&lanes_dir, true, || {
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
-        if let Some(ended) = writer.and_then(|w| {
-            ended_holder(&state.peers, w, asked_id.as_deref()?, asked_sid.as_deref()?)
-        }) {
-            state.peers.remove(ended);
+        if let (Some(id), Some(sid)) = (&asked_id, &asked_sid) {
+            // Without a writer, only a caller that chose the name: a hook or the app gives none.
+            if writer.is_some() || update.names == NamePolicy::Refuse {
+                free_id_of_ended_peers(&mut state.peers, writer, id, sid);
+            }
         }
         let edit = match decide(&state.peers, now) {
             Err(refusal) => return Ok(Err(refusal)),
@@ -6714,40 +6723,53 @@ fn upsert_peer_checked(
     })?
 }
 
-/// The record of the peer that had the id `peer_id` before, when that id is free to an agent that
-/// proves itself and gives `session` as its own: the session it is bound to is over for good. The
-/// claims made for the id since then wait for the next agent under it, and a record that stayed
-/// would keep them from it. Nothing else in the record is about the new agent, so it goes as a
-/// whole. The ended session is not to be had this way: a record that has `session` and is not the
-/// writer's keeps the id closed.
-fn ended_holder(
-    peers: &[PeerRecord],
-    writer: &PeerWriter,
+/// Frees `peer_id` for an agent that gives `session` as its own, where the peer that had it has
+/// ended: the session it is bound to is over for good. The claims made for the id since then wait
+/// for the next agent under it, and a record that stayed would keep them from it. Nothing else in
+/// the record is about the new agent, so it goes as a whole; one that had the id before a rename
+/// loses that id alone. The ended session is not to be had this way: a record that has `session`
+/// and is not the writer's keeps the id closed. An agent that is not recorded yet has no `writer`.
+fn free_id_of_ended_peers(
+    peers: &mut Vec<PeerRecord>,
+    writer: Option<&PeerWriter>,
     peer_id: &str,
     session: &str,
-) -> Option<usize> {
+) {
     let mine = match writer {
-        PeerWriter::Session {
+        Some(PeerWriter::Session {
             provider_session_id,
-        } => std::slice::from_ref(provider_session_id),
-        PeerWriter::Process {
+        }) => std::slice::from_ref(provider_session_id),
+        Some(PeerWriter::Process {
             provider_session_ids,
-        } => provider_session_ids.as_slice(),
-        PeerWriter::Person | PeerWriter::Unproven => return None,
+        }) => provider_session_ids.as_slice(),
+        None => &[],
+        Some(PeerWriter::Person | PeerWriter::Unproven) => return,
     };
     let is_mine = |held: &str| mine.iter().any(|own| own.trim().eq_ignore_ascii_case(held));
     let another_has =
         |p: &PeerRecord| p.provider_session_id.as_deref() == Some(session) && !is_mine(session);
     if peers.iter().any(another_has) {
-        return None;
+        return;
     }
-    peers.iter().position(|p| {
-        p.peer_id == peer_id
-            && p.provider_session_id
-                .as_deref()
-                .is_some_and(|held| held != session && !is_mine(held))
-            && peer_has_ended(peers, p)
-    })
+    let had_id = |p: &PeerRecord| p.peer_id == peer_id || p.former_ids.iter().any(|f| f == peer_id);
+    let mut ended = peers
+        .iter()
+        .map(|p| {
+            had_id(p)
+                && p.provider_session_id
+                    .as_deref()
+                    .is_some_and(|held| held != session && !is_mine(held))
+                && peer_has_ended(peers, p)
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    peers.retain_mut(|p| {
+        if ended.next() != Some(true) {
+            return true;
+        }
+        p.former_ids.retain(|former| former != peer_id);
+        p.peer_id != peer_id
+    });
 }
 
 /// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
@@ -9108,7 +9130,8 @@ pub fn transition_work_handoff(
                 &updated.files,
                 &updated.symbols,
                 updated.worktree_path.as_deref(),
-                true,
+                // The path is the offerer's word, and the lane may hold more than what it gives.
+                false,
                 now,
             )?)
         } else {
@@ -19495,6 +19518,81 @@ mod tests {
                 "{given} {moves_lane}"
             );
         }
+    }
+
+    /// A lane need not name a worktree, and the giver does not choose one for it. Nor does the
+    /// offer of a handoff choose where the receiver's lane goes, which holds more than what is
+    /// handed over.
+    #[test]
+    fn neither_a_transfer_nor_an_offer_says_where_the_receivers_lane_is() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let givers = tempfile::tempdir().unwrap();
+        let givers_path = givers.path().to_str().unwrap();
+        let claim = |agent: &str, worktree: Option<&str>, file: &str| {
+            let files = [file.to_string()];
+            register_or_update_lane(anchor, agent, "main", worktree, &[], &files, &[]).unwrap();
+        };
+        let given = ["src/given.rs".to_string()];
+        for (own, by_handoff) in [
+            (None, false),
+            (None, true),
+            (Some(anchor), false),
+            (Some(anchor), true),
+        ] {
+            let case = format!("{own:?} by handoff: {by_handoff}");
+            claim("claude:to", own, "src/own.rs");
+            claim("claude:from", Some(anchor), &given[0]);
+            if by_handoff {
+                let id = format!("hoff-{}", own.is_some());
+                let offer = WorkHandoffOffer {
+                    handoff_id: Some(id.clone()),
+                    title: "title".into(),
+                    summary: "summary".into(),
+                    from_peer: "claude:from".into(),
+                    to_peer: "claude:to".into(),
+                    worktree_path: Some(givers_path.into()),
+                    files: given.to_vec(),
+                    transfer_claims: true,
+                    ..Default::default()
+                };
+                create_work_handoff(anchor, MessageOrigin::Agent, offer).unwrap();
+                transition_work_handoff(
+                    anchor,
+                    MessageOrigin::Agent,
+                    "claude:to",
+                    &id,
+                    HandoffStatus::Accepted,
+                    None,
+                    None,
+                )
+                .unwrap();
+            } else {
+                transfer_claims_atomic(
+                    anchor,
+                    "claude:from",
+                    "claude:to",
+                    &given,
+                    &[],
+                    Some(givers_path),
+                    false,
+                )
+                .unwrap();
+            }
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == "claude:to").unwrap();
+            assert_eq!(lane.worktree_path.as_deref(), own, "{case}");
+            assert_eq!(
+                lane.claimed_files,
+                [given[0].as_str(), "src/own.rs"],
+                "{case}"
+            );
+        }
+        drop(givers);
+        assert!(list_lanes(anchor)
+            .unwrap()
+            .iter()
+            .any(|l| l.agent_id == "claude:to"));
     }
 
     /// A worktree whose status cannot be read is reported as unchecked.

@@ -935,6 +935,36 @@ fn a_handoff_moves_the_claims_its_offerer_made_under_a_callsign() {
     assert_eq!(holders, [hand.peer_id.as_str()], "{lanes:?}");
 }
 
+/// Only the offer gives claims away. Whoever accepts one that keeps them does not get them by
+/// asking, while the offerer may still be at work on the files.
+#[test]
+fn an_accept_takes_no_claims_the_offer_did_not_give() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000011-0000-4000-8000-000000000001", json!({}));
+    let hand = Agent::join(&repo, "1d000011-0000-4000-8000-000000000002", json!({}));
+    lead.call(
+        "waylode_worktree_claim",
+        json!({"repo_path": repo, "agent_id": lead.peer_id, "branch": "main",
+               "claimed_files": ["src/kept.rs"]}),
+    );
+    let before = crate::engine::agent_bus::list_lanes(&repo).expect("lanes");
+    lead.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "offer", "handoff_id": "ho-kept",
+               "from_peer": lead.peer_id, "to_peer": hand.peer_id, "title": "Review it",
+               "acceptance": ["reviewed"], "files": ["src/kept.rs"]}),
+    );
+    let accepted = hand.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "accept", "handoff_id": "ho-kept",
+               "actor_peer": hand.peer_id, "transfer_claims": true}),
+    );
+    assert_eq!(accepted["handoff"]["status"], "accepted", "{accepted}");
+    assert_eq!(accepted["claim_transfer"]["ok"], false, "{accepted}");
+    let lanes = crate::engine::agent_bus::list_lanes(&repo).expect("lanes");
+    assert_eq!(lanes, before);
+}
+
 fn kickoff(repo: &str, from: &Agent, extra: Value) -> Value {
     let mut args = json!({
         "repo_path": repo, "from_agent": from.peer_id, "provider": "claude",
