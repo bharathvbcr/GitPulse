@@ -331,3 +331,54 @@ describe("RepoPanel clearing the stash list", () => {
     expect(source).toContain("{BACKUPS_STAY}");
   });
 });
+
+describe("RepoPanel Git LFS controls", () => {
+  it("renders the Git LFS heading", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Git LFS");
+  });
+
+  it("loads status independently in load() without stalling on remote locks, and invokes all six LFS store actions", () => {
+    const loadBlock = source.slice(source.indexOf("await Promise.all(["));
+    const parallel = loadBlock.slice(0, loadBlock.indexOf("]);"));
+    expect(parallel).toContain("repoStore.lfsStatus()");
+    expect(parallel).not.toContain("repoStore.lfsListLocks()");
+
+    expect(source).toContain("repoStore.lfsTrack");
+    expect(source).toContain("repoStore.lfsUntrack");
+    expect(source).toContain("repoStore.lfsListLocks");
+    expect(source).toContain("repoStore.lfsLock");
+    expect(source).toContain("repoStore.lfsUnlock");
+  });
+
+  it("renders a non-blocking unavailable state when git-lfs is absent and truncation banners when lists are capped", () => {
+    expect(source).toContain("lfsStatus && !lfsStatus.installed");
+    expect(source).toContain("Git LFS is not installed on this machine.");
+    expect(source).toContain("lfsStatus.files_truncated");
+    expect(source).toContain("Showing {lfsStatus.files.length} of {lfsStatus.total_files} tracked files.");
+    expect(source).toContain("lfsLocks.truncated");
+    expect(source).toContain("Showing {lfsLocks.locks.length} of {lfsLocks.total} locks.");
+  });
+
+  it("gates untrack and force unlock behind the two-stage armed confirmation flow", () => {
+    expect(source).toContain('kind: "lfs-untrack"');
+    expect(source).toContain('kind: "lfs-force-unlock"');
+    expect(source).toContain("Confirm untrack");
+    expect(source).toContain("Confirm force unlock");
+    expect(source).toContain("lfsUntrackConsequence(rule.pattern)");
+    expect(source).toContain("lfsForceUnlockConsequence(lock.path)");
+  });
+
+  it("resets LFS state when switching repositories", () => {
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    for (const line of [
+      "lfsLocksGuard?.cancel();",
+      "lfsStatus = null;",
+      "lfsLoaded = false;",
+      "lfsLocks = null;",
+      "lfsLocksLoaded = false;",
+    ]) {
+      expect(reset).toContain(line);
+    }
+  });
+});
