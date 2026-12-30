@@ -373,7 +373,14 @@ fn a_binary_file_in_range_is_read_whole() {
 fn only_the_human_override_pushes_past_a_refusal() {
     let pair = Pair::new();
     let tip = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
-    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let args = GitWriter::plan_push(
+        &pair.path(),
+        None,
+        None,
+        false,
+        crate::engine::git_writer::PushOptions::default(),
+    )
+    .unwrap();
     let refused = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
         .expect_err("enforced");
     GitWriter::push_planned_with_policy(&pair.path(), &args, go_on_past(refused))
@@ -387,7 +394,14 @@ fn an_override_does_not_push_a_secret_committed_after_the_refusal() {
     let pushed = pair.remote_main();
     let plant = format!("AWS={}\n", aws_key_id());
     pair.commit("k.env", &plant, "key");
-    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let args = GitWriter::plan_push(
+        &pair.path(),
+        None,
+        None,
+        false,
+        crate::engine::git_writer::PushOptions::default(),
+    )
+    .unwrap();
     let push = |policy| GitWriter::push_planned_with_policy(&pair.path(), &args, policy);
     let approved = go_on_past(push(Policy::Enforce).expect_err("enforced"));
 

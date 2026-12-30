@@ -261,6 +261,31 @@ describe("RepoPanel fetch options bar", () => {
   });
 });
 
+describe("RepoPanel push options bar", () => {
+  it("renders Follow tags, Atomic, and Push controls", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Follow tags");
+    expect(body).toContain("Atomic");
+    expect(body).toContain("Push");
+  });
+
+  it("forwards push options through repoStore.push and disables Push when busy, detached, or missing remotes", () => {
+    expect(source).toContain("follow_tags: pushFollowTags");
+    expect(source).toContain("atomic: pushAtomic");
+    expect(source).toContain("repoStore.push(undefined, undefined, false, undefined, options)");
+    expect(source).toContain("disabled={busy !== null || !$repoStore.currentBranch || remotes.length === 0}");
+  });
+
+  it("resets both push checkboxes inside resetForRepository", () => {
+    const resetBlock = source.slice(
+      source.indexOf("function resetForRepository("),
+      source.indexOf("void load();", source.indexOf("function resetForRepository(")),
+    );
+    expect(resetBlock).toContain("pushFollowTags = false;");
+    expect(resetBlock).toContain("pushAtomic = false;");
+  });
+});
+
 describe("RepoPanel stash of staged changes only", () => {
   it("offers it once, beside the other stash options", () => {
     const { body } = render(RepoPanel);
