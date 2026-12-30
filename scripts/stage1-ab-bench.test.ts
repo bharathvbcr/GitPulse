@@ -22,6 +22,7 @@ import {
   connectPtydWithRetry,
   countDsrReplies,
   createChildProcessMonitor,
+  createDsrProbe,
   discoverRendererPid,
   encodePtydFrame,
   evaluateStage1Verdict,
@@ -280,6 +281,59 @@ describe("stage1-ab-bench: DSR live-readiness handshake & gated Tauri mode", () 
     expect(fakeStdin.listenerCount("data")).toBe(0);
   });
 
+  it("createDsrProbe buffers split CSI cursor replies across arbitrary byte boundaries without dropping or shifting timestamps", async () => {
+    const fakeStdin = new EventEmitter();
+    const sentProbes: string[] = [];
+    let clockMs = 1000;
+    const fakeStdout = {
+      write(chunk: string) {
+        sentProbes.push(chunk);
+        return true;
+      },
+    };
+
+    const probe = createDsrProbe(fakeStdin, fakeStdout, {
+      intervalMs: 0,
+      drainMs: 50,
+      now: () => clockMs,
+    });
+
+    // Probe 1 sent at t=1000; reply "\x1b[12;34R" arrives byte-by-byte at t=1015.
+    probe.send();
+    clockMs = 1015;
+    for (const byte of Buffer.from("\u001b[12;34R", "latin1")) {
+      fakeStdin.emit("data", Buffer.from([byte]));
+    }
+
+    // Probe 2 sent at t=1050; preceded by >1.2 KiB non-DSR noise and split across 3 chunks at t=1062.
+    clockMs = 1050;
+    probe.send();
+    clockMs = 1062;
+    fakeStdin.emit("data", Buffer.from(`${"x".repeat(1300)}\u001b[`, "latin1"));
+    fakeStdin.emit("data", Buffer.from("24;8", "latin1"));
+    fakeStdin.emit("data", Buffer.from("0R", "latin1"));
+
+    // Probe 3 sent at t=1100; reply arrives split with OSC 7700 traffic in between at t=1125.
+    clockMs = 1100;
+    probe.send();
+    clockMs = 1125;
+    fakeStdin.emit("data", Buffer.from("\u001b]7700;frames;n=10\u0007\u001b[5;", "latin1"));
+    fakeStdin.emit("data", Buffer.from("9R", "latin1"));
+
+    // Drain sends one final probe at t=1200; reply arrives split across 2 chunks at t=1208.
+    clockMs = 1200;
+    const drainPromise = probe.drain();
+    clockMs = 1208;
+    fakeStdin.emit("data", Buffer.from("\u001b[1;1", "latin1"));
+    fakeStdin.emit("data", Buffer.from("R", "latin1"));
+
+    const lost = await drainPromise;
+    expect(lost).toBe(0);
+    expect(sentProbes).toEqual(["\u001b[6n", "\u001b[6n", "\u001b[6n", "\u001b[6n"]);
+    expect(probe.samples).toEqual([15, 12, 25, 8]);
+    expect(fakeStdin.listenerCount("data")).toBe(0);
+  });
+
   it("keeps gated Stage 1 benchmark attach mode inactive by default and parses explicit params", () => {
     expect(parseStage1BenchParams("")).toBeNull();
     expect(parseStage1BenchParams("?wake=1")).toBeNull();
@@ -418,6 +472,14 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(missingRss.passed).toBe(false);
     expect(missingRss.reasons.join(" ")).toContain("rss_mib");
 
+    const missingFloodRss = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "flood/gpui": { rss_mib: null } }),
+    });
+    expect(missingFloodRss.passed).toBe(false);
+    expect(missingFloodRss.decided).toBe(false);
+    expect(missingFloodRss.reasons.join(" ")).toContain("flood_rss_mib");
+
     const blocked = makeInterleavedRuns().sort((a, b) => a.arm.localeCompare(b.arm)).map((r, i) => ({
       ...r,
       at: new Date(Date.UTC(2026, 11, 18, 0, 0, i)).toISOString(),
@@ -447,15 +509,56 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(joined).toContain("idle CPU");
   });
 
+  it("fails closed on individual regressions in redraw_main_thread_cpu_s, flood_dsr_p95_ms, and flood_rss_mib", () => {
+    const mainCpuRegressed = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { main_thread_cpu_s: 6.5 },
+      }),
+    });
+    expect(mainCpuRegressed.status).toBe("fail");
+    expect(mainCpuRegressed.decided).toBe(true);
+    expect(mainCpuRegressed.passed).toBe(false);
+    expect(mainCpuRegressed.reasons.join("\n")).toContain("redraw main-thread CPU");
+
+    const floodDsrRegressed = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "flood/gpui": { dsr_p95_ms: 25.0 },
+      }),
+    });
+    expect(floodDsrRegressed.status).toBe("fail");
+    expect(floodDsrRegressed.decided).toBe(true);
+    expect(floodDsrRegressed.passed).toBe(false);
+    expect(floodDsrRegressed.reasons.join("\n")).toContain("flood DSR p95");
+
+    const floodRssRegressed = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "flood/gpui": { rss_mib: 210.0 },
+      }),
+    });
+    expect(floodRssRegressed.status).toBe("fail");
+    expect(floodRssRegressed.decided).toBe(true);
+    expect(floodRssRegressed.passed).toBe(false);
+    expect(floodRssRegressed.reasons.join("\n")).toContain("flood resident memory");
+  });
+
   it("renders unified JSON and Markdown reports with spread tables and plain GPUI tradeoffs", () => {
     const report = buildUnifiedReport(baseLiveInput());
     expect(report.schema_version).toBe(1);
     expect(report.verdict.passed).toBe(true);
+    expect(report.summary.rss_mib.gpui?.median).toBe(38.5);
+    expect(report.summary.rss_mib["xterm-webgl"]?.median).toBe(142);
+    expect(report.summary.flood_rss_mib.gpui?.median).toBe(38.5);
+    expect(report.summary.flood_rss_mib["xterm-webgl"]?.median).toBe(142);
     expect(report.gpui_tradeoffs.strengths.length).toBeGreaterThanOrEqual(4);
     expect(report.gpui_tradeoffs.weaknesses.length).toBeGreaterThanOrEqual(6);
 
     const md = renderMarkdownReport(report);
     expect(md).toContain("| Metric | Arm | N | min | p25 | median | p75 | iqr | p95 | max |");
+    expect(md).toContain("Redraw resident memory RSS (MiB)");
+    expect(md).toContain("Flood resident memory RSS (MiB)");
     expect(md).toContain("**PASS**");
     // Verify plain-language GPUI strengths and weaknesses are present verbatim.
     for (const s of STAGE1_GPUI_TRADEOFFS.strengths) expect(md).toContain(s);
