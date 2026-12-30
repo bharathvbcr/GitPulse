@@ -9,13 +9,22 @@
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import SearchCode from "@lucide/svelte/icons/search-code";
+  import StickyNote from "@lucide/svelte/icons/sticky-note";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, replayCommit, resetKeepTo, startBisectFrom } from "../branches/commitActions";
+  import {
+    createBranchAt,
+    editCommitNote,
+    removeCommitNote,
+    replayCommit,
+    resetKeepTo,
+    startBisectFrom,
+  } from "../branches/commitActions";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -45,7 +54,7 @@
 
   const dismissal = $derived({
     anchor: { kind: "point" as const, x: anchor.x, y: anchor.y },
-    estimate: { width: 220, height: 280 },
+    estimate: { width: 220, height: 340 },
     dismiss: { pointer: "click" as const, escape: "capture" as const },
     menuKeyboard: true,
     onDismiss: onClose,
@@ -116,6 +125,20 @@
     const actionLabel = label;
     onClose();
     await startBisectFrom(id, actionLabel);
+  }
+
+  async function editNoteHere() {
+    const id = row.id;
+    const actionLabel = label;
+    onClose();
+    await editCommitNote(id, actionLabel);
+  }
+
+  async function removeNoteHere() {
+    const id = row.id;
+    const actionLabel = label;
+    onClose();
+    await removeCommitNote(id, actionLabel);
   }
 
   function filterByAuthor() {
@@ -222,6 +245,26 @@
       <SearchCode size={12} class="text-textMuted" />
       <span>Start bisect from here…</span>
     </button>
+    <div class="gp-menu-sep" role="separator"></div>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void editNoteHere()}
+    >
+      <StickyNote size={12} class="text-textMuted" />
+      <span>Add or edit note…</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void removeNoteHere()}
+    >
+      <Trash2 size={12} class="text-textMuted" />
+      <span>Remove note</span>
+    </button>
+    <div class="gp-menu-sep" role="separator"></div>
     <button
       type="button"
       role="menuitem"

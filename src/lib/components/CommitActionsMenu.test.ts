@@ -23,6 +23,8 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain('void replayCommit("cherry-pick", id, true)');
     expect(source).toContain('void replayCommit("revert", id)');
     expect(source).toContain("await startBisectFrom(id, actionLabel)");
+    expect(source).toContain("await editCommitNote(id, actionLabel)");
+    expect(source).toContain("await removeCommitNote(id, actionLabel)");
   });
 
   it("disables author filtering when authorName is empty while keeping recovery actions enabled", () => {
@@ -44,6 +46,8 @@ describe("CommitActionsMenu", () => {
     expect(body).toContain("Cherry-pick with origin (-x)");
     expect(body).toContain("Revert this commit");
     expect(body).toContain("Start bisect from here…");
+    expect(body).toContain("Add or edit note…");
+    expect(body).toContain("Remove note");
     expect(body).toContain("Create branch here…");
     expect(body).toContain("Reset Branch Here (keep changes)…");
     expect(body).toMatch(/disabled[^>]*>[\s\S]*?Filter by this author/);

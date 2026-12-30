@@ -548,7 +548,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_github_pr_create_check")).toBe(true);
     // 656 with cmd_mavi_list_remote_files and cmd_mavi_read_remote_file (a remote
     // thread's files, off by default).
-    expect(found.size).toBe(656);
+    // 658 with cmd_set_commit_note and cmd_remove_commit_note (plain Git commit notes).
+    expect(found.size).toBe(658);
+    expect(found.has("cmd_set_commit_note")).toBe(true);
+    expect(found.has("cmd_remove_commit_note")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

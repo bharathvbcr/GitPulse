@@ -29,6 +29,24 @@ describe("PromptModal", () => {
     expect(body).toContain("Quick Commit");
     expect(body).toContain("Stage all changes");
     expect(body).toContain("feat: …");
+    expect(body).toContain("<input");
+    expect(body).not.toContain("<textarea");
+  });
+
+  it("renders a multiline textarea when multiline is requested", () => {
+    void askText({
+      title: "Edit Commit Note",
+      message: "Leave blank to remove the note.",
+      placeholder: "Write a Git note…",
+      initialValue: "Line 1\nLine 2",
+      multiline: true,
+      rows: 6,
+    });
+    const { body } = render(PromptModal);
+    expect(body).toContain("<textarea");
+    expect(body).toContain('rows="6"');
+    expect(body).toContain('aria-label="Edit Commit Note"');
+    expect(body).not.toContain("<input");
   });
 
   it("renders a confirm prompt without a text field", () => {

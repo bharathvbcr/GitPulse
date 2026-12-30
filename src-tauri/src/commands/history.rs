@@ -556,3 +556,51 @@ pub async fn cmd_diff_turn_checkpoint(
     })
     .await
 }
+
+/// Writes or replaces a plain Git commit note on `commit_id` in the default
+/// notes ref (`refs/notes/commits`, or `core.notesRef`). Empty or
+/// whitespace-only text removes any existing note.
+#[tauri::command(async)]
+pub async fn cmd_set_commit_note(
+    repo_path: String,
+    commit_id: String,
+    note: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::git_writer::validate_oid(&commit_id)?;
+        let policy = if note.trim().is_empty() {
+            guard(
+                &repo_path,
+                &["git", "notes", "remove", "--ignore-missing", &commit_id],
+            )?
+        } else {
+            guard(
+                &repo_path,
+                &["git", "notes", "add", "-f", "-F", "-", &commit_id],
+            )?
+        };
+        GitWriter::set_commit_note(&repo_path, &commit_id, &note)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Removes the plain Git commit note on `commit_id` from the default notes ref
+/// (`refs/notes/commits`, or `core.notesRef`). Succeeds idempotently when no
+/// note exists.
+#[tauri::command(async)]
+pub async fn cmd_remove_commit_note(
+    repo_path: String,
+    commit_id: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::git_writer::validate_oid(&commit_id)?;
+        let policy = guard(
+            &repo_path,
+            &["git", "notes", "remove", "--ignore-missing", &commit_id],
+        )?;
+        GitWriter::remove_commit_note(&repo_path, &commit_id)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}

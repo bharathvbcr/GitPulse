@@ -16,6 +16,10 @@ export interface TextPromptOptions extends PromptBaseOptions {
   mode?: "text";
   placeholder?: string;
   initialValue?: string;
+  /** Render a multi-line textarea instead of a single-line input (e.g. Git commit notes). */
+  multiline?: boolean;
+  /** Initial visible row count when `multiline` is true. */
+  rows?: number;
   /**
    * Judges the answer when the person submits. A message keeps the dialog open
    * and shows it under the field; null accepts. Not consulted on cancel.

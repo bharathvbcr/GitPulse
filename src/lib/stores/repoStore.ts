@@ -1368,6 +1368,27 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_reset", { repoPath: path, mode, target }),
         { target: repository },
       ),
+    setCommitNote: async (
+      commitId: string,
+      note: string,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "set-commit-note",
+        commitId,
+        (path) => invokeFn("cmd_set_commit_note", { repoPath: path, commitId, note }),
+        { target: repository },
+      ),
+    removeCommitNote: async (
+      commitId: string,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "remove-commit-note",
+        commitId,
+        (path) => invokeFn("cmd_remove_commit_note", { repoPath: path, commitId }),
+        { target: repository },
+      ),
     listRemotes: async (): Promise<{ remotes: RemoteInfo[]; truncated: boolean }> => {
       const session = activeSession();
       if (!session) return { remotes: [], truncated: false };
