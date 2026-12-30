@@ -35,6 +35,7 @@ function sub(extra: Partial<SubmoduleInfo> = {}): SubmoduleInfo {
     name: "the-lib",
     path: "vendor/lib",
     url: "https://example.test/lib.git",
+    branch: null,
     oid: "abc123",
     described: "heads/main",
     state: "UpToDate",
@@ -133,6 +134,11 @@ describe("change consequences", () => {
     { kind: "add", url: "https://example.test/lib.git", path: "vendor/lib", branch: null },
     { kind: "sync", path: null, recursive: false },
     { kind: "deinit", path: "vendor/lib", force: true },
+    { kind: "setbranch", path: "vendor/lib", branch: "main" },
+    { kind: "setbranch", path: "vendor/lib", branch: "." },
+    { kind: "setbranch", path: "vendor/lib", branch: null },
+    { kind: "seturl", path: "vendor/lib", url: "https://example.test/new.git" },
+    { kind: "seturl", path: "vendor/lib", url: "https://example.test/new.git", sync: true },
   ];
 
   it("describes every change", () => {
@@ -182,6 +188,24 @@ describe("change consequences", () => {
     const all = submoduleChangeConsequence({ kind: "update", path: null, recursive: false });
     expect(one).toContain("this submodule");
     expect(all).toContain("every submodule");
+  });
+
+  it("describes setbranch and seturl changes and treats them as non-destructive", () => {
+    const named: SubmoduleChange = { kind: "setbranch", path: "vendor/lib", branch: "release" };
+    const dot: SubmoduleChange = { kind: "setbranch", path: "vendor/lib", branch: "." };
+    const reset: SubmoduleChange = { kind: "setbranch", path: "vendor/lib", branch: null };
+    const urlOnly: SubmoduleChange = { kind: "seturl", path: "vendor/lib", url: "https://example.test/next.git" };
+    const urlSync: SubmoduleChange = { kind: "seturl", path: "vendor/lib", url: "https://example.test/next.git", sync: true };
+
+    expect(isDestructiveSubmoduleChange(named)).toBe(false);
+    expect(isDestructiveSubmoduleChange(reset)).toBe(false);
+    expect(isDestructiveSubmoduleChange(urlSync)).toBe(false);
+
+    expect(submoduleChangeConsequence(named)).toContain("release");
+    expect(submoduleChangeConsequence(dot)).toContain("superproject");
+    expect(submoduleChangeConsequence(reset)).toContain("default");
+    expect(submoduleChangeConsequence(urlOnly)).toContain("https://example.test/next.git");
+    expect(submoduleChangeConsequence(urlSync)).toContain("sync");
   });
 });
 
@@ -251,15 +275,20 @@ describe("sortSubmodules", () => {
 });
 
 describe("parseSubmoduleList", () => {
-  it("unwraps a complete listing", () => {
+  it("unwraps a complete listing and preserves tracked branch", () => {
     const parsed = parseSubmoduleList({
-      submodules: [sub()],
+      submodules: [
+        { ...sub(), branch: "main" },
+        { ...sub({ path: "vendor/other" }), branch: null },
+      ],
       truncated: false,
     });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(false);
-    expect(parsed.submodules).toHaveLength(1);
+    expect(parsed.submodules).toHaveLength(2);
     expect(parsed.submodules[0].path).toBe("vendor/lib");
+    expect((parsed.submodules[0] as { branch?: string | null }).branch).toBe("main");
+    expect((parsed.submodules[1] as { branch?: string | null }).branch).toBeNull();
   });
 
   it("treats a bare array as a failed read, not an empty submodule list", () => {

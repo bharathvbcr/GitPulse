@@ -21,7 +21,9 @@
 //! still reported — that mismatch is itself a defect the user needs to see.
 
 use crate::engine::git_cli::{git_text, sandbox_join_write, validate_repo};
-use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_short_ref_name};
+use crate::engine::git_writer::{
+    repo_mutation_lock, validate_clone_url, validate_ref_name, validate_short_ref_name,
+};
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::ledger::redact::url_for_display;
@@ -73,8 +75,12 @@ pub struct SubmoduleInfo {
     pub name: String,
     /// Path within the superproject.
     pub path: String,
-    /// Configured URL, absent when the entry is not in `.gitmodules`.
+    /// Configured URL (display form with embedded credentials redacted),
+    /// absent when the entry is not in `.gitmodules`.
     pub url: Option<String>,
+    /// Configured tracked branch in `.gitmodules` (e.g. `main` or `.` for the
+    /// superproject's current branch), when set.
+    pub branch: Option<String>,
     /// The commit the superproject records, when status reported one.
     pub oid: Option<String>,
     /// `git describe` output status appends, e.g. `heads/main`.
@@ -132,9 +138,16 @@ fn parse_status_line(
     Some((state, oid, path.to_string(), described))
 }
 
-/// Parses `git config -f .gitmodules --list -z` into path/url keyed by name.
-fn parse_gitmodules(raw: &str) -> BTreeMap<String, (Option<String>, Option<String>)> {
-    let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+#[derive(Default)]
+struct GitmodulesEntry {
+    path: Option<String>,
+    url: Option<String>,
+    branch: Option<String>,
+}
+
+/// Parses `git config -f .gitmodules --list -z` into path/url/branch keyed by name.
+fn parse_gitmodules(raw: &str) -> BTreeMap<String, GitmodulesEntry> {
+    let mut by_name: BTreeMap<String, GitmodulesEntry> = BTreeMap::new();
     for record in raw.split('\0').filter(|r| !r.is_empty()) {
         let Some((key, value)) = record.split_once('\n') else {
             continue;
@@ -152,8 +165,14 @@ fn parse_gitmodules(raw: &str) -> BTreeMap<String, (Option<String>, Option<Strin
         }
         let entry = by_name.entry(name.to_string()).or_default();
         match field.to_ascii_lowercase().as_str() {
-            "path" => entry.0 = Some(value.to_string()),
-            "url" => entry.1 = Some(value.to_string()),
+            "path" => entry.path = Some(value.to_string()),
+            "url" => entry.url = Some(value.to_string()),
+            "branch" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    entry.branch = Some(trimmed.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -164,9 +183,9 @@ fn parse_gitmodules(raw: &str) -> BTreeMap<String, (Option<String>, Option<Strin
 fn assemble(status_raw: &str, gitmodules_raw: &str) -> SubmoduleList {
     let configured = parse_gitmodules(gitmodules_raw);
     // Index by path: it is the only field both sources share.
-    let by_path: BTreeMap<&str, (&String, Option<&String>)> = configured
+    let by_path: BTreeMap<&str, (&String, &GitmodulesEntry)> = configured
         .iter()
-        .filter_map(|(name, (path, url))| path.as_deref().map(|p| (p, (name, url.as_ref()))))
+        .filter_map(|(name, entry)| entry.path.as_deref().map(|p| (p, (name, entry))))
         .collect();
 
     let mut out = Vec::new();
@@ -187,7 +206,8 @@ fn assemble(status_raw: &str, gitmodules_raw: &str) -> SubmoduleList {
             name: matched
                 .map(|(n, _)| (*n).clone())
                 .unwrap_or_else(|| path.clone()),
-            url: matched.and_then(|(_, u)| u.cloned()),
+            url: matched.and_then(|(_, e)| e.url.as_deref().map(|u| url_for_display(u).display)),
+            branch: matched.and_then(|(_, e)| e.branch.clone()),
             // An entry the index knows and `.gitmodules` does not cannot be
             // initialized — there is no URL to clone from. Surfacing it is the
             // only way the user learns why `submodule update` will not help.
@@ -260,6 +280,21 @@ pub enum SubmoduleChange {
     },
     /// Remove a submodule's working tree and its config entry.
     Deinit { path: String, force: bool },
+    /// Set or clear the tracked branch for a submodule in `.gitmodules`.
+    /// `branch: None` resets to the default (`--default`); `Some(".")` tracks
+    /// the superproject's current branch.
+    SetBranch {
+        path: String,
+        branch: Option<String>,
+    },
+    /// Update a submodule's remote URL in `.gitmodules`, optionally running
+    /// `git submodule sync --recursive -- <path>` afterwards under the same lock.
+    SetUrl {
+        path: String,
+        url: String,
+        #[serde(default)]
+        sync: bool,
+    },
 }
 
 impl SubmoduleChange {
@@ -296,6 +331,40 @@ impl SubmoduleChange {
                 HostCommand::git(["submodule", "deinit"]).word_if(*force, "--force"),
                 Some(path),
             ),
+            SubmoduleChange::SetBranch { path, branch } => match branch.as_deref() {
+                // Git treats literal `"."` as "track the superproject's current branch".
+                Some(".") => {
+                    HostCommand::git(["submodule", "set-branch", "--branch", ".", "--"]).path(path)
+                }
+                Some(branch) => HostCommand::git(["submodule", "set-branch", "--branch"])
+                    .reference(branch)
+                    .word("--")
+                    .path(path),
+                None => HostCommand::git(["submodule", "set-branch", "--default", "--"]).path(path),
+            },
+            SubmoduleChange::SetUrl { path, url, .. } => {
+                HostCommand::git(["submodule", "set-url", "--"])
+                    .path(path)
+                    .setting(url)
+            }
+        }
+    }
+
+    /// This change with any URL replaced by its display form so embedded
+    /// credentials never reach the gate judge, verdict, or ledger.
+    fn redacted(&self) -> SubmoduleChange {
+        match self {
+            SubmoduleChange::Add { url, path, branch } => SubmoduleChange::Add {
+                url: url_for_display(url).display,
+                path: path.clone(),
+                branch: branch.clone(),
+            },
+            SubmoduleChange::SetUrl { path, url, sync } => SubmoduleChange::SetUrl {
+                path: path.clone(),
+                url: url_for_display(url).display,
+                sync: *sync,
+            },
+            other => other.clone(),
         }
     }
 
@@ -309,11 +378,13 @@ impl SubmoduleChange {
 
     fn target_path(&self) -> Option<&str> {
         match self {
-            SubmoduleChange::Add { path, .. } => Some(path.as_str()),
+            SubmoduleChange::Add { path, .. }
+            | SubmoduleChange::Deinit { path, .. }
+            | SubmoduleChange::SetBranch { path, .. }
+            | SubmoduleChange::SetUrl { path, .. } => Some(path.as_str()),
             SubmoduleChange::Update { path, .. } | SubmoduleChange::Sync { path, .. } => {
                 path.as_deref()
             }
-            SubmoduleChange::Deinit { path, .. } => Some(path.as_str()),
         }
     }
 }
@@ -388,6 +459,15 @@ fn validate_add(
     Ok(())
 }
 
+/// Validates a submodule tracked branch name. Git accepts `"."` to track the
+/// superproject's current branch; every other value must be a valid Git ref.
+fn validate_tracked_branch(branch: &str) -> Result<(), CommandError> {
+    if branch == "." {
+        return Ok(());
+    }
+    validate_ref_name(branch)
+}
+
 /// Applies a submodule change, judging the rendered argv under the repo lock.
 pub fn apply_with<J, V>(
     repo_path: &str,
@@ -401,37 +481,80 @@ where
     if let Some(path) = change.target_path() {
         validate_submodule_path(path)?;
     }
-    if let SubmoduleChange::Add { url, path, branch } = change {
-        validate_add(&repo, url, path, branch.as_deref())?;
+    match change {
+        SubmoduleChange::Add { url, path, branch } => {
+            validate_add(&repo, url, path, branch.as_deref())?;
+        }
+        SubmoduleChange::SetBranch {
+            branch: Some(branch),
+            ..
+        } => {
+            validate_tracked_branch(branch)?;
+        }
+        SubmoduleChange::SetUrl { url, .. } => {
+            validate_clone_url(url)?;
+        }
+        _ => {}
     }
     let lock = repo_mutation_lock(&repo);
     let _guard = lock.lock()?;
 
     // A named path must actually be a submodule. Without this, a typo becomes
     // git's "pathspec did not match" — which reads as a missing file rather
-    // than a missing submodule. One to add must not be there yet.
+    // than a missing submodule. One to add must not be there yet, and an
+    // orphaned entry missing from `.gitmodules` cannot have its branch or URL
+    // edited in `.gitmodules`.
     if let Some(path) = change.target_path() {
         let known = list_in(&repo)?;
-        let exists = known.submodules.iter().any(|s| s.path == path);
-        if matches!(change, SubmoduleChange::Add { .. }) {
-            if exists {
+        let entry = known.submodules.iter().find(|s| s.path == path);
+        match (change, entry) {
+            (SubmoduleChange::Add { .. }, Some(_)) => {
                 return Err(format!("There is already a submodule at '{path}'").into());
             }
-        } else if !exists {
-            return Err(format!("No submodule at '{path}'").into());
+            (SubmoduleChange::Add { .. }, None) => {}
+            (_, None) => {
+                return Err(format!("No submodule at '{path}'").into());
+            }
+            (SubmoduleChange::SetBranch { .. } | SubmoduleChange::SetUrl { .. }, Some(found))
+                if found.orphaned =>
+            {
+                return Err(format!(
+                    "Submodule '{path}' is missing from .gitmodules and cannot be updated"
+                )
+                .into());
+            }
+            _ => {}
         }
     }
 
     if change.is_network() {
         crate::engine::git_cli::require_git_for_clone(true)?;
     }
+    let judged = change.redacted();
+    let judged_argv = judged.argv();
+    let verdict = judge(&judged_argv.line())?;
     let argv = change.argv();
-    let verdict = judge(&argv.line())?;
-    let output = if change.is_network() {
-        crate::engine::git_cli::git_text_network(repo.as_path(), &argv.args())?
+    let mut output = if change.is_network() {
+        crate::engine::git_cli::git_text_network(repo.as_path(), &argv.args())
+            .map_err(|e| e.wrap(|msg| crate::ledger::redact::text(msg).to_string()))?
     } else {
-        git_text(repo.as_path(), &argv.args())?
+        git_text(repo.as_path(), &argv.args())
+            .map_err(|e| e.wrap(|msg| crate::ledger::redact::text(msg).to_string()))?
     };
+    if let SubmoduleChange::SetUrl {
+        path, sync: true, ..
+    } = change
+    {
+        let sync_argv = HostCommand::git(["submodule", "sync", "--recursive", "--"]).path(path);
+        let sync_output = git_text(repo.as_path(), &sync_argv.args())
+            .map_err(|e| e.wrap(|msg| crate::ledger::redact::text(msg).to_string()))?;
+        if !sync_output.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&sync_output);
+        }
+    }
     Ok((verdict, output))
 }
 
@@ -498,8 +621,9 @@ mod tests {
         let raw = "submodule.vendor/my.lib.path\nvendor/my.lib\0submodule.vendor/my.lib.url\nhttps://example.test/l.git\0";
         let parsed = parse_gitmodules(raw);
         let entry = parsed.get("vendor/my.lib").expect("name kept whole");
-        assert_eq!(entry.0.as_deref(), Some("vendor/my.lib"));
-        assert_eq!(entry.1.as_deref(), Some("https://example.test/l.git"));
+        assert_eq!(entry.path.as_deref(), Some("vendor/my.lib"));
+        assert_eq!(entry.url.as_deref(), Some("https://example.test/l.git"));
+        assert_eq!(entry.branch, None);
     }
 
     #[test]
@@ -769,6 +893,290 @@ mod tests {
             force: false
         }
         .is_network());
+        assert!(!SubmoduleChange::SetBranch {
+            path: "x".into(),
+            branch: Some("main".into()),
+        }
+        .is_network());
+        assert!(!SubmoduleChange::SetUrl {
+            path: "x".into(),
+            url: LIB_URL.into(),
+            sync: true,
+        }
+        .is_network());
+    }
+
+    #[test]
+    fn set_branch_and_set_url_argv_are_vouched_and_terminate_options() {
+        let named = SubmoduleChange::SetBranch {
+            path: "vendor/lib".into(),
+            branch: Some("release/v2".into()),
+        }
+        .argv();
+        assert_eq!(
+            named,
+            vec![
+                "git",
+                "submodule",
+                "set-branch",
+                "--branch",
+                "release/v2",
+                "--",
+                "vendor/lib"
+            ]
+        );
+        assert!(named.vouched());
+
+        let superproject = SubmoduleChange::SetBranch {
+            path: "vendor/lib".into(),
+            branch: Some(".".into()),
+        }
+        .argv();
+        assert_eq!(
+            superproject,
+            vec![
+                "git",
+                "submodule",
+                "set-branch",
+                "--branch",
+                ".",
+                "--",
+                "vendor/lib"
+            ]
+        );
+        assert!(superproject.vouched());
+
+        let default_branch = SubmoduleChange::SetBranch {
+            path: "vendor/lib".into(),
+            branch: None,
+        }
+        .argv();
+        assert_eq!(
+            default_branch,
+            vec![
+                "git",
+                "submodule",
+                "set-branch",
+                "--default",
+                "--",
+                "vendor/lib"
+            ]
+        );
+        assert!(default_branch.vouched());
+
+        let set_url = SubmoduleChange::SetUrl {
+            path: "vendor/lib".into(),
+            url: LIB_URL.into(),
+            sync: false,
+        }
+        .argv();
+        assert_eq!(
+            set_url,
+            vec!["git", "submodule", "set-url", "--", "vendor/lib", LIB_URL]
+        );
+        assert!(set_url.vouched());
+    }
+
+    #[test]
+    fn parse_gitmodules_reads_branch_and_assemble_redacts_url_credentials() {
+        let with_cred = concat!("https://alice:", "s3cr3t", "@example.test/lib.git");
+        let gitmodules = format!(
+            "submodule.lib.path\nvendor/lib\0submodule.lib.url\n{with_cred}\0submodule.lib.branch\nmain\0"
+        );
+        let status = " abc123 vendor/lib (heads/main)\n";
+        let out = assemble(status, &gitmodules).submodules;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].branch.as_deref(), Some("main"));
+        let display_url = out[0].url.as_deref().unwrap();
+        assert!(
+            !display_url.contains("s3cr3t"),
+            "SubmoduleInfo.url must redact embedded credentials: {display_url}"
+        );
+        assert!(display_url.contains("example.test/lib.git"));
+    }
+
+    #[test]
+    fn set_branch_and_set_url_refuse_invalid_inputs_before_spawning_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main"]);
+
+        for bad_branch in ["", "--exec=sh", "a..b", "bad branch", "foo.lock"] {
+            let err = refusal(
+                repo,
+                &SubmoduleChange::SetBranch {
+                    path: "vendor/lib".into(),
+                    branch: Some(bad_branch.into()),
+                },
+            );
+            assert!(
+                err.message().contains("ref"),
+                "branch {bad_branch:?} should fail ref validation, got: {err:?}"
+            );
+        }
+
+        for bad_url in ["", "--upload-pack=sh", "ext::sh -c id", "ftp2::bad"] {
+            let err = refusal(
+                repo,
+                &SubmoduleChange::SetUrl {
+                    path: "vendor/lib".into(),
+                    url: bad_url.into(),
+                    sync: false,
+                },
+            );
+            assert!(
+                !err.message().is_empty(),
+                "url {bad_url:?} should be refused before gate"
+            );
+        }
+
+        let bad_path = refusal(
+            repo,
+            &SubmoduleChange::SetUrl {
+                path: "../escape".into(),
+                url: LIB_URL.into(),
+                sync: false,
+            },
+        );
+        assert!(bad_path.message().contains("escapes"), "{bad_path:?}");
+    }
+
+    #[test]
+    fn set_branch_and_set_url_update_gitmodules_redact_gate_and_reject_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let lib = repo.join("vendor/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for at in [repo, lib.as_path()] {
+            crate::test_support::git_in(at, &["init", "-q", "-b", "main"]);
+            crate::test_support::git_in(at, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        }
+        let add_change = add(LIB_URL, "vendor/lib", Some("main"));
+        crate::test_support::git_in(repo, &add_change.argv().args());
+        let repo_str = repo.to_str().unwrap();
+
+        // 1. list() returns the configured branch.
+        let initial = list(repo_str).unwrap().submodules;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].branch.as_deref(), Some("main"));
+
+        // 2. SetBranch to a named branch updates .gitmodules.
+        apply_with(
+            repo_str,
+            &SubmoduleChange::SetBranch {
+                path: "vendor/lib".into(),
+                branch: Some("release/v1".into()),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            list(repo_str).unwrap().submodules[0].branch.as_deref(),
+            Some("release/v1")
+        );
+
+        // 3. SetBranch to "." tracks the superproject branch.
+        apply_with(
+            repo_str,
+            &SubmoduleChange::SetBranch {
+                path: "vendor/lib".into(),
+                branch: Some(".".into()),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            list(repo_str).unwrap().submodules[0].branch.as_deref(),
+            Some(".")
+        );
+
+        // 4. SetBranch to None resets to default (removes branch key).
+        apply_with(
+            repo_str,
+            &SubmoduleChange::SetBranch {
+                path: "vendor/lib".into(),
+                branch: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(list(repo_str).unwrap().submodules[0].branch, None);
+
+        // 5. SetUrl without sync updates .gitmodules.
+        let new_url = "https://example.test/moved-lib.git";
+        apply_with(
+            repo_str,
+            &SubmoduleChange::SetUrl {
+                path: "vendor/lib".into(),
+                url: new_url.into(),
+                sync: false,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            list(repo_str).unwrap().submodules[0].url.as_deref(),
+            Some(new_url)
+        );
+
+        // 6. SetUrl with sync=true updates .gitmodules and syncs .git/config,
+        //    and redacts embedded credentials before the gate judge.
+        let cred_url = concat!(
+            "https://alice:",
+            "tok_secret_123",
+            "@example.test/synced.git"
+        );
+        let mut judged_line = String::new();
+        apply_with(
+            repo_str,
+            &SubmoduleChange::SetUrl {
+                path: "vendor/lib".into(),
+                url: cred_url.into(),
+                sync: true,
+            },
+            |argv| {
+                judged_line = argv.join(" ");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !judged_line.contains("tok_secret_123"),
+            "gate judge must not receive embedded credentials: {judged_line}"
+        );
+        let listed_after_sync = list(repo_str).unwrap().submodules;
+        let shown_url = listed_after_sync[0].url.as_deref().unwrap();
+        assert!(!shown_url.contains("tok_secret_123"));
+        assert!(shown_url.contains("example.test/synced.git"));
+        let synced_config =
+            git_text(repo, &["config", "--get", "submodule.vendor/lib.url"]).unwrap();
+        assert!(synced_config.trim().contains("example.test/synced.git"));
+
+        // 7. Orphaned submodule (missing from .gitmodules) is rejected cleanly.
+        std::fs::remove_file(repo.join(".gitmodules")).unwrap();
+        let orphan_branch_err = refusal(
+            repo,
+            &SubmoduleChange::SetBranch {
+                path: "vendor/lib".into(),
+                branch: Some("main".into()),
+            },
+        );
+        assert!(
+            orphan_branch_err.message().contains(".gitmodules"),
+            "{orphan_branch_err:?}"
+        );
+        let orphan_url_err = refusal(
+            repo,
+            &SubmoduleChange::SetUrl {
+                path: "vendor/lib".into(),
+                url: new_url.into(),
+                sync: false,
+            },
+        );
+        assert!(
+            orphan_url_err.message().contains(".gitmodules"),
+            "{orphan_url_err:?}"
+        );
     }
 
     /// A repository with no submodules lists none; a `.gitmodules` git cannot

@@ -23,6 +23,7 @@ function sub(path: string, extra: Partial<SubmoduleInfo> = {}): SubmoduleInfo {
     name: path,
     path,
     url: `https://example.test/${path}.git`,
+    branch: null,
     oid: "abc123",
     described: "heads/main",
     state: "UpToDate",
