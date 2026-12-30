@@ -996,8 +996,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   next turn there ends.
 - **A killed agent keeps no terminal open.** Closing was refused with `agent_at_work` after
   an agent was killed in a shell you opened. The terminal now closes once its command is
-  over or the agent is seen to be gone, unless it works on in the background. An
-  interrupted Claude Code turn no longer holds back a send with `if_idle`.
+  over or the agent is seen to be gone, unless it works on in the background. A
+  Claude Code turn that you interrupted with Ctrl-C no longer holds back a send with
+  `if_idle`. After Escape the send waits until you send or clear the line, because the
+  agent may have put your prompt back there.
 - **An agent that waits in the background keeps its status**, also after many other agents
   ran in the same terminal.
 - **A result that arrives after its handoff ran out is shown**, also when the handoff's
