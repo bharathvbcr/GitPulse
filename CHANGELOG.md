@@ -31,6 +31,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   finding is a button that opens the diff there. It is plain text while the files
   shown are of another commit than the pull request, or when the line is not one of
   the commit reviewed.
+- **Settle simple conflicts by rule** in the Worktrees panel, for merging or restacking
+  one branch. It is off until you turn it on and confirm, no agent tool or repository
+  can turn it on, and an organization's policy can forbid it. It covers imports, manifest keys and
+  lockfile packages that both sides added, and edits to separate functions. If any file is
+  left over, nothing is merged. Every file it settles is named in the result.
+- **`waylode_resolve_conflicts`**, and `waylode conflict` on the command line, preview what
+  the rules make of the conflicts in a checkout and apply it to the revisions you saw. A
+  file you have edited since the merge is left alone. Where Manvi is installed both only
+  preview: it refuses the write, and you settle the file in the app.
+- **`waylode proposals`** lists, reads, lands and drops parked conflict proposals.
+  `waylode_land_proposals` and `waylode-worktree proposals` now take your own text or a
+  choice per conflict as well, and record the sessions that wrote and resolved it. Where
+  Manvi is installed it refuses to land or drop from a command line, as it does other
+  Git plumbing there; use the app or the MCP tool.
+- **`wl pr plan --auto-resolve`** and `auto_resolve` in `waylode_pr_plan_dry_run` say which
+  conflicting pull requests the rules would settle. The plan and its hash stay the same.
 - **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
   waiting messages for another clone and `wl a2a import` reads one, through `ssh`, a
   file or any other channel you have. Waylode opens no connection for it. After a
@@ -672,6 +688,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Landing a batch or the winner of a race names the files it settled by rule**, in the
+  app, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used to settle
+  them without saying so.
 - **A push goes where you chose, and says where.** The first push of a branch follows
   `branch.<name>.pushRemote` and `remote.pushDefault`, as git does; Waylode ignored both
   before, so with either set it can now go to another remote. A branch that is not checked

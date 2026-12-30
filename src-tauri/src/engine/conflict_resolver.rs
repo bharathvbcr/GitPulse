@@ -136,6 +136,18 @@ pub enum ResolutionTier {
     Tier2DevMapSymbolDisjoint,
 }
 
+impl ResolutionTier {
+    /// What the rule goes by, for a person.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Tier1Imports => "added imports",
+            Self::Tier1ManifestJson | Self::Tier1ManifestToml => "separate manifest keys",
+            Self::Tier1Lockfile => "added lockfile packages",
+            Self::Tier2DevMapSymbolDisjoint => "separate functions",
+        }
+    }
+}
+
 /// Result of attempting deterministic conflict resolution on a single file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeterministicResolution {
@@ -192,7 +204,8 @@ pub fn resolve_conflict_file_with_reason(
     )
 }
 
-fn resolve_with_budget(
+/// [`resolve_conflict_file_within`], with the reason when it is left unresolved.
+pub(crate) fn resolve_with_budget(
     repo: &Path,
     key: &ConflictFileKey,
     base_bytes: Option<&[u8]>,

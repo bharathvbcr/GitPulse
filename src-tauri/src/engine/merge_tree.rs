@@ -14,6 +14,7 @@
 //! The in-checkout merge stays in `worktree` and is used only when this git
 //! has no `merge-tree` write. This module does not build that merge.
 
+use crate::engine::conflict_service::AutoResolve;
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
     git_captured, git_supports, git_text, git_text_with_alternate_objects, resolve_git_common_dir,
@@ -58,6 +59,8 @@ pub(crate) struct IntegrateConfig {
     /// the checkout. The Worktrees panel leaves it false and takes the fallback.
     pub require_write_tree: bool,
     pub write_tree: WriteTreeMode,
+    /// Settle conflicts by rule: the person's own setting, off by default.
+    pub auto_resolve: bool,
 }
 
 impl Default for IntegrateConfig {
@@ -65,6 +68,7 @@ impl Default for IntegrateConfig {
         Self {
             require_write_tree: false,
             write_tree: WriteTreeMode::Detect,
+            auto_resolve: false,
         }
     }
 }
@@ -209,10 +213,11 @@ pub(crate) fn integrate(
     checkout: &CheckoutTouch,
     verify: Option<&mut CandidateVerifier<'_>>,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
     let candidate = prepare(
-        repo, branch, target, target_sha, branch_sha, squash, scan, gate,
+        repo, branch, target, target_sha, branch_sha, squash, scan, auto, gate,
     )?;
     let mut verified = false;
     if let Some(verify) = verify {
@@ -238,16 +243,18 @@ pub(crate) fn prepare(
     branch_sha: &str,
     squash: bool,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     prepare_with_message(
-        repo, branch, target, target_sha, branch_sha, squash, None, scan, gate,
+        repo, branch, target, target_sha, branch_sha, squash, None, scan, auto, gate,
     )
 }
 
 /// Like [`prepare`], using `commit_message` when supplied and non-blank.
 /// `scan` is filled as soon as the secret scan has answered, and so is there
-/// whatever this returns afterwards.
+/// whatever this returns afterwards. `auto` says whether a conflict may be settled
+/// by rule, and names the files that were.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_with_message(
     repo: &Path,
@@ -258,9 +265,12 @@ pub(crate) fn prepare_with_message(
     squash: bool,
     commit_message: Option<&str>,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
+    // What an earlier attempt settled, before the target moved, is not in this one.
+    auto.files.clear();
     *scan = Some(
         crate::leak_scan::range::guard_land(repo, branch_sha, target_sha, squash)
             .map_err(refused)?,
@@ -280,12 +290,21 @@ pub(crate) fn prepare_with_message(
             paths,
             paths_total,
         } => {
-            return Err(IntegrateFailure::Conflict {
-                message: conflict_message(branch, target, &paths, paths_total),
-                paths,
-                total: paths_total,
-                candidate: tree,
-            });
+            let mut message = conflict_message(branch, target, &paths, paths_total);
+            match auto.settle(repo, target_sha, branch_sha) {
+                Some(Ok(settled)) => settled,
+                refused => {
+                    if let Some(Err(why)) = refused {
+                        message.push_str(&format!(" Nothing was settled by rule: {why}."));
+                    }
+                    return Err(IntegrateFailure::Conflict {
+                        message,
+                        paths,
+                        total: paths_total,
+                        candidate: tree,
+                    });
+                }
+            }
         }
     };
 

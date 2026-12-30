@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { AutoResolvedFile } from "../branches/types";
 import type { ForgeRepoRef } from "../forge/client";
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 
@@ -778,6 +779,8 @@ export interface PrPlanAction {
   patch_id: string;
   has_conflicts: boolean;
   conflict_files: string[];
+  /** The conflicted files, when rules would settle all of them; it is skipped all the same. */
+  auto_resolvable?: AutoResolvedFile[];
   is_locked_in: boolean;
   delete_branch: boolean;
   reason: string;

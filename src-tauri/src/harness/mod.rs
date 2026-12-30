@@ -54,6 +54,7 @@ pub use policy::{
     check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
     PolicyVerdict,
 };
+pub(crate) use policy::{strictest_verdict, VerdictFold};
 pub use protocol::{
     HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer, SettleResult,
 };

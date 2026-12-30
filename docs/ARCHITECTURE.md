@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["657 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["658 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (657 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (658 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -212,7 +212,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        657 Registered Handlers
+        658 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -366,7 +366,7 @@ for contracts, regression evidence and platform verification limits.
 - **`grants/`**: Policy grant model, scoped overrides, and override lifecycle for elevated paths.
 - **`ingest/`**: Attribution sources beyond live commands (reflog and transcript replay) that feed durable provenance and audit history. Transcripts are read through a `TranscriptSource` per agent: Claude Code (`~/.claude/projects`, `GITPULSE_TRANSCRIPT_ROOT`, rows with `actor_id` `claude-code`) and Codex (`$CODEX_HOME/sessions`, default `~/.codex/sessions`, `GITPULSE_CODEX_TRANSCRIPT_ROOT` overriding, `actor_id` `codex`; structured tool calls, plus the straight-line literal calls of code-mode `exec` programs read with tree-sitter-javascript under size, time and node bounds; every other code-mode call is counted in `skipped_lines`). Each source is walked under its own depth and file caps; `walk_complete` is true only when every walked source was whole, and a transcript's saved offset is forgotten only after such a walk. A Codex line this build cannot read is counted in `skipped_lines`, never guessed at. Other agents' transcripts are not read.
 - **`ledger/`**: WAL-backed action store with redaction, cursors, and bounded replay for history projection.
-- **`mcp/`**: MCP 2.0 + Agent Plugins 1.0 server surface, including tool caching and capability discovery. Exposes 112 tools (99 `waylode_*` + 13 `devmap_*`, or 99 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts, and 17 `waylode://` resources (15 facets, a manifest and a health document). Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state; writes are restricted to the repository-trust-gated task-board tools and `waylode_worktree_*` lifecycle/coordination tools (legacy `gitpulse_*` aliases also resolve; `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them), with Git mutations gated through `harness::guard_command` (`src-tauri/src/mcp/mod.rs`).
+- **`mcp/`**: MCP 2.0 + Agent Plugins 1.0 server surface, including tool caching and capability discovery. Exposes 113 tools (100 `waylode_*` + 13 `devmap_*`, or 99 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts, and 17 `waylode://` resources (15 facets, a manifest and a health document). Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state; writes are restricted to the repository-trust-gated task-board tools and `waylode_worktree_*` lifecycle/coordination tools (legacy `gitpulse_*` aliases also resolve; `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them), with Git mutations gated through `harness::guard_command` (`src-tauri/src/mcp/mod.rs`).
 - **`sysload/`**: The host-load sensor. A sampler in the app process only reads memory pressure, swap, compressor counters, load, open files, disk, thermal state and power every 2 s, scans the process table for agent sessions (by executable, launched vs observed through `WAYLODE_RUN_ID` / `WAYLODE_SESSION_ID` with `GITPULSE_*` fallbacks), launched-tree footprints and disk-write rates, memguard and foreign orphans, and publishes `host-load.v1`: a fixed-size sequence-locked record in the per-user config directory that any Waylode process reads without asking the app. It measures and publishes only; admission, shedding and leases consume it. See [Load governor](LOAD_GOVERNOR.md).
 - **`logging.rs`**: Diagnostics for the backend. A 1,000-entry in-memory ring behind the `log` facade, a panic hook that records the payload, the location and a bounded backtrace, and a durable append-only mirror under the platform log directory (`~/Library/Logs/Waylode` on macOS, `%LOCALAPPDATA%\\Waylode\\logs` on Windows, `$XDG_STATE_HOME/waylode` otherwise; `WAYLODE_LOG_DIR` and legacy `GITPULSE_LOG_DIR` override all three). See [Diagnostics](#5-diagnostics) below.
 - **`isolation/`**: Runtime isolation policy and backends (`Native`, `Contained`, `Container`) across provider sandboxes, OS sandboxes (`sandbox-exec` / `bwrap` / `landlock`), ephemeral OCI containers / Apple microVMs, egress proxy/bridge, Git boundary/guard, and signing broker.
@@ -517,8 +517,8 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 
 | Contract Tool | Command | Description |
 | --- | --- | --- |
-| **IPC Checker** | `bun run check:ipc` | Verifies all 657 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 4803 data fields, over 694 structs, in 250 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **IPC Checker** | `bun run check:ipc` | Verifies all 658 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 4809 data fields, over 695 structs, in 251 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 

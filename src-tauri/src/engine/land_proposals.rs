@@ -28,8 +28,9 @@
 //!   verified.
 
 use crate::diff::conflict_session::refuse_conflict_markers;
+use crate::engine::conflict_resolver::ResolutionTier;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
+    git_captured, git_captured_quarantined, git_captured_with_stdin, git_text,
     resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
@@ -37,14 +38,13 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
 use crate::engine::object_quarantine::{parse_merge_tree_message_count, ObjectQuarantine};
-use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,7 +67,6 @@ pub const MECHANICAL_RESOLVER_ID: &str = "mechanical-pre-resolver";
 
 const BRANCH_HASH_HEX_LEN: usize = 16;
 const MAX_TRAILER_BYTES: usize = 1024;
-const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 // ── Ref Naming & Validation ──────────────────────────────────────────────────
 
@@ -262,6 +261,9 @@ pub(crate) struct QuarantinedMergeInspection {
     /// split between two new ones, and when a file is in the way of one that is
     /// to follow a renamed folder.
     pub conflict_without_file: bool,
+    /// The first kind of conflict git names that is not two edits of one text
+    /// file, such as `CONFLICT (modify/delete)` or one about a rename.
+    pub other_kind: Option<String>,
 }
 
 /// Origin of a conflict resolution verdict.
@@ -294,6 +296,8 @@ pub struct FileResolutionVerdict {
     /// Optional resolved blob mode and bytes cached for reuse.
     pub resolved_mode: Option<String>,
     pub resolved_bytes: Option<Vec<u8>>,
+    /// The rule that settled it, as far as the Land Queue has asked one.
+    pub(crate) tier: Option<ResolutionTier>,
 }
 
 impl FileResolutionVerdict {
@@ -309,6 +313,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -324,6 +329,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -340,6 +346,7 @@ impl FileResolutionVerdict {
             hold_reason: Some(reason.into()),
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 
@@ -351,6 +358,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 
@@ -858,27 +866,8 @@ fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError
         .map_err(|e| format!("Failed to construct alternates path: {e}").into())
 }
 
-fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, bool), String> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok((buf, false)),
-            Ok(n) => {
-                if buf.len().saturating_add(n) > cap {
-                    let take = cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    return Ok((buf, true));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
-fn run_quarantined_with_stdin(
+/// Runs git with its object writes in `quarantine`, and stops it at `timeout`.
+pub(crate) fn run_quarantined_with_stdin(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
@@ -886,62 +875,26 @@ fn run_quarantined_with_stdin(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, CommandError> {
-    let mut child =
-        git_spawn_quarantined_streaming(repo, args, quarantine.path(), alternates, timeout)?;
-    let Some(mut stdin) = child.take_stdin() else {
-        return Err("Quarantined git command missing stdin pipe".into());
-    };
-    let Some(stdout) = child.take_stdout() else {
-        return Err("Quarantined git command missing stdout pipe".into());
-    };
-    let stderr = child.take_stderr();
-
-    let (write_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || -> Result<(), String> {
-            let res = stdin.write_all(stdin_bytes).and_then(|()| stdin.flush());
-            drop(stdin);
-            res.map_err(|e| e.to_string())
-        });
-        let err_reader = scope.spawn(move || -> Vec<u8> {
-            match stderr {
-                Some(pipe) => read_bounded_stream(pipe, MAX_STDERR_BYTES)
-                    .map(|(b, _)| b)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        });
-        let out_res = read_bounded_stream(stdout, MAX_OUTPUT_BYTES);
-        let write_res = writer
-            .join()
-            .unwrap_or_else(|_| Err("stdin writer panicked".to_string()));
-        let err_bytes = err_reader.join().unwrap_or_default();
-        (write_res, out_res, err_bytes)
-    });
-
-    let status = child
-        .wait_and_reap()
-        .map_err(|e| format!("Failed waiting for quarantined git command: {e}"))?;
-    let (out_bytes, truncated) =
-        stdout_res.map_err(|e| format!("Failed reading quarantined git stdout: {e}"))?;
-    if truncated {
-        return Err("Quarantined git output exceeded cap".into());
-    }
-    if !status.success() {
-        let err_text = String::from_utf8_lossy(&stderr_res).trim().to_string();
-        let write_note = write_res.err().unwrap_or_default();
+    let run = git_captured_quarantined(
+        repo,
+        args,
+        quarantine.path(),
+        alternates,
+        None,
+        Some(stdin_bytes),
+        timeout,
+    )?
+    .require_complete("Quarantined git")?;
+    if !run.success {
         return Err(format!(
-            "Quarantined git {:?} failed (exit {:?}): {} {}",
+            "Quarantined git {:?} failed (exit {}): {}",
             args.first().copied().unwrap_or("git"),
-            status.code(),
-            err_text,
-            write_note
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
         )
-        .trim()
-        .to_string()
         .into());
     }
-    write_res.map_err(|e| format!("Failed writing stdin to quarantined git command: {e}"))?;
-    Ok(out_bytes)
+    Ok(run.stdout)
 }
 
 // ── Path & Tree Building ─────────────────────────────────────────────────────
@@ -1219,7 +1172,7 @@ pub fn create_proposal(
     }
     commit_args.extend(["-F", "-"]);
 
-    // `git_spawn_quarantined_streaming` strips GIT_AUTHOR_DATE and
+    // `git_captured_quarantined` strips GIT_AUTHOR_DATE and
     // GIT_COMMITTER_DATE via `pin_git_environment`, so Git records server `now`.
     let commit_out = run_quarantined_with_stdin(
         repo,
@@ -1913,26 +1866,51 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
+    inspect_merge_conflicts_in_quarantine_with_base(
+        repo,
+        quarantine,
+        alternates,
+        ours_commit,
+        theirs_commit,
+        None,
+        usize::MAX,
+    )
+}
+
+/// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
+/// [`ObjectQuarantine`], optionally overriding the merge base via
+/// `--merge-base=<base_commit>` (used for 3-way cherry-pick / restack replay).
+///
+/// More than `max_files` conflicted files are an error, found before any of
+/// them is read.
+pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    ours_commit: &str,
+    theirs_commit: &str,
+    merge_base_override: Option<&str>,
+    max_files: usize,
+) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
     }
+    if let Some(base) = merge_base_override {
+        if !is_full_oid(base) {
+            return Err("Merge base override must be a full commit OID".into());
+        }
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    let merge_base_flag = merge_base_override.map(|b| format!("--merge-base={b}"));
+    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--messages", "-z"];
+    if let Some(ref flag) = merge_base_flag {
+        args.push(flag.as_str());
+    }
+    args.push(ours_commit);
+    args.push(theirs_commit);
 
-    let run = without_lazy_fetch(|| {
-        quarantine.run(
-            repo,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--messages",
-                "-z",
-                ours_commit,
-                theirs_commit,
-            ],
-            deadline,
-        )
-    })
-    .map_err(|e| CommandError::plain(e.to_string()))?;
+    let run = without_lazy_fetch(|| quarantine.run(repo, &args, deadline))
+        .map_err(|e| CommandError::plain(e.to_string()))?;
 
     if !matches!(run.status_code, 0 | 1) {
         return Err(format!(
@@ -1956,6 +1934,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             merged_tree_oid,
             conflicts: Vec::new(),
             conflict_without_file: false,
+            other_kind: None,
         });
     }
 
@@ -1992,8 +1971,15 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             });
     }
 
-    let conflict_without_file =
-        per_path.is_empty() || names_conflict_without_file(fields, &per_path)?;
+    if per_path.len() > max_files {
+        return Err(format!(
+            "{} files conflict, and at most {max_files} are looked at",
+            per_path.len()
+        )
+        .into());
+    }
+    let named = read_conflict_messages(fields, &per_path)?;
+    let conflict_without_file = per_path.is_empty() || named.without_file;
 
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
@@ -2034,18 +2020,29 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
         merged_tree_oid,
         conflicts,
         conflict_without_file,
+        other_kind: named.other_kind,
     })
 }
 
-/// Whether one of git's messages is about a conflict in none of the `unmerged`
-/// files. The messages of `merge-tree -z` are each a number of paths, the paths,
-/// a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
+/// How git names two edits of one text file that overlap.
+const CONTENT_CONFLICT: &[u8] = b"CONFLICT (contents)";
+
+#[derive(Debug, Default)]
+struct ConflictMessages {
+    /// One is about a conflict in none of the unmerged files.
+    without_file: bool,
+    /// See [`QuarantinedMergeInspection::other_kind`].
+    other_kind: Option<String>,
+}
+
+/// What git's messages say about the conflicts. The messages of `merge-tree -z`
+/// are each a number of paths, the paths, a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
 /// (`CONFLICT(directory rename unclear split)`) without a space after it.
-fn names_conflict_without_file<'a>(
+fn read_conflict_messages<'a>(
     mut fields: impl Iterator<Item = &'a [u8]>,
     unmerged: &BTreeMap<String, Vec<MergeStageEntry>>,
-) -> Result<bool, CommandError> {
-    let mut found = false;
+) -> Result<ConflictMessages, CommandError> {
+    let mut said = ConflictMessages::default();
     while let Some(count) = fields.next().filter(|count| !count.is_empty()) {
         let count = parse_merge_tree_message_count(count)
             .map_err(|e| CommandError::plain(e.to_string()))?;
@@ -2056,9 +2053,14 @@ fn names_conflict_without_file<'a>(
         let has_file = paths
             .iter()
             .any(|path| std::str::from_utf8(path).is_ok_and(|path| unmerged.contains_key(path)));
-        found |= kind.starts_with(b"CONFLICT") && !has_file;
+        if kind.starts_with(b"CONFLICT") {
+            said.without_file |= !has_file;
+            if kind != CONTENT_CONFLICT && said.other_kind.is_none() {
+                said.other_kind = Some(String::from_utf8_lossy(kind).into_owned());
+            }
+        }
     }
-    Ok(found)
+    Ok(said)
 }
 
 /// Reads a single blob by OID inside `quarantine` (reading through `alternates`),

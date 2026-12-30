@@ -696,6 +696,9 @@ pub struct WorktreeMergeBatchOutcome {
     /// lane conflicted or failed auto-resolve, if any.
     #[serde(default)]
     pub proposal_ref: Option<String>,
+    /// The lane's conflicted files that were settled by rule, which nobody has read.
+    #[serde(default)]
+    pub auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
     /// Number of speculative merge-train hits reused for this lane's batch.
     #[serde(default)]
     pub speculative_train_hits: usize,
@@ -817,6 +820,7 @@ fn failed_batch_outcome(
         plan_batch_index: None,
         plan_degraded_reason: None,
         proposal_ref: None,
+        auto_resolved: Vec::new(),
         speculative_train_hits: 0,
         train_invalidations: 0,
         bisection_steps: 0,
@@ -1171,6 +1175,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                         plan_batch_index: None,
                         plan_degraded_reason: None,
                         proposal_ref: None,
+                        auto_resolved: landed.auto_resolved,
                         speculative_train_hits: landed.telemetry.speculative_train_hits,
                         train_invalidations: landed.telemetry.train_invalidations,
                         bisection_steps: landed.telemetry.bisection_steps,
@@ -1215,6 +1220,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         &crate::engine::post_land_restack::Checks {
             gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         },
     );
 
@@ -3317,6 +3323,7 @@ mod tests {
             "undo-post-land-restack",
             "acknowledge-post-land-restack",
             "set-post-land-restack",
+            "set-auto-resolve-conflicts",
             // Undoing a whole operation takes every branch back, a restack included.
             "list-op-snapshots",
             "undo-op-snapshot",

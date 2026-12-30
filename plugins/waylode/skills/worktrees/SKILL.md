@@ -31,7 +31,8 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_provenance` | read | Verification freshness (`verified`, `confidence`, `verification.verdict`) and base relation |
 | `waylode_stack_info` | read | Inspect branch stack parent/child topology and ahead/behind counts |
 | `waylode_stack_restack` | proposal | What restacking a branch onto a new base would move and leave; changes nothing |
-| `waylode_land_proposals` | write | List, inspect, decide, or drop ODB conflict-resolution land proposals |
+| `waylode_land_proposals` | write | List, inspect, decide, drop or land ODB conflict-resolution land proposals |
+| `waylode_resolve_conflicts` | write | Preview, then apply, what fixed rules make of the conflicts in a checkout |
 | `waylode_campaign_audit` | read | Audit multi-lane campaign integrity, convergence, and stalled lanes |
 
 ## 1. Create, isolate, and switch worktrees
@@ -83,6 +84,7 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
   - `action: "read"` — inspect one proposal (`branch` / `ref_name`, optional `include_blobs: true`).
   - `action: "decide"` — record a verified resolution decision (`candidate_tree_oid`, `verified_tree_oid`, `origin: "human" | "model" | "cache"`, `held`, `policy_allows_auto_land`).
   - `action: "drop"` — discard a superseded or rejected proposal.
+- **Conflicts in a checkout (`waylode_resolve_conflicts`):** call it without `apply` first and read each file's `tier` or `reason`, then with `apply: true` and the returned `revision`s as `expected_revisions`. Read every file it settled before you commit. What it leaves is yours to resolve. Where Manvi is installed it refuses `apply: true`; the preview still says what the rules make of each file, and the person can settle it in the app. `waylode_worktree_merge` follows the person's own setting for this, off by default; when its result has `auto_resolved` files, read those too.
 - **Campaign audit (`waylode_campaign_audit`):** read-only health check across all active lanes, claims, and convergence signals before landing or wrapping up.
 
 ## 6. Safe pruning (`waylode_worktree_prune`)

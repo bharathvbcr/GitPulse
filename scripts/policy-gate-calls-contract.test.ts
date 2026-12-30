@@ -58,6 +58,9 @@ const LIST: Record<string, Row[]> = {
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
+  "cli/proposals.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Landing or dropping a parked proposal. An agent can run `wl` too, so it is judged as anybody's, and a refusal names the app and the MCP tool."],
+  ],
   "cli/provenance.rs": [
     ["set_config_gated", "HostRoute::PersonsOwn", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's, and a refusal says how a person sets it."],
   ],
@@ -164,6 +167,9 @@ const LIST: Record<string, Row[]> = {
     ["merge_worktree_pipeline", "HostRoute::Unmarked", 1, "unrouted", "For the command line tool's merge, which has no route by decision."],
     ["merge_worktree_pipeline_verified", "guard_command", 2, "own", "git merge, and git branch -d or -D."],
     ["add_sparse_worktree_zero_copy_optional_branch", "plain_args", 2, "own", "git checkout -q HEAD, and git branch -D when the worktree could not be set up."],
+  ],
+  "engine/conflict_service.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Writing settled conflicts to a checkout and its index, for `wl conflict` and waylode_resolve_conflicts. Neither is on the owner's list of marked tools, and a refusal names the app."],
   ],
   "engine/worktree_tool.rs": [
     ["route_for", "HostRoute::PersonsOwn", 4, "unrouted", "A place or a base a caller chose, or the worktree tools off: judged as anyone's is, and a refusal says why."],

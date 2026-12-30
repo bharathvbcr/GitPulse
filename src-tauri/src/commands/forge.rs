@@ -536,6 +536,7 @@ pub async fn cmd_github_pr_plan_dry_run(
             delete_branch: delete_branch.unwrap_or(false),
             locked_branches: locked_branches.unwrap_or_default(),
             dependency_policy: app_dependency_policy(dependency_policy.unwrap_or_default()),
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         };
         crate::github::orchestrate::plan_dry_run(&req)
     })

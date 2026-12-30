@@ -196,6 +196,8 @@ export interface ToolConfigView {
       speculative_train_depth: number;
       speculative_lookahead: boolean;
       post_land_restack?: PostLandRestackMode;
+      /** Merges and restacks settle conflicts by rule; absent is off. */
+      auto_resolve_conflicts?: boolean;
     };
   };
   path: string;

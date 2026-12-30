@@ -506,6 +506,33 @@ pub fn snapshot_with_bases(repo_path: &str, file: &str) -> Result<ConflictSnapsh
     Ok(snapshot)
 }
 
+/// Why a rule may not replace the working file of `snap`: it no longer holds the
+/// conflict as Git wrote it, so somebody's own work on it would be lost.
+pub(crate) fn edited_since_the_merge(
+    repo_path: &str,
+    snap: &ConflictSnapshot,
+) -> Result<Option<String>, CommandError> {
+    let Some(doc) = &snap.document else {
+        return Ok(Some(snap.reason.clone().unwrap_or_else(|| {
+            "The working file cannot be read as a text conflict".into()
+        })));
+    };
+    if doc.total_conflicts == 0 {
+        return Ok(Some(
+            "The working file has no conflict markers left, so it was resolved by hand and is not staged yet"
+                .into(),
+        ));
+    }
+    let merged = merge_with_ancestor(&validate_repo(repo_path)?, &snap.file_path, &snap.stages)?;
+    Ok(match merged {
+        Some(merged) if ConflictResolver::same_sides(doc, &merged) => None,
+        Some(_) => Some(
+            "The working file was edited after the merge, and a rule would overwrite that".into(),
+        ),
+        None => Some("The working file could not be compared with what Git wrote".into()),
+    })
+}
+
 /// The marker width [`merge_with_ancestor`] asks for: the widest the parser
 /// reads, so that the file's own text is not taken for a marker.
 const ANCESTOR_MARKER_SIZE: usize = 256;

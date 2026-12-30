@@ -10966,6 +10966,7 @@ mod tests {
         );
         assert_refused(dir.path(), "restack", {
             let checks = crate::engine::post_land_restack::Checks {
+                auto_resolve: false,
                 gate: &|_| Ok(()),
                 worktree_free: &|_| Ok(()),
             };
