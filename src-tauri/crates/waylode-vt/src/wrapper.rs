@@ -23,12 +23,17 @@ use crate::core::Switches;
 use crate::grapheme::{classify_join, JoinAction, MODE_GRAPHEME_CLUSTERING};
 
 /// Wrapper-owned engine state kept alongside `Term`:
-/// - `region_end`: where the scrolling region ends (mirrors DECSTBM, reset and resize);
+/// - `region_start` / `region_end`: scrolling region bounds (mirrors DECSTBM, reset and resize);
+/// - `total_scrolled_lines`: monotonic count of rows pushed into primary scrollback;
+/// - `history_reset_epoch`: incremented whenever scrollback is cleared or reflowed (`ED 3`, `RIS`, resize);
 /// - `mode_2027`: live DEC Private Mode 2027 (grapheme clustering) toggle;
 /// - `last_cell`: coordinates of the most recently written base cell for cluster continuation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shadow {
+    region_start: usize,
     region_end: usize,
+    total_scrolled_lines: u64,
+    history_reset_epoch: u64,
     mode_2027: bool,
     last_cell: Option<(Line, Column)>,
 }
@@ -41,7 +46,10 @@ impl Shadow {
 
     pub(crate) fn with_mode_2027(screen_lines: usize, mode_2027: bool) -> Self {
         Self {
+            region_start: 0,
             region_end: screen_lines,
+            total_scrolled_lines: 0,
+            history_reset_epoch: 0,
             mode_2027,
             last_cell: None,
         }
@@ -51,21 +59,41 @@ impl Shadow {
         self.mode_2027
     }
 
-    /// Region back to the whole screen (reset, or a resize that changed the size).
+    pub(crate) fn total_scrolled_lines(&self) -> u64 {
+        self.total_scrolled_lines
+    }
+
+    pub(crate) fn history_reset_epoch(&self) -> u64 {
+        self.history_reset_epoch
+    }
+
+    pub(crate) fn record_scroll(&mut self, lines: usize) {
+        self.total_scrolled_lines = self.total_scrolled_lines.saturating_add(lines as u64);
+    }
+
+    pub(crate) fn bump_history_reset_epoch(&mut self) {
+        self.history_reset_epoch = self.history_reset_epoch.saturating_add(1);
+    }
+
+    /// Region back to the whole screen (reset, DECCOLM, or a resize that changed the size).
     pub(crate) fn reset(&mut self, screen_lines: usize) {
+        self.region_start = 0;
         self.region_end = screen_lines;
         self.last_cell = None;
     }
 
     fn reset_all(&mut self, screen_lines: usize, default_mode_2027: bool) {
+        self.region_start = 0;
         self.region_end = screen_lines;
         self.mode_2027 = default_mode_2027;
         self.last_cell = None;
+        self.bump_history_reset_epoch();
     }
 
     fn set_region(&mut self, top: usize, bottom: Option<usize>, screen_lines: usize) {
         let bottom = bottom.unwrap_or(screen_lines);
         if top < bottom {
+            self.region_start = top.saturating_sub(1).min(screen_lines);
             self.region_end = bottom.min(screen_lines);
         }
         self.last_cell = None;
@@ -269,6 +297,27 @@ impl<L: EventListener> Guard<'_, L> {
         }
     }
 
+    fn record_primary_scroll(&mut self, lines: usize) {
+        if lines > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.shadow.record_scroll(lines);
+        }
+    }
+
+    /// Number of rows `Grid::clear_viewport` will push into primary scrollback
+    /// when `ED 2` is not intercepted in-place.
+    fn clear_viewport_scroll_count(&self) -> usize {
+        let rows = self.term.screen_lines();
+        let cols = self.term.columns();
+        let grid = self.term.grid();
+        for row in (0..rows).rev() {
+            let line = &grid[Line(row as i32)];
+            if (0..cols).any(|c| !line[Column(c)].is_empty()) {
+                return row + 1;
+            }
+        }
+        0
+    }
+
     /// Whether `input(c)` moved the cursor to the next row, judged from public
     /// cursor and grid state only (the glyph width is not available here).
     ///
@@ -329,13 +378,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         {
             return;
         }
-        if !self.switches.keep_wrap_flag {
-            Handler::input(&mut *self.term, c);
-            if self.switches.grapheme_clustering {
-                self.record_last_written_cell();
-            }
-            return;
-        }
         let screen_lines = self.term.screen_lines();
         let cursor = &self.term.grid().cursor;
         let (line, column, needs_wrap) = (
@@ -343,6 +385,31 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             cursor.point.column,
             cursor.input_needs_wrap,
         );
+        let can_scroll_primary = !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.shadow.region_start == 0
+            && (line.0 as usize) + 1 == self.shadow.region_end
+            && self.term.mode().contains(TermMode::LINE_WRAP);
+
+        if !self.switches.keep_wrap_flag {
+            let before = can_scroll_primary.then(|| Before {
+                line,
+                column,
+                needs_wrap,
+                history: self.term.history_size(),
+                own_flag: false,
+                below_flag: false,
+            });
+            Handler::input(&mut *self.term, c);
+            if let Some(before) = before {
+                if self.input_wrapped(&before, c) {
+                    self.shadow.record_scroll(1);
+                }
+            }
+            if self.switches.grapheme_clustering {
+                self.record_last_written_cell();
+            }
+            return;
+        }
         let below = Line(line.0 + 1);
         let before = Before {
             line,
@@ -352,7 +419,7 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             own_flag: self.last_cell_flag(line),
             below_flag: (below.0 as usize) < screen_lines && self.last_cell_flag(below),
         };
-        if !before.own_flag && !before.below_flag {
+        if !before.own_flag && !before.below_flag && !can_scroll_primary {
             Handler::input(&mut *self.term, c);
             if self.switches.grapheme_clustering {
                 self.record_last_written_cell();
@@ -368,6 +435,9 @@ impl<L: EventListener> Handler for Guard<'_, L> {
                 self.set_last_cell_flag(line);
             }
             return;
+        }
+        if can_scroll_primary {
+            self.shadow.record_scroll(1);
         }
         let now = self.term.grid().cursor.point.line;
         if now == below {
@@ -385,12 +455,19 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     /// screen into scrollback.
     fn clear_screen(&mut self, mode: ClearMode) {
         self.shadow.last_cell = None;
+        if matches!(mode, ClearMode::Saved) {
+            self.shadow.bump_history_reset_epoch();
+        }
         if self.switches.ed2_in_place
             && matches!(mode, ClearMode::All)
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
         {
             self.term.grid_mut().reset_region(..);
             return;
+        }
+        if matches!(mode, ClearMode::All) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            let scrolled = self.clear_viewport_scroll_count();
+            self.record_primary_scroll(scrolled);
         }
         self.clear_row_zero_for_ed1(&mode);
         Handler::clear_screen(&mut *self.term, mode)
@@ -450,15 +527,40 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     /// Its own wrap (`wrapline`, `Term::newline`) calls the engine's linefeed directly and
     /// does not pass through here, which is right: that wrap ends the pending state itself.
     fn linefeed(&mut self) {
+        let scrolls_primary = !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.shadow.region_start == 0
+            && (self.term.grid().cursor.point.line.0 as usize) + 1 == self.shadow.region_end;
         Handler::linefeed(&mut *self.term);
+        if scrolls_primary {
+            self.shadow.record_scroll(1);
+        }
         self.end_pending_wrap();
     }
 
     /// Defensive: vte 0.15.0 never calls `newline` (only the trait default, ansi.rs:565, does),
     /// but a forwarded call would otherwise skip the intercept.
     fn newline(&mut self) {
+        let scrolls_primary = !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.shadow.region_start == 0
+            && (self.term.grid().cursor.point.line.0 as usize) + 1 == self.shadow.region_end;
         Handler::newline(&mut *self.term);
+        if scrolls_primary {
+            self.shadow.record_scroll(1);
+        }
         self.end_pending_wrap();
+    }
+
+    /// SU (CSI Ps S): counts rows pushed into primary scrollback when the active
+    /// scrolling region starts at row 0, then delegates directly to the engine.
+    fn scroll_up(&mut self, count: usize) {
+        if self.shadow.region_start == 0 {
+            let max_lines = self
+                .shadow
+                .region_end
+                .saturating_sub(self.shadow.region_start);
+            self.record_primary_scroll(count.min(max_lines));
+        }
+        Handler::scroll_up(&mut *self.term, count)
     }
 
     /// RI: xterm.js clamps the cursor column on entry (`reverseIndex`, InputHandler.ts:3404-3417),
@@ -484,6 +586,13 @@ impl<L: EventListener> Handler for Guard<'_, L> {
 
     fn delete_lines(&mut self, count: usize) {
         self.end_pending_wrap();
+        if self.shadow.region_start == 0 && self.term.grid().cursor.point.line == Line(0) {
+            let max_lines = self
+                .shadow
+                .region_end
+                .saturating_sub(self.shadow.region_start);
+            self.record_primary_scroll(count.min(max_lines));
+        }
         Handler::delete_lines(&mut *self.term, count)
     }
 
@@ -536,7 +645,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn bell(&mut self);
         fn substitute(&mut self);
         fn set_horizontal_tabstop(&mut self);
-        fn scroll_up(&mut self, arg0: usize);
         fn scroll_down(&mut self, arg0: usize);
         fn move_backward_tabs(&mut self, count: u16);
         fn move_forward_tabs(&mut self, count: u16);
