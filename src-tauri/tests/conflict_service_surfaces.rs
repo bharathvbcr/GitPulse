@@ -477,6 +477,7 @@ fn unified_cli_conflict_and_proposals_execute_end_to_end() {
 fn the_dry_run_names_what_rules_would_settle_only_when_asked_and_changes_no_action() {
     let dir = init_repo();
     let repo = dir.path();
+    let _trust = trust_repo(repo);
 
     let base_rs = "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n";
     std::fs::write(repo.join("src.rs"), base_rs).unwrap();
@@ -568,7 +569,6 @@ fn the_dry_run_names_what_rules_would_settle_only_when_asked_and_changes_no_acti
     );
 
     // The MCP tool takes the same flag, and leaves it off.
-    let _trust = trust_repo(repo);
     for (asked, says) in [(json!({}), false), (json!({ "auto_resolve": true }), true)] {
         let mut arguments = asked;
         arguments["repo_path"] = repo.to_string_lossy().into();

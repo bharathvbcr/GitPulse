@@ -4968,11 +4968,25 @@ mod tests {
             ttl_secs: Some(3600),
             max_per_branch: Some(1),
             ..Default::default()
-        })))
-        .expect("proposals sweep");
-        assert_eq!(swept["ok"], json!(true));
-        assert_eq!(swept["report"]["deleted_excess"], json!(1));
-        assert_eq!(swept["report"]["kept"], json!(1));
+        })));
+        // Manvi, where there is one, judges a command line as the agent's that typed it.
+        let plumbing = ["git", "update-ref", "-d", "refs/gitpulse/proposals/x/y"];
+        let gated = waylode_lib::harness::guard_command(&repo_str, &plumbing).is_err();
+        if hermetic_env::manvi_under_test().is_some() {
+            assert!(gated, "the Manvi under test lets a command line move a ref");
+        }
+        let kept = run_git(repo, &["for-each-ref", "refs/gitpulse/proposals/"]);
+        if gated {
+            let refused = swept.expect_err("a sweep deleted past the gate");
+            assert!(refused.contains("waylode_land_proposals"), "{refused}");
+            assert_eq!(kept.lines().count(), 2, "{kept}");
+        } else {
+            let swept = swept.expect("proposals sweep");
+            assert_eq!(swept["ok"], json!(true));
+            assert_eq!(swept["report"]["deleted_excess"], json!(1));
+            assert_eq!(swept["report"]["kept"], json!(1));
+            assert_eq!(kept.lines().count(), 1, "{kept}");
+        }
     }
 
     #[test]
