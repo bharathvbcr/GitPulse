@@ -321,7 +321,7 @@ export interface MergeTeardownResult {
   checkout_note?: string | null;
   /** Set when the secret scan did not read everything the merge added. */
   scan_note?: string;
-  /** Conflicted files settled by rule; `checkout_note` names them too. */
+  /** Every conflicted file settled by rule; `checkout_note` names the first ones. */
   auto_resolved?: AutoResolvedFile[];
 }
 

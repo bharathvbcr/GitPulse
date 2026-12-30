@@ -21,7 +21,7 @@
   import Checkbox from "./Checkbox.svelte";
   import Toggle from "./Toggle.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type AutoResolvedFile, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
@@ -86,6 +86,7 @@
   } from "../workbench/postLandRestack";
   import type { PostLandRestackMode, ToolConfigView } from "../tools/externalTools";
   import PostLandRestackSteps from "./PostLandRestackSteps.svelte";
+  import SettledFiles from "./SettledFiles.svelte";
   import { openConflictProposal } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
@@ -246,6 +247,8 @@
   let restackBusy = $state<string | null>(null);
   let restackError = $state<string | null>(null);
   let restackLeftOut = $state<string | null>(null);
+  /** What the last single merge settled by rule: kept here, because its notice goes away. */
+  let mergeSettled = $state<{ branch: string; target: string; files: AutoResolvedFile[] } | null>(null);
   /** Why nothing can be restacked in this repository, or null. */
   let restackUnavailable = $state<string | null>(null);
   const earlierRestacks = $derived(restacksToShow(restackRecords, batchResult?.restack_id ?? null));
@@ -383,6 +386,7 @@
       restackError = null;
       restackLeftOut = null;
       restackUnavailable = null;
+      mergeSettled = null;
       batchPlanGuard?.cancel();
       batchPlan = null;
       batchPlanBusy = false;
@@ -1069,6 +1073,7 @@
     const epoch = tabScope.epoch;
     mergingPath = wt.path;
     error = null;
+    mergeSettled = null;
     try {
       let trusted: string | null;
       try {
@@ -1106,6 +1111,9 @@
       }
       // The merge landed: a cleanup that did not finish is a notice below, not a failure.
       for (const notice of worktreeSetupNotices(merged, "merge")) toastStore.warning(notice);
+      if (tabScope.isCurrent(epoch) && merged.auto_resolved?.length) {
+        mergeSettled = { branch: merged.merged_branch, target: merged.target_branch, files: merged.auto_resolved };
+      }
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
       // that is still there keeps its tab.
@@ -1913,6 +1921,7 @@
               <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-settled">
                 {withUnseenShown(settledByRule(out.auto_resolved) ?? "")}
               </div>
+              <SettledFiles files={out.auto_resolved} />
             {/if}
             {#if out.ok && out.scan_note}
               <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-scan">
@@ -1968,6 +1977,14 @@
     </div>
   {/if}
 
+  {#if mergeSettled}
+    <div class="px-2 text-micro" data-testid="worktrees-merge-settled">
+      <p class="text-warn" role="status">
+        {withUnseenShown(`Merged ${mergeSettled.branch} into ${mergeSettled.target}. ${settledByRule(mergeSettled.files) ?? ""}`)}
+      </p>
+      <SettledFiles files={mergeSettled.files} />
+    </div>
+  {/if}
   {#if restackError}
     <p class="px-2 text-micro text-danger" role="alert" data-testid="worktrees-restack-error">{restackError}</p>
   {/if}

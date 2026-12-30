@@ -32,6 +32,7 @@
     describeStaying,
     parseProposal,
     type AgreedRestack,
+    type MovedBranch,
     type RestackProposal,
     type StackRestack,
     type StackRestackPlan,
@@ -78,6 +79,7 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import PageBody from "./PageBody.svelte";
+  import SettledFiles from "./SettledFiles.svelte";
 
   /**
    * The stacked-branch page.
@@ -104,6 +106,8 @@
   let restackError = $state<string | null>(null);
   /** Branches the last restack left where they were, with the reason. */
   let restackLeftOut = $state<string | null>(null);
+  /** The branches the last restack moved, each with the files settled by rule on it. */
+  let restackMoved = $state<MovedBranch[]>([]);
   /** Why nothing can be restacked here, or null. */
   let restackUnavailable = $state<string | null>(null);
   /** Progress line for the cascade in flight; null when idle. */
@@ -403,6 +407,7 @@
     // already failed; clear before the await, not only on success.
     restackError = null;
     restackLeftOut = null;
+    restackMoved = [];
     let plans: StackRestackPlan[] = [];
     const done: StackRestack[] = [];
     try {
@@ -440,6 +445,7 @@
       else toastStore.warning(shown);
       if (!isHere()) return;
       restackLeftOut = describeStaying(plans);
+      restackMoved = done.flatMap((one) => one.moved);
       await repoStore.refresh();
       if (!isHere()) return;
       await loadStack(repoPath);
@@ -454,6 +460,7 @@
         return;
       }
       restackError = told;
+      restackMoved = done.flatMap((one) => one.moved);
       // Even the step that failed can have moved branches, and a stale tree is what
       // a second click would plan from.
       await repoStore.refresh();
@@ -540,6 +547,7 @@
   $effect(() => {
     const repo = $currentRepoPath;
     untrack(() => {
+      restackMoved = [];
       if (repo) void checkRestack(repo);
       else restackUnavailable = null;
     });
@@ -629,6 +637,10 @@
   {#if restackError}
     <div role="alert" class="gp-notice" data-tone="danger">{restackError}</div>
   {/if}
+
+  {#each restackMoved as move, at (at)}
+    <SettledFiles files={move.settled} branch={move.branch} />
+  {/each}
 
   {#if loadError}
     <div role="alert" class="gp-notice items-center justify-between gap-3" data-tone="danger">

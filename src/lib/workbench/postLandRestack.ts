@@ -25,7 +25,7 @@ export interface PostLandRestackStep {
   new_tip: string | null;
   status: RestackStatus;
   note: string | null;
-  /** The files on `new_tip` that a rule settled. `note` names them as well. */
+  /** Every file on `new_tip` that a rule settled. `note` names the first ones. */
   settled?: AutoResolvedFile[];
 }
 
@@ -52,6 +52,8 @@ export interface MovedBranch {
   branch: string;
   old_tip: string;
   new_tip: string;
+  /** Every file on `new_tip` that a rule settled. The note of the restack names the first ones. */
+  settled?: AutoResolvedFile[];
 }
 
 /** A branch that points into the restacked commits and stays where it is. */

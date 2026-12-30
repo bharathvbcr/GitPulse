@@ -76,6 +76,9 @@ pub struct MovedBranch {
     pub branch: String,
     pub old_tip: String,
     pub new_tip: String,
+    /// Every file on `new_tip` that a rule settled. The note names only the first ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<AutoResolvedFile>,
 }
 
 /// What restacking did.
@@ -635,14 +638,10 @@ impl StackRestackPlan {
     }
 
     /// What a record says about the moves, with the commit each one goes to.
-    fn steps(
-        &self,
-        moved: &[MovedBranch],
-        settled: &[Vec<AutoResolvedFile>],
-    ) -> Vec<PostLandRestackStep> {
+    fn steps(&self, moved: &[MovedBranch]) -> Vec<PostLandRestackStep> {
         let (mut onto, mut below) = (&self.onto, &self.base);
         let mut steps = Vec::with_capacity(moved.len());
-        for (to, settled) in moved.iter().zip(settled) {
+        for to in moved {
             let mut step = PostLandRestackStep {
                 branch: to.branch.clone(),
                 onto: onto.clone(),
@@ -651,7 +650,7 @@ impl StackRestackPlan {
                 new_tip: Some(to.new_tip.clone()),
                 status: RestackStatus::Rewriting,
                 note: None,
-                settled: settled.clone(),
+                settled: to.settled.clone(),
             };
             step.say(None);
             steps.push(step);
@@ -726,7 +725,6 @@ pub(crate) fn apply(
         plan.refused(format!("'{branches}': {}", error.message()))
     };
     let mut moved: Vec<MovedBranch> = Vec::with_capacity(plan.moves.len());
-    let mut settled: Vec<Vec<AutoResolvedFile>> = Vec::with_capacity(plan.moves.len());
     let (mut below, mut below_new) = (plan.base.clone(), plan.onto_tip.clone());
     for step in &plan.moves {
         let mut by_rule = Vec::new();
@@ -763,8 +761,8 @@ pub(crate) fn apply(
             branch: step.branch.clone(),
             old_tip: step.old_tip.clone(),
             new_tip,
+            settled: by_rule,
         });
-        settled.push(by_rule);
     }
     let targets: Vec<(&str, &str, &str)> = moved
         .iter()
@@ -782,22 +780,22 @@ pub(crate) fn apply(
     for (branch, path) in &linked {
         (checks.worktree_free)(path).map_err(|why| plan.refused(format!("'{branch}': {why}")))?;
     }
-    let record = ByHand::begin(repo, &plan.onto, &backup, plan.steps(&moved, &settled)).map_err(
-        |error| {
-            plan.refused(format!(
-                "the way back could not be written down: {}",
-                error.message()
-            ))
-        },
-    )?;
+    let record = ByHand::begin(repo, &plan.onto, &backup, plan.steps(&moved)).map_err(|error| {
+        plan.refused(format!(
+            "the way back could not be written down: {}",
+            error.message()
+        ))
+    })?;
     let ran = allowed.run();
     let (there, record_id) = record.finish(repo, ran.as_ref().err());
     // Only what is on a branch now.
     let settled: Vec<String> = moved
         .iter()
-        .zip(&settled)
-        .filter(|(to, _)| there.contains(&to.branch))
-        .filter_map(|(to, files)| Some(format!("'{}': {}", to.branch, auto_resolved_note(files)?)))
+        .filter(|to| there.contains(&to.branch))
+        .filter_map(|to| {
+            let note = auto_resolved_note(&to.settled)?;
+            Some(format!("'{}': {note}", to.branch))
+        })
         .collect();
     let settled = (!settled.is_empty()).then(|| settled.join(" "));
     if let Err(error) = ran {
