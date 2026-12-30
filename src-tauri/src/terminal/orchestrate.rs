@@ -13704,10 +13704,7 @@ pub(crate) mod tests {
 
         says("running");
         let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
-        assert!(
-            err.contains("may be at work"),
-            "it is in the middle of a turn"
-        );
+        assert!(err.starts_with("agent_at_work: "), "{err}");
         let swept =
             teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
         assert_eq!(swept["closed_terminals"], json!([]), "{swept}");
