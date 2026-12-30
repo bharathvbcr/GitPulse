@@ -450,7 +450,7 @@ pub struct HookInput {
 
 /// The Antigravity event a subcommand serves, for a payload that does not name
 /// its own (`hookEventName`).
-fn antigravity_event_for(subcommand: &str) -> &'static str {
+pub fn antigravity_event_for(subcommand: &str) -> &'static str {
     match subcommand {
         "collision-guard" | "command-gate" => PRE_TOOL_USE,
         "session-brief" => SESSION_START,
