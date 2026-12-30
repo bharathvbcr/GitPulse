@@ -467,6 +467,8 @@ fn a_file_somebody_has_edited_since_the_merge_is_not_overwritten() {
                 degraded: Vec::new(),
                 detail: String::new(),
                 detail_code: String::new(),
+                ticket_id: String::new(),
+                key_id: String::new(),
             })
         };
         auto_resolve_conflicts_with_gate(
