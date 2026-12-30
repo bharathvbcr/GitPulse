@@ -27,8 +27,7 @@
 //! exact command line: a title, a body or a close comment is not covered.
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -365,26 +364,25 @@ pub(crate) fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, Stri
     let key = SigningKey::from_bytes(&seed);
     let encoded = format!("{}\n", hex_encode(&seed));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    // Written whole under a name of its own, then linked to the real one, which
+    // fails if there is a key already. So nobody can read half a key, and a key
+    // that is there is never replaced.
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| format!("name the new approval key file: {e}"))?;
+    let staged = path.with_extension(format!("{}.new", hex_encode(&suffix)));
+    crate::engine::agent_bus::write_durable_atomic_0600(&staged, encoded.as_bytes())
+        .map_err(|e| format!("write desktop approval signing key: {e}"))?;
+    let linked = fs::hard_link(&staged, path);
+    if let Err(e) = fs::remove_file(&staged) {
+        log::warn!(target: "harness", "a copy of the approval key was left at {}: {e}", staged.display());
     }
-    match opts.open(path) {
-        Ok(mut f) => {
-            f.write_all(encoded.as_bytes())
-                .map_err(|e| format!("write desktop approval signing key: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("sync desktop approval signing key: {e}"))?;
+    match linked {
+        Ok(()) => {
             enforce_owner_only_permissions(path)?;
             Ok(key)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Concurrent initialization: read the persisted key instead.
-            read_signing_key(path)
-        }
+        // Somebody else made the key first.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_signing_key(path),
         Err(e) => Err(format!("create desktop approval signing key: {e}")),
     }
 }
@@ -594,6 +592,37 @@ key_id=0123456789abcdef\n"
         key1.verifying_key()
             .verify(&ticket.canonical_signing_message(), &sig)
             .expect("verify Ed25519 signature");
+    }
+
+    /// The app and the MCP server can start together. Whoever comes second must
+    /// find a whole key, not a file that is still being written.
+    #[test]
+    fn callers_that_make_the_key_at_once_all_get_the_same_one() {
+        for round in 0..200 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("pr_approval_ed25519.key");
+            let start = std::sync::Barrier::new(8);
+            let keys: Vec<_> = std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            load_or_create_signing_key(&path).map(|key| key.to_bytes())
+                        })
+                    })
+                    .collect();
+                callers.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let saved = read_signing_key(&path).expect("saved key").to_bytes();
+            for key in keys {
+                assert_eq!(key, Ok(saved), "round {round}");
+            }
+            let left: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["pr_approval_ed25519.key"], "round {round}");
+        }
     }
 
     #[test]
