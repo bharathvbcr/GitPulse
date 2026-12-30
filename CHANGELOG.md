@@ -1063,6 +1063,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Manvi over ssh.** Resuming a conversation first ends an agent left running for it
   on the host. "Reconnected" shows only once the host has answered, a turn cut off by
   a drop is closed, and a changed host key is told apart from an unknown one.
+- **File names on an SSH host.** A changed file with a quote in its name could run a
+  command on a host whose login shell is fish when you opened its diff. It cannot any
+  more, and names with a quote, a backslash or a `!` open under fish and csh.
+- **One unknown menu entry no longer freezes the native menu.** The menu bar, tray and
+  status popover refused a whole update over a single entry they did not know, and logged
+  it on every refresh. That entry is now left out, named once in Diagnostics, and the
+  rest of the menu stays current.
 - The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
   page refreshes while it is being worked out.
 - A refresh whose pull request listing failed keeps the list and the open pull

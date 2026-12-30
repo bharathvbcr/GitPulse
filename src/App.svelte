@@ -48,7 +48,7 @@
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
   import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
-  import { createMenuSync } from "./lib/desktop/menuSync";
+  import { createMenuSync, dropRefusedActions } from "./lib/desktop/menuSync";
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
@@ -1305,10 +1305,25 @@
 
     if (isTauri() && !isPopoutMode) {
       let notified = false;
+      // One diagnostic per distinct failure: the store republishes every tick,
+      // and a refusal that repeats is one fault, not one per tick (a build with
+      // one missing section id logged over a thousand).
+      const reportedMenuFailures = new Set<string>();
       const sync = createMenuSync(
-        (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
+        dropRefusedActions(
+          (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
+          (id) =>
+            diagnostics.error(
+              "desktop:menu-state",
+              `The native menu refused "${id}"; it is left out of the menu. The frontend and native action tables disagree.`,
+            ),
+        ),
         (error) => {
-          diagnostics.error("desktop:menu-state", error);
+          const message = formatError(error);
+          if (!reportedMenuFailures.has(message) && reportedMenuFailures.size < 32) {
+            reportedMenuFailures.add(message);
+            diagnostics.error("desktop:menu-state", error);
+          }
           if (!notified) {
             notified = true;
             toastStore.error(`Native menu update failed: ${formatError(error)}`);
