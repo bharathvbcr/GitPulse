@@ -9,6 +9,7 @@
 //! - Manual IME composition state & baseline AccessKit accessibility metadata
 
 use std::ops::Range;
+use std::time::Instant;
 
 use unicode_width::UnicodeWidthChar;
 use waylode_vt::alacritty_terminal::grid::Dimensions;
@@ -743,10 +744,64 @@ impl TerminalPaneState {
         (pt.line.0.max(0) as usize, pt.column.0)
     }
 
+    /// Returns when the currently open DECSET 2026 synchronized update must be
+    /// flushed, if one is open.
+    ///
+    /// Callers should arm a timer for this deadline and invoke [`Self::expire_sync`]
+    /// so an unclosed BSU cannot freeze the viewport indefinitely.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.core.sync_deadline()
+    }
+
+    /// Immediately applies any bytes held inside an open DECSET 2026 synchronized
+    /// update and closes the update, preserving the bottom-pin scrollback guard.
+    ///
+    /// Returns `true` when an open synchronized update was closed and flushed.
+    pub fn stop_sync(&mut self) -> bool {
+        if self.core.sync_deadline().is_none() {
+            return false;
+        }
+        let history_before = self.history_size();
+        self.core.stop_sync();
+        self.apply_bottom_pin_guard(history_before);
+        true
+    }
+
+    /// Closes and flushes an open DECSET 2026 synchronized update if its deadline
+    /// is at or before `now`, preserving the bottom-pin scrollback guard.
+    ///
+    /// Returns `true` if a synchronized update was expired and flushed.
+    pub fn expire_sync(&mut self, now: Instant) -> bool {
+        let history_before = self.history_size();
+        let expired = self.core.expire_sync(now);
+        if expired {
+            self.apply_bottom_pin_guard(history_before);
+        }
+        expired
+    }
+
+    /// Preserves the viewport's anchored scrollback position when new lines enter
+    /// history while scrolled back, or resets to live output on the alternate screen.
+    fn apply_bottom_pin_guard(&mut self, history_before: usize) {
+        // Bottom-pin guard: if the user is scrolled back (display_offset > 0) and
+        // new lines entered history while streaming, advance display_offset by the
+        // growth delta so the viewport stays anchored on the same historical lines.
+        let history_after = self.history_size();
+        if self.display_offset > 0 {
+            if self.is_alt_screen() {
+                self.display_offset = 0;
+            } else {
+                let delta = history_after.saturating_sub(history_before);
+                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
+            }
+        }
+    }
+
     /// Feeds raw PTY output bytes into `VtCore`, enforces the bottom-pin guard
     /// during streaming, and returns any PTY replies (DSR, DA, color, size, OSC 7700)
     /// that must be written back to the PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.expire_sync(Instant::now());
         let history_before = self.history_size();
         let queries = self.scanner.scan(bytes);
         let mut replies = Vec::new();
@@ -766,18 +821,7 @@ impl TerminalPaneState {
             self.core.feed(&bytes[cursor..]);
         }
 
-        // Bottom-pin guard: if the user is scrolled back (display_offset > 0) and
-        // new lines entered history while streaming, advance display_offset by the
-        // growth delta so the viewport stays anchored on the same historical lines.
-        let history_after = self.history_size();
-        if self.display_offset > 0 {
-            if self.is_alt_screen() {
-                self.display_offset = 0;
-            } else {
-                let delta = history_after.saturating_sub(history_before);
-                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
-            }
-        }
+        self.apply_bottom_pin_guard(history_before);
 
         replies
     }
@@ -794,15 +838,7 @@ impl TerminalPaneState {
         self.core.feed(bytes);
         self.scanner = ReplyScanner::default();
 
-        let history_after = self.history_size();
-        if self.display_offset > 0 {
-            if self.is_alt_screen() {
-                self.display_offset = 0;
-            } else {
-                let delta = history_after.saturating_sub(history_before);
-                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
-            }
-        }
+        self.apply_bottom_pin_guard(history_before);
     }
 
     /// Scrolls the viewport by `delta_lines` (positive = scroll up into history,
@@ -2081,5 +2117,106 @@ mod tests {
             snap.a11y.visible_text.lines().next(),
             Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
         );
+    }
+
+    #[test]
+    fn synchronized_output_buffers_until_esu_or_deadline_expiry() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        assert!(pane.sync_deadline().is_none());
+        assert!(!pane.stop_sync());
+        assert!(!pane.expire_sync(Instant::now()));
+
+        // Open DECSET 2026 BSU without ESU -> bytes are buffered and a deadline is set.
+        pane.feed(b"\x1b[?2026hheld-output");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed BSU must expose a sync deadline");
+        assert!(
+            !pane.visible_lines().join("\n").contains("held-output"),
+            "held bytes must not appear before ESU or expiry"
+        );
+
+        // Expiring before the deadline is a no-op.
+        let before_deadline = deadline
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or(deadline);
+        if before_deadline < deadline {
+            assert!(!pane.expire_sync(before_deadline));
+            assert!(pane.sync_deadline().is_some());
+            assert!(!pane.visible_lines().join("\n").contains("held-output"));
+        }
+
+        // Expiring at the deadline flushes held bytes and clears the deadline.
+        assert!(pane.expire_sync(deadline));
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("held-output"));
+        // Subsequent expire_sync is a safe no-op.
+        assert!(!pane.expire_sync(deadline));
+    }
+
+    #[test]
+    fn synchronized_output_normal_bsu_to_esu_closes_cleanly() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        pane.feed(b"\x1b[?2026hatomic-frame\x1b[?2026l");
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("atomic-frame"));
+        assert!(!pane.stop_sync());
+        assert!(!pane.expire_sync(Instant::now()));
+    }
+
+    #[test]
+    fn stop_sync_and_expire_sync_preserve_bottom_pin_scrollback() {
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        for i in 0..10 {
+            pane.feed(format!("base-{i:02}\r\n").as_bytes());
+        }
+        let initial_history = pane.history_size();
+        assert!(initial_history >= 6);
+
+        // Scroll back 3 lines into history and anchor on the visible top line.
+        pane.scroll_lines(3);
+        assert_eq!(pane.display_offset(), 3);
+        let anchored_top = pane.visible_lines()[0].clone();
+
+        // Buffer 2 new lines inside an unclosed BSU; history and offset stay unchanged.
+        pane.feed(b"\x1b[?2026hheld-1\r\nheld-2\r\n");
+        assert!(pane.sync_deadline().is_some());
+        assert_eq!(pane.history_size(), initial_history);
+        assert_eq!(pane.display_offset(), 3);
+
+        // stop_sync flushes the held lines and advances display_offset by the history delta.
+        assert!(pane.stop_sync());
+        assert!(pane.sync_deadline().is_none());
+        let after_stop_history = pane.history_size();
+        assert_eq!(after_stop_history, initial_history + 2);
+        assert_eq!(pane.display_offset(), 5);
+        assert_eq!(pane.visible_lines()[0], anchored_top);
+
+        // Repeat with expire_sync to confirm deadline expiry also preserves the anchor.
+        pane.feed(b"\x1b[?2026hheld-3\r\nheld-4\r\n");
+        let deadline = pane.sync_deadline().expect("sync deadline expected");
+        assert!(pane.expire_sync(deadline));
+        assert_eq!(pane.history_size(), after_stop_history + 2);
+        assert_eq!(pane.display_offset(), 7);
+        assert_eq!(pane.visible_lines()[0], anchored_top);
+    }
+
+    #[test]
+    fn feed_expires_overdue_sync_before_applying_newer_bytes() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        pane.feed(b"\x1b[?2026hfirst-");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed BSU must expose a sync deadline");
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_add(std::time::Duration::from_millis(5));
+        std::thread::sleep(wait);
+
+        // Feeding new bytes after the deadline must flush the held bytes first,
+        // preserving output order and clearing the expired sync update.
+        pane.feed(b"second");
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("first-second"));
     }
 }
