@@ -20,6 +20,7 @@
  * What it gives up: a bridged drag cannot leave the window.
  */
 
+import { scrollsOnAxis } from "../dom/overflowHint";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../runtime/adaptiveTimer";
 
 /** Pause between `dragover` events while the pointer rests, as browsers do. */
@@ -410,10 +411,9 @@ function scrollAtEdge(win: Window, from: Element, point: Point): void {
     const wide = el.scrollWidth > el.clientWidth + 1;
     if (!tall && !wide) continue;
     const style = win.getComputedStyle(el);
-    const scrolls = (overflow: string) => overflow === "auto" || overflow === "scroll";
     const rect = el.getBoundingClientRect();
-    const dy = tall && scrolls(style.overflowY) ? edgeStep(point.y, rect.top, rect.bottom) : 0;
-    const dx = wide && scrolls(style.overflowX) ? edgeStep(point.x, rect.left, rect.right) : 0;
+    const dy = tall && scrollsOnAxis(el, style, "y") ? edgeStep(point.y, rect.top, rect.bottom) : 0;
+    const dx = wide && scrollsOnAxis(el, style, "x") ? edgeStep(point.x, rect.left, rect.right) : 0;
     if (dx === 0 && dy === 0) continue;
     el.scrollBy(dx, dy);
     return;

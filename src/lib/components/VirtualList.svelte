@@ -12,6 +12,7 @@
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
+  import ScrollThumb from "./ScrollThumb.svelte";
 
   interface Props {
     /** Rows to window over. Omit and pass `itemCount` to render blanks. */
@@ -217,15 +218,11 @@
   {/if}
 {/snippet}
 
-{#if scrollCue}
-  <div class="relative min-h-0 min-w-0 {className}">
-    <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
-      {@render body()}
-    </div>
-    <ScrollCue target={scroller} axis="y" />
-  </div>
-{:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+<div class="relative min-h-0 min-w-0 {className}">
+  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative h-full">
     {@render body()}
   </div>
-{/if}
+  <ScrollThumb target={scroller} revision={total * rowHeight} />
+  <ScrollThumb target={scroller} axis="x" revision={contentWidth} />
+  {#if scrollCue}<ScrollCue target={scroller} axis="y" />{/if}
+</div>

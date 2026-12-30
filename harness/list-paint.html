@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" class="dark macos">
+<head><meta charset="utf-8"><title>List paint probe</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000!important}</style></head>
+<body><div id="host" style="height:100%"></div>
+<script type="module">
+/**
+ * The app's `VirtualList`, for a macOS driver that freezes the web process
+ * while it is flung and reads what the window server shows.
+ * `?native` is the list as WebKit scrolls it, without `ownScroll`;
+ * `?wide` gives it rows that scroll sideways too.
+ */
+import "../src/app.css";
+import { mount } from "svelte";
+import Host from "./ListPaintHost.svelte";
+
+if (new URLSearchParams(location.search).has("native")) {
+  document.documentElement.classList.remove("macos");
+  const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, ...rest) { if (type !== "wheel") add.call(this, type, ...rest); };
+}
+const wide = new URLSearchParams(location.search).has("wide");
+mount(Host, { target: document.getElementById("host"), props: { wide } });
+const list = () => document.querySelector("[data-list] .gp-scroll");
+/** Drags a selection from row to row past the bottom edge, for `selection()`. */
+window.selected = () => JSON.stringify({ top: Math.round(list().scrollTop), left: Math.round(list().scrollLeft), chars: String(getSelection()).length });
+window.go = (share) => { list().scrollTop = share; };
+window.rects = () => { const r = list().getBoundingClientRect(); return JSON.stringify({ list: [r.left, r.top, r.width - 20, r.height] }); };
+window.state = () => JSON.stringify({ top: list().scrollTop, owned: list().hasAttribute("data-gp-wheel-owned-y"), thumb: document.querySelector(".gp-scroll-thumb")?.getBoundingClientRect().height ?? 0, width: list().clientWidth });
+let frames = null;
+window.record = () => { frames = []; let last = 0; requestAnimationFrame(function step(t) { if (last) frames?.push(t - last); last = t; if (frames) requestAnimationFrame(step); }); return 0; };
+window.recorded = () => { const f = [...frames].sort((a, b) => a - b); frames = null; return `frames=${f.length} median=${f[f.length >> 1]} p95=${f[Math.floor(f.length * 0.95)]} over25ms=${f.filter((v) => v > 25).length}`; };
+</script></body></html>

@@ -72,8 +72,9 @@ class FakeWindow extends EventTarget {
   override removeEventListener(type: string, listener: EventListener | null, options?: boolean | EventListenerOptions) {
     super.removeEventListener(type, listener, typeof options === "boolean" ? { capture: options } : options);
   }
-  getComputedStyle() {
-    return { overflowX: "visible", overflowY: "visible" };
+  overflow = new Map<unknown, { overflowX: string; overflowY: string }>();
+  getComputedStyle(el?: unknown) {
+    return this.overflow.get(el) ?? { overflowX: "visible", overflowY: "visible" };
   }
 }
 
@@ -259,6 +260,43 @@ describe("drop effects", () => {
     expect(effectPermitted("copyMove", "copy")).toBe(true);
     expect(effectPermitted("copy", "move")).toBe(false);
     expect(effectPermitted("all", "none")).toBe(false);
+  });
+});
+
+describe("a strip whose wheel the page handles", () => {
+  // `bindHorizontalWheel` makes it `overflow-x: hidden` on macOS. It still
+  // scrolls, so a tab held at its edge must still pan it.
+  it.each([
+    ["overflow auto", "auto", false, true],
+    ["hidden and page-scrolled", "hidden", true, true],
+    ["only hidden", "hidden", false, false],
+  ])("%s", (_name, overflowX, owned, pans) => {
+    vi.useFakeTimers();
+    const win = new FakeWindow();
+    const tab = new FakeElement(win);
+    tab.setAttribute("draggable", "true");
+    const strip = Object.assign(new FakeElement(win), { scrollWidth: 900, clientWidth: 100, scrollBy: vi.fn() });
+    if (owned) strip.setAttribute("data-gp-wheel-owned", "");
+    strip.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 20, width: 400, height: 20 });
+    win.overflow.set(strip, { overflowX, overflowY: "hidden" });
+    win.under = strip;
+    strip.addEventListener("dragover", (e) => e.preventDefault());
+    const timerHost = {
+      setTimeout: (handler: () => void, ms: number) => setTimeout(handler, ms),
+      clearTimeout: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      addEventListener: () => {}, removeEventListener: () => {}, isHidden: () => false,
+    };
+    const stop = installPageDragBridge(win as unknown as Window, { isNative: () => true, timerHost });
+    tab.addEventListener("dragstart", (e) => (e as FakeDragEvent).dataTransfer!.setData("Text", "tab"));
+    const lift = Object.assign(new Event("dragstart", { cancelable: true }), { clientX: 200, clientY: 5 });
+    Object.defineProperty(lift, "target", { value: tab });
+    win.dispatchEvent(lift);
+    pointer(win, "pointermove", { clientX: 398 });
+    vi.advanceTimersByTime(400);
+    expect(strip.scrollBy.mock.calls.length > 0).toBe(pans);
+    if (pans) expect(strip.scrollBy.mock.calls[0][0]).toBeGreaterThan(0);
+    stop();
+    vi.useRealTimers();
   });
 });
 
