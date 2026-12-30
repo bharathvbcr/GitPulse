@@ -403,7 +403,7 @@ impl AgentsHere {
             // another agent at work beside it, that one may have run it, which says nothing.
             let held = &self.prompt_put_back;
             let beside = |a: &AgentHere| a.in_turn() && !held.contains(&a.session);
-            if !self.list.iter().any(beside) {
+            if held.len() < 2 && !self.list.iter().any(beside) {
                 self.prompt_put_back.clear();
             }
             self.list.push(AgentHere {
@@ -461,25 +461,26 @@ impl AgentsHere {
 
     /// The person pressed Escape with no dialog open. It was for the agent that has their line, if
     /// that is in a turn. A new conversation does not have the line in its first turn, so with no
-    /// such agent it can have been for any that is in one.
+    /// such agent it can have been for any that is in one, and for one that has the line and whose
+    /// turn is only in doubt.
     fn escape_pressed(&mut self) {
-        let in_turn = || self.list.iter().filter(|agent| agent.in_turn());
-        let has_line = in_turn().any(|agent| agent.line);
-        let meant: Vec<String> = in_turn()
-            .filter(|agent| agent.line || !has_line)
-            .map(|agent| agent.session.clone())
-            .collect();
-        if !meant.is_empty() {
-            self.prompt_put_back = meant;
+        let has_line = self.list.iter().any(|agent| agent.line && agent.in_turn());
+        for agent in &self.list {
+            let meant = if agent.line {
+                agent.turn.is_some()
+            } else {
+                !has_line && agent.in_turn()
+            };
+            if meant && !self.prompt_put_back.contains(&agent.session) {
+                self.prompt_put_back.push(agent.session.clone());
+            }
         }
     }
 
-    /// Agent `session` went on with its turn, ended it, or is gone. If the Escape can have been for
-    /// it, nothing of it is on the person's line.
+    /// Agent `session` went on with its turn, ended it, or is gone: nothing of it is on the
+    /// person's line. That says nothing about another agent that the Escape can have been for.
     fn nothing_put_back_by(&mut self, session: &str) {
-        if self.prompt_put_back.iter().any(|held| held == session) {
-            self.prompt_put_back.clear();
-        }
+        self.prompt_put_back.retain(|held| held != session);
     }
 
     /// Takes in what agent `session` reported, not a subagent of it. `runs_again` is set for an
@@ -12883,6 +12884,63 @@ pub(crate) mod tests {
         assert!(held(&agents));
         note(&mut agents, "turn_finished", "own");
         assert!(!held(&agents));
+    }
+
+    /// Where the Escape can have been for more than one agent, what one of them reports says nothing
+    /// about the line of another: the hold stays until each of them has shown that it is not on it.
+    #[test]
+    fn the_hold_after_escape_stays_for_every_agent_it_can_have_been_for() {
+        let start = Instant::now();
+        let later = start + INTERRUPTED_CALL_GRACE;
+        let note = |agents: &mut AgentsHere, event: &str, session: &str| {
+            agents.note(event, session, false, false, later);
+        };
+        let escape = |agents: &mut AgentsHere| {
+            agents.key_pressed(start);
+            agents.escape_pressed();
+        };
+        let held = |agents: &AgentsHere| !agents.prompt_put_back.is_empty();
+
+        // A new conversation without the line, and another agent at work beside it.
+        for ends in ["tool_finished", "turn_finished", "error", "gone"] {
+            let mut agents = AgentsHere::default();
+            for event in ["prompt_submitted", "turn_finished"] {
+                note(&mut agents, event, "one");
+            }
+            note(&mut agents, "prompt_submitted", "two");
+            note(&mut agents, "prompt_submitted", "aside");
+            escape(&mut agents);
+            // What one of them starts does not say that the other went on.
+            note(&mut agents, "session_start", "run by aside");
+            assert!(held(&agents), "{ends}");
+            if ends == "gone" {
+                agents.end("aside");
+            } else {
+                note(&mut agents, ends, "aside");
+            }
+            assert!(held(&agents), "{ends}");
+            note(&mut agents, "turn_finished", "two");
+            assert!(!held(&agents), "{ends}");
+        }
+
+        // A prompt of another agent after a first Escape puts the one that has the line in doubt.
+        // The next Escape can still have been for it, whether the other one is in its turn or not.
+        for other_is_done in [false, true] {
+            let mut agents = AgentsHere::default();
+            note(&mut agents, "prompt_submitted", "own");
+            escape(&mut agents);
+            note(&mut agents, "prompt_submitted", "other");
+            assert!(agents.find("own").unwrap().in_doubt);
+            if other_is_done {
+                note(&mut agents, "turn_finished", "other");
+            }
+            escape(&mut agents);
+            assert!(held(&agents), "{other_is_done}");
+            note(&mut agents, "turn_finished", "other");
+            assert!(held(&agents), "{other_is_done}");
+            note(&mut agents, "tool_finished", "own");
+            assert!(!held(&agents), "{other_is_done}");
+        }
     }
 
     /// An agent waits in the background while a command of the shell runs any number of others.
