@@ -3,10 +3,10 @@
 
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
-    find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
-    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
-    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
+    classify_ssh_git_failure, find_git_root, git_captured, git_captured_with_stdin, git_global,
+    git_global_observed_with_env, git_rebase_with_todo, git_text, git_text_network, git_with_stdin,
+    git_with_timeout, is_git_repository, is_transient_git_lock_error, read_objects_batch,
+    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -1028,8 +1028,9 @@ fn clone_failure(run: &BoundedRun) -> String {
         .collect();
     let tail = lines[lines.len().saturating_sub(20)..].join("\n");
     if tail.is_empty() {
-        format!("git clone failed with status {}", run.status_code)
-    } else if tail.len() > 2000 {
+        return format!("git clone failed with status {}", run.status_code);
+    }
+    let message = if tail.len() > 2000 {
         let mut cut = tail.len() - 2000;
         while !tail.is_char_boundary(cut) {
             cut += 1;
@@ -1037,7 +1038,8 @@ fn clone_failure(run: &BoundedRun) -> String {
         format!("…{}", &tail[cut..])
     } else {
         tail
-    }
+    };
+    classify_ssh_git_failure(&message).unwrap_or(message)
 }
 
 /// What [`GitWriter::auto_fetch`] did.
