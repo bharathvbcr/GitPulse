@@ -72,6 +72,27 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   });
 
+  it("has no minimatch 11.x below 11.0.25 (GHSA-p9q2-3w37-w9wr, GHSA-49wm-jrhm-7jr8, GHSA-2mvf-44v5-7m6v)", () => {
+    for (const v of locked.get("minimatch") ?? []) {
+      const affected = atLeast(v, "11.0.0") && !atLeast(v, "11.0.25");
+      expect(affected, `minimatch@${v}`).toBe(false);
+    }
+  });
+
+  it("has no js-yaml 4.x below 4.3.3 (GHSA-2xrw-5p2q-h55j)", () => {
+    for (const v of locked.get("js-yaml") ?? []) {
+      const affected = atLeast(v, "4.0.0") && !atLeast(v, "4.3.3");
+      expect(affected, `js-yaml@${v}`).toBe(false);
+    }
+  });
+
+  it("has no ws 7.x below 7.5.15 (GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr)", () => {
+    for (const v of locked.get("ws") ?? []) {
+      const affected = atLeast(v, "7.0.0") && !atLeast(v, "7.5.15");
+      expect(affected, `ws@${v}`).toBe(false);
+    }
+  });
+
   it("has no cross-spawn 7.x below 7.1.1 (GHSA-w3gc-668g-rf8f)", () => {
     for (const v of locked.get("cross-spawn") ?? []) {
       const affected = Number(v.split(".")[0]) === 7 && !atLeast(v, "7.1.1");

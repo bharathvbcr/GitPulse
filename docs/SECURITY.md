@@ -1560,7 +1560,8 @@ that carries it; the exception then covered only `snow`'s 4.1.3, for which no
 fixed 4.x release exists. On 2026-12-04 `snow` moved to 0.10.3, which depends on
 curve25519-dalek 5.1, so 4.1.3 left every lockfile and the exception was removed.
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
-`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
+`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.25`
+(GHSA-p9q2-3w37-w9wr, first release with all fixes),
 `cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and
 `glob@^13` to `14.0.6` (GHSA-qxr8-q827-836c; no 13.x release is patched, and the
 Expo tooling only calls `glob`, `globSync` and `glob.sync`, which 14.x keeps;
