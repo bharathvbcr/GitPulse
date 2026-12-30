@@ -7,7 +7,7 @@
 //! This is the strip's host while the app's own list of open repositories is
 //! in the Svelte store: nothing done here is saved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,10 @@ use waylode_gpui_views::sidebar::{SidebarEvent, SidebarView};
 
 /// How often each open repository's marks are read again.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many repositories are read at once. Enough that one slow repository
+/// does not hold up the rest, few enough not to load a busy machine further.
+const STATUS_READS_AT_ONCE: usize = 4;
 
 /// Reads `--repo-tabs REPO...`; `None` when it is not there.
 pub fn parse_repo_tabs_args(args: &[String]) -> Option<Result<Vec<PathBuf>, String>> {
@@ -246,7 +250,28 @@ async fn load_logos(window: WeakEntity<RepoWindow>, cx: &mut AsyncApp) {
     }
 }
 
-/// Reads the marks of one repository after another until the window is gone.
+/// Reads each repository, a few at a time, and shows the results in order.
+/// `false` when `show` says there is nothing left to show them in.
+async fn read_each<T: 'static>(
+    ids: Vec<String>,
+    read: impl Fn(String) -> Task<T>,
+    mut show: impl FnMut(&str, T) -> bool,
+) -> bool {
+    let mut waiting = ids.into_iter();
+    let mut running = VecDeque::with_capacity(STATUS_READS_AT_ONCE);
+    loop {
+        let free = STATUS_READS_AT_ONCE - running.len();
+        running.extend(waiting.by_ref().take(free).map(|id| (id.clone(), read(id))));
+        let Some((id, task)) = running.pop_front() else {
+            return true;
+        };
+        if !show(&id, task.await) {
+            return false;
+        }
+    }
+}
+
+/// Keeps every repository's marks current until the window is gone.
 async fn keep_status(window: WeakEntity<RepoWindow>, cx: &mut AsyncApp) {
     loop {
         let open = window.read_with(cx, |this, _| {
@@ -256,14 +281,14 @@ async fn keep_status(window: WeakEntity<RepoWindow>, cx: &mut AsyncApp) {
         let Ok(open) = open else {
             return;
         };
-        for id in open {
-            let path = id.clone();
-            let read = cx.background_spawn(async move { TabStatus::read(&path) });
-            let status = read.await;
-            let shown = window.update(cx, |this, cx| this.set_status(&id, status, cx));
-            if shown.is_err() {
-                return;
-            }
+        let background = cx.background_executor().clone();
+        let read = |path: String| background.spawn(async move { TabStatus::read(&path) });
+        let show = |id: &str, status| {
+            let shown = window.update(cx, |this, cx| this.set_status(id, status, cx));
+            shown.is_ok()
+        };
+        if !read_each(open, read, show).await {
+            return;
         }
         let shown = window.update(cx, |this, cx| this.read_sidebar_if_idle(cx));
         if shown.is_err() {
@@ -334,6 +359,11 @@ pub fn launch_repo_window(_paths: &[PathBuf]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui::TestAppContext;
 
     fn parse(args: &[&str]) -> Option<Result<Vec<PathBuf>, String>> {
         parse_repo_tabs_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
@@ -359,5 +389,81 @@ mod tests {
     #[test]
     fn a_missing_repository_is_an_error() {
         assert!(open_repositories(&["/no/such/repository".into()]).is_err());
+    }
+
+    /// Reads `count` repositories that each take a second, and answers how many
+    /// ran at once, how many started, and what was shown before `stop_after`.
+    fn read_slowly(
+        cx: &mut TestAppContext,
+        count: usize,
+        stop_after: usize,
+    ) -> (usize, usize, Vec<String>, Option<bool>) {
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let started = Arc::new(AtomicUsize::new(0));
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let finished = Rc::new(RefCell::new(None));
+
+        let background = cx.executor();
+        let read = {
+            let (now, most, started) = (now.clone(), most.clone(), started.clone());
+            let background = background.clone();
+            move |id: String| {
+                let (now, most, started) = (now.clone(), most.clone(), started.clone());
+                let timer = background.clone();
+                background.spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    timer.timer(Duration::from_secs(1)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    id
+                })
+            }
+        };
+        let ids = (0..count).map(|n| n.to_string()).collect();
+        let (list, end) = (shown.clone(), finished.clone());
+        let task = cx.foreground_executor().spawn(async move {
+            let show = |id: &str, read: String| {
+                assert_eq!(id, read);
+                list.borrow_mut().push(read);
+                list.borrow().len() < stop_after
+            };
+            let all = read_each(ids, read, show).await;
+            *end.borrow_mut() = Some(all);
+        });
+        for _ in 0..=count {
+            background.run_until_parked();
+            background.advance_clock(Duration::from_secs(1));
+        }
+        background.run_until_parked();
+        drop(task);
+        let (list, end) = (shown.borrow().clone(), *finished.borrow());
+        (
+            most.load(Ordering::SeqCst),
+            started.load(Ordering::SeqCst),
+            list,
+            end,
+        )
+    }
+
+    #[gpui::test]
+    fn repositories_are_read_four_at_a_time_and_shown_in_order(cx: &mut TestAppContext) {
+        let (most, started, shown, finished) = read_slowly(cx, 10, usize::MAX);
+        assert_eq!(most, 4);
+        assert_eq!(started, 10);
+        let expected: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+        assert_eq!(shown, expected);
+        assert_eq!(finished, Some(true));
+    }
+
+    #[gpui::test]
+    fn no_repositories_is_done_at_once(cx: &mut TestAppContext) {
+        let (most, _, shown, finished) = read_slowly(cx, 0, usize::MAX);
+        assert_eq!((most, shown.len(), finished), (0, 0, Some(true)));
+    }
+
+    #[gpui::test]
+    fn reading_stops_when_the_window_is_gone(cx: &mut TestAppContext) {
+        let (_, started, shown, finished) = read_slowly(cx, 10, 1);
+        assert_eq!((started, shown.len(), finished), (4, 1, Some(false)));
     }
 }
