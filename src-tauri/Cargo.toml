@@ -172,7 +172,7 @@ toml_edit = { version = "0.25.13", default-features = false, features = ["parse"
 rustc-hash = "2.1.3"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
-sha2 = "0.10"
+sha2 = "0.11"
 # Saved terminal transcripts, encrypted (terminal::host::transcripts::seal).
 # hkdf 0.13 takes its hash from sha2 0.11. All three are already in the lock
 # through waylode-protocol, so they add no package.
@@ -216,7 +216,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 zeroize = "1"
 notify = "8.2"
 regex = "1.13"
-rfd = { version = "0.17", optional = true }
+rfd = { version = "0.18", optional = true }
 portable-pty = "0.9"
 vt100 = "0.18.1"
 getrandom = "0.4.3"
@@ -357,7 +357,7 @@ libc = "0.2"
 # (`CreateJobObjectW` takes `SECURITY_ATTRIBUTES`) and LibraryLoader
 # (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides which console
 # events arrive).
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
