@@ -424,6 +424,16 @@ pub enum IndexAction {
     Unstage,
 }
 
+/// Index flag mutation applied via `git update-index` to tracked paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexFlagAction {
+    AssumeUnchanged,
+    NoAssumeUnchanged,
+    SkipWorktree,
+    NoSkipWorktree,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StashSaveOptions {
@@ -1250,6 +1260,23 @@ impl IndexAction {
             // unborn branch. `restore --staged` requires an existing HEAD.
             Self::Unstage => vec!["git".into(), "reset".into(), "--quiet".into(), "--".into()],
         }
+    }
+}
+
+impl IndexFlagAction {
+    fn argv(self) -> Vec<String> {
+        let flag = match self {
+            Self::AssumeUnchanged => "--assume-unchanged",
+            Self::NoAssumeUnchanged => "--no-assume-unchanged",
+            Self::SkipWorktree => "--skip-worktree",
+            Self::NoSkipWorktree => "--no-skip-worktree",
+        };
+        vec![
+            "git".into(),
+            "update-index".into(),
+            flag.into(),
+            "--".into(),
+        ]
     }
 }
 
@@ -2397,6 +2424,67 @@ impl GitWriter {
         }
         let completed = paths.len();
         Ok((verdicts, completed))
+    }
+
+    /// Sets or clears `--assume-unchanged` or `--skip-worktree` on tracked
+    /// files under the worktree mutation lock.
+    ///
+    /// Paths are validated through [`literal_paths`] (enforcing selection count,
+    /// sandbox containment, byte caps, and deduplication), then stripped of the
+    /// `:(literal)` pathspec prefix because `git update-index` takes literal
+    /// file paths after `--` rather than pathspecs. Every bounded chunk is
+    /// evaluated by `judge` before any mutation runs, and a failure after an
+    /// earlier chunk succeeded explicitly reports partial application.
+    pub fn set_index_flag_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        action: IndexFlagAction,
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        let validated = literal_paths(&repo, files)?;
+        let plain_paths: Vec<String> = validated
+            .into_iter()
+            .map(|p| p.strip_prefix(":(literal)").unwrap_or(&p).to_string())
+            .collect();
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let prefix = action.argv();
+        let plans = index_chunks(&prefix, &plain_paths);
+        let mut verdicts = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let args: Vec<&str> = plan.iter().map(String::as_str).collect();
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
+        }
+        let mut applied_paths = 0usize;
+        for plan in &plans {
+            if plan.len() <= prefix.len() {
+                continue;
+            }
+            let chunk_count = plan.len() - prefix.len();
+            let args: Vec<&str> = plan.iter().skip(1).map(String::as_str).collect();
+            git_text(&repo, &args).map_err(|error| {
+                let partly = if applied_paths > 0 {
+                    format!(
+                        " The flag change was partly applied to {applied_paths} of {} selected paths before this failure.",
+                        plain_paths.len()
+                    )
+                } else {
+                    String::new()
+                };
+                error.wrap(|error| {
+                    format!(
+                        "Index flag update failed for the {} selected paths: {error}.{partly} Refresh to review the current index.",
+                        plain_paths.len()
+                    )
+                })
+            })?;
+            applied_paths += chunk_count;
+        }
+        Ok((verdicts, plain_paths.len()))
     }
 
     /// Moves or renames a file or directory, tracked or not, under one
@@ -19749,6 +19837,223 @@ qa = "require_full_suite"
         assert!(
             orphan_median < 150.0,
             "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
+    }
+
+    #[test]
+    fn set_index_flag_with_sets_lists_clears_batch_leading_dash_and_rejects_untracked() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        std::fs::write(root.join("-flag.txt"), "dash\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
+        git_text(root, &["add", "--", "a.txt", "b.txt", "-flag.txt"]).unwrap();
+        git_text(root, &["commit", "-q", "-m", "add tracked files"]).unwrap();
+
+        let mut judged = Vec::new();
+        let (verdicts, count) = GitWriter::set_index_flag_with(
+            &path,
+            &["a.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::AssumeUnchanged,
+            |argv| {
+                judged.push(argv.iter().map(|w| (*w).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("assume-unchanged batch");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(count, 2);
+        assert_eq!(
+            judged[0],
+            vec![
+                "git",
+                "update-index",
+                "--assume-unchanged",
+                "--",
+                "a.txt",
+                "-flag.txt"
+            ]
+        );
+
+        let (_, count) = GitWriter::set_index_flag_with(
+            &path,
+            &["b.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::SkipWorktree,
+            |_| Ok(()),
+        )
+        .expect("skip-worktree batch");
+        assert_eq!(count, 2);
+
+        let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+        assert_eq!(flagged.len(), 3);
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "-flag.txt" && f.assume_unchanged && f.skip_worktree));
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "a.txt" && f.assume_unchanged && !f.skip_worktree));
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "b.txt" && !f.assume_unchanged && f.skip_worktree));
+
+        // Clearing assume-unchanged on -flag.txt leaves skip-worktree intact.
+        GitWriter::set_index_flag_with(
+            &path,
+            &["a.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::NoAssumeUnchanged,
+            |_| Ok(()),
+        )
+        .expect("clear assume-unchanged");
+        let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+        assert_eq!(flagged.len(), 2);
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "-flag.txt" && !f.assume_unchanged && f.skip_worktree));
+
+        // Clearing skip-worktree leaves zero flagged files.
+        GitWriter::set_index_flag_with(
+            &path,
+            &["b.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::NoSkipWorktree,
+            |_| Ok(()),
+        )
+        .expect("clear skip-worktree");
+        assert!(crate::engine::GitReader::list_index_flagged_files(&path)
+            .unwrap()
+            .is_empty());
+
+        // Untracked files are rejected by git update-index with a clear error.
+        let err = GitWriter::set_index_flag_with(
+            &path,
+            &["untracked.txt".into()],
+            IndexFlagAction::AssumeUnchanged,
+            |_| Ok(()),
+        )
+        .expect_err("untracked file must fail");
+        assert!(
+            err.message().contains("untracked.txt"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn set_index_flag_with_reports_partial_application_on_later_chunk_failure() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        let blob = String::from_utf8(
+            git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"ok\n").unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let mut index_info = String::new();
+        let mut files = Vec::with_capacity(MAX_INDEX_CHUNK_PATHS + 1);
+        for i in 0..MAX_INDEX_CHUNK_PATHS {
+            let name = format!("tracked-{i:03}.txt");
+            index_info.push_str(&format!("100644 blob {blob}\t{name}\n"));
+            files.push(name);
+        }
+        git_with_stdin(
+            root,
+            &["update-index", "--index-info"],
+            index_info.as_bytes(),
+        )
+        .unwrap();
+        files.push("untracked-tail.txt".into());
+
+        let err =
+            GitWriter::set_index_flag_with(&path, &files, IndexFlagAction::AssumeUnchanged, |_| {
+                Ok(())
+            })
+            .expect_err("second chunk with untracked file must fail");
+        assert!(
+            err.message().contains("partly applied"),
+            "expected partial-application notice, got: {}",
+            err.message()
+        );
+        assert_eq!(
+            crate::engine::GitReader::list_index_flagged_files(&path)
+                .unwrap()
+                .len(),
+            MAX_INDEX_CHUNK_PATHS
+        );
+    }
+
+    #[test]
+    #[ignore = "50k-file repeated-run latency benchmark; run with --ignored --nocapture"]
+    fn bench_index_flag_50k_files_10_runs() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        let blob = String::from_utf8(
+            git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"bench\n").unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let mut index_info = String::with_capacity(50_000 * 64);
+        for i in 0..50_000usize {
+            let d = i / 500;
+            index_info.push_str(&format!("100644 blob {blob}\tdir_{d:03}/file_{i:05}.txt\n"));
+        }
+        git_with_stdin(
+            root,
+            &["update-index", "--index-info"],
+            index_info.as_bytes(),
+        )
+        .unwrap();
+
+        let target = vec!["dir_000/file_00000.txt".to_string()];
+        let mut set_ms = Vec::with_capacity(10);
+        let mut list_ms = Vec::with_capacity(10);
+        let mut clear_ms = Vec::with_capacity(10);
+
+        for _ in 0..10 {
+            let t0 = std::time::Instant::now();
+            GitWriter::set_index_flag_with(
+                &path,
+                &target,
+                IndexFlagAction::AssumeUnchanged,
+                |_| Ok(()),
+            )
+            .unwrap();
+            set_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+            list_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(flagged.len(), 1);
+
+            let t2 = std::time::Instant::now();
+            GitWriter::set_index_flag_with(
+                &path,
+                &target,
+                IndexFlagAction::NoAssumeUnchanged,
+                |_| Ok(()),
+            )
+            .unwrap();
+            clear_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let min = v[0];
+            let max = v[v.len() - 1];
+            let median = (v[4] + v[5]) / 2.0;
+            (median, min, max)
+        };
+        let (set_med, set_min, set_max) = stats(set_ms);
+        let (list_med, list_min, list_max) = stats(list_ms);
+        let (clr_med, clr_min, clr_max) = stats(clear_ms);
+        eprintln!(
+            "BENCH_50K_10RUNS:\n  set_index_flag (assume-unchanged): median={set_med:.2}ms min={set_min:.2}ms max={set_max:.2}ms\n  list_index_flagged_files:          median={list_med:.2}ms min={list_min:.2}ms max={list_max:.2}ms\n  clear_index_flag (no-assume):      median={clr_med:.2}ms min={clr_min:.2}ms max={clr_max:.2}ms"
         );
     }
 }

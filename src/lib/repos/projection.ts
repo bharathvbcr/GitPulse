@@ -38,6 +38,7 @@ export function emptyProjected(): RepoState {
     currentBranch: null,
     defaultBranch: null,
     statuses: [],
+    flaggedFiles: [],
     conflictedCount: 0,
     stagedCount: 0,
     selectedCommitId: null,
@@ -146,6 +147,7 @@ export function createSession(
     tagsFailed: extras.tagsFailed ?? false,
     watch: extras.watch ?? WATCH_UNKNOWN,
     fetchedAt: extras.fetchedAt ?? null,
+    flaggedFiles: extras.flaggedFiles ?? [],
   };
 }
 
@@ -325,6 +327,7 @@ function projectRest(
     currentBranch: active?.currentBranch ?? null,
     defaultBranch: active?.defaultBranch ?? null,
     statuses: active?.statuses ?? NONE,
+    flaggedFiles: active?.flaggedFiles ?? NONE,
     conflictedCount,
     stagedCount,
     selectedCommitId: active?.selectedCommitId ?? null,

@@ -48,6 +48,7 @@
       commits_ahead_of_base: 0, commits_behind_base: 0, additions: 0, deletions: 0, files_changed: 0, compared_to: "main", ...b,
     })),
     cmd_get_status: () => Array.from({ length: 12 }, (_, i) => ({ path: `src/file-${String(i).padStart(2, "0")}.ts`, old_path: null, status_code: "M", is_staged: false, is_conflicted: false, additions: 3, deletions: 1 })),
+    cmd_list_index_flagged_files: () => [],
     cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
     cmd_last_fetch_at: () => null,
     cmd_note_tab_activated: () => null,

@@ -6780,3 +6780,105 @@ describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => 
     ]);
   });
 });
+
+describe("repoStore index flag controls (assume-unchanged / skip-worktree)", () => {
+  it("listIndexFlaggedFiles invokes cmd_list_index_flagged_files and updates store.flaggedFiles", async () => {
+    const flagged = [
+      { path: "config.local.json", assume_unchanged: true, skip_worktree: false },
+      { path: "env.dev", assume_unchanged: false, skip_worktree: true },
+    ];
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_index_flagged_files: async (_cmd, args) => {
+          calls.push(args);
+          return flagged as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/flags");
+
+    const listed = await store.listIndexFlaggedFiles();
+    expect(listed).toEqual(flagged);
+    expect(calls).toEqual([{ repoPath: "/r/flags" }]);
+    expect(get(store.flaggedFiles)).toEqual(flagged);
+  });
+
+  it("setIndexFlag invokes cmd_set_index_flag and refreshes both working-tree status and flaggedFiles", async () => {
+    let statusReads = 0;
+    let flagReads = 0;
+    let currentFlags = [{ path: "local.env", assume_unchanged: true, skip_worktree: false }];
+    const setCalls: Array<Record<string, unknown> | undefined> = [];
+
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          statusReads += 1;
+          return (
+            currentFlags.length === 0
+              ? [
+                  {
+                    path: "local.env",
+                    status_code: " M",
+                    is_staged: false,
+                    is_conflicted: false,
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ]
+              : []
+          ) as never;
+        },
+        cmd_list_index_flagged_files: async () => {
+          flagReads += 1;
+          return currentFlags as never;
+        },
+        cmd_set_index_flag: async (_cmd, args) => {
+          setCalls.push(args);
+          if (args?.action === "no-assume-unchanged") {
+            currentFlags = [];
+          }
+          return { policy: null, output: 1 } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/flags");
+    await store.listIndexFlaggedFiles();
+    const statusReadsBefore = statusReads;
+    const flagReadsBefore = flagReads;
+
+    const outcome = await store.setIndexFlag(["local.env"], "no-assume-unchanged");
+    expect(outcome.ok).toBe(true);
+    expect(outcome.output).toBe(1);
+    expect(setCalls).toEqual([
+      {
+        repoPath: "/r/flags",
+        filePaths: ["local.env"],
+        action: "no-assume-unchanged",
+      },
+    ]);
+    expect(statusReads).toBeGreaterThan(statusReadsBefore);
+    expect(flagReads).toBeGreaterThan(flagReadsBefore);
+    expect(get(store.flaggedFiles)).toEqual([]);
+    expect(get(store.statuses).map((s) => s.path)).toEqual(["local.env"]);
+  });
+
+  it("setIndexFlag surfaces Git errors on failure and keeps store error state updated", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_index_flagged_files: async () => [] as never,
+        cmd_set_index_flag: async () => {
+          throw new Error("fatal: Unable to mark file untracked.txt");
+        },
+      }),
+    );
+    await store.openRepo("/r/flags");
+
+    const outcome = await store.setIndexFlag(["untracked.txt"], "assume-unchanged");
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error).toContain("Unable to mark file untracked.txt");
+    expect(get(store).error).toContain("Unable to mark file untracked.txt");
+  });
+});
+

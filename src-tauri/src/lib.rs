@@ -1089,6 +1089,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_syntax_highlight,
             cmd_stage_file,
             cmd_change_index,
+            cmd_list_index_flagged_files,
+            cmd_set_index_flag,
             cmd_unstage_file,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
