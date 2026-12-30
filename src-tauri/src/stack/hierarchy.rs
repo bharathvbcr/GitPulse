@@ -250,3 +250,46 @@ pub(crate) fn repaired_hierarchy(
         walk_incomplete: cut_short && unresolved_branches > 0,
     })
 }
+
+const STACK_HISTORY_WINDOW: usize = 2000;
+
+#[cfg(test)]
+thread_local! {
+    /// Another deadline for [`stack_hierarchy_for_repo`] on this thread.
+    pub(crate) static STACK_DEADLINE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Resolves the local stack hierarchy for `repo_path` with production walk budgets.
+pub(crate) fn stack_hierarchy_for_repo(
+    repo_path: &str,
+) -> Result<StackHierarchyPayload, CommandError> {
+    #[cfg(test)]
+    if let Some(deadline) = STACK_DEADLINE.get() {
+        let budget = StackWalkBudget {
+            deadline,
+            ..StackWalkBudget::PRODUCTION
+        };
+        return stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, budget);
+    }
+    stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, StackWalkBudget::PRODUCTION)
+}
+
+pub(crate) fn stack_hierarchy(
+    repo_path: &str,
+    window: usize,
+    budget: StackWalkBudget,
+) -> Result<StackHierarchyPayload, CommandError> {
+    let branches = GitReader::list_branches(repo_path)?;
+    let mut persisted_meta =
+        crate::engine::git_reader::config_snapshot(std::path::Path::new(repo_path))
+            .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
+            .unwrap_or_default();
+    if let Ok(json_meta) =
+        crate::engine::GitWriter::read_stack_metadata(std::path::Path::new(repo_path))
+    {
+        persisted_meta.extend(json_meta);
+    }
+
+    repaired_hierarchy(repo_path, &branches, &persisted_meta, window, budget)
+}

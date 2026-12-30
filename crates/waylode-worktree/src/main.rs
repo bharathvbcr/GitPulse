@@ -266,6 +266,11 @@ SUBCOMMANDS:
       --squash           Squash each lane into a single commit on target
       --message <msg>    Explicit commit message for landed commits
       --verify-in-scratch Check the candidate out in pooled scratch before advancing target (runs no command: not verified, green ref not advanced)
+      --stream-events    Emit bounded NDJSON LandQueueTrainEvent records to stderr while landing
+
+    land-status          Read-only snapshot of active merge-train state, telemetry, and restack mode
+      --repo <path>      Repository checkout path (required)
+      --target <base>    Target branch (defaults to repo default base)
 
     proposals            List or sweep persisted ODB conflict proposals (refs/gitpulse/proposals/)
       list | sweep       Action (positional or via --action <list|sweep>)
@@ -564,6 +569,11 @@ enum Subcommand {
         squash: bool,
         message: Option<String>,
         verify_in_scratch: bool,
+        stream_events: bool,
+    },
+    LandStatus {
+        repo: String,
+        target: Option<String>,
     },
     Proposals {
         repo: String,
@@ -1544,6 +1554,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut squash = false;
             let mut message = None;
             let mut verify_in_scratch = false;
+            let mut stream_events = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -1563,6 +1574,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
                     }
                     "--verify-in-scratch" => verify_in_scratch = true,
+                    "--stream-events" => stream_events = true,
                     other => {
                         return Err((json_mode, format!("unknown flag for land-batch: {other}")))
                     }
@@ -1582,6 +1594,28 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 squash,
                 message,
                 verify_in_scratch,
+                stream_events,
+            }
+        }
+        "land-status" => {
+            let mut repo = None;
+            let mut target = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--target" => {
+                        target = Some(take_val(rest, &mut i, "--target").map_err(map_err)?)
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag for land-status: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::LandStatus {
+                repo: require_flag(repo, "--repo", "land-status").map_err(map_err)?,
+                target,
             }
         }
         "proposals" => {
@@ -3068,7 +3102,27 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             squash,
             message,
             verify_in_scratch,
+            stream_events,
         } => {
+            use std::sync::Arc;
+            use waylode_lib::engine::batch_land::{
+                coordinate_batch_land, default_restack_mode, headless_gate, headless_worktree_free,
+                BatchLandHooks, BatchLandLane,
+            };
+            use waylode_lib::engine::land_queue::{
+                global_land_queue, NdjsonTrainEventSink, QueuedTrainEventSink,
+            };
+
+            struct StreamSinkGuard {
+                sink: Arc<QueuedTrainEventSink>,
+            }
+            impl Drop for StreamSinkGuard {
+                fn drop(&mut self) {
+                    global_land_queue().set_event_sink(None);
+                    self.sink.close_and_drain();
+                }
+            }
+
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
@@ -3077,186 +3131,83 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let anchor_str = anchor
                 .to_str()
                 .ok_or_else(|| "repository anchor path is not valid UTF-8".to_string())?;
-            let target_branch = match target {
-                Some(t) => t,
-                None => compute_default_base(&anchor)
-                    .checked()
-                    .ok()
-                    .and_then(|d| d.base.map(|(n, _)| n))
-                    .unwrap_or_else(|| "main".to_string()),
-            };
-            waylode_lib::engine::git_writer::validate_ref_name(&target_branch)
-                .map_err(CommandError::into_message)?;
 
-            let target_ref = format!("refs/heads/{target_branch}");
-            let before_oid = waylode_lib::engine::git_cli::git_text(
-                &anchor,
-                &["rev-parse", "--verify", &target_ref],
-            )
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-            let merge_flag = if squash { "--squash" } else { "--no-edit" };
-            let mut outcomes: Vec<Option<Value>> = vec![None; branches.len()];
-            let mut queued_indices = Vec::new();
-            let mut requests = Vec::new();
-
-            for (idx, branch) in branches.iter().enumerate() {
-                if waylode_lib::engine::git_writer::validate_ref_name(branch).is_err() {
-                    outcomes[idx] = Some(json!({
-                        "branch": branch,
-                        "ok": false,
-                        "error_code": "invalid_argument",
-                        "error": format!("invalid branch name {branch:?}"),
-                    }));
-                    continue;
-                }
-                if branch == &target_branch {
-                    outcomes[idx] = Some(json!({
-                        "branch": branch,
-                        "ok": false,
-                        "error_code": "invalid_argument",
-                        "error": format!("cannot land branch {branch:?} onto itself"),
-                    }));
-                    continue;
-                }
-                waylode_lib::harness::guard_command(
-                    anchor_str,
-                    &["git", "merge", merge_flag, branch],
-                )
-                .map_err(|refusal| say_what_instead(refusal, LAND_IN_APP))?;
-
-                let rev_spec = format!("refs/heads/{branch}^{{commit}}");
-                let source_oid = match waylode_lib::engine::git_cli::git_text(
-                    &anchor,
-                    &["rev-parse", "--verify", &rev_spec],
-                ) {
-                    Ok(oid) => oid.trim().to_string(),
-                    Err(err) => {
-                        outcomes[idx] = Some(json!({
-                            "branch": branch,
-                            "ok": false,
-                            "error_code": "invalid_argument",
-                            "error": err.into_message(),
-                        }));
-                        continue;
-                    }
-                };
-
-                let mut req = waylode_lib::engine::land_queue::LandRequest::new(
-                    &anchor,
-                    branch,
-                    &target_branch,
-                    &source_oid,
+            let _stream_guard = if stream_events {
+                let queued = Arc::new(
+                    QueuedTrainEventSink::new(Arc::new(NdjsonTrainEventSink::stderr()))
+                        .map_err(|e| format!("failed to start train event stream: {e}"))?,
                 );
-                req.squash = squash;
-                req.commit_message = message.clone();
-                req.verify_in_scratch = verify_in_scratch;
-                queued_indices.push(idx);
-                requests.push(req);
-            }
+                global_land_queue().set_event_sink(Some(queued.clone()));
+                Some(StreamSinkGuard { sink: queued })
+            } else {
+                None
+            };
 
-            if !requests.is_empty() {
-                let results = waylode_lib::engine::land_queue::global_land_queue()
-                    .submit_batch_static(requests);
-                for (idx, res) in queued_indices.into_iter().zip(results) {
-                    outcomes[idx] = Some(match res {
-                        Ok(landed) if landed.reverted_by.is_some() => json!({
-                            "branch": landed.branch,
-                            "ok": false,
-                            "already_landed": landed.already_landed,
-                            "reverted_by": landed.reverted_by,
-                            "source_oid": landed.source_oid,
-                            "landed_oid": landed.landed_oid,
-                            "batch_tip": landed.batch_tip,
-                            "error_code": "refused",
-                            "error": format!(
-                                "{} already landed on {} as {} (AlreadyLanded), but that landing was reverted by {}",
-                                landed.branch,
-                                landed.target_branch,
-                                landed.landed_oid,
-                                landed.reverted_by.as_deref().unwrap_or("")
-                            ),
-                        }),
-                        Ok(landed) => json!({
-                            "branch": landed.branch,
-                            "ok": true,
-                            "already_landed": landed.already_landed,
-                            "reverted_by": landed.reverted_by,
-                            "source_oid": landed.source_oid,
-                            "landed_oid": landed.landed_oid,
-                            "batch_tip": landed.batch_tip,
-                            "checkout_advanced": landed.checkout_advanced,
-                            "checkout_note": landed.checkout_note,
-                            "green_ref_note": landed.green_ref_note,
-                            "would_refuse": landed.would_refuse,
-                        }),
-                        Err(err) => {
-                            let (code, paths) = match &err {
-                                waylode_lib::engine::land_queue::LandError::Conflict {
-                                    paths,
-                                    ..
-                                } => ("conflict", paths.clone()),
-                                waylode_lib::engine::land_queue::LandError::PermissionDenied {
-                                    ..
-                                } => ("permission_denied", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::InvalidArgument {
-                                    ..
-                                } => ("invalid_argument", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Held { .. } => {
-                                    ("held", Vec::new())
-                                }
-                                waylode_lib::engine::land_queue::LandError::CommitHooks {
-                                    ..
-                                } => ("commit_hooks", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Rejected { .. } => {
-                                    ("rejected", Vec::new())
-                                }
-                                waylode_lib::engine::land_queue::LandError::CasExhausted {
-                                    ..
-                                } => ("cas_exhausted", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Canceled => {
-                                    ("canceled", Vec::new())
-                                }
-                                waylode_lib::engine::land_queue::LandError::Failed { .. } => {
-                                    ("failed", Vec::new())
-                                }
-                            };
-                            json!({
-                                "branch": branches[idx],
-                                "ok": false,
-                                "error_code": code,
-                                "error": err.to_string(),
-                                "conflict_paths": paths,
-                            })
-                        }
-                    });
-                }
-            }
+            let coord_lanes: Vec<BatchLandLane> = branches
+                .iter()
+                .map(|branch| BatchLandLane {
+                    worktree_path: None,
+                    branch: branch.clone(),
+                    source_oid: None,
+                    squash,
+                    commit_message: message.clone(),
+                    hot_files: Vec::new(),
+                    verify_in_scratch,
+                })
+                .collect();
 
-            let after_oid = waylode_lib::engine::git_cli::git_text(
-                &anchor,
-                &["rev-parse", "--verify", &target_ref],
-            )
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            let gate_merge = |argv: &waylode_lib::harness::GateArgv<'_>| {
+                headless_gate(anchor_str, argv)
+                    .map_err(|refusal| say_what_instead(refusal, LAND_IN_APP))
+            };
+            let restack_mode_now = || default_restack_mode(anchor_str);
+            let restack_gate =
+                |argv: &waylode_lib::harness::GateArgv<'_>| headless_gate(anchor_str, argv);
+            let worktree_free = |path: &str| headless_worktree_free(anchor_str, path);
+            let hooks = BatchLandHooks::new(
+                &gate_merge,
+                &restack_mode_now,
+                &restack_gate,
+                &worktree_free,
+            );
 
-            let final_outcomes: Vec<Value> = outcomes
+            let result =
+                coordinate_batch_land(anchor_str, target.as_deref(), &coord_lanes, false, &hooks)
+                    .map_err(CommandError::into_message)?;
+
+            let final_outcomes: Vec<Value> = result
+                .outcomes
                 .into_iter()
-                .enumerate()
-                .map(|(idx, o)| {
-                    o.unwrap_or_else(|| {
-                        json!({
-                            "branch": branches[idx],
-                            "ok": false,
-                            "error_code": "failed",
-                            "error": "lane produced no outcome",
-                        })
+                .map(|o| {
+                    json!({
+                        "branch": o.branch,
+                        "ok": o.ok,
+                        "already_landed": o.already_landed,
+                        "reverted_by": o.reverted_by,
+                        "source_oid": o.source_oid,
+                        "landed_oid": o.landed_oid,
+                        "batch_tip": o.batch_tip,
+                        "checkout_advanced": o.checkout_advanced,
+                        "checkout_note": o.checkout_note,
+                        "green_ref_note": o.green_ref_note,
+                        "would_refuse": o.would_refuse,
+                        "scan_note": o.scan_note,
+                        "error_code": o.error_code,
+                        "error": o.error,
+                        "conflict_paths": o.conflict_paths,
+                        "plan_batch_index": o.plan_batch_index,
+                        "plan_degraded_reason": o.plan_degraded_reason,
+                        "proposal_ref": o.proposal_ref,
+                        "speculative_train_hits": o.speculative_train_hits,
+                        "train_invalidations": o.train_invalidations,
+                        "bisection_steps": o.bisection_steps,
+                        "bisection_depth": o.bisection_depth,
+                        "tree_verify_cache_hits": o.tree_verify_cache_hits,
+                        "cas_attempts": o.cas_attempts,
                     })
                 })
                 .collect();
+
             let succeeded = final_outcomes
                 .iter()
                 .filter(|v| v["ok"] == json!(true))
@@ -3269,18 +3220,27 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             });
             let mut payload = json!({
                 "ok": failed == 0,
-                "target_branch": target_branch,
-                "before_oid": before_oid,
-                "after_oid": after_oid,
+                "target_branch": result.target_branch,
+                "before_oid": result.before_oid,
+                "after_oid": result.after_oid,
                 "total": final_outcomes.len(),
                 "succeeded": succeeded,
                 "failed": failed,
+                "plan_applied": result.plan_applied,
+                "plan_degraded_reason": result.plan_degraded_reason,
+                "effective_speculative_depth": result.effective_speculative_depth,
+                "governor_clamp_reason": result.governor_clamp_reason,
+                "post_land_restack_mode": result.post_land_restack_mode,
+                "restack_steps": result.restack_steps,
+                "restack_id": result.restack_id,
+                "restack_note": result.restack_note,
                 "outcomes": final_outcomes,
             });
             if failed > 0 {
                 payload["error"] = json!(format!(
-                    "{failed} of {} branch(es) failed to land onto {target_branch}{}",
+                    "{failed} of {} branch(es) failed to land onto {}{}",
                     final_outcomes.len(),
+                    result.target_branch,
                     if refused {
                         format!(". {LAND_IN_APP}")
                     } else {
@@ -3289,6 +3249,21 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 ));
             }
             Ok(payload)
+        }
+        Subcommand::LandStatus { repo, target } => {
+            let repo_buf = waylode_lib::engine::validate_repo_git_safe(&repo)
+                .map_err(CommandError::into_message)?;
+            let resolved_target = match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(name) => {
+                    waylode_lib::engine::git_writer::validate_ref_name(name)
+                        .map_err(CommandError::into_message)?;
+                    Some(name)
+                }
+                None => None,
+            };
+            let snapshot = waylode_lib::engine::land_queue::global_land_queue()
+                .status_snapshot(&repo_buf, resolved_target);
+            serde_json::to_value(snapshot).map_err(|e| e.to_string())
         }
         Subcommand::Proposals {
             repo,
@@ -4210,7 +4185,16 @@ fn main() {
         }
     };
 
-    waylode_lib::logging::init();
+    let stream_ndjson_stderr = matches!(
+        cmd,
+        Subcommand::LandBatch {
+            stream_events: true,
+            ..
+        }
+    );
+    if !stream_ndjson_stderr {
+        waylode_lib::logging::init();
+    }
     waylode_lib::logging::install_panic_hook();
     log::info!(
         target: "setup",
@@ -4637,6 +4621,7 @@ mod tests {
             "main",
             "--squash",
             "--verify-in-scratch",
+            "--stream-events",
             "--json",
         ]))
         .expect("land-batch");
@@ -4655,6 +4640,27 @@ mod tests {
                     squash: true,
                     message: None,
                     verify_in_scratch: true,
+                    stream_events: true,
+                },
+            }
+        );
+
+        let status = parse_cli(&vec_str(&[
+            "land-status",
+            "--repo",
+            "/tmp/repo",
+            "--target",
+            "main",
+            "--json",
+        ]))
+        .expect("land-status");
+        assert_eq!(
+            status,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::LandStatus {
+                    repo: "/tmp/repo".to_string(),
+                    target: Some("main".to_string()),
                 },
             }
         );
