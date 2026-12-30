@@ -401,6 +401,7 @@
     "allow-cmd-mavi-revoke-rule",
     "allow-cmd-mavi-search-sessions",
     "allow-cmd-mavi-send",
+    "allow-cmd-mavi-set-effort",
     "allow-cmd-mavi-set-mode",
     "allow-cmd-mavi-set-model",
     "allow-cmd-mavi-ssh-hosts",

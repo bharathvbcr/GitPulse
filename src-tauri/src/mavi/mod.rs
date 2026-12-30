@@ -1416,6 +1416,12 @@ fn start_inner(
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    let effort = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
     // The same gate a terminal agent's PTY waits at, once the start is known to
     // be allowed otherwise. An agent on an ssh host does not load this machine.
     let permit = match (&target, prepared) {
@@ -1482,11 +1488,12 @@ fn start_inner(
                 }
                 _ => None,
             };
-            let session = Session::spawn_with_reconnect(
+            let session = Session::spawn_with_reconnect_and_effort(
                 id.clone(),
                 target,
                 mode,
                 model,
+                effort,
                 command,
                 emit,
                 history,
@@ -2030,6 +2037,34 @@ pub async fn cmd_mavi_set_model(
             crate::workbench::terminal_command::validate_model_id("model", m)?;
         }
         Ok(state.get(&id)?.set_model(model)?)
+    })
+    .await
+}
+
+/// Changes a running Claude Code thread's reasoning effort live over the
+/// control stream (`apply_flag_settings`), from its next request on. `None`
+/// resets to the agent's own default.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_effort(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    effort: Option<String>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let effort = effort
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        if let Some(e) = effort.as_deref() {
+            let levels = crate::workbench::terminal_command::EFFORT_LEVELS;
+            if !levels.contains(&e) {
+                return Err(CommandError::plain(format!(
+                    "{e:?} is not an effort level ({}).",
+                    levels.join(", ")
+                )));
+            }
+        }
+        Ok(state.get(&id)?.set_effort(effort)?)
     })
     .await
 }

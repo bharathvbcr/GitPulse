@@ -27,7 +27,7 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
-  import { HANDOFF_MODEL_CHOICES } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, HANDOFF_MODEL_CHOICES, type EffortLevel } from "../../terminal/agentDefaults";
   import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -79,6 +79,8 @@
     onChangeMode,
     model = null,
     onChangeModel,
+    effort = null,
+    onChangeEffort,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -125,6 +127,10 @@
     model?: string | null;
     /** Given only for an agent that can change model while running. */
     onChangeModel?: (model: string | null) => Promise<void>;
+    /** The thread's reasoning effort; `null` is the agent's own default. */
+    effort?: EffortLevel | null;
+    /** Given only for an agent that can change reasoning effort while running. */
+    onChangeEffort?: (effort: EffortLevel | null) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -172,6 +178,7 @@
   let sending = $state(false);
   let changingMode = $state(false);
   let changingModel = $state(false);
+  let changingEffort = $state(false);
   // Justified: read once, as the draft is, so a model typed at start stays
   // pickable after a switch away from it.
   // svelte-ignore state_referenced_locally
@@ -662,6 +669,21 @@
     }
   }
 
+  async function handleChangeEffort(select: HTMLSelectElement) {
+    if (!onChangeEffort || changingEffort) return;
+    changingEffort = true;
+    error = null;
+    try {
+      await onChangeEffort((select.value || null) as EffortLevel | null);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      // What the agent runs now, which a refusal left as it was.
+      select.value = effort ?? "";
+      changingEffort = false;
+    }
+  }
+
   function onKeydown(event: KeyboardEvent) {
     // keyCode 229 is the Enter that confirms an IME composition in WebKit.
     if (event.isComposing || event.keyCode === 229) return;
@@ -962,6 +984,23 @@
               <option value="">Default model</option>
               {#each modelChoices as choice (choice)}
                 <option value={choice}>{choice}</option>
+              {/each}
+            </select>
+          {/if}
+          {#if onChangeEffort}
+            <select
+              class="gp-select text-meta min-w-0 max-w-28"
+              data-size="sm"
+              data-testid="mavi-composer-effort"
+              aria-label="Reasoning effort"
+              title="The reasoning effort this thread uses from its next request on"
+              value={effort ?? ""}
+              disabled={disabled || changingEffort}
+              onchange={(event) => void handleChangeEffort(event.currentTarget)}
+            >
+              <option value="">Default effort</option>
+              {#each EFFORT_LEVELS as level (level)}
+                <option value={level}>{level}</option>
               {/each}
             </select>
           {/if}

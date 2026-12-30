@@ -278,6 +278,36 @@ describe("MaviComposer model menu", () => {
   });
 });
 
+describe("MaviComposer reasoning effort menu", () => {
+  const html = (props: { effort?: "low" | "medium" | "high" | "xhigh" | "max" | null; onChangeEffort?: (effort: "low" | "medium" | "high" | "xhigh" | "max" | null) => Promise<void> }) =>
+    render(MaviComposer, {
+      props: {
+        working: false,
+        queue: [],
+        pendingApprovals: 0,
+        onSend: vi.fn(async () => {}),
+        onStop: vi.fn(async () => {}),
+        onUnqueue: vi.fn(),
+        onReviewApproval: vi.fn(),
+        ...props,
+      },
+    }).body;
+
+  it("shows the reasoning effort picker only where the agent supports live effort switching", () => {
+    const onChangeEffort = vi.fn(async () => {});
+    expect(html({ effort: "high" })).not.toContain("mavi-composer-effort");
+    const chosen = html({ effort: "high", onChangeEffort });
+    expect(chosen).toContain('data-testid="mavi-composer-effort"');
+    expect(chosen).toMatch(/<option value="high" selected/);
+    expect(chosen).toContain('<option value="xhigh"');
+    expect(html({ effort: null, onChangeEffort })).toMatch(/<option value="" selected[^>]*>Default effort/);
+    // Only Claude Code threads wire live and resume effort selectors.
+    expect(paneSource).toContain("onChangeEffort={record.backend ? undefined : (next) => maviStore.setEffort(record.key, next)}");
+    expect(paneSource).toContain('data-testid="mavi-moved-effort"');
+    expect(paneSource).toContain('data-testid="mavi-resume-effort"');
+  });
+});
+
 describe("MaviNewThread reasoning effort", () => {
   it("names a chosen effort beside the model, and only for Claude Code", () => {
     const key = maviNewThreadDraftKey(null);
