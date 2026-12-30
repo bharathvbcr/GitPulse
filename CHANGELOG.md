@@ -140,14 +140,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   lane yet and the giver named its own worktree, it lost them with that worktree. Where no
   process is recorded for the receiver, as for a worker that was only named so far, a new
   lane still goes to the given worktree, unless that is the giver's own and the receiver
-  is registered in another, and names the branch of the worktree it is in. Files given to
-  an agent that has ended and whose worktree is gone are no longer held by nobody. The
-  mail of a session that another Claude Code process runs in another repository can only
-  be peeked at. A registration that only says that a running peer is there no longer
-  changes its provider or surface, also when that peer has just changed the surface
-  itself. And a message sent to a terminal id is refused as ambiguous when one peer
-  registered that terminal and another is seen to run in it, where it went to the first
-  alone. An agent cannot take such a terminal id as its own `peer_id` either.
+  is registered in another or accepts from one, and names the branch of the worktree it is
+  in. Files given to an agent that has ended and whose worktree is gone are no longer held
+  by nobody. The mail of a session that another Claude Code process runs in another
+  repository can only be peeked at. A registration that only says that a running peer is
+  there no longer changes its provider or surface, also when that peer has just changed
+  the surface itself. And a message sent to a terminal id is refused as ambiguous when one
+  peer registered that terminal and another is seen to run in it, where it went to the
+  first alone. An agent cannot take such a terminal id as its own `peer_id` either.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without
