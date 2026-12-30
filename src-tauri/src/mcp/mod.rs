@@ -25615,6 +25615,11 @@ done
         run_git(&["commit", "-m", "main changes"]);
         let main_sha = run_git(&["rev-parse", "HEAD"]);
 
+        // Before the first call that needs it: Windows admits no repository without a grant.
+        let repo_str = repo.to_string_lossy().to_string();
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
         let summary = crate::engine::land_proposals::create_proposal(
             repo,
             &crate::engine::land_proposals::CreateProposalRequest {
@@ -25641,10 +25646,6 @@ done
         .expect("create conflict proposal");
 
         run_git(&["config", "waylode.provenanceTrailers", "true"]);
-        let repo_str = repo.to_string_lossy().to_string();
-        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
-        crate::repository_trust::grant(&repo_str, &view.identity, false)
-            .expect("grant session trust");
         let landed = handle_tool_call(
             "waylode_land_proposals",
             &serde_json::json!({
