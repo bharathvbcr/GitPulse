@@ -530,3 +530,98 @@ fn a_file_somebody_has_edited_since_the_merge_is_not_overwritten() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn own_text_in_a_proposal_is_judged_as_a_write_of_that_file() {
+    use crate::harness::host_route::tests::sent::{
+        recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+    };
+    use crate::harness::host_route::McpTool;
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+
+    let repo = both_import(&|_| {});
+    let (main, source) = (repo.tip("main"), repo.tip("feat/x"));
+    let parked = land_proposals::create_proposal(
+        repo.path(),
+        &land_proposals::CreateProposalRequest {
+            branch: "main".into(),
+            tip_oid: main.clone(),
+            source_commit_oid: source,
+            resolver: "test".into(),
+            requested_by: "test".into(),
+            files: vec![ProposedFileInput {
+                path: "src.rs".into(),
+                mode: "100644".into(),
+                bytes: with_import("io").into_bytes(),
+            }],
+            expected_old_oid: None,
+        },
+    )
+    .unwrap();
+
+    let serial = test_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let _binary = bind_test_binary(
+        &serial,
+        recorder_unless(dir.path(), HOST_ACTION, "src.rs", NOT_AN_AGENTS),
+    );
+    let land = |resolution: serde_json::Value| {
+        let resolution: ProposalResolutionInput = serde_json::from_value(resolution).unwrap();
+        land_proposal_with_resolutions(
+            LandProposalServiceRequest {
+                repo_path: repo.arg().into(),
+                proposal_ref: parked.ref_name.clone(),
+                target_branch: "main".into(),
+                expected_proposal_commit_oid: None,
+                expected_target_tip_oid: None,
+                // No resolution builds this one, so what gets past the gate stops here.
+                tree_oid: Some("0".repeat(40)),
+                resolutions: vec![resolution],
+                held: false,
+                resolver: None,
+                default_resolver: "test".into(),
+                requested_by: None,
+                default_requested_by: "test".into(),
+                commit_message: None,
+                session: None,
+                resolver_session: None,
+            },
+            HostRoute::tool(McpTool::LandProposals, false),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let asked = || {
+        let sent = requests(dir.path());
+        sent.iter().filter(|sent| sent["path"] == "src.rs").count()
+    };
+
+    let own_chunk = serde_json::json!([{ "choice": "custom", "custom": "use std::net;\n" }]);
+    for own in [
+        serde_json::json!({ "file_path": "src.rs", "choice": "content", "content": BASE }),
+        serde_json::json!({ "file_path": "src.rs", "choice": "chunks", "chunks": own_chunk }),
+    ] {
+        let before = asked();
+        let why = land(own);
+        assert!(why.contains("command.git_read_argument"), "{why}");
+        assert_eq!(asked(), before + 1);
+    }
+
+    let before = asked();
+    let both = serde_json::json!([{ "choice": "both_ours_first" }]);
+    for taken in [
+        serde_json::json!({ "file_path": "src.rs", "choice": "ours" }),
+        serde_json::json!({ "file_path": "src.rs", "choice": "accept_proposal" }),
+        serde_json::json!({ "file_path": "src.rs", "choice": "chunks", "chunks": both }),
+    ] {
+        let why = land(taken);
+        assert!(!why.contains("command.git_read_argument"), "{why}");
+    }
+    assert_eq!(
+        asked(),
+        before,
+        "a side or the proposal is no text of the caller"
+    );
+    assert_eq!(repo.tip("main"), main);
+}
