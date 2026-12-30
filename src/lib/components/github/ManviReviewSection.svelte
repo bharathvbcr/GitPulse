@@ -15,6 +15,7 @@
   import { SEVERITY_LABELS, severityTone } from "../../diff/aiReview";
   import {
     coverageNote,
+    findingPlace,
     manviReviewTarget,
     recommendationChip,
     requestManviReview,
@@ -31,6 +32,7 @@
     headOid,
     enabled: given = undefined,
     review: shown = undefined,
+    onJump = undefined,
   }: {
     repoPath: string | null;
     number: number;
@@ -39,6 +41,8 @@
     enabled?: boolean;
     /** A review to show as it is. */
     review?: ManviReview;
+    /** Opens the diff at a line. Left out while the diff is of another commit. */
+    onJump?: (path: string, line: number) => void;
   } = $props();
 
   let stored = $state(false);
@@ -135,6 +139,7 @@
         {#if review.summary}<p class="text-meta text-textPrimary whitespace-pre-wrap break-words">{review.summary}</p>{/if}
         {#if review.findings.length === 0}<p class="text-meta text-textMuted">Manvi reported no findings.</p>{/if}
         {#each review.findings as finding}
+          {@const place = onJump ? findingPlace(finding) : null}
           <article class="rounded-lg border border-edge bg-surface px-3 py-2 space-y-1" data-testid="manvi-pr-review-finding">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="gp-chip" data-tone={severityTone(finding.severity)}>{SEVERITY_LABELS[finding.severity]}</span>
@@ -142,7 +147,17 @@
               <span class="min-w-0 text-meta font-medium text-textPrimary break-words">{finding.summary}</span>
             </div>
             <div class="font-mono text-micro text-textMuted break-all">
-              {finding.path ? `${finding.path}${finding.line === null ? "" : `:${finding.line}`}` : "No place in this change"}
+              {#if place}
+                <button
+                  type="button"
+                  class="text-accent hover:underline font-mono text-left break-all"
+                  data-testid="manvi-pr-review-jump"
+                  aria-label={`${place.path}:${place.line}, show in the diff`}
+                  onclick={() => onJump?.(place.path, place.line)}
+                >{place.path}:{place.line}</button>
+              {:else}
+                {finding.path ? `${finding.path}${finding.line === null ? "" : `:${finding.line}`}` : "No place in this change"}
+              {/if}
             </div>
             {#if finding.note}<p class="text-meta text-textMuted whitespace-pre-wrap break-words">{finding.note}</p>{/if}
             {#if finding.quote}

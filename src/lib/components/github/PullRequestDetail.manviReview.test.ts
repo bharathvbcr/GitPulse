@@ -18,7 +18,7 @@ const review: ManviReview = {
   withheld: "Manvi reviewed another commit than the one shown here.",
   summary: "<img src=x onerror=alert(1)>",
   findings: [
-    { severity: "high", summary: "<b>Bad</b>", note: "", quote: "<i>x</i>", persona: "security", path: "a.ts", line: 3 },
+    { severity: "high", summary: "<b>Bad</b>", note: "", quote: "<i>x</i>", persona: "security", path: "a.ts", line: 3, line_at_head: true },
   ],
   files_reviewed: 1,
   files_omitted: [{ path: "Cargo.lock", reason: "lockfile" }],
@@ -32,9 +32,24 @@ describe("Manvi's review in a pull request", () => {
     expect(render(ManviReviewSection, { props: { ...base, enabled: true } }).body).toContain("Review with Manvi");
     expect(read("./ManviReviewSection.svelte")).toContain("stored = view.config.manvi_pr_review === true;");
     expect(read("./ManviReviewSection.svelte")).toContain("void harnessStore.refreshAi();");
-    expect(read("./PullRequestDetail.svelte")).toContain(
-      "<ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />",
+    expect(read("./PullRequestDetail.svelte")).toMatch(
+      /<ManviReviewSection\s+\{repoPath\}\s+\{number\}\s+headOid=\{detail\.head_oid\}/,
     );
+  });
+
+  it("follows a finding to its line, unless the diff is of another commit", () => {
+    const draw = (props: object) => render(ManviReviewSection, { props: { ...base, enabled: true, review, ...props } }).body;
+    const linked = draw({ onJump: () => {} });
+    expect(linked).toMatch(/<button type="button"[^>]*aria-label="a\.ts:3, show in the diff"/);
+    expect(draw({})).not.toContain("manvi-pr-review-jump");
+    expect(draw({})).toContain("a.ts:3");
+    const [finding] = review.findings;
+    for (const other of [{ line_at_head: false }, { line: null }, { path: "" }]) {
+      const body = draw({ onJump: () => {}, review: { ...review, findings: [{ ...finding, ...other }] } });
+      expect(body).not.toContain("manvi-pr-review-jump");
+    }
+    // The page takes the link away while its files are of another head.
+    expect(read("./PullRequestDetail.svelte")).toContain('onJump={patchHead === "other" ? undefined : jumpToLine}');
   });
 
   it("shows text as text, a withheld verdict as none, and what was left out", () => {
