@@ -101,6 +101,12 @@ fn adv_l1_push_planned_refuses_every_flag_shape_outside_the_pair() {
         vec!["push", "--delete", "origin", "main"],
         vec!["push", "-d", "origin", "main"],
         vec!["push", "--tags", "origin"],
+        vec!["push", "--no-atomic", "origin", "main"],
+        vec!["push", "--no-follow-tags", "origin", "main"],
+        vec!["push", "--follow-tags", "--follow-tags", "origin", "main"],
+        vec!["push", "--atomic", "--atomic", "origin", "main"],
+        vec!["push", "--follow-tags=1", "origin", "main"],
+        vec!["push", "--atomic=1", "origin", "main"],
         vec!["push", "--all", "origin"],
         vec!["push", "--prune", "origin"],
         vec!["push", "origin", "--mirror"],
@@ -158,6 +164,16 @@ fn adv_l1_push_planned_accepts_harmless_reorderings() {
     }
 }
 
+#[test]
+fn adv_l1_push_planned_accepts_follow_tags_and_atomic() {
+    let pair = pair();
+    run(
+        &pair,
+        &["push", "--follow-tags", "--atomic", "origin", "main"],
+    )
+    .expect("--follow-tags and --atomic should be accepted by push_planned");
+}
+
 /// Lookalike dashes and flags in the branch slot never reach git as options.
 #[test]
 fn adv_l1_unicode_dashes_and_branch_slot_flags_do_not_become_options() {
@@ -179,9 +195,30 @@ fn adv_l1_unicode_dashes_and_branch_slot_flags_do_not_become_options() {
         );
     }
     for flag in ["--force", "-f", "--mirror", "--delete", "-d"] {
-        assert!(GitWriter::plan_push(&path(&pair.work), Some("origin"), Some(flag), true).is_err());
-        assert!(GitWriter::plan_push(&path(&pair.work), Some(flag), Some("main"), true).is_err());
-        assert!(GitWriter::plan_push(&path(&pair.work), None, Some(flag), false).is_err());
+        assert!(GitWriter::plan_push(
+            &path(&pair.work),
+            Some("origin"),
+            Some(flag),
+            true,
+            PushOptions::default()
+        )
+        .is_err());
+        assert!(GitWriter::plan_push(
+            &path(&pair.work),
+            Some(flag),
+            Some("main"),
+            true,
+            PushOptions::default()
+        )
+        .is_err());
+        assert!(GitWriter::plan_push(
+            &path(&pair.work),
+            None,
+            Some(flag),
+            false,
+            PushOptions::default()
+        )
+        .is_err());
     }
     assert_eq!(tip(pair.origin.path()), before);
 }
@@ -209,7 +246,13 @@ fn adv_l1_plan_push_refuses_a_plus_branch() {
     let pair = pair();
     for branch in ["+main", ":main", "a:b"] {
         for remote in [Some("origin"), None] {
-            let planned = GitWriter::plan_push(&path(&pair.work), remote, Some(branch), false);
+            let planned = GitWriter::plan_push(
+                &path(&pair.work),
+                remote,
+                Some(branch),
+                false,
+                PushOptions::default(),
+            );
             let message = planned.expect_err(branch);
             // `+` is the one refspec shape the ref-name rules allow, so it is
             // the one that carries the refspec explanation; `:` is refused

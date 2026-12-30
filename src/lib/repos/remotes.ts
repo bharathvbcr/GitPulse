@@ -57,6 +57,14 @@ export interface FetchOptions {
   unshallow?: boolean;
 }
 
+/** Mirrors the Rust `PushOptions` struct in `git_writer.rs`. */
+export interface PushOptions {
+  /** Push annotated tags reachable from the pushed commits (`--follow-tags`). */
+  follow_tags?: boolean;
+  /** Require the remote to update all refs or none (`--atomic`). */
+  atomic?: boolean;
+}
+
 /** Matches Rust `MAX_CLONE_DEPTH` for `--deepen` validation. */
 export const MAX_FETCH_DEEPEN = 1_000_000;
 

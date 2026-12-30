@@ -383,14 +383,22 @@ pub async fn cmd_push(
     branch: Option<String>,
     force: Option<bool>,
     shown_findings: Option<crate::engine::git_writer::ShownFindings>,
+    options: Option<PushOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let force = force.unwrap_or(false);
+        let options = options.unwrap_or_default();
         // A user action from here on, so the version probe a force push makes
         // while planning is admitted rather than shed under load; the command
         // guard would only mark it after the plan.
         crate::engine::process::mark_user_action(&repo_path);
-        let args = GitWriter::plan_push(&repo_path, remote.as_deref(), branch.as_deref(), force)?;
+        let args = GitWriter::plan_push(
+            &repo_path,
+            remote.as_deref(),
+            branch.as_deref(),
+            force,
+            options,
+        )?;
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();

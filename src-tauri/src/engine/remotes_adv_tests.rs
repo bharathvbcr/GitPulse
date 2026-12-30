@@ -412,8 +412,13 @@ fn push_with_a_path_in_the_branch_slot_is_refused() {
     git_in(dir.path(), &["commit", "--allow-empty", "-q", "-m", "x"]);
     let path = dir.path().to_str().unwrap();
     git_in(dir.path(), &["init", "-q", "--bare", "victim.git"]);
-    let planned =
-        crate::engine::git_writer::GitWriter::plan_push(path, None, Some("victim.git"), false);
+    let planned = crate::engine::git_writer::GitWriter::plan_push(
+        path,
+        None,
+        Some("victim.git"),
+        false,
+        crate::engine::git_writer::PushOptions::default(),
+    );
     assert!(planned.is_err(), "planned argv would run: {planned:?}");
 }
 
