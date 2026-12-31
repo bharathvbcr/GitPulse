@@ -317,8 +317,6 @@ const SYSTEMD_SERVICE_NAME: &str = "waylode-hygiene.service";
 const SYSTEMD_TIMER_NAME: &str = "waylode-hygiene.timer";
 #[cfg(any(target_os = "linux", test))]
 const SYSTEMD_OWNER: &str = "# Waylode repository hygiene v1";
-#[cfg(any(target_os = "linux", test))]
-const SYSTEMD_LEGACY_OWNER: &str = "# GitPulse repository hygiene v1";
 
 #[cfg(any(target_os = "linux", test))]
 fn validate_linux_executable(path: &Path) -> Result<&str, CommandError> {
@@ -377,7 +375,7 @@ fn systemd_unit_owned(path: &Path) -> Result<bool, CommandError> {
                 .take(16385)
                 .read_to_string(&mut text)
                 .map_err(|e| e.to_string())?;
-            let has_owner = text.contains(SYSTEMD_OWNER) || text.contains(SYSTEMD_LEGACY_OWNER);
+            let has_owner = text.contains(SYSTEMD_OWNER);
             if text.len() > 16384 || !has_owner {
                 return Err("Existing systemd unit is not owned by Waylode; preserved it".into());
             }
@@ -545,11 +543,7 @@ const WINDOWS_TASK_NAME: &str = "WaylodeHygiene";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_OWNER: &str = "<!-- Waylode repository hygiene v1 -->";
 #[cfg(any(target_os = "windows", test))]
-const WINDOWS_LEGACY_OWNER: &str = "<!-- GitPulse repository hygiene v1 -->";
-#[cfg(any(target_os = "windows", test))]
 const WINDOWS_OWNER_DESCRIPTION: &str = "Waylode repository hygiene v1";
-#[cfg(any(target_os = "windows", test))]
-const WINDOWS_LEGACY_OWNER_DESCRIPTION: &str = "GitPulse repository hygiene v1";
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone)]
@@ -614,10 +608,7 @@ fn windows_task_xml(executable: &str) -> String {
 
 #[cfg(any(target_os = "windows", test))]
 fn windows_task_owned(xml: &str) -> bool {
-    xml.contains(WINDOWS_OWNER)
-        || xml.contains(WINDOWS_LEGACY_OWNER)
-        || xml.contains(WINDOWS_OWNER_DESCRIPTION)
-        || xml.contains(WINDOWS_LEGACY_OWNER_DESCRIPTION)
+    xml.contains(WINDOWS_OWNER) || xml.contains(WINDOWS_OWNER_DESCRIPTION)
 }
 
 #[cfg(any(target_os = "windows", test))]
