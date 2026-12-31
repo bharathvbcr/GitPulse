@@ -11969,11 +11969,19 @@ pub(crate) mod tests {
             assert!(!held(&line_into(&state, &repo, &token)));
             press(b"\x1b", origin);
             let answer = line_into(&state, &repo, &token);
-            assert!(answer.contains("input_pending"), "{origin:?}: {answer}");
-            assert!(answer.contains("ctrl+c"), "{origin:?}: {answer}");
+            assert!(
+                answer.contains("input_pending"),
+                "{origin:?}: {}",
+                code_of(&answer)
+            );
+            assert!(
+                answer.contains("ctrl+c"),
+                "{origin:?}: {}",
+                code_of(&answer)
+            );
             press(b"\x03", InputOrigin::Orchestrator);
             let answer = line_into(&state, &repo, &token);
-            assert!(!held(&answer), "{origin:?}: {answer}");
+            assert!(!held(&answer), "{origin:?}: {}", code_of(&answer));
         }
     }
 
@@ -12164,6 +12172,25 @@ pub(crate) mod tests {
         why_not_sent(state, repo, token).contains("child_not_idle")
     }
 
+    /// The code of a refusal, for the message of a failed assertion. The text behind it can name a
+    /// session or a path, and those stay out of a log.
+    #[cfg(unix)]
+    fn code_of(refusal: &str) -> &'static str {
+        const CODES: [&str; 6] = [
+            "agent_at_work",
+            "child_needs_human_input",
+            "child_not_idle",
+            "child_state_unseen",
+            "human_typing_active",
+            "input_pending",
+        ];
+        match CODES.into_iter().find(|code| refusal.contains(code)) {
+            Some(code) => code,
+            None if refusal.is_empty() => "sent",
+            None => "none of the known codes",
+        }
+    }
+
     /// Why a send to `term-100-b` with `if_idle` did not go through; empty when it did.
     #[cfg(unix)]
     fn why_not_sent(state: &TerminalSessions, repo: &str, token: &str) -> String {
@@ -12277,11 +12304,11 @@ pub(crate) mod tests {
                             ..scanned_claude(&repo, own, process.pid())
                         }]));
                     let why = why_not_sent(&state, &repo, &token);
-                    assert!(why.contains("input_pending"), "{case}: {why}");
+                    assert!(why.contains("input_pending"), "{case}: {}", code_of(&why));
                     person_presses(&state, b"\r");
                     let why = why_not_sent(&state, &repo, &token);
-                    assert!(!why.contains("input_pending"), "{case}: {why}");
-                    assert!(!why.contains("child_not_idle"), "{case}: {why}");
+                    assert!(!why.contains("input_pending"), "{case}: {}", code_of(&why));
+                    assert!(!why.contains("child_not_idle"), "{case}: {}", code_of(&why));
                 }
             }
 
@@ -12289,7 +12316,11 @@ pub(crate) mod tests {
             let (state, _guard, repo, token) = idle_agent("claude");
             person_presses(&state, escape);
             let why = why_not_sent(&state, &repo, &token);
-            assert!(!why.contains("input_pending"), "{escape:?}: {why}");
+            assert!(
+                !why.contains("input_pending"),
+                "{escape:?}: {}",
+                code_of(&why)
+            );
             assert!(state.orchestration.can_deliver_peer_wake("term-100-b"));
         }
     }
@@ -12927,8 +12958,8 @@ pub(crate) mod tests {
         report("prompt_submitted", "next");
         report("turn_finished", "next");
         let why = why_not_sent(&state, &repo, &token);
-        assert!(!why.contains("input_pending"), "{why}");
-        assert!(!why.contains("child_not_idle"), "{why}");
+        assert!(!why.contains("input_pending"), "{}", code_of(&why));
+        assert!(!why.contains("child_not_idle"), "{}", code_of(&why));
         close_child(&state, &repo).expect("it was interrupted");
     }
 
@@ -13941,7 +13972,7 @@ pub(crate) mod tests {
 
         says("running");
         let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
-        assert!(err.starts_with("agent_at_work: "), "{err}");
+        assert!(err.starts_with("agent_at_work: "), "{}", code_of(&err));
         let swept =
             teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
         assert_eq!(swept["closed_terminals"], json!([]), "{swept}");
