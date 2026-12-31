@@ -2628,13 +2628,97 @@ tool_args! {
 
 const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
-const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
+const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs", "content", "chunks"];
+const LAND_PROPOSAL_CHUNK_KINDS: &[&str] = &[
+    "accept_ours",
+    "accept_theirs",
+    "accept_both_ours_first",
+    "accept_both_theirs_first",
+    "custom",
+    "unresolved",
+];
+
+tool_args! {
+    struct LandProposalChunkChoiceArg {
+        kind: String = Spec::one_of(
+            "Per-chunk conflict resolution: 'accept_ours', 'accept_theirs', 'accept_both_ours_first', 'accept_both_theirs_first', 'custom', or 'unresolved'",
+            LAND_PROPOSAL_CHUNK_KINDS,
+        ),
+        custom: Option<String> = Spec::bytes(
+            "Custom replacement text when kind is 'custom'",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct CommitSessionContextArg {
+        session_id: String = Spec::bytes(
+            "Stable agent or user session identifier recorded on the landed commit",
+            1,
+            256,
+        ),
+        actor_kind: Option<String> = Spec::bytes(
+            "Actor kind (e.g. 'claude', 'codex', 'cursor', 'human')",
+            1,
+            64,
+        ),
+        transcript_path: Option<String> = Spec::bytes(
+            "Optional local transcript path associated with the session",
+            1,
+            4096,
+        ),
+        summary: Option<String> = Spec::chars(
+            "Optional short summary of the session episode",
+            1,
+            1024,
+        ),
+    }
+}
+
+impl CommitSessionContextArg {
+    fn into_context(self) -> crate::engine::git_writer::CommitSessionContext {
+        crate::engine::git_writer::CommitSessionContext {
+            session_id: self.session_id,
+            actor_kind: self.actor_kind.unwrap_or_default(),
+            transcript_path: self.transcript_path,
+            summary: self.summary,
+        }
+    }
+}
+
+tool_args! {
+    struct ResolveConflictsFileArg {
+        file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
+        revision: String = Spec::bytes(
+            "Optimistic-concurrency revision token returned by preview mode",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct ResolveConflictsArgs {
+        repo_path: String = repo_spec(),
+        apply: Option<bool> = Spec::flag(
+            "When true, write and stage deterministically resolved files after verifying expected_revisions and harness policy; when false or omitted, preview only without modifying the working tree or index",
+        ),
+        expected_revisions: Option<Vec<ResolveConflictsFileArg>> = Spec::ObjArray {
+            desc: "Expected per-file revision tokens from preview mode; required when apply is true and eligible files exist",
+            min_items: 0,
+            max_items: 512,
+            item: ResolveConflictsFileArg::object_schema,
+        },
+    }
+}
 
 tool_args! {
     struct LandProposalResolutionArg {
         file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
         choice: String = Spec::one_of(
-            "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+            "Resolution choice: 'accept_proposal', 'ours', 'theirs', 'content', or 'chunks'",
             LAND_PROPOSAL_CHOICES,
         ),
         revision: Option<String> = Spec::bytes(
@@ -2642,6 +2726,17 @@ tool_args! {
             1,
             128,
         ),
+        content: Option<String> = Spec::bytes(
+            "Full merged UTF-8 file text when choice is 'content'",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+        chunks: Option<Vec<LandProposalChunkChoiceArg>> = Spec::ObjArray {
+            desc: "Ordered per-chunk resolution choices when choice is 'chunks'",
+            min_items: 1,
+            max_items: 512,
+            item: LandProposalChunkChoiceArg::object_schema,
+        },
         hold_reason: Option<String> = Spec::bytes(
             "Optional non-empty hold reason; any held file blocks landing",
             1,
@@ -2726,6 +2821,14 @@ tool_args! {
             1,
             4096,
         ),
+        session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional originating agent/user session provenance recorded on the landed commit",
+            schema: CommitSessionContextArg::object_schema,
+        },
+        resolver_session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional conflict-resolver session provenance recorded on the landed commit",
+            schema: CommitSessionContextArg::object_schema,
+        },
         origin: Option<String> = Spec::one_of(
             "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
@@ -5997,6 +6100,34 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
+        mutating_tool(
+            "waylode_resolve_conflicts",
+            "Preview or apply deterministic Tier 1 / Tier 2 conflict resolution",
+            "Runs local-first deterministic Tier 1 (imports, JSON/TOML manifests, lockfiles) and Tier 2 (DevMap symbol-disjoint) conflict resolution across conflicted working-tree files with zero LLM calls and fail-closed semantics. In preview mode (apply: false or omitted), returns per-file verdicts, resolution tiers, and optimistic revision tokens without modifying the working tree or index. In apply mode (apply: true), verifies every eligible file's revision token against expected_revisions and routes every file write and index stage through harness policy checks.",
+            ResolveConflictsArgs::properties(),
+            &ResolveConflictsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "apply": { "type": "boolean" },
+                    "total_conflicted": { "type": "integer", "minimum": 0 },
+                    "resolved_count": { "type": "integer", "minimum": 0 },
+                    "applied_count": { "type": "integer", "minimum": 0 },
+                    "unresolved_count": { "type": "integer", "minimum": 0 },
+                    "stopped_on_error": { "type": ["string", "null"] },
+                    "policy": { "type": ["object", "null"] },
+                    "files": { "type": "array" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": [
+                    "ok", "repo_path", "apply", "total_conflicted",
+                    "resolved_count", "applied_count", "unresolved_count", "files"
+                ]
+            }),
+            false,
+        ),
         tool(
             "waylode_stack_info",
             "Inspect stacked branch hierarchy and restack status",
@@ -6627,7 +6758,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (108 canonical tools listed by default: 95 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_resolve_conflicts, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_resolve_conflicts, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -9112,6 +9243,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
         "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
+        "waylode_resolve_conflicts" => handle_resolve_conflicts(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
@@ -11054,135 +11186,54 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     .line(),
             )?;
 
-            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
-
             let resolution_args = a.resolutions.unwrap_or_default();
-            if resolution_args.is_empty() {
-                return Err(
-                    "action 'land' requires per-file resolutions; tree_oid only checks the tree they build".to_string(),
-                );
-            }
-
-            let mut parsed_resolutions = Vec::with_capacity(resolution_args.len());
-            let mut choice_by_path: HashMap<String, (&str, Option<String>)> =
-                HashMap::with_capacity(resolution_args.len());
-            for item in &resolution_args {
-                let choice = match item.choice.as_str() {
-                    "accept_proposal" => ProposalResolutionChoice::AcceptProposal,
-                    "ours" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours),
-                    "theirs" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs),
-                    other => {
-                        return Err(format!("unsupported proposal resolution choice {other:?}"))
-                    }
-                };
-                choice_by_path.insert(
-                    item.file_path.clone(),
-                    (item.choice.as_str(), item.hold_reason.clone()),
-                );
-                parsed_resolutions.push(ProposalFileResolution {
-                    file_path: item.file_path.clone(),
-                    revision: item.revision.clone(),
-                    choice,
-                });
-            }
-
-            let built = build_proposal_tree_for_landing(
-                &a.repo_path,
-                &BuildProposalTreeRequest {
-                    proposal_ref: exact_ref.clone(),
-                    expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
-                    target_tip_oid: a.expected_target_tip_oid.clone(),
-                    resolutions: parsed_resolutions,
-                },
-                a.tree_oid.as_deref(),
-            )
-            .map_err(CommandError::into_message)?;
-
-            let global_held = a.held.unwrap_or(false);
-            let mut verdicts: Vec<lp::FileResolutionVerdict> = built
-                .keys
-                .into_iter()
-                .map(|key| {
-                    let entry = choice_by_path.get(&key.path);
-                    let hold = entry
-                        .and_then(|(_, h)| h.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(reason) = hold {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            reason.to_string(),
-                        )
-                    } else if global_held {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            "held for manual review",
-                        )
-                    } else if matches!(entry.map(|(c, _)| *c), Some("ours" | "theirs")) {
-                        lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
-                    } else {
-                        lp::FileResolutionVerdict::proposed_by_model(key, None, None)
-                    }
-                })
-                .collect();
-            if verdicts.is_empty() {
-                let dummy_key = lp::ConflictFileKey::new(
-                    "proposal",
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "100644",
-                    "100644",
-                    "100644",
-                );
-                let v = if global_held {
-                    lp::FileResolutionVerdict::held(
-                        dummy_key,
-                        lp::ResolutionOrigin::Model,
-                        "held for manual review",
+            let specs: Vec<crate::engine::conflict_service::ProposalFileResolutionSpec> =
+                resolution_args
+                    .into_iter()
+                    .map(
+                        |item| crate::engine::conflict_service::ProposalFileResolutionSpec {
+                            file_path: item.file_path,
+                            choice: item.choice,
+                            revision: item.revision,
+                            content: item.content,
+                            chunks: item.chunks.map(|chunks| {
+                                chunks
+                                    .into_iter()
+                                    .map(|c| {
+                                        crate::engine::conflict_service::ProposalChunkChoiceSpec {
+                                            kind: c.kind,
+                                            custom: c.custom,
+                                        }
+                                    })
+                                    .collect()
+                            }),
+                            hold_reason: item.hold_reason,
+                        },
                     )
-                } else {
-                    lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
-                };
-                verdicts.push(v);
-            }
+                    .collect();
 
-            let resolver = a
-                .resolver
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.resolver.trim().is_empty()).then(|| pkg.summary.resolver.clone())
-                })
-                .unwrap_or_else(|| "waylode-mcp".to_string());
-            let requested_by = a
-                .requested_by
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.requested_by.trim().is_empty())
-                        .then(|| pkg.summary.requested_by.clone())
-                })
-                .unwrap_or_else(|| "mcp-agent".to_string());
-
-            match global_land_queue().land_resolved_proposal(ResolvedProposalLandRequest {
-                repo,
-                proposal_ref: exact_ref,
-                target_branch,
-                expected_proposal_commit_oid: a.expected_proposal_commit_oid,
-                expected_target_tip_oid: built.target_tip_oid,
-                tree_oid: built.tree_oid,
-                answer: lp::LandAnswer { files: verdicts },
-                resolver,
-                requested_by,
-                commit_message: a.commit_message,
-                session: None,
-                resolver_session: None,
+            match crate::engine::conflict_service::land_proposal_headless_with_route(
+                crate::engine::conflict_service::HeadlessProposalLandRequest {
+                    repo_path: a.repo_path.clone(),
+                    proposal_ref: exact_ref,
+                    target_branch,
+                    expected_proposal_commit_oid: a.expected_proposal_commit_oid,
+                    expected_target_tip_oid: a.expected_target_tip_oid,
+                    tree_oid: a.tree_oid,
+                    resolutions: specs,
+                    held: a.held.unwrap_or(false),
+                    resolver: a.resolver,
+                    default_resolver: "waylode-mcp",
+                    requested_by: a.requested_by,
+                    default_requested_by: "mcp-agent",
+                    commit_message: a.commit_message,
+                    session: a.session.map(CommitSessionContextArg::into_context),
+                    resolver_session: a
+                        .resolver_session
+                        .map(CommitSessionContextArg::into_context),
+                },
                 route,
-                cancel: None,
-            }) {
+            ) {
                 Ok(outcome) => Ok(json!({
                     "ok": true,
                     "action": "land",
@@ -11220,6 +11271,54 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),
     }
+}
+
+fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
+    use crate::engine::conflict_service::{
+        auto_resolve_all_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
+    };
+
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+
+    let apply = a.apply.unwrap_or(false);
+    let route = HostRoute::tool(McpTool::ResolveConflicts, false);
+    let request = AutoResolveAllRequest {
+        apply,
+        expected_revisions: a
+            .expected_revisions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| AutoResolveBatchFileInput {
+                file_path: entry.file_path,
+                revision: entry.revision,
+            })
+            .collect(),
+    };
+
+    let outcome = auto_resolve_all_conflicts_with_gate(
+        &a.repo_path,
+        &request,
+        |file, op| crate::harness::guard_file(&a.repo_path, file, op),
+        |argv| route.guard(&a.repo_path, argv),
+    )
+    .map_err(CommandError::into_message)?;
+
+    let ok = outcome.stopped_on_error.is_none();
+    let error = outcome.stopped_on_error.clone();
+    Ok(json!({
+        "ok": ok,
+        "repo_path": a.repo_path,
+        "apply": outcome.apply,
+        "total_conflicted": outcome.total_conflicted,
+        "resolved_count": outcome.resolved_count,
+        "applied_count": outcome.applied_count,
+        "unresolved_count": outcome.unresolved_count,
+        "stopped_on_error": outcome.stopped_on_error,
+        "policy": outcome.policy,
+        "files": outcome.files,
+        "error": error,
+    }))
 }
 
 /// How many commits a stack is first read from here. What forks off further down is
@@ -12870,6 +12969,7 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
+                            | "waylode_resolve_conflicts"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -13902,6 +14002,10 @@ mod tests {
         (
             "waylode_land_proposals",
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
+        ),
+        (
+            "waylode_resolve_conflicts",
+            "no fixture repository has conflicted working-tree files; bounds are held by conflict_service tests",
         ),
         (
             "waylode_stack_restack",
@@ -15200,6 +15304,14 @@ mod tests {
             json!({
                 "repo_path": wt_repo,
                 "action": "list",
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_resolve_conflicts",
+            json!({
+                "repo_path": wt_repo,
+                "apply": false,
             }),
             &mut validated,
         );
@@ -19578,6 +19690,7 @@ mod tests {
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
             ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
+            ("waylode_resolve_conflicts", ResolveConflictsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -19758,6 +19871,7 @@ mod tests {
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
                 ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
+                ("waylode_resolve_conflicts", ResolveConflictsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),

@@ -832,10 +832,26 @@ fn rewrite(
         {
             BranchReplay::NewTip(tip) => tip,
             BranchReplay::Conflict => {
-                return Err(Stopped {
-                    status: RestackStatus::Conflict,
-                    why: format!("its commits conflict with '{onto}'"),
-                })
+                let mut budget =
+                    crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+                match crate::engine::conflict_service::try_deterministic_replay_branch(
+                    repo,
+                    onto_oid,
+                    &fork_point,
+                    &old_tip,
+                    &mut budget,
+                    &mut |argv| checks.ask(argv),
+                )
+                .map_err(failed)?
+                {
+                    BranchReplay::NewTip(tip) => tip,
+                    BranchReplay::Conflict => {
+                        return Err(Stopped {
+                            status: RestackStatus::Conflict,
+                            why: format!("its commits conflict with '{onto}'"),
+                        })
+                    }
+                }
             }
         }
     };

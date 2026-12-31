@@ -2648,13 +2648,53 @@
           "additionalProperties": false,
           "properties": {
             "choice": {
-              "description": "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+              "description": "Resolution choice: 'accept_proposal', 'ours', 'theirs', 'content', or 'chunks'",
               "enum": [
                 "accept_proposal",
                 "ours",
-                "theirs"
+                "theirs",
+                "content",
+                "chunks"
               ],
               "maxLength": 32,
+              "type": "string"
+            },
+            "chunks": {
+              "description": "Ordered per-chunk resolution choices when choice is 'chunks'",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "custom": {
+                    "description": "Custom replacement text when kind is 'custom' (at most 16777216 bytes, UTF-8)",
+                    "maxLength": 16777216,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "Per-chunk conflict resolution: 'accept_ours', 'accept_theirs', 'accept_both_ours_first', 'accept_both_theirs_first', 'custom', or 'unresolved'",
+                    "enum": [
+                      "accept_ours",
+                      "accept_theirs",
+                      "accept_both_ours_first",
+                      "accept_both_theirs_first",
+                      "custom",
+                      "unresolved"
+                    ],
+                    "maxLength": 32,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              "maxItems": 512,
+              "minItems": 1,
+              "type": "array"
+            },
+            "content": {
+              "description": "Full merged UTF-8 file text when choice is 'content' (at most 16777216 bytes, UTF-8)",
+              "maxLength": 16777216,
               "type": "string"
             },
             "file_path": {
@@ -2691,6 +2731,74 @@
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
+      },
+      "resolver_session": {
+        "additionalProperties": false,
+        "description": "Optional conflict-resolver session provenance recorded on the landed commit",
+        "properties": {
+          "actor_kind": {
+            "description": "Actor kind (e.g. 'claude', 'codex', 'cursor', 'human') (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "description": "Stable agent or user session identifier recorded on the landed commit (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Optional short summary of the session episode (at most 1024 characters)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transcript_path": {
+            "description": "Optional local transcript path associated with the session (at most 4096 bytes, UTF-8)",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "session": {
+        "additionalProperties": false,
+        "description": "Optional originating agent/user session provenance recorded on the landed commit",
+        "properties": {
+          "actor_kind": {
+            "description": "Actor kind (e.g. 'claude', 'codex', 'cursor', 'human') (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "description": "Stable agent or user session identifier recorded on the landed commit (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Optional short summary of the session episode (at most 1024 characters)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transcript_path": {
+            "description": "Optional local transcript path associated with the session (at most 4096 bytes, UTF-8)",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
       },
       "source_oid": {
         "description": "40-character commit OID for read/drop/land when ref_name is omitted (at most 64 bytes, UTF-8)",
@@ -3805,6 +3913,52 @@
     "required": [
       "repo_path",
       "commit_sha"
+    ],
+    "type": "object"
+  },
+  "waylode_resolve_conflicts": {
+    "additionalProperties": false,
+    "properties": {
+      "apply": {
+        "description": "When true, write and stage deterministically resolved files after verifying expected_revisions and harness policy; when false or omitted, preview only without modifying the working tree or index",
+        "type": "boolean"
+      },
+      "expected_revisions": {
+        "description": "Expected per-file revision tokens from preview mode; required when apply is true and eligible files exist",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "file_path": {
+              "description": "Repo-relative conflicted file path (at most 1024 bytes, UTF-8)",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision": {
+              "description": "Optimistic-concurrency revision token returned by preview mode (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "revision"
+          ],
+          "type": "object"
+        },
+        "maxItems": 512,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },

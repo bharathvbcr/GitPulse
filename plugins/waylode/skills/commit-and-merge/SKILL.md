@@ -106,7 +106,7 @@ A branch is **locked-in** when any of these is true:
 
 ## Before you start
 
-1. **Orient.** Call `waylode_insights`, `waylode_sessions`, `waylode_worktree_radar`, and `waylode_land_proposals` (`action: "list"`). Check each facet's `ok`: a facet that could not scan has not come back clean.
+1. **Orient.** Call `waylode_insights`, `waylode_sessions`, `waylode_worktree_radar`, `waylode_resolve_conflicts` (preview mode if conflicts exist), and `waylode_land_proposals` (`action: "list"`). Check each facet's `ok`: a facet that could not scan has not come back clean.
 2. **Two-layer integration locking.**
    - **Layer 1 — Engine mutation lock (automatic):** Waylode's Rust engine (`waylode_worktree_merge` and `waylode_worktree_merge_batch`) automatically serializes ref and checkout mutations across processes via a kernel-released `flock` at `"$(git rev-parse --path-format=absolute --git-common-dir)/gitpulse/mutation.lock"`, and coordinates hot-file conflicts via sorted-path SQLite WAL FIFO tickets (`<common>/gitpulse/land_tickets.sqlite`). Never create a directory lock just to make a single `waylode_worktree_merge` call.
    - **Layer 2 — Coordinator run lock (multi-step gate/merge runs):** Multi-step workflows (`waylode:commit-and-merge`, `waylode:merge-train`, `waylode:merge-prs`, `waylode:wrap-up`) serialize the integration worktree and gate runs using an atomic lock directory at:

@@ -184,10 +184,10 @@ pub(super) fn strictest_verdict(
 /// by a later clean pass. Interior mutability because the gate closures the
 /// engines take are `Fn`, and two closures (command and file) feed one fold.
 #[derive(Default)]
-pub(super) struct VerdictFold(std::cell::RefCell<Option<crate::harness::PolicyVerdict>>);
+pub(crate) struct VerdictFold(std::cell::RefCell<Option<crate::harness::PolicyVerdict>>);
 
 impl VerdictFold {
-    pub(super) fn record(&self, verdict: crate::harness::PolicyVerdict) {
+    pub(crate) fn record(&self, verdict: crate::harness::PolicyVerdict) {
         let mut slot = self.0.borrow_mut();
         *slot = Some(match slot.take() {
             Some(previous) => strictest_verdict(previous, verdict),
@@ -196,7 +196,7 @@ impl VerdictFold {
     }
 
     /// Judges nothing yet: `None`, never a fabricated allow.
-    pub(super) fn finish(self) -> Option<crate::harness::PolicyVerdict> {
+    pub(crate) fn finish(self) -> Option<crate::harness::PolicyVerdict> {
         self.0.into_inner()
     }
 }

@@ -654,6 +654,7 @@ export type PrDependencyPolicy = "strict" | "stacked_only";
 export type PrPlanActionKind =
   | "merge"
   | "close_duplicate"
+  | "auto_resolvable_conflict"
   | "skip_conflict"
   | "skip_dependency"
   | "skip_cycle"
@@ -776,6 +777,7 @@ export interface PrPlanAction {
   patch_id: string;
   has_conflicts: boolean;
   conflict_files: string[];
+  auto_resolution_tiers?: string[];
   is_locked_in: boolean;
   delete_branch: boolean;
   reason: string;

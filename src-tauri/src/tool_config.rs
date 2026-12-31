@@ -5062,6 +5062,7 @@ use McpFamily::{Awake, Browser, Delegation, Devmap, Insights, Tasks, Terminal, W
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_resolve_conflicts", &[Worktrees]),
     ("waylode_checkpoint_restore", &[Worktrees]),
     ("waylode_turn_checkpoints", &[Worktrees]),
     ("waylode_stack_restack", &[Worktrees]),

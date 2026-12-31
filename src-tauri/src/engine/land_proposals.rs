@@ -838,7 +838,7 @@ pub struct SweepReport {
 
 // ── Quarantined Git Plumbing Helpers ─────────────────────────────────────────
 
-fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
+pub(crate) fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
     let objects = resolve_git_common_dir(repo)?.join("objects");
     if !objects.is_absolute() || !objects.is_dir() {
         return Err(format!(
@@ -1913,26 +1913,46 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
+    inspect_merge_conflicts_in_quarantine_with_base(
+        repo,
+        quarantine,
+        alternates,
+        None,
+        ours_commit,
+        theirs_commit,
+    )
+}
+
+/// Same as [`inspect_merge_conflicts_in_quarantine`], with an optional explicit
+/// `--merge-base=<oid>` (used when replaying a single commit `c` with base `c^`).
+pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    merge_base_override: Option<&str>,
+    ours_commit: &str,
+    theirs_commit: &str,
+) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
     }
+    if let Some(base) = merge_base_override {
+        if !is_full_oid(base) {
+            return Err("Merge base override must be a full commit OID".into());
+        }
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
 
-    let run = without_lazy_fetch(|| {
-        quarantine.run(
-            repo,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--messages",
-                "-z",
-                ours_commit,
-                theirs_commit,
-            ],
-            deadline,
-        )
-    })
-    .map_err(|e| CommandError::plain(e.to_string()))?;
+    let merge_base_flag = merge_base_override.map(|base| format!("--merge-base={base}"));
+    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--messages", "-z"];
+    if let Some(ref flag) = merge_base_flag {
+        args.push(flag.as_str());
+    }
+    args.push(ours_commit);
+    args.push(theirs_commit);
+
+    let run = without_lazy_fetch(|| quarantine.run(repo, &args, deadline))
+        .map_err(|e| CommandError::plain(e.to_string()))?;
 
     if !matches!(run.status_code, 0 | 1) {
         return Err(format!(

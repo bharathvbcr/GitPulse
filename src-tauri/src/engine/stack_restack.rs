@@ -732,10 +732,26 @@ pub(crate) fn apply(
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {
-                    return Err(plan.refused(format!(
-                        "the commits of '{}' conflict with '{}'",
-                        step.branch, plan.onto
-                    )))
+                    let mut budget =
+                        crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+                    match crate::engine::conflict_service::try_deterministic_replay_branch(
+                        repo,
+                        &below_new,
+                        &below,
+                        &step.old_tip,
+                        &mut budget,
+                        &mut |argv| checks.ask(argv),
+                    )
+                    .map_err(|error| failed(&step.branch, error))?
+                    {
+                        BranchReplay::NewTip(tip) => tip,
+                        BranchReplay::Conflict => {
+                            return Err(plan.refused(format!(
+                                "the commits of '{}' conflict with '{}'",
+                                step.branch, plan.onto
+                            )))
+                        }
+                    }
                 }
             }
         };

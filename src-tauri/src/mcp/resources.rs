@@ -325,6 +325,7 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                                 | "waylode_worktree_merge_batch"
                                 | "waylode_worktree_commit"
                                 | "waylode_land_proposals"
+                                | "waylode_resolve_conflicts"
                                 | "waylode_checkpoint_restore"
                         )
                     })

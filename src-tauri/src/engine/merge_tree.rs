@@ -280,12 +280,27 @@ pub(crate) fn prepare_with_message(
             paths,
             paths_total,
         } => {
-            return Err(IntegrateFailure::Conflict {
-                message: conflict_message(branch, target, &paths, paths_total),
-                paths,
-                total: paths_total,
-                candidate: tree,
-            });
+            let mut budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+            if let Some(resolved) = crate::engine::conflict_service::try_auto_resolve_odb_merge(
+                repo,
+                target_sha,
+                branch_sha,
+                None,
+                &tree,
+                &mut budget,
+                gate,
+            )
+            .map_err(refused)?
+            {
+                resolved.tree_oid
+            } else {
+                return Err(IntegrateFailure::Conflict {
+                    message: conflict_message(branch, target, &paths, paths_total),
+                    paths,
+                    total: paths_total,
+                    candidate: tree,
+                });
+            }
         }
     };
 

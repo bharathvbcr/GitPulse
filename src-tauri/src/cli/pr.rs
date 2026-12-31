@@ -674,6 +674,9 @@ pub fn run(cmd: PrCommand) -> i32 {
                             let label = match step.action {
                                 PrPlanActionKind::Merge => "merge",
                                 PrPlanActionKind::CloseDuplicate => "close_duplicate",
+                                PrPlanActionKind::AutoResolvableConflict => {
+                                    "auto_resolvable_conflict"
+                                }
                                 PrPlanActionKind::SkipConflict => "skip_conflict",
                                 PrPlanActionKind::SkipDependency => "skip_dependency",
                                 PrPlanActionKind::SkipCycle => "skip_cycle",
