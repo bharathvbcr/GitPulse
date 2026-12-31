@@ -68,6 +68,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A changed default agent starts with its own model.** Changing the default agent while a
   new-thread form was open kept the model of the agent before, and could save that model
   as Antigravity's default.
+- **"Save this host" is no longer offered for a container runner.** Typing the alias of one
+  as the host of a new Manvi thread offered to save it, and saving always failed because the
+  alias was taken.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
