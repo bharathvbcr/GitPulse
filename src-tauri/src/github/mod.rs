@@ -1178,6 +1178,10 @@ pub fn check_stack_base(
             let tracked = |remote: &str| format!("refs/remotes/{remote}/{base}");
             let remotes = remote_choice::remotes_at(&remote_v, repository, resolve);
             let refs: Vec<String> = remotes.iter().map(|(name, _)| tracked(name)).collect();
+            // Without a pattern, git would list every ref there is.
+            if refs.is_empty() {
+                return Ok(());
+            }
             let mut args = vec!["for-each-ref", "--format=%(refname)"];
             args.extend(refs.iter().map(String::as_str));
             let seen = git_text(&repo, &args)?;
