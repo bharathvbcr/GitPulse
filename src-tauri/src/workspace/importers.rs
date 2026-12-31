@@ -2167,7 +2167,8 @@ const CLIENT_FOLDER_CHARS: usize = 200;
 /// A folder in another Git client's list.
 struct ClientFolder {
     name: String,
-    /// The client's file, a count, the folder around this one, and its name.
+    /// The client's file, the client's own id of the folder or else a count, the
+    /// folder around this one, and its name.
     /// Folders are told apart by it, and the import window shows the last two
     /// parts of it when two groups have one name.
     id: PathBuf,
@@ -2178,11 +2179,13 @@ struct ClientFolders<'a> {
     /// What a folder at the top is said to be in.
     client: &'a str,
     /// How many folders had each name inside a folder of each name.
-    seen: BTreeMap<(String, String), usize>,
+    seen: BTreeMap<(String, String), i64>,
 }
 
 impl ClientFolders<'_> {
-    fn folder(&mut self, name: &str, around: Option<&str>) -> ClientFolder {
+    /// `own_id` is the id that the client gives the folder. It stays the same when
+    /// the client writes its file in another order, which a count does not.
+    fn folder(&mut self, own_id: Option<i64>, name: &str, around: Option<&str>) -> ClientFolder {
         let name: String = name.chars().take(CLIENT_FOLDER_CHARS).collect();
         let around: String = around
             .unwrap_or(self.client)
@@ -2192,10 +2195,13 @@ impl ClientFolders<'_> {
         // A separator in a name would add a part.
         let part = |name: &str| name.replace(['/', '\\'], "_");
         let (around, last) = (part(&around), part(&name));
-        let count = self.seen.entry((around.clone(), last.clone())).or_default();
-        *count += 1;
+        let number = own_id.unwrap_or_else(|| {
+            let count = self.seen.entry((around.clone(), last.clone())).or_default();
+            *count += 1;
+            *count
+        });
         let file = self.file.display();
-        let id = PathBuf::from(format!("{file}/{count}/{around}/{last}"));
+        let id = PathBuf::from(format!("{file}/{number}/{around}/{last}"));
         ClientFolder { name, id }
     }
 }
@@ -2238,7 +2244,7 @@ fn extract_tower_plist_node(
                 .and_then(PlistValue::as_array)
             {
                 let inside = name.filter(|_| raw_path.is_none()).map(|name| {
-                    folders.folder(name, current_group.map(|folder| folder.name.as_str()))
+                    folders.folder(None, name, current_group.map(|folder| folder.name.as_str()))
                 });
                 let next_group = inside.as_ref().or(current_group);
                 for child in children {
@@ -2271,6 +2277,14 @@ fn scan_fork_categories(list: &Value, file: &Path, acc: &mut Accumulator) -> boo
     let (Some(categories), Some(repositories)) = (rows("categories"), rows("repositories")) else {
         return false;
     };
+    // Fork's own list is flat. One with folders in it is another file that has both keys.
+    let is_folder = |row: &Value| {
+        let holds = |key: &&str| row.get(key).is_some_and(|v| v.is_array() || v.is_object());
+        row.get("path").is_none() && GENERIC_FOLDER_KEYS.iter().any(holds)
+    };
+    if repositories.iter().any(is_folder) {
+        return false;
+    }
     let text = |row: &'_ Value, key: &str| -> Option<String> {
         let text = row.get(key)?.as_str()?.trim();
         (!text.is_empty()).then(|| text.to_owned())
@@ -2308,9 +2322,9 @@ fn scan_fork_categories(list: &Value, file: &Path, acc: &mut Accumulator) -> boo
         };
         let parent = row.get("parentId").and_then(Value::as_i64);
         let group = named(parent).map(|(id, name, around)| {
-            &*groups
-                .entry(id)
-                .or_insert_with(|| folders.folder(name, named(around).map(|(_, name, _)| name)))
+            &*groups.entry(id).or_insert_with(|| {
+                folders.folder(Some(id), name, named(around).map(|(_, name, _)| name))
+            })
         });
         acc.push_repo(
             &path,
@@ -2468,6 +2482,20 @@ fn extract_mcp_servers_snake_or_array(val: &Value, source: &str, acc: &mut Accum
     }
 }
 
+/// The fields that can hold more repositories or folders.
+const GENERIC_FOLDER_KEYS: [&str; 10] = [
+    "repositories",
+    "gitHubRepositories",
+    "repos",
+    "projects",
+    "workspaces",
+    "groups",
+    "folders",
+    "bookmarks",
+    "children",
+    "recentRepos",
+];
+
 fn extract_generic_repo_tree(
     val: &Value,
     file: &Path,
@@ -2526,18 +2554,7 @@ fn extract_generic_repo_tree(
                 explicit_group.or(current_group)
             };
 
-            for key in [
-                "repositories",
-                "gitHubRepositories",
-                "repos",
-                "projects",
-                "workspaces",
-                "groups",
-                "folders",
-                "bookmarks",
-                "children",
-                "recentRepos",
-            ] {
+            for key in GENERIC_FOLDER_KEYS {
                 if let Some(child) = map.get(key) {
                     if let Value::Object(proj_map) = child {
                         for (k, v) in proj_map {
@@ -3253,11 +3270,11 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("a", Some("Web"), id("1/Acme/Web")),
-                ("b", Some("Web"), id("1/Beta/Web")),
-                ("c", Some("Web"), id("1/Beta/Web")),
-                ("d", Some("Web"), id("2/Beta/Web")),
-                ("e", Some("Web"), id("1/Beta/Web")),
+                ("a", Some("Web"), id("2/Acme/Web")),
+                ("b", Some("Web"), id("4/Beta/Web")),
+                ("c", Some("Web"), id("4/Beta/Web")),
+                ("d", Some("Web"), id("5/Beta/Web")),
+                ("e", Some("Web"), id("4/Beta/Web")),
                 ("f", Some("Acme"), id("1/Fork/Acme")),
                 ("loop", None, None),
                 ("loose", None, None),
@@ -3266,6 +3283,40 @@ mod tests {
         );
         assert_eq!(preview(Some(&file)).repositories, found.repositories);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // A folder keeps its id when Fork writes the repositories in another order.
+        let mut reversed: Value = serde_json::from_str(&text).unwrap();
+        reversed["repositories"].as_array_mut().unwrap().reverse();
+        std::fs::write(&file, reversed.to_string()).unwrap();
+        let again = preview(None);
+        let mut again: Vec<_> = again
+            .repositories
+            .iter()
+            .map(|row| {
+                (
+                    row.name.as_str(),
+                    row.group.as_deref(),
+                    row.group_id.clone(),
+                )
+            })
+            .collect();
+        again.sort();
+        assert_eq!(again, rows);
+
+        // Both keys alone do not make it Fork's layout: here the folders hold the repositories.
+        let nested = serde_json::json!({
+            "categories": [],
+            "repositories": [{ "name": "Mobile", "children": [{ "path": place("app") }] }],
+        });
+        std::fs::write(&file, nested.to_string()).unwrap();
+        let nested = preview(None);
+        assert!(nested.warnings.is_empty(), "{:?}", nested.warnings);
+        let nested: Vec<_> = nested
+            .repositories
+            .iter()
+            .map(|row| (row.path.as_str(), row.group.as_deref()))
+            .collect();
+        assert_eq!(nested, [(place("app").as_str(), Some("Mobile"))]);
     }
 
     #[test]
