@@ -343,7 +343,7 @@ struct AgentHere {
     interrupted: Option<Instant>,
     /// It reported that the turn it is in was interrupted, and nothing since.
     stopped: bool,
-    /// The person typed after that report. What this turn put back on the line is gone, and another
+    /// The line was typed on, sent or cleared after that report. What this turn put back on the line is gone, and another
     /// Escape does not make it put anything there ([`AgentsHere::over_before`]).
     left: bool,
     /// What another agent reported, or the shell, says that this one may be gone or interrupted.
@@ -381,7 +381,7 @@ struct AgentsHere {
     /// These are the sessions whose turn it may have been; empty when nothing is held back.
     prompt_put_back: Vec<String>,
     /// Those of [`Self::prompt_put_back`] whose turn was over before that Escape: it was reported
-    /// interrupted, the person typed, and another agent got a prompt. They are held for only as long
+    /// interrupted, the line was typed on or cleared, and another agent got a prompt. They are held for only as long
     /// as another one is.
     over_before: Vec<String>,
     /// The last one that ended a turn without an entry here, as after a restart of the app in that
@@ -496,7 +496,8 @@ impl AgentsHere {
         }
     }
 
-    /// The person typed on the line, sent it or cleared it: what is on it is theirs.
+    /// The person typed on the line, sent it or cleared it, or an agent did one of the last two:
+    /// nothing that was put back is on it.
     fn line_typed_on(&mut self) {
         self.prompt_put_back.clear();
         self.over_before.clear();
@@ -2345,7 +2346,7 @@ impl OrchestrationRegistry {
                         if is_escape(bytes) && rec.launcher == "claude" {
                             rec.agents.escape_sent();
                         } else if line_after(bytes, false) == Some(false) {
-                            rec.agents.prompt_put_back.clear();
+                            rec.agents.line_typed_on();
                         }
                     }
                 }
@@ -12982,6 +12983,41 @@ pub(crate) mod tests {
             report("turn_finished", &next);
             assert!(!not_idle(&state, &repo, &token), "{kind}");
             close_child(&state, &repo).expect("its turn is over");
+        }
+    }
+
+    /// An agent can clear the line that an interrupted prompt was put back on. The next Escape is
+    /// then not for that turn, just as when the person clears it.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_that_an_agent_cleared_holds_nothing_of_the_turn_before() {
+        for cleared_by in [InputOrigin::Human, InputOrigin::Orchestrator] {
+            let (state, _guard, _repo, _token) = idle_agent("codex");
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, None);
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            let held = || {
+                let inner = state.orchestration.lock();
+                inner.sessions["term-100-b"].agents.prompt_put_back.clone()
+            };
+            report("session_start", "own");
+            report("prompt_submitted", "own");
+            person_presses(&state, b"\x1b");
+            began_a_minute_ago(&state, "term-100-b");
+            report("turn_interrupted", "own");
+            assert_eq!(held(), ["own"], "{cleared_by:?}");
+            state
+                .orchestration
+                .note_input_with_origin("term-100-b", b"\x03", cleared_by);
+            assert!(held().is_empty(), "{cleared_by:?}");
+            report("session_start", "next");
+            report("prompt_submitted", "next");
+            person_presses(&state, b"\x1b");
+            assert!(held().contains(&"next".into()), "{cleared_by:?}");
+            report("turn_finished", "next");
+            assert!(held().is_empty(), "{cleared_by:?}");
         }
     }
 
