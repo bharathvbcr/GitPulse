@@ -1008,15 +1008,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
   `if_idle` could type into the first one's turn, and a close could end it. Each agent in
   a terminal now has its own turn, and the terminal is busy while any of them is in one.
-  Where the reports cannot tell, Waylode looks at the agent's record and its process. An
-  interrupted Codex turn is reported by nothing, so the terminal counts as busy until the
-  next turn there ends.
+  Where the reports cannot tell, Waylode looks at the agent's record and its process. After
+  an interrupted Codex turn the terminal counts as busy until the next turn there ends.
 - **A killed agent keeps no terminal open.** Closing was refused with `agent_at_work` after
   an agent was killed in a shell you opened. The terminal now closes once its command is
   over or the agent is seen to be gone, unless it works on in the background. A
   Claude Code turn that you interrupted with Ctrl-C no longer holds back a send with
   `if_idle`. After Escape the send waits until you send or clear the line, because the
-  agent may have put your prompt back there.
+  agent may have put your prompt back there. Where you interrupted Codex and went on in a
+  new conversation, Escape in that one could hold the tab until you typed again. Codex
+  0.150 and later now report the interruption, once you trust that hook in `/hooks`, and one
+  that comes more than five seconds after its prompt no longer does that.
 - **An agent that waits in the background keeps its status**, also after many other agents
   ran in the same terminal.
 - **A result that arrives after its handoff ran out is shown**, also when the handoff's

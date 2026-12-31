@@ -36,7 +36,9 @@
 //! run with ([`budgets_for`]), so that the read and the socket report together
 //! end a margin before the host would kill the hook.
 
-use super::{within_budget, HookInput, NOTIFY_BUDGET, SESSION_END_NOTIFY_BUDGET};
+use super::{
+    within_budget, HookInput, INTERRUPT_NOTIFY_BUDGET, NOTIFY_BUDGET, SESSION_END_NOTIFY_BUDGET,
+};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::io::{BufReader, Cursor, Read};
@@ -44,7 +46,8 @@ use std::time::Duration;
 
 /// The `timeout` the plugin manifest gives every `notify` hook, in the host's
 /// terms: when Claude Code kills the hook, and with it any report not yet
-/// delivered. The one owner for every event but `session_ended`; the manifest
+/// delivered. The one owner for every event but `session_ended` and
+/// `turn_interrupted`; the manifest
 /// must say it (a test reads both).
 #[cfg(test)]
 pub const NOTIFY_HOST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,13 +59,18 @@ pub const NOTIFY_HOST_TIMEOUT: Duration = Duration::from_secs(5);
 /// `plugin-contract.test.ts` checks it.
 pub const SESSION_END_HOST_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The `timeout` of Codex's `Interrupt` hook. Codex takes one to three seconds
+/// (<https://developers.openai.com/codex/hooks>).
+#[cfg(test)]
+pub const INTERRUPT_HOST_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The host timeout a `notify` for `event` must finish inside.
 #[cfg(test)]
 pub fn host_timeout(event: &str) -> Duration {
-    if event == "session_ended" {
-        SESSION_END_HOST_TIMEOUT
-    } else {
-        NOTIFY_HOST_TIMEOUT
+    match event {
+        "session_ended" => SESSION_END_HOST_TIMEOUT,
+        "turn_interrupted" => INTERRUPT_HOST_TIMEOUT,
+        _ => NOTIFY_HOST_TIMEOUT,
     }
 }
 
@@ -77,6 +85,7 @@ pub const NOTIFY_READ_BUDGET: Duration = NOTIFY_BUDGET;
 /// The run is the two together, over a margin before the host's timeout.
 pub fn budgets_for(event: &str) -> (Duration, Duration) {
     let share = match event {
+        "turn_interrupted" => INTERRUPT_NOTIFY_BUDGET,
         "session_ended" => SESSION_END_NOTIFY_BUDGET,
         _ => NOTIFY_BUDGET,
     };

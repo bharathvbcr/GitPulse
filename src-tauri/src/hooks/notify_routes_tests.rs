@@ -33,9 +33,24 @@ fn table() -> Vec<(String, String, String, bool)> {
         .collect()
 }
 
+fn codex_only() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../plugins/waylode/hooks/codex-hooks.json"
+    ))
+    .expect("codex-hooks.json is JSON")
+}
+
+/// Both files as one: what every host reads, and what only Codex reads.
 fn manifest() -> Value {
-    serde_json::from_str(include_str!("../../../plugins/waylode/hooks/hooks.json"))
-        .expect("hooks.json is JSON")
+    let mut shared: Value =
+        serde_json::from_str(include_str!("../../../plugins/waylode/hooks/hooks.json"))
+            .expect("hooks.json is JSON");
+    let hooks = shared["hooks"].as_object_mut().expect("a hooks object");
+    for (hook, groups) in codex_only()["hooks"].as_object().expect("a hooks object") {
+        let twice = hooks.insert(hook.clone(), groups.clone());
+        assert!(twice.is_none(), "{hook} is in both files");
+    }
+    shared
 }
 
 fn injected() -> Value {
@@ -179,7 +194,7 @@ fn retarget_entry(hooks: &mut Value, (hook, g, h): &(String, usize, usize), to: 
 fn removing_any_notify_entry_fails_the_guard() {
     let shipped = manifest()["hooks"].clone();
     let positions = notify_positions(&shipped);
-    assert_eq!(positions.len(), 14);
+    assert_eq!(positions.len(), 15);
     for position in &positions {
         let mut copy = shipped.clone();
         delete_entry(&mut copy, position);
