@@ -36,6 +36,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
   now asks first, and stack sync stops before it pushes anything. Once the branch is on
   that remote, or `branch.<name>.pushRemote` is set, there is no question.
+- **The Git commands that Waylode gives you to run are quoted.** A branch, remote or folder
+  name can hold `;`, `$`, `(` or a space, and pasted as it was it could run something else.
+  This covers what a refused push or restack, a deleted branch and a kept worktree say.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

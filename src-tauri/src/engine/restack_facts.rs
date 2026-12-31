@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text, resolve_git_common_dir,
 };
+use crate::harness::policy::shell_quote;
 use crate::ipc_error::CommandError;
 
 /// A file in which Git keeps the state of an operation is a few lines long.
@@ -169,8 +170,11 @@ impl Remote {
         let name = &self.name;
         format!(
             "whether '{branch}' was pushed to '{name}' cannot be told, because this clone does not \
-             follow that branch there.{BY_HAND}`git config --add remote.{name}.fetch \
-             '+refs/heads/*:refs/remotes/{name}/*'` and then `git fetch {name}` follow all of them"
+             follow that branch there.{BY_HAND}`git config --add {} {}` and then `git fetch {}` \
+             follow all of them",
+            shell_quote(&format!("remote.{name}.fetch")),
+            shell_quote(&format!("+refs/heads/*:refs/remotes/{name}/*")),
+            shell_quote(name)
         )
         .into()
     }

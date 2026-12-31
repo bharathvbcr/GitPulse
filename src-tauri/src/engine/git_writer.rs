@@ -7705,7 +7705,8 @@ fn keep_commit_made_since_landing(
             Err(why) => format!("could not be kept under a name: {}", why.into_message()),
         };
     Some(format!(
-        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {branch} {deleted}"
+        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {} {deleted}",
+        shell_quote(branch)
     ))
 }
 
@@ -15193,6 +15194,22 @@ mod tests {
         assert_eq!(branches_of(&team), "feat\nmain");
     }
 
+    /// Git allows `;`, `$`, `(` and `'` in a branch's name, and a person pastes the
+    /// command into a shell.
+    #[test]
+    fn the_commands_a_refusal_gives_are_quoted_for_a_shell() {
+        let (repo, _origin, _team) = two_remote_repo();
+        git_in(repo.path(), &["push", "-q", "-u", "team", "main"]);
+        git_in(repo.path(), &["branch", "--no-track", "x;y$(z)"]);
+        let refused = GitWriter::plan_push(&repo_path(&repo), None, Some("x;y$(z)"), false)
+            .unwrap_err()
+            .into_message();
+        for remote in ["origin", "team"] {
+            let command = format!("`git config 'branch.x;y$(z).pushRemote' {remote}`");
+            assert!(refused.contains(&command), "{refused}");
+        }
+    }
+
     /// The setting the refusal above recommends, and the one for the whole
     /// checkout, decide where the first push of the checked-out branch goes.
     #[test]
@@ -18367,6 +18384,11 @@ mod bound_to_checked_state {
         )
         .unwrap();
         assert_eq!(kept.trim(), newer);
+
+        // The command is for a shell.
+        let said = keep_commit_made_since_landing(p, "x;y", &landed, &newer).unwrap();
+        let command = format!("run: git branch 'x;y' {newer}");
+        assert!(said.ends_with(&command), "{said}");
     }
 
     /// A refused `symbolic-ref HEAD` read is not "HEAD is detached": the
