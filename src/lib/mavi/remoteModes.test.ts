@@ -50,6 +50,14 @@ describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () 
     expect(notYet).toContain("Attachments in Codex or ACP threads");
     expect(notYet).not.toMatch(/SSH host|`&` menu/);
     expect(docs("FEATURES.md")).toContain("Codex or a custom ACP agent (both local, and on your SSH hosts once you turn that on in Settings)");
+    // A page that names Claude Code as what runs on a host names the others too.
+    for (const page of ["FEATURES.md", "WHY_WAYLODE.md", "launch/MIGRATING_FROM_CONDUCTOR.md", "launch/WHALE_FIELD_GUIDE.md"]) {
+      const said = docs(page).match(/Claude Code conversations[^.;|]*SSH hosts/g) ?? [];
+      expect(said.length, page).toBeGreaterThan(0);
+      for (const sentence of said) {
+        expect(sentence, page).toContain("conversations and, once turned on in Settings, Codex and custom ACP agents");
+      }
+    }
   });
 
   it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {
