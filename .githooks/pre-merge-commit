@@ -4,7 +4,15 @@
 # hook instead of pre-commit. Without it, a fixture identity left in this
 # checkout's git config passed every merge clean.
 #
+# Keep this hook focused on fast identity checks so merge commits stay
+# responsive; staged formatting/type/workflow checks live in pre-commit.
+#
 # Installed with:  git config core.hooksPath .githooks
 # Bypassed with:   git merge --no-verify
 
-exec "$(dirname "$0")/pre-commit" "$@"
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=lib/fixture-identity.sh
+. "$(dirname "$0")/lib/fixture-identity.sh"
+
+check_commit_fixture_identities "pre-merge-commit" "git merge --no-verify"
