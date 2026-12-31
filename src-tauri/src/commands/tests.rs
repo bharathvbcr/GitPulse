@@ -568,6 +568,8 @@ fn verdict(status: crate::harness::PolicyStatus) -> crate::harness::PolicyVerdic
         degraded: Vec::new(),
         detail: String::new(),
         detail_code: String::new(),
+        ticket_id: String::new(),
+        key_id: String::new(),
     }
 }
 
@@ -2614,6 +2616,7 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
         Some("note".into()),
         "from the app".into(),
         None,
+        None,
     ))
     .expect("the UI command accepts the person's name");
     assert_eq!(sent.message.from_agent, "developer");
@@ -2631,6 +2634,218 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     ))
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
+}
+
+/// The app replies to a thread by its first sender. When that is the person and an agent has asked
+/// back there, the agent is the one that waits, and its ask ends with the reply.
+#[test]
+fn a_reply_from_the_app_answers_the_agent_that_waits_on_the_thread() {
+    use crate::engine::agent_bus::{answer_open_ask, post_peer_message, MessageOrigin};
+
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let sends = |to: &str, kind: &str, body: &str, settle: Option<bool>| {
+        tauri::async_runtime::block_on(worktrees::cmd_worktree_send_message(
+            root.clone(),
+            "developer".into(),
+            Some(to.into()),
+            Some("t".into()),
+            Some(kind.into()),
+            body.into(),
+            None,
+            settle,
+        ))
+        .expect("the reply is posted")
+    };
+    let send = |to: &str, body: &str| sends(to, "reply", body, None);
+    let post = |to: Option<&str>, kind: &str, body: &str| {
+        tauri::async_runtime::block_on(worktrees::cmd_inbox_post(
+            root.clone(),
+            "developer".into(),
+            to.map(Into::into),
+            "t".into(),
+            Some(kind.into()),
+            None,
+            body.into(),
+            None,
+        ))
+        .expect("the post is stored")
+    };
+    let agent_asks = || {
+        post_peer_message(
+            &root,
+            MessageOrigin::Agent,
+            "claude:w",
+            Some("developer"),
+            Some("t"),
+            "ask",
+            "which one?",
+            None,
+            None,
+            1,
+            6,
+        )
+        .expect("the agent asks")
+    };
+    let status = || {
+        crate::engine::agent_bus::list_inbox_threads(&root, None, None)
+            .expect("threads")
+            .into_iter()
+            .find(|t| t.thread_key == "t")
+            .expect("the thread")
+            .status
+    };
+
+    post(Some("claude:w"), "ask", "is it done?");
+    answer_open_ask(
+        &root,
+        MessageOrigin::Agent,
+        "claude:w",
+        "t",
+        "nearly",
+        Default::default(),
+    )
+    .expect("the agent answers");
+    let asked = agent_asks();
+    assert_eq!(status(), "open");
+    let replied = send("developer", "the first");
+    assert_eq!(replied.message.to_agent.as_deref(), Some("claude:w"));
+    assert_eq!(replied.message.closes, Some(vec![asked.seq]));
+    assert_eq!(replied.message.hop, Some(0));
+    assert_eq!(status(), "answered");
+
+    // The same through the inbox's own post command.
+    let asked = agent_asks();
+    let replied = post(None, "reply", "the second");
+    assert_eq!(replied.message.to_agent.as_deref(), Some("claude:w"));
+    assert_eq!(replied.message.closes, Some(vec![asked.seq]));
+    assert_eq!(status(), "answered");
+
+    // With no ask open, a reply goes where it was addressed.
+    let sent = send("claude:other", "thanks");
+    assert_eq!(sent.message.to_agent.as_deref(), Some("claude:other"));
+    assert_eq!(sent.message.closes, Some(vec![]));
+
+    // Addressed to the person, it goes to the last agent on the thread, so somebody is told.
+    for kind in ["reply", "note"] {
+        let sent = sends("developer", kind, "one more thing", None);
+        assert_eq!(sent.message.to_agent.as_deref(), Some("claude:other"));
+        assert!(sent.delivery_outcome.is_some());
+    }
+
+    // An ask of the person's own outlasts a reply, and not one that settles the thread.
+    post(Some("claude:w"), "ask", "and now?");
+    let own = sends("developer", "reply", "take your time", None);
+    assert_eq!(own.message.to_agent.as_deref(), Some("claude:w"));
+    assert_eq!(status(), "open");
+    agent_asks();
+    send("developer", "the third");
+    assert_eq!(status(), "open");
+    let settled = sends("developer", "reply", "done here", Some(true));
+    assert_eq!(settled.message.to_agent.as_deref(), Some("claude:w"));
+    assert_eq!(status(), "answered");
+}
+
+/// Each way to reply in the app ends the same asks and reaches the same agents: free text leaves
+/// the person's own ask, and one agent's question to another, open.
+#[test]
+fn every_reply_from_the_app_follows_one_rule() {
+    use crate::engine::agent_bus::{list_inbox_threads, post_peer_message, MessageOrigin};
+
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let post = |to: Option<&str>, thread: &str, kind: &str| {
+        tauri::async_runtime::block_on(worktrees::cmd_inbox_post(
+            root.clone(),
+            "developer".into(),
+            to.map(Into::into),
+            thread.into(),
+            Some(kind.into()),
+            None,
+            "from the app".into(),
+            None,
+        ))
+        .expect("the post is stored")
+    };
+    let send = |to: Option<&str>, thread: &str| {
+        tauri::async_runtime::block_on(worktrees::cmd_worktree_send_message(
+            root.clone(),
+            "developer".into(),
+            to.map(Into::into),
+            Some(thread.into()),
+            Some("reply".into()),
+            "from the app".into(),
+            None,
+            None,
+        ))
+        .expect("the reply is stored")
+    };
+    let answer = |thread: &str| {
+        tauri::async_runtime::block_on(worktrees::cmd_inbox_answer(
+            root.clone(),
+            "developer".into(),
+            thread.into(),
+            "from the app".into(),
+        ))
+        .expect("the answer is stored")
+    };
+    let status = |thread: &str| {
+        list_inbox_threads(&root, None, None)
+            .expect("threads")
+            .into_iter()
+            .find(|t| t.thread_key == thread)
+            .expect("the thread")
+            .status
+    };
+
+    post(Some("claude:w"), "own", "ask");
+    for replied in [
+        send(Some("developer"), "own"),
+        post(None, "own", "reply"),
+        answer("own"),
+    ] {
+        assert_eq!(replied.message.to_agent.as_deref(), Some("claude:w"));
+        assert_eq!(replied.message.closes, Some(vec![]));
+        assert_eq!(status("own"), "open");
+    }
+
+    let asked = post_peer_message(
+        &root,
+        MessageOrigin::Agent,
+        "claude:lead",
+        Some("claude:worker"),
+        Some("work"),
+        "ask",
+        "how far are you?",
+        None,
+        None,
+        1,
+        6,
+    )
+    .expect("the lead asks");
+    for replied in [
+        send(Some("claude:lead"), "work"),
+        send(Some("developer"), "work"),
+        post(None, "work", "reply"),
+    ] {
+        assert_eq!(replied.message.to_agent.as_deref(), Some("claude:lead"));
+        assert_eq!(replied.message.closes, Some(vec![]));
+        assert_eq!(status("work"), "open");
+    }
+    // The answer form of that question is meant for it.
+    let answered = answer("work");
+    assert_eq!(answered.message.closes, Some(vec![asked.seq]));
+    assert_eq!(status("work"), "answered");
+
+    // A question to nobody in particular is not the person's to end by replying to it either.
+    post(None, "breakdown", "ask");
+    let replied = send(Some("developer"), "breakdown");
+    assert_eq!(replied.message.to_agent, None);
+    assert_eq!(status("breakdown"), "open");
+
+    let blank =
+        worktrees::cmd_inbox_answer(root.clone(), "developer".into(), " ".into(), "a".into());
+    assert!(tauri::async_runtime::block_on(blank).is_err());
 }
 
 /// The desktop commands are the one way to a plan that ignores guessed

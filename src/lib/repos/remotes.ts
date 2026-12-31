@@ -138,6 +138,15 @@ export async function nextPruneTagsStep(
     : { kind: "confirm", preview };
 }
 
+/**
+ * Where a push of one branch goes. Mirrors `PushDestination` in
+ * src-tauri/src/engine/remotes.rs: `url` is in display form, without credentials.
+ */
+export interface PushDestination {
+  remote: string;
+  url: string;
+}
+
 /** Wire shape of `cmd_list_remotes`. A bare array could not say when the cap cut remotes. */
 export interface RemoteList {
   remotes: RemoteInfo[];

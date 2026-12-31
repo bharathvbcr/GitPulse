@@ -139,6 +139,11 @@ case "$stamp" in
     if [ -z "$pin" ]; then provenance=" Could not read the repo's pin from .github/workflows/ci.yml, so whether this build matches it is UNVERIFIED."
     elif [ "$built" = "$pin" ]; then provenance=" Build is at the repo's pin (${pin:0:12})."
     else provenance=" WARNING: this devmap is NOT at the repo's pin (built from ${built:0:12}, repo pins ${pin:0:12}); the store schema may differ, treat graph answers as unverified. Re-run scripts/cloud/setup.sh."; fi ;;
+  "archive "*)
+    # setup.sh's default install. The checksum says the archive is the release's
+    # own, and nothing committed here maps a release to the commit it was built
+    # from, so name it and leave the match to the pin open.
+    provenance=" It is the release archive ${stamp#archive }, SHA-256-checked by scripts/cloud/setup.sh; whether that release matches the repo's pin${pin:+ (${pin:0:12})} is UNVERIFIED and the store schema may differ, so treat graph answers as unverified. scripts/cloud/setup.sh --from-source builds the pin." ;;
   *) provenance=" WARNING: no install stamp for $dm, so it is NOT at the repo's pin as far as can be verified${pin:+ (${pin:0:12})}; treat graph answers as unverified." ;;
 esac
 

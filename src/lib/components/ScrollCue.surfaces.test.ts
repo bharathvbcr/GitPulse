@@ -56,3 +56,11 @@ describe("overflow arrows on chrome scrollers", () => {
     expect(read("lib/components/files/CodeViewer.svelte")).not.toContain("scrollCue");
   });
 });
+
+describe("the bars a virtual list draws on macOS", () => {
+  it("measures the sideways one again when other rows are drawn", () => {
+    const list = read("lib/components/VirtualList.svelte");
+    expect(list).toContain("contentWidth ? { rowSlots, items } : null");
+    expect(list).toContain('axis="x" revision={drawnWidth}');
+  });
+});

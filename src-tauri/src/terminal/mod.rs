@@ -17092,7 +17092,10 @@ mod tests {
                     hop: 1,
                     max_hops: 6,
                     truncated_in_bus: false,
+                    withdrawal: false,
+                    labels: Default::default(),
                     repo_root: repo.to_string_lossy().into_owned(),
+                    to_provider: String::new(),
                 },
                 now,
             )
@@ -17155,7 +17158,10 @@ mod tests {
                     hop: 6,
                     max_hops: 6,
                     truncated_in_bus: false,
+                    withdrawal: false,
+                    labels: Default::default(),
                     repo_root: repo.to_string_lossy().into_owned(),
+                    to_provider: String::new(),
                 },
                 now,
             )
@@ -17196,6 +17202,9 @@ mod tests {
                     handoff_id: String::new(),
                     allow_auto_wake: false,
                     repo_root: repo.to_string_lossy().into_owned(),
+                    truncated_in_bus: false,
+                    labels: Default::default(),
+                    to_provider: String::new(),
                 },
                 now,
             )
@@ -17227,6 +17236,9 @@ mod tests {
                     handoff_id: String::new(),
                     allow_auto_wake: true,
                     repo_root: repo.to_string_lossy().into_owned(),
+                    truncated_in_bus: false,
+                    labels: Default::default(),
+                    to_provider: String::new(),
                 },
                 now,
             )

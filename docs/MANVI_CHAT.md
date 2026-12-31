@@ -112,6 +112,10 @@ What the permission modes mean to Codex:
 | Preapproved | on request | workspace-write | you |
 | Bypass | never asks | full access | nobody |
 
+On an SSH host, Edit uses the approval policy `untrusted` instead: Codex asks you
+before each edit, and before every command it does not already trust or its rules
+on the host allow.
+
 In every mode but Auto review, Waylode names you as the reviewer of Codex's
 approvals. In Auto review your Codex configuration picks the reviewer, which may
 be Codex's classifier. Your configuration file is not changed. So between Codex
@@ -621,7 +625,9 @@ Manvi view (Svelte)                       Rust host (src-tauri/src/mavi)
 ### SSH
 
 The system `ssh` binary, so your `~/.ssh/config` (aliases, users, ports, jump
-hosts, `ControlMaster`), agent and `known_hosts` apply. No daemon, port or token:
+hosts), agent and `known_hosts` apply. A connection you share yourself through
+`ControlMaster` is not used: Waylode shares its own (see **Saved runners** below for
+a host that asks for a password or a second factor). No daemon, port or token:
 the agent's stdio *is* the transport. The host field suggests the concrete hosts
 in that config and in the files it `Include`s.
 
@@ -645,11 +651,16 @@ in that config and in the files it `Include`s.
 **Saved runners.** A host saved under **Runners** is reached with its pinned host
 key and ssh config. A container runner is not offered and is refused: a thread
 there would run on the machine around the container. On a host that asks for a
-password or a second factor, sign in from the Runners panel first: the agent then
+password or a second factor, sign in from the Runners panel first (a runner is saved
+by its alias in `~/.ssh/config`, not as `user@host`): the agent then
 runs over that connection, and ends when it closes. A thread follows its host: if
 the runner is removed, the thread goes on over your own ssh settings, without the
 Mac's sign-in, and says so. If the host is saved again, the thread uses it. **Save
-this host** in the new-thread form saves one; a chat does not need it.
+this host** in the new-thread form saves one; a chat does not need it. If the
+host's key is no longer the pinned one, verify the new key, then remove the runner
+under Runners and add it again. A Cloud VM cannot be added again: Teardown there
+destroys it. A jump host's key is not pinned: it is checked against your own
+`known_hosts`.
 
 **The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
 thread under the same approval as a runner session, asked for again each time an
@@ -657,7 +668,10 @@ agent starts there, also after a dropped connection. If it does not reach the ho
 the agent does not start and the thread says why.
 
 **Codex and custom agents.** Off by default: **Settings → Agents → Run Codex and
-custom agents on SSH hosts**. The agent must be installed on the host. The
+custom agents on SSH hosts**. The agent must be installed on the host. Codex
+follows [the table above](#agents-you-can-run), with the stricter Edit for SSH. A
+custom agent is not told the thread's mode there: it decides itself what it asks
+you. The
 variables saved with a custom launcher are not sent there. If the connection
 drops, the thread ends; it does not reconnect.
 
@@ -700,7 +714,8 @@ link is tracked by its resolved path, as Claude Code names its files.
 
 Limits of the SSH path today: the agent stops when the connection drops (resume
 continues the conversation from the host's transcript), and each fingerprint is
-one more ssh connection unless `ControlMaster` is set for the host. The SSH path
+one more ssh call, over a connection Waylode shares between its own short calls
+where it can. The SSH path
 is covered by unit tests, a shell round trip of each remote script (the remote
 fingerprint is checked against the local one on the same worktree), and an
 opt-in test against a real host
@@ -718,10 +733,9 @@ on in **Settings → Features**. A thread whose worktree is gone is no longer fo
 
 ## Not yet
 
-Codex or ACP threads on an SSH host, with attachments, or chosen from the
-`&` menu; restoring files to a turn from the conversation, delegations that
-survive a restart of Waylode, and a remote daemon that keeps the agent alive
-across disconnects.
+Attachments in Codex or ACP threads; restoring files to a turn from the
+conversation, delegations that survive a restart of Waylode, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 

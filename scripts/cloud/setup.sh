@@ -14,7 +14,12 @@
 # else went wrong), because a setup script that exits non-zero blocks the whole
 # cloud session. The outcome is the last line: "devmap: AVAILABLE ..." or
 # "devmap: UNAVAILABLE: <reason>". Only --strict (or DEVMAP_SETUP_STRICT=1)
-# turns UNAVAILABLE into exit 1.
+# turns UNAVAILABLE into exit 1. An argument this script does not know is one
+# more UNAVAILABLE reason, not an exit of its own.
+#
+# The default archive is a release, not the DEVMAP_REV pin: nothing here says
+# which commit a release was built from, so the outcome line and the session
+# hook both say it was not checked against the pin.
 #
 #   scripts/cloud/setup.sh [--strict] [--from-source]
 #
@@ -40,11 +45,12 @@ set -Eeuo pipefail
 
 STRICT="${DEVMAP_SETUP_STRICT:-0}"
 FROM_SOURCE="${DEVMAP_FROM_SOURCE:-0}"
+UNKNOWN_ARGS=""
 for arg in "$@"; do
   case "$arg" in
     --strict) STRICT=1 ;;
     --from-source) FROM_SOURCE=1 ;;
-    *) echo "setup.sh: unknown argument: $arg" >&2; exit 2 ;;
+    *) UNKNOWN_ARGS="$UNKNOWN_ARGS $arg" ;;
   esac
 done
 
@@ -59,6 +65,12 @@ unavailable() {
 }
 # Anything not handled below still ends in the UNAVAILABLE outcome, not a bare non-zero exit.
 trap 'unavailable "unexpected failure (status $?) near line $LINENO of setup.sh"' ERR
+
+# Only once every argument is read, so `--bogus --strict` still fails. Nothing
+# is installed: what the unknown argument was meant to change is not known.
+if [ -n "$UNKNOWN_ARGS" ]; then
+  unavailable "unknown argument:$UNKNOWN_ARGS (setup.sh takes --strict, --from-source)"
+fi
 
 INSTALL_TIMEOUT="${DEVMAP_INSTALL_TIMEOUT:-1800}"
 DOWNLOAD_TIMEOUT="${DEVMAP_DOWNLOAD_TIMEOUT:-120}"
@@ -181,10 +193,11 @@ verify_sha256() {
 }
 
 # --- Default path: SHA-256-verified prebuilt release archive ----------------
+NOT_PINNED="not checked against the repo's DEVMAP_REV pin, which --from-source builds"
 if [ "$FROM_SOURCE" != "1" ]; then
   if [ -x "$BIN_DIR/devmap" ] && [ "$(existing_stamp)" = "archive $DEVMAP_VERSION" ] \
     && "$BIN_DIR/devmap" --version >/dev/null 2>&1; then
-    report_ok "already installed from verified archive $DEVMAP_VERSION"
+    report_ok "already installed from verified archive $DEVMAP_VERSION; $NOT_PINNED"
   fi
 
   mkdir -p "$BIN_DIR" "$STATE_DIR" 2>/dev/null || unavailable "cannot create $BIN_DIR or $STATE_DIR (not writable?)"
@@ -235,7 +248,7 @@ if [ "$FROM_SOURCE" != "1" ]; then
     fi
   done
   write_stamp "archive $DEVMAP_VERSION"
-  report_ok "installed from SHA-256-verified archive $DEVMAP_VERSION"
+  report_ok "installed from SHA-256-verified archive $DEVMAP_VERSION; $NOT_PINNED"
 fi
 
 # --- Explicit --from-source fallback: pinned cargo install ------------------

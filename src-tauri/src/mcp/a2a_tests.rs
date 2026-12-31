@@ -12,7 +12,7 @@ use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
 
-fn trusted_git_repo() -> (tempfile::TempDir, String) {
+pub(super) fn trusted_git_repo() -> (tempfile::TempDir, String) {
     use crate::procguard::LockedSpawn;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_string_lossy().into_owned();
@@ -349,6 +349,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     }
     let fifth = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: "/tmp".into(),
             for_peer: "p".into(),
             provider_session_id: None,
@@ -384,6 +385,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
 
     let saturated = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "waiter-target".into(),
             provider_session_id: Some(sid.into()),
@@ -438,6 +440,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     let started = Instant::now();
     let woken = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "waiter-target".into(),
             provider_session_id: Some(sid.into()),
@@ -623,10 +626,10 @@ fn a_kickoff_the_app_refuses_leaves_no_worktree_or_claim() {
         .unwrap();
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
-    let (files, symbols) = super::a2a::claims_held_by(&repo, "agy:worker").unwrap();
+    let lanes = crate::engine::agent_bus::list_lanes(&repo).unwrap();
     assert!(
-        files.is_empty() && symbols.is_empty(),
-        "{files:?} {symbols:?}"
+        lanes.iter().all(|lane| lane.agent_id != "agy:worker"),
+        "{lanes:?}"
     );
 }
 
@@ -1129,7 +1132,7 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     );
 }
 
-fn send_json(repo: &str, extra: serde_json::Value) -> Result<serde_json::Value, String> {
+pub(super) fn send_json(repo: &str, extra: serde_json::Value) -> Result<serde_json::Value, String> {
     let mut args = json!({ "repo_path": repo, "max_hops": 32 });
     for (k, v) in extra.as_object().expect("object") {
         args[k] = v.clone();
@@ -1423,7 +1426,10 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         hop: 1,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
+        labels: Default::default(),
         repo_root: repo_a.clone(),
+        to_provider: String::new(),
     };
     let teammate = |msg_id: &str| EnvelopeProvenance::TeammatePeerAgent {
         msg_id: msg_id.into(),
@@ -1439,6 +1445,9 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         handoff_id: "handoff-1".into(),
         allow_auto_wake: true,
         repo_root: repo_a.clone(),
+        truncated_in_bus: false,
+        labels: Default::default(),
+        to_provider: String::new(),
     };
     let sent = [
         ("iso-peer", peer("iso-peer")),
@@ -1469,10 +1478,11 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
             "{id} was used up by the other repository"
         );
     }
-    // The control: the repository they were sent in does get both.
+    // The control: the repository they were sent in does get both. The teammate's id was chosen on
+    // another machine, so it is shown as one no row of this bus can have.
     let mut own = inbox(&repo_a, "coder-a");
     own.sort();
-    assert_eq!(own, ["iso-peer", "iso-teammate"]);
+    assert_eq!(own, ["iso-peer", "teammate:iso-teammate"]);
 }
 
 #[test]
@@ -1817,6 +1827,7 @@ fn a_wait_reports_has_more_and_dropped_before_seq_like_the_inbox() {
     let wait = |timeout_ms: u64, limit: u32| {
         handle_agent_wait_with_counter(
             AgentWaitArgs {
+                job_id: None,
                 repo_path: repo.clone(),
                 for_peer: "wait-owner".into(),
                 provider_session_id: Some(sid.into()),
@@ -1986,6 +1997,7 @@ fn an_inbox_and_a_wait_list_only_the_returned_rows_below_dropped_before_seq() {
     let counter = AtomicUsize::new(0);
     let wait = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "pin-owner".into(),
             provider_session_id: Some(sid.into()),
@@ -2678,7 +2690,10 @@ fn paging_terminates_when_a_mailbox_envelope_names_a_bus_row_outside_the_page_re
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
+                labels: Default::default(),
                 repo_root: repo.clone(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -2806,6 +2821,45 @@ fn an_expiry_notice_is_posted_once_however_often_the_inbox_is_read() {
     assert_eq!(notices.len(), 1, "{notices:?}");
 }
 
+/// A sender that reads its inbox by job is told on that job, on the bus and in its mailbox.
+#[test]
+fn an_expiry_notice_is_about_the_job_of_its_message() {
+    let (_dir, repo) = trusted_git_repo();
+    let sender_sid = "cccccccc-cccc-4ccc-8ccd-0000000000a1";
+    let target_sid = "cccccccc-cccc-4ccc-8ccd-0000000000a2";
+    register_inbox_peer(&repo, sender_sid, "jobbed-sender");
+    register_inbox_peer(&repo, target_sid, "jobbed-target");
+    let sender = format!("claude:{sender_sid}");
+    send_json(
+        &repo,
+        json!({ "from_peer": sender, "to_peer": "jobbed-target", "body": "please review",
+                "job_id": "build", "msg_id": "jobbed-msg" }),
+    )
+    .expect("send");
+    expire_pending(target_sid);
+    let inbox = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": sender, "job_id": "build", "ack": false }),
+    )
+    .expect("inbox");
+    let rows = inbox["messages"].as_array().expect("messages");
+    assert_eq!(rows.len(), 1, "{inbox}");
+    assert_eq!(rows[0]["kind"], "delivery_expired", "{inbox}");
+    assert_eq!(rows[0]["job_id"], "build", "{inbox}");
+    assert!(rows[0]["from_role"].is_null(), "{inbox}");
+
+    let kept = Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sender_sid, 16, SystemTime::now())
+        .expect("the sender's mailbox");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(matches!(
+        &kept[0].provenance,
+        crate::agent_mailbox::EnvelopeProvenance::PeerAgent { labels, .. }
+            if labels.job_id.as_deref() == Some("build")
+    ));
+}
+
 #[test]
 fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop() {
     let (_dir, repo) = trusted_git_repo();
@@ -2815,6 +2869,7 @@ fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop()
             &repo,
             &sender,
             Some("idem-thread"),
+            None,
             "notice body",
             "exp-idem-msg",
         )
@@ -3185,6 +3240,7 @@ fn a_delivery_notice_can_neither_reset_nor_lower_the_hop_climb_of_its_thread() {
         &repo,
         "claude:a",
         Some("climb-thread"),
+        None,
         "notice",
         "exp-climb-0",
     )
@@ -3241,7 +3297,7 @@ fn register_agy_peer(repo: &str, sid: &str, role: &str, surface: &str) {
     .expect("register agy peer");
 }
 
-fn pending_for(sid: &str) -> usize {
+pub(super) fn pending_for(sid: &str) -> usize {
     Mailbox::at_default()
         .expect("mailbox")
         .peek_pending(sid, 16, SystemTime::now())
@@ -3613,12 +3669,14 @@ fn the_default_listing_filter_drops_and_counts_each_hidden_peer_by_reason() {
 
 #[test]
 fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
-    assert_eq!(deposit_outcome_for_liveness("resumable"), "requires_resume");
+    for ended in ["resumable", "exited"] {
+        assert_eq!(deposit_outcome_for_liveness(ended), "requires_resume");
+    }
     assert_eq!(
         deposit_outcome_for_liveness("dormant"),
         "queued_for_next_turn"
     );
-    for other in ["exited", "unknown", ""] {
+    for other in ["unknown", ""] {
         assert_eq!(
             deposit_outcome_for_liveness(other),
             "queued_for_hook_boundary"
@@ -3884,6 +3942,7 @@ fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let started = Instant::now();
     let waited = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "idle-waiter".into(),
             provider_session_id: Some(sid.into()),
@@ -4248,7 +4307,10 @@ fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_r
         hop: 0,
         max_hops: crate::engine::agent_bus::DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        withdrawal: false,
+        labels: Default::default(),
         repo_root: repo.clone(),
+        to_provider: String::new(),
     };
     let outcome = super::a2a::deliver_agent_or_mailbox_fallback(
         &repo,
@@ -4269,4 +4331,174 @@ fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_r
         .expect("mailbox should report pending fallback message"));
 
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn a_broadcast_that_expires_for_one_recipient_is_expired_for_that_one_only() {
+    let (_dir, repo) = trusted_git_repo();
+    let sids = [
+        "eeeeeeee-0001-4eee-8eee-eeeeeeeeeee1",
+        "eeeeeeee-0001-4eee-8eee-eeeeeeeeeee2",
+        "eeeeeeee-0001-4eee-8eee-eeeeeeeeeee3",
+    ];
+    for (n, sid) in sids.iter().enumerate() {
+        register_inbox_peer(&repo, sid, &format!("cast-{n}"));
+    }
+    let sender = format!("claude:{}", sids[0]);
+    send_json(
+        &repo,
+        json!({ "from_peer": sender, "to_peer": "all", "body": "to everyone",
+                "thread_key": "cast", "msg_id": "cast-msg" }),
+    )
+    .expect("broadcast");
+    let settle = || {
+        handle_tool_call(
+            "waylode_agent_inbox",
+            &json!({ "repo_path": repo, "for_peer": sender, "ack": false }),
+        )
+        .expect("the sender's inbox read posts the notice");
+    };
+    let recipient = |sid: &str| {
+        let status = handle_tool_call(
+            "waylode_agent_status",
+            &json!({ "repo_path": repo, "msg_id": "cast-msg" }),
+        )
+        .expect("status");
+        status["messages"][0]["recipients"]
+            .as_array()
+            .expect("recipients")
+            .iter()
+            .find(|r| r["session_id"] == sid)
+            .unwrap_or_else(|| panic!("{sid} in {status}"))
+            .clone()
+    };
+    expire_pending(sids[1]);
+    settle();
+    let first = recipient(sids[1]);
+    assert_eq!(first["mailbox"], "expired", "{first}");
+    assert_eq!(first["delivery_expired"]["to_agent"], sender, "{first}");
+    let second = recipient(sids[2]);
+    assert_eq!(second["mailbox"], "pending", "{second}");
+    assert!(second["delivery_expired"].is_null(), "{second}");
+
+    expire_pending(sids[2]);
+    settle();
+    let second = recipient(sids[2]);
+    assert_eq!(second["mailbox"], "expired", "{second}");
+    let body = second["delivery_expired"]["body"].as_str().expect("body");
+    assert!(body.contains(sids[2]), "{body}");
+}
+
+#[test]
+fn a_message_read_on_the_bus_after_its_copy_expired_is_read_and_not_expired() {
+    let (_dir, repo) = trusted_git_repo();
+    let (_sender, target_sid, msg_id) = send_one_unread(&repo, "late-read");
+    expire_pending(&target_sid);
+    handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": format!("claude:{target_sid}"), "ack": true }),
+    )
+    .expect("the recipient reads the bus row");
+    let status = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "msg_id": msg_id }),
+    )
+    .expect("status");
+    let recipient = &status["messages"][0]["recipients"][0];
+    assert_eq!(recipient["read"], true, "{status}");
+    assert_eq!(recipient["mailbox"], "absent", "{status}");
+}
+
+#[test]
+fn a_session_whose_id_is_no_uuid_gets_its_mail_and_reads_its_own_inbox() {
+    let (_dir, repo) = trusted_git_repo();
+    let agent = StandInProcess::spawn();
+    register_inbox_peer_in(&repo, "SES_opaque_1", "opaque", agent.pid());
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "agy:lead", "to_peer": "opaque", "body": "hello" }),
+    )
+    .expect("send");
+    assert_eq!(sent["to_peer"], "claude:ses_opaque_1", "{sent}");
+    assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+    assert_eq!(pending_for("ses_opaque_1"), 1);
+
+    // Proven by its process alone, it may acknowledge its own mail.
+    let _ancestor = TestAncestor::bind(agent.pid());
+    let read = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "claude:ses_opaque_1", "ack": true }),
+    )
+    .expect("its own inbox");
+    assert_eq!(read["acked"], true, "{read}");
+    assert_eq!(read["messages"][0]["body"], "hello", "{read}");
+    assert_eq!(pending_for("ses_opaque_1"), 0);
+}
+
+#[test]
+fn a_registration_that_takes_another_agents_name_is_told_who_has_it() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(&repo, "eeeeeeee-0003-4eee-8eee-eeeeeeeeeee1", "holder");
+    let refused = handle_tool_call(
+        "waylode_agent_register",
+        &json!({ "repo_path": repo, "provider": "claude", "surface": "terminal",
+                 "provider_session_id": "eeeeeeee-0003-4eee-8eee-eeeeeeeeeee2",
+                 "pid": std::process::id(),
+                 "role": "claude:eeeeeeee-0003-4eee-8eee-eeeeeeeeeee1" }),
+    )
+    .expect_err("another agent's id is no role");
+    assert!(refused.contains("name_taken:"));
+    assert!(refused.contains("claude:eeeeeeee-0003"));
+}
+
+#[test]
+fn a_message_to_the_id_of_an_ended_peer_never_goes_to_one_with_that_role() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "eeeeeeee-0004-4eee-8eee-eeeeeeeeeee1";
+    register_inbox_peer(&repo, sid, "claude-ended");
+    // As a file from before names were guarded can hold it: an ended peer, and a live one whose
+    // role is the ended one's id.
+    let path = std::path::Path::new(&repo).join(".git/gitpulse/lanes/peers.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["peers"][0]["role"] = "claude:ended".into();
+    state["peers"].as_array_mut().unwrap().push(json!({
+        "peer_id": "claude:ended", "provider": "claude", "surface": "terminal",
+        "worktree_path": repo, "turn_state": "exited", "updated_at_ms": 1,
+        "pid": 2_000_000_000u32, "proc_start_ns": 1,
+    }));
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "agy:lead", "to_peer": "claude:ended", "body": "for you alone" }),
+    )
+    .expect("the bus keeps it for the one it names");
+    assert_eq!(sent["to_peer"], "claude:ended", "{sent}");
+    assert_eq!(sent["delivery_outcome"], "bus_only", "{sent}");
+    assert_eq!(pending_for(sid), 0, "nobody else may get it");
+}
+
+#[test]
+fn threaded_inbox_posts_climb_to_the_hop_limit() {
+    let (_dir, repo) = trusted_git_repo();
+    let post = |from: &str, to: &str| {
+        handle_tool_call(
+            "waylode_inbox_post",
+            &json!({ "repo_path": repo, "from_agent": from, "to_agent": to,
+                     "thread_key": "ping", "kind": "note", "body": "again" }),
+        )
+        .expect("post")["message"]["hop"]
+            .as_u64()
+            .expect("hop")
+    };
+    let hops: Vec<u64> = (0..4)
+        .map(|n| {
+            if n % 2 == 0 {
+                post("claude:ping", "claude:pong")
+            } else {
+                post("claude:pong", "claude:ping")
+            }
+        })
+        .collect();
+    assert_eq!(hops, [1, 2, 3, 4]);
 }

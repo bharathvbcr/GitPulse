@@ -122,6 +122,12 @@ pub struct PolicyVerdict {
     pub detail: String,
     /// A machine-readable reason for `detail` ("not_installed", "timeout", …).
     pub detail_code: String,
+    /// Non-empty when a signed approval ticket cleared a remote PR mutation block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket_id: String,
+    /// Key fingerprint of the Ed25519 key that signed `ticket_id`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_id: String,
 }
 
 /// How Manvi's `demoted` begins when it allowed a command because Waylode said
@@ -180,6 +186,8 @@ impl PolicyVerdict {
             degraded: d.degraded,
             detail: String::new(),
             detail_code: String::new(),
+            ticket_id: d.ticket_id,
+            key_id: d.key_id,
         }
     }
 
@@ -199,6 +207,8 @@ impl PolicyVerdict {
             degraded: Vec::new(),
             detail: err.message(),
             detail_code: err.code().to_string(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -408,6 +418,27 @@ pub(super) fn check_own_command(
     )
 }
 
+/// [`check_command_allowing`] carrying a signed, single-use human approval
+/// ticket for a remote PR mutation. Manvi verifies the Ed25519 signature,
+/// expiry, repository, PR number, head OID, and single-use nonce before
+/// admitting the command.
+pub(super) fn check_command_with_ticket(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    ticket: &super::approval_ticket::ApprovalTicket,
+) -> PolicyVerdict {
+    ask_command(
+        Lane::Shared,
+        root,
+        command,
+        scope,
+        allowed,
+        Some(Extra::ApprovalTicket(ticket)),
+    )
+}
+
 /// [`check_command_on`] for a line an agent typed, which is the one place a
 /// bound task's own `allowed_commands` is enforced rather than merely sent.
 ///
@@ -439,6 +470,15 @@ enum Extra<'a> {
     HostArgv(&'a super::host_route::Mark<'a>),
     /// An agent typed the line, and its task says which commands it may run.
     EnforceAllowlist,
+    /// A signed, single-use human approval ticket authorizing a remote PR mutation.
+    ApprovalTicket(&'a super::approval_ticket::ApprovalTicket),
+}
+
+/// Adds the ticket when the contract this build was made with declares one.
+fn attach_ticket(params: &mut serde_json::Value, ticket: &super::approval_ticket::ApprovalTicket) {
+    if super::protocol::CONTRACT_TAKES_TICKETS {
+        params["approval_ticket"] = serde_json::to_value(ticket).unwrap_or_default();
+    }
 }
 
 fn ask_command(
@@ -467,6 +507,9 @@ fn ask_command(
         Some(Extra::HostArgv(mark)) => params["host_argv"] = serde_json::json!(mark.argv()),
         Some(Extra::EnforceAllowlist) => {
             params["enforce_allowlist"] = serde_json::Value::Bool(true);
+        }
+        Some(Extra::ApprovalTicket(ticket)) => {
+            attach_ticket(&mut params, ticket);
         }
         None => {}
     }
@@ -674,6 +717,8 @@ pub fn evaluate_policy_dry_run(
             task_id: String::new(),
             detail: String::new(),
             detail_code: "empty_command".into(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
         return PolicyDryRunResult {
             repo_path: canon_repo_str,
@@ -728,6 +773,64 @@ pub fn evaluate_policy_dry_run(
         sandbox_eligible,
         sandbox_backend,
         sandbox_detail,
+    }
+}
+
+/// Picks the verdict a multi-command action should report.
+///
+/// Ranking, strictest first:
+/// Blocked > Warned > Widened > Granted > Degraded > Demoted > Unchecked > Allowed.
+///
+/// Blocked never actually reaches here as a survivor — `guard` refuses on it —
+/// but the ranking still documents intent. A warning is an explicit rule
+/// firing, a demotion is posture noise, an unchecked gate is an absence of a
+/// check, and a clean allow carries nothing worth surfacing over its peers.
+///
+/// The three middle rungs are all "a rule fired and something waived it", and
+/// they are ordered by who did the waiving and how long it lasts. `Widened`
+/// outranks `Granted` because a grant expires and appended scope does not: the
+/// widening is still there in the next run with no grant beside it, so it is
+/// the one worth surfacing when a multi-command action produced both.
+/// `Degraded` sits below them because no rule fired at all — some simply could
+/// not be asked — but above `Demoted`, which is a posture the user chose.
+pub(crate) fn strictest_verdict(a: PolicyVerdict, b: PolicyVerdict) -> PolicyVerdict {
+    use PolicyStatus::*;
+    let rank = |v: &PolicyVerdict| match v.status {
+        Blocked => 8,
+        Warned => 7,
+        Widened => 6,
+        Granted => 5,
+        Degraded => 4,
+        Demoted => 3,
+        Unchecked => 2,
+        Allowed => 1,
+    };
+    if rank(&a) >= rank(&b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Accumulates the verdicts of every command and file check one handler judges
+/// and yields the strictest, so a warning on an early line is not overwritten
+/// by a later clean pass. Interior mutability because the gate closures the
+/// engines take are `Fn`, and two closures (command and file) feed one fold.
+#[derive(Default)]
+pub(crate) struct VerdictFold(std::cell::RefCell<Option<PolicyVerdict>>);
+
+impl VerdictFold {
+    pub(crate) fn record(&self, verdict: PolicyVerdict) {
+        let mut slot = self.0.borrow_mut();
+        *slot = Some(match slot.take() {
+            Some(previous) => strictest_verdict(previous, verdict),
+            None => verdict,
+        });
+    }
+
+    /// Judges nothing yet: `None`, never a fabricated allow.
+    pub(crate) fn finish(self) -> Option<PolicyVerdict> {
+        self.0.into_inner()
     }
 }
 
@@ -1147,6 +1250,8 @@ mod contract_tests {
             granted_by: String::new(),
             widened: String::new(),
             degraded: Vec::new(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
 
         let clean = PolicyVerdict::from_decision(
@@ -1226,6 +1331,8 @@ mod contract_tests {
             granted_by: "bharath".into(),
             widened: "src/**".into(),
             degraded: vec!["repo_map.unavailable".into()],
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
         assert_eq!(
             PolicyVerdict::from_decision("t", all.clone()).status,

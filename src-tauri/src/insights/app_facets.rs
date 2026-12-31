@@ -1035,6 +1035,7 @@ pub fn snapshot_from_app_partial(
 
     // Only scan linked worktrees locally when one of the listing-derived facets
     // (`worktrees`, `agents`, `collisions`) missed or was incomplete.
+    let mut observed = None;
     let (final_worktrees, final_agents, final_collisions) =
         if wt_healthy && agents_healthy && collisions_healthy {
             let wt = worktrees.expect("checked healthy");
@@ -1074,6 +1075,7 @@ pub fn snapshot_from_app_partial(
                 any_deadline_expired,
             );
             stages.derive = Some(super::elapsed_ms(deriving));
+            observed = Some(observation);
             any_deadline_expired |= derived.deadline_expired;
 
             let wt = if wt_healthy {
@@ -1103,7 +1105,7 @@ pub fn snapshot_from_app_partial(
             (wt, ag, co)
         };
 
-    Ok(complete_snapshot(
+    let mut snapshot = complete_snapshot(
         repo_path,
         started,
         GitFacets {
@@ -1114,7 +1116,9 @@ pub fn snapshot_from_app_partial(
             deadline_expired: any_deadline_expired,
             stages,
         },
-    ))
+    );
+    snapshot.observation = observed;
+    Ok(snapshot)
 }
 
 #[cfg(test)]

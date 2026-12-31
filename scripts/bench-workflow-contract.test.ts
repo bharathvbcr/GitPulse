@@ -225,6 +225,16 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(timeGatedRows.length).toBeGreaterThan(0);
   });
 
+  it("does not say in the docs that the hand-started Tier 2 job runs by itself", () => {
+    const text = readFileSync(path.join(REPO_ROOT, "docs", "WHY_WAYLODE.md"), "utf8");
+    const about = text.split("\n").filter((line) => line.includes("bench-idle-soak.mjs"));
+    expect(about.length, "docs/WHY_WAYLODE.md no longer names the Tier 2 harnesses").toBeGreaterThan(0);
+    for (const line of about) {
+      expect(line).not.toMatch(/\b(automatic(ally)?|nightly|scheduled|every night)\b/i);
+      expect(line).toMatch(/\b(by hand|manually started)\b/);
+    }
+  });
+
   it("exercises active watchers, host-load sampler ticks, and Keep-Awake polling during pre_hibernation in idle_trim_soak.rs", () => {
     const soakSrc = readFileSync(IDLE_TRIM_SOAK_PATH, "utf8");
     expect(soakSrc).toMatch(/RepoFileWatcher::watch_repo/);

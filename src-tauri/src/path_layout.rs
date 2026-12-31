@@ -175,6 +175,28 @@ pub fn any_override_active() -> bool {
         .is_some()
 }
 
+/// Whether an environment variable names a folder of Waylode's: one of its own, or on
+/// Linux an `XDG_*_HOME` that is not the usual one. `HOME` alone does not count. It
+/// moves the settings and what goes with them, such as the approved repositories.
+pub(crate) fn folders_moved_by_environment() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let xdg = false;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let xdg = [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ]
+    .into_iter()
+    .any(|(name, usual)| xdg_is_elsewhere(std::env::var_os(name), std::env::var_os("HOME"), usual));
+    any_override_active() || xdg
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn xdg_is_elsewhere(named: Option<OsString>, home: Option<OsString>, usual: &str) -> bool {
+    absolute_base(named)
+        .is_some_and(|dir| absolute_base(home).is_none_or(|home| dir != home.join(usual)))
+}
+
 /// Resolves Waylode's configuration directory (`tools.json`, Tier-A user config,
 /// `spend-breakers.json`).
 pub fn config_dir() -> Option<PathBuf> {
@@ -573,6 +595,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::env::{bind_env, env_serial};
+
+    #[test]
+    fn an_xdg_folder_counts_as_moved_when_it_is_not_the_usual_one() {
+        #[cfg(unix)]
+        let (home, elsewhere) = ("/home/a", "/tmp/x");
+        #[cfg(windows)]
+        let (home, elsewhere) = (r"C:\Users\a", r"C:\x");
+        let usual = Path::new(home).join(".config").into_os_string();
+        let moved = |named: Option<OsString>| {
+            xdg_is_elsewhere(named, Some(OsString::from(home)), ".config")
+        };
+        assert!(moved(Some(elsewhere.into())));
+        for unmoved in [None, Some(usual), Some("".into()), Some("relative".into())] {
+            assert!(!moved(unmoved.clone()), "{unmoved:?}");
+        }
+        assert!(xdg_is_elsewhere(Some(elsewhere.into()), None, ".config"));
+    }
 
     #[test]
     fn precedence_category_overrides_win_over_waylode_home() {

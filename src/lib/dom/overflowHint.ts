@@ -12,6 +12,7 @@
  * chevron on the overflowing edge is the other.
  */
 
+import { isMacOS } from "../platform";
 import { createResizeObservation, type ObserveResizeOptions } from "./observeResize";
 
 export type OverflowAxis = "x" | "y";
@@ -242,6 +243,7 @@ export interface HorizontalWheelTarget {
   clientWidth: number;
   addEventListener(type: "wheel", listener: (event: WheelEvent) => void, options: AddEventListenerOptions): void;
   removeEventListener(type: "wheel", listener: (event: WheelEvent) => void): void;
+  toggleAttribute?(name: string, force?: boolean): boolean;
 }
 
 /** Pixels per line for a line-mode wheel (Firefox, some Linux mice). */
@@ -263,6 +265,22 @@ export type HorizontalWheelEvent = Pick<
   "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey" | "defaultPrevented" | "preventDefault"
 >;
 
+/** Marks a box the page scrolls itself, by axis. See `bindHorizontalWheel` and `ownScroll`. */
+export const OWNED_SCROLL = { x: "data-gp-wheel-owned", y: "data-gp-wheel-owned-y" } as const;
+
+/**
+ * Whether a person can scroll this box on `axis`. The computed overflow alone
+ * does not say: a box the page scrolls itself is `hidden` on macOS.
+ */
+export function scrollsOnAxis(
+  el: Pick<Element, "getAttribute">,
+  style: Pick<CSSStyleDeclaration, "overflowX" | "overflowY">,
+  axis: OverflowAxis,
+): boolean {
+  const overflow = axis === "x" ? style.overflowX : style.overflowY;
+  return overflow === "auto" || overflow === "scroll" || el.getAttribute(OWNED_SCROLL[axis]) !== null;
+}
+
 /**
  * Let a mouse wheel pan a strip that only scrolls on X. A strip that hides
  * its track is otherwise reachable only by trackpad, chevron or keyboard.
@@ -271,11 +289,21 @@ export type HorizontalWheelEvent = Pick<
  * already at the end the wheel points past (so scrolling chains on), when
  * it is a pinch or ctrl/cmd+wheel zoom, and when a nested handler already
  * claimed it.
+ *
+ * On macOS the strip is scrolled only from here, sideways swipes included.
+ * WebKit scrolls an `overflow: auto` box outside the web process, so when a
+ * loaded machine starves that process the strip moves past what was painted and
+ * its tabs are blank until the process runs again. `data-gp-wheel-owned` makes
+ * the box `overflow-x: hidden` (app.css), so a starved strip holds still with
+ * its tabs drawn and then catches up. The mark lives as long as the listener:
+ * a strip never loses the native scroll without having this one.
  */
-export function bindHorizontalWheel(el: HorizontalWheelTarget): () => void {
+export function bindHorizontalWheel(el: HorizontalWheelTarget, mac = isMacOS()): () => void {
+  const owned = mac && typeof el.toggleAttribute === "function";
   const onWheel = (event: HorizontalWheelEvent) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
-    const raw = verticalWheelToHorizontalDelta(event);
+    const raw = verticalWheelToHorizontalDelta(event)
+      ?? (owned && Number.isFinite(event.deltaX) && Number.isFinite(event.deltaY) ? event.deltaX : null);
     if (raw === null) return;
     if (el.scrollWidth <= el.clientWidth + SCROLL_EPS) return;
     const delta = wheelDeltaPixels(raw, event.deltaMode, el.clientWidth);
@@ -286,7 +314,11 @@ export function bindHorizontalWheel(el: HorizontalWheelTarget): () => void {
     el.scrollLeft = to;
   };
   el.addEventListener("wheel", onWheel, { passive: false });
-  return () => el.removeEventListener("wheel", onWheel);
+  if (owned) el.toggleAttribute?.(OWNED_SCROLL.x, true);
+  return () => {
+    el.removeEventListener("wheel", onWheel);
+    if (owned) el.toggleAttribute?.(OWNED_SCROLL.x, false);
+  };
 }
 
 /**
@@ -455,9 +487,7 @@ export function cueYield(
 /** The nearest ancestor that scrolls on `axis`, the one whose cue can collide. */
 function enclosingScroller(el: HTMLElement, axis: OverflowAxis): HTMLElement | null {
   for (let node = el.parentElement; node; node = node.parentElement) {
-    const style = getComputedStyle(node);
-    const overflow = axis === "x" ? style.overflowX : style.overflowY;
-    if (overflow === "auto" || overflow === "scroll") return node;
+    if (scrollsOnAxis(node, getComputedStyle(node), axis)) return node;
   }
   return null;
 }

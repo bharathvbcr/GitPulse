@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { checkRemote } from "./remoteCheck";
+import { checkRemote, offersSaveHost } from "./remoteCheck";
 
 describe("checking an ssh host", () => {
   it("gives the answer, or the error, for the place still shown", async () => {
@@ -28,6 +28,24 @@ describe("checking an ssh host", () => {
         expect(answer).toBeNull();
       }
     }
+  });
+
+  it("offers to save a host only while no runner is saved for it, whatever the check found", () => {
+    expect(offersSaveHost(" staging ", false, true)).toBe(true);
+    expect(offersSaveHost("staging", true, true)).toBe(false);
+    expect(offersSaveHost("  ", false, true)).toBe(false);
+    const form = readFileSync(fileURLToPath(new URL("../components/mavi/MaviNewThread.svelte", import.meta.url)), "utf8");
+    expect(form).toContain("offersSaveHost(host, !!matchedRunner, runnersSupported)");
+    expect(form).toContain("{#if canSaveHost && savingHost !== host.trim()}");
+    expect(form).toContain("{:else if canSaveHost}");
+    expect(form).not.toContain('probe?.kind === "host_key"');
+  });
+
+  it("does not offer to save a host where that is always refused", () => {
+    expect(offersSaveHost("staging", false, false)).toBe(false);
+    expect(offersSaveHost("me@staging", false, true)).toBe(false);
+    const form = readFileSync(fileURLToPath(new URL("../components/mavi/MaviNewThread.svelte", import.meta.url)), "utf8");
+    expect(form).toMatch(/getRunnerStatus\(\)\.then\(\(status\) => \(runnersSupported = status\.platform_supported\)\)/);
   });
 
   it("is the only way the new-thread form asks a host", () => {

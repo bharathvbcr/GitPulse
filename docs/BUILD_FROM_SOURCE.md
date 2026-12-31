@@ -5,14 +5,14 @@
 This is optional: the packaged app already includes `waylode-mcp` and `waylode-hook`. To work on Waylode alone,
 follow [Contributing](../CONTRIBUTING.md) instead.
 
-To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.4.2**, **Rust 1.100+**, and **Go 1.27.4+**), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
+To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.4.2**, **Rust 1.100+**, and **Go 1.27** (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`)), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
 
 ````text
 Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain on this machine, then verify every binary, schema, and host integration without skipping failing checks:
 
 1. Preflight tools and checkouts:
    - Confirm `git`, `bun`, `rustc`/`cargo`, and `go` are on `PATH` (and `~/.local/bin` / Cargo / Go bin dirs are reachable).
-   - Check whether sibling `GitPulse` (Waylode), `DevCouncil`, `Manvi` and `gusset` checkouts already exist; otherwise ask where to clone `https://github.com/bharathvbcr/GitPulse.git`, `https://github.com/bharathvbcr/DevCouncil.git`, `https://github.com/bharathvbcr/Manvi.git` and `https://github.com/bharathvbcr/gusset.git` into one parent directory, side by side (both Go modules point at their siblings with `replace` lines, so they must sit next to each other), and do not install system packages outside Cargo/Go/Bun user bins without asking.
+   - Check whether sibling `GitPulse` (Waylode), `DevCouncil`, `Manvi` and `gusset` checkouts already exist; otherwise ask where to clone `https://github.com/bharathvbcr/GitPulse.git`, `https://github.com/bharathvbcr/DevCouncil.git`, `https://github.com/bharathvbcr/Manvi.git` and `https://github.com/bharathvbcr/gusset.git` into one parent directory, side by side (`DevCouncil/backend/go_orchestrator/go.mod` has a local `replace` directive pointing at sibling `gusset`, so they must sit next to each other; `Manvi/manvi/go.mod` uses pinned pseudo-versions with zero `replace` directives, and Waylode's own `go/go.mod` replaces both DevCouncil's Go module and `gusset` with the siblings), and do not install system packages outside Cargo/Go/Bun user bins without asking.
 
 2. Install Waylode MCP, hooks, and worktree/cache CLIs (`waylode-mcp`, `waylode-hook`, `waylode-worktree`, `waylode-rustc`):
    - From a Waylode checkout (or after `git clone https://github.com/bharathvbcr/GitPulse.git && cd GitPulse`):

@@ -24,7 +24,7 @@ export interface ManviReviewFinding {
   /** A file the pull request changes, or "" when Manvi named none. */
   path: string;
   line: number | null;
-  /** `line` counts lines of the file as it is at the commit shown here. */
+  /** `line` counts lines of the file as it is at the commit shown here, and Manvi could confirm it there. */
   line_at_head: boolean;
 }
 

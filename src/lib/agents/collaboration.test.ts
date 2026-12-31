@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot, ReconciledPeer } from "./inboxTypes";
 import { WorkbenchError, type Repository, type Task, type TaskCard, type TaskRun } from "../workbench/client";
@@ -24,6 +25,7 @@ import {
   replyToTaskThread,
   selectVisibleThreads,
   toggleThreadSelection,
+  undeliveredNote,
   visibleSelectionState,
 } from "./collaboration";
 
@@ -174,6 +176,8 @@ describe("Agent collaboration & batch inbox triage", () => {
       return {
         ok: true,
         thread_key: "open-ok",
+        delivery_outcome: "bus_only",
+        note: "claude:two: mailbox is locked",
         message: {
           seq: 2,
           from_agent: "developer",
@@ -197,6 +201,9 @@ describe("Agent collaboration & batch inbox triage", () => {
     );
     expect(partial.withdrawnKeys).toEqual(["open-ok"]);
     expect(partial.errors).toEqual(["open-err: disk full"]);
+    expect(partial.notes).toEqual([
+      "open-ok: Ask withdrawn, but a copy may still be delivered: claude:two: mailbox is locked",
+    ]);
     expect(partial.updatedThreads[0].status).toBe("withdrawn");
     expect(partial.updatedThreads[1].status).toBe("open");
 
@@ -205,6 +212,7 @@ describe("Agent collaboration & batch inbox triage", () => {
       selectedKeys: new Set(["offline-1"]),
     });
     expect(offline.withdrawnKeys).toEqual(["offline-1"]);
+    expect(offline.notes).toEqual([]);
     expect(offline.updatedThreads[0].status).toBe("withdrawn");
   });
 
@@ -258,8 +266,8 @@ describe("Agent collaboration & batch inbox triage", () => {
     expect(res.resolvedKeys).toEqual(["open-1", "ans-1"]);
     expect(res.skippedCount).toBe(1);
     expect(invokeMock).toHaveBeenCalledTimes(2);
-    expect(invokeMock.mock.calls[0][1]).toMatchObject({ kind: "reply", threadKey: "open-1" });
-    expect(invokeMock.mock.calls[1][1]).toMatchObject({ kind: "note", threadKey: "ans-1" });
+    expect(invokeMock.mock.calls[0][1]).toMatchObject({ kind: "reply", threadKey: "open-1", settle: true });
+    expect(invokeMock.mock.calls[1][1]).toMatchObject({ kind: "note", threadKey: "ans-1", settle: false });
     expect(res.updatedThreads[0].status).toBe("answered");
 
     const offline = await batchResolveThreadsWithNote({
@@ -269,6 +277,30 @@ describe("Agent collaboration & batch inbox triage", () => {
     });
     expect(offline.resolvedKeys).toEqual(["open-local"]);
     expect(offline.updatedThreads[0].status).toBe("answered");
+    expect([res.notes, offline.notes]).toEqual([[], []]);
+  });
+
+  it("says which agents a resolution note did not reach", async () => {
+    const message = { ...makeThread("lost-1", "open").messages[0], to_agent: "claude:gone" };
+    const receipts: Record<string, InboxMessageReceipt> = {
+      "lost-1": { ok: true, thread_key: "lost-1", message, delivery_outcome: "bus_only", note: "no such agent" },
+      "part-1": { ok: true, thread_key: "part-1", message, note: "Not delivered to claude:two." },
+    };
+    const res = await batchResolveThreadsWithNote(
+      {
+        repoPath: "/workspace/gitpulse",
+        threads: [makeThread("lost-1", "open"), makeThread("part-1", "open")],
+        selectedKeys: new Set(["lost-1", "part-1"]),
+        note: "Done",
+      },
+      { invoke: vi.fn(async (_cmd: string, args?: Record<string, unknown>) => receipts[String(args?.threadKey)]) as never }
+    );
+    expect(res.resolvedKeys).toEqual(["lost-1", "part-1"]);
+    expect(res.notes[0]).toContain("lost-1: Posted, but not delivered to claude:gone");
+    expect(res.notes[1]).toBe("part-1: Not delivered to claude:two.");
+    const inbox = readFileSync(new URL("../components/AgentInbox.svelte", import.meta.url), "utf8");
+    // Withdrawing several asks and resolving several threads both show their notes.
+    expect(inbox.split("[notice, ...res.notes]")).toHaveLength(3);
   });
 
   it("kicks off real Managed (warm multi-turn) and Terminal worktree sessions for a board task", async () => {
@@ -932,5 +964,55 @@ describe("hiddenPeerTotal", () => {
   it("sums every reason and is 0 when the backend did not say", () => {
     expect(hiddenPeerTotal(undefined)).toBe(0);
     expect(hiddenPeerTotal({ exited: 43, dormant: 2, stale_resumable: 152 })).toBe(197);
+  });
+});
+
+describe("undeliveredNote", () => {
+  it("says of a task thread's reply that nobody was handed it", async () => {
+    const receipt = {
+      ok: true,
+      message: { to_agent: "claude:gone" },
+      delivery_outcome: "bus_only",
+    };
+    const sent = await replyToTaskThread(
+      { repoPath: "/workspace/gitpulse", threadKey: "task-1", toAgent: "claude:gone", body: "Go on" },
+      { invoke: vi.fn(async () => receipt) as never }
+    );
+    expect(undeliveredNote(sent)).toContain("not delivered to claude:gone");
+  });
+
+  const receipt = (to: string | null, extra: Partial<InboxMessageReceipt>): InboxMessageReceipt => ({
+    ok: true,
+    thread_key: "t",
+    message: { ...makeThread("t", "open").latest_msg, to_agent: to },
+    ...extra,
+  });
+
+  it("names the agent a post did not reach, and why", () => {
+    const note = undeliveredNote(receipt("nobody", { delivery_outcome: "bus_only", note: "peer_not_found: no peer" }));
+    expect(note).toContain("not delivered to nobody");
+    expect(note).toContain("peer_not_found: no peer");
+  });
+
+  it("says that a post to an agent on another host stays here, and who can send it", () => {
+    const why = "not_an_agent: only an agent's message goes to another host";
+    const note = undeliveredNote(
+      receipt("remote:0123456789abcdef:claude:bob", { delivery_outcome: "bus_only", note: why })
+    );
+    expect(note).toContain("not sent to the agent on the other host");
+    expect(note).toContain("Ask an agent here to send it");
+    expect(note).toContain(why);
+    expect(note).not.toContain("stays in the inbox");
+  });
+
+  it("is silent for a delivered post and for one that named nobody", () => {
+    expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "queued_for_hook_boundary" }))).toBe("");
+    expect(undeliveredNote(receipt(null, { delivery_outcome: "bus_only" }))).toBe("");
+    expect(undeliveredNote(null)).toBe("");
+  });
+
+  it("passes on a note about a delivered answer", () => {
+    const note = "The thread has no open ask";
+    expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "woken_immediately", note }))).toBe(note);
   });
 });

@@ -10,6 +10,7 @@
 //! claims are a sidecar under the common git directory; see [`claims`].
 
 mod app_facets;
+pub mod change_brief;
 pub mod claims;
 mod collision_memo;
 pub mod collision_push;
@@ -25,6 +26,7 @@ pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
 mod merge_matrix;
+pub mod remote_lanes;
 pub mod spend;
 // Asks the desktop's windows, terminals and threads; a headless host has none.
 #[cfg(feature = "gui")]
@@ -458,6 +460,11 @@ pub struct InsightsSnapshot {
     /// never 0.
     #[serde(default)]
     pub stages_ms: StageTimings,
+    /// The process scan the agent counts came from, for a reader in this
+    /// process that attributes the same sessions to something else. Absent on a
+    /// snapshot whose facets the app supplied, where nothing was scanned here.
+    #[serde(skip)]
+    pub(crate) observation: Option<live_sessions::Observation>,
 }
 
 /// Milliseconds spent in each stage of one snapshot. Each is `None` when the
@@ -513,6 +520,23 @@ pub struct ChangedFile {
 pub struct ActiveChanges {
     pub repo_path: String,
     pub worktree_path: String,
+    /// The commit `files` is measured against, read around the same status, so
+    /// the list and the commit cannot come from either side of a commit made
+    /// in between. `None` with [`Self::head_note`] when there is none to name.
+    #[serde(default)]
+    pub head_oid: Option<String>,
+    /// The branch that commit was read from, with it. `None` when HEAD is
+    /// detached (`head_note` is then absent) or could not be read.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Why `head_oid` is absent: no commit yet, a HEAD that kept moving, or a
+    /// read that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_note: Option<String>,
+    /// When the status read began, in milliseconds since the Unix epoch: an
+    /// edit made after this may be missing.
+    #[serde(default)]
+    pub captured_at_ms: u64,
     pub ok: bool,
     pub error: String,
     pub files: Vec<ChangedFile>,
@@ -867,6 +891,10 @@ fn failed_changes(repo_path: &str, worktree_path: &str, error: String) -> Active
     ActiveChanges {
         repo_path: repo_path.to_string(),
         worktree_path: worktree_path.to_string(),
+        head_oid: None,
+        branch: None,
+        head_note: Some("the working tree was not read".to_string()),
+        captured_at_ms: claims::now_ms(),
         ok: false,
         error,
         files: Vec::new(),
@@ -1284,7 +1312,10 @@ fn snapshot_observed_from(
         (read, precomputed)
     });
     read.stages.observe = observed_ms;
-    complete_snapshot_with_codeintel(repo_path, started, read, precomputed_codeintel)
+    let mut snapshot =
+        complete_snapshot_with_codeintel(repo_path, started, read, precomputed_codeintel);
+    snapshot.observation = Some(observation.clone());
+    snapshot
 }
 
 /// The git half of a snapshot: the three facets that cost `git` children
@@ -1590,6 +1621,7 @@ fn complete_snapshot_with_codeintel(
         deadline_expired,
         duration_ms: elapsed_ms(started),
         stages_ms: stages,
+        observation: None,
     }
 }
 
@@ -2773,11 +2805,80 @@ pub fn active_changes(
     }
 }
 
+/// What HEAD named at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadReading {
+    oid: Option<String>,
+    branch: Option<String>,
+    /// Why there is no `oid`.
+    note: Option<String>,
+}
+
+fn read_head(target: &str) -> HeadReading {
+    let read = || -> Result<(Option<String>, Option<String>), CommandError> {
+        let checkout = validate_repo_git_safe(target)?;
+        let branch = crate::engine::git_reader::head_branch_name(&checkout)?;
+        let oid = crate::engine::git_reader::head_oid_or_unborn(&checkout)?;
+        Ok((oid, branch))
+    };
+    match read() {
+        Ok((oid, branch)) => HeadReading {
+            note: oid
+                .is_none()
+                .then(|| "this branch has no commit yet".to_string()),
+            oid,
+            branch,
+        },
+        Err(error) => HeadReading {
+            oid: None,
+            branch: None,
+            note: Some(format!("HEAD could not be read: {}", error.message())),
+        },
+    }
+}
+
+/// Status passes one call makes before it gives up on a HEAD that keeps moving.
+const HEAD_READ_TRIES: usize = 3;
+
+/// `read` between two readings of HEAD that agree, with what they said and when
+/// the read began. Status and HEAD come from different files, so a commit
+/// landing between them would pair the old list with the new commit: a list of
+/// uncommitted files that are in fact in `head_oid`. A HEAD that never holds
+/// still is reported as such, not guessed.
+fn beside_a_still_head<T>(
+    head: impl Fn() -> HeadReading,
+    read: impl Fn() -> T,
+) -> (T, HeadReading, u64) {
+    let mut before = head();
+    let mut tries = 1;
+    loop {
+        let began = claims::now_ms();
+        let value = read();
+        let after = head();
+        if after == before {
+            return (value, after, began);
+        }
+        if tries == HEAD_READ_TRIES {
+            let note = "HEAD moved while the working tree was read, each time it was tried";
+            let moved = HeadReading {
+                oid: None,
+                branch: None,
+                note: Some(note.to_string()),
+            };
+            return (value, moved, began);
+        }
+        tries += 1;
+        before = after;
+    }
+}
+
 /// [`active_changes`] for a target already proven to belong to `repo_path`, so
 /// a caller that has resolved the family does not pay for a second resolution.
 fn changes_in(repo_path: &str, target: &str, limit: Option<u32>) -> ActiveChanges {
     let cap = (limit.unwrap_or(MAX_ACTIVE_FILES as u32) as usize).clamp(1, 500);
-    match GitReader::get_status(target) {
+    let (status, head, captured_at_ms) =
+        beside_a_still_head(|| read_head(target), || GitReader::get_status(target));
+    match status {
         Ok(files) => {
             let total = files.len() as u32;
             let truncated = files.len() > cap;
@@ -2788,6 +2889,10 @@ fn changes_in(repo_path: &str, target: &str, limit: Option<u32>) -> ActiveChange
             ActiveChanges {
                 repo_path: repo_path.to_string(),
                 worktree_path: target.to_string(),
+                head_oid: head.oid,
+                branch: head.branch,
+                head_note: head.note,
+                captured_at_ms,
                 ok: true,
                 error: String::new(),
                 shown: kept.len() as u32,
@@ -5805,6 +5910,82 @@ mod tests {
         old.as_object_mut().unwrap().remove("stages_ms");
         let read: InsightsSnapshot = serde_json::from_value(old).expect("old shape");
         assert_eq!(read.stages_ms, StageTimings::default());
+    }
+
+    /// MCP-10: a file list with no commit beside it cannot be placed. The
+    /// answer names the commit and branch it was read against, and when.
+    #[test]
+    fn active_changes_names_the_commit_the_branch_and_the_time_it_read() {
+        let main = init_repo();
+        let repo = main.path().to_str().unwrap();
+        fs::write(main.path().join("new.txt"), "x\n").unwrap();
+        let before = claims::now_ms();
+
+        let read = active_changes(repo, None, None);
+
+        let head = git_text(main.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(read.head_oid.as_deref(), Some(head.trim()), "{read:?}");
+        assert_eq!(read.branch.as_deref(), Some("main"));
+        assert_eq!(read.head_note, None);
+        assert!(
+            (before..=claims::now_ms()).contains(&read.captured_at_ms),
+            "{read:?}"
+        );
+
+        crate::test_support::git_in(main.path(), &["switch", "-q", "--detach"]);
+        let detached = active_changes(repo, None, None);
+        assert_eq!(detached.head_oid, read.head_oid);
+        assert_eq!((detached.branch, detached.head_note), (None, None));
+    }
+
+    #[test]
+    fn active_changes_before_the_first_commit_has_no_head_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+        fs::write(dir.path().join("new.txt"), "x\n").unwrap();
+
+        let read = active_changes(dir.path().to_str().unwrap(), None, None);
+
+        assert!(read.ok, "{read:?}");
+        assert_eq!((read.total, read.head_oid.as_deref()), (1, None));
+        assert_eq!(read.branch.as_deref(), Some("main"));
+        assert!(
+            read.head_note.as_deref().unwrap().contains("no commit yet"),
+            "{read:?}"
+        );
+    }
+
+    /// A commit that lands between the status and HEAD would list as
+    /// uncommitted the files HEAD already holds.
+    #[test]
+    fn a_commit_that_lands_during_the_status_read_is_read_again() {
+        use std::cell::Cell;
+        let at = |oid: usize| HeadReading {
+            oid: Some(oid.to_string()),
+            branch: Some("main".into()),
+            note: None,
+        };
+        let commits = Cell::new(1);
+        let reads = Cell::new(0);
+        let (seen, head, _) = beside_a_still_head(
+            || at(commits.get()),
+            || {
+                let seen = commits.get();
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    commits.set(2);
+                }
+                seen
+            },
+        );
+        assert_eq!((seen, head), (2, at(2)), "one commit, one list");
+
+        // One that moves every time is not paired with a guess.
+        let (_, never_still, _) =
+            beside_a_still_head(|| at(commits.get()), || commits.set(commits.get() + 1));
+        assert_eq!(never_still.oid, None);
+        assert!(never_still.note.unwrap().contains("HEAD moved"));
     }
 
     #[test]

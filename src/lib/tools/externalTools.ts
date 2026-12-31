@@ -196,10 +196,14 @@ export interface ToolConfigView {
       speculative_train_depth: number;
       speculative_lookahead: boolean;
       post_land_restack?: PostLandRestackMode;
+      /** Merges and restacks settle conflicts by rule; absent is off. */
+      auto_resolve_conflicts?: boolean;
     };
   };
   path: string;
   stale: Array<{ field: string; path: string; reason: string; detail: string }>;
+  /** Why `auto_resolve_conflicts` has no effect in this run, whatever is saved. */
+  auto_resolve_unavailable?: string | null;
 }
 
 export interface PreflightReport {

@@ -12,6 +12,7 @@
 //! - `--headless-explorer [REPO]`: mounts the native file explorer over a real
 //!   repository without a display and opens a file and its changes in it.
 //! - `--explorer REPO [--open PATH]...`: opens the explorer in a window.
+//! - `--repo-tabs REPO...`: opens the native repository strip over the explorer.
 //! - `--bench-bridge [--runs N] [--iterations M] [--idle-ms MS] [--json-out PATH]`:
 //!   runs repeated-round latency/RSS/idle-CPU benchmarks comparing the direct
 //!   Rust bridge against a Tauri JSON IPC baseline.
@@ -24,6 +25,7 @@ use waylode_gpui_shell::bench::{run_bridge_benchmark, BenchConfig};
 use waylode_gpui_shell::explorer::{
     launch_explorer_window, parse_explorer_args, verify_headless_explorer, ExplorerArgs,
 };
+use waylode_gpui_shell::repo_window::{launch_repo_window, parse_repo_tabs_args};
 use waylode_gpui_shell::shell::{
     launch_live_window, parse_live_window_args, verify_headless_lappi_mount, HeadlessShell,
     ShellConfig,
@@ -54,6 +56,24 @@ fn main() -> ExitCode {
                 eprintln!("FAIL: headless GPUI LappiSettingsView mount failed: {err}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+
+    match parse_repo_tabs_args(&args) {
+        None => {}
+        Some(Err(err)) => {
+            eprintln!("error: {err}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+        Some(Ok(paths)) => {
+            return match launch_repo_window(&paths) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: cannot launch --repo-tabs: {err}");
+                    ExitCode::FAILURE
+                }
+            };
         }
     }
 
@@ -229,6 +249,7 @@ fn print_usage() {
            waylode-gpui-shell --headless-explorer [REPO]\n  \
            waylode-gpui-shell --live-window [--url URL]\n  \
            waylode-gpui-shell --explorer REPO [--open PATH]...\n  \
+           waylode-gpui-shell --repo-tabs REPO...\n  \
            waylode-gpui-shell --bench-bridge [--runs 9] [--iterations 5000] [--idle-ms 100] [--json-out PATH]",
         env!("CARGO_PKG_VERSION")
     );

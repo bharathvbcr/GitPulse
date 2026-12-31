@@ -26,6 +26,8 @@ the configured executable and restarting it.
 | Manvi delegation: launch check, code brief, affected tests, board run, redaction | DevCouncil `devmap-query`, `dc-store`, `dc-redact` | `src-tauri/src/mavi/delegate/council.rs` calls the vendored crates through `codeintel`, the workbench and the ledger. A delegated Claude Code or Codex thread is recorded as a run of kind `mavi`, only in a repository already on the board; the board shows such a run but cannot start one |
 | Policy, local-model discovery and chat preparation | Manvi `serve` | Protocol v1 in `src-tauri/src/harness/`; advertised `hello.ops` capabilities |
 | Code intelligence through a process boundary | Manvi `serve.DevmapModule` | Available to other hosts through `devmap.status` and `devmap.query`; Waylode retains its in-process readers |
+| Additional vendored DevCouncil & MarkDev crates | DevCouncil / MarkDev | `src-tauri/vendored/` carries 20 crates total (`dc-evidence`, `dc-glob`, `dc-grep`, `dc-lappi`, `dc-parse-repair`, `dc-proc`, `dc-redact`, `dc-regress`, `dc-regress-store`, `dc-store`, `devmap-analyze`, `devmap-extract`, `devmap-query`, `devmap-resolve`, `devmap-store`, `mcp-negotiation`, and MarkDev `markdev-highlight`, `markdev-html`, `markdev-md`, `markdev-vault`) — manifest tracked in `VENDOR.json` |
+| Mobile E2EE protocol & Go gusset check | Waylode | `src-tauri/crates/waylode-protocol` (the protocol `apps/mobile/` shares; its native binding is not shipped yet) and `go/cmd/gusset-check` (`bun run gusset:check`) |
 
 The module owner implements behavior once. Host adapters translate their UI or
 transport types; they do not copy policy decisions, schema migrations, parsers
@@ -42,7 +44,7 @@ requires pre-release builds such as `2.45.1-rc1` to compare cleanly against
 flowchart TD
     subgraph DevCouncil["DevCouncil (Components & Modules)"]
         direction TB
-        DCLibs["Rust Libraries:<br/><code>devmap-store</code> · <code>devmap-query</code><br/><code>devmap-resolve</code> · <code>dc-store</code> · <code>dc-redact</code> · <code>dc-glob</code>"]
+        DCLibs["Rust Libraries (16 vendored):<br/><code>dc-*</code> (10) · <code>devmap-*</code> (5) · <code>mcp-negotiation</code>"]
         DCCLI["Process Tools:<br/><code>devmap</code> CLI (build, search, impact, explore)<br/><code>devmap serve</code> (background watcher daemon)"]
     end
 
@@ -62,17 +64,19 @@ flowchart TD
     subgraph WaylodeHost["Waylode Desktop Host"]
         direction TB
         UIHost["Svelte 5 UI (Work · Manvi · Code · History · Insights)"]
-        RustIPC["Rust Core (656 Handlers, Tauri 2 IPC)"]
-        InProcessReaders["In-process Vendored Readers<br/>(<code>src-tauri/vendored/</code>)"]
+        RustIPC["Rust Core (658 Handlers, Tauri 2 IPC)"]
+        InProcessReaders["In-process Vendored Readers (20 crates)<br/>(<code>src-tauri/vendored/</code>)"]
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
         WorkbenchCmd["Workbench Bridge<br/>(<code>src-tauri/src/workbench.rs</code>)"]
+        HeadlessBins["<code>wl</code> · <code>waylode-mcp</code> (113 tools)<br/><code>waylode-ptyd</code> (proto 6) · <code>waylode-hook</code> · <code>wayloded</code>"]
 
         UIHost --> RustIPC
         RustIPC --> InProcessReaders
         RustIPC --> CLIGate
         RustIPC --> HarnessClient
         RustIPC --> WorkbenchCmd
+        RustIPC --> HeadlessBins
     end
 
     DCLibs -.->|Vendored Path Deps| InProcessReaders

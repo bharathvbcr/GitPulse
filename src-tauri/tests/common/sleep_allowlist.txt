@@ -447,6 +447,9 @@ site | src/terminal/mod.rs | output_printed_while_detached_is_replayed_to_the_ne
 site | src/terminal/mod.rs | read_pid | 0 | bounded-poll
 site | src/terminal/mod.rs | wait_until | 0 | bounded-poll
 
+# src/terminal/orchestrate.rs
+site | src/terminal/orchestrate.rs | hooks_record | 0 | mtime-gap   # gives two records different milliseconds; a longer gap only helps
+
 # src/terminal/port_probe.rs
 site | src/terminal/port_probe.rs | start_listener_named | 0 | bounded-poll
 

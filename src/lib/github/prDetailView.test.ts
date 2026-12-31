@@ -181,6 +181,26 @@ describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
     expect(threadsOf(null)).toEqual({ blocks: false, blocking: false });
   });
 
+  it("goes by the review decision where the reviews could not be read", () => {
+    const approvals = (available: boolean) => {
+      const branch_protection: PrBranchProtectionSummary = {
+        ...fullBp,
+        available,
+        approving_review_count: 0,
+        requires_code_owner_reviews: false,
+        requires_conversation_resolution: false,
+      };
+      const { items } = buildBranchProtectionChecklist(
+        { merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success", checks: [] },
+        preflight({ branch_protection }),
+      );
+      const item = items.find(({ id }) => id === "approvals");
+      return [branchProtectionBlocks("CLEAN", "APPROVED", branch_protection), item?.blocking, item?.detail];
+    };
+    expect(approvals(false)).toEqual([false, false, "Approved"]);
+    expect(approvals(true)).toEqual([true, true, "0/2 approved"]);
+  });
+
   it("builds a structured checklist for required checks, approvals, CODEOWNERS, and unresolved threads", () => {
     const checklist = buildBranchProtectionChecklist(
       {

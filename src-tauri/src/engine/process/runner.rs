@@ -1300,6 +1300,29 @@ thread_local! {
     static FIRST_POLL_STEP: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    /// Set only by [`within_deadline`].
+    static RUN_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Runs `body` with every child of this thread stopped at `deadline`, however much
+/// longer its own timeout is. For an operation of many small commands that has one
+/// limit for all of them.
+pub(crate) fn within_deadline<T>(deadline: Instant, body: impl FnOnce() -> T) -> T {
+    let before = RUN_DEADLINE.get();
+    let earlier = before.map_or(deadline, |outer| outer.min(deadline));
+    RUN_DEADLINE.set(Some(earlier));
+    let _restore = std::mem::DropGuard::new(before, |before| RUN_DEADLINE.set(before));
+    body()
+}
+
+/// `timeout`, or what [`within_deadline`] leaves of it.
+fn cut_to_deadline(timeout: Duration) -> Duration {
+    RUN_DEADLINE.get().map_or(timeout, |deadline| {
+        timeout.min(deadline.saturating_duration_since(Instant::now()))
+    })
+}
+
 /// Every run on this thread inside `body` starts its poll loop at `step`
 /// instead of [`POLL_BACKOFF_START`]. With a step far longer than the child
 /// lives, a loop that sleeps its step out and one that wakes at the exit are
@@ -1637,6 +1660,9 @@ fn admit_and_spawn(
         Some(cancelled) if refusal == Refusal::Cancelled => cancelled,
         _ => refusal_message_at(label, refusal, level),
     })?;
+    // The wait for the slot took from what `within_deadline` leaves too.
+    let timeout = cut_to_deadline(timeout);
+    validate_spawn_timeout(label, timeout)?;
     gate.note_admitted_label(label);
     on_admitted();
 
@@ -1783,6 +1809,7 @@ pub(crate) fn spawn_streaming(
         note_process_failure(&err);
         return Err(err);
     }
+    let timeout = cut_to_deadline(timeout);
     validate_spawn_timeout(label, timeout)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1859,13 +1886,14 @@ pub(super) fn run_admitted(
 fn run_admitted_inner(
     cmd: &mut Command,
     label: &str,
-    options: RunOptions,
+    mut options: RunOptions,
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
     gate: &'static SpawnGate,
     on_admitted: &dyn Fn(),
 ) -> Result<BoundedRun, CommandError> {
+    options.timeout = cut_to_deadline(options.timeout);
     let timeout = options.timeout;
     validate_spawn_timeout(label, timeout)?;
     let stdout_limit = if observer.drains_stdout() {
