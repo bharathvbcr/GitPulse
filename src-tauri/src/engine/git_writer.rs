@@ -8424,6 +8424,12 @@ fn mapped_by(spec: &str, name: &str) -> Option<(bool, String)> {
         }
         None => (from == name).then(|| to.to_string())?,
     };
+    // Git reads a short name on the right as a branch when it sends a branch.
+    let to = if to.starts_with("refs/") {
+        to
+    } else {
+        format!("refs/heads/{to}")
+    };
     Some((forced, to))
 }
 
@@ -15472,6 +15478,11 @@ mod tests {
                 "refs/heads/f*t:refs/heads/x*y",
                 "to refs/heads/xeay (remote.origin.push)",
             ),
+            (
+                "remote.origin.push",
+                "refs/heads/feat:main",
+                "to refs/heads/main (remote.origin.push)",
+            ),
             // Sent by the same name, and forced without a lease.
             (
                 "remote.origin.push",
@@ -15528,6 +15539,7 @@ mod tests {
             "HEAD:refs/for/main",
             "refs/heads/release:refs/heads/prod",
             "+refs/heads/wip/*:refs/heads/wip/*",
+            "refs/heads/feat:feat",
             "refs/heads/*:refs/heads/*",
             "refs/heads/feat:refs/heads/main",
         ] {
