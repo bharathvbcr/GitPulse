@@ -40,6 +40,7 @@ import {
 } from "../graph/graphOrder";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
+import type { CommitGraphState } from "../storage/types";
 import { COMPACT_BUDGETS } from "../resourceBudgets";
 
 export type InvokeFn = <T>(
@@ -290,6 +291,10 @@ export interface CommitGraphPayload {
   total_rows?: number;
   /** Highest occupied lane across the full solved graph, for stable gutter sizing. */
   max_lane?: number;
+  /** True when this page is a fast provisional date-ordered first window awaiting Phase 2 `--topo-order` refinement. */
+  provisional?: boolean;
+  /** Detected on-disk commit-graph state when provisional ordering was evaluated. */
+  commit_graph_state?: CommitGraphState;
 }
 
 /**
@@ -359,6 +364,14 @@ export interface GraphState {
   coarsenMode: CoarsenMode;
   /** Span IDs explicitly expanded by the user in this repository view. */
   expandedSpanIds: string[];
+  /** True while showing provisional date-ordered Phase 1 rows before Phase 2 `--topo-order` lands. */
+  provisional: boolean;
+  /** True while a cancellable Phase 2 `--topo-order` refinement fetch is in flight. */
+  refiningTopo: boolean;
+  /** Detected commit-graph state from the most recent initial load (for opt-in write notice). */
+  commitGraphState: CommitGraphState | null;
+  /** Monotonic counter incremented when Phase 2 refined rows replace provisional Phase 1 rows. */
+  topoRefinedSeq: number;
 }
 
 /** Initial viewport slice rows requested from `cmd_get_commit_graph`. */
@@ -516,6 +529,9 @@ interface CachedGraph {
   sliceStart: number;
   crossingEdges: CrossingEdge[];
   rowWindow: Map<number, VisualCommitRow>;
+  provisional: boolean;
+  refiningTopo: boolean;
+  commitGraphState: CommitGraphState | null;
 }
 /**
  * Stand-in row for a selected commit the graph walk does not draw. It has no
@@ -573,6 +589,10 @@ function emptyVisible(
     rowWindow: new Map<number, VisualCommitRow>(),
     coarsenMode: "auto",
     expandedSpanIds: [],
+    provisional: false,
+    refiningTopo: false,
+    commitGraphState: null,
+    topoRefinedSeq: 0,
   };
 }
 
@@ -787,6 +807,10 @@ export function createGraphStore(
    * caller left (unless the newer load joined it).
    */
   const loads = new Map<string, AbortController>();
+  /** In-flight Phase 2 background `--topo-order` refinement per repository. */
+  const refinements = new Map<string, AbortController>();
+  /** Monotonic counter incremented whenever Phase 2 replaces provisional Phase 1 rows. */
+  let topoRefinedSeqSource = 0;
   /** In-flight viewport slice request per repository, aborted once it no longer covers the visible rows. */
   const sliceLoads = new Map<string, SliceFlight>();
   /** Monotonic per-repo sequence for viewport slice requests. */
@@ -1027,9 +1051,25 @@ export function createGraphStore(
     }
   }
 
+  function cancelRefinement(path: string): void {
+    const controller = refinements.get(path);
+    if (!controller) return;
+    refinements.delete(path);
+    controller.abort();
+    const cached = cache.get(path);
+    if (cached && cached.refiningTopo) {
+      cached.refiningTopo = false;
+    }
+  }
+
   const api = {
     subscribe,
     showRepo: (path: string | null) => {
+      if (visiblePath !== null && visiblePath !== path) {
+        // Switching repository tabs cancels any in-flight Phase 2 refinement
+        // for the tab we just left so background walks never pile up.
+        cancelRefinement(visiblePath);
+      }
       visiblePath = path;
       if (!path) {
         set(emptyVisible(null, DEFAULT_MAX_COMMITS, false));
@@ -1060,6 +1100,9 @@ export function createGraphStore(
           sliceStart: cached.sliceStart,
           crossingEdges: cached.crossingEdges,
           rowWindow: cached.rowWindow,
+          provisional: cached.provisional,
+          refiningTopo: cached.refiningTopo,
+          commitGraphState: cached.commitGraphState,
           error: null,
           errorRequest: null,
           isLoading: false,
@@ -1104,6 +1147,8 @@ export function createGraphStore(
         });
       }
       cache.clear();
+      for (const controller of refinements.values()) controller.abort();
+      refinements.clear();
       for (const flight of sliceLoads.values()) flight.controller.abort();
       sliceLoads.clear();
       sliceSeqs.clear();
@@ -1142,6 +1187,7 @@ export function createGraphStore(
       selections.delete(path);
       loads.get(path)?.abort();
       loads.delete(path);
+      cancelRefinement(path);
       sliceLoads.get(path)?.controller.abort();
       sliceLoads.delete(path);
       sliceSeqs.delete(path);
@@ -1169,6 +1215,7 @@ export function createGraphStore(
         graphOrder?: GraphOrder;
         laneLayout?: LaneLayout;
         withoutToken?: boolean;
+        withoutProvisional?: boolean;
         coarsenMode?: CoarsenMode;
         expandedSpanIds?: string[];
       } = {}
@@ -1176,6 +1223,7 @@ export function createGraphStore(
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
       const token = bump(repoPath);
+      cancelRefinement(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
       const coarsenMode = opts.coarsenMode ?? coarsenModeFor(repoPath);
       const expandedSpanIds = opts.expandedSpanIds
@@ -1263,6 +1311,17 @@ export function createGraphStore(
       const laneArg = laneLayoutToArg(laneLayout);
       if (laneArg !== null) invokeArgs.laneLayout = laneArg;
       if (expandedRunsList.length > 0) invokeArgs.expandedRuns = expandedRunsList;
+      // Opt into fast Phase 1 provisional date-order first window on initial
+      // unfiltered Topo loads when we have no valid cached token.
+      const allowProvisional =
+        !opts.withoutProvisional &&
+        graphOrder === "topo" &&
+        !query &&
+        !revision &&
+        knownToken === null;
+      if (allowProvisional) {
+        invokeArgs.allowProvisional = true;
+      }
       try {
         let pending: Promise<CommitGraphPayload | ArrayBuffer | Uint8Array>;
         try {
@@ -1496,6 +1555,8 @@ export function createGraphStore(
         const totalRows = payload.total_rows ?? payload.rows.length;
         const maxLane = payload.max_lane ?? maxLaneOfRows(payload.rows);
         const rowWindow = buildRowWindow(0, payload.rows);
+        const isProvisional = payload.provisional === true;
+        const commitGraphState = payload.commit_graph_state ?? null;
         const next: CachedGraph = {
           rows: payload.rows,
           commits: payload.rows,
@@ -1535,6 +1596,9 @@ export function createGraphStore(
           sliceStart: 0,
           crossingEdges: [],
           rowWindow,
+          provisional: isProvisional,
+          refiningTopo: isProvisional,
+          commitGraphState,
         };
         shed.delete(repoPath);
         askedRows.delete(repoPath);
@@ -1565,11 +1629,146 @@ export function createGraphStore(
             rowWindow: next.rowWindow,
             coarsenMode: next.coarsenMode,
             expandedSpanIds: next.expandedSpanIds,
+            provisional: next.provisional,
+            refiningTopo: next.refiningTopo,
+            commitGraphState: next.commitGraphState,
             error: null,
             errorRequest: null,
             isLoading: false,
             visiblePath: repoPath,
           }));
+        }
+
+        // Phase 2: when a fast provisional Phase 1 window lands, launch a
+        // cancellable background `--topo-order` fetch for the full window.
+        // Any tab switch, filter edit, or manual reload aborts it immediately
+        // and bumps `token` so stale responses are discarded.
+        if (isProvisional) {
+          const refineController = new AbortController();
+          refinements.set(repoPath, refineController);
+          const phase2Args: Record<string, unknown> = {
+            ...invokeArgs,
+            knownToken: null,
+            allowProvisional: false,
+          };
+          void (async () => {
+            try {
+              const rawRefined = await invokeFn<CommitGraphPayload | ArrayBuffer | Uint8Array>(
+                "cmd_get_commit_graph",
+                phase2Args,
+                { signal: refineController.signal },
+              );
+              if (
+                refineController.signal.aborted ||
+                !isCurrent(repoPath, token) ||
+                refinements.get(repoPath) !== refineController
+              ) {
+                return;
+              }
+              refinements.delete(repoPath);
+              const refined = isBinaryCommitGraph(rawRefined)
+                ? decodeCommitGraphBinary(rawRefined)
+                : rawRefined;
+              const liveCached = cache.get(repoPath);
+              const activeKeepId = liveCached?.selectedCommit?.id ?? selectedCommit?.id;
+              const keptRow = activeKeepId
+                ? refined.rows.find((row) => row.id === activeKeepId)
+                : undefined;
+              const refinedSelected =
+                keptRow ??
+                liveCached?.selectedCommit ??
+                (refined.rows.length > 0 ? (refined.rows[0] ?? null) : null);
+              const refinedRowsSig = graphRowsSignature(refined.rows);
+              const refinedNotices = [...(refined.notices ?? [])];
+              if (
+                commitGraphState === "missing" ||
+                commitGraphState === "stale"
+              ) {
+                const hintNotice =
+                  commitGraphState === "missing"
+                    ? "No commit-graph file found; writing one speeds up future opens."
+                    : "Commit-graph is stale; updating it speeds up future opens.";
+                if (!refinedNotices.some((n) => n.includes("commit-graph"))) {
+                  refinedNotices.push(hintNotice);
+                }
+              }
+              const refinedSig = graphSignatureFrom(
+                { ...refined, notices: refinedNotices },
+                refinedRowsSig,
+              );
+              const refinedHandle = refined.handle ?? null;
+              const refinedTotalRows = refined.total_rows ?? refined.rows.length;
+              const refinedMaxLane = refined.max_lane ?? maxLaneOfRows(refined.rows);
+              const refinedRowWindow = buildRowWindow(0, refined.rows);
+              const refinedEntry: CachedGraph = {
+                ...(liveCached ?? next),
+                rows: refined.rows,
+                commits: refined.rows,
+                refs: refined.refs ?? [],
+                headId: refined.head_id,
+                selectedCommit: refinedSelected,
+                hasMore: refined.has_more === true,
+                warnings: refined.warnings ?? [],
+                notices: refinedNotices,
+                mainlineId: refined.mainline_id ?? null,
+                mainlineName: refined.mainline_name ?? null,
+                signature: refinedSig,
+                rowsSignature: refinedRowsSig,
+                graphToken: refined.graph_token ?? null,
+                graphHandle: refinedHandle,
+                totalRows: refinedTotalRows,
+                maxLane: refinedMaxLane,
+                sliceStart: 0,
+                crossingEdges: [],
+                rowWindow: refinedRowWindow,
+                provisional: false,
+                refiningTopo: false,
+                commitGraphState,
+              };
+              askedRows.delete(repoPath);
+              touch(repoPath, refinedEntry);
+              const refinedSeq = ++topoRefinedSeqSource;
+              if (visiblePath === repoPath) {
+                update((s) => ({
+                  ...s,
+                  rows: refinedEntry.rows,
+                  commits: refinedEntry.commits,
+                  refs: refinedEntry.refs,
+                  headId: refinedEntry.headId,
+                  selectedCommit: refinedEntry.selectedCommit,
+                  hasMore: refinedEntry.hasMore,
+                  warnings: refinedEntry.warnings,
+                  notices: refinedEntry.notices,
+                  mainlineId: refinedEntry.mainlineId,
+                  mainlineName: refinedEntry.mainlineName,
+                  graphHandle: refinedEntry.graphHandle,
+                  totalRows: refinedEntry.totalRows,
+                  maxLane: refinedEntry.maxLane,
+                  sliceStart: refinedEntry.sliceStart,
+                  crossingEdges: refinedEntry.crossingEdges,
+                  rowWindow: refinedEntry.rowWindow,
+                  provisional: false,
+                  refiningTopo: false,
+                  commitGraphState: refinedEntry.commitGraphState,
+                  topoRefinedSeq: refinedSeq,
+                }));
+              }
+            } catch (refineErr: unknown) {
+              if (refinements.get(repoPath) === refineController) {
+                refinements.delete(repoPath);
+              }
+              if (refineController.signal.aborted || !isCurrent(repoPath, token)) return;
+              const liveCached = cache.get(repoPath);
+              if (liveCached) liveCached.refiningTopo = false;
+              if (visiblePath === repoPath) {
+                update((s) => ({ ...s, refiningTopo: false }));
+              }
+              reportFailure(
+                "graph-refine",
+                `background topo refinement failed for ${repoPath}: ${formatErrorRaw(refineErr)}`,
+              );
+            }
+          })();
         }
         // No console.warn for `next.warnings` here, deliberately. Backend read
         // failures already reach diagnostics above, via reportFailure("graph").

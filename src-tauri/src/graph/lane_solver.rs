@@ -4917,4 +4917,147 @@ mod tests {
             }
         }
     }
+
+    /// Verifies that clock-skewed date-ordered windows passed through
+    /// `topo_sort_in_window` satisfy all four `LaneSolver` property invariants:
+    /// 1. Every in-window parent edge is drawn (non-dangling, `to_row_offset > 0`,
+    ///    landing on the parent commit's exact row).
+    /// 2. No two commits or concurrent active lanes share a cell at any row.
+    /// 3. The trunk (mainline first-parent chain) stays in lane 0 (`MAINLINE_COLUMN`).
+    /// 4. Output is deterministic across repeated runs.
+    #[test]
+    fn clock_skewed_date_window_through_topo_sort_satisfies_all_four_solver_invariants() {
+        use crate::graph::topo_sort_in_window;
+
+        let mut seed: u64 = 0x5EED_C10C_5CE0_1234;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for case in 0..40 {
+            let n = 12 + (next_u64() as usize % 24);
+            // Build a valid DAG (index 0 = newest, index n-1 = oldest), where
+            // index 0..m forms a trunk chain and the rest branch/merge off it.
+            let mut dag: Vec<RawCommitNode> = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut parents = Vec::new();
+                if i + 1 < n {
+                    parents.push(format!("c{:02}", i + 1));
+                    if (next_u64() % 3 == 0) && (i + 2 < n) {
+                        let span = n - (i + 2);
+                        let p2 = i + 2 + (next_u64() as usize % span);
+                        parents.push(format!("c{p2:02}"));
+                    }
+                }
+                dag.push(RawCommitNode {
+                    id: format!("c{i:02}"),
+                    parent_ids: parents,
+                    // Deliberately assign skewed timestamps so shuffling simulates
+                    // committer clock skew in Git's default date walk.
+                    timestamp: 1_700_000_000 + (next_u64() as i64 % 10_000),
+                    author_name: "Skew".to_string(),
+                    author_email: "skew@example.com".to_string(),
+                    summary: format!("commit c{i:02}"),
+                });
+            }
+
+            // Simulate clock skew by sorting descending by the skewed timestamp
+            // (which places parents above their children).
+            let mut skewed = dag.clone();
+            skewed.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
+
+            let hint = MainlineHint {
+                branch_tips: vec!["c00".to_string()],
+                fallback_tip: Some("c00".to_string()),
+            };
+
+            let sorted_a = topo_sort_in_window(skewed.clone());
+            let sorted_b = topo_sort_in_window(skewed);
+
+            let mut solver_a = LaneSolver::new(12);
+            let rows_a = solver_a.solve_with_mainline(sorted_a, &hint);
+            let mut solver_b = LaneSolver::new(12);
+            let rows_b = solver_b.solve_with_mainline(sorted_b, &hint);
+
+            // Invariant 4: deterministic output.
+            assert_eq!(rows_a.len(), n, "case {case}: row count preserved");
+            assert_eq!(
+                rows_a.len(),
+                rows_b.len(),
+                "case {case}: deterministic length"
+            );
+            for (ra, rb) in rows_a.iter().zip(rows_b.iter()) {
+                assert_eq!(ra.id, rb.id, "case {case}: deterministic order");
+                assert_eq!(ra.lane, rb.lane, "case {case}: deterministic lane");
+                assert_eq!(
+                    ra.color_index, rb.color_index,
+                    "case {case}: deterministic color"
+                );
+                assert_eq!(
+                    ra.connections.len(),
+                    rb.connections.len(),
+                    "case {case}: deterministic connections"
+                );
+            }
+
+            let row_by_id: FxHashMap<&str, usize> = rows_a
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| (r.id.as_str(), idx))
+                .collect();
+
+            for (idx, row) in rows_a.iter().enumerate() {
+                // Invariant 1: every in-window parent edge is drawn (non-dangling)
+                // and points strictly downward to the exact parent row.
+                assert_eq!(
+                    row.parent_ids.len(),
+                    row.connections.len(),
+                    "case {case} row {idx}: one connection per parent"
+                );
+                for (parent_id, conn) in row.parent_ids.iter().zip(row.connections.iter()) {
+                    if let Some(&target_idx) = row_by_id.get(parent_id.as_str()) {
+                        assert!(
+                            !conn.is_dangling,
+                            "case {case} row {idx} ({}): in-window parent {parent_id} must not be dangling",
+                            row.id
+                        );
+                        assert!(
+                            target_idx > idx,
+                            "case {case} row {idx}: parent {parent_id} at {target_idx} must be below child"
+                        );
+                        assert_eq!(
+                            idx + conn.to_row_offset as usize,
+                            target_idx,
+                            "case {case} row {idx}: edge target must match parent row"
+                        );
+                    }
+                }
+
+                // Invariant 2: no duplicate active lanes (no two commits/rails share a cell).
+                let mut seen_lanes = std::collections::HashSet::new();
+                for &lane in &row.active_lanes {
+                    assert!(
+                        seen_lanes.insert(lane),
+                        "case {case} row {idx}: duplicate active lane {lane}"
+                    );
+                }
+
+                // Invariant 3: trunk (mainline) stays in lane 0 (MAINLINE_COLUMN).
+                if row.is_mainline {
+                    assert_eq!(
+                        row.lane, MAINLINE_COLUMN,
+                        "case {case} row {idx} ({}): mainline must stay in lane 0",
+                        row.id
+                    );
+                }
+            }
+            assert!(
+                rows_a.iter().any(|r| r.is_mainline && r.id == "c00"),
+                "case {case}: hinted trunk tip c00 must be on mainline"
+            );
+        }
+    }
 }

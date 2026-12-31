@@ -16,6 +16,7 @@ use crate::graph::{
     LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
     RefPriority, SolvedGraph, SolverFrontier, VisualCommitRow,
 };
+use crate::storage::commit_graph::CommitGraphState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitGraphPayload {
@@ -82,6 +83,17 @@ pub struct CommitGraphPayload {
     /// size the gutter accurately from the initial viewport slice alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lane: Option<u32>,
+    /// True when this payload was served from a fast provisional date-ordered
+    /// first-window walk while a repository lacks a fresh commit-graph file.
+    /// The client renders these rows immediately and triggers a cancellable
+    /// background `--topo-order` refinement pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    /// Detected on-disk commit-graph state when provisional ordering activated
+    /// (or when a write would improve future opens), so the UI can surface an
+    /// opt-in write notice without spawning extra probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_graph_state: Option<CommitGraphState>,
 }
 
 /// Compact commit-graph payload holding a sparse [`SolvedGraph`] (without
@@ -106,6 +118,8 @@ pub struct SolvedCommitGraphPayload {
     pub handle: Option<String>,
     pub total_rows: Option<usize>,
     pub max_lane: Option<u32>,
+    pub provisional: bool,
+    pub commit_graph_state: Option<CommitGraphState>,
 }
 
 impl SolvedCommitGraphPayload {
@@ -126,6 +140,8 @@ impl SolvedCommitGraphPayload {
             handle: self.handle,
             total_rows: self.total_rows,
             max_lane: self.max_lane,
+            provisional: self.provisional,
+            commit_graph_state: self.commit_graph_state,
         }
     }
 }
@@ -558,6 +574,8 @@ pub fn assemble_commit_graph_full_solved(
         handle: None,
         total_rows: None,
         max_lane: None,
+        provisional: false,
+        commit_graph_state: None,
     }
 }
 
@@ -740,6 +758,8 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
         handle: None,
         total_rows: None,
         max_lane: None,
+        provisional: false,
+        commit_graph_state: None,
     };
     (payload, frontier, assembly_notices)
 }
@@ -760,6 +780,8 @@ pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
         handle: payload.handle.clone(),
         total_rows: payload.total_rows,
         max_lane: payload.max_lane,
+        provisional: payload.provisional,
+        commit_graph_state: payload.commit_graph_state,
         ..Default::default()
     };
     encode_graph_binary(&payload.rows, &meta)
@@ -782,6 +804,8 @@ pub fn encode_solved_commit_graph_payload(payload: &SolvedCommitGraphPayload) ->
         handle: payload.handle.clone(),
         total_rows: payload.total_rows,
         max_lane: payload.max_lane,
+        provisional: payload.provisional,
+        commit_graph_state: payload.commit_graph_state,
         ..Default::default()
     };
     encode_solved_graph_binary(&payload.graph, &meta)
@@ -806,5 +830,7 @@ pub fn decode_commit_graph_payload(bytes: &[u8]) -> Result<CommitGraphPayload, B
         handle: decoded.meta.handle,
         total_rows: decoded.meta.total_rows,
         max_lane: decoded.meta.max_lane,
+        provisional: decoded.meta.provisional,
+        commit_graph_state: decoded.meta.commit_graph_state,
     })
 }

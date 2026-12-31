@@ -52,6 +52,7 @@
   import {
     resolveCurrentCommitId,
     scrollTopForNewFilter,
+    scrollTopForOrderTransition,
     scrollTopForSteppedCommit,
   } from "../graph/currentCommit";
   import {
@@ -145,6 +146,8 @@
   const graphCrossingEdges = $derived($graphStore.crossingEdges);
   const graphHeadId = $derived($graphStore.headId);
   const graphLoading = $derived($graphStore.isLoading);
+  const graphTopoRefinedSeq = $derived($graphStore.topoRefinedSeq);
+  const graphTotalRows = $derived($graphStore.totalRows);
   const graphRefs = $derived($graphStore.refs);
   const repoTags = $derived($repoStore.tags);
 
@@ -989,11 +992,14 @@
   let landedRows: readonly VisualCommitRow[] | null = null;
   let landedSignature = "";
   let wasLoading = false;
+  let lastTopoRefinedSeq = 0;
   $effect(() => {
     const rows = filteredRows;
     const loading = graphLoading;
     const path = $currentRepoPath;
     const signature = listFilterSignature;
+    const refinedSeq = graphTopoRefinedSeq;
+    const totalRows = graphTotalRows;
     untrack(() => {
       const fellIdle = wasLoading && !loading;
       wasLoading = loading;
@@ -1001,13 +1007,32 @@
         landedPath = path;
         landedRows = rows;
         landedSignature = signature;
+        lastTopoRefinedSeq = refinedSeq;
         return;
       }
       if (loading) return;
+      const prevRows = landedRows;
       // A landing is new rows, or a load that finished with identical rows
       // (the signature check keeps the array when nothing changed).
       const landed = rows !== landedRows || fellIdle;
       landedRows = rows;
+      if (refinedSeq !== lastTopoRefinedSeq) {
+        lastTopoRefinedSeq = refinedSeq;
+        if (signature === landedSignature && prevRows !== null && prevRows.length > 0) {
+          const next = scrollTopForOrderTransition({
+            prevRows,
+            nextRows: rows,
+            anchorId: currentId,
+            prevScrollTop: scrollTop,
+            rowHeight,
+            viewportHeight: containerHeight,
+            totalRows,
+          });
+          if (container) container.scrollTop = next;
+          scrollTop = next;
+          return;
+        }
+      }
       if (!landed || signature === landedSignature) return;
       landedSignature = signature;
       const next = scrollTopForNewFilter({

@@ -78,6 +78,57 @@ export function scrollTopForSteppedCommit(input: {
   return null;
 }
 
+/**
+ * Keeps the active (or top visible) commit stationary on screen when Phase 2
+ * `--topo-order` rows replace provisional Phase 1 date-ordered rows.
+ *
+ * Preserves the anchor row's exact pixel offset from the top of the viewport
+ * (`prevIndex * rowHeight - prevScrollTop`) and clamps to the new scrollable
+ * range so the user's selected row never jumps when background refinement lands.
+ */
+export function scrollTopForOrderTransition(input: {
+  prevRows: readonly { id: string }[];
+  nextRows: readonly { id: string }[];
+  anchorId: string | null;
+  prevScrollTop: number;
+  rowHeight: number;
+  viewportHeight: number;
+  totalRows?: number;
+}): number {
+  const { prevRows, nextRows, anchorId, prevScrollTop, rowHeight, viewportHeight, totalRows } =
+    input;
+  const rowCount = totalRows ?? nextRows.length;
+  const viewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const maxScroll = Math.max(0, rowCount * rowHeight - viewport);
+  const clamp = (value: number) => Math.min(maxScroll, Math.max(0, value));
+  if (!(rowHeight > 0) || prevRows.length === 0 || nextRows.length === 0) {
+    return clamp(prevScrollTop);
+  }
+
+  let effectiveAnchorId = anchorId;
+  let prevIndex =
+    effectiveAnchorId !== null ? prevRows.findIndex((row) => row.id === effectiveAnchorId) : -1;
+  if (prevIndex < 0) {
+    const topIndex = Math.min(
+      prevRows.length - 1,
+      Math.max(0, Math.floor(prevScrollTop / rowHeight)),
+    );
+    effectiveAnchorId = prevRows[topIndex]?.id ?? null;
+    prevIndex = effectiveAnchorId !== null ? topIndex : -1;
+  }
+  if (prevIndex < 0 || effectiveAnchorId === null) {
+    return clamp(prevScrollTop);
+  }
+
+  const nextIndex = nextRows.findIndex((row) => row.id === effectiveAnchorId);
+  if (nextIndex < 0) {
+    return clamp(prevScrollTop);
+  }
+
+  const visualOffset = prevIndex * rowHeight - prevScrollTop;
+  return clamp(nextIndex * rowHeight - visualOffset);
+}
+
 /** What the reconciler saw last time; `null` before its first run. */
 export interface ReconcileSeen {
   repoId: string | null;

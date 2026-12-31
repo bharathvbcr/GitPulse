@@ -27,14 +27,23 @@
 </script>
 
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { graphStore } from "../stores/graphStore";
+  import { currentRepoPath } from "../stores/repoStore";
+  import { invoke } from "../ipc/invoke";
+  import {
+    createCommitGraphWriteFlow,
+    type CommitGraphWriteStep,
+  } from "../health/commitGraphWrite";
 
   /**
    * Completeness disclosures for a healthy graph load: history outside the
-   * walked ref scope, a capped label set.
+   * walked ref scope, a capped label set, or provisional date ordering while
+   * topological order loads on a repository without a fresh commit-graph file.
    *
    * These used to have no renderer at all. `graphStore` carried them in
    * `state.warnings`, nothing read that field, and the only surface they ever
@@ -55,6 +64,30 @@
   const hasBoundedRefCapNotice = $derived(
     notices.some((n) => n.includes("ref cap") || n.includes("capped to")),
   );
+  const commitGraphState = $derived($graphStore.commitGraphState);
+  const offersWriteFromNotice = $derived(
+    (commitGraphState === "missing" || commitGraphState === "stale") &&
+      !!$currentRepoPath &&
+      notices.some((n) => n.includes("commit-graph") || n.includes("date-ordered")),
+  );
+
+  const writeFlow = createCommitGraphWriteFlow({
+    repoPath: () => $currentRepoPath ?? "",
+    invoke,
+    onWritten: (outcome) => {
+      if (!outcome.cancelled && $currentRepoPath) {
+        void graphStore.loadGraph($currentRepoPath, "", null, {
+          withoutToken: true,
+          withoutProvisional: true,
+        });
+      }
+    },
+  });
+  let writeStep = $state<CommitGraphWriteStep>({ phase: "idle" });
+  const unsubscribeWrite = writeFlow.subscribe((next) => {
+    writeStep = next;
+  });
+  onDestroy(unsubscribeWrite);
 </script>
 
 {#if notices.length > 0}
@@ -84,6 +117,17 @@
       {#if !expanded && summary.overflow}
         <span class="shrink-0 opacity-80">{summary.overflow}</span>
       {/if}
+      {#if offersWriteFromNotice && (writeStep.phase === "idle" || writeStep.phase === "previewing")}
+        <button
+          type="button"
+          class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
+          data-testid="graph-notice-write-commit-graph"
+          disabled={writeStep.phase === "previewing"}
+          onclick={() => void writeFlow.open()}
+        >
+          Write commit-graph…
+        </button>
+      {/if}
       {#if hasBoundedRefCapNotice && $interfaceStore.graphRefCap !== "unlimited"}
         <button
           class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
@@ -105,6 +149,80 @@
           <li class="wrap-break-word">{notice}</li>
         {/each}
       </ul>
+    {/if}
+    {#if writeStep.phase === "confirming"}
+      <div
+        class="gp-card mt-1.5 space-y-1.5 p-2.5"
+        data-testid="graph-notice-commit-graph-confirm"
+      >
+        <p class="text-meta text-textMuted">
+          This runs the command below. It writes derived data under the repository's
+          <code class="font-mono">objects/info</code> and changes no git config.
+        </p>
+        <code
+          class="block select-all font-mono text-meta text-textPrimary"
+          data-testid="graph-notice-commit-graph-argv">{writeStep.plan.argv.join(" ")}</code
+        >
+        <p class="text-meta text-textMuted">
+          Writes under
+          <code class="font-mono text-textPrimary">{writeStep.plan.common_dir}</code>
+          (shared by every worktree of this repository). Stops after {writeStep.plan.timeout_secs} s.
+        </p>
+        <div class="flex gap-2">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="graph-notice-commit-graph-confirm-btn"
+            onclick={() => void writeFlow.confirm()}
+          >
+            Write commit-graph
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="graph-notice-commit-graph-cancel-btn"
+            onclick={() => void writeFlow.cancel()}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {:else if writeStep.phase === "running"}
+      <div class="mt-1.5 flex items-center gap-2 pl-[26px]" role="status">
+        <span>{writeStep.cancelling ? "Stopping…" : "Writing the commit-graph…"}</span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={writeStep.cancelling}
+          onclick={() => void writeFlow.cancel()}
+        >
+          Stop
+        </button>
+      </div>
+    {:else if writeStep.phase === "done"}
+      <div class="mt-1.5 flex items-center gap-2 pl-[26px]" role="status">
+        <span>
+          {#if writeStep.outcome.cancelled}
+            Stopped. Nothing was written.
+          {:else}
+            Commit-graph written in {writeStep.outcome.elapsed_ms} ms.
+          {/if}
+        </span>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => writeFlow.dismiss()}>
+          Dismiss
+        </button>
+      </div>
+    {:else if writeStep.phase === "failed"}
+      <div class="gp-notice mt-1.5" data-tone="danger" role="alert">
+        <span class="min-w-0 flex-1 text-meta">{writeStep.message}</span>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => writeFlow.dismiss()}>
+          Dismiss
+        </button>
+      </div>
     {/if}
   </div>
 {/if}

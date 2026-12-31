@@ -6,6 +6,7 @@ import {
   planCommitReconcile,
   resolveCurrentCommitId,
   scrollTopForNewFilter,
+  scrollTopForOrderTransition,
   type ReconcileInput,
 } from "./currentCommit";
 
@@ -59,6 +60,59 @@ describe("scrollTopForNewFilter", () => {
   it("is safe before the viewport is measured or for a degenerate row height", () => {
     expect(scrollTopForNewFilter({ ...base, viewportHeight: 0, currentId: "c5" })).toBe(5 * 36);
     expect(scrollTopForNewFilter({ ...base, rowHeight: 0, currentId: "c5" })).toBe(0);
+  });
+});
+
+describe("scrollTopForOrderTransition", () => {
+  it("keeps the selected commit at the exact same pixel offset when Phase 2 reorders rows", () => {
+    const prevRows = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].map((id) => ({ id }));
+    // Phase 2 --topo-order moves `e` from index 4 down to index 8.
+    const nextRows = ["a", "x1", "x2", "x3", "x4", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"].map(
+      (id) => ({ id }),
+    );
+    const rowHeight = 36;
+    const prevScrollTop = 2 * rowHeight + 12; // row 4 (`e`) sits at 4*36 - (72+12) = 60px from viewport top
+    const nextScrollTop = scrollTopForOrderTransition({
+      prevRows,
+      nextRows,
+      anchorId: "e",
+      prevScrollTop,
+      rowHeight,
+      viewportHeight: 200,
+    });
+    const prevVisualY = 4 * rowHeight - prevScrollTop;
+    const nextVisualY = 8 * rowHeight - nextScrollTop;
+    expect(nextVisualY).toBe(prevVisualY);
+  });
+
+  it("falls back to the top visible row when no commit is selected", () => {
+    const prevRows = ["a", "b", "c", "d", "e"].map((id) => ({ id }));
+    const nextRows = ["a", "x", "y", "b", "c", "d", "e", "f", "g", "h"].map((id) => ({ id }));
+    const nextScrollTop = scrollTopForOrderTransition({
+      prevRows,
+      nextRows,
+      anchorId: null,
+      prevScrollTop: 72, // row 2 (`c`) at offset 0
+      rowHeight: 36,
+      viewportHeight: 144,
+    });
+    // `c` moved from index 2 to index 4 -> scrollTop shifts from 72 to 144 so `c` stays at top.
+    expect(nextScrollTop).toBe(4 * 36);
+  });
+
+  it("clamps to [0, maxScroll] when the anchor moves near the top or bottom", () => {
+    const prevRows = ["a", "b", "c", "d", "e"].map((id) => ({ id }));
+    const nextRows = ["e", "a", "b", "c", "d"].map((id) => ({ id }));
+    expect(
+      scrollTopForOrderTransition({
+        prevRows,
+        nextRows,
+        anchorId: "e",
+        prevScrollTop: 36,
+        rowHeight: 36,
+        viewportHeight: 108,
+      }),
+    ).toBe(0);
   });
 });
 
