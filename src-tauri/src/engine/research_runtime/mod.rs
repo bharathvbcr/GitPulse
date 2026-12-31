@@ -423,10 +423,23 @@ pub fn on_best_of_n_compare(coord: &BestOfNCoordinator, race: &BestOfNRace) {
             None,
         ) {
             Ok(eval) => {
-                let is_fallback = matches!(
-                    eval.materialization_path,
-                    crate::engine::best_of_n::FusionMaterializationPath::SingleCandidateFallback
-                );
+                let (outcome, fallback_count) = match eval.materialization_path {
+                    crate::engine::best_of_n::FusionMaterializationPath::SingleCandidateFallback => {
+                        ("fallback", 1)
+                    }
+                    crate::engine::best_of_n::FusionMaterializationPath::MergeTreeStreamFastPathUnverified => {
+                        ("unverified", 0)
+                    }
+                    crate::engine::best_of_n::FusionMaterializationPath::MergeTreeStreamFastPath
+                        if !eval.fast_path_verified =>
+                    {
+                        ("unverified", 0)
+                    }
+                    crate::engine::best_of_n::FusionMaterializationPath::MergeTreeStreamFastPath
+                    | crate::engine::best_of_n::FusionMaterializationPath::AtomIndexFallback => {
+                        ("applied", 0)
+                    }
+                };
                 detail.insert(
                     "materialization_path".to_string(),
                     serde_json::json!(format!("{:?}", eval.materialization_path)),
@@ -439,14 +452,25 @@ pub fn on_best_of_n_compare(coord: &BestOfNCoordinator, race: &BestOfNRace) {
                     "merge_tree_steps".to_string(),
                     serde_json::json!(eval.merge_tree_steps),
                 );
+                detail.insert(
+                    "fast_path_verified".to_string(),
+                    serde_json::json!(eval.fast_path_verified),
+                );
+                detail.insert(
+                    "skipped_candidates".to_string(),
+                    serde_json::json!(eval.skipped_candidates.len()),
+                );
+                if let Some(ref err) = eval.fast_path_verification_error {
+                    detail.insert("verification_error".to_string(), serde_json::json!(err));
+                }
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
                     STUDY_PATCH_FUSION,
                     "best_of_n.compare",
-                    if is_fallback { "fallback" } else { "applied" },
+                    outcome,
                     elapsed_ms,
-                    if is_fallback { 1 } else { 0 },
+                    fallback_count,
                     detail,
                 );
             }
