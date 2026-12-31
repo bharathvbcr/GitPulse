@@ -2042,6 +2042,46 @@
             "rows": 250,
             "session_approx_bytes": 2762361
           }
+        },
+        "wide 100k 140-branch shared-base close solve_dense": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "crossings": 1132705,
+            "peak_lanes": 142,
+            "rows": 100000
+          }
+        },
+        "wide 100k 140-branch shared-base close solve_with_hints": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "crossings": 1132705,
+            "nodes_moved": 0,
+            "rows": 100000
+          }
+        },
+        "wide 100k 64-branch merge solve_dense": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "crossings": 548225,
+            "peak_lanes": 702,
+            "rows": 100000
+          }
+        },
+        "wide 100k 64-branch merge solve_with_hints": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "crossings": 547759,
+            "nodes_moved": 0,
+            "rows": 100000
+          }
         }
       }
     },
