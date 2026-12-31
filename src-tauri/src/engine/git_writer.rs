@@ -8367,7 +8367,7 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
             crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch),
             Ok(None)
         )
-        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(false));
+        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(None));
     (!protected).then(|| {
         HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
             .word_if(track, "-u")
@@ -8376,37 +8376,68 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
     })
 }
 
-/// Whether git's configuration sends `git push <remote> <branch>` to a branch of
-/// another name: a push refspec of the remote's, or `push.default=upstream` on a
-/// branch that tracks one. The command would name one branch and rewrite another.
-/// A refspec that keeps every name changes nothing, unless its `+` forces.
-fn pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<bool, CommandError> {
+/// What git's configuration makes of `git push <remote> <branch>` when that is not
+/// the plain push of that branch the words say: a push refspec of the remote's sends
+/// it to another name or forces it, or `push.default=upstream` sends it to the branch
+/// it tracks. `None` when it lands where it says.
+fn pushed_elsewhere(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, CommandError> {
+    let name = format!("refs/heads/{branch}");
     let key = format!("remote.{remote}.push");
     let run = git_captured(repo, &["config", "--get-all", &key])?;
-    let keeps_the_name = |refspec: &str| {
-        !refspec.starts_with('+') && refspec.split_once(':').is_none_or(|(from, to)| from == to)
-    };
-    if config_get_outcome(&key, run)?.is_some_and(|all| !all.lines().all(keeps_the_name)) {
-        return Ok(true);
+    let refspecs = config_get_outcome(&key, run)?.unwrap_or_default();
+    // Git takes the first one that applies, and only then looks at `push.default`.
+    if let Some((forced, to)) = refspecs.lines().find_map(|spec| mapped_by(spec, &name)) {
+        return Ok(if to != name {
+            Some(format!("sends it somewhere else, to {to} ({key})"))
+        } else {
+            forced.then(|| format!("forces it, over commits you may not have seen ({key})"))
+        });
     }
     let upstream = config_get_exact(repo, "push.default")?
         .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
-    Ok(upstream
-        && config_get_exact(repo, &format!("branch.{branch}.merge"))?
-            .is_some_and(|merge| merge != format!("refs/heads/{branch}")))
+    if !upstream {
+        return Ok(None);
+    }
+    Ok(config_get_exact(repo, &format!("branch.{branch}.merge"))?
+        .filter(|merge| *merge != name)
+        .map(|merge| format!("sends it somewhere else, to {merge} (push.default)")))
 }
 
-/// Refuses a push that would not land where its words say ([`pushed_elsewhere`]):
+/// Whether the push refspec `spec` applies to a push that names the branch `name`
+/// alone, as git looks it up: by the full name on its left side, which may hold one
+/// `*`. One with a single side (`HEAD`), `:` and an exclusion never do. The answer is
+/// whether it forces, and where it sends the branch.
+fn mapped_by(spec: &str, name: &str) -> Option<(bool, String)> {
+    let (forced, spec) = match spec.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, spec),
+    };
+    let (from, to) = spec.split_once(':').filter(|(_, to)| !to.is_empty())?;
+    let to = match from.split_once('*') {
+        Some((before, after)) => {
+            let kept = name.strip_prefix(before)?.strip_suffix(after)?;
+            to.replacen('*', kept, 1)
+        }
+        None => (from == name).then(|| to.to_string())?,
+    };
+    Some((forced, to))
+}
+
+/// Refuses a push that would not be the one its words say ([`pushed_elsewhere`]):
 /// `git push origin feat` can write `main`.
 fn refuse_pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<(), CommandError> {
-    if pushed_elsewhere(repo, remote, branch)? {
-        return Err(format!(
-            "Git's configuration sends a push of `{branch}` to {remote} \
-             somewhere else (remote.{remote}.push or push.default). Push it yourself first."
-        )
-        .into());
-    }
-    Ok(())
+    let Some(what) = pushed_elsewhere(repo, remote, branch)? else {
+        return Ok(());
+    };
+    Err(format!(
+        "Nothing was pushed: when `{branch}` is pushed to {remote}, Git's configuration {what}. \
+         Push it yourself first."
+    )
+    .into())
 }
 
 /// Checks a push of `branch` to the remote `remote` that names both.
@@ -8462,6 +8493,7 @@ fn plan_push_argv(
                 let remote = implicit_push_remote(repo, &branch)?;
                 validate_agent_ref_name(&remote)?;
                 validate_push_branch(&branch)?;
+                refuse_pushed_elsewhere(repo, &remote, &branch)?;
                 args.push("-u".into());
                 args.push(remote);
                 args.push(branch);
@@ -15424,11 +15456,28 @@ mod tests {
             );
             (repo, origin)
         };
-        for (key, value) in [
-            ("push.default", "upstream"),
-            ("remote.origin.push", "refs/heads/feat:refs/heads/main"),
+        for (key, value, why) in [
+            (
+                "push.default",
+                "upstream",
+                "to refs/heads/main (push.default)",
+            ),
+            (
+                "remote.origin.push",
+                "refs/heads/feat:refs/heads/main",
+                "to refs/heads/main (remote.origin.push)",
+            ),
+            (
+                "remote.origin.push",
+                "refs/heads/f*t:refs/heads/x*y",
+                "to refs/heads/xeay (remote.origin.push)",
+            ),
             // Sent by the same name, and forced without a lease.
-            ("remote.origin.push", "+refs/heads/*:refs/heads/*"),
+            (
+                "remote.origin.push",
+                "+refs/heads/*:refs/heads/*",
+                "forces it",
+            ),
         ] {
             let (repo, origin) = start();
             let path = repo_path(&repo);
@@ -15443,7 +15492,7 @@ mod tests {
                 GitWriter::push(&path, None, Some("feat"), false).map(drop),
             ] {
                 let refused = refused.unwrap_err().into_message();
-                assert!(refused.contains("somewhere else"), "{value}: {refused}");
+                assert!(refused.contains(why), "{value}: {refused}");
             }
             assert_eq!(branches_of(&origin), "main");
             assert_eq!(
@@ -15453,10 +15502,35 @@ mod tests {
             );
         }
 
-        // A refspec that keeps the name is no other place.
+        // The first push of the checked-out branch names it too.
         let (repo, origin) = start();
         let path = repo_path(&repo);
-        for refspec in ["refs/heads/*:refs/heads/*", "HEAD"] {
+        git_in(repo.path(), &["branch", "--unset-upstream"]);
+        git_in(
+            repo.path(),
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/main",
+            ],
+        );
+        let refused = GitWriter::push(&path, None, None, false).unwrap_err();
+        let refused = refused.into_message();
+        assert!(refused.contains("to refs/heads/main"), "{refused}");
+        assert_eq!(branches_of(&origin), "main");
+
+        // One that keeps the name, or that git does not apply to this branch, sends
+        // it to no other place.
+        let (repo, origin) = start();
+        let path = repo_path(&repo);
+        for refspec in [
+            "HEAD",
+            "HEAD:refs/for/main",
+            "refs/heads/release:refs/heads/prod",
+            "+refs/heads/wip/*:refs/heads/wip/*",
+            "refs/heads/*:refs/heads/*",
+            "refs/heads/feat:refs/heads/main",
+        ] {
             git_in(
                 repo.path(),
                 &["config", "--add", "remote.origin.push", refspec],

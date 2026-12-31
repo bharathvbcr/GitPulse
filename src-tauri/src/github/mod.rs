@@ -1155,7 +1155,9 @@ fn published_head(
 /// another repository: GitHub would refuse the pull request, after the stack's
 /// branches are pushed. `pushed_to` is the remote `base` is pushed to in the same
 /// go. Without it `base` is refused only when it was seen on another remote and
-/// on none of `repository`'s.
+/// on none of `repository`'s. A remote that fetches from `repository` and pushes
+/// to another one counts as `repository`'s: where a branch seen there is cannot be
+/// told apart without asking GitHub.
 pub fn check_stack_base(
     repo_path: &str,
     repository: &GitHubRepoRef,

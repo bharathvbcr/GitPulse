@@ -27,10 +27,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A push that names a branch no longer lands on another one.** With
   `push.default=upstream` on a branch started from `origin/main`, or with a
   `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
-  branch list, stack sync and "Push to" in the push menu now refuse that push and say
-  why. Stack sync asks about every branch, those it force pushes too, before it pushes
-  the first. A setting that keeps every name, such as `refs/heads/*:refs/heads/*`, stops
-  no push.
+  branch list, stack sync, "Push to" in the push menu and the first push of the
+  checked-out branch now refuse that push and say where it would go, as they refuse one
+  that a `+` in that setting would force. Stack sync asks about every branch, those it
+  force pushes too, before it pushes the first. A setting that is for other branches, or
+  that keeps the name, stops no push.
 - **A branch started from another repository's branch isn't pushed there unasked.** After
   `git switch -c feat upstream/main`, Push in the branch list and stack sync created
   `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
@@ -49,7 +50,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Stack sync stops before the first push when GitHub can't use a base branch.** With a
   stack pushed to your fork and pull requests that go to the repository it was forked from,
   the first one opened, and the next was refused with its branch already published: its base
-  was only in the fork. The refusal says so, and what to do.
+  was only in the fork. The refusal says so, and what to do. With one remote that fetches
+  from that repository and pushes to your fork, this is noticed only for a base pushed in
+  the same sync.
 - **Merging a worktree that has already landed says why it is still there.** When a program
   was using it, its branch is protected or locked, or policy refused the removal, Waylode
   said "The merge ran without being judged by the policy gate." instead. Nothing had run.
