@@ -680,7 +680,14 @@
           if (!editTitle()) toggleRow(1);
           await until(() => !!editTitle());
           check("so does a filter that hides its row", () => filteredOut && editTitle()?.value === "Half-written title");
-          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          const pressEscape = () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          const { popover } = await import("../src/lib/ui/popover.ts");
+          const card = document.body.appendChild(document.createElement("div"));
+          const shown = popover(card, { dismiss: { escape: "bubble" }, onDismiss: () => { shown.destroy(); card.remove(); } });
+          pressEscape();
+          await settle();
+          check("Escape closes only the card in front of an open pull request", () => !card.isConnected && !!editTitle());
+          pressEscape();
           await until(() => !editTitle());
           toggleRow(1);
           await until(() => !!editTitle());

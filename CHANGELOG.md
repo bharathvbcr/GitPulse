@@ -85,6 +85,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Generate with AI waits for slow models.** Drafting a pull request gave up after a
   minute, while the model was still allowed three. The draft, or the one made from your
   commits, now arrives.
+- **One Escape closes one thing over a pull request.** With a menu or a repository tab's
+  hover card open, Escape closed it and the pull request behind it. It now closes only the
+  menu or card.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

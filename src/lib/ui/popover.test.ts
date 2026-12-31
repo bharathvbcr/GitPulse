@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { POPOVER_PAGE, popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
+import { POPOVER_PAGE, popover, popoverExit, popoverTakesEscape, restoreFocusTo, type PopoverOptions } from "./popover";
 
 /**
  * A window that remembers exactly which listeners are attached, on which
@@ -342,6 +342,48 @@ describe("popover dismissal", () => {
     // A menu that owns Tab itself must still receive it.
     expect(prevented).not.toHaveBeenCalled();
     handle.destroy();
+  });
+});
+
+describe("an Escape that a popover will take", () => {
+  it("closes only the popover, though the page behind it hears the key first", () => {
+    const win = fakeWindow();
+    let rowOpen = true;
+    // As the pull request list does: on window, from before the popover opened.
+    window.addEventListener("keydown", () => {
+      if (!popoverTakesEscape()) rowOpen = false;
+    });
+    let handle: { destroy(): void } | null = popover(fakeNode(), {
+      dismiss: { escape: "bubble" },
+      onDismiss: () => { handle?.destroy(); handle = null; },
+    });
+    const escape = () => win.dispatch("keydown", { key: "Escape", preventDefault() {} });
+    escape();
+    expect([handle, rowOpen]).toEqual([null, true]);
+    escape();
+    expect(rowOpen).toBe(false);
+  });
+
+  it("is not claimed by one that leaves Escape alone, is on its way out, or has left the document", () => {
+    fakeWindow();
+    const quiet = popover(fakeNode(), { dismiss: { escape: "none" } });
+    expect(popoverTakesEscape()).toBe(false);
+    quiet.update({ dismiss: { escape: "bubble" } });
+    expect(popoverTakesEscape()).toBe(true);
+    quiet.destroy();
+    expect(popoverTakesEscape()).toBe(false);
+
+    const node = fakeNode();
+    const leaving = popover(node, { dismiss: { escape: "bubble" } });
+    popoverExit(node);
+    expect(popoverTakesEscape()).toBe(false);
+    leaving.destroy();
+
+    const gone = fakeNode();
+    const detached = popover(gone, { dismiss: { escape: "bubble" } });
+    Object.defineProperty(gone, "isConnected", { value: false });
+    expect(popoverTakesEscape()).toBe(false);
+    detached.destroy();
   });
 });
 
