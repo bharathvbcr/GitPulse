@@ -599,6 +599,8 @@ pub(crate) fn merge_teardown_guarded(
     let mut policy = None;
     let lane = std::fs::canonicalize(worktree_path).ok();
     let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = judge(repo_path, args)?;
+        policy.get_or_insert(verdict);
         // Asked again right before the lane goes: a check of the merge can run for
         // many minutes, and somebody may have started to work there meanwhile.
         if args.starts_with(&["worktree", "remove"])
@@ -616,8 +618,6 @@ pub(crate) fn merge_teardown_guarded(
             }
             used?;
         }
-        let verdict = judge(repo_path, args)?;
-        policy.get_or_insert(verdict);
         Ok(())
     };
     let result = if require_write_tree {
@@ -655,12 +655,19 @@ pub(crate) fn merge_teardown_guarded(
             &mut gate,
         )?
     };
-    Ok(Guarded {
-        policy: policy.ok_or_else(|| {
-            MergeTeardownError::from(
+    let policy = match policy {
+        Some(verdict) => verdict,
+        // Merged before, and the lane stays for the reason in the result: nothing ran,
+        // so nothing was judged.
+        None if result.already_landed => no_git_verdict(),
+        None => {
+            return Err(MergeTeardownError::from(
                 "The merge ran without being judged by the policy gate.".to_string(),
-            )
-        })?,
+            ))
+        }
+    };
+    Ok(Guarded {
+        policy,
         output: result,
     })
 }
@@ -3239,6 +3246,99 @@ mod tests {
         child.wait().unwrap();
         let kept = at.is_dir();
         (out, kept)
+    }
+
+    /// A lane that landed and was kept is merged once more. Nothing is left to
+    /// merge, and what is said is why the lane is still there.
+    #[cfg(unix)]
+    #[test]
+    fn merging_a_landed_lane_again_says_why_it_is_kept() {
+        use crate::procguard::LockedSpawn as _;
+        let kept_because = |again: Guarded<crate::engine::worktree::MergeTeardownResult>| {
+            let out = again.output;
+            assert!(out.merged && !out.worktree_removed, "{out:?}");
+            assert!(!out.branch_deleted, "{out:?}");
+            (again.policy.detail_code, out.removal_error.unwrap())
+        };
+
+        // A program starts in it after the first look and before the removal.
+        let running = std::cell::RefCell::new(None);
+        let again = merge_a_landed_lane_again("lane", &|at, r, argv| {
+            running.borrow_mut().get_or_insert_with(|| {
+                std::process::Command::new("cat")
+                    .current_dir(at)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .spawn_locked()
+                    .unwrap()
+            });
+            guard_argv(r, argv)
+        });
+        let mut child = running.take().expect("the removal was judged");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let (_, why) = kept_because(again);
+        assert!(why.contains("still using this worktree"), "{why}");
+
+        // Its branch is always kept, so the gate is asked about nothing.
+        let again = merge_a_landed_lane_again("archive/lane", &|_, _, argv| {
+            panic!("nothing was to be judged: {argv:?}")
+        });
+        let (code, why) = kept_because(again);
+        assert_eq!(code, "no_mutation");
+        assert!(why.contains("always keeps archive/"), "{why}");
+
+        // The gate refuses the removal.
+        let again =
+            merge_a_landed_lane_again("lane", &|_, _, _| Err("no removals today".to_string()));
+        let (code, why) = kept_because(again);
+        assert_eq!(code, "no_mutation");
+        assert!(why.contains("no removals today"), "{why}");
+    }
+
+    /// Merges a lane on `branch` whose worktree is kept, and then a second time, for
+    /// which `judge` gets the lane's folder too.
+    #[cfg(unix)]
+    fn merge_a_landed_lane_again(
+        branch: &str,
+        judge: &dyn Fn(&Path, &str, &GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
+    ) -> Guarded<crate::engine::worktree::MergeTeardownResult> {
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("lane");
+        let path = at.to_str().unwrap();
+        git_in(repo, &["worktree", "add", "-q", "-b", branch, path]);
+        git_in(&at, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let merge = |judge: WorktreeGate<'_>| {
+            merge_teardown_guarded(
+                &crate::workbench::WorkbenchState::default(),
+                repo.to_str().unwrap(),
+                path,
+                Some("scratch/target"),
+                false,
+                None,
+                false,
+                None,
+                judge,
+            )
+            .unwrap()
+        };
+        let first = merge(&|r, argv| {
+            if argv.starts_with(&["worktree", "remove"]) {
+                return Err("kept for now".to_string());
+            }
+            guard_argv(r, argv)
+        });
+        assert!(!first.output.already_landed, "{:?}", first.output);
+        assert!(at.is_dir());
+        let again = merge(&|r, argv| judge(&at, r, argv));
+        assert!(again.output.already_landed, "{:?}", again.output);
+        assert!(at.is_dir());
+        again
     }
 
     #[test]

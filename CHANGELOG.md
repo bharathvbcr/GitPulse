@@ -50,6 +50,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   stack pushed to your fork and pull requests that go to the repository it was forked from,
   the first one opened, and the next was refused with its branch already published: its base
   was only in the fork. The refusal says so, and what to do.
+- **Merging a worktree that has already landed says why it is still there.** When a program
+  was using it, its branch is protected or locked, or policy refused the removal, Waylode
+  said "The merge ran without being judged by the policy gate." instead. Nothing had run.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
