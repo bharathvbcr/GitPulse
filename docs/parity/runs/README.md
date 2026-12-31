@@ -7,6 +7,7 @@ Results of [`scripts/bench-head-to-head.mjs`](../../../scripts/bench-head-to-hea
 | Run | Apps |
 | --- | --- |
 | [2026-12-25, Linux](2026-12-25-linux.md) | Waylode, Sublime Merge, lazygit |
+| [2026-12-30, Linux (fleet coordination & production fidelity)](2026-12-30-linux-fleet-parity.md) | Waylode (unthrottled + production), Plain Git, git-town v24.3.0, wt v0.86.0, gtr v3.3.1 |
 
 ## How a run is done
 

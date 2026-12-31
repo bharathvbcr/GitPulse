@@ -3,6 +3,8 @@
   "runner_class": "dedicated-macos-aarch64",
   "os": "macos",
   "arch": "aarch64",
+  "reseed_required": true,
+  "reseed_reason": "fleet_coordination rows still hold stale 62bb6e0b counters without cpu_ms, rss_kib, disk_bytes, or noise_floor_ns; re-seed on next live dedicated-macos-aarch64 Tier 2 run",
   "benches": {
     "admission": {
       "commit": "011ac9a2499c623c13fd18ea104716416d880572",

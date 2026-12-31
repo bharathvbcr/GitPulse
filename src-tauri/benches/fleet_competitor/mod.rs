@@ -541,6 +541,25 @@ pub fn run_worktree_manager_landing(
     let branch_names = branch_names_for_scale(branches);
     let scratch = create_scratch_clone(repo_dir, target_branch);
 
+    // `wt merge` requires each source branch to be checked out in a worktree
+    // (mirroring Waylode's and plain Git's pre-created worktree fleet).
+    let wt_worktrees: Vec<PathBuf> = if tool == CompetitorTool::Wt {
+        let wt_root = scratch.root.path().join("wt-worktrees");
+        std::fs::create_dir_all(&wt_root).expect("create wt worktrees dir");
+        branch_names
+            .iter()
+            .enumerate()
+            .map(|(i, branch)| {
+                let path = wt_root.join(format!("b{i:03}"));
+                let path_str = path.to_str().expect("worktree path is UTF-8");
+                git_run(&scratch.repo, &["worktree", "add", "-q", path_str, branch]);
+                path
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let cpu_before = cpu_snapshot();
     let started = Instant::now();
 
@@ -552,10 +571,18 @@ pub fn run_worktree_manager_landing(
         let _ = run_tool_cmd("wt", &["list"], &scratch.repo, &scratch.xdg_config);
         setup_steps += 1;
 
-        for branch in &branch_names {
+        for (branch, wt_dir) in branch_names.iter().zip(wt_worktrees.iter()) {
             let merge_res = run_tool_cmd(
                 "wt",
-                &["merge", target_branch, "--branch", branch, "--no-verify"],
+                &[
+                    "merge",
+                    target_branch,
+                    "--branch",
+                    branch,
+                    "--no-hooks",
+                    "--no-remove",
+                    "--no-squash",
+                ],
                 &scratch.repo,
                 &scratch.xdg_config,
             );
@@ -563,6 +590,7 @@ pub fn run_worktree_manager_landing(
                 landed += 1;
             } else {
                 conflicts += 1;
+                let _ = run_tool_cmd("git", &["rebase", "--abort"], wt_dir, &scratch.xdg_config);
                 let _ = run_tool_cmd(
                     "git",
                     &["merge", "--abort"],
