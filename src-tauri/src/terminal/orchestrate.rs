@@ -414,6 +414,7 @@ impl AgentsHere {
             let beside = |a: &AgentHere| a.in_turn() && !held.contains(&a.session);
             if held.len() < 2 && !self.list.iter().any(beside) {
                 self.prompt_put_back.clear();
+                self.over_before.clear();
             }
             self.list.push(AgentHere {
                 session: session.to_owned(),
@@ -495,6 +496,7 @@ impl AgentsHere {
     /// The person typed on the line, sent it or cleared it: what is on it is theirs.
     fn line_typed_on(&mut self) {
         self.prompt_put_back.clear();
+        self.over_before.clear();
         for agent in &mut self.list {
             agent.left |= agent.stopped;
         }
@@ -521,6 +523,8 @@ impl AgentsHere {
         {
             self.prompt_put_back.clear();
         }
+        let held = &self.prompt_put_back;
+        self.over_before.retain(|over| held.contains(over));
     }
 
     /// Takes in what agent `session` reported, not a subagent of it. `runs_again` is set for an
@@ -13033,7 +13037,12 @@ pub(crate) mod tests {
             agents.key_pressed(time());
             agents.escape_pressed();
         };
-        let held = |agents: &AgentsHere| agents.prompt_put_back.clone();
+        let held = |agents: &AgentsHere| {
+            let held = agents.prompt_put_back.clone();
+            // What is noted about one that is held goes with the hold.
+            assert!(agents.over_before.iter().all(|over| held.contains(over)));
+            held
+        };
         // An agent was interrupted, and the person sent something else.
         let interrupted = |reported: bool| {
             let mut agents = AgentsHere::default();
