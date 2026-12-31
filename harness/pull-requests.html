@@ -1184,6 +1184,30 @@
             check("a saved edit is not offered again, even when its row closed first", () => !form());
 
             button(pane(11), "Edit").click(); await tick();
+            await set(field("Title"), "Saved first");
+            holdAction = new Promise(resolve => { release = resolve; });
+            const sentBeforeRetype = sent.length;
+            button(form(), "Save changes…").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => sent.length > sentBeforeRetype);
+            await unmount(row);
+            row = await editRow(11);
+            await set(field("Title"), "Typed while it saved");
+            const beforeRetypeSaved = changedMessages.length;
+            holdAction = null;
+            changedOnGitHub[11] = { title: "Saved first", body: "Typed for minutes" };
+            release();
+            await until(() => changedMessages.length > beforeRetypeSaved);
+            await unmount(row);
+            row = await editRow(11);
+            check("text typed in a row opened again while its save ran is kept", () => field("Title")?.value === "Typed while it saved");
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => !form());
+
+            button(pane(11), "Edit").click(); await tick();
             await set(field("Title"), "Not this");
             button(form(), "Cancel").click();
             await until(() => !!prompt());

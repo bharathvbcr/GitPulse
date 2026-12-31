@@ -212,6 +212,8 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(source).toContain("if (composerDraftStore.has(editDraftKey)) editing = true;");
     expect(source).toContain("draftKey={editDraftKey}");
     expect(source).toContain("composerDraftStore.delete(editKeyAtSubmit);");
+    // Text typed in a row opened again while the save ran is not what was saved.
+    expect(source).toContain("if (kept && editAtSubmit && samePrEditText(kept, editAtSubmit)) composerDraftStore.delete(editKeyAtSubmit);");
   });
 
   it("exposes all 7 lifecycle controls including auto-merge in PullRequestDetail.svelte", () => {

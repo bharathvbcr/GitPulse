@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { prEditStatus, prEditText, replaceLive, resumePrEdit } from "./prEditDraft";
+import { prEditStatus, prEditText, replaceLive, resumePrEdit, samePrEditText } from "./prEditDraft";
 
 describe("an unsaved pull request edit against what GitHub has now", () => {
   const start = { title: "Add search", base: "main", body: "One\r\nTwo" };
@@ -38,6 +38,13 @@ describe("an unsaved pull request edit against what GitHub has now", () => {
     const next = replaceLive({ start, form: typed }, live);
     expect(next).toEqual({ start: live, form: { title: "Renamed", base: "main", body: "One\nThree" } });
     expect(prEditStatus(next, live)).toEqual({ before: live, changed: ["body"], clashes: [] });
+  });
+
+  it("tells the text that was sent from text typed since", () => {
+    expect(samePrEditText(typed, { ...typed, title: "Add search ", body: "One\r\nThree" })).toBe(true);
+    for (const field of ["title", "base", "body"] as const) {
+      expect(samePrEditText(typed, { ...typed, [field]: "Typed since" })).toBe(false);
+    }
   });
 
   it("text GitHub already has is not unsaved", () => {

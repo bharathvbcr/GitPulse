@@ -34,6 +34,11 @@ function same(field: PrEditField, a: string, b: string): boolean {
   return a.trim() === b.trim();
 }
 
+/** Whether two edits would leave the pull request with the same text. */
+export function samePrEditText(a: PrEditText, b: PrEditText): boolean {
+  return FIELDS.every((field) => same(field, a[field], b[field]));
+}
+
 function each(pick: (field: PrEditField) => string): PrEditText {
   return { title: pick("title"), base: pick("base"), body: pick("body") };
 }

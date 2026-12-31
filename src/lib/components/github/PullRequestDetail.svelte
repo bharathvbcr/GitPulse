@@ -83,6 +83,7 @@
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
+  import { samePrEditText } from "../../github/prEditDraft";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
@@ -141,6 +142,7 @@
     prEditDraftKey,
     prReplyDraftKey,
     prReviewDraftKey,
+    type PullRequestEditDraft,
     type PullRequestReplyDraft,
     type PullRequestReviewDraft,
   } from "../../stores/composerDraftStore";
@@ -723,6 +725,7 @@
     const scopeAtSubmit = reviewScopeKey;
     const commentKeyAtSubmit = commentDraftKey;
     const editKeyAtSubmit = editDraftKey;
+    const editAtSubmit = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
     try {
       const result = await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail });
       if (!result) return;
@@ -740,7 +743,9 @@
         if (commentDraftKey === commentKeyAtSubmit) commentBody = "";
       } else if ((action.kind === "review" || action.kind === "merge") && draftKey === reviewDraftKey) reviewBody = "";
       if (action.kind === "edit") {
-        composerDraftStore.delete(editKeyAtSubmit);
+        // The row may have been opened again meanwhile, and more typed there.
+        const kept = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+        if (kept && editAtSubmit && samePrEditText(kept, editAtSubmit)) composerDraftStore.delete(editKeyAtSubmit);
         if (from === detailKey) editing = false;
       }
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
