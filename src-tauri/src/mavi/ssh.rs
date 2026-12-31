@@ -6,8 +6,10 @@
 //! The agent's NDJSON channel is plain stdio, so SSH needs no daemon, port or
 //! token: `ssh HOST -- 'cd DIR && exec claude …'` *is* the transport. The
 //! system binary is used on purpose. It reads the person's `~/.ssh/config`
-//! (aliases, users, ports, jump hosts, `ControlMaster`), their agent and their
-//! `known_hosts`, and GitPulse does not keep a second copy of any of them.
+//! (aliases, users, ports, jump hosts), their agent and their `known_hosts`, and
+//! GitPulse does not keep a second copy of any of them. A connection they share
+//! through `ControlMaster` is not joined: Waylode shares its own, which signing
+//! in under Runners opens for a host that asks for a password or a second factor.
 //!
 //! **Safety.**
 //! - `BatchMode=yes`: ssh never prompts. A password or passphrase prompt would
@@ -22,7 +24,7 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use crate::runner::service::RunnerService;
+use crate::runner::service::{platform_supported, RunnerService};
 pub(crate) use crate::runner::ssh::confine_env;
 #[cfg(test)]
 pub(crate) use crate::runner::ssh::kept_env_names;
@@ -181,8 +183,27 @@ fn quoted_dir(dir: &str) -> String {
 
 /// Wraps a POSIX script so the remote login shell (which may be fish or
 /// csh, whose quoting differs) only ever sees `exec sh -c '<script>'`.
+///
+/// Single quotes do not hold everything in those two: fish reads `\\` and `\'`
+/// inside them, and csh a `!` that is not before a space or `=`. Either would let
+/// a file name end the quote and run as a command of the login shell, so both
+/// stand outside the quotes, behind a backslash, which every shell reads alike.
 pub(crate) fn in_sh(script: &str) -> String {
-    format!("exec sh -c {}", quote(script))
+    let mut word = String::with_capacity(script.len() + script.len() / 8);
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        let plain = match c {
+            '\'' | '\\' => false,
+            '!' => matches!(chars.peek(), Some(' ' | '=')),
+            _ => true,
+        };
+        if plain {
+            word.push(c);
+        } else {
+            word.extend(['\'', '\\', c, '\'']);
+        }
+    }
+    format!("exec sh -c '{word}'")
 }
 
 /// The POSIX script that runs `program args…` in `dir`. `before` is a complete
@@ -769,7 +790,7 @@ pub(crate) fn resolve_agent_dir(
         0 => {}
         94 => return Err(agent_missing(&agent.label)),
         97 => return Err("That directory does not exist on the host.".into()),
-        255 => return Err(classify_probe(Some(255), "", &run.stderr, &agent.label).1),
+        255 => return Err(classify_in_env(env, Some(255), "", &run.stderr, &agent.label).1),
         _ => return Err("The host could not say where that directory is.".into()),
     }
     String::from_utf8_lossy(&run.stdout)
@@ -1070,7 +1091,7 @@ fn write_remote(
         return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
     }
     if run.status == 255 {
-        return Err(classify_probe(Some(255), "", &run.stderr, "the agent").1);
+        return Err(classify_in_env(&env, Some(255), "", &run.stderr, "the agent").1);
     }
     let first = run.stderr.lines().find(|l| !l.trim().is_empty());
     Err(first
@@ -1142,21 +1163,22 @@ fn probe_script_for(dir: &str, program: &str) -> String {
     ))
 }
 
-/// What to do about a host key that is not the accepted one. It names the
-/// `known_hosts` line ssh did, because an alias or a port can file the key under
-/// another name than the one typed here.
-fn changed_key_message(stderr: &str) -> String {
-    let entry = stderr
+/// Where the key ssh refused is on file (`<file>:<line>`), when ssh names it.
+fn offending_entry(stderr: &str) -> Option<&str> {
+    stderr
         .lines()
         .map(str::trim)
         .filter(|l| l.starts_with("Offending "))
         .find_map(|l| l.split_once(" key in "))
-        .map(|(_, at)| {
-            at.trim_end_matches('\r')
-                .chars()
-                .take(300)
-                .collect::<String>()
-        })
+        .map(|(_, at)| at)
+}
+
+/// What to do about a host key that is not the accepted one. It names the
+/// `known_hosts` line ssh did, because an alias or a port can file the key under
+/// another name than the one typed here.
+fn changed_key_message(stderr: &str) -> String {
+    let entry = offending_entry(stderr)
+        .map(|at| at.chars().take(300).collect::<String>())
         .unwrap_or_else(|| "in known_hosts".to_owned());
     format!(
         "The host key is not the one you accepted before. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator before removing anything. Then remove the old entry ({entry}) and connect once from a terminal."
@@ -1192,7 +1214,7 @@ pub(crate) fn classify_probe(
         if err.contains("permission denied") || err.contains("too many authentication failures") {
             return (
                 MaviProbeKind::AuthFailed,
-                "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config.".into(),
+                signin_refused(platform_supported()),
                 None,
             );
         }
@@ -1262,6 +1284,63 @@ pub(crate) fn classify_probe(
         .find(|l| l.starts_with('/'))
         .map(str::to_owned);
     (MaviProbeKind::Ok, "Ready.".into(), root)
+}
+
+/// What to do about a host that lets nobody in without a prompt. The sign-in
+/// under Runners is named only where this OS has runners. One is named by an ssh
+/// config alias, so `user@host` cannot be saved as one.
+fn signin_refused(runners: bool) -> String {
+    let mut said =
+        "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config."
+            .to_owned();
+    if runners {
+        said.push_str(" If the host asks for a password or a second factor, save it under Runners by its alias in ~/.ssh/config (not as user@host), then choose Sign in there.");
+    }
+    said
+}
+
+/// What to do about a key other than the one a saved runner was pinned to. That
+/// pin is Waylode's own file: connecting from a terminal does not change it.
+const PINNED_KEY_REFUSED: &str = "The host key is not the one saved for this runner. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator. Then remove the runner under Runners and add it again.";
+
+/// [`PINNED_KEY_REFUSED`] for a Cloud VM Waylode made, which Runners does not
+/// remove: its only way out is Teardown, which destroys the VM.
+const CLOUD_VM_KEY_REFUSED: &str = "The host key is not the one saved for this Cloud VM. Someone may be intercepting the connection. Check the VM with your cloud provider before you go on. Its saved key cannot be replaced: Teardown under Runners destroys the VM and the work on it, and a new VM gets a key of its own.";
+
+/// Whether the key ssh refused was checked against the runner's own pin in
+/// `known_hosts`. A jump host's key is not: ssh checks it against the person's
+/// own files, and names that file for a changed key. For an unknown one it only
+/// loses the connection the jump host was to carry, which has no peer address.
+fn is_pinned_key(known_hosts: &Path, stderr: &str) -> bool {
+    match offending_entry(stderr) {
+        Some(at) => at
+            .rsplit_once(':')
+            .is_some_and(|(file, _)| Path::new(file) == known_hosts),
+        None => !stderr.contains("Connection closed by UNKNOWN port"),
+    }
+}
+
+/// [`classify_probe`] for what ssh answered through `env`, which knows whether
+/// the host key was checked against a saved runner's pin. Only a Cloud VM has an
+/// ssh config of Waylode's own.
+fn classify_in_env(
+    env: &SshEnv,
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    agent: &str,
+) -> (MaviProbeKind, String, Option<String>) {
+    let (kind, message, root) = classify_probe(exit, stdout, stderr, agent);
+    let pinned = env.known_hosts_file.as_deref();
+    if kind == MaviProbeKind::HostKey && pinned.is_some_and(|file| is_pinned_key(file, stderr)) {
+        let said = if env.config_file.is_some() {
+            CLOUD_VM_KEY_REFUSED
+        } else {
+            PINNED_KEY_REFUSED
+        };
+        return (kind, said.into(), root);
+    }
+    (kind, message, root)
 }
 
 /// The program a thread starts on a host, and what the person calls it.
@@ -1367,7 +1446,7 @@ pub(crate) fn probe_in_env(env: &SshEnv, host: &str, dir: &str, agent: &AgentPro
     };
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let code = (run.status >= 0).then_some(run.status);
-    let (kind, message, root) = classify_probe(code, &stdout, &run.stderr, &agent.label);
+    let (kind, message, root) = classify_in_env(env, code, &stdout, &run.stderr, &agent.label);
     done(kind, message, root)
 }
 
@@ -1384,6 +1463,54 @@ mod tests {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
         owner: "11111111-1111-4111-8111-111111111111",
     };
+
+    /// What a login shell reads of the script is the script, whatever a file is
+    /// called: fish takes a backslash inside single quotes for an escape, and csh a
+    /// `!` for history.
+    #[test]
+    fn no_file_name_ends_the_quotes_a_login_shell_reads() {
+        for name in [
+            "it's (touch owned) #.md",
+            "a\\'; touch owned; '",
+            "ends in \\",
+            "\\\\n",
+            "x!#; touch owned; !!",
+            "it's!'$(id)`id`",
+        ] {
+            let script = format!("printf '%s' {}; [ ! -L /none ]", quote(name));
+            let command = in_sh(&script);
+            let mut read = String::new();
+            let mut quoted = false;
+            let mut chars = command.strip_prefix("exec sh -c ").unwrap().chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => quoted = !quoted,
+                    '\\' => {
+                        assert!(!quoted, "a backslash inside quotes: {command}");
+                        read.extend(chars.next());
+                    }
+                    '!' => {
+                        let next = chars.clone().next();
+                        assert!(matches!(next, Some(' ' | '=')), "history: {command}");
+                        read.push(c);
+                    }
+                    _ => {
+                        assert!(quoted, "{c} outside quotes: {command}");
+                        read.push(c);
+                    }
+                }
+            }
+            assert!(!quoted && read == script, "{read}");
+            // By the shells that are here.
+            #[cfg(unix)]
+            for shell in ["sh", "dash", "bash", "zsh", "fish", "tcsh"] {
+                let ran = Command::new(shell).args(["-c", &command]).output_locked();
+                if let Ok(out) = ran {
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), name, "{shell}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn host_names_cannot_smuggle_options() {
@@ -1818,6 +1945,24 @@ mod tests {
             k(Some(255), "", "me@x: Permission denied (publickey)."),
             MaviProbeKind::AuthFailed
         );
+        // The ways in: a key, or a sign-in under Runners, which takes an alias.
+        let refused = signin_refused(true);
+        for way in [
+            "ssh-agent",
+            "save it under Runners by its alias in ~/.ssh/config",
+            "not as user@host",
+            "choose Sign in there",
+        ] {
+            assert!(refused.contains(way), "{refused}");
+        }
+        // Where this OS has no runners, only the key is a way in.
+        let no_runners = signin_refused(false);
+        assert!(no_runners.contains("ssh-agent"), "{no_runners}");
+        assert!(!no_runners.contains("Runners"), "{no_runners}");
+        assert_eq!(
+            classify_probe(Some(255), "", "Permission denied.", "Claude Code").1,
+            signin_refused(platform_supported())
+        );
         assert_eq!(
             k(Some(255), "", "ssh: Could not resolve hostname nope"),
             MaviProbeKind::Unreachable
@@ -1862,6 +2007,66 @@ mod tests {
         assert!(
             message.contains("unknown") && !message.contains("changed"),
             "{message}"
+        );
+    }
+
+    /// What ssh 10.6 prints for a changed key filed in `file`.
+    fn changed_key_in(file: &str) -> String {
+        format!(
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nAdd correct host key in {file} to get rid of this message.\nOffending ED25519 key in {file}:3\nHost key for h has changed and you have requested strict checking.\nHost key verification failed.\n"
+        )
+    }
+
+    fn pinned_env(config_file: Option<&str>) -> SshEnv {
+        SshEnv {
+            ssh: "ssh".into(),
+            config_file: config_file.map(Into::into),
+            known_hosts_file: Some("/gp/r-1.known_hosts".into()),
+            control_dir: None,
+        }
+    }
+
+    /// A runner behind a jump host: the pin holds the runner's key only, so
+    /// adding the runner again does nothing for a jump host's.
+    #[test]
+    fn a_jump_hosts_refused_key_is_not_taken_for_the_runners() {
+        let env = pinned_env(None);
+        let said = |stderr: &str| {
+            let (kind, message, _) = classify_in_env(&env, Some(255), "", stderr, "Claude Code");
+            assert_eq!(kind, MaviProbeKind::HostKey, "{message}");
+            message
+        };
+        let own = changed_key_in("/gp/r-1.known_hosts");
+        assert_eq!(said(&own), PINNED_KEY_REFUSED);
+        assert_eq!(
+            said("No ED25519 host key is known for h and you have requested strict checking.\nHost key verification failed.\n"),
+            PINNED_KEY_REFUSED
+        );
+
+        let lost = "Connection closed by UNKNOWN port 65535\n";
+        let jump = said(&(changed_key_in("/home/me/.ssh/known_hosts") + lost));
+        assert!(
+            jump.contains("(/home/me/.ssh/known_hosts:3)") && !jump.contains("Runners"),
+            "{jump}"
+        );
+        let unknown = said(&format!("Host key verification failed.\n{lost}"));
+        assert!(
+            unknown.contains("Connect once from a terminal") && !unknown.contains("Runners"),
+            "{unknown}"
+        );
+    }
+
+    /// Runners refuses to remove a Cloud VM, so it is not told to be added again.
+    #[test]
+    fn a_cloud_vms_refused_key_is_not_put_right_by_adding_it_again() {
+        let env = pinned_env(Some("/gp/r-1.ssh_config"));
+        let own = changed_key_in("/gp/r-1.known_hosts");
+        let (kind, said, _) = classify_in_env(&env, Some(255), "", &own, "Claude Code");
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(!said.contains("add it again"), "{said}");
+        assert!(
+            said.contains("Cloud VM") && said.contains("Teardown under Runners destroys the VM"),
+            "{said}"
         );
     }
 

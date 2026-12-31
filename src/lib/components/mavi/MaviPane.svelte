@@ -1097,6 +1097,7 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            {backend}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             model={record.model}
             onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
@@ -1135,6 +1136,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  {backend}
                   limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
@@ -1184,6 +1186,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  {backend}
                   limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"

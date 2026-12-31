@@ -4,7 +4,7 @@
 /**
  * What a live terminal is doing, as `cmd_terminal_context` reports it, and
  * the two decisions made from it: where a tab opened beside it starts, and
- * whether closing it needs a question first.
+ * whether ending it (a close or a restart) needs a question first.
  *
  * Every field can be unknown, because the OS can decline to describe a
  * process, and the read itself can time out or fail. The two decisions treat
@@ -61,6 +61,8 @@ export interface SessionVantage {
   spawning: boolean;
   /** The host reported the process gone. */
   exited: boolean;
+  /** The tab's lifecycle still holds a process, even one that was never shown here. */
+  holding: boolean;
 }
 
 /**
@@ -70,14 +72,17 @@ export interface SessionVantage {
  * `terminalDeadline`); a rejection, a timeout and a malformed answer all land
  * on `unknown`. `none` is returned only on the tab's own evidence that no
  * process exists: the host reported the exit, or no spawn was ever started.
+ * A process still held is never `none`: a start that answered too late and
+ * could not be closed leaves one that the tab has no session id for.
  */
 export async function readSessionContext(
   vantage: SessionVantage,
   read: (sessionId: string) => Promise<unknown>,
 ): Promise<ContextRead> {
-  if (vantage.exited) return NO_PROCESS;
-  if (!vantage.sessionId) return vantage.spawning ? CONTEXT_STARTING : NO_PROCESS;
-  if (!vantage.current) return CONTEXT_UNKNOWN;
+  if (vantage.exited && !vantage.holding) return NO_PROCESS;
+  if (!vantage.sessionId && vantage.spawning) return CONTEXT_STARTING;
+  if (!vantage.sessionId) return vantage.holding ? CONTEXT_UNKNOWN : NO_PROCESS;
+  if (!vantage.current || vantage.exited) return CONTEXT_UNKNOWN;
   try {
     return contextReadOf(await read(vantage.sessionId));
   } catch (error) {
@@ -108,6 +113,17 @@ export function isProvablyIdle(context: TerminalContext): boolean {
 export function isShellProgram(path: string): boolean {
   const name = path.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "") ?? "";
   return /^(?:sh|bash|zsh|fish|dash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh|powershell|cmd)$/.test(name);
+}
+
+/**
+ * The read of a session whose own process is `program`, which is not a shell.
+ * The host sees nothing under it and reports it as idle, but the program is
+ * what is running: it counts as busy. Everything else in the read is kept.
+ */
+export function busyWithOwnProgram(read: ContextRead, program: string): ContextRead {
+  if (read.kind !== "known" || read.context.busy === true) return read;
+  const process = read.context.process ?? (program.split(/[\\/]/).pop() || null);
+  return { kind: "known", context: { ...read.context, process, busy: true } };
 }
 
 const MAX_FIELD = 4096;
@@ -172,8 +188,16 @@ export interface AgentTab {
   taskAttempt: boolean;
 }
 
+/** What is about to end the session: its tab closing, or a new process replacing it. */
+export type SessionEnding = "close" | "restart";
+
+const ENDING_WORDS: Record<SessionEnding, { title: string; doing: string; anyway: string }> = {
+  close: { title: "Close", doing: "Closing it", anyway: "Close it anyway?" },
+  restart: { title: "Restart", doing: "Restarting it", anyway: "Restart it anyway?" },
+};
+
 /**
- * The question to ask before closing, or null when closing needs none.
+ * The question to ask before closing or restarting, or null when it needs none.
  *
  * Two ways to have something worth asking about. A shell with a job in the
  * foreground reports `busy`. An agent tab never does: its PTY's child *is*
@@ -192,38 +216,45 @@ export function closeQuestion(
   read: ContextRead,
   tabLabel: string,
   agent: AgentTab | null = null,
+  ending: SessionEnding = "close",
 ): { title: string; message: string } | null {
+  const { doing, anyway, ...words } = ENDING_WORDS[ending];
+  const title = `${words.title} ${tabLabel}?`;
   if (agent?.running) {
     return {
-      title: `Close ${tabLabel}?`,
+      title,
+      // A task attempt is reconnected, never restarted, so only a close asks about one.
       message: agent.taskAttempt
         ? `${agent.name} is still working on this task. Closing the tab stops it and ends this run; it cannot be restarted, only resumed as a new conversation.`
-        : `${agent.name} is still running in this tab. Closing it stops the agent.`,
+        : `${agent.name} is still running in this tab. ${doing} stops the agent.`,
     };
   }
   if (read.kind === "none") return null;
-  const title = `Close ${tabLabel}?`;
-  if (read.kind === "unknown") return { title, message: read.why ? UNKNOWN_BECAUSE[read.why] : COULD_NOT_TELL };
+  const couldNotTell = `Waylode couldn't tell whether something is still running in this terminal. ${anyway}`;
+  if (read.kind === "unknown") {
+    switch (read.why) {
+      case "starting":
+        return { title, message: `This terminal is still starting, so Waylode can't tell yet what runs in it. ${doing} stops whatever has started.` };
+      case "timed_out":
+        return { title, message: `The terminal didn't answer in time, so Waylode can't tell whether something is still running in it. ${anyway}` };
+      case "not_connected":
+        return { title, message: `This tab isn't connected to its terminal, so Waylode can't tell whether something is still running in it. ${anyway}` };
+      default:
+        return { title, message: couldNotTell };
+    }
+  }
   const { context } = read;
   if (context.busy === true) {
     const program = context.process?.trim() || "A program";
     return {
       title,
-      message: `${program} is still running in this terminal. Closing it stops ${context.process ? "it" : "that program"}.`,
+      message: `${program} is still running in this terminal. ${doing} stops ${context.process ? "it" : "that program"}.`,
     };
   }
   // Nothing in the foreground, but a background or stopped job is still the
-  // user's work, and a close kills it as surely as it kills the foreground.
+  // user's work, and ending the shell kills it as surely as it kills the foreground.
   if (context.jobs === true) {
-    return { title, message: "A background or stopped job is still running in this terminal. Closing it stops that job." };
+    return { title, message: `A background or stopped job is still running in this terminal. ${doing} stops that job.` };
   }
-  return isProvablyIdle(context) ? null : { title, message: COULD_NOT_TELL };
+  return isProvablyIdle(context) ? null : { title, message: couldNotTell };
 }
-
-const COULD_NOT_TELL = "Waylode couldn't tell whether something is still running in this terminal. Close it anyway?";
-
-const UNKNOWN_BECAUSE: Record<UnknownWhy, string> = {
-  starting: "This terminal is still starting, so Waylode can't tell yet what runs in it. Closing it stops whatever has started.",
-  timed_out: "The terminal didn't answer in time, so Waylode can't tell whether something is still running in it. Close it anyway?",
-  not_connected: "This tab isn't connected to its terminal, so Waylode can't tell whether something is still running in it. Close it anyway?",
-};

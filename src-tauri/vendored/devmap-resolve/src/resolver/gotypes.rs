@@ -34,6 +34,7 @@
 //! not parse cleanly, a type or method declared twice (build-tag variants), a
 //! dot-import, an ambiguous selector, a function-local type shadowing a name.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -41,6 +42,7 @@ use devmap_extract::gofacts::*;
 use devmap_extract::model::{Extraction, ParseOutcome};
 
 use super::deps::{self, Fingerprint, TableId, TrackedMap, TrackedSet};
+use super::inference::{InferenceFrame, MAX_GO_VARIABLE_DEPTH};
 use super::Resolver;
 
 /// `(directory, package clause)`: a directory holds `package foo` and its
@@ -51,6 +53,12 @@ pub(super) type PkgKey = (String, String);
 const MAX_EMBED_DEPTH: usize = 8;
 /// Deepest expression evaluation (bindings evaluate bindings).
 const MAX_EVAL_DEPTH: usize = 24;
+/// Most nodes one type may be built from. A depth alone does not bound it: an
+/// alias naming another twice (`type B = map[A]A`) doubles it at each level.
+const MAX_TYPE_NODES: usize = 4096;
+/// Most defined types followed to an underlying one (`type A B`). Go refuses a
+/// cycle of them, but a repository can hold one.
+const MAX_UNDERLYING_HOPS: usize = 24;
 /// Most in-repo implementers one interface method call fans out to as edges.
 pub(super) const DISPATCH_FANOUT_CAP: usize = 16;
 
@@ -70,6 +78,7 @@ impl TypeKey {
 
 /// A resolved Go type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[must_use = "a type built and dropped reads as unknown to the caller"]
 enum Ty {
     /// A type the index declares.
     Named {
@@ -92,6 +101,22 @@ enum Ty {
     /// A type parameter not yet substituted.
     Param(String),
     Unknown,
+}
+
+impl Ty {
+    /// How many nodes the type is built from.
+    fn nodes(&self) -> usize {
+        1 + match self {
+            Self::Named { args, .. } => args.iter().map(Self::nodes).sum(),
+            Self::Ptr(inner) | Self::Slice(inner) | Self::Array(inner) | Self::Chan(inner) => {
+                inner.nodes()
+            }
+            Self::Map(key, value) => key.nodes() + value.nodes(),
+            Self::Func(params, results) => params.iter().chain(results).map(Self::nodes).sum(),
+            Self::Tuple(items) => items.iter().map(Self::nodes).sum(),
+            Self::External { .. } | Self::Basic(_) | Self::Param(_) | Self::Unknown => 0,
+        }
+    }
 }
 
 fn deref(ty: &Ty) -> &Ty {
@@ -248,6 +273,9 @@ type ImplementerCache = HashMap<(TypeKey, Option<String>), (Option<Arc<Vec<TypeK
 
 type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
 type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
+/// Method names per `(type, whether the caller is a test file)`: a test file sees
+/// the declarations of `_test.go` files and no other caller does.
+type MethodNameCache = HashMap<(TypeKey, bool), CachedMethodNames>;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct GoModel {
@@ -258,7 +286,7 @@ pub(super) struct GoModel {
     dot_importers: TrackedSet<String>,
     incomplete_dirs: TrackedSet<String>,
     #[serde(skip)]
-    type_method_names: Mutex<HashMap<TypeKey, CachedMethodNames>>,
+    type_method_names: Mutex<MethodNameCache>,
     #[serde(skip)]
     implementers: Mutex<ImplementerCache>,
 }
@@ -496,7 +524,7 @@ impl Resolver {
                 if matches!(alias.as_deref(), Some("_") | Some(".")) {
                     continue;
                 }
-                let resolved = self.resolve_go_import(spec);
+                let resolved = self.resolve_go_import(file, spec);
                 let repo_key = resolved
                     .iter()
                     .find_map(|target| self.go_pkg_of_file(target));
@@ -550,15 +578,26 @@ impl Resolver {
 
     // ---------------------------------------------------------------- types
 
+    /// The type `ty` denotes. One larger than [`MAX_TYPE_NODES`] is not known.
     fn go_ty(&self, cx: &Cx, ty: &GoType, depth: usize) -> Ty {
-        if depth > MAX_EVAL_DEPTH {
+        let mut nodes = MAX_TYPE_NODES;
+        let built = self.go_ty_within(cx, ty, depth, &mut nodes);
+        if nodes == 0 {
+            return Ty::Unknown;
+        }
+        built
+    }
+
+    fn go_ty_within(&self, cx: &Cx, ty: &GoType, depth: usize, nodes: &mut usize) -> Ty {
+        *nodes = nodes.saturating_sub(1);
+        if depth > MAX_EVAL_DEPTH || *nodes == 0 {
             return Ty::Unknown;
         }
         match ty {
             GoType::Name { pkg, name, args } => {
-                let resolved_args = || -> Vec<Ty> {
+                let resolved_args = |nodes: &mut usize| -> Vec<Ty> {
                     args.iter()
-                        .map(|arg| self.go_ty(cx, arg, depth + 1))
+                        .map(|arg| self.go_ty_within(cx, arg, depth + 1, nodes))
                         .collect()
                 };
                 match pkg {
@@ -572,7 +611,8 @@ impl Resolver {
                         }
                         match self.go_import_ref(cx.file, qualifier) {
                             Some(ImportTargetRef::Repo(key)) => {
-                                self.go_named(cx, &key, name, resolved_args(), depth)
+                                let args = resolved_args(nodes);
+                                self.go_named_within(cx, &key, name, args, depth, nodes)
                             }
                             Some(ImportTargetRef::External(path)) => Ty::External { path },
                             None => Ty::Unknown,
@@ -595,7 +635,8 @@ impl Resolver {
                                 .get(&key)
                                 .is_some_and(|pkg| pkg.types.contains_key(name.as_str()))
                             {
-                                return self.go_named(cx, &key, name, resolved_args(), depth);
+                                let args = resolved_args(nodes);
+                                return self.go_named_within(cx, &key, name, args, depth, nodes);
                             }
                         }
                         if UNIVERSE_TYPES.contains(&name.as_str()) {
@@ -605,22 +646,28 @@ impl Resolver {
                     }
                 }
             }
-            GoType::Ptr(inner) => Ty::Ptr(Box::new(self.go_ty(cx, inner, depth + 1))),
-            GoType::Slice(inner) => Ty::Slice(Box::new(self.go_ty(cx, inner, depth + 1))),
-            GoType::Array(inner) => Ty::Array(Box::new(self.go_ty(cx, inner, depth + 1))),
-            GoType::Chan(inner) => Ty::Chan(Box::new(self.go_ty(cx, inner, depth + 1))),
+            GoType::Ptr(inner) => Ty::Ptr(Box::new(self.go_ty_within(cx, inner, depth + 1, nodes))),
+            GoType::Slice(inner) => {
+                Ty::Slice(Box::new(self.go_ty_within(cx, inner, depth + 1, nodes)))
+            }
+            GoType::Array(inner) => {
+                Ty::Array(Box::new(self.go_ty_within(cx, inner, depth + 1, nodes)))
+            }
+            GoType::Chan(inner) => {
+                Ty::Chan(Box::new(self.go_ty_within(cx, inner, depth + 1, nodes)))
+            }
             GoType::Map(key, value) => Ty::Map(
-                Box::new(self.go_ty(cx, key, depth + 1)),
-                Box::new(self.go_ty(cx, value, depth + 1)),
+                Box::new(self.go_ty_within(cx, key, depth + 1, nodes)),
+                Box::new(self.go_ty_within(cx, value, depth + 1, nodes)),
             ),
             GoType::Func { params, results } => Ty::Func(
                 params
                     .iter()
-                    .map(|param| self.go_ty(cx, param, depth + 1))
+                    .map(|param| self.go_ty_within(cx, param, depth + 1, nodes))
                     .collect(),
                 results
                     .iter()
-                    .map(|result| self.go_ty(cx, result, depth + 1))
+                    .map(|result| self.go_ty_within(cx, result, depth + 1, nodes))
                     .collect(),
             ),
             GoType::Opaque | GoType::Unknown => Ty::Unknown,
@@ -628,13 +675,30 @@ impl Resolver {
     }
 
     /// A named type of `pkg`, with an alias followed to what it denotes.
-    fn go_named(&self, cx: &Cx, pkg: &PkgKey, name: &str, args: Vec<Ty>, depth: usize) -> Ty {
+    fn go_named(&self, cx: &Cx, pkg: &PkgKey, name: &str) -> Ty {
+        let mut nodes = MAX_TYPE_NODES;
+        let built = self.go_named_within(cx, pkg, name, Vec::new(), 0, &mut nodes);
+        if nodes == 0 {
+            return Ty::Unknown;
+        }
+        built
+    }
+
+    fn go_named_within(
+        &self,
+        cx: &Cx,
+        pkg: &PkgKey,
+        name: &str,
+        args: Vec<Ty>,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Ty {
         let Some(info) = self.go_type_info(pkg, name, cx.file) else {
             return Ty::Unknown;
         };
         if let GoTypeBody::Alias(target) = &info.decl.body {
             let decl_cx = Cx::decl(&info.file, info.decl.type_params.clone());
-            return self.go_ty(&decl_cx, target, depth + 1);
+            return self.go_ty_within(&decl_cx, target, depth + 1, nodes);
         }
         Ty::Named {
             key: TypeKey {
@@ -645,35 +709,66 @@ impl Resolver {
         }
     }
 
+    /// `ty` with its type parameters replaced. A result larger than
+    /// [`MAX_TYPE_NODES`] is not known: a chain of calls that each return
+    /// `A[map[T]T]` doubles the type at every link.
     fn go_subst(&self, ty: Ty, map: &[(String, Ty)]) -> Ty {
         if map.is_empty() {
             return ty;
         }
+        let mut nodes = MAX_TYPE_NODES;
+        let built = Self::go_subst_within(ty, map, &mut nodes);
+        if nodes == 0 {
+            return Ty::Unknown;
+        }
+        built
+    }
+
+    fn go_subst_within(ty: Ty, map: &[(String, Ty)], nodes: &mut usize) -> Ty {
+        *nodes = nodes.saturating_sub(1);
+        if *nodes == 0 {
+            return Ty::Unknown;
+        }
         match ty {
-            Ty::Param(name) => map
-                .iter()
-                .find(|(param, _)| *param == name)
-                .map(|(_, bound)| bound.clone())
-                .unwrap_or(Ty::Param(name)),
+            Ty::Param(name) => match map.iter().find(|(param, _)| *param == name) {
+                Some((_, bound)) => {
+                    *nodes = nodes.saturating_sub(bound.nodes());
+                    if *nodes == 0 {
+                        return Ty::Unknown;
+                    }
+                    bound.clone()
+                }
+                None => Ty::Param(name),
+            },
             Ty::Named { key, args } => Ty::Named {
                 key,
-                args: args.into_iter().map(|a| self.go_subst(a, map)).collect(),
+                args: args
+                    .into_iter()
+                    .map(|a| Self::go_subst_within(a, map, nodes))
+                    .collect(),
             },
-            Ty::Ptr(i) => Ty::Ptr(Box::new(self.go_subst(*i, map))),
-            Ty::Slice(i) => Ty::Slice(Box::new(self.go_subst(*i, map))),
-            Ty::Array(i) => Ty::Array(Box::new(self.go_subst(*i, map))),
-            Ty::Chan(i) => Ty::Chan(Box::new(self.go_subst(*i, map))),
+            Ty::Ptr(i) => Ty::Ptr(Box::new(Self::go_subst_within(*i, map, nodes))),
+            Ty::Slice(i) => Ty::Slice(Box::new(Self::go_subst_within(*i, map, nodes))),
+            Ty::Array(i) => Ty::Array(Box::new(Self::go_subst_within(*i, map, nodes))),
+            Ty::Chan(i) => Ty::Chan(Box::new(Self::go_subst_within(*i, map, nodes))),
             Ty::Map(k, v) => Ty::Map(
-                Box::new(self.go_subst(*k, map)),
-                Box::new(self.go_subst(*v, map)),
+                Box::new(Self::go_subst_within(*k, map, nodes)),
+                Box::new(Self::go_subst_within(*v, map, nodes)),
             ),
             Ty::Func(p, r) => Ty::Func(
-                p.into_iter().map(|t| self.go_subst(t, map)).collect(),
-                r.into_iter().map(|t| self.go_subst(t, map)).collect(),
+                p.into_iter()
+                    .map(|t| Self::go_subst_within(t, map, nodes))
+                    .collect(),
+                r.into_iter()
+                    .map(|t| Self::go_subst_within(t, map, nodes))
+                    .collect(),
             ),
-            Ty::Tuple(items) => {
-                Ty::Tuple(items.into_iter().map(|t| self.go_subst(t, map)).collect())
-            }
+            Ty::Tuple(items) => Ty::Tuple(
+                items
+                    .into_iter()
+                    .map(|t| Self::go_subst_within(t, map, nodes))
+                    .collect(),
+            ),
             other => other,
         }
     }
@@ -950,12 +1045,13 @@ impl Resolver {
 
     /// Method names `ty` has, declared or promoted.
     fn go_method_names(&self, key: &TypeKey, from: &str) -> Arc<BTreeSet<String>> {
+        let cache_key = (key.clone(), from.ends_with("_test.go"));
         if let Some((cached, captured)) = self
             .go_model
             .type_method_names
             .lock()
             .ok()
-            .and_then(|cache| cache.get(key).cloned())
+            .and_then(|cache| cache.get(&cache_key).cloned())
         {
             deps::record_buckets(&captured);
             return cached;
@@ -1009,7 +1105,7 @@ impl Resolver {
         deps::record_buckets(&captured);
         let names = Arc::new(names);
         if let Ok(mut cache) = self.go_model.type_method_names.lock() {
-            cache.insert(key.clone(), (Arc::clone(&names), captured));
+            cache.insert(cache_key, (Arc::clone(&names), captured));
         }
         names
     }
@@ -1129,6 +1225,14 @@ impl Resolver {
             let mut candidates = vars.iter().filter(|(file, _)| visible(file));
             return match (candidates.next(), candidates.next()) {
                 (Some((file, binding)), None) => {
+                    // `var a = b.V` beside `var b = a.V`: each starts a new
+                    // evaluation, so its depth does not bound the loop.
+                    let Some(_frame) = InferenceFrame::open_within(
+                        MAX_GO_VARIABLE_DEPTH,
+                        ("go var", pkg, name, file),
+                    ) else {
+                        return Op::Unknown;
+                    };
                     let cx = Cx::decl(file, Vec::new());
                     match self.go_binding_ty(&cx, binding, depth + 1) {
                         Some(ty) => Op::Val(ty),
@@ -1140,7 +1244,7 @@ impl Resolver {
         }
         if go_pkg.types.contains_key(name) {
             let cx = Cx::decl(from, Vec::new());
-            return match self.go_named(&cx, pkg, name, Vec::new(), 0) {
+            return match self.go_named(&cx, pkg, name) {
                 Ty::Unknown => Op::Unknown,
                 ty => Op::Type(ty),
             };
@@ -1362,28 +1466,39 @@ impl Resolver {
             .collect()
     }
 
+    /// `ty` behind its pointer, with defined types (`type Stores []*Store`)
+    /// followed to the type they are defined as. `None` when that is a struct,
+    /// an interface or not readable, or is more than [`MAX_UNDERLYING_HOPS`] away.
+    fn go_underlying<'t>(&self, ty: &'t Ty) -> Option<Cow<'t, Ty>> {
+        let mut current = Cow::Borrowed(deref(ty));
+        for _ in 0..=MAX_UNDERLYING_HOPS {
+            let Ty::Named { key, .. } = &*current else {
+                return Some(current);
+            };
+            let info = self.go_type_info(&key.pkg, &key.name, "")?;
+            let GoTypeBody::Defined(underlying) = &info.decl.body else {
+                return None;
+            };
+            let decl_cx = Cx::decl(&info.file, info.decl.type_params.clone());
+            current = Cow::Owned(deref(&self.go_ty(&decl_cx, underlying, 0)).clone());
+        }
+        None
+    }
+
     /// The element type indexing `ty` yields.
     fn go_element(&self, ty: &Ty) -> Option<Ty> {
-        match deref(ty) {
+        // `type Stores []*Store`: indexing sees the underlying type.
+        match &*self.go_underlying(ty)? {
             Ty::Slice(element) | Ty::Array(element) => Some((**element).clone()),
             Ty::Map(_, value) => Some((**value).clone()),
             Ty::Basic(name) if name == "string" => Some(Ty::Basic("byte".to_string())),
-            Ty::Named { key, .. } => {
-                // `type Stores []*Store`: indexing sees the underlying type.
-                let info = self.go_type_info(&key.pkg, &key.name, "")?;
-                let GoTypeBody::Defined(underlying) = &info.decl.body else {
-                    return None;
-                };
-                let decl_cx = Cx::decl(&info.file, info.decl.type_params.clone());
-                self.go_element(&self.go_ty(&decl_cx, underlying, 0))
-            }
             _ => None,
         }
     }
 
     /// The key and value types ranging over `ty` yields.
     fn go_range(&self, ty: &Ty) -> Option<(Ty, Option<Ty>)> {
-        match deref(ty) {
+        match &*self.go_underlying(ty)? {
             Ty::Slice(element) | Ty::Array(element) => {
                 Some((Ty::Basic("int".to_string()), Some((**element).clone())))
             }
@@ -1395,14 +1510,6 @@ impl Resolver {
             )),
             Ty::Basic(name) if name.starts_with("int") || name.starts_with("uint") => {
                 Some((Ty::Basic(name.clone()), None))
-            }
-            Ty::Named { key, .. } => {
-                let info = self.go_type_info(&key.pkg, &key.name, "")?;
-                let GoTypeBody::Defined(underlying) = &info.decl.body else {
-                    return None;
-                };
-                let decl_cx = Cx::decl(&info.file, info.decl.type_params.clone());
-                self.go_range(&self.go_ty(&decl_cx, underlying, 0))
             }
             _ => None,
         }
@@ -1533,6 +1640,28 @@ impl Resolver {
         }
     }
 
+    /// Whether the receiver of `call` is a package this file imports, so not a
+    /// value: what another function of the file calls by that name does not type
+    /// it. Unknown, and so false, where the file's locals were not all kept.
+    pub(super) fn go_receiver_is_import(
+        &self,
+        file: &str,
+        index: &GoFileIndex,
+        call: &devmap_extract::model::ExtractedCall,
+    ) -> bool {
+        let pos = call.span.start_byte;
+        let Some(site) = index.sites.get(&(pos, call.span.end_byte)) else {
+            return false;
+        };
+        let GoExpr::Ident(name) = &site.recv else {
+            return false;
+        };
+        !index.facts.truncated
+            && index.local_at(name, pos).is_none()
+            && !index.local_type_at(name, pos)
+            && self.go_import_ref(file, name).is_some()
+    }
+
     /// What a non-call Go member reference (`recv.Field` or `recv.Method`)
     /// names, evaluated through `GoFacts::member_sites` and `GoModel`.
     pub(super) fn go_member_reference(
@@ -1659,4 +1788,43 @@ enum IfaceLookup {
     External(String),
     Incomplete,
     Absent,
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_extract::extract_file;
+
+    /// Files are resolved in any order over one cache, so what a test file sees
+    /// must not be what the file resolved before it saw.
+    #[test]
+    fn method_names_are_cached_per_what_the_caller_can_see() {
+        let extractions = [
+            extract_file("p/a.go", "package p\n\ntype T struct{ Extra }\n"),
+            extract_file(
+                "p/extra.go",
+                "package p\n\ntype Extra struct{ Deep }\n\ntype Deep struct{}\n\nfunc (Deep) M() {}\n",
+            ),
+            // A second `Extra`, which only a test file sees: to it the name is two
+            // types, and what `T` promotes through it is unknown.
+            extract_file("p/a_test.go", "package p\n\ntype Extra struct{}\n"),
+        ];
+        let key = TypeKey {
+            pkg: ("p".to_string(), "p".to_string()),
+            name: "T".to_string(),
+        };
+        let mut callers = ["p/a.go", "p/a_test.go"];
+        for _ in 0..2 {
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&extractions);
+            for from in callers {
+                assert_eq!(
+                    resolver.go_method_names(&key, from).contains("M"),
+                    !from.ends_with("_test.go"),
+                    "as {from} sees it, asked in the order {callers:?}"
+                );
+            }
+            callers.reverse();
+        }
+    }
 }

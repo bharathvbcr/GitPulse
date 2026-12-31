@@ -375,7 +375,7 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { busyWithOwnProgram, foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead, type SessionEnding } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { offMacMenuKey } from "../ui/webviewShortcuts";
   import { PASTE_START, planInsert, planPaste } from "../terminal/pasteGuard";
@@ -669,8 +669,8 @@
      * nothing.
      */
     revealSelf?: () => void;
-    /** The panel's question before a close; see `TerminalSessionRecord.confirmClose`. */
-    confirmCloseSelf?: () => Promise<boolean>;
+    /** The panel's question before a close or a restart; see `TerminalSessionRecord.confirmClose`. */
+    confirmCloseSelf?: (ending?: SessionEnding) => Promise<boolean>;
     /** Opens a file inside a split `TerminalFilePane` beside this terminal (same repo, cross-repo, or read-only folder). */
     onOpenFileSplit?: (
       path: string,
@@ -3486,12 +3486,15 @@
    * "nothing is running" (see `ContextRead`); the decision logic is in
    * `readSessionContext`, which this only feeds the tab's own state.
    */
-  export function readContext(): Promise<ContextRead> {
+  export async function readContext(): Promise<ContextRead> {
     const sessionId = nativeSessionId;
-    return readSessionContext(
-      { sessionId, current: Boolean(sessionId && lifecycle?.isCurrent(sessionId)), spawning, exited },
+    const program = shellPath;
+    const read = await readSessionContext(
+      { sessionId, current: Boolean(sessionId && lifecycle?.isCurrent(sessionId)), spawning, exited, holding: lifecycle?.holding() ?? false },
       (id) => terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId: id }), CONTEXT_READ_MS, "Reading terminal context"),
     );
+    // Taken over from Sessions, a saved launcher's tab says only `shell`: its program is the work.
+    return launcher === "shell" && attachSessionId && !isShellProgram(program) ? busyWithOwnProgram(read, program) : read;
   }
 
   function setFontSize(size: number) {

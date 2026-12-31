@@ -325,6 +325,7 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                                 | "waylode_worktree_merge_batch"
                                 | "waylode_worktree_commit"
                                 | "waylode_land_proposals"
+                                | "waylode_resolve_conflicts"
                                 | "waylode_checkpoint_restore"
                         )
                     })
@@ -757,7 +758,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
                 "shown": listing.threads.len(),
                 "truncated": listing.total > listing.threads.len(),
                 "total": listing.total,
-                "threads": listing.threads,
+                "threads": super::a2a::thread_rows(&listing.threads),
                 "lanes": lanes,
                 "handoffs_ok": listing.handoffs_error.is_none(),
                 "handoffs_error": listing.handoffs_error,
@@ -1072,6 +1073,7 @@ mod tests {
                 "waylode_session_teardown",
                 "waylode_worktree_merge_batch",
                 "waylode_land_proposals",
+                "waylode_resolve_conflicts",
                 "waylode_checkpoint_restore",
                 "waylode_worktree_commit",
                 "waylode_awake_session",

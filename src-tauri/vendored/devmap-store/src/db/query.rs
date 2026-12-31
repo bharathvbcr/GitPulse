@@ -3929,7 +3929,7 @@ impl Store {
     /// partial loss means counting the generation's index rows against its
     /// symbol rows on every query, which is O(symbols) on a path that is
     /// otherwise a bounded FTS lookup. `status` makes that count instead, once
-    /// per generation (`fts_health_locked`), and reports a partial loss there;
+    /// per state of the store (`fts_health_locked`), and reports a partial loss there;
     /// `devmap repair --fts` rebuilds the index unconditionally and is the
     /// complete answer. This is the cheap one that turns the total loss from
     /// silence into a refusal at the moment a search would have hidden it.

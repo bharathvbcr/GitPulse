@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use gpui::{
     point, px, ClipboardItem, Entity, EntityInputHandler, Focusable, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, TestAppContext, VisualTestContext,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
+    TestAppContext, VisualTestContext,
 };
 use waylode_explorer::groups::{GroupId, TabKind};
 use waylode_explorer::tree::FileStatus;
@@ -735,6 +736,64 @@ fn tabs_move_by_drag_and_key(cx: &mut TestAppContext) {
         ["src/zeta.rs", "README.md", "src/lib.rs"]
     );
     assert_eq!(ui.head(0, "src/lib.rs"), (1, 1));
+}
+
+/// Many open files, more than the strip has room for.
+fn crowded(cx: &mut TestAppContext) -> Harness<'_> {
+    let files: Vec<(String, &str)> = (0..40)
+        .map(|at| (format!("src/quite_a_long_file_name_{at:02}.rs"), "// x\n"))
+        .collect();
+    let backend =
+        InMemoryExplorerBackend::new(files.iter().map(|(path, text)| (path.as_str(), *text)));
+    let mut ui = open(&backend, cx);
+    for (path, _) in &files {
+        ui.edit(path);
+    }
+    ui
+}
+
+/// Whether the whole of a tab is inside the strip, so it can be seen.
+fn in_strip(ui: &mut Harness, tab: &'static str) -> bool {
+    let strip = ui.cx.debug_bounds("tab-strip-0").expect("strip");
+    let tab = ui.cx.debug_bounds(tab).expect("tab");
+    tab.left() >= strip.left() - px(1.) && tab.right() <= strip.right() + px(1.)
+}
+
+#[gpui::test]
+fn the_active_tab_is_brought_into_the_strip(cx: &mut TestAppContext) {
+    let mut ui = crowded(cx);
+    assert!(in_strip(&mut ui, "tab-39"), "the file just opened");
+    assert!(!in_strip(&mut ui, "tab-0"), "the strip must overflow");
+
+    // Past the last tab is the first, at the other end.
+    ui.keys("ctrl-tab");
+    assert!(in_strip(&mut ui, "tab-0"));
+    ui.keys("ctrl-shift-tab");
+    assert!(in_strip(&mut ui, "tab-39"));
+}
+
+#[gpui::test]
+fn a_strip_scrolled_by_hand_stays_until_another_tab_is_chosen(cx: &mut TestAppContext) {
+    let mut ui = crowded(cx);
+    let at = ui.cx.debug_bounds("tab-strip-0").expect("strip").center();
+    // A mouse wheel turns only one way; the strip takes it sideways.
+    ui.cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(20_000.))),
+        ..Default::default()
+    });
+    assert!(
+        in_strip(&mut ui, "tab-0"),
+        "the wheel reaches the first tab"
+    );
+
+    // Drawn again for any other reason, it is left where it was put.
+    ui.view.update(ui.cx, |_, cx| cx.notify());
+    ui.cx.run_until_parked();
+    assert!(in_strip(&mut ui, "tab-0"));
+
+    ui.edit("src/quite_a_long_file_name_20.rs");
+    assert!(in_strip(&mut ui, "tab-20"));
 }
 
 #[gpui::test]

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Compiler caches that 0.2.0-beta.1 and 0.2.0-beta.2 kept inside each
-//! repository's Git folder (`<git-common-dir>/gitpulse/build-cache`).
+//! Compiler caches that 0.2.0-beta.1 and early builds of 0.2.0-beta.2 kept inside
+//! each repository's Git folder (`<git-common-dir>/gitpulse/build-cache`).
 //!
 //! The cache is per user now and nothing reads or writes the old folders, which
 //! can hold several GiB each. They are listed for a person, and removed only
@@ -26,7 +26,7 @@ pub(super) const TARGET_PREFIX: &str = "old-compiler-cache:";
 pub(super) const SCOPE: &str = "old-compiler-cache";
 /// Shown on the preview and in the native confirmation: one copy of the text.
 pub(super) const WARNING: &str = "Removes compiled Rust dependencies that an earlier beta kept in this repository's Git folder. This version does not use them. Your commits, branches and files are not touched.";
-const NOTE: &str = "Left by 0.2.0-beta.1 or 0.2.0-beta.2, which kept compiled Rust dependencies in the repository's Git folder. This version does not use it. Nothing removes it unless you do.";
+const NOTE: &str = "Left by 0.2.0-beta.1 or an early build of 0.2.0-beta.2, which kept compiled Rust dependencies in the repository's Git folder. This version does not use it. Nothing removes it unless you do.";
 const LISTING_BUDGET: Duration = Duration::from_secs(45);
 
 /// The folders the person chose for the cleaner, and the ones they left out.

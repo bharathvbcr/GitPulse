@@ -96,6 +96,7 @@
   import MarkdownBody from "./MarkdownBody.svelte";
   import PageHeader from "./PageHeader.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { ownScroll } from "../dom/ownedScroll";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
@@ -1899,7 +1900,7 @@
     <!-- The shared cue, not a fade class on the strip itself: a fade utility
          on the scroller painted its gradient across the whole bar. -->
     <div class="relative">
-    <div bind:this={languageStrip} class="px-4 py-2 flex items-center gap-3 overflow-x-auto font-sans">
+    <div bind:this={languageStrip} {@attach (el: HTMLDivElement) => ownScroll(el, "x")} class="px-4 py-2 flex items-center gap-3 overflow-x-auto font-sans">
       <span class="gp-label shrink-0">By language</span>
       <!-- Fixed track width, not `min-w-36`. The bar length encodes the
            percentage, so a track that grows with the label made 98.2% Rust and

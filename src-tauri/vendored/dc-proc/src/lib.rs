@@ -1389,15 +1389,26 @@ fn resolve_outside_path(
 /// directory is the top, and with neither, `root` itself. The walk stops at
 /// the nearest `.git` on purpose: a home directory that is itself a
 /// repository must not make every repository beneath it swallow
-/// `~/.local/bin`. A marker that cannot be examined is an error, never
-/// "absent", which would shrink the boundary. A `root` that does not exist is
-/// returned as given: it contains nothing.
+/// `~/.local/bin`. For the same reason the `.devcouncil` an installation
+/// leaves in the user's home makes no project of the directories under it; it
+/// does make one of the home itself. A marker that cannot be examined is an
+/// error, never "absent", which would shrink the boundary. A `root` that does
+/// not exist is returned as given: it contains nothing.
 pub fn repository_top(root: &Path) -> std::io::Result<PathBuf> {
+    // The variable Go's `os.UserHomeDir` reads, so both hosts agree on a home.
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    repository_top_below(root, home.as_deref().map(Path::new))
+}
+
+/// [`repository_top`] for a user whose home directory is `home`. One that
+/// cannot be told leaves the boundary where it was.
+fn repository_top_below(root: &Path, home: Option<&Path>) -> std::io::Result<PathBuf> {
     let start = match std::fs::canonicalize(root) {
         Ok(start) => start,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(root.to_path_buf()),
         Err(error) => return Err(error),
     };
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
     let mut devcouncil = None;
     let mut current = Some(start.as_path());
     while let Some(dir) = current {
@@ -1408,7 +1419,9 @@ pub fn repository_top(root: &Path) -> std::io::Result<PathBuf> {
         }
         if devcouncil.is_none() {
             match std::fs::metadata(dir.join(".devcouncil")) {
-                Ok(meta) if meta.is_dir() => devcouncil = Some(dir.to_path_buf()),
+                Ok(meta) if meta.is_dir() && (dir == start || home.as_deref() != Some(dir)) => {
+                    devcouncil = Some(dir.to_path_buf());
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -3139,6 +3152,28 @@ mod tests {
             );
             assert_eq!(repository_top(&sub).unwrap(), repo, "{marker}");
         }
+    }
+
+    /// Installing leaves a `.devcouncil` in the home directory, which is no
+    /// project around the directories below it. The home itself is one, and so
+    /// is a project between the two.
+    #[test]
+    fn a_home_with_an_installation_is_no_project_around_its_directories() {
+        let base = Scratch::new("home");
+        let home = std::fs::canonicalize(&base.0).unwrap().join("home");
+        let project = home.join("Code/project");
+        let sub = project.join("backend");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(home.join(".devcouncil")).unwrap();
+        let top = |root: &Path, home: Option<&Path>| repository_top_below(root, home).unwrap();
+        assert_eq!(top(&project, Some(&home)), project);
+        assert_eq!(top(&sub, Some(&home)), sub);
+        assert_eq!(top(&home, Some(&home)), home);
+        for other in [None, Some(Path::new("")), Some(sub.as_path())] {
+            assert_eq!(top(&project, other), home, "{other:?}");
+        }
+        std::fs::create_dir_all(project.join(".devcouncil")).unwrap();
+        assert_eq!(top(&sub, Some(&home)), project);
     }
 
     /// With no marker above it, a root is its own boundary, and a program

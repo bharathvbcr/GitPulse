@@ -167,14 +167,42 @@ fn check(
     )
 ))]
 pub fn launch_explorer_window(repo: PathBuf, open: Vec<String>) -> Result<(), String> {
-    use gpui::{prelude::*, px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+    use gpui::AppContext;
     use waylode_gpui_views::explorer::ExplorerBackend;
 
     let backend = backend(repo)?;
+    let title = format!("{} \u{2013} Waylode", backend.name());
+    run_window(&title, move |window, cx| {
+        bind_keys(cx);
+        cx.new(|cx| {
+            let mut view = ExplorerView::new(backend, window, cx);
+            for path in &open {
+                view.open_file(path, true, true, window, cx);
+            }
+            view
+        })
+    })
+}
+
+/// Runs the application with one window and returns when that is closed.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(
+        target_os = "linux",
+        any(feature = "native-window", feature = "native-webview")
+    )
+))]
+pub(crate) fn run_window<V: gpui::Render>(
+    title: &str,
+    build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
+) -> Result<(), String> {
+    use gpui::{px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+
+    let title = title.to_owned();
     let failure = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&failure);
     gpui_platform::application().run(move |cx: &mut gpui::App| {
-        bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -188,20 +216,12 @@ pub fn launch_explorer_window(repo: PathBuf, open: Vec<String>) -> Result<(), St
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("{} \u{2013} Waylode", backend.name()).into()),
+                title: Some(title.into()),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let opened = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let mut view = ExplorerView::new(backend, window, cx);
-                for path in &open {
-                    view.open_file(path, true, true, window, cx);
-                }
-                view
-            })
-        });
+        let opened = cx.open_window(options, build);
         cx.spawn(async move |cx| {
             let opened = opened.await;
             cx.update(|cx| match opened {

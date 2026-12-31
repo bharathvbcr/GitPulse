@@ -16,3 +16,6 @@ export const TERMINAL_SESSION_PENDING = "Another terminal session is already sta
 
 /** A task run's terminal whose spawn is still unresolved past its watchdog; Reconnect waits for the same run rather than starting a second one. */
 export const TASK_TERMINAL_STARTING = "The task's terminal session is still starting. Reconnect waits for this same run.";
+
+/** A running session this tab is taking over has not answered yet; it is shown when it does. */
+export const TERMINAL_ATTACH_SLOW = "This session is slow to answer. It keeps running and is shown here when it does.";

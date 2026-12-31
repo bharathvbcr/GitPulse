@@ -243,6 +243,8 @@ export interface AgentBusMessage {
   remote?: RemoteOrigin;
   /** The seqs of the asks this row ended on its thread. A row of an earlier build says nothing. */
   closes?: number[];
+  /** The same on every copy of a message sent on a thread to several agents at once. */
+  send_id?: string;
 }
 
 export type BusMessage = AgentBusMessage;

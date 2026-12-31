@@ -999,7 +999,7 @@ impl Cleaner {
         // The full one: a bare `Bearer <token>` shows only in the whole line.
         let mut out = crate::ledger::redact::full_text(raw);
         for (path, shown) in &self.paths {
-            out = replace_path(&out, path, shown);
+            out = replace_path(&out, path, shown, PATHS_IGNORE_CASE);
         }
         out
     }
@@ -1097,8 +1097,11 @@ fn ends_a_relative_path(before: &str) -> bool {
     let is_relative = |word: &str| {
         !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
     };
+    // After an even number of backslashes the letter is only a letter.
+    let is_escape = |at: usize| (at - word[..at].trim_end_matches('\\').len()).is_multiple_of(2);
     let after_escapes = word
         .match_indices('\\')
+        .filter(|(at, _)| is_escape(*at))
         .filter_map(|(at, _)| after_json_escape(&word[at + 1..]));
     std::iter::once(word).chain(after_escapes).all(is_relative)
 }
@@ -1124,17 +1127,43 @@ fn is_in_web_address(before: &str) -> bool {
     })
 }
 
+/// Whether `before` ends inside a web address. What follows is then a path of that server, as in
+/// `https://api.example.test/users/me`. A backslash ends the address, as in JSON text a line break is
+/// `\n`.
+fn ends_in_web_address(before: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| c.is_whitespace() || "\"'`()<>\\".contains(c))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    word.contains("http://") || word.contains("https://")
+}
+
+/// Whether file names here usually ignore letter case, so that `/users/me` is `/Users/me`.
+const PATHS_IGNORE_CASE: bool = cfg!(any(target_os = "macos", windows));
+
 /// `text` with every whole occurrence of `path` written as `shown`. `/home/me/app2` and
-/// `x/home/me/app` are not `/home/me/app`.
-fn replace_path(text: &str, path: &str, shown: &str) -> String {
+/// `x/home/me/app` are not `/home/me/app`. With `any_case`, ASCII letters match in either case,
+/// except in a web address, where `/users/me` is more likely the server's own path.
+fn replace_path(text: &str, path: &str, shown: &str, any_case: bool) -> String {
+    // Folding ASCII letters moves no byte, so an offset in the folded text is one in `text`.
+    let folded = |s: &str| {
+        if any_case {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let (searched, sought) = (folded(text), folded(path));
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     let of_git_bash =
         matches!(path.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic());
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
-    while let Some(offset) = text[start..].find(path) {
+    while let Some(offset) = searched[start..].find(&sought) {
         let at = start + offset;
         let after = at + path.len();
+        let (before, found) = (&text[..at], &text[at..after]);
         out.push_str(&text[start..at]);
         let mut next = text[after..].chars();
         let ends = match next.next() {
@@ -1143,10 +1172,10 @@ fn replace_path(text: &str, path: &str, shown: &str) -> String {
             Some(c) => !in_name(c),
             None => true,
         };
-        let before = &text[..at];
-        let whole =
-            ends && !ends_a_relative_path(before) && !(of_git_bash && is_in_web_address(before));
-        out.push_str(if whole { shown } else { path });
+        let servers_own = (found != path && ends_in_web_address(before))
+            || (of_git_bash && is_in_web_address(before));
+        let whole = ends && !ends_a_relative_path(before) && !servers_own;
+        out.push_str(if whole { shown } else { found });
         start = after;
     }
     out.push_str(&text[start..]);
@@ -1909,11 +1938,24 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
     })
 }
 
+/// The packet as one line of JSON in ASCII. Any other character is written as `\u` escapes, so a
+/// shell that reads the packet in some code page still passes on the same text.
 fn encode(packet: &Packet) -> Result<Vec<u8>, CommandError> {
-    let mut bytes = serde_json::to_vec(packet)
+    let json = serde_json::to_string(packet)
         .map_err(|e| CommandError::from(format!("cannot serialize the packet: {e}")))?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    let mut line = String::with_capacity(json.len() + 1);
+    for c in json.chars() {
+        if c.is_ascii() {
+            line.push(c);
+            continue;
+        }
+        // JSON holds such a character only inside a string, where an escape may stand for it.
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            line.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    line.push('\n');
+    Ok(line.into_bytes())
 }
 
 fn wire_peer(cleaner: &Cleaner, peer: &PeerRecord) -> PacketPeer {

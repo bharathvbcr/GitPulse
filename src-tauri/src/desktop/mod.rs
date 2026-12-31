@@ -2204,8 +2204,11 @@ async fn await_menu_outcome(
 }
 
 #[tauri::command]
-pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Result<(), String> {
-    presentation.validate()?;
+pub async fn cmd_set_menu_state(
+    app: AppHandle,
+    presentation: MenuState,
+) -> Result<(), crate::ipc_error::IpcError> {
+    presentation.validate_for_ipc()?;
     let slot = std::sync::Arc::clone(&app.state::<DesktopState>().menu_slot);
     let handle = app.clone();
     let receiver = MenuStateSlot::submit(
@@ -2217,7 +2220,9 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
         },
         std::sync::Arc::new(move |state| set_menu_state(&handle, state)),
     )?;
-    await_menu_outcome(receiver).await
+    await_menu_outcome(receiver)
+        .await
+        .map_err(crate::ipc_error::IpcError::from)
 }
 
 /// Consumes and returns the pending external open path from `DesktopState`.
@@ -2377,6 +2382,7 @@ mod tests {
             change_brief: None,
             remote: None,
             closes: None,
+            send_id: None,
         };
         let xml = managed_peer_xml("m-1", &m, "managed:run_1");
         assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");

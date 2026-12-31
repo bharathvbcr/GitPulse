@@ -13,7 +13,9 @@
 //!   written [`RestackRecord`] before the first branch moves.
 //! - A branch is rewritten only as `git replay` plus one ref update that names
 //!   the expected old tip. There is no fallback to `git rebase`: whatever replay
-//!   cannot do is left for the person. So no checkout is ever mid-rebase.
+//!   cannot do is left for the person. So no checkout is ever mid-rebase. Only for
+//!   a person who turned that on as well, a conflict is settled by rule
+//!   ([`crate::engine::conflict_service`]), and the step names each such file.
 //! - It stays away from the main checkout, a worktree in use or with changes, a
 //!   branch in a rebase or bisect, and one that moved. A branch with a merge or a
 //!   signed commit, one already pushed, one whose restack would leave commits out,
@@ -29,6 +31,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::agent_bus::restack_hold;
+use crate::engine::conflict_service::{auto_resolved_note, AutoResolvedFile};
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
 use crate::engine::git_writer::{
     is_full_oid, repo_mutation_lock, validate_ref_name, validate_short_ref_name, BranchMoves,
@@ -111,9 +114,24 @@ pub struct PostLandRestackStep {
     pub new_tip: Option<String>,
     pub status: RestackStatus,
     pub note: Option<String>,
+    /// The files on `new_tip` that a rule settled. Written down before the branch
+    /// moves, and kept for as long as it is there: nobody has read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<AutoResolvedFile>,
 }
 
 impl PostLandRestackStep {
+    /// Says `note` about the step, after what was settled by rule in it.
+    pub(super) fn say(&mut self, note: Option<String>) {
+        self.note = joined(auto_resolved_note(&self.settled), note);
+    }
+
+    /// The branch is not on its new commits, nor on any file settled in them.
+    fn did_not_move(&mut self) {
+        self.new_tip = None;
+        self.settled.clear();
+    }
+
     fn planned(step: &Step) -> Self {
         Self {
             branch: step.branch.clone(),
@@ -126,6 +144,7 @@ impl PostLandRestackStep {
                 .as_ref()
                 .map_or(RestackStatus::Planned, |(status, _)| *status),
             note: step.held.as_ref().map(|(_, why)| why.clone()),
+            settled: Vec::new(),
         }
     }
 }
@@ -241,11 +260,35 @@ pub(crate) struct Checks<'a> {
     /// `Err` with the reason while anything works in the worktree, or when that
     /// cannot be told.
     pub worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Whether conflicts may be settled by rule: the person's own setting.
+    pub auto_resolve: bool,
 }
 
 impl Checks<'_> {
     pub(super) fn ask(&self, argv: &GateArgv<'_>) -> Result<(), CommandError> {
         (self.gate)(argv).map_err(CommandError::plain)
+    }
+
+    /// The new tip of a branch that `git replay` could not copy, with the files that
+    /// were settled by rule. `Err` is what to add to the conflict: nothing when that
+    /// is off.
+    pub(super) fn settle_conflicts(
+        &self,
+        repo: &Path,
+        onto: &str,
+        base: &str,
+        old_tip: &str,
+    ) -> Result<(String, Vec<AutoResolvedFile>), String> {
+        use crate::engine::conflict_service::{replay_by_rule, RuleReplay};
+        if !self.auto_resolve {
+            return Err(String::new());
+        }
+        let why = match replay_by_rule(repo, onto, base, old_tip) {
+            Ok(RuleReplay::NewTip { tip, files }) => return Ok((tip, files)),
+            Ok(RuleReplay::Left { why }) => why,
+            Err(error) => error.into_message(),
+        };
+        Err(format!(". Nothing was settled by rule: {why}"))
     }
 }
 
@@ -707,15 +750,15 @@ pub(crate) fn run(
         };
         let step = &mut record.steps[index];
         step.status = status;
-        step.note = note;
         if status == RestackStatus::Restacked {
             if let Some(tip) = &step.new_tip {
                 done.insert(step.branch.clone(), tip.clone());
             }
         } else if step.new_tip != branch_tip(repo, &step.branch).ok() {
             // Kept when a failure left the branch there after all, for the undo.
-            step.new_tip = None;
+            step.did_not_move();
         }
+        step.say(note);
         store.write_or_log(&record);
     }
     record.finished = true;
@@ -818,6 +861,7 @@ fn rewrite(
         status: RestackStatus::Failed,
         why: error.message().to_string(),
     };
+    let mut settled = Vec::new();
     let new_tip = if onto_oid == fork_point {
         // Already where it should be: a replay would only change its commit ids.
         old_tip.clone()
@@ -832,10 +876,14 @@ fn rewrite(
         {
             BranchReplay::NewTip(tip) => tip,
             BranchReplay::Conflict => {
-                return Err(Stopped {
-                    status: RestackStatus::Conflict,
-                    why: format!("its commits conflict with '{onto}'"),
-                })
+                let (tip, files) = checks
+                    .settle_conflicts(repo, onto_oid, &fork_point, &old_tip)
+                    .map_err(|left| Stopped {
+                        status: RestackStatus::Conflict,
+                        why: format!("its commits conflict with '{onto}'{left}"),
+                    })?;
+                settled = files;
+                tip
             }
         }
     };
@@ -851,6 +899,8 @@ fn rewrite(
             (checks.worktree_free)(path).map_err(skipped)?;
         }
         record.steps[index].new_tip = Some(new_tip.clone());
+        record.steps[index].settled = settled;
+        record.steps[index].say(None);
         record.steps[index].status = RestackStatus::Rewriting;
         // Not known to be written is not written: then the branch stays.
         store.write(record).map_err(failed)?;
@@ -867,6 +917,14 @@ fn rewrite(
                 )
             }),
     )
+}
+
+/// Two things to say about one restack, either of which there may be.
+pub(crate) fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (first, second) => first.or(second),
+    }
 }
 
 /// Leaves a worktree alone that has uncommitted work or an operation under way.
@@ -1001,7 +1059,7 @@ pub(crate) fn undo(
         let step = &mut record.steps[index];
         match put_back {
             Ok(also) => {
-                step.new_tip = None;
+                step.did_not_move();
                 step.status = RestackStatus::Suggested;
                 step.note = Some("put back where it was".to_string());
                 left.extend(
@@ -1012,7 +1070,7 @@ pub(crate) fn undo(
             Err(Stopped { why, .. }) => {
                 all_back = false;
                 below_one_that_stays.insert(step.onto.clone());
-                step.note = Some(format!("not put back: {why}"));
+                step.say(Some(format!("not put back: {why}")));
             }
         }
     }
@@ -1327,18 +1385,18 @@ pub(crate) fn records(repo: &Path) -> Result<Vec<RestackRecord>, CommandError> {
                 }
                 (RestackStatus::Rewriting, tip) if tip == step.new_tip.as_deref() => {
                     step.status = RestackStatus::Restacked;
-                    step.note = Some(
+                    step.say(Some(
                         "restacked, but its worktree may still show the files from before"
                             .to_string(),
-                    );
+                    ));
                 }
                 (RestackStatus::Rewriting, tip) if tip == Some(step.old_tip.as_str()) => {
                     step.status = RestackStatus::Planned;
-                    step.new_tip = None;
+                    step.did_not_move();
                     step.note = Some("not done".to_string());
                 }
                 (RestackStatus::Rewriting, _) => {
-                    step.note = Some("it has moved since".to_string());
+                    step.say(Some("it has moved since".to_string()));
                 }
                 _ => {}
             }
@@ -1405,10 +1463,10 @@ impl ByHand {
                 Some(_) => RestackStatus::Failed,
                 None => RestackStatus::Restacked,
             };
-            step.note = failed.map(|error| error.message().to_string());
             if elsewhere {
-                step.new_tip = None;
+                step.did_not_move();
             }
+            step.say(failed.map(|error| error.message().to_string()));
         }
         let moved: Vec<String> = self
             .record
@@ -1545,6 +1603,10 @@ impl Store {
             pid_identity: stamp.map(|s| s.identity),
         })
         .map_err(|e| format!("cannot serialize the restack record: {e}"))?;
+        // One that cannot be read again would hide every other one as well.
+        if bytes.len() > RECORD_CAP_BYTES {
+            return Err("the restack record is too large to be read again".into());
+        }
         let path = self.dir.join(format!("{}.json", record.id));
         crate::engine::agent_bus::write_durable_atomic_0600(&path, &bytes)
             .map_err(|e| format!("cannot write the restack record: {e}"))?;
@@ -1608,7 +1670,7 @@ impl Store {
             .filter(|record| record.interrupted)
             .map(|mut record| {
                 for step in &mut record.steps {
-                    step.new_tip = None;
+                    step.did_not_move();
                     step.note = Some(format!(
                         "recorded in the repository, where an agent could have changed it, so it \
                          cannot be undone here; the record says this branch was at {} before",

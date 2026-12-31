@@ -524,6 +524,8 @@ fn refusal(rule: &str, target: &str, reason: String) -> Box<super::PolicyVerdict
         detail: "GitPulse's agent-output review gate refused before asking the harness."
             .to_string(),
         detail_code: "review_gate".to_string(),
+        ticket_id: String::new(),
+        key_id: String::new(),
     })
 }
 

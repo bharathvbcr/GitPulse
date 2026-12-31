@@ -14,7 +14,7 @@ use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV05";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV06";
 
 /// Lightweight per-file surface digest recorded during
 /// [`Resolver::index_extractions`] and maintained by
@@ -162,7 +162,7 @@ impl Resolver {
             if let Some(prefix) = resolver.synthetic_go_module_prefix.clone() {
                 resolver.go_modules.replace(vec![devmap_extract::GoModule {
                     prefix,
-                    dir: String::new(),
+                    dir: super::imports::INFERRED_GO_MODULE_DIR.to_string(),
                     replaces: Vec::new(),
                 }]);
             }

@@ -3,6 +3,7 @@
 
 import type { MenuAgentRequest, MenuLabel, MenuState } from "./menuState";
 import { REGISTERED_VIEWS } from "../views/viewRegistry";
+import { readIpcError } from "../ipc/invoke";
 
 /**
  * The frontend half of the native-menu payload contract.
@@ -146,6 +147,56 @@ export function isCheckable(id: string): boolean {
   );
 }
 
+/** Mirrors `state::UNKNOWN_ACTION_ERROR`: the refusal prefix before `": "` and the refused id. */
+export const UNKNOWN_ACTION_ERROR = "Native menu state contains an unknown action";
+/** Mirrors `state::REFUSED_ID_MAX_CHARS`, in code points as Rust counts `chars()`. */
+export const REFUSED_ID_MAX_CHARS = 128;
+
+/** Mirrors `state::refused_id_display`: bounded, with control characters (Cc) replaced. */
+export function refusedIdDisplay(id: string): string {
+  return Array.from(id)
+    .slice(0, REFUSED_ID_MAX_CHARS)
+    .map((char) => (/\p{Cc}/u.test(char) ? "\uFFFD" : char))
+    .join("");
+}
+
+/**
+ * The id a `menu_action_refused` rejection carries in `detail.id`, or null for
+ * any other failure. Read by kind, never from the message: the message is for
+ * a person (`readIpcError`).
+ */
+export function refusedActionId(error: unknown): string | null {
+  const refusal = readIpcError(error);
+  if (refusal?.kind !== "menu_action_refused") return null;
+  const id = (refusal.detail as { id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" ? id : null;
+}
+
+/**
+ * `state` without the ids the native side refused: dropped from `enabled`,
+ * `checked`, `labels` and `accelerators`, and a refused tray summary falls
+ * back to "open". Every removal disables or unlabels an item, never enables
+ * one, so a drifted id costs that entry and not the whole menu.
+ */
+export function withoutRefusedActions(state: MenuState, refused: ReadonlySet<string>): MenuState {
+  if (refused.size === 0) return state;
+  const keep = (id: string) => !refused.has(id);
+  return {
+    ...state,
+    enabled: state.enabled.filter(keep),
+    checked: state.checked.filter(keep),
+    labels: state.labels.filter((label) => keep(label.id)),
+    ...(state.accelerators && {
+      accelerators: Object.fromEntries(
+        Object.entries(state.accelerators).filter(([id]) => keep(id)),
+      ),
+    }),
+    traySummary: keep(state.traySummary.id)
+      ? state.traySummary
+      : { ...state.traySummary, id: "open" },
+  };
+}
+
 /**
  * The message `MenuState::validate` would return for this payload, or null
  * when it would accept it. Branch order matches the Rust function so a
@@ -179,16 +230,21 @@ export function menuStateProblem(state: MenuState): string | null {
   ) {
     return "Native menu state exceeds its entry limit";
   }
-  if (
-    state.enabled.some((id) => !isKnownAction(id)) ||
-    state.checked.some((id) => !isKnownAction(id) || !isCheckable(id)) ||
-    !(TRAY_SUMMARY_IDS as readonly string[]).includes(state.traySummary.id)
-  ) {
-    return "Native menu state contains an unknown action";
+  const unknown =
+    state.enabled.find((id) => !isKnownAction(id)) ??
+    state.checked.find((id) => !isKnownAction(id) || !isCheckable(id)) ??
+    ((TRAY_SUMMARY_IDS as readonly string[]).includes(state.traySummary.id)
+      ? undefined
+      : state.traySummary.id) ??
+    state.labels.find((label) => !isKnownAction(label.id))?.id ??
+    // Rust keeps these in a BTreeMap, so it meets them in sorted order.
+    Object.keys(state.accelerators ?? {}).sort().find((id) => !isKnownAction(id));
+  if (unknown !== undefined) {
+    return `${UNKNOWN_ACTION_ERROR}: ${refusedIdDisplay(unknown)}`;
   }
   const labelIds = new Set<string>();
   for (const label of state.labels) {
-    if (!isKnownAction(label.id) || over(label.text) || labelIds.has(label.id)) {
+    if (over(label.text) || labelIds.has(label.id)) {
       return "Native menu state contains an invalid label";
     }
     labelIds.add(label.id);
@@ -261,8 +317,8 @@ export function menuStateProblem(state: MenuState): string | null {
   if (accelerators.length > MENU_LIMITS.accelerators) {
     return "Native menu overrides exceed their entry limit";
   }
-  for (const [id, accel] of accelerators) {
-    if (!isKnownAction(id) || !accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
+  for (const [, accel] of accelerators) {
+    if (!accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
       return "Native menu accelerator override is invalid";
     }
   }

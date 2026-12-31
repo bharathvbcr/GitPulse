@@ -4,7 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "../ipc/invoke";
 import type { AiReadiness } from "../stores/harnessStore";
-import { coverageNote, manviReviewQuestion, manviReviewTarget, recommendationChip, requestManviReview } from "./manviReview";
+import { coverageNote, findingPlace, manviReviewQuestion, manviReviewTarget, recommendationChip, requestManviReview } from "./manviReview";
 
 vi.mock("../ipc/invoke", async (original) => ({ ...(await original<object>()), invoke: vi.fn() }));
 const native = vi.mocked(invoke);
@@ -49,6 +49,14 @@ describe("what a review says", () => {
     expect(recommendationChip("no_concerns_found").tone).toBe("ok");
     expect(recommendationChip(null).tone).toBe("unknown");
     expect(recommendationChip("ship_it").tone).toBe("unknown");
+  });
+
+  it("follows a finding only to a line of the commit on screen", () => {
+    const finding = { severity: "high", summary: "Bad", note: "", quote: "", persona: "", path: "a.ts", line: 3, line_at_head: true } as const;
+    expect(findingPlace(finding)).toEqual({ path: "a.ts", line: 3 });
+    expect(findingPlace({ ...finding, line_at_head: false })).toBeNull();
+    expect(findingPlace({ ...finding, line: null })).toBeNull();
+    expect(findingPlace({ ...finding, path: "" })).toBeNull();
   });
 
   it("says a cost only when Manvi gave one", () => {

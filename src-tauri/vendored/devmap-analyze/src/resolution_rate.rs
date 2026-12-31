@@ -350,13 +350,13 @@ pub(crate) fn fanout_site<'a>(edge: &EdgeRef<'a>) -> Option<FanoutSite<'a>> {
 /// partial failure, not N successes. [`fanout_site`] says which edges are one.
 ///
 /// A non-ambiguous edge is its own site and is counted directly.
-fn resolved_sites_by_language<'a, R: ResolutionView>(
-    resolution: &'a R,
-    language_of: &HashMap<&str, &'a str>,
+fn resolved_sites_by_language<R: ResolutionView>(
+    resolution: &R,
+    language_of: &HashMap<&str, &str>,
 ) -> (usize, BTreeMap<String, usize>, usize) {
     let mut total = 0usize;
     let mut vendored = 0usize;
-    let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sites: LanguageTallies<'_, usize> = LanguageTallies::new(language_of);
     let mut seen_fanouts: HashSet<FanoutSite<'_>> = HashSet::new();
 
     for edge in resolution.edges_iter() {
@@ -375,17 +375,58 @@ fn resolved_sites_by_language<'a, R: ResolutionView>(
             continue;
         }
         total += 1;
-        if is_vendored_path(edge.source_file) {
-            vendored += 1;
-            continue;
+        match sites.of(edge.source_file) {
+            Some(count) => *count += 1,
+            None => vendored += 1,
         }
-        let language = language_of
-            .get(edge.source_file)
-            .copied()
-            .unwrap_or("unknown");
-        *by_language.entry(language.to_string()).or_default() += 1;
     }
-    (total, by_language, vendored)
+    (total, sites.into_map(), vendored)
+}
+
+/// One tally per language, found by file. Rows come in runs of one file, so the
+/// last file asked for is remembered.
+struct LanguageTallies<'a, T> {
+    language_of: &'a HashMap<&'a str, &'a str>,
+    /// The last file, and its language's place in `tallies` unless vendored.
+    last: Option<(&'a str, Option<usize>)>,
+    tallies: Vec<(&'a str, T)>,
+}
+
+impl<'a, T: Default> LanguageTallies<'a, T> {
+    fn new(language_of: &'a HashMap<&'a str, &'a str>) -> Self {
+        Self {
+            language_of,
+            last: None,
+            tallies: Vec::new(),
+        }
+    }
+
+    /// The tally `file` counts into, or `None` for a vendored file.
+    fn of(&mut self, file: &'a str) -> Option<&mut T> {
+        let place = match self.last {
+            Some((last, place)) if std::ptr::eq(last, file) || last == file => place,
+            _ => {
+                let place = (!is_vendored_path(file)).then(|| {
+                    let language = self.language_of.get(file).copied().unwrap_or("unknown");
+                    let known = self.tallies.iter().position(|(name, _)| *name == language);
+                    known.unwrap_or_else(|| {
+                        self.tallies.push((language, T::default()));
+                        self.tallies.len() - 1
+                    })
+                });
+                self.last = Some((file, place));
+                place
+            }
+        };
+        place.map(|place| &mut self.tallies[place].1)
+    }
+
+    fn into_map(self) -> BTreeMap<String, T> {
+        self.tallies
+            .into_iter()
+            .map(|(language, tally)| (language.to_string(), tally))
+            .collect()
+    }
 }
 
 /// Whether this miss has affirmative evidence that no edge was ever findable.
@@ -462,58 +503,36 @@ fn resolution_rate_inner<R: ResolutionView>(
     let mut unresolved_sites = 0usize;
     let mut explained_sites = 0usize;
     let mut vendored_unresolved = 0usize;
-    let mut unresolved_by_language: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut taxonomy_by_language: BTreeMap<String, UnresolvedTaxonomy> = BTreeMap::new();
+    // Unresolved sites, the explained ones among them, and their classes.
+    let mut misses: LanguageTallies<'_, (usize, usize, UnresolvedTaxonomy)> =
+        LanguageTallies::new(&language_of);
     if let Some(summary) = unresolved_summary {
         for (source_file, counts) in &summary.per_file_rates {
             unresolved_sites += counts.total;
             explained_sites += counts.explained;
-            if is_vendored_path(source_file) {
+            let Some((total, explained, taxonomy)) = misses.of(source_file) else {
                 vendored_unresolved += counts.total;
                 continue;
-            }
-            let language = language_of
-                .get(source_file.as_str())
-                .copied()
-                .unwrap_or("unknown");
-            let entry = unresolved_by_language
-                .entry(language.to_string())
-                .or_default();
-            entry.0 += counts.total;
-            entry.1 += counts.explained;
-            taxonomy_by_language
-                .entry(language.to_string())
-                .or_default()
-                .add_tier_counts(&counts.tiers);
+            };
+            *total += counts.total;
+            *explained += counts.explained;
+            taxonomy.add_tier_counts(&counts.tiers);
         }
     } else {
         for row in resolution.unresolved_iter() {
+            let is_explained = usize::from(is_explained(&row));
             unresolved_sites += 1;
-            let explained = is_explained(&row);
-            if explained {
-                explained_sites += 1;
-            }
-            if is_vendored_path(row.source_file) {
+            explained_sites += is_explained;
+            let Some((total, explained, taxonomy)) = misses.of(row.source_file) else {
                 vendored_unresolved += 1;
                 continue;
-            }
-            let language = language_of
-                .get(row.source_file)
-                .copied()
-                .unwrap_or("unknown");
-            let entry = unresolved_by_language
-                .entry(language.to_string())
-                .or_default();
-            entry.0 += 1;
-            if explained {
-                entry.1 += 1;
-            }
-            taxonomy_by_language
-                .entry(language.to_string())
-                .or_default()
-                .record_ref(row.class);
+            };
+            *total += 1;
+            *explained += is_explained;
+            taxonomy.record_ref(row.class);
         }
     }
+    let mut misses = misses.into_map();
 
     let mut by_language: BTreeMap<String, LanguageResolution> = BTreeMap::new();
     // Seeded from the corpus, not from the edges.
@@ -547,15 +566,11 @@ fn resolution_rate_inner<R: ResolutionView>(
         .map(|ext| reported(ext).to_string())
         .collect();
     present.extend(resolved_by_language.keys().cloned());
-    present.extend(unresolved_by_language.keys().cloned());
+    present.extend(misses.keys().cloned());
 
     for language in present {
         let resolved = resolved_by_language.get(&language).copied().unwrap_or(0);
-        let (unresolved, explained) = unresolved_by_language
-            .get(&language)
-            .copied()
-            .unwrap_or((0, 0));
-        let taxonomy = taxonomy_by_language.remove(&language).unwrap_or_default();
+        let (unresolved, explained, taxonomy) = misses.remove(&language).unwrap_or_default();
         // Asked of the extractions, not of the language string, so a notebook
         // row reports its kernel's capabilities rather than `NONE`. Falls back
         // to the registry for a language that appears only in the resolution

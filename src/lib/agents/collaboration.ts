@@ -978,6 +978,10 @@ export function undeliveredNote(receipt: InboxMessageReceipt | null | undefined)
   const to = receipt?.message?.to_agent;
   // Without a recipient the bus is where the message was meant to stay.
   if (receipt?.delivery_outcome === "bus_only" && to) {
+    // An agent on another host never reads this bus, so waiting here would reach nobody.
+    if (to.startsWith("remote:")) {
+      return `Posted in this clone only: it was not sent to the agent on the other host. Ask an agent here to send it${receipt.note ? ` (${receipt.note})` : ""}`;
+    }
     return `Posted, but not delivered to ${to}: it stays in the inbox for an agent of that name${receipt.note ? ` (${receipt.note})` : ""}`;
   }
   return receipt?.note ?? "";

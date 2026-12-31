@@ -1935,7 +1935,10 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ///   across stacked or rebased PRs skip re-parsing.
 /// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
 ///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
-///   overlapping PR checks reuse deterministic verdicts in O(1).
+///   overlapping PR checks reuse deterministic verdicts in O(1). The last
+///   column also holds what else decides a verdict: the options, the indexed
+///   files, what built the index and a lane's delta
+///   (`dc-breaking-check/src/cache.rs`).
 pub const MIGRATION_V34_TO_V35: &str = r#"
 CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
     file_path       TEXT NOT NULL,
@@ -2223,8 +2226,8 @@ CREATE TABLE IF NOT EXISTS generation_file_coupling (
 /// and stored with `detail=column` to bound DB growth).
 ///
 /// Rowids reuse the `(payload_id << NODE_ORD_BITS) | ord_in_file` encoding of
-/// `nodes_fts` and `ask_fts`, leaving `ask_fts` untouched so v30..v44 readers
-/// continue opening migrated stores read-only (`MIN_READER_SCHEMA_VERSION = 30`).
+/// `nodes_fts` and `ask_fts`, leaving `ask_fts` untouched, so v45 kept the reader
+/// floor of v30 (see [`SCHEMA_READER_FLOORS`]).
 pub const MIGRATION_V44_TO_V45: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
     body,
@@ -2241,8 +2244,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 /// 33 MiB was reason text of 25 shapes. The rows are integers now, over
 /// `symbol_texts` and `ledger_texts`.
 ///
-/// Compatibility views keep the old relation names, columns and ids, so the
-/// reader floor stays at 30. They are written for the planner as well as the
+/// Compatibility views keep the old relation names, columns and ids, so this
+/// bump kept the reader floor at 30. They are written for the planner as well as the
 /// result: a symbol is left-joined by its integer key, so `callee_name = ?`
 /// still drives from an index. A bare `COUNT(*)` does pay for the joins; no
 /// reader asks for one on a hot path.
@@ -2594,16 +2597,17 @@ CREATE INDEX IF NOT EXISTS idx_file_payloads_version
 ///   row per bucket, copied by every build whether or not a bucket changed.
 ///   `attribution_chunks` holds each scope's buckets as compressed runs on
 ///   validity ranges (see `attribution_chunks.rs`), so a build writes the runs
-///   that changed. The old table stays, empty: a v43 to v47 reader takes a
-///   generation with no rows in it as one to answer from the ledger, which it
-///   has to be able to do for a store older than v43.
+///   that changed. The old table stays, empty. A v43 to v47 reader takes a
+///   generation with no rows in it for one from before v43 and answers by name
+///   alone, so its answers lose caveats. The reader floor keeps it out.
 /// * `generation_dead_symbols` was 6.2 MiB a generation, with a path and a
 ///   sentence on every row. `dead_reports` holds the rows once per *list*, and
 ///   `dead_lists` says which list a generation has. The old name stays as a view
 ///   with the columns the table had.
 ///
 /// Every view v47 declares keeps its text, because a reader compares each view
-/// it knows with its own. So the reader floor stays at 30.
+/// it knows with its own. That alone would admit a v47 reader; the emptied bucket
+/// table is why the reader floor is 48.
 ///
 /// Converting the bucket rows and taking the superseded dead lists out of
 /// `generations.analysis_json` is Rust (`Store::migrate_to_v48`).
@@ -2748,11 +2752,14 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///   joining it by `rowid & 4294967295` would resolve a payload's symbols to
 ///   the wrong rows and answer without an error. v29 is this as well: it
 ///   changes the storage class of `file_payloads.extraction_json` from `TEXT`
-///   to a compressed `BLOB`, which no earlier binary can decode.
+///   to a compressed `BLOB`, which no earlier binary can decode. v48 is this
+///   too: it empties `generation_scoped_attribution_buckets`, which a v43 to
+///   v47 reader takes for a store that never had buckets. It then answers by
+///   name alone and leaves out caveats it would have given, without an error.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2780,7 +2787,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (44, 30),
     (45, 30),
     (47, 30),
-    (48, 30),
+    (48, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2811,7 +2818,7 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 
 /// Generation-scoped FTS5 integrity verification watermark.
 ///
-/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// Added without a `user_version` bump (so the reader floor did not move),
 /// following [`READER_COMPAT_TABLE`] and [`SEED_REBIND_TABLE`]: pre-existing stores
 /// lack the table until opened by a writer, and absence falls back to full deep
 /// FTS5 verification.
@@ -2845,7 +2852,7 @@ CREATE TABLE IF NOT EXISTS fts_integrity_watermark (
 /// `AnalysisStatus`, `resolver_epoch`, and optional `ResolutionRate` outside the
 /// multi-megabyte `generations.analysis_json` column.
 ///
-/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`).
+/// Added without a `user_version` bump (so the reader floor did not move).
 /// Readers fall back cleanly to `generations.analysis_json` on pre-existing stores
 /// that lack this table or row.
 pub const GENERATION_ANALYSIS_META_TABLE: &str = r#"
@@ -2874,7 +2881,7 @@ CREATE TABLE IF NOT EXISTS full_text_compaction (
 /// Compact SQLite-backed delta reuse tables replacing external `.bin.zst`
 /// delta sidecars and legacy per-file `.json.zst` resolution reuse blobs.
 ///
-/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// Added without a `user_version` bump (so the reader floor did not move),
 /// following [`READER_COMPAT_TABLE`], [`SEED_REBIND_TABLE`],
 /// [`FTS_INTEGRITY_WATERMARK_TABLE`], and [`GENERATION_ANALYSIS_META_TABLE`]:
 /// pre-existing stores open cleanly, create the empty tables on writer open,

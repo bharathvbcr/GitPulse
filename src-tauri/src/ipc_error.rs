@@ -119,12 +119,17 @@ pub enum IpcErrorKind {
     /// host pressure (`sysload::REFUSAL_CODE`). The frontend offers Retry and
     /// a human-only "Admit anyway" backed by the native confirmation dialog.
     HostPressure,
+    /// The native menu refused a presentation because it names an action it
+    /// does not know (`desktop::state::MenuState::validate_for_ipc`). The id
+    /// is in `detail.id`, so the frontend can leave that one entry out and
+    /// resend rather than lose the whole menu.
+    MenuActionRefused,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -143,6 +148,7 @@ impl IpcErrorKind {
         Self::NotAGitRepository,
         Self::PreRemoveHookFailed,
         Self::HostPressure,
+        Self::MenuActionRefused,
     ];
 }
 

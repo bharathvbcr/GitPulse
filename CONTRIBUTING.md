@@ -269,13 +269,13 @@ flowchart TD
 | `bun run check` | Runs `svelte-check` (TypeScript 6 compatibility API for Svelte) and stable TypeScript 7 `tsc` type validation on `tsconfig.node.json` |
 | `bun run test` | Runs the Vitest frontend unit and integration test suite (2,000+ tests) |
 | `bun run test:tz` | Runs local-time frontend tests (due dates, pulse metrics, commit cadence) across `America/New_York`, `Pacific/Auckland`, and `Asia/Kolkata` to catch timezone and DST regressions |
-| `bun run gusset:check` | Runs `go/cmd/gusset-check` (`Go 1.27.4`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |
-| `bun run check:ipc` | Verifies the Rust `cmd_*` registry (330+ handlers) and frontend `invoke()` calls match with zero untracked orphans, and that every `#[tauri::command]` in the crate is actually registered |
+| `bun run gusset:check` | Runs `go/cmd/gusset-check` (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |
+| `bun run check:ipc` | Verifies the Rust `cmd_*` registry (658 handlers) and frontend `invoke()` calls match with zero untracked orphans, and that every `#[tauri::command]` in the crate is actually registered |
 | `bun run vendor:check` | Verifies no vendored crate has been edited here, and compares the complete transformed snapshot against upstream when that repository is present — including deleted files and resolved `Cargo.toml` changes. `bun run vendor -- --crate=NAME` stages an isolated crate refresh while preserving the other recorded crates; every refresh replaces the live tree only after the full requested snapshot is ready. |
 | `bun run check:vendor-edits` | The gate CI and `ci:local` run: `vendor:check` with `--allow-drift`, so a vendored file edited here fails while upstream drift is printed but does not. Bare `vendor:check` fails on drift alone by design — it is the check to run right after `bun run vendor`, not a gate |
 | `bun run check:vendor-schema` | Pins vendored `CURRENT_SCHEMA_VERSION` against the installed `devmap` CLI (when present) so an incompatible store is reported explicitly |
 | `bun run check:schema-parity` | Asks every reader of DevCouncil's schemas which ones it reads, and compares each answer with what DevCouncil's checkout writes: the full `protocols/schema-versions/v1.json` format vector (including `csr_graph_version` and `resolution_reuse_epoch`), devmap store, dc-store, workbench, extraction, and stack lease. The readers are the vendored crates, `devmap` and `dcstore` on PATH, the `waylode-mcp` on PATH, the one bundled in `/Applications/Waylode.app` (`--app` for another), and the DevCouncil commits Manvi and Jarvis pin. Pins are judged by the constants at the pinned commit. The check also compares Waylode's copy of Manvi's serve contract with Manvi's, and Manvi's mirror of DevCouncil's `devmap.mcp.schema.json`, at Manvi's checked-out commit, with the file at the DevCouncil commit Manvi pins (both read from Git). That mirror row is red whenever it cannot compare, a missing Manvi checkout included; it reads `absent` only under `--source-only` with no checkout found or named by `WAYLODE_MANVI_ROOT`. Each row ends `match`, `stale`, `unverifiable` or `absent`. Only `match` and `absent` pass, and a run where nothing was checked fails. `--source-only` skips installed-binary probes and runs in both `ci:local` and hosted CI (`ci.yml`) against pinned `DEVMAP_REV` |
-| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 250 contracts (693 structs, 4796 fields) |
+| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 251 contracts (695 structs, 4811 fields) |
 | `bun run check:release` | Asserts all version manifests are in sync: `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, companion crate manifests/locks under `crates/` and internal crate locks under `src-tauri/crates/`, plus every plugin manifest *discovered* under `plugins/<name>/` — the per-client manifests are found rather than listed, so a package added for a new agent client is covered the moment it exists |
 | `bun run release:bump -- <version>` | Bumps every app, crate, lockfile, and plugin manifest to `<version>` (`X.Y.Z` or `X.Y.Z-beta.N`), toggles `bundle.windows.wix.version` and `bundle.targets` for beta vs stable, optionally promotes `CHANGELOG.md` (`--promote-changelog`), supports `--dry-run`, and verifies the tree with `check-release-version.mjs` |
 | `bun run mcp:install` | Installs `waylode-mcp` and `waylode-hook` onto PATH via `cargo install`, so both binaries agent clients spawn are tracked and refreshable rather than hand-placed copies. The hook is not optional: `plugins/waylode/hooks/hooks.json` spawns it by bare name, and a host that cannot start a hook records a non-blocking error and proceeds, so an absent one disables the collision guard and command gate silently |
@@ -302,7 +302,7 @@ several were added after the drift had already happened.
 | `invoke-args-contract` | A renamed command argument. `check:ipc` proves the command exists; nothing proved the call sites send what it declares, and a wrong name fails at runtime with a deserialization error in whichever path calls it. 94 call sites. |
 | `view-menu-contract` | A registered view missing from the native menu, in either direction. This happened three times — `tab-manvi`, then Storage and Reflog — because view ids are derived from the registry in TypeScript and hand-written as constants in Rust. |
 | `agents-surface-contract` | The Agents surface becoming unreachable. Agents is a workspace surface like Fleet and Tasks, not a registered repository view, so `view-menu-contract` does not force its native action id, menu parse arm, tab-bar entry, palette command or handler into existence; this test does. |
-| `menu-state-contract` | A native-menu payload the Rust validator refuses. `cmd_set_menu_state` validates before it applies and a refusal applies nothing, so one malformed payload does not degrade the menu bar, the tray and the status popover — it freezes all three on the last state Rust accepted, while the frontend logs `desktop:menu-state` and retries. Nothing on the TypeScript side enforced the rules, so the suite could not tell a payload that renders from one that can never be sent. This reads every ceiling, enum, action id and refusal message out of `state.rs` and `actions.rs` and holds `menuContract.ts` to them; `menuContract.test.ts` then uses that mirror to prove `buildMenuState` is total. |
+| `menu-state-contract` | A native-menu payload the Rust validator refuses. `cmd_set_menu_state` validates before it applies and a refusal applies nothing, so one malformed payload does not degrade the menu bar, the tray and the status popover — it freezes all three on the last state Rust accepted, while the frontend logs `desktop:menu-state` and retries. (An unknown action id is the exception: Rust names it and `menuSync.ts` resends without that entry.) Nothing on the TypeScript side enforced the rules, so the suite could not tell a payload that renders from one that can never be sent. This reads every ceiling, enum, action id and refusal message out of `state.rs` and `actions.rs` and holds `menuContract.ts` to them; `menuContract.test.ts` then uses that mirror to prove `buildMenuState` is total. |
 | `pulse-expiry-contract` | A steady host read as a stopped sensor. The app sends an unchanged host-load pulse again after `PULSE_RESEND_AFTER`, on the next tick, and the page takes `PULSE_EXPIRY_MS` of silence for no reading. The limit plus one sleep of `CALM_ACTIVE_CADENCE_MS`, the slowest a window on screen is sampled at, must stay below the expiry: a pulse held back just under the limit is followed by one such sleep when active work ends on that tick. |
 | `policy-gate-calls-contract` | An action of Waylode's own that Manvi refuses because it was asked about with plain words. The app's Stash was one: on the app's route the same command is allowed. Every shipped call with plain words, in the app and in the `waylode-worktree` command line tool, is listed by function or subcommand, with its kind and a reason; a call without a row, a row without its call and a different number of calls all fail. |
 | `mcp-host-command-posture-contract` | A command an MCP caller wrote being run without the isolation posture being read first. |
@@ -499,9 +499,13 @@ GitPulse/
 │   ├── lib/canvas/       GPU-accelerated commit-graph renderer
 │   ├── lib/views/        View registry + navigation (routerless, 5 views)
 │   └── lib/<domain>/     Pure logic: files, diff, filter, graph, coverage, health…
-├── crates/waylode-worktree/ Standalone zero-copy worktree CLI & waylode-rustc cache wrapper
+├── apps/mobile/          Expo SDK 58 companion app (iOS + Android; pairing is not available yet)
+├── go/                   Go 1.27 helper module (go/cmd/gusset-check)
+├── crates/               Top-level crates (waylode-worktree, waylode-term, waylode-cred-broker, waylode-gate-proxy, and 3 isolated GPUI prototypes)
+├── src-tauri/crates/     Internal headless crates (waylode-core-lib, waylode-explorer, waylode-protocol, waylode-vt)
+├── src-tauri/framework/  Patched Tauri, wry, tao, muda, notify and libappindicator-sys crates
 └── src-tauri/src/        Rust core
-    ├── commands/         #[tauri::command] handlers — the ONLY IPC entry points (330+ handlers)
+    ├── commands/         #[tauri::command] handlers — the ONLY IPC entry points (658 handlers)
     ├── engine/           git CLI wrapper: reader, writer, sparse worktrees, CoW clone, agent bus, sandboxing
     ├── graph/            Lane solver, mainline pinning, filter simplification, bezier geometry, ref decorations
     ├── analyzer/         Language detection, LOC, coverage, dependency health
@@ -518,15 +522,17 @@ GitPulse/
 
 ### Headless binaries
 
-The desktop app is not the only way into the control plane. Four helper binaries build
-from `src-tauri` and two standalone CLI binaries build from `crates/waylode-worktree`:
+The desktop app is not the only way into the control plane. Six headless binaries build
+from `src-tauri` (`wl`, `wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-rustc`),
+and `crates/waylode-worktree` builds `waylode-worktree` and `waylode-rustc`:
 
 | Binary | Shape | What it is for |
 | --- | --- | --- |
+| `wl` | Headless CLI (`--no-default-features`) | `status`, `doctor`, `open`, `worktree`, `daemon`, `best-of-n`, `conflict`, `proposals`, `workspace`, `pr`, `provenance`, `landed`, `a2a`, `policy` (`install`, `status`, `check`, `console`) and `update` (`check`, `apply`), without Tauri/GTK/WebKit. |
 | `waylode-hook` | Host hook JSON on stdin/stdout | Runs the shared hook dispatcher for agent integrations; failures yield no decision plus diagnostics, leaving the host permission flow in control. |
-| `waylode-mcp` | JSON-RPC over stdio (MCP 2026-07-28) | Exposes the control plane to coding agents: read-only (`readOnlyHint: true`) insights, collisions, 3-layer agent radar, agent inbox, change context, ledger, task view, in-process DevMap code graph, and provenance, plus repository-trust-gated task-board tools (`waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_delete_task`, `waylode_merge_tasks`) and `waylode_worktree_*` lifecycle/coordination tools. Dual-era: modern per-request `_meta` plus legacy `initialize`. Packaged for Codex, Claude Code, and Agent Plugins 1.0 under `plugins/waylode/`. |
+| `waylode-mcp` | JSON-RPC over stdio (MCP 2026-07-28) | Exposes the control plane to coding agents: 113 tools (100 `waylode_*` + 13 `devmap_*`, or 100 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts, and 17 `waylode://` resources (15 facets, a manifest and a health document) — read-only (`readOnlyHint: true`) insights, collisions, 3-layer agent radar, agent inbox, change context, ledger, task view, in-process DevMap code graph, and provenance, plus repository-trust-gated task-board tools (`waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_delete_task`, `waylode_merge_tasks`) and `waylode_worktree_*` lifecycle/coordination tools. Dual-era: modern per-request `_meta` plus legacy `initialize`. Packaged for Codex, Claude Code, Cursor, and Antigravity under `plugins/waylode/`. |
 | `wayloded` | NDJSON on stdout, interval loop | *Writes* what nothing else was writing. Attribution catch-up — transcripts and reflog into the ledger — used to run only when the desktop app opened a repository, so hours of agent work with Waylode closed left a hole in the record that nothing on screen reported. |
-| `waylode-ptyd` | Length-prefixed frames over a Unix socket | Not a control-plane entry: the optional terminal host. With "Keep terminals running when Waylode quits" on (off by default), it owns the PTYs so sessions survive a quit or crash. See [docs/TERMINAL_HOST.md](docs/TERMINAL_HOST.md). |
+| `waylode-ptyd` | Length-prefixed frames over a Unix socket (protocol 6) | Not a control-plane entry: the Unix terminal host, started unconditionally on Unix so PTY sessions survive a quit or crash (`keep_terminals_running` defaults to `true` for managed runs). See [docs/TERMINAL_HOST.md](docs/TERMINAL_HOST.md). |
 | `waylode-worktree` | CLI (`--json` or human text) | Standalone zero-copy worktree & `--cone` sparse-checkout orchestrator, DevMap `StackedStore` (`delta.sqlite`) overlay sync, `<git-common-dir>/gitpulse/lanes/` multi-agent coordination bus, `land-batch` merge train, listing and sweeping of ODB conflict proposals (`proposals`), and 6-point merge/prune driver. See [docs/ZERO_COPY_AGENTIC_WORKTREES.md](docs/ZERO_COPY_AGENTIC_WORKTREES.md). |
 | `waylode-rustc` | `RUSTC_WRAPPER` compiler wrapper | Content-addressed two-stage (Blake3 direct + `.d` dep-info / `# env-dep:`) Rust build cache sharing `.rlib` / `.rmeta` / `proc-macro` outputs across sibling worktrees via APFS `clonefile` / Linux `FICLONE`. |
 
@@ -547,9 +553,13 @@ whatever an interrupted one did not finish and writes it exactly once.
 
 ### Vendored crates
 
-Waylode links selected crates it does not own — `dc-evidence`, `dc-glob`, `dc-store`, `dc-redact`,
-`dc-proc`, and `dc-regress`/`dc-regress-store` from DevCouncil, five `devmap-*` crates from
-DevCouncil, and four `markdev-*` crates from MarkDev (parse/highlight with default features off).
+Waylode links 20 vendored crates it does not own — 10 `dc-*` crates (`dc-evidence`,
+`dc-glob`, `dc-grep`, `dc-lappi`, `dc-parse-repair`, `dc-proc`, `dc-redact`,
+`dc-regress`, `dc-regress-store`, `dc-store`), 5 `devmap-*` crates
+(`devmap-analyze`, `devmap-extract`, `devmap-query`, `devmap-resolve`,
+`devmap-store`), and `mcp-negotiation` from DevCouncil, plus 4 `markdev-*` crates
+(`markdev-highlight`, `markdev-html`, `markdev-md`, `markdev-vault`) from MarkDev
+(parse/highlight with default features off).
 Manvi is the wrap around those DevCouncil components at runtime (`manvi serve`);
 its analysis crates are not a vendor origin. They used to
 be reached by relative path (`../../../../../Manvi/crates/…`), which meant a

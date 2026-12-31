@@ -288,6 +288,46 @@ fn a_message_goes_over_is_answered_and_its_read_receipt_comes_back() {
 }
 
 #[test]
+fn a_packet_is_ascii_and_its_text_arrives_as_written() {
+    let (desk, laptop) = acquainted();
+    let body = "caf\u{e9} \u{2014} \u{201c}\u{65e5}\u{672c}\u{201d} \u{1f40b} \\u00e9\n\"q\"";
+    desk.send("bob@laptop", "note", body, None);
+    let packet = desk.packet("laptop");
+    assert!(packet.is_ascii(), "{}", String::from_utf8_lossy(&packet));
+    let read = laptop.import(&packet);
+    assert!(read.complete(), "{read:?}");
+    let local = read.messages[0].local_id.as_deref().expect("a local id");
+    assert_eq!(laptop.row(local).expect("a row").body, body);
+}
+
+#[test]
+fn a_packet_is_measured_as_it_is_written() {
+    let (desk, _laptop) = acquainted();
+    desk.send("bob@laptop", "note", "x", None);
+    // 10 messages that are 2.4 MB in UTF-8 and three times that as escapes.
+    let mut outbox = desk.state(OUTBOX_FILE);
+    let mut entry = outbox["entries"][0].clone();
+    entry["message"]["branch"] = json!("\u{e9}".repeat(120_000));
+    let entries: Vec<Value> = (0..10)
+        .map(|n| {
+            let mut entry = entry.clone();
+            entry["message"]["msg_id"] = json!(format!("long-{n}"));
+            entry
+        })
+        .collect();
+    outbox["entries"] = json!(entries);
+    desk.put(OUTBOX_FILE, &outbox);
+
+    let export = export_packet(desk.repo(), "laptop")
+        .unwrap_or_else(|e| panic!("the packet: {}", refusal_code(e.message())));
+    assert!(export.bytes.len() <= MAX_PACKET_BYTES);
+    assert_eq!(export.report.bytes, export.bytes.len());
+    assert!(export.report.messages > 0);
+    assert!(export.report.messages_left > 0, "{:?}", export.report);
+    assert_eq!(export.report.messages + export.report.messages_left, 10);
+}
+
+#[test]
 fn a_whole_packet_is_refused_for_what_it_is_and_changes_nothing() {
     let (desk, laptop) = acquainted();
     let sent = desk.send("bob@laptop", "note", "hello", None);
@@ -1244,8 +1284,66 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
             r"at\nfixtures/Users/alice/app",
             r"at\nfixtures/Users/alice/app",
         ),
+        (r"look\n/Users/alice/x", r"look\n~/x"),
+        (r"look\\n/Users/alice/x", r"look\\n/Users/alice/x"),
     ] {
-        assert_eq!(replace_path(text, home, "~"), clean, "{text}");
+        for any_case in [false, true] {
+            assert_eq!(replace_path(text, home, "~", any_case), clean, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_path_in_another_letter_case_is_rewritten_where_case_is_ignored() {
+    for (path, text, clean) in [
+        ("/Users/alice", "in /users/ALICE/app", "in ~/app"),
+        // `\u{130}` is one of the letters whose lower case has another length.
+        (
+            "/Users/alice",
+            "\u{130}caf\u{e9} /users/alice/\u{130}/b",
+            "\u{130}caf\u{e9} ~/\u{130}/b",
+        ),
+        ("/Users/jos\u{e9}", "/users/JOS\u{e9}/a", "~/a"),
+        ("/Users/alice", "/users/alice2/app", "/users/alice2/app"),
+        ("/Users/alice", "/users/alice\u{e9}", "/users/alice\u{e9}"),
+        ("/Users/alice", "tests/users/alice/a", "tests/users/alice/a"),
+        ("/Users/alice", "file:///users/alice/a", "file://~/a"),
+        (
+            "/Users/alice",
+            "GET https://api.example.test/users/alice/keys",
+            "GET https://api.example.test/users/alice/keys",
+        ),
+        // The line break of JSON text ends a web address.
+        (
+            "/Users/alice",
+            r"see https://a.example/x\n/users/alice/app",
+            r"see https://a.example/x\n~/app",
+        ),
+        (r"C:\Users\alice", r"c:\users\Alice\app", r"~\app"),
+        (r"C:\Users\alice", r"c:\users\alicia", r"c:\users\alicia"),
+    ] {
+        assert_eq!(replace_path(text, path, "~", true), clean, "{text}");
+        assert_eq!(replace_path(text, path, "~", false), text, "{text}");
+    }
+}
+
+#[test]
+fn a_windows_path_in_the_json_body_of_an_ask_is_rewritten() {
+    let (desk, _laptop) = acquainted();
+    let mut peer = desk.state(super::super::PEERS_FILE)["peers"][0].clone();
+    peer["worktree_path"] = json!(r"C:\Users\alice\app");
+    let peer: PeerRecord = serde_json::from_value(peer).expect("a peer");
+    let cleaner = Cleaner::new(desk.dir.path(), &[peer]);
+    let ask = |text: &str| json!({ "title": "which?", "text": text }).to_string();
+    for (text, clean) in [
+        (r"see C:\Users\alice\app\src\a.rs", r"see .\src\a.rs"),
+        ("look:\nC:\\Users\\alice\\app", "look:\n."),
+        ("look\nC:\\Users\\alice\\app\\b", "look\n.\\b"),
+        ("C:/Users/alice/app/c", "./c"),
+        (r"C:\Users\alice\app2\d", r"C:\Users\alice\app2\d"),
+    ] {
+        assert_eq!(cleaner.body(&ask(text)), ask(clean), "{text}");
+        assert_eq!(cleaner.body(text), clean, "{text}");
     }
 }
 
@@ -1266,7 +1364,7 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
         paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
         let masked = |text: &str| {
             paths.iter().fold(text.to_string(), |text, known| {
-                replace_path(&text, known, ".")
+                replace_path(&text, known, ".", false)
             })
         };
         for path in written.iter().copied().chain([known]) {
@@ -1310,7 +1408,7 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
         ),
         ("file:///d/work/app", "file://."),
     ] {
-        assert_eq!(replace_path(text, of_git_bash, "."), clean, "{text}");
+        assert_eq!(replace_path(text, of_git_bash, ".", false), clean, "{text}");
     }
     assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
 }

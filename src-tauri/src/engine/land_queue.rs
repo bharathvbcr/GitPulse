@@ -33,9 +33,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
+use crate::engine::conflict_service::AutoResolvedFile;
 use crate::engine::git_cli::{
-    git_captured, git_spawn_quarantined_streaming, git_supports, resolve_git_common_dir,
-    without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
+    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
+    resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
 };
 use crate::engine::git_writer::{
     apply_provenance_trailers, apply_provenance_trailers_with_enabled, is_full_oid,
@@ -43,8 +44,8 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
-    read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
-    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache,
+    ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict, LandAnswer, LandDecisionInput,
+    ProposedFileInput, ScopedTreeVerificationCache,
 };
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
@@ -1099,6 +1100,9 @@ pub struct LandOutcome {
     pub would_refuse: Option<String>,
     /// Set when the secret scan did not read everything this landing added.
     pub scan_note: Option<String>,
+    /// The conflicted files of this branch that were settled by rule. The checks have
+    /// passed with them, and nobody has read them.
+    pub auto_resolved: Vec<AutoResolvedFile>,
     pub telemetry: LandTelemetry,
 }
 
@@ -3090,12 +3094,9 @@ impl LandQueueRegistry {
         }
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut check_failed = false;
         let mut gate = |args: &GateArgv<'_>| self.ask_policy_gate(route, repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
-            let outcome = self
-                .verify_candidate(scratch, candidate, policy, Some(&manifest))
-                .inspect_err(|_| check_failed = true)?;
+            let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
             Ok(())
         };
@@ -3135,6 +3136,8 @@ impl LandQueueRegistry {
                 })
             }
             Err(failure) => {
+                // Also a check that passed on something else than the candidate.
+                let check_failed = matches!(failure, IntegrateFailure::CandidateFailed { .. });
                 let err = map_integrate_failure(failure);
                 if let Some(tree_oid) = candidate_tree_oid.filter(|_| check_failed) {
                     failed_trees
@@ -6958,6 +6961,15 @@ impl LandQueueRegistry {
                     tree
                 }
             };
+            let settled: Vec<AutoResolvedFile> = step_auto_verdicts
+                .iter()
+                .filter_map(|verdict| {
+                    Some(AutoResolvedFile {
+                        path: verdict.key.path.clone(),
+                        tier: verdict.tier?,
+                    })
+                })
+                .collect();
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
@@ -7010,6 +7022,7 @@ impl LandQueueRegistry {
                 let enabled = *trailers_enabled
                     .get_or_insert_with(|| quarantine.provenance_trailers_enabled());
                 let message = apply_provenance_trailers_with_enabled(
+                    repo,
                     enabled,
                     &raw_message,
                     effective_session.as_ref().map(|session| &session.context),
@@ -7019,6 +7032,11 @@ impl LandQueueRegistry {
                 } else {
                     Some(req.source_oid.as_str())
                 };
+                let message =
+                    crate::engine::conflict_service::name_settled(repo, &message, &settled)
+                        .map_err(|e| LandError::Failed {
+                            message: e.into_message(),
+                        })?;
                 quarantine.commit_tree(&merged_tree, &cur, second, &message)?
             };
 
@@ -7040,6 +7058,7 @@ impl LandQueueRegistry {
                 orig_idx,
                 StepResult::Merged {
                     landed_oid: cur.clone(),
+                    settled,
                 },
             ));
         }
@@ -7587,6 +7606,8 @@ fn left_behind_step(repo: &Path, target: &str, tip: &str) -> Result<Option<StepR
 enum StepResult {
     Merged {
         landed_oid: String,
+        /// See [`LandOutcome::auto_resolved`].
+        settled: Vec<AutoResolvedFile>,
     },
     AlreadyLanded {
         landed_oid: String,
@@ -7611,7 +7632,10 @@ impl StepResult {
         telemetry: LandTelemetry,
     ) -> Result<LandOutcome, LandError> {
         match self {
-            Self::Merged { landed_oid } => Ok(LandOutcome {
+            Self::Merged {
+                landed_oid,
+                settled,
+            } => Ok(LandOutcome {
                 branch: req.branch.clone(),
                 target_branch: req.target_branch.clone(),
                 source_oid: req.source_oid.clone(),
@@ -7624,6 +7648,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
+                auto_resolved: settled.clone(),
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -7642,6 +7667,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
+                auto_resolved: Vec::new(),
                 telemetry,
             }),
             Self::Conflict {
@@ -8930,39 +8956,21 @@ fn attempt_tiered_conflict_resolution(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache
                 .get_current(&conflict.key)
-                .filter(|v| v.is_resolved_by_rule())
+                .filter(|v| v.is_resolved_by_rule() && v.tier.is_some())
                 .cloned()
         };
 
         let verdict = if let Some(hit) = cached {
             hit
         } else {
-            let base_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.base_oid,
-            )
-            .ok()
-            .flatten();
-            let ours_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.ours_oid,
-            )
-            .ok()
-            .flatten();
-            let theirs_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.theirs_oid,
-            )
-            .ok()
-            .flatten();
+            let [base_bytes, ours_bytes, theirs_bytes] =
+                crate::engine::conflict_service::read_conflict_sides(
+                    repo,
+                    &quarantine.quarantine,
+                    conflict,
+                );
 
-            let outcome = resolve_conflict_file_within(
+            let mut outcome = resolve_conflict_file_within(
                 repo,
                 &conflict.key,
                 base_bytes.as_deref(),
@@ -8970,6 +8978,7 @@ fn attempt_tiered_conflict_resolution(
                 theirs_bytes.as_deref(),
                 &mut fallback_budget,
             );
+            outcome.verdict.tier = outcome.tier;
             if outcome.verdict.is_resolved_by_rule() {
                 let mut cache = conflict_cache
                     .lock()
@@ -9132,7 +9141,7 @@ fn create_conflict_proposal_best_effort(
         let base_bytes = read_stage_blob_for_proposal(repo, &conflict.key.base_oid);
         let ours_bytes = read_stage_blob_for_proposal(repo, &conflict.key.ours_oid);
         let theirs_bytes = read_stage_blob_for_proposal(repo, &conflict.key.theirs_oid);
-        let outcome = resolve_conflict_file_within(
+        let mut outcome = resolve_conflict_file_within(
             repo,
             &conflict.key,
             base_bytes.as_deref(),
@@ -9140,6 +9149,7 @@ fn create_conflict_proposal_best_effort(
             theirs_bytes.as_deref(),
             &mut fallback_budget,
         );
+        outcome.verdict.tier = outcome.tier;
         if outcome.verdict.is_resolved_by_rule() {
             if let (Some(mode), Some(bytes)) = (
                 outcome
@@ -10428,116 +10438,109 @@ impl QuarantineSession {
         Err(LandError::Failed { message: msg })
     }
 
-    /// Scans loose objects in the quarantine, packs them into one fsynced pack
-    /// via `git pack-objects`, and atomically moves `.pack` then `.idx`/`.rev`
-    /// into `<common>/objects/pack/`.
+    /// Moves this session's objects into the repository.
     fn pack_and_migrate(&mut self) -> Result<(), LandError> {
         // Close stream stdin first so pack-objects sees all flushed loose objects.
         self.stream.take();
-
-        let loose_oids = collect_quarantine_loose_oids(self.quarantine.path()).map_err(|e| {
-            LandError::Failed {
-                message: format!("failed scanning quarantine objects: {e}"),
-            }
-        })?;
-        if loose_oids.is_empty() {
-            return Ok(());
-        }
-
-        let pack_stage = self.quarantine.path().join("pack");
-        std::fs::create_dir_all(&pack_stage).map_err(|e| LandError::Failed {
-            message: format!("failed creating quarantine pack dir: {e}"),
-        })?;
-        let pack_prefix = pack_stage.join("pack");
-        let pack_prefix_str = pack_prefix.to_str().ok_or_else(|| LandError::Failed {
-            message: "quarantine pack path is not UTF-8".into(),
-        })?;
-
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(LandError::Failed {
-                message: "pack-objects deadline exceeded".into(),
-            });
-        }
-
-        let mut child = git_spawn_quarantined_streaming(
+        migrate_quarantine(
             &self.repo,
-            &["pack-objects", "-q", pack_prefix_str],
-            self.quarantine.path(),
-            &self.alternates,
-            remaining.min(DEFAULT_TIMEOUT),
+            &self.quarantine,
+            &self.common_objects,
+            self.deadline,
         )
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?;
-
-        {
-            let mut stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
-                message: "pack-objects missing stdin".into(),
-            })?;
-            for oid in &loose_oids {
-                writeln!(stdin, "{oid}").map_err(|e| LandError::Failed {
-                    message: format!("pack-objects stdin write failed: {e}"),
-                })?;
-            }
-            stdin.flush().map_err(|e| LandError::Failed {
-                message: format!("pack-objects stdin flush failed: {e}"),
-            })?;
-        }
-        let stderr = child.take_stderr();
-        let status = child.wait_and_reap().map_err(|e| LandError::Failed {
-            message: format!("pack-objects wait failed: {e}"),
-        })?;
-        if !status.success() {
-            let mut buf = Vec::new();
-            if let Some(err_stream) = stderr {
-                let _ = err_stream
-                    .take(MAX_STREAM_STDERR_BYTES as u64)
-                    .read_to_end(&mut buf);
-            }
-            return Err(LandError::Failed {
-                message: format!(
-                    "git pack-objects failed (exit {:?}): {}",
-                    status.code(),
-                    String::from_utf8_lossy(&buf).trim()
-                ),
-            });
-        }
-
-        let dest_pack_dir = self.common_objects.join("pack");
-        std::fs::create_dir_all(&dest_pack_dir).map_err(|e| LandError::Failed {
-            message: format!("failed ensuring {}: {e}", dest_pack_dir.display()),
-        })?;
-
-        let mut files: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(&pack_stage).map_err(|e| LandError::Failed {
-            message: format!("failed reading {}: {e}", pack_stage.display()),
-        })? {
-            let entry = entry.map_err(|e| LandError::Failed {
-                message: format!("pack entry error: {e}"),
-            })?;
-            let path = entry.path();
-            if path.is_file() {
-                files.push(path);
-            }
-        }
-        // Move .pack first so .idx is never visible before its .pack.
-        files.sort_by_key(|p| {
-            let is_pack = p.extension().and_then(|e| e.to_str()) == Some("pack");
-            (!is_pack, p.clone())
-        });
-        for src in files {
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            let dst = dest_pack_dir.join(name);
-            install_pack_file(&src, &dst).map_err(|e| LandError::Failed {
-                message: format!("failed installing pack file {}: {e}", dst.display()),
-            })?;
-        }
-
-        Ok(())
     }
+}
+
+/// Scans loose objects in `quarantine`, packs them into one fsynced pack via
+/// `git pack-objects`, and atomically moves `.pack` then `.idx`/`.rev` into
+/// `<common>/objects/pack/`.
+pub(crate) fn migrate_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    common_objects: &Path,
+    deadline: Instant,
+) -> Result<(), LandError> {
+    let loose_oids =
+        collect_quarantine_loose_oids(quarantine.path()).map_err(|e| LandError::Failed {
+            message: format!("failed scanning quarantine objects: {e}"),
+        })?;
+    if loose_oids.is_empty() {
+        return Ok(());
+    }
+
+    let pack_stage = quarantine.path().join("pack");
+    std::fs::create_dir_all(&pack_stage).map_err(|e| LandError::Failed {
+        message: format!("failed creating quarantine pack dir: {e}"),
+    })?;
+    let pack_prefix = pack_stage.join("pack");
+    let pack_prefix_str = pack_prefix.to_str().ok_or_else(|| LandError::Failed {
+        message: "quarantine pack path is not UTF-8".into(),
+    })?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LandError::Failed {
+            message: "pack-objects deadline exceeded".into(),
+        });
+    }
+
+    let mut listed = loose_oids.join("\n");
+    listed.push('\n');
+    let packed = git_captured_quarantined(
+        repo,
+        &["pack-objects", "-q", pack_prefix_str],
+        quarantine.path(),
+        quarantine.alternates(),
+        None,
+        Some(listed.as_bytes()),
+        remaining.min(DEFAULT_TIMEOUT),
+    )
+    .map_err(|e| LandError::Failed {
+        message: e.into_message(),
+    })?;
+    if !packed.success {
+        return Err(LandError::Failed {
+            message: format!(
+                "git pack-objects failed (exit {}): {}",
+                packed.status_code,
+                String::from_utf8_lossy(&packed.stderr).trim()
+            ),
+        });
+    }
+
+    let dest_pack_dir = common_objects.join("pack");
+    std::fs::create_dir_all(&dest_pack_dir).map_err(|e| LandError::Failed {
+        message: format!("failed ensuring {}: {e}", dest_pack_dir.display()),
+    })?;
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&pack_stage).map_err(|e| LandError::Failed {
+        message: format!("failed reading {}: {e}", pack_stage.display()),
+    })? {
+        let entry = entry.map_err(|e| LandError::Failed {
+            message: format!("pack entry error: {e}"),
+        })?;
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    // Move .pack first so .idx is never visible before its .pack.
+    files.sort_by_key(|p| {
+        let is_pack = p.extension().and_then(|e| e.to_str()) == Some("pack");
+        (!is_pack, p.clone())
+    });
+    for src in files {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = dest_pack_dir.join(name);
+        install_pack_file(&src, &dst).map_err(|e| LandError::Failed {
+            message: format!("failed installing pack file {}: {e}", dst.display()),
+        })?;
+    }
+
+    Ok(())
 }
 
 fn read_quarantine_stream_record(
@@ -13302,7 +13305,8 @@ mod tests {
         let ts_text = String::from_utf8(ts_file.bytes.clone()).unwrap();
         assert_eq!(
             ts_text,
-            "import { alphaFn } from './alpha';\nimport { baseFn } from './base';\nimport { oursFn } from './ours';\n\nexport const ok = true;\n"
+            "import { baseFn } from './base';\nimport { oursFn } from './ours';\nimport { alphaFn } from './alpha';\n\nexport const ok = true;\n",
+            "each side's imports stay in the order it wrote them"
         );
 
         let lock_file = pkg
@@ -16431,7 +16435,8 @@ qa = "require_full_suite"
     /// just failed. Once lane 0 has landed, landing lane 1 would publish it.
     #[test]
     fn a_lane_that_skips_checks_cannot_land_a_tree_that_failed() {
-        for scratch_pool_capacity in [1, 2] {
+        // Failed by the check, or refused after it for changing what it checked.
+        for (scratch_pool_capacity, edits) in [(1, false), (2, false), (1, true)] {
             let lanes = LaneSet::new(2);
             let mut reqs = lanes.requests("train");
             reqs[1].verify_in_scratch = false;
@@ -16440,19 +16445,28 @@ qa = "require_full_suite"
                     scratch_pool_capacity,
                     ..one_batch_of(2)
                 },
-                Arc::new(|scratch, _| {
-                    let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
-                    if has(0) && has(1) {
+                Arc::new(move |scratch, _| {
+                    let lane = |i: usize| scratch.join(format!("lane-{i}.txt"));
+                    if lane(0).exists() && lane(1).exists() {
+                        if edits {
+                            std::fs::write(lane(1), "made to pass").unwrap();
+                            return Ok(());
+                        }
                         return Err("the two lanes do not work together".into());
                     }
                     Ok(())
                 }),
             ));
+            let why = if edits {
+                "changed files that the repository tracks"
+            } else {
+                "the two lanes do not work together"
+            };
             let outcomes = submit_batch_within_limit(&registry, reqs);
             assert_eq!(lanes.landed("train"), [0], "{outcomes:?}");
             assert!(
                 matches!(&outcomes[1], Err(LandError::Failed { message })
-                    if message.contains("the two lanes do not work together")
+                    if message.contains(why)
                         && message.contains("already failed")),
                 "{:?}",
                 outcomes[1]
@@ -18203,7 +18217,7 @@ exit 0
 
         let mut req_a = app_request(repo, "agent-a", "integration", &oid_a);
         req_a.verify_in_scratch = false;
-        registry
+        let landed_a = registry
             .submit(req_a)
             .expect("agent-a lands cleanly without verification on non-protected branch");
         // Explicitly set verify_in_scratch = false on agent-b to verify
@@ -18221,6 +18235,30 @@ exit 0
         assert_eq!(
             git(repo, &["rev-parse", "refs/heads/integration"]),
             outcome.landed_oid
+        );
+
+        assert_eq!(landed_a.auto_resolved, []);
+        use crate::engine::conflict_resolver::ResolutionTier;
+        assert_eq!(
+            outcome.auto_resolved,
+            [
+                ("Cargo.lock", ResolutionTier::Tier1Lockfile),
+                ("package.json", ResolutionTier::Tier1ManifestJson),
+                ("src/main.rs", ResolutionTier::Tier1Imports),
+            ]
+            .map(|(path, tier)| AutoResolvedFile {
+                path: path.to_string(),
+                tier,
+            }),
+            "the lane names what nobody has read"
+        );
+        let format = "--format=%(trailers:key=Waylode-Settled-By-Rule,valueonly)";
+        assert_eq!(
+            git(repo, &["log", "-1", format, "integration"]).trim(),
+            "Cargo.lock (added lockfile packages)\n\
+             package.json (separate manifest keys)\n\
+             src/main.rs (added imports)",
+            "and so does its commit"
         );
 
         let merged_rs = git(repo, &["show", "refs/heads/integration:src/main.rs"]);

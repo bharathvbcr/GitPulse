@@ -25,5 +25,10 @@ describe("MaviRemoteSettings", () => {
     expect(text).not.toContain('aria-checked="true"');
     expect(text).toContain("If the connection drops, the thread ends.");
     expect(text).toContain("hiding is never complete");
+    // Not every mode asks, and a custom agent is not held to the mode.
+    expect(text).not.toContain("only in modes where you're asked");
+    expect(text).toContain("Codex only reads and asks nothing");
+    expect(text).toContain("in Edit files before each edit");
+    expect(text).toContain("A custom agent decides itself what it asks you, whatever the mode.");
   });
 });

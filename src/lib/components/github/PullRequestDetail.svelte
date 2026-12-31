@@ -461,9 +461,12 @@
   }
 
   function jumpToAnnotation(ann: CheckRunAnnotation) {
-    if (!ann.path) return;
-    annotationJumpTarget = { path: ann.path, line: ann.start_line || 1 };
-    // An annotation counts lines at the head, which only the whole pull request shows.
+    if (ann.path) jumpToLine(ann.path, ann.start_line || 1);
+  }
+
+  /** Opens the diff at a line of the head, which only the whole pull request shows. */
+  function jumpToLine(path: string, line: number) {
+    annotationJumpTarget = { path, line };
     if (activeRange.mode !== "all") void selectCommitRange({ mode: "all" });
     selectTab("files");
   }
@@ -2228,7 +2231,12 @@
           target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
           subject={`#${number}`}
         />
-        <ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />
+        <ManviReviewSection
+          {repoPath}
+          {number}
+          headOid={detail.head_oid}
+          onJump={patchHead === "other" ? undefined : jumpToLine}
+        />
       {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />

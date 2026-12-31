@@ -229,6 +229,12 @@ fn resolve_base_oid(repo: &Path, base_ref: &str, remote_name: Option<&str>) -> O
     None
 }
 
+/// The commit a pull request into `base_ref` is compared with, as the preflight
+/// reads it: the chosen GitHub remote's branch, else the local one.
+pub(crate) fn base_commit(repo: &Path, base_ref: &str) -> Option<String> {
+    resolve_base_oid(repo, base_ref, discover_remote_name(repo).as_deref())
+}
+
 /// The commit the local branch `branch` is at. A branch that is not here cannot
 /// be checked, so it is an error rather than a report about something else.
 fn local_branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {
@@ -784,13 +790,11 @@ pub(crate) fn report_branch_protection(
     }
 
     if let Some(bp) = branch_protection {
-        if let Some(required) = bp.required_approving_review_count {
-            if required > 0 && bp.approving_review_count < required {
-                blockers.push(format!(
-                    "Branch protection requires {required} approving review(s) ({} approved)",
-                    bp.approving_review_count
-                ));
-            }
+        if let Some(required) = bp.approvals_missing(review_decision) {
+            blockers.push(format!(
+                "Branch protection requires {required} approving review(s) ({} approved)",
+                bp.approving_review_count
+            ));
         }
         if bp.requires_code_owner_reviews == Some(true)
             && bp.code_owner_approval_satisfied != Some(true)
@@ -1303,6 +1307,26 @@ mod tests {
                 &mut warnings,
             );
             assert!(none.is_empty(), "{required:?}: {none:?}");
+        }
+
+        // Counted approvals decide; where the reviews could not be read, GitHub's
+        // own decision does. The merge gate goes by the same rule.
+        for (available, blocked) in [(false, false), (true, true)] {
+            let unapproved = PrBranchProtectionSummary {
+                available,
+                required_approving_review_count: Some(1),
+                ..PrBranchProtectionSummary::default()
+            };
+            let mut found = Vec::new();
+            report_branch_protection(
+                "CLEAN",
+                "APPROVED",
+                &[],
+                Some(&unapproved),
+                &mut found,
+                &mut Vec::new(),
+            );
+            assert_eq!(!found.is_empty(), blocked, "available: {available}");
         }
 
         // Fallback mode still blocks on BEHIND / CHANGES_REQUESTED and warns on unavailable GraphQL.

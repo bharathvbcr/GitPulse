@@ -10,6 +10,8 @@
   import { readAttemptReview, recordAttemptReview, reviewSummary, setReviewGate, type AttemptReview, type ReviewDecision } from "../workbench/attemptReview";
   import { attemptDirtyFiles, mergeAttemptWorktree, openAttemptDiff, reviewAttemptUncommitted, type AttemptDiffOpening } from "../workbench/attemptWorktree";
   import { plural } from "../format";
+  import type { AutoResolvedFile } from "../branches/types";
+  import SettledFiles from "./SettledFiles.svelte";
   import { diagnostics, formatDiagnosticFailure } from "../diagnostics/diagnostics";
   /** `onlanded` is told once the worktree is gone, so the page around this can stop offering it. */
   let { run, onlanded }: { run: TaskRun; onlanded?: () => void } = $props();
@@ -18,6 +20,7 @@
   let dirty = $state<number | null>(null);
   let opening = $state<AttemptDiffOpening | null>(null);
   let landed = $state("");
+  let settled = $state<AutoResolvedFile[]>([]);
   let disposed = false;
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -64,7 +67,9 @@
       // Told even when this view is gone: the worktree is removed either way.
       // A merge whose removal did not complete leaves it, and says nothing.
       if (result.worktreeRemoved) onlanded?.();
-      if (!disposed) landed = result.message;
+      if (disposed) return;
+      landed = result.message;
+      settled = result.settled ?? [];
     }, { verb: "land", object: "the run" });
   }
   const undecided = $derived(view?.ended === true && (view.review.status === "unreviewed" || view.review.status === "stale"));
@@ -79,6 +84,7 @@
   {#if landed}
     <!-- The worktree is gone: nothing else here can act on it. -->
     <p role="status" data-testid="attempt-landed">{landed}</p>
+    <SettledFiles files={settled} />
   {:else if !view}
     <button class="gp-btn" type="button" onclick={load} disabled={busy} title="Shows whether this run's commits were reviewed, and whether this repository requires that before a merge.">Merge review</button>
   {:else}

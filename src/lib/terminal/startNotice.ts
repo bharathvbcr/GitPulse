@@ -48,10 +48,14 @@ export function screenIsBlank(buffer: ScreenLines): boolean | null {
   return unread ? null : true;
 }
 
+/**
+ * `blank` speaks of the screen now, not of the session's past: a session taken
+ * over after a reload, or cleared, may have shown plenty before.
+ */
 export function startNoticeText(notice: StartNotice, label: string): string {
   return notice === "settings"
     ? `Reading your agent settings before starting ${label}…`
-    : `${label} is running but has shown nothing yet.`;
+    : `${label} is running, but its screen is empty.`;
 }
 
 export interface StartWatchOptions {

@@ -368,7 +368,7 @@ message. Invalid Unicode is also refused before any portion is sent. Failed or
 timed-out writes are not retried, since part of a command may already have arrived;
 restart the session before entering more input.
 
-On Unix (`#[cfg(unix)]`), PTY sessions live in `waylode-ptyd` (protocol 5), survive a quit or a crash,
+On Unix (`#[cfg(unix)]`), PTY sessions live in `waylode-ptyd` (protocol 6), survive a quit or a crash,
 and a quit with sessions running asks whether to leave them or stop them. **Settings →
 Agents → Keep managed agent runs running when Waylode quits** (`keep_terminals_running`,
 on by default) governs the detached `manvi serve --listen` process that hosts managed
@@ -386,8 +386,11 @@ already evicted. Exports are limited to 16 MiB.
 
 Listener attachment, input, resize, and close requests have five-second frontend
 deadlines. A spawn still unresolved after 15 seconds retains its capacity slot;
-a late process is closed before another can start. Restart waits for confirmed
-native cleanup and drains the old renderer before showing the replacement.
+a late process is closed before another can start, but a session taken over from
+Sessions is shown when it answers. Restart waits for confirmed
+native cleanup and drains the old renderer before showing the replacement. While a
+process is still held, Restart and **Try again** ask first, as closing the tab does,
+unless the shell is known to be idle; not knowing counts as busy.
 
 A live session reports what it is running: its foreground program, whether that
 program is a job under the shell, and its working directory. Paste and erase guards

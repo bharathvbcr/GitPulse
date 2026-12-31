@@ -154,6 +154,7 @@ pub async fn cmd_restack(
         let checks = crate::engine::post_land_restack::Checks {
             gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(&workbench, &repo_path, path),
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         };
         let output = crate::engine::stack_restack::apply(&repo_path, &repo, &plan, &checks)?;
         Ok(Guarded {
