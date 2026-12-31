@@ -375,6 +375,9 @@ struct AgentsHere {
     /// was sent or cleared: the agent may have put the interrupted prompt back on the person's line.
     /// These are the sessions whose turn it may have been; empty when nothing is held back.
     prompt_put_back: Vec<String>,
+    /// The last one that ended a turn without an entry here, as after a restart of the app in that
+    /// turn, and the number of that report. An agent it ran in that turn may have been killed.
+    ended_unknown: Option<(String, u64)>,
 }
 
 impl AgentsHere {
@@ -497,13 +500,16 @@ impl AgentsHere {
     /// Whether an agent other than `session` is in its turn there and is sure to report the end of
     /// it. An interrupted one never does, nor one killed in a shell that did not mark its command.
     /// Where `session` is not known, as after a restart of the app in its turn, the other may be one
-    /// that it ran and that was killed since.
+    /// that it ran and that was killed since. It can have run only one whose start was reported.
     fn works_beside(&self, session: &str, shell: bool, running: bool) -> bool {
         let is_known = self.list.iter().any(|agent| agent.session == session);
+        let ended = self.ended_unknown.as_ref().filter(|(s, _)| s == session);
+        let since = ended.map_or(0, |(_, number)| *number);
         is_known
             && self.list.iter().any(|other| {
                 other.session != session
                     && other.in_turn()
+                    && (other.heard >= since || other.in_background.is_none())
                     && other.interrupted.is_none()
                     && (!shell || (other.in_command && running))
             })
@@ -565,6 +571,9 @@ impl AgentsHere {
             }
             "turn_finished" | "agent_completed" | "idle_prompt" | "error" => {
                 let Some(agent) = self.find(session) else {
+                    if event != "idle_prompt" {
+                        self.ended_unknown = Some((session.to_owned(), number));
+                    }
                     return;
                 };
                 let (turn, line) = (agent.turn.take(), agent.line);
@@ -12503,13 +12512,35 @@ pub(crate) mod tests {
             notice.provider_session_id = Some(session.into());
             state.orchestration.note_hook_lifecycle(&notice);
         };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let telemetry = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+            telemetry.herdr_status.as_ref().map(|s| s.state)
+        };
         report("session_start", "killed");
         report("prompt_submitted", "killed");
         report("turn_finished", "own");
-        let inner = state.orchestration.lock();
-        let telemetry = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
-        let status = telemetry.herdr_status.as_ref().map(|s| s.state);
-        assert_eq!(status, Some(HerdrState::Done));
+        assert_eq!(status(), Some(HerdrState::Done));
+        // Nor is the end of its next turn, by which it is known.
+        report("prompt_submitted", "own");
+        assert_eq!(status(), Some(HerdrState::Working));
+        report("turn_finished", "own");
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        // The unknown one can also be an agent that the one at work left in the background. That
+        // says nothing about the one at work.
+        report("prompt_submitted", "own");
+        report("turn_finished", "aside");
+        for event in ["session_start", "prompt_submitted", "turn_finished"] {
+            report(event, "nested");
+        }
+        assert_eq!(status(), Some(HerdrState::Working));
+        for event in ["prompt_submitted", "turn_finished"] {
+            report(event, "aside");
+        }
+        assert_eq!(status(), Some(HerdrState::Working));
+        person_presses(&state, b"\x1b");
+        assert!(!state.orchestration.can_deliver_peer_wake("term-100-b"));
     }
 
     /// An agent that was replaced never reports the end of its turn. The one in its place does.
