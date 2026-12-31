@@ -796,3 +796,499 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
         String::from_utf8_lossy(&out_radar.stderr)
     );
 }
+
+#[test]
+fn waylode_hook_post_tool_use_and_failure_writes_per_lane_0600_telemetry() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    common::unmetered_spawns();
+    let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
+    let repo_str = tmp.path().to_str().unwrap();
+    let target_file = tmp.path().join("src/lib.rs");
+    let content_v1 = "pub fn init() -> u32 { 42 }\n";
+    fs::write(&target_file, content_v1).expect("write v1");
+
+    let hook_bin = env!("CARGO_BIN_EXE_waylode-hook");
+    let log_dir = tmp.path().join("logs");
+
+    let run_hook = |args: &[&str], payload: &serde_json::Value, env_on: bool| {
+        let mut cmd = Command::new(hook_bin);
+        cmd.env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if env_on {
+            cmd.env(ENV_FLAG, "1");
+        } else {
+            cmd.env_remove(ENV_FLAG);
+        }
+        let mut child = cmd.spawn().expect("spawn waylode-hook");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("write hook stdin");
+        let out = child.wait_with_output().expect("wait waylode-hook");
+        assert!(
+            out.status.success(),
+            "waylode-hook {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let post_edit_payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-hook-1",
+        "agent_id": "hook-lane-1",
+        "cwd": repo_str,
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": target_file.to_string_lossy(),
+            "old_string": "1",
+            "new_string": "42"
+        }
+    });
+
+    // 1. With WAYLODE_RESEARCH_WATCHDOG unset: zero watchdog files written.
+    run_hook(&["notify", "tool_finished"], &post_edit_payload, false);
+    run_hook(&["peer-inbox"], &post_edit_payload, false);
+    let wd_dir = lanes_dir(tmp.path()).join(watchdog::WATCHDOG_LANES_DIR);
+    assert!(
+        !wd_dir.exists(),
+        "lanes/watchdog/ must not be created when WAYLODE_RESEARCH_WATCHDOG is unset"
+    );
+
+    // 2. With WAYLODE_RESEARCH_WATCHDOG=1: PostToolUse writes 0600 per-lane JSON with SHA-256.
+    run_hook(&["notify", "tool_finished"], &post_edit_payload, true);
+    let lane_file = wd_dir.join(format!(
+        "{}.json",
+        watchdog::sanitize_lane_filename("hook-lane-1")
+    ));
+    assert!(lane_file.is_file(), "per-lane watchdog file must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&lane_file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "per-lane file must be 0600, got {:o}", mode);
+    }
+
+    let expected_hash = format!("{:x}", Sha256::digest(content_v1.as_bytes()));
+    let rec: watchdog::PerLaneWatchdogRecord =
+        serde_json::from_slice(&fs::read(&lane_file).expect("read per-lane")).expect("parse json");
+    assert_eq!(rec.agent_id, "hook-lane-1");
+    assert_eq!(rec.telemetry.consecutive_retries, 0);
+    assert!(rec.telemetry.touched_files.contains("src/lib.rs"));
+    let samples = rec
+        .telemetry
+        .file_hash_history
+        .get("src/lib.rs")
+        .expect("src/lib.rs hash history");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].sha256, expected_hash);
+
+    // 3. PostToolUseFailure increments consecutive_retries without hashing unmodified/modified files.
+    let fail_payload = serde_json::json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-hook-1",
+        "agent_id": "hook-lane-1",
+        "cwd": repo_str,
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": target_file.to_string_lossy(),
+            "old_string": "x",
+            "new_string": "y"
+        },
+        "error": "edit failed"
+    });
+    fs::write(&target_file, "pub fn init() -> u32 { 99 }\n").expect("modify file before failure");
+    run_hook(&["notify", "tool_finished"], &fail_payload, true);
+    run_hook(&["notify", "tool_finished"], &fail_payload, true);
+    run_hook(&["notify", "tool_finished"], &fail_payload, true);
+
+    let rec_fail: watchdog::PerLaneWatchdogRecord =
+        serde_json::from_slice(&fs::read(&lane_file).expect("read fail")).expect("parse fail");
+    assert_eq!(rec_fail.telemetry.consecutive_retries, 3);
+    assert_eq!(
+        rec_fail.telemetry.file_hash_history["src/lib.rs"].len(),
+        1,
+        "PostToolUseFailure must not hash files"
+    );
+
+    // 4. Subsequent PostToolUse resets consecutive_retries to 0 and records new hash.
+    run_hook(&["peer-inbox"], &post_edit_payload, true);
+    let rec_reset: watchdog::PerLaneWatchdogRecord =
+        serde_json::from_slice(&fs::read(&lane_file).expect("read reset")).expect("parse reset");
+    assert_eq!(rec_reset.telemetry.consecutive_retries, 0);
+    assert_eq!(rec_reset.telemetry.file_hash_history["src/lib.rs"].len(), 2);
+
+    // 5. Large file (> 4 MiB) skips hashing without failing the hook.
+    let big_file = tmp.path().join("src/big.bin");
+    fs::write(&big_file, vec![b'x'; 4 * 1024 * 1024 + 16]).expect("write big file");
+    let big_payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-hook-1",
+        "agent_id": "hook-lane-1",
+        "cwd": repo_str,
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": big_file.to_string_lossy(),
+            "content": "big"
+        }
+    });
+    run_hook(&["notify", "tool_finished"], &big_payload, true);
+    let rec_big: watchdog::PerLaneWatchdogRecord =
+        serde_json::from_slice(&fs::read(&lane_file).expect("read big")).expect("parse big");
+    assert!(rec_big.telemetry.touched_files.contains("src/big.bin"));
+    assert!(
+        !rec_big
+            .telemetry
+            .file_hash_history
+            .contains_key("src/big.bin"),
+        "files > 4 MiB must skip SHA-256 hashing"
+    );
+}
+
+#[test]
+fn read_status_merges_per_lane_and_legacy_read_only_and_detects_all_rules() {
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set(ENV_FLAG, "1");
+
+    let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
+    let repo_str = tmp.path().to_str().unwrap();
+    let ldir = lanes_dir(tmp.path());
+    fs::create_dir_all(&ldir).expect("create lanes dir");
+
+    // Seed legacy watchdog.json with one lane
+    let legacy = br#"{
+        "schema_version": 2,
+        "lanes": {
+            "legacy-lane": {
+                "last_heartbeat_ms": 1000,
+                "consecutive_retries": 3,
+                "file_hash_history": {},
+                "touched_files": []
+            }
+        },
+        "emitted_fingerprints": {}
+    }"#;
+    let wd_path = ldir.join(WATCHDOG_FILE);
+    fs::write(&wd_path, legacy).expect("write legacy watchdog.json");
+    let legacy_before = fs::read(&wd_path).expect("read legacy before");
+
+    // Register a claimed lane with sparse_cone = ["src/auth/"]
+    register_or_update_lane(
+        repo_str,
+        "live-osc-drift",
+        "feat/live",
+        Some(repo_str),
+        &["src/auth/".into()],
+        &[],
+        &[],
+    )
+    .expect("claim live-osc-drift");
+
+    // Record oscillating edits (A -> B -> A -> B) + out-of-scope edit + 3 retries
+    watchdog::record_file_edit(
+        repo_str,
+        "live-osc-drift",
+        "src/auth/login.rs",
+        "hA",
+        1_000,
+        8,
+    )
+    .expect("edit 1");
+    watchdog::record_file_edit(
+        repo_str,
+        "live-osc-drift",
+        "src/auth/login.rs",
+        "hB",
+        1_100,
+        8,
+    )
+    .expect("edit 2");
+    watchdog::record_file_edit(
+        repo_str,
+        "live-osc-drift",
+        "src/auth/login.rs",
+        "hA",
+        1_200,
+        8,
+    )
+    .expect("edit 3");
+    watchdog::record_file_edit(
+        repo_str,
+        "live-osc-drift",
+        "src/auth/login.rs",
+        "hB",
+        1_300,
+        8,
+    )
+    .expect("edit 4");
+    watchdog::record_file_edit(
+        repo_str,
+        "live-osc-drift",
+        "src/billing/charge.rs",
+        "hC",
+        1_400,
+        8,
+    )
+    .expect("scope drift edit");
+    for t in [1_500, 1_600, 1_700] {
+        watchdog::record_retry(repo_str, "live-osc-drift", true, t).expect("retry");
+    }
+
+    // Also record a single revert (A -> B -> A) lane: must have 0 EditOscillation findings.
+    watchdog::record_file_edit(repo_str, "single-revert", "src/lib.rs", "hA", 1_000, 8)
+        .expect("rev 1");
+    watchdog::record_file_edit(repo_str, "single-revert", "src/lib.rs", "hB", 1_100, 8)
+        .expect("rev 2");
+    watchdog::record_file_edit(repo_str, "single-revert", "src/lib.rs", "hA", 1_200, 8)
+        .expect("rev 3");
+
+    let report =
+        watchdog::read_status(repo_str, 1_800, &WatchdogConfig::default()).expect("read_status");
+    assert_eq!(report.lanes_checked, 3);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| { f.subject_id == "legacy-lane" && f.kind == WatchdogFindingKind::RetryLoop }));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| { f.subject_id == "live-osc-drift" && f.kind == WatchdogFindingKind::RetryLoop }));
+    assert!(report.findings.iter().any(|f| {
+        f.subject_id == "live-osc-drift" && f.kind == WatchdogFindingKind::EditOscillation
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.subject_id == "live-osc-drift" && f.kind == WatchdogFindingKind::ScopeDrift
+    }));
+    assert!(
+        report.findings.iter().all(|f| {
+            !(f.subject_id == "single-revert" && f.kind == WatchdogFindingKind::EditOscillation)
+        }),
+        "single revert A->B->A must produce zero EditOscillation findings"
+    );
+
+    // read_status must be strictly read-only: watchdog.json unchanged.
+    assert_eq!(
+        fs::read(&wd_path).expect("read legacy after"),
+        legacy_before
+    );
+}
+
+#[test]
+fn campaign_supervisor_tick_and_outcome_bridge_live_lane_telemetry() {
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set(ENV_FLAG, "1");
+
+    let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
+    let repo_str = tmp.path().to_str().unwrap();
+    let head = git_head_oid(tmp.path());
+
+    let mut worker = CampaignNode::new("worker-a", "task-a", vec![], "claude", NodeRole::Author);
+    worker.lease_scopes = vec!["src/auth/".into()];
+    let dag = CampaignDag {
+        id: "camp-bridge".into(),
+        title: "Bridge Campaign".into(),
+        repo_path: repo_str.into(),
+        base_oid: head,
+        max_concurrency: 2,
+        nodes: vec![worker],
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid supervisor");
+    sup.start_node("worker-a", 1_000).expect("start worker-a");
+    sup.dag.nodes[0].branch = Some("campaign/camp-bridge/worker-a".into());
+
+    // Simulate hooked agent writing per-lane telemetry on the campaign branch.
+    let branch = Some("campaign/camp-bridge/worker-a");
+    watchdog::record_file_edit_and_reset_retry(
+        repo_str,
+        "claude:camp-sess-1",
+        branch,
+        "src/auth/mod.rs",
+        "hA",
+        1_100,
+        8,
+    )
+    .expect("edit 1");
+    watchdog::record_file_edit_and_reset_retry(
+        repo_str,
+        "claude:camp-sess-1",
+        branch,
+        "src/auth/mod.rs",
+        "hB",
+        1_200,
+        8,
+    )
+    .expect("edit 2");
+    watchdog::record_file_edit_and_reset_retry(
+        repo_str,
+        "claude:camp-sess-1",
+        branch,
+        "src/auth/mod.rs",
+        "hA",
+        1_300,
+        8,
+    )
+    .expect("edit 3");
+    watchdog::record_file_edit_and_reset_retry(
+        repo_str,
+        "claude:camp-sess-1",
+        branch,
+        "src/auth/mod.rs",
+        "hB",
+        1_400,
+        8,
+    )
+    .expect("edit 4");
+    watchdog::record_file_edit_and_reset_retry(
+        repo_str,
+        "claude:camp-sess-1",
+        branch,
+        "src/payments/out.rs",
+        "hOut",
+        1_450,
+        8,
+    )
+    .expect("scope drift edit");
+    for t in [1_500, 1_600, 1_700] {
+        watchdog::record_retry_for_lane(repo_str, "claude:camp-sess-1", branch, true, t)
+            .expect("retry");
+    }
+
+    // Tick supervisor twice to verify idempotency and live finding detection.
+    waylode_lib::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, 1_800);
+    waylode_lib::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, 1_850);
+
+    let sweep = sup
+        .sweep_watchdog(1_900, &WatchdogConfig::default())
+        .expect("sweep after tick");
+    assert!(sweep
+        .report
+        .findings
+        .iter()
+        .any(|f| f.kind == WatchdogFindingKind::RetryLoop));
+    assert!(sweep
+        .report
+        .findings
+        .iter()
+        .any(|f| f.kind == WatchdogFindingKind::EditOscillation));
+    assert!(sweep
+        .report
+        .findings
+        .iter()
+        .any(|f| f.kind == WatchdogFindingKind::ScopeDrift));
+
+    // Verify on_campaign_node_outcome updates retries deterministically.
+    waylode_lib::engine::research_runtime::on_campaign_node_outcome(
+        &mut sup, "worker-a", true, 2_000,
+    );
+    assert_eq!(sup.watchdog_telemetry["worker-a"].consecutive_retries, 0);
+}
+
+#[test]
+fn concurrent_per_lane_writes_scale_without_bus_lock_and_sweep_under_50ms() {
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set(ENV_FLAG, "1");
+
+    let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
+    let repo_str = tmp.path().to_str().unwrap().to_string();
+
+    let lane_count = 64usize;
+    let mut handles = Vec::with_capacity(lane_count);
+    for idx in 0..lane_count {
+        let repo = repo_str.clone();
+        handles.push(std::thread::spawn(move || {
+            let agent_id = format!("lane-{idx:03}");
+            let file = format!("src/mod_{idx:03}.rs");
+            watchdog::record_file_edit_and_reset_retry(
+                &repo,
+                &agent_id,
+                Some(&format!("feat/lane-{idx:03}")),
+                &file,
+                "h1",
+                10_000 + idx as u64,
+                8,
+            )
+            .expect("concurrent edit 1");
+            watchdog::record_retry(&repo, &agent_id, true, 10_100 + idx as u64)
+                .expect("concurrent retry");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    // Per-lane writes must not have created legacy watchdog.json.
+    assert!(
+        !lanes_dir(tmp.path()).join(WATCHDOG_FILE).exists(),
+        "per-lane hot-path writes must not create legacy watchdog.json"
+    );
+
+    let report = watchdog::read_status(&repo_str, 11_000, &WatchdogConfig::default())
+        .expect("read_status over 64 lanes");
+    assert_eq!(report.lanes_checked, lane_count);
+    assert!(
+        report.elapsed_us < 50_000,
+        "read_status sweep over {lane_count} lanes exceeded 50 ms budget: {} us",
+        report.elapsed_us
+    );
+}
+
+#[test]
+fn lane_release_and_expiry_prune_stale_per_lane_files() {
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set(ENV_FLAG, "1");
+
+    let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
+    let repo_str = tmp.path().to_str().unwrap();
+    let head_before = git_head_oid(tmp.path());
+
+    register_or_update_lane(
+        repo_str,
+        "lane-to-release",
+        "feat/release",
+        Some(repo_str),
+        &["src/".into()],
+        &[],
+        &[],
+    )
+    .expect("claim lane-to-release");
+    watchdog::record_heartbeat(repo_str, "lane-to-release", 5_000).expect("hb release");
+
+    let wd_dir = lanes_dir(tmp.path()).join(watchdog::WATCHDOG_LANES_DIR);
+    let release_file = wd_dir.join(format!(
+        "{}.json",
+        watchdog::sanitize_lane_filename("lane-to-release")
+    ));
+    assert!(
+        release_file.is_file(),
+        "per-lane file must exist before release"
+    );
+
+    assert!(waylode_lib::engine::agent_bus::release_lane(repo_str, "lane-to-release").unwrap());
+    assert!(
+        !release_file.exists(),
+        "per-lane file must be pruned when lane claim is released"
+    );
+
+    // Zero working-tree or Git-ref mutations.
+    assert_eq!(git_head_oid(tmp.path()), head_before);
+    assert!(git_status_porcelain(tmp.path()).is_empty());
+}

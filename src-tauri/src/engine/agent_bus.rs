@@ -2309,14 +2309,15 @@ pub fn register_or_update_lane(
 pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandError> {
     let agent = sanitize_token("agent_id", agent_id, 128)?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    let (removed_target, pruned_ids) = with_bus_lock(&lanes_dir, false, || {
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         if !claims_path.is_file() {
-            return Ok(false);
+            return Ok((false, vec![agent.clone()]));
         }
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let before_ids: Vec<String> = state.lanes.iter().map(|l| l.agent_id.clone()).collect();
         let before = state.lanes.len();
         state.lanes.retain(|l| l.agent_id != agent);
         let removed_target = state.lanes.len() != before;
@@ -2328,6 +2329,14 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
             &resolve_live_sessions_for_lanes,
         );
         let compacted = state.lanes.len() != after_target;
+        let kept_ids: HashSet<&str> = state.lanes.iter().map(|l| l.agent_id.as_str()).collect();
+        let mut pruned: Vec<String> = before_ids
+            .into_iter()
+            .filter(|id| !kept_ids.contains(id.as_str()))
+            .collect();
+        if !pruned.iter().any(|id| id == &agent) {
+            pruned.push(agent.clone());
+        }
         if removed_target || compacted {
             let bytes = serde_json::to_vec_pretty(&state)
                 .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
@@ -2335,8 +2344,10 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
         }
-        Ok(removed_target)
-    })
+        Ok((removed_target, pruned))
+    })?;
+    prune_watchdog_lane_files(&lanes_dir, &pruned_ids);
+    Ok(removed_target)
 }
 
 /// Releases any registered lane claims matching `worktree_path` or `branch`
@@ -2364,14 +2375,15 @@ pub(crate) fn release_lanes_matching(
     }
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    let (removed, pruned_ids) = with_bus_lock(&lanes_dir, false, || {
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         if !claims_path.is_file() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let before_ids: Vec<String> = state.lanes.iter().map(|l| l.agent_id.clone()).collect();
         let before = state.lanes.len();
         state.lanes.retain(|lane| {
             if let Some(target_branch) = branch_clean {
@@ -2399,6 +2411,11 @@ pub(crate) fn release_lanes_matching(
             &resolve_live_sessions_for_lanes,
         );
         let compacted = state.lanes.len() != after_match;
+        let kept_ids: HashSet<&str> = state.lanes.iter().map(|l| l.agent_id.as_str()).collect();
+        let pruned: Vec<String> = before_ids
+            .into_iter()
+            .filter(|id| !kept_ids.contains(id.as_str()))
+            .collect();
         if removed > 0 || compacted {
             let bytes = serde_json::to_vec_pretty(&state)
                 .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
@@ -2406,8 +2423,10 @@ pub(crate) fn release_lanes_matching(
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
         }
-        Ok(removed)
-    })
+        Ok((removed, pruned))
+    })?;
+    prune_watchdog_lane_files(&lanes_dir, &pruned_ids);
+    Ok(removed)
 }
 
 /// The lane bus of one repository, held for writing. Every write to it prunes
@@ -2481,7 +2500,7 @@ impl HeldLanes<'_> {
 /// returning the removed `agent_id`s.
 pub fn expire_dead_owner_lanes(repo_path: &str) -> Result<Vec<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    let removed = with_bus_lock(&lanes_dir, false, || {
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         if !claims_path.is_file() {
             return Ok(Vec::new());
@@ -2513,7 +2532,21 @@ pub fn expire_dead_owner_lanes(repo_path: &str) -> Result<Vec<String>, CommandEr
             })?;
         }
         Ok(removed)
-    })
+    })?;
+    prune_watchdog_lane_files(&lanes_dir, &removed);
+    Ok(removed)
+}
+
+#[inline]
+fn prune_watchdog_lane_files(lanes_dir: &Path, agent_ids: &[String]) {
+    #[cfg(feature = "research-watchdog")]
+    {
+        watchdog::prune_lane_telemetry(lanes_dir, agent_ids);
+    }
+    #[cfg(not(feature = "research-watchdog"))]
+    {
+        let _ = (lanes_dir, agent_ids);
+    }
 }
 
 fn is_lane_structurally_live_with_peers(lane: &AgentLaneClaim, peers: &[PeerRecord]) -> bool {
@@ -8382,10 +8415,287 @@ pub mod watchdog {
     use std::collections::BTreeMap;
 
     pub const WATCHDOG_FILE: &str = "watchdog.json";
+    pub const WATCHDOG_LANES_DIR: &str = "watchdog";
     pub const WATCHDOG_SCHEMA_VERSION: u32 = 2;
     const MAX_WATCHDOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_PER_LANE_WATCHDOG_BYTES: u64 = 512 * 1024;
     const MAX_WATCHDOG_LANES: usize = 256;
     const MAX_EMITTED_FINGERPRINTS: usize = 512;
+
+    /// Per-lane atomic telemetry record stored at
+    /// `<git-common-dir>/gitpulse/lanes/watchdog/<sanitized_agent_id>.json`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PerLaneWatchdogRecord {
+        pub schema_version: u32,
+        pub agent_id: String,
+        pub telemetry: LaneWatchdogTelemetry,
+    }
+
+    /// Produces a deterministic, path-traversal-proof filename stem for `agent_id`
+    /// under `<git-common-dir>/gitpulse/lanes/watchdog/<stem>.json`.
+    ///
+    /// Pure `[A-Za-z0-9_-]` IDs are preserved verbatim; any ID containing other
+    /// characters (such as `:` or `/`) has unsafe bytes replaced with `_` and a
+    /// deterministic 8-hex SHA-256 suffix appended to prevent filename collisions.
+    pub fn sanitize_lane_filename(agent_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let trimmed = agent_id.trim();
+        let is_simple = !trimmed.is_empty()
+            && trimmed.len() <= 96
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if is_simple {
+            return trimmed.to_string();
+        }
+        let mut prefix = String::with_capacity(trimmed.len().min(64));
+        for b in trimmed.bytes() {
+            if prefix.len() >= 64 {
+                break;
+            }
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                prefix.push(b as char);
+            } else {
+                prefix.push('_');
+            }
+        }
+        let cleaned = prefix.trim_matches('_');
+        let stem = if cleaned.is_empty() { "lane" } else { cleaned };
+        let digest = Sha256::digest(trimmed.as_bytes());
+        let mut hex = String::with_capacity(8);
+        for byte in &digest[..4] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        format!("{stem}-{hex}")
+    }
+
+    fn lane_telemetry_path(lanes_dir: &Path, agent_id: &str) -> PathBuf {
+        lanes_dir
+            .join(WATCHDOG_LANES_DIR)
+            .join(format!("{}.json", sanitize_lane_filename(agent_id)))
+    }
+
+    fn clamp_telemetry_bounds(tel: &mut LaneWatchdogTelemetry) {
+        while tel.touched_files.len() > MAX_TRACKED_FILES_PER_SUBJECT {
+            if let Some(last) = tel.touched_files.iter().next_back().cloned() {
+                tel.touched_files.remove(&last);
+            } else {
+                break;
+            }
+        }
+        while tel.file_hash_history.len() > MAX_TRACKED_FILES_PER_SUBJECT {
+            if let Some(last) = tel.file_hash_history.keys().next_back().cloned() {
+                tel.file_hash_history.remove(&last);
+            } else {
+                break;
+            }
+        }
+        for samples in tel.file_hash_history.values_mut() {
+            while samples.len() > DEFAULT_HASH_WINDOW_SIZE {
+                samples.pop_front();
+            }
+        }
+    }
+
+    fn read_per_lane_record_bounded(path: &Path) -> Option<PerLaneWatchdogRecord> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_PER_LANE_WATCHDOG_BYTES {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let mut rec = serde_json::from_slice::<PerLaneWatchdogRecord>(&bytes).ok()?;
+        if rec.agent_id.trim().is_empty() {
+            return None;
+        }
+        clamp_telemetry_bounds(&mut rec.telemetry);
+        Some(rec)
+    }
+
+    fn ensure_watchdog_dir_0700(dir: &Path) -> Result<(), WatchdogError> {
+        fs::create_dir_all(dir)
+            .map_err(|e| WatchdogError::Storage(format!("create watchdog dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+
+    fn update_lane_telemetry(
+        repo_path: &str,
+        agent_id: &str,
+        now_ms: u64,
+        mutate: impl FnOnce(&mut LaneWatchdogTelemetry),
+    ) -> Result<(), WatchdogError> {
+        require_runtime_flag()?;
+        let clean_agent = sanitize_token("agent_id", agent_id, 128)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let (repo, lanes_dir) =
+            lanes_dir_for_repo(repo_path).map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        crate::repository_trust::require(&repo)
+            .map_err(|e| WatchdogError::OperationFailed(e.into_message()))?;
+        let wd_dir = lanes_dir.join(WATCHDOG_LANES_DIR);
+        ensure_watchdog_dir_0700(&wd_dir)?;
+
+        let path = lane_telemetry_path(&lanes_dir, &clean_agent);
+        let mut telemetry = read_per_lane_record_bounded(&path)
+            .filter(|rec| rec.agent_id == clean_agent)
+            .map(|rec| rec.telemetry)
+            .unwrap_or_else(|| LaneWatchdogTelemetry::new(now_ms));
+        mutate(&mut telemetry);
+        clamp_telemetry_bounds(&mut telemetry);
+
+        let record = PerLaneWatchdogRecord {
+            schema_version: WATCHDOG_SCHEMA_VERSION,
+            agent_id: clean_agent,
+            telemetry,
+        };
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| WatchdogError::Storage(format!("serialize lane watchdog state: {e}")))?;
+        write_ephemeral_atomic(&path, &bytes)
+            .map_err(|e| WatchdogError::Storage(format!("write {}: {e}", path.display())))
+    }
+
+    fn merge_lane_telemetry(
+        base: LaneWatchdogTelemetry,
+        overlay: LaneWatchdogTelemetry,
+    ) -> LaneWatchdogTelemetry {
+        let overlay_fresher = overlay.last_heartbeat_ms >= base.last_heartbeat_ms;
+        let mut merged = if overlay_fresher {
+            LaneWatchdogTelemetry {
+                branch: overlay.branch.or(base.branch),
+                last_heartbeat_ms: overlay.last_heartbeat_ms.max(base.last_heartbeat_ms),
+                consecutive_retries: overlay.consecutive_retries,
+                file_hash_history: BTreeMap::new(),
+                touched_files: base.touched_files,
+                lease_scopes: if !overlay.lease_scopes.is_empty() {
+                    overlay.lease_scopes
+                } else {
+                    base.lease_scopes
+                },
+            }
+        } else {
+            LaneWatchdogTelemetry {
+                branch: base.branch.or(overlay.branch),
+                last_heartbeat_ms: base.last_heartbeat_ms.max(overlay.last_heartbeat_ms),
+                consecutive_retries: base.consecutive_retries,
+                file_hash_history: BTreeMap::new(),
+                touched_files: base.touched_files,
+                lease_scopes: if !base.lease_scopes.is_empty() {
+                    base.lease_scopes
+                } else {
+                    overlay.lease_scopes
+                },
+            }
+        };
+
+        for f in overlay.touched_files {
+            if merged.touched_files.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                || merged.touched_files.contains(&f)
+            {
+                merged.touched_files.insert(f);
+            }
+        }
+
+        let mut all_paths: BTreeSet<String> = base.file_hash_history.keys().cloned().collect();
+        all_paths.extend(overlay.file_hash_history.keys().cloned());
+        for path in all_paths {
+            if merged.file_hash_history.len() >= MAX_TRACKED_FILES_PER_SUBJECT {
+                break;
+            }
+            let mut combined: Vec<FileHashSample> = Vec::new();
+            if let Some(samples) = base.file_hash_history.get(&path) {
+                combined.extend(samples.iter().cloned());
+            }
+            if let Some(samples) = overlay.file_hash_history.get(&path) {
+                combined.extend(samples.iter().cloned());
+            }
+            combined.sort_by_key(|s| s.observed_at_ms);
+            let hist = merged.file_hash_history.entry(path).or_default();
+            for sample in combined {
+                append_bounded_sample(hist, sample, DEFAULT_HASH_WINDOW_SIZE);
+            }
+        }
+
+        clamp_telemetry_bounds(&mut merged);
+        merged
+    }
+
+    fn read_per_lane_telemetry_dir(lanes_dir: &Path) -> BTreeMap<String, LaneWatchdogTelemetry> {
+        let mut out = BTreeMap::new();
+        let wd_dir = lanes_dir.join(WATCHDOG_LANES_DIR);
+        let Ok(entries) = fs::read_dir(&wd_dir) else {
+            return out;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        for path in paths.into_iter().take(MAX_WATCHDOG_LANES) {
+            if let Some(rec) = read_per_lane_record_bounded(&path) {
+                let agent_id = rec.agent_id;
+                let tel = rec.telemetry;
+                match out.remove(&agent_id) {
+                    Some(existing) => {
+                        out.insert(agent_id, merge_lane_telemetry(existing, tel));
+                    }
+                    None => {
+                        out.insert(agent_id, tel);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Removes per-lane telemetry files for released or expired `agent_ids` without
+    /// mutating working trees or Git refs.
+    pub(crate) fn prune_lane_telemetry(lanes_dir: &Path, agent_ids: &[String]) {
+        if agent_ids.is_empty() || !crate::engine::research_watchdog::is_runtime_flag_enabled() {
+            return;
+        }
+        let wd_dir = lanes_dir.join(WATCHDOG_LANES_DIR);
+        if !wd_dir.is_dir() {
+            return;
+        }
+        for agent_id in agent_ids {
+            if agent_id.trim().is_empty() {
+                continue;
+            }
+            let path = lane_telemetry_path(lanes_dir, agent_id);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Strictly read-only snapshot of merged legacy `watchdog.json` and per-lane
+    /// `lanes/watchdog/<sanitized_agent_id>.json` telemetry.
+    pub fn read_merged_telemetry(
+        repo_path: &str,
+    ) -> Result<BTreeMap<String, LaneWatchdogTelemetry>, WatchdogError> {
+        require_runtime_flag()?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let mut merged = with_bus_lock(&lanes_dir, false, || {
+            read_store_bounded(&lanes_dir.join(WATCHDOG_FILE))
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))?
+        .lanes;
+        for (agent_id, per_lane) in read_per_lane_telemetry_dir(&lanes_dir) {
+            match merged.remove(&agent_id) {
+                Some(existing) => {
+                    merged.insert(agent_id, merge_lane_telemetry(existing, per_lane));
+                }
+                None => {
+                    merged.insert(agent_id, per_lane);
+                }
+            }
+        }
+        Ok(merged)
+    }
 
     /// Canonical schema-versioned `watchdog.json` store (schema v2).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8766,60 +9076,48 @@ pub mod watchdog {
         .map_err(|e| WatchdogError::Storage(e.into_message()))
     }
 
-    /// Records a heartbeat for `agent_id` in canonical `watchdog.json`.
+    /// Records a heartbeat for `agent_id` in its lock-free per-lane atomic file
+    /// under `<git-common-dir>/gitpulse/lanes/watchdog/<sanitized_agent_id>.json`.
     pub fn record_heartbeat(
         repo_path: &str,
         agent_id: &str,
         now_ms: u64,
     ) -> Result<(), WatchdogError> {
-        require_runtime_flag()?;
-        let clean_agent = sanitize_token("agent_id", agent_id, 128)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        fs::create_dir_all(&lanes_dir)
-            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
-        with_bus_lock(&lanes_dir, true, || {
-            let path = lanes_dir.join(WATCHDOG_FILE);
-            let mut store = read_store_bounded(&path)?;
-            store
-                .lanes
-                .entry(clean_agent)
-                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
-                .record_heartbeat(now_ms);
-            write_store_atomic(&path, &mut store)
+        update_lane_telemetry(repo_path, agent_id, now_ms, |tel| {
+            tel.record_heartbeat(now_ms);
         })
-        .map_err(|e| WatchdogError::Storage(e.into_message()))
     }
 
-    /// Records a retry outcome (`failed = true` increments consecutive retries; `false` resets).
+    /// Records a retry outcome (`failed = true` increments consecutive retries; `false` resets)
+    /// in the lane's lock-free per-lane atomic file.
     pub fn record_retry(
         repo_path: &str,
         agent_id: &str,
         failed: bool,
         now_ms: u64,
     ) -> Result<(), WatchdogError> {
-        require_runtime_flag()?;
-        let clean_agent = sanitize_token("agent_id", agent_id, 128)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        fs::create_dir_all(&lanes_dir)
-            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
-        with_bus_lock(&lanes_dir, true, || {
-            let path = lanes_dir.join(WATCHDOG_FILE);
-            let mut store = read_store_bounded(&path)?;
-            store
-                .lanes
-                .entry(clean_agent)
-                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
-                .record_retry(failed, now_ms);
-            write_store_atomic(&path, &mut store)
-        })
-        .map_err(|e| WatchdogError::Storage(e.into_message()))
+        record_retry_for_lane(repo_path, agent_id, None, failed, now_ms)
     }
 
-    /// Records a file edit and its content hash for oscillation and scope-drift detection.
+    /// Records a retry outcome and optional branch metadata in the lane's lock-free
+    /// per-lane atomic file.
+    pub fn record_retry_for_lane(
+        repo_path: &str,
+        agent_id: &str,
+        branch: Option<&str>,
+        failed: bool,
+        now_ms: u64,
+    ) -> Result<(), WatchdogError> {
+        update_lane_telemetry(repo_path, agent_id, now_ms, |tel| {
+            if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+                tel.branch = Some(b.to_string());
+            }
+            tel.record_retry(failed, now_ms);
+        })
+    }
+
+    /// Records a file edit and its content hash in the lane's lock-free per-lane
+    /// atomic file for oscillation and scope-drift detection.
     pub fn record_file_edit(
         repo_path: &str,
         agent_id: &str,
@@ -8828,31 +9126,38 @@ pub mod watchdog {
         now_ms: u64,
         window: usize,
     ) -> Result<(), WatchdogError> {
-        require_runtime_flag()?;
-        let clean_agent = sanitize_token("agent_id", agent_id, 128)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
-            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-        fs::create_dir_all(&lanes_dir)
-            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
-        with_bus_lock(&lanes_dir, true, || {
-            let path = lanes_dir.join(WATCHDOG_FILE);
-            let mut store = read_store_bounded(&path)?;
-            store
-                .lanes
-                .entry(clean_agent)
-                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
-                .record_file_edit(file_path, content_hash, now_ms, window);
-            write_store_atomic(&path, &mut store)
+        update_lane_telemetry(repo_path, agent_id, now_ms, |tel| {
+            tel.record_file_edit(file_path, content_hash, now_ms, window);
         })
-        .map_err(|e| WatchdogError::Storage(e.into_message()))
     }
 
-    /// Strictly read-only bus status sweep over `claims.json`, `peers.json`, and
-    /// `watchdog.json` under `<git-common-dir>/gitpulse/lanes/`.
+    /// Records a successful file edit (path + optional SHA-256 content hash), resets
+    /// `consecutive_retries` to `0`, and updates optional branch metadata in a single
+    /// lock-free per-lane atomic write.
+    pub fn record_file_edit_and_reset_retry(
+        repo_path: &str,
+        agent_id: &str,
+        branch: Option<&str>,
+        file_path: &str,
+        content_hash: &str,
+        now_ms: u64,
+        window: usize,
+    ) -> Result<(), WatchdogError> {
+        update_lane_telemetry(repo_path, agent_id, now_ms, |tel| {
+            if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+                tel.branch = Some(b.to_string());
+            }
+            tel.record_retry(false, now_ms);
+            tel.record_file_edit(file_path, content_hash, now_ms, window);
+        })
+    }
+
+    /// Strictly read-only bus status sweep over `claims.json`, `peers.json`,
+    /// legacy `watchdog.json`, and per-lane `watchdog/<agent_id>.json` files
+    /// under `<git-common-dir>/gitpulse/lanes/`.
     ///
-    /// Performs zero writes to `watchdog.json`, zero working-tree mutations, and
-    /// zero Git-ref mutations.
+    /// Performs zero writes to `watchdog.json`, zero per-lane writes, zero
+    /// working-tree mutations, and zero Git-ref mutations.
     pub fn read_status(
         repo_path: &str,
         now_ms: u64,
@@ -8863,7 +9168,7 @@ pub mod watchdog {
         let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
             .map_err(|e| WatchdogError::Storage(e.into_message()))?;
 
-        let (claims, peers, store) = with_bus_lock(&lanes_dir, false, || {
+        let (claims, peers, mut store) = with_bus_lock(&lanes_dir, false, || {
             let claims: ClaimsState =
                 read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
             let peers: PeersState =
@@ -8872,6 +9177,19 @@ pub mod watchdog {
             Ok((claims.lanes, peers.peers, watchdog))
         })
         .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+
+        for (agent_id, per_lane) in read_per_lane_telemetry_dir(&lanes_dir) {
+            match store.lanes.remove(&agent_id) {
+                Some(existing) => {
+                    store
+                        .lanes
+                        .insert(agent_id, merge_lane_telemetry(existing, per_lane));
+                }
+                None => {
+                    store.lanes.insert(agent_id, per_lane);
+                }
+            }
+        }
 
         let mut peer_heartbeat_by_id: HashMap<&str, u64> = HashMap::new();
         for p in &peers {
