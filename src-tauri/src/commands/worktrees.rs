@@ -605,7 +605,16 @@ pub(crate) fn merge_teardown_guarded(
             && lane.is_some()
             && args.last().and_then(|at| std::fs::canonicalize(at).ok()) == lane
         {
-            workbench.refuse_if_in_use(worktree_path)?;
+            // A `git status` of an editor or of Waylode itself is over in a moment.
+            let mut used = workbench.refuse_if_in_use(worktree_path);
+            for _ in 0..10 {
+                if used.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                used = workbench.refuse_if_in_use(worktree_path);
+            }
+            used?;
         }
         let verdict = judge(repo_path, args)?;
         policy.get_or_insert(verdict);
@@ -3163,6 +3172,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_merged_worktree_that_is_in_use_by_now_is_kept() {
+        // `cat` stays until its input closes, which is after the merge.
+        let (out, kept) = merge_a_lane_where_a_program_starts("cat", &[]);
+        assert!(out.merged, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        assert!(kept);
+    }
+
+    /// A program that is over in a moment does not leave the merged worktree behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_worktree_goes_once_a_short_program_in_it_is_over() {
+        // Outlasts the merge, but not the second that the removal waits.
+        let (out, kept) = merge_a_lane_where_a_program_starts("sleep", &["0.8"]);
+        assert!(out.merged && out.worktree_removed, "{out:?}");
+        assert!(!kept);
+    }
+
+    /// Merges a lane in which `program` starts as soon as the first step is
+    /// judged. Answers with the result and whether the lane is still there.
+    #[cfg(unix)]
+    fn merge_a_lane_where_a_program_starts(
+        program: &str,
+        args: &[&str],
+    ) -> (crate::engine::worktree::MergeTeardownResult, bool) {
         use crate::procguard::LockedSpawn as _;
         use crate::test_support::git_in;
         let dir = crate::test_support::git_repo();
@@ -3175,8 +3210,7 @@ mod tests {
         git_in(repo, &["worktree", "add", "-q", "-b", "lane", path]);
         git_in(&at, &["commit", "-q", "--allow-empty", "-m", "work"]);
 
-        // Starts to work there while the merge is made, until its input closes.
-        let program = std::cell::RefCell::new(None);
+        let running = std::cell::RefCell::new(None);
         let merged = merge_teardown_guarded(
             &crate::workbench::WorkbenchState::default(),
             repo.to_str().unwrap(),
@@ -3187,8 +3221,9 @@ mod tests {
             false,
             None,
             &|r, argv| {
-                program.borrow_mut().get_or_insert_with(|| {
-                    std::process::Command::new("cat")
+                running.borrow_mut().get_or_insert_with(|| {
+                    std::process::Command::new(program)
+                        .args(args)
                         .current_dir(&at)
                         .stdin(std::process::Stdio::piped())
                         .stdout(std::process::Stdio::null())
@@ -3199,14 +3234,11 @@ mod tests {
             },
         );
         let out = merged.unwrap().output;
-        let mut child = program.take().expect("it was started");
+        let mut child = running.take().expect("it was started");
         drop(child.stdin.take());
         child.wait().unwrap();
-        assert!(out.merged, "{out:?}");
-        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
-        let why = out.removal_error.as_deref().unwrap_or("");
-        assert!(why.contains("still using this worktree"), "{out:?}");
-        assert!(at.is_dir());
+        let kept = at.is_dir();
+        (out, kept)
     }
 
     #[test]
