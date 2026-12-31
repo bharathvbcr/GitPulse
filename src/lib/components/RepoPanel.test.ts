@@ -75,6 +75,95 @@ describe("RepoPanel remotes", () => {
     expect(source).toContain("`remote-seturl-${change.push ? \"push\" : \"fetch\"}-${change.name}`");
     expect(source).toContain("Clear push URL");
   });
+
+  it("resets all remote form state unconditionally on every repository switch", () => {
+    const resetBeforeGuard = source.slice(
+      source.indexOf("function resetForRepository"),
+      source.indexOf("if (!path)"),
+    );
+    for (const line of [
+      'addName = "";',
+      'addUrl = "";',
+      "addError = null;",
+      "editingRemote = null;",
+      'editUrl = "";',
+      "editError = null;",
+      "editPush = false;",
+      "editDropCredentials = false;",
+      "renamingRemote = null;",
+      'renameTo = "";',
+      "renameError = null;",
+    ]) {
+      expect(resetBeforeGuard, `resetForRepository must reset ${line} before if (!path)`).toContain(line);
+    }
+  });
+
+  it("isolates Set URL validation errors in editError and renders them inline", () => {
+    expect(source).toContain("let editError = $state<string | null>(null);");
+    const submitSetUrl = source.slice(
+      source.indexOf("function submitSetUrl"),
+      source.indexOf("function submitRename"),
+    );
+    expect(submitSetUrl).toContain("editError = urlErr;");
+    expect(submitSetUrl).toContain("editError = null;");
+    expect(submitSetUrl).toContain('if (armed?.kind === "remote") armed = null;');
+    expect(submitSetUrl).not.toContain("addError");
+
+    const setUrlSection = source.slice(
+      source.indexOf("{#if editingRemote === remote.name}"),
+      source.indexOf("{#if renamingRemote === remote.name}"),
+    );
+    expect(setUrlSection).toContain('<p role="alert" class="mt-1 text-meta text-danger">{editError}</p>');
+
+    // Opening Set URL, toggling Fetch/Push URL, and switching to Rename all clear editError.
+    const setUrlOpen = source.slice(
+      source.indexOf("editingRemote = remote.name;"),
+      source.indexOf("Set URL"),
+    );
+    expect(setUrlOpen).toContain("editError = null;");
+
+    const fetchToggle = setUrlSection.slice(
+      setUrlSection.indexOf("editPush = false;"),
+      setUrlSection.indexOf("Fetch URL"),
+    );
+    expect(fetchToggle).toContain("editError = null;");
+
+    const pushToggle = setUrlSection.slice(
+      setUrlSection.indexOf("editPush = true;"),
+      setUrlSection.indexOf("Push URL"),
+    );
+    expect(pushToggle).toContain("editError = null;");
+
+    const renameOpen = source.slice(
+      source.indexOf("renamingRemote = remote.name;"),
+      source.indexOf("Rename\n"),
+    );
+    expect(renameOpen).toContain("resetEditRemote()");
+  });
+
+  it("closes the Set URL form on successful save, Cancel button, and Escape key", () => {
+    const activate = source.slice(
+      source.indexOf("function activateRemote"),
+      source.indexOf("function activateSubmodule"),
+    );
+    expect(activate).toContain('if (outcome.ok && change.kind === "seturl" && repoPath === path)');
+    expect(activate).toContain("resetEditRemote()");
+
+    const cancel = source.slice(
+      source.indexOf("function cancelEditRemote"),
+      source.indexOf("function activateRemote"),
+    );
+    expect(cancel).toContain("resetEditRemote()");
+    expect(cancel).toContain('if (armed?.kind === "remote") armed = null;');
+
+    const setUrlSection = source.slice(
+      source.indexOf("{#if editingRemote === remote.name}"),
+      source.indexOf("{#if renamingRemote === remote.name}"),
+    );
+    expect(setUrlSection).toContain("onclick={cancelEditRemote}");
+    expect(setUrlSection).toContain('e.key === "Escape"');
+    expect(setUrlSection).toContain("cancelEditRemote()");
+  });
 });
 
 describe("RepoPanel section headers on a failed read", () => {
