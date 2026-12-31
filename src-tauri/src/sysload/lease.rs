@@ -1010,8 +1010,10 @@ fn linked_hook(bin: &Path) -> Option<PathBuf> {
 }
 
 /// Links `cargo` or `go` when it is on `path` and has no link yet, which is how
-/// one installed after the app started takes slots from the next agent on. The
-/// links in `bin` must work ([`links_problem`]). Takes nothing away: the folder
+/// one installed after the app started takes slots from the next agent on. Adds
+/// nothing unless every link in `bin` works ([`links_problem`]): sessions that
+/// already run have the folder on `PATH`, and a build through a hook that is
+/// not verified may exit 0 without having run. Takes nothing away: the folder
 /// is shared, and another session's `PATH` may have what this one lacks.
 ///
 /// Best effort: a failure is logged, and that program then runs unleased.
@@ -1020,6 +1022,10 @@ pub fn link_installed(bin: &Path, path: &std::ffi::OsStr) {
     let Some(hook) = linked_hook(bin) else {
         return;
     };
+    if let Some(why) = links_problem(bin, None) {
+        log::warn!(target: "leases", "no lease link was added: {why}");
+        return;
+    }
     for name in LINKED_PROGRAMS {
         if bin.join(name).symlink_metadata().is_ok() || !installed_on(name, path, bin, &hook) {
             continue;
@@ -1153,7 +1159,8 @@ pub fn install_headless_links() {
 
 /// [`ensure_links`] to the hook beside `exe`, only where there are no links or
 /// one is certainly broken: links another install made and that work are its
-/// own, and get only what [`link_installed`] adds.
+/// own, and get only what [`link_installed`] adds. Links that could not be
+/// verified stay as they are.
 ///
 /// Links to that same hook without [`HOOK_LINK`] are from a version that linked
 /// `cargo` and `go` whether or not they were installed. They are made anew

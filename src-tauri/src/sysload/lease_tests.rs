@@ -965,6 +965,47 @@ fn a_headless_server_makes_missing_links_and_leaves_working_ones() {
 
 #[cfg(unix)]
 #[test]
+fn a_hook_that_cannot_be_verified_gets_no_link_for_a_tool_installed_since() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let hook = temp.path().join("waylode-hook");
+    // It fails to say what it is until `ready` is there.
+    let ready = temp.path().join("ready");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] || exit 1\nprintf 'waylode-hook 0.0.0-test\\nsubcommands: lease\\n'\n",
+            ready.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(check_hook(&hook), HookCheck::Unverified(_)));
+
+    let bin = bin_dir(&config);
+    std::fs::create_dir_all(&config).unwrap();
+    crate::hooks::advisory_once::private_dir(&bin).unwrap();
+    for name in [HOOK_LINK, "cargo"] {
+        std::os::unix::fs::symlink(&hook, bin.join(name)).unwrap();
+    }
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    let exe = temp.path().join("wayloded");
+
+    // A session that is running has the folder on PATH, so a `go` link to this
+    // hook would answer its `go test` with a success and no test run.
+    fill_missing_links(&config, &exe, &tools).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    link_installed(&bin, &tools);
+    assert_eq!(linked(&bin), ["cargo"]);
+
+    std::fs::write(&ready, "").unwrap();
+    fill_missing_links(&config, &exe, &tools).unwrap();
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_headless_server_takes_away_what_an_older_version_linked_without_looking() {
     use std::ffi::OsStr;
     let temp = tempfile::tempdir().unwrap();
