@@ -102,14 +102,6 @@ fn first_subcommand_at(words: &[String], value_flags: &[&str]) -> Option<usize> 
     None
 }
 
-/// What follows the first word of `words` that is one of `verbs`.
-fn words_after<'a>(words: &'a [String], verbs: &[&str]) -> &'a [String] {
-    words
-        .iter()
-        .position(|w| verbs.contains(&w.as_str()))
-        .map_or(&[], |at| &words[at + 1..])
-}
-
 fn has_any_flag(words: &[String], flags: &[&str]) -> bool {
     words.iter().any(|w| flags.iter().any(|f| w == f))
 }
@@ -174,10 +166,14 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
                 return false;
             }
-            match first_subcommand(words, BUN_VALUE_FLAGS) {
-                Some("test" | "build") => true,
-                Some("run") => first_subcommand(words_after(words, &["run"]), BUN_VALUE_FLAGS)
-                    .is_some_and(is_build_script),
+            let Some(at) = first_subcommand_at(words, BUN_VALUE_FLAGS) else {
+                return false;
+            };
+            match words[at].as_str() {
+                "test" | "build" => true,
+                "run" => {
+                    first_subcommand(&words[at + 1..], BUN_VALUE_FLAGS).is_some_and(is_build_script)
+                }
                 _ => false,
             }
         }
@@ -185,12 +181,15 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
                 return false;
             }
-            match first_subcommand(words, NPM_VALUE_FLAGS) {
-                Some("test" | "t" | "tst" | "build" | "typecheck" | "check" | "lint") => true,
-                Some("exec") => is_leased_exec(words_after(words, &["exec"])),
-                Some("run" | "run-script") => {
-                    first_subcommand(words_after(words, &["run", "run-script"]), NPM_VALUE_FLAGS)
-                        .is_some_and(is_build_script)
+            let Some(at) = first_subcommand_at(words, NPM_VALUE_FLAGS) else {
+                return false;
+            };
+            let rest = &words[at + 1..];
+            match words[at].as_str() {
+                "test" | "t" | "tst" | "build" | "typecheck" | "check" | "lint" => true,
+                "exec" => is_leased_exec(rest),
+                "run" | "run-script" => {
+                    first_subcommand(rest, NPM_VALUE_FLAGS).is_some_and(is_build_script)
                 }
                 _ => false,
             }
@@ -1521,6 +1520,10 @@ mod universal_lease_tests {
             ("npm", &["run", "test:e2e", "--", "--shard=1/2"][..]),
             ("npm", &["run", "type-check"][..]),
             ("npm", &["run", "--prefix", "web", "lint"][..]),
+            // A folder with the verb's own name is not the verb.
+            ("npm", &["--prefix", "run", "run", "build"][..]),
+            ("npm", &["--prefix", "exec", "exec", "vitest", "run"][..]),
+            ("bun", &["--cwd", "run", "run", "build"][..]),
             ("bun", &["run", "--cwd", "web", "ci:local"][..]),
             ("bun", &["run", "--filter", "web", "test-unit"][..]),
             ("npm", &["exec", "--", "vitest", "run"][..]),
