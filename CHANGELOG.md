@@ -82,6 +82,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Merge follows an approval on GitHub.** **Re-run** in a pull request's preflight, and
   resolving a review thread, now read the pull request again. Before, Merge could stay
   disabled until you pressed **Refresh**.
+- **Generate with AI waits for slow models.** Drafting a pull request gave up after a
+  minute, while the model was still allowed three. The draft, or the one made from your
+  commits, now arrives.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
