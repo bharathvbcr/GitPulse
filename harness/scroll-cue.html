@@ -12,6 +12,7 @@
   <body>
     <div id="stage"></div>
     <pre id="result">Loading…</pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       import "../src/app.css";
 
@@ -34,7 +35,7 @@
       };
       const detachedHeld = () => [...observed].reduce((n, held) => n + [...held].filter((el) => !el.isConnected).length, 0);
 
-      const { mount, tick, flushSync } = await import("svelte");
+      const { mount, unmount, tick, flushSync } = await import("svelte");
       const { createChecks } = await import("./checks.ts");
       const {
         bindHorizontalWheel, overflowFadeToken, EMPTY_OVERFLOW_HINT,
@@ -333,6 +334,30 @@
           unbind();
           event = wheel({ deltaY: 100 });
           check("unbinding stops the wheel mapping", () => strip.scrollLeft === 50 && !event.defaultPrevented);
+
+          // ---- the bars a virtual list draws on macOS ---------------------
+          const ListBars = (await import("./ListBarsHost.svelte")).default;
+          const hadClass = document.documentElement.classList.contains("macos");
+          window.__gpStubs.set("platform", "MacIntel");
+          document.documentElement.classList.add("macos");
+          const longText = "word ".repeat(200);
+          const barOf = async (props, axis) => {
+            const target = document.body.appendChild(document.createElement("div"));
+            const list = mount(ListBars, { target, props });
+            await settle();
+            const bar = target.querySelector(`.gp-scroll-thumb-track[data-axis="${axis}"]`);
+            const read = async (text) => { list.setText(text); await settle(); await settle(); return !bar.hidden; };
+            const seen = [await read("short"), await read(longText), await read("short")];
+            await unmount(list);
+            target.remove();
+            return seen;
+          };
+          const sideways = await barOf({ rows: 50 }, "x");
+          check("the sideways bar comes and goes with a row's text, with the same rows drawn", () => String(sideways) === "false,true,false");
+          const down = await barOf({ rows: 3, wrap: true }, "y");
+          check("the vertical bar comes and goes with the height of a wrapped row", () => String(down) === "false,true,false");
+          window.__gpStubs.clear("platform");
+          document.documentElement.classList.toggle("macos", hadClass);
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report_();

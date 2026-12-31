@@ -89,6 +89,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   terminal taken over from Sessions had not answered yet ended an idle shell as soon as it
   did, with its scrollback, and opened a new one. The terminal is now kept and shown. A new
   one starts only if taking it over fails.
+- **Scrollbars on macOS follow text that changes in place.** When a file or diff got a
+  longer line but kept its number of lines, the sideways scrollbar was missing or had the
+  wrong size until you scrolled, and so was the vertical one with wrapped lines.
 - **One Escape closes one thing over a pull request.** With a menu or a repository tab's
   hover card open, Escape closed it and the pull request behind it. It now closes only the
   menu or card.
