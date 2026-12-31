@@ -1094,8 +1094,18 @@ pub fn pull_request_head(
 ) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     let remote_v = git_text(&repo, &["remote", "-v"])?;
+    let head_on = |push_remote: &str| {
+        remote_choice::pull_request_head(
+            &remote_v,
+            base,
+            branch,
+            push_remote,
+            &ssh_alias::resolve_ssh_host,
+        )
+        .map_err(CommandError::from)
+    };
     if !remote_choice::has_a_choice(&remote_v) {
-        return Ok(branch.to_string());
+        return head_on(remote_choice::first_name(&remote_v));
     }
     let refname = format!("refs/heads/{branch}");
     let push_remote = git_text(
@@ -1105,7 +1115,7 @@ pub fn pull_request_head(
     let mut push_remote = push_remote.trim();
     if !push_remote.is_empty() && push_remote != "origin" {
         // A branch started from `upstream/main` has the parent as its remote
-        // and is still pushed to the fork: where the branch was last seen
+        // and may have been pushed to the fork: where the branch was last seen
         // decides then.
         let configured = format!("refs/remotes/{push_remote}/{branch}");
         let origin = format!("refs/remotes/origin/{branch}");
@@ -1118,13 +1128,7 @@ pub fn pull_request_head(
             push_remote = "origin";
         }
     }
-    Ok(remote_choice::pull_request_head(
-        &remote_v,
-        base,
-        branch,
-        push_remote,
-        &ssh_alias::resolve_ssh_host,
-    ))
+    head_on(push_remote)
 }
 
 /// [`pull_request_head`] of a branch that is pushed to the remote `pushed_to`.
@@ -15759,7 +15763,7 @@ mod non_ascii_tail_tests {
         let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
         git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
         let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
-        let head_on = |remote: &str| {
+        let head_of = |remote: Option<&str>| {
             let action = PrAction::Create {
                 title: "t".into(),
                 body: String::new(),
@@ -15768,7 +15772,7 @@ mod non_ascii_tail_tests {
                 override_preflight: false,
                 override_reason: None,
                 head: Some("feat/b".into()),
-                head_remote: Some(remote.into()),
+                head_remote: remote.map(Into::into),
                 reviewers: Vec::new(),
                 labels: Vec::new(),
                 assignees: Vec::new(),
@@ -15778,6 +15782,7 @@ mod non_ascii_tail_tests {
                 other => panic!("{other:?}"),
             })
         };
+        let head_on = |remote: &str| head_of(Some(remote));
         git(&[
             "remote",
             "add",
@@ -15815,5 +15820,25 @@ mod non_ascii_tail_tests {
             "https://github.com/me/app.git",
         ]);
         assert_eq!(head_on("upstream").unwrap(), "me:feat/b");
+
+        // The same when nothing says where it was pushed, as on a second try.
+        assert_eq!(head_of(None).unwrap(), "me:feat/b");
+        git(&["config", "branch.feat/b.remote", "upstream"]);
+        git(&["remote", "add", "other", "https://github.com/them/app.git"]);
+        assert_eq!(head_of(None).unwrap(), "me:feat/b", "one of two remotes");
+        let push_to = |url: &str| git(&["remote", "set-url", "--push", "upstream", url]);
+        // The repository it fetches from in another form, or no GitHub
+        // repository: the push URL says nothing new.
+        for url in [
+            "git@github.com:Acme/app.git",
+            "https://gitlab.com/me/app.git",
+        ] {
+            push_to(url);
+            assert_eq!(head_of(None).unwrap(), "feat/b", "{url}");
+        }
+        // `--head` has no name for a branch of the owner's other repository.
+        push_to("https://github.com/acme/other.git");
+        let refused = head_of(None).unwrap_err();
+        assert!(refused.contains("cannot be opened from"), "{refused:?}");
     }
 }

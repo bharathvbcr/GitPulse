@@ -279,23 +279,61 @@ pub(crate) fn by_slug(remote_v: &str, slug: &str, resolve: Resolve<'_>) -> Optio
         .find(|github| github.slug().eq_ignore_ascii_case(slug))
 }
 
+/// The name of the first remote that is fetched from: the only one, unless
+/// [`has_a_choice`]. Empty without any.
+pub(crate) fn first_name(remote_v: &str) -> &str {
+    fetch_remotes(remote_v).next().map_or("", |(name, _)| name)
+}
+
+/// The GitHub repositories on `host` that `remote` pushes to. A remote can push
+/// to more than one URL, and to another repository than it fetches from.
+fn push_repositories(
+    remote_v: &str,
+    host: &str,
+    remote: &str,
+    resolve: Resolve<'_>,
+) -> Vec<GitHubRepoRef> {
+    remote_v
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            (name == remote && parts.next() == Some("(push)")).then_some(url)
+        })
+        .filter_map(|url| trusted_github_remote(url, resolve))
+        .filter(|repo| repo.host.eq_ignore_ascii_case(host))
+        .collect()
+}
+
 /// How a pull request into `base` names its head branch. A branch pushed to
 /// another owner's repository is `owner:branch`; without the owner, GitHub
 /// looks for it in `base` and finds nothing. `push_remote` is the remote git
-/// pushes the branch to, empty when none is configured.
+/// pushes the branch to, empty when none is configured. When it pushes to
+/// another repository than it fetches from, that one is named
+/// ([`published_head`]), or the head refused.
 pub(crate) fn pull_request_head(
     remote_v: &str,
     base: &GitHubRepoRef,
     branch: &str,
     push_remote: &str,
     resolve: Resolve<'_>,
-) -> String {
+) -> Result<String, String> {
     let push_remote = if push_remote.is_empty() {
         "origin"
     } else {
         push_remote
     };
-    head_in(by_name(remote_v, push_remote, resolve), base, branch)
+    let fetched = by_name(remote_v, push_remote, resolve);
+    let pushed_to = push_repositories(remote_v, &base.host, push_remote, resolve);
+    let is_fetched = |to: &GitHubRepoRef| {
+        fetched
+            .as_ref()
+            .is_some_and(|from| same_repository(from, to))
+    };
+    if !pushed_to.is_empty() && !pushed_to.iter().any(is_fetched) {
+        return published_head(remote_v, base, branch, push_remote, resolve);
+    }
+    Ok(head_in(fetched, base, branch))
 }
 
 /// [`pull_request_head`] of a branch pushed to `remote`: the repository is the
@@ -309,17 +347,8 @@ pub(crate) fn published_head(
     remote: &str,
     resolve: Resolve<'_>,
 ) -> Result<String, String> {
-    // A remote can push to more than one URL; one that GitHub can use is enough.
-    let pushed_to: Vec<GitHubRepoRef> = remote_v
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let (name, url) = (parts.next()?, parts.next()?);
-            (name == remote && parts.next() == Some("(push)")).then_some(url)
-        })
-        .filter_map(|url| trusted_github_remote(url, resolve))
-        .filter(|head| head.host.eq_ignore_ascii_case(&base.host))
-        .collect();
+    // Of several, one that GitHub can use is enough.
+    let pushed_to = push_repositories(remote_v, &base.host, remote, resolve);
     let can_name = |head: &&GitHubRepoRef| {
         same_repository(head, base) || !head.owner.eq_ignore_ascii_case(&base.owner)
     };
@@ -516,7 +545,7 @@ mod tests {
     fn a_branch_on_the_fork_is_named_with_its_owner() {
         let base = by_slug(FORK, "acme/app", &no_alias).expect("the parent is a remote");
         let head = |push_remote: &str, base: &GitHubRepoRef| {
-            pull_request_head(FORK, base, "feat/x", push_remote, &no_alias)
+            pull_request_head(FORK, base, "feat/x", push_remote, &no_alias).unwrap()
         };
         assert_eq!(head("", &base), "me:feat/x");
         assert_eq!(head("origin", &base), "me:feat/x");

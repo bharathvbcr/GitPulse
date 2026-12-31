@@ -39,6 +39,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The Git commands that Waylode gives you to run are quoted.** A branch, remote or folder
   name can hold `;`, `$`, `(` or a space, and pasted as it was it could run something else.
   This covers what a refused push or restack, a deleted branch and a kept worktree say.
+- **A pull request names a branch where it was pushed to.** With one remote that fetches
+  from a repository and pushes to your fork of it, trying again after a failure, or an
+  agent opening the pull request, looked for the branch in the first repository.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
