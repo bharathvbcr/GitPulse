@@ -1896,7 +1896,7 @@
         "type": "string"
       },
       "worktree_path": {
-        "description": "Optional destination worktree path for recipient lane (at most 4096 characters)",
+        "description": "Optional worktree of this repository for the recipient's lane, used only when it has no lane and no running process is recorded for it; otherwise the lane is in its own worktree (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
