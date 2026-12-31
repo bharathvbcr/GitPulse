@@ -1,0 +1,11 @@
+{
+  "schema": 2,
+  "runner_class": "dedicated-macos-aarch64",
+  "os": "macos",
+  "arch": "aarch64",
+  "status": "pending_attestation",
+  "pending_reason": "Awaiting fresh Tier 2 CI run on dedicated-macos-aarch64 (local-laptop timings are no longer reused)",
+  "attestation": null,
+  "benches": {},
+  "parity": null
+}

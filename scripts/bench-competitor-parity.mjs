@@ -44,7 +44,7 @@ export function probeLocalBinary(bin) {
  * @param {string} [waylodeBin]
  */
 export function discoverLocalOssTools(waylodeBin = defaultWaylodeBinary()) {
-  /** @type {{ id: string, name: string, binary: string, version: string | null, license: string, kind: string }[]} */
+  /** @type {{ id: string, name: string, binary: string, version: string | null, license: string, kind: string, headless_runnable: boolean }[]} */
   const tools = [];
   const gitVer = probeLocalBinary("git");
   tools.push({
@@ -54,6 +54,7 @@ export function discoverLocalOssTools(waylodeBin = defaultWaylodeBinary()) {
     version: gitVer,
     license: "GPL-2.0 (OSS)",
     kind: "cli",
+    headless_runnable: true,
   });
 
   const waylodeVer = existsSync(waylodeBin) ? "local build" : null;
@@ -64,12 +65,15 @@ export function discoverLocalOssTools(waylodeBin = defaultWaylodeBinary()) {
     version: waylodeVer,
     license: "MIT OR Apache-2.0 (OSS)",
     kind: "app+cli",
+    headless_runnable: true,
   });
 
   for (const candidate of [
-    { id: "tig", name: "tig", license: "GPL-2.0 (OSS)" },
-    { id: "lazygit", name: "lazygit", license: "MIT (OSS)" },
-    { id: "gitui", name: "gitui", license: "MIT (OSS)" },
+    { id: "git-town", name: "git-town", license: "MIT (OSS)", kind: "cli", headless_runnable: true },
+    { id: "gix", name: "gitoxide (gix)", license: "MIT OR Apache-2.0 (OSS)", kind: "cli", headless_runnable: true },
+    { id: "tig", name: "tig", license: "GPL-2.0 (OSS)", kind: "tui", headless_runnable: false },
+    { id: "lazygit", name: "lazygit", license: "MIT (OSS)", kind: "tui", headless_runnable: false },
+    { id: "gitui", name: "gitui", license: "MIT (OSS)", kind: "tui", headless_runnable: false },
   ]) {
     const version = probeLocalBinary(candidate.id);
     if (version) {
@@ -79,11 +83,85 @@ export function discoverLocalOssTools(waylodeBin = defaultWaylodeBinary()) {
         binary: candidate.id,
         version,
         license: candidate.license,
-        kind: "tui",
+        kind: candidate.kind,
+        headless_runnable: candidate.headless_runnable,
       });
     }
   }
   return tools;
+}
+
+/**
+ * Builds the ordered list of benchmark cases for the discovered tools.
+ * Includes mandatory Waylode `status` and `commit-graph` cases when `waylode`
+ * is present, plus runnable headless OSS competitors (`git-town`, `gix`).
+ *
+ * @param {{ id: string, binary: string, version: string | null, headless_runnable?: boolean }[]} tools
+ * @param {string} repo
+ * @param {{ requireWaylode?: boolean }} [options]
+ */
+export function buildParityCases(tools, repo, options = {}) {
+  const waylodeTool = tools.find((t) => t.id === "waylode");
+  if (options.requireWaylode && !waylodeTool?.version) {
+    throw new Error(
+      `waylode binary not found at ${waylodeTool?.binary ?? "(unset)"}; pass --waylode-bin <path> or build waylode before running CI parity`,
+    );
+  }
+
+  /** @type {{ name: string, tool: string, bin: string, args: string[] }[]} */
+  const cases = [
+    {
+      name: "git log --topo-order -n 2000",
+      tool: "git",
+      bin: "git",
+      args: ["log", "--topo-order", "-n", "2000", "--format=%H%x01%P%x01%ct%x01%s"],
+    },
+    {
+      name: "git status --porcelain=v2",
+      tool: "git",
+      bin: "git",
+      args: ["status", "--porcelain=v2", "--branch"],
+    },
+  ];
+
+  if (waylodeTool?.version) {
+    cases.push(
+      {
+        name: "waylode status --json",
+        tool: "waylode",
+        bin: waylodeTool.binary,
+        args: ["status", "--repo", repo, "--json"],
+      },
+      {
+        name: "waylode commit-graph --limit 2000 --json",
+        tool: "waylode",
+        bin: waylodeTool.binary,
+        args: ["commit-graph", "--repo", repo, "--limit", "2000", "--json"],
+      },
+    );
+  }
+
+  const gitTown = tools.find((t) => t.id === "git-town" && t.version);
+  if (gitTown) {
+    cases.push({
+      name: "git-town status",
+      tool: "git-town",
+      bin: gitTown.binary,
+      args: ["status"],
+    });
+  }
+
+  const gix = tools.find((t) => t.id === "gix" && t.version);
+  if (gix) {
+    cases.push({
+      name: "gix status",
+      tool: "gix",
+      bin: gix.binary,
+      args: ["status"],
+    });
+  }
+
+  return cases;
 }
 
 /**
@@ -141,6 +219,7 @@ export function parseArgs(argv) {
     json: /** @type {string | null} */ (null),
     markdown: /** @type {string | null} */ (null),
     waylodeBin: defaultWaylodeBinary(),
+    requireWaylode: process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -157,6 +236,8 @@ export function parseArgs(argv) {
     } else if (arg === "--json") opts.json = path.resolve(next());
     else if (arg === "--markdown") opts.markdown = path.resolve(next());
     else if (arg === "--waylode-bin") opts.waylodeBin = path.resolve(next());
+    else if (arg === "--require-waylode") opts.requireWaylode = true;
+    else if (arg === "--allow-missing-waylode") opts.requireWaylode = false;
     else throw new Error(`unknown argument: ${arg}`);
   }
   return opts;
@@ -170,6 +251,14 @@ export function main(argv) {
   const gitTool = tools.find((t) => t.id === "git");
   if (!gitTool?.version) {
     console.error("bench-competitor-parity: git CLI not found on PATH");
+    return 2;
+  }
+
+  let cases;
+  try {
+    cases = buildParityCases(tools, opts.repo, { requireWaylode: opts.requireWaylode });
+  } catch (error) {
+    console.error(`bench-competitor-parity: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
 
@@ -191,29 +280,6 @@ export function main(argv) {
   const nullASum = summarizeNs(nullA);
   const nullBSum = summarizeNs(nullB);
   const noiseFloorNs = Math.abs(nullASum.min_ns - nullBSum.min_ns);
-
-  /** @type {{ name: string, bin: string, args: string[] }[]} */
-  const cases = [
-    {
-      name: "git log --topo-order -n 2000",
-      bin: "git",
-      args: ["log", "--topo-order", "-n", "2000", "--format=%H%x01%P%x01%ct%x01%s"],
-    },
-    {
-      name: "git status --porcelain=v2",
-      bin: "git",
-      args: ["status", "--porcelain=v2", "--branch"],
-    },
-  ];
-
-  const waylodeTool = tools.find((t) => t.id === "waylode");
-  if (waylodeTool?.version) {
-    cases.push({
-      name: "waylode status --json",
-      bin: waylodeTool.binary,
-      args: ["status", "--repo", opts.repo, "--json"],
-    });
-  }
 
   /** @type {Map<string, { ns: number[], bytes: number }>} */
   const collected = new Map(cases.map((c) => [c.name, { ns: [], bytes: 0 }]));
