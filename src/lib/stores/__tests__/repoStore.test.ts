@@ -2973,6 +2973,63 @@ describe("repoStore diff selection", () => {
     });
   });
 
+  it("forwards fixupMode amend and reword to cmd_commit and omits it for bare fixup", async () => {
+    const payloads: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        payloads.push({ cmd: "cmd_commit", args });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/fixup-modes");
+
+    await store.commit("feat: amended", false, null, false, null, {
+      fixupTarget: "deadbeef",
+      fixupMode: "amend",
+    });
+    await store.commit("feat: reworded", false, null, false, null, {
+      fixupTarget: "deadbeef",
+      fixupMode: "reword",
+    });
+    await store.commit("", false, null, false, null, {
+      fixupTarget: "deadbeef",
+    });
+
+    expect(payloads[0]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "feat: amended",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+        fixupMode: "amend",
+      },
+    });
+    expect(payloads[1]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "feat: reworded",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+        fixupMode: "reword",
+      },
+    });
+    expect(payloads[2]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+      },
+    });
+  });
+
   it("sends sign-off and a signing choice only when they were asked for", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const record = async (_cmd: string, args?: Record<string, unknown>) => {

@@ -1151,15 +1151,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
-      target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
+      target?: { fixupTarget?: string | null; fixupMode?: "amend" | "reword" | null; squashTarget?: string | null } | null,
       options?: CommitOptions | null,
     ) => {
       const fixupTarget = target?.fixupTarget ?? undefined;
+      const fixupMode = target?.fixupMode ?? undefined;
       const squashTarget = target?.squashTarget ?? undefined;
       const label = message.trim()
         ? message.split("\n")[0].slice(0, 80)
         : fixupTarget
-          ? `fixup! ${fixupTarget.slice(0, 8)}`
+          ? `${fixupMode ? `fixup=${fixupMode}!` : "fixup!"} ${fixupTarget.slice(0, 8)}`
           : squashTarget
             ? `squash! ${squashTarget.slice(0, 8)}`
             : amend
@@ -1174,6 +1175,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
+          ...(fixupMode ? { fixupMode } : {}),
           ...(squashTarget ? { squashTarget } : {}),
           ...commitOptionArgs(options),
         }),

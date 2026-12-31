@@ -340,7 +340,7 @@
             type="button"
             onclick={applyAutosquash}
             disabled={isExecuting || isLoadingRange || items.length === 0}
-            title="Reorder fixup! and squash! commits after their target commits"
+            title="Reorder fixup!, amend!, and squash! commits after their target commits"
             data-testid="rebase-autosquash-btn"
             class="gp-btn shrink-0"
             data-variant="secondary"
@@ -451,6 +451,7 @@
               <option value="Pick">pick</option>
               <option value="Squash">squash</option>
               <option value="Fixup">fixup</option>
+              <option value="FixupAmend">fixup -C</option>
               <option value="Reword">reword</option>
               <option value="Edit">edit</option>
               <option value="Drop">drop</option>
