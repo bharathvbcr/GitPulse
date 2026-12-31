@@ -310,7 +310,7 @@ fn a_waiting_scheduled_run_says_why_and_stops_saying_it_when_it_stops_waiting() 
     assert_eq!(started.history.len(), 1, "the run started: {started:?}");
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn enabled_schedules_are_refused_on_this_platform() {
     let (_temp, cleaner, root) = fixture();
@@ -3658,7 +3658,7 @@ fn a_disk_cause_brings_the_schedule_forward_once_per_gap() {
     // A save carrying the revision read before the bring-forward still lands.
     let mut open_page = cleaner.state().unwrap().config;
     open_page.next_run_at = later;
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         assert!(cleaner.save(open_page).is_ok());
     } else {
         // An enabled schedule is refused where there is no cleanup to run:
@@ -3782,7 +3782,7 @@ fn default_cleaner_config_and_effective_scopes_allow_worktree_caches_without_pre
 
     // Cleaner::ensure_managed_root and set_auto_worktree_caches persist cleanly.
     let managed = cleaner.ensure_managed_root(&root, now);
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         let state = managed.unwrap();
         assert!(state.config.enabled);
         assert!(state.config.auto_worktree_caches);

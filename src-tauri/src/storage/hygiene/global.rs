@@ -1165,7 +1165,7 @@ impl Cleaner {
             config: saved.config,
             history: saved.history,
             running,
-            supported: cfg!(unix),
+            supported: cfg!(any(unix, windows)),
             background_supported: super::background::supported(),
             background_error: saved.background_error,
             agent_rules: devmap_query::hygiene::AGENT_RULES.into(),
@@ -1224,9 +1224,7 @@ impl Cleaner {
     }
     pub fn save(&self, config: CleanerConfig) -> Result<CleanerState, CommandError> {
         if config.enabled && config.run_when_closed && !super::background::supported() {
-            return Err(
-                "Closed-app scheduling requires an installed macOS application bundle".into(),
-            );
+            return Err(super::background::unsupported_reason().into());
         }
         self.save_with_background(config, super::background::configure)
     }
@@ -1296,7 +1294,7 @@ impl Cleaner {
         config
             .long_lived_paths
             .retain(|p| distinct.insert(p.clone()));
-        if config.enabled && !cfg!(unix) {
+        if config.enabled && !cfg!(any(unix, windows)) {
             return Err("Scheduled cleanup is unavailable on this platform".into());
         }
         if config.enabled && config.next_run_at > super::now().saturating_add(366 * 86400) {
@@ -1934,7 +1932,7 @@ impl Cleaner {
         revision: u64,
         now: u64,
     ) -> Result<CleanerState, CommandError> {
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             return Err("Cleanup is unavailable on this platform".into());
         }
         if self.active.swap(true, Ordering::SeqCst) {

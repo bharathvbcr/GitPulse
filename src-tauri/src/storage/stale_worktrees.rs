@@ -31,9 +31,11 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Linked worktrees examined per report. Past it the rest are counted, not
-/// examined, and the report says so.
-const MAX_EXAMINED: usize = 64;
+/// Default linked worktrees examined per report (configurable via
+/// `fleet_limits.max_stale_worktree_scans`). Matches `MAX_DIRTY_SCANS` so
+/// 50- and 100-branch fleets scan completely while keeping pathological repos
+/// bounded. Past it the rest are counted, not examined, and the report says so.
+pub(crate) const MAX_EXAMINED: usize = 128;
 /// Total time spent sizing the stale ones; each gets the walk's own file cap.
 const SIZING_BUDGET: Duration = Duration::from_secs(60);
 /// Idle days every stale worktree needs, integrated or not. A worktree made
@@ -78,8 +80,13 @@ pub struct StaleWorktreeReport {
     pub idle_days: u32,
     /// Linked worktrees the repository lists.
     pub listed: u32,
-    /// Of those, how many were examined (at most 64).
+    /// Of those, how many were examined (bounded by
+    /// `fleet_limits.max_stale_worktree_scans`, default 128).
     pub examined: u32,
+    /// Whether linked worktree examination was cut off by the scan cap.
+    pub truncated: bool,
+    /// Linked worktrees past the scan cap that were not examined.
+    pub unexamined: u32,
     pub worktrees: Vec<StaleWorktree>,
     pub issues: Vec<String>,
 }
@@ -107,16 +114,53 @@ pub(crate) fn stale_worktrees_with(
     measure: bool,
     now: u64,
 ) -> Result<StaleWorktreeReport, CommandError> {
+    let max_examined = crate::tool_config::fleet_limits().max_stale_worktree_scans;
+    stale_worktrees_with_cap(
+        repo_path,
+        idle_days,
+        processes_in,
+        measure,
+        now,
+        max_examined,
+    )
+}
+
+pub(crate) fn stale_worktrees_with_cap(
+    repo_path: &str,
+    idle_days: u32,
+    processes_in: ProcessesIn<'_>,
+    measure: bool,
+    now: u64,
+    max_examined: usize,
+) -> Result<StaleWorktreeReport, CommandError> {
+    let max_examined = max_examined.max(1);
     let repo = git_cli::validate_repo(repo_path)?;
     let infos = crate::engine::worktree::list_worktrees_lite(&repo.to_string_lossy())?;
     let main = infos.iter().find(|i| i.is_main);
     let main_branch = main.and_then(|i| i.branch.clone());
-    let linked: Vec<_> = infos.iter().filter(|i| !i.is_main && !i.is_bare).collect();
+    let mut linked: Vec<_> = infos
+        .iter()
+        .filter(|i| !i.is_main && !i.is_bare)
+        .map(|info| (index_mtime(Path::new(&info.path)), info))
+        .collect();
+    // Examine the oldest-touched linked worktrees first so any cap still
+    // prioritizes the most likely stale candidates deterministically.
+    linked.sort_by(|(a_mtime, a_info), (b_mtime, b_info)| {
+        match (a_mtime, b_mtime) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| a_info.path.cmp(&b_info.path))
+    });
     let mut report = StaleWorktreeReport {
         repo_path: repo.to_string_lossy().into_owned(),
         idle_days,
         listed: u32::try_from(linked.len()).unwrap_or(u32::MAX),
         examined: 0,
+        truncated: false,
+        unexamined: 0,
         worktrees: vec![],
         issues: vec![],
     };
@@ -141,7 +185,7 @@ pub(crate) fn stale_worktrees_with(
         ));
     }
     let sizing_deadline = Instant::now() + SIZING_BUDGET;
-    for info in linked.iter().take(MAX_EXAMINED) {
+    for (_, info) in linked.iter().take(max_examined) {
         report.examined += 1;
         let path = Path::new(&info.path);
         let mut row = StaleWorktree {
@@ -279,13 +323,26 @@ pub(crate) fn stale_worktrees_with(
         }
         report.worktrees.push(row);
     }
-    if linked.len() > MAX_EXAMINED {
+    let unexamined_count = linked.len().saturating_sub(max_examined);
+    report.unexamined = u32::try_from(unexamined_count).unwrap_or(u32::MAX);
+    report.truncated = unexamined_count > 0;
+    if unexamined_count > 0 {
         report.issues.push(format!(
-            "{} linked worktree(s) past the first {MAX_EXAMINED} were not examined",
-            linked.len() - MAX_EXAMINED
+            "{unexamined_count} linked worktree(s) past the first {max_examined} were not examined"
         ));
     }
     Ok(report)
+}
+
+/// Modification time of a linked worktree's index file, read directly from its
+/// private git directory without spawning git. Returns `None` when the
+/// worktree or its index is missing or unreadable.
+fn index_mtime(worktree: &Path) -> Option<std::time::SystemTime> {
+    let (private, _) = crate::repository_trust::git_directories(worktree).ok()?;
+    std::fs::metadata(private.join("index"))
+        .ok()?
+        .modified()
+        .ok()
 }
 
 /// The later of the worktree's HEAD commit time and its index file's
@@ -610,6 +667,107 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("git worktree prune")),
             "{done:?}"
+        );
+    }
+
+    #[test]
+    fn hundred_stale_linked_worktrees_are_all_examined_without_truncation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_cli::git_global(&["init", "-q", "-b", "main", repo.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        for i in 0..100 {
+            let name = format!("wt-{i:03}");
+            let wt = root.join(&name);
+            git(
+                &repo,
+                &["worktree", "add", "-q", "-b", &name, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+        }
+
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report =
+            stale_worktrees_with(repo.to_str().unwrap(), 7, none, false, later(2)).unwrap();
+        assert_eq!(report.listed, 100);
+        assert_eq!(report.examined, 100);
+        assert!(!report.truncated);
+        assert_eq!(report.unexamined, 0);
+        assert_eq!(report.worktrees.len(), 100);
+        assert!(
+            report.worktrees.iter().all(|w| w.stale),
+            "all 100 integrated idle worktrees should be stale"
+        );
+    }
+
+    #[test]
+    fn fleet_limits_max_stale_worktree_scans_overrides_and_reports_truncation_oldest_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_cli::git_global(&["init", "-q", "-b", "main", repo.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        let base_time = std::time::SystemTime::now() - Duration::from_secs(10 * 86_400);
+        // Deliberately assign older index mtimes to higher-named worktrees so
+        // alphabetical order differs from oldest-index order.
+        let names = ["wt-a", "wt-b", "wt-c", "wt-d", "wt-e"];
+        for (idx, name) in names.iter().enumerate() {
+            let wt = root.join(name);
+            git(
+                &repo,
+                &["worktree", "add", "-q", "-b", name, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+            let (private, _) = crate::repository_trust::git_directories(&wt).unwrap();
+            let offset = Duration::from_secs(((names.len() - idx) * 3600) as u64);
+            crate::test_support::set_modified(&private.join("index"), base_time + offset).unwrap();
+        }
+
+        let limits = crate::tool_config::FleetLimits::from_stored(serde_json::json!({
+            "max_stale_worktree_scans": 2
+        }));
+        assert_eq!(limits.max_stale_worktree_scans, 2);
+
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report = stale_worktrees_with_cap(
+            repo.to_str().unwrap(),
+            7,
+            none,
+            false,
+            later(2),
+            limits.max_stale_worktree_scans,
+        )
+        .unwrap();
+        assert_eq!(report.listed, 5);
+        assert_eq!(report.examined, 2);
+        assert!(report.truncated);
+        assert_eq!(report.unexamined, 3);
+        assert_eq!(report.worktrees.len(), 2);
+        // wt-e and wt-d had the oldest index modification times.
+        let examined_names: Vec<&str> = report
+            .worktrees
+            .iter()
+            .map(|w| Path::new(&w.path).file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(examined_names, vec!["wt-e", "wt-d"]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.contains("3 linked worktree(s) past the first 2")),
+            "{:?}",
+            report.issues
         );
     }
 }
