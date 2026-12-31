@@ -3301,7 +3301,11 @@ mod tests {
     #[cfg(unix)]
     fn merge_a_landed_lane_again(
         branch: &str,
-        judge: &dyn Fn(&Path, &str, &GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
+        judge: &dyn Fn(
+            &std::path::Path,
+            &str,
+            &GateArgv<'_>,
+        ) -> Result<crate::harness::PolicyVerdict, String>,
     ) -> Guarded<crate::engine::worktree::MergeTeardownResult> {
         use crate::test_support::git_in;
         let dir = crate::test_support::git_repo();
