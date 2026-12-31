@@ -57,7 +57,8 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { restoreFocusTo, type PopoverAnchor } from "../../ui/popover";
   import { focusTabAt, handleTablistKeydown } from "../../dom/tablist";
-  import { bindHorizontalWheel, observeOverflow } from "../../dom/overflowHint";
+  import { observeOverflow } from "../../dom/overflowHint";
+  import { ownScroll } from "../../dom/ownedScroll";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import EmptyState from "../EmptyState.svelte";
   import LanguageLogo from "../LanguageLogo.svelte";
@@ -471,7 +472,7 @@
            the roving tabindex on the tabs is what the user lands on. -->
       <div
         bind:this={tabStrip}
-        {@attach (el: HTMLDivElement) => bindHorizontalWheel(el)}
+        {@attach (el: HTMLDivElement) => ownScroll(el, "x")}
         class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-1"
         role="tablist"
         aria-label="Open files{groupLabel}"

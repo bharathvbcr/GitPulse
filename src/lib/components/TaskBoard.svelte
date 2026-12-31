@@ -121,7 +121,7 @@
   } from "../workbench/taskTabs";
   import { focusTabAt, handleTablistKeydown } from "../dom/tablist";
   import ScrollCue from "./ScrollCue.svelte";
-  import { bindHorizontalWheel } from "../dom/overflowHint";
+  import { ownScroll } from "../dom/ownedScroll";
   import TaskActionDialog from "./TaskActionDialog.svelte";
   import TaskMergeDialog from "./TaskMergeDialog.svelte";
   import CardVerdict from "./CardVerdict.svelte";
@@ -3741,7 +3741,7 @@
       <div class="task-tabs">
         <div
           bind:this={tabStrip}
-          {@attach (el: HTMLDivElement) => bindHorizontalWheel(el)}
+          {@attach (el: HTMLDivElement) => ownScroll(el, "x")}
           class="task-tab-strip gp-header-scroll"
           role="tablist"
           aria-label="Open tasks"

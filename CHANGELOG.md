@@ -704,7 +704,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A check that leaves tracked files changed no longer passes a merge.** The Land Queue
   and the other checks before a merge used to accept one whose steps changed the code and
   then passed, and landed the code as it was before. The refusal names the files. A change
-  that a later step takes back is not noticed.
+  that a later step takes back is not noticed. This holds for every merge that is checked,
+  settled by rule or not: commit an outdated lockfile first, and use steps that do not
+  rewrite one, such as `npm ci` and `cargo test --locked`.
 - **`waylode proposals sweep`** stops when the default branch cannot be read, instead of
   sweeping `main`.
 - **A push goes where you chose, and says where.** The first push of a branch follows
@@ -935,6 +937,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Tabs and lists stay painted while a loaded Mac scrolls them.** The tab strips, the
+  sidebar, diffs and other long lists could go blank until the machine caught up. On macOS
+  Waylode now scrolls them itself and draws their scrollbars; the wheel, the scroll keys
+  and dragging a selection past the edge work as before.
 - **A weakened Manvi pull request review says so.** The result now names what Manvi
   reported: a dropped answer format, unreadable notes from earlier reviews, limits
   that findings or reviewers reached, and findings that are missing from its list. Before,

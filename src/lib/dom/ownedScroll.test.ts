@@ -32,8 +32,19 @@ class Box {
     this.listeners.get(type)?.delete(fn);
     if (this.listeners.get(type)?.size === 0) this.listeners.delete(type);
   }
+  /** One document for all, reached by bubbling past the last parent. */
+  get ownerDocument() { return page; }
+  isConnected = true;
   own(axis: "x" | "y" = "y") { return ownScroll(this as unknown as HTMLElement, axis, true); }
 }
+
+const heardByPage = new Map<string, Set<(event: unknown) => void>>();
+const page = {
+  body: null as Box | null,
+  documentElement: null as Box | null,
+  addEventListener(type: string, fn: (event: unknown) => void) { heardByPage.set(type, (heardByPage.get(type) ?? new Set()).add(fn)); },
+  removeEventListener(type: string, fn: (event: unknown) => void) { heardByPage.get(type)?.delete(fn); },
+};
 
 function fire(type: string, target: Box, init: Record<string, unknown>) {
   const event = {
@@ -42,6 +53,7 @@ function fire(type: string, target: Box, init: Record<string, unknown>) {
     preventDefault() { event.defaultPrevented = true; }, ...init,
   };
   for (let n: Box | null = target; n; n = n.parentElement) n.listeners.get(type)?.forEach((fn) => fn(event));
+  heardByPage.get(type)?.forEach((fn) => fn({ ...event, currentTarget: page }));
   return event;
 }
 let clock = 0;
@@ -141,6 +153,79 @@ describe("ownScroll", () => {
     fire("keydown", button, { key: "PageDown" });
     vi.runAllTimers();
     expect(list.scrollTop).toBe(87.5);
+  });
+});
+
+describe("scroll keys with nothing focused", () => {
+  let list: Box, row: Box, body: Box;
+  const press = (target: Box) => fire("mousedown", target, { button: 1 });
+  const key = (name: string, init = {}) => { fire("keydown", body, { key: name, ...init }); vi.runAllTimers(); };
+
+  beforeEach(() => {
+    body = new Box();
+    page.body = body;
+    list = new Box(100, 1000).inside(body);
+    list.scrollWidth = 400;
+    row = new Box().inside(list);
+  });
+
+  it("scroll the list pressed last, both ways, after its row has gone", () => {
+    list.own("y"); list.own("x");
+    key("PageDown");
+    expect(list.scrollTop).toBe(0);
+    press(row);
+    row.parentElement = null;
+    key("PageDown");
+    key("ArrowRight");
+    expect([list.scrollTop, list.scrollLeft]).toEqual([87.5, 40]);
+  });
+
+  it("move only the innermost list, and the one around it once that is at its end", () => {
+    const panel = new Box(100, 1000).inside(body);
+    list.inside(panel);
+    list.own(); panel.own();
+    press(row);
+    key("End");
+    expect([list.scrollTop, panel.scrollTop]).toEqual([900, 0]);
+    key("ArrowDown");
+    expect([list.scrollTop, panel.scrollTop]).toEqual([900, 40]);
+  });
+
+  it("are left alone after a press elsewhere, in a hidden or removed list, and when claimed", () => {
+    list.own();
+    press(row);
+    key("End", { defaultPrevented: true });
+    list.isConnected = false;
+    key("End");
+    list.isConnected = true;
+    press(new Box().inside(body));
+    key("End");
+    const hidden = new Box(0, 1000).inside(body);
+    hidden.own();
+    press(hidden);
+    key("End");
+    expect([list.scrollTop, hidden.scrollTop]).toEqual([0, 0]);
+  });
+
+  it("are not taken from something that has the focus", () => {
+    list.own();
+    press(row);
+    fire("keydown", new Box().inside(body), { key: "End" });
+    vi.runAllTimers();
+    expect(list.scrollTop).toBe(0);
+  });
+
+  it("cost a page nothing once its last list is gone", () => {
+    const before = heardByPage.get("keydown")?.size ?? 0;
+    const elsewhere = { ...page, heard: new Set<string>(),
+      addEventListener(type: string) { this.heard.add(type); }, removeEventListener(type: string) { this.heard.delete(type); } };
+    Object.defineProperty(list, "ownerDocument", { value: elsewhere });
+    const stops = [list.own("y"), list.own("x")];
+    expect([...elsewhere.heard].sort()).toEqual(["keydown", "mousedown"]);
+    stops[0]();
+    expect(elsewhere.heard.size).toBe(2);
+    stops[1]();
+    expect([elsewhere.heard.size, heardByPage.get("keydown")?.size ?? 0]).toEqual([0, before]);
   });
 });
 

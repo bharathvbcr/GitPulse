@@ -153,6 +153,63 @@ function followSelection(press: MouseEvent, el: HTMLElement, axis: OverflowAxis)
   return stop;
 }
 
+type KeyAnswer = (event: KeyboardEvent, from: Element | null) => void;
+
+/** What answers the scroll keys for each box the page scrolls. */
+const keyAnswers = new WeakMap<Element, Set<KeyAnswer>>();
+/** The boxes around the last press, innermost first. */
+let lastPressed: HTMLElement[] = [];
+/** How many boxes a document has. Its listeners live as long as there is one. */
+const boxesIn = new WeakMap<Document, number>();
+
+function onDocumentPress(event: MouseEvent): void {
+  lastPressed = [];
+  for (let node = event.target instanceof Element ? event.target : null; node; node = node.parentElement) {
+    if (keyAnswers.has(node)) lastPressed.push(node as HTMLElement);
+  }
+}
+
+/**
+ * With nothing focused a key goes to the body, past every list. WebKit then
+ * scrolls the box pressed last, but only one it scrolls itself. The boxes are
+ * remembered and not the row: a virtual list drops the row once it scrolls.
+ */
+function onDocumentKey(event: KeyboardEvent): void {
+  const doc = event.currentTarget as Document;
+  if (event.target !== doc.body && event.target !== doc.documentElement) return;
+  for (const el of lastPressed) {
+    // A pane kept mounted while another is shown has no size.
+    if (!el.isConnected || el.clientHeight === 0) continue;
+    keyAnswers.get(el)?.forEach((answer) => answer(event, null));
+  }
+}
+
+function answerKeys(el: HTMLElement, answer: KeyAnswer): () => void {
+  const doc = el.ownerDocument;
+  const answers = keyAnswers.get(el) ?? new Set<KeyAnswer>();
+  keyAnswers.set(el, answers.add(answer));
+  const before = boxesIn.get(doc) ?? 0;
+  boxesIn.set(doc, before + 1);
+  if (before === 0) {
+    // Captured: a row may keep its press to itself.
+    doc.addEventListener("mousedown", onDocumentPress, true);
+    doc.addEventListener("keydown", onDocumentKey);
+  }
+  return () => {
+    answers.delete(answer);
+    if (answers.size === 0) {
+      keyAnswers.delete(el);
+      lastPressed = lastPressed.filter((box) => box !== el);
+    }
+    const left = (boxesIn.get(doc) ?? 1) - 1;
+    boxesIn.set(doc, left);
+    if (left === 0) {
+      doc.removeEventListener("mousedown", onDocumentPress, true);
+      doc.removeEventListener("keydown", onDocumentKey);
+    }
+  };
+}
+
 /** Takes over a box's scrolling along one axis on macOS; elsewhere it does nothing. */
 export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()): () => void {
   if (!mac) return () => {};
@@ -179,8 +236,7 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
 
   // Decided after every other listener has run: a list that moves its own
   // selection with the arrows cancels the key, often further up the page.
-  const onKey = (event: KeyboardEvent) => {
-    const target = event.target instanceof Element ? event.target : null;
+  const answerKey: KeyAnswer = (event, target) => {
     if (target?.closest(TYPES_INTO) || (event.key === " " && target?.closest(PRESSED_BY_SPACE))) return;
     if (keyTarget(event) === null) return;
     setTimeout(() => {
@@ -192,6 +248,7 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
       scrollTo(el, axis, to);
     }, 0);
   };
+  const onKey = (event: KeyboardEvent) => answerKey(event, event.target instanceof Element ? event.target : null);
 
   let unfollow = () => {};
   const onPress = (event: MouseEvent) => {
@@ -205,10 +262,12 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
   el.addEventListener("wheel", onWheel, { passive: false });
   el.addEventListener("mousedown", onPress);
   el.addEventListener("keydown", onKey);
+  const stopAnswering = answerKeys(el, answerKey);
   el.toggleAttribute(OWNED_SCROLL[axis], true);
   return () => {
     el.removeEventListener("wheel", onWheel);
     el.removeEventListener("keydown", onKey);
+    stopAnswering();
     el.removeEventListener("mousedown", onPress);
     unfollow();
     el.toggleAttribute(OWNED_SCROLL[axis], false);
