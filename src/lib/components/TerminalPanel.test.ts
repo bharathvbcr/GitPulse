@@ -1017,6 +1017,13 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
   });
 
+  it("renders No gate badge in MaviPane for unchecked or SSH Mavi threads via the shared helper", () => {
+    const maviPaneSource = readFileSync(new URL("./mavi/MaviPane.svelte", import.meta.url), "utf8");
+    expect(maviPaneSource).toContain('import { maviGatePostureBadge } from "../../terminal/dockAgents";');
+    expect(maviPaneSource).toContain("maviGatePostureBadge(summary)");
+    expect(maviPaneSource).toContain('data-testid="mavi-thread-no-gate"');
+  });
+
   // O1: the isolation badge comes from what the session's own start reported,
   // through the same helper module, never from the launcher or the saved policy.
   it("labels a tab's reduced isolation from what its session reported", () => {

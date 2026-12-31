@@ -1196,6 +1196,7 @@ fn start_inner(
     }
     // What a local agent has passed of `launch_guard` so far.
     let mut prepared = None;
+    let mut local_hook = HookInjection::NotApplicable;
     let (target, claude_local_command, remote) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -1208,10 +1209,9 @@ fn start_inner(
             let collision_policy = request.collision_policy(every_agent);
             let hook = match request.backend {
                 MaviBackend::Claude => claude_hook::for_launch("claude"),
-                MaviBackend::Codex if collision_policy != CollisionPolicy::Disabled => {
-                    claude_hook::for_collision_guard("codex")
-                }
-                _ => HookInjection::NotApplicable,
+                MaviBackend::Codex => claude_hook::for_launch("codex"),
+                MaviBackend::Acp => claude_hook::for_launch("acp"),
+                MaviBackend::Manvi => HookInjection::NotApplicable,
             };
             if let HookInjection::BinaryMissing(reason) = &hook {
                 if request.backend == MaviBackend::Claude {
@@ -1222,10 +1222,12 @@ fn start_inner(
                     unchecked_commands = true;
                 } else {
                     notices.push(format!(
-                        "Pushes from this chat are not checked against other agents' work: {reason}."
+                        "Commands in this chat are not checked by Waylode's shell gate: {reason}."
                     ));
+                    unchecked_commands = true;
                 }
             }
+            local_hook = hook.clone();
             let launch = launch_guard::prepare(LaunchGuardRequest {
                 trusted_repo,
                 provider: match request.backend {
@@ -1287,6 +1289,9 @@ fn start_inner(
             (MaviTarget::Local { root: root_text }, cmd, None)
         }
         (None, Some(host)) => {
+            // Remote SSH sessions do not upload a hook binary; mark them
+            // unchecked so the UI displays a truthful `No gate` badge.
+            unchecked_commands = true;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -1574,6 +1579,28 @@ fn start_inner(
                     owner.into(),
                 ));
             }
+            let on_host = isolation_spec.as_ref().is_none_or(|spec| {
+                spec.effective().posture != crate::isolation::policy::IsolationPosture::Container
+            });
+            if on_host {
+                match claude_hook::shell_gate_env("codex", &local_hook) {
+                    Ok(shell_env) => {
+                        for (k, v) in shell_env {
+                            cfg.env.push((k.into(), v.into()));
+                        }
+                    }
+                    Err(reason) => {
+                        if !unchecked_commands {
+                            notices.push(format!(
+                                "Commands in this chat are not checked by Waylode's shell gate: {reason}."
+                            ));
+                        }
+                        unchecked_commands = true;
+                    }
+                }
+            } else {
+                unchecked_commands = true;
+            }
             permit.apply_to_codex_config(&mut cfg);
             let session = Session::spawn_codex(
                 id.clone(),
@@ -1647,6 +1674,21 @@ fn start_inner(
                     crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_owned(),
                     owner,
                 );
+            }
+            match claude_hook::shell_gate_env("acp", &local_hook) {
+                Ok(shell_env) => {
+                    for (k, v) in shell_env {
+                        cfg.env.insert(k, v);
+                    }
+                }
+                Err(reason) => {
+                    if !unchecked_commands {
+                        notices.push(format!(
+                            "Commands in this chat are not checked by Waylode's shell gate: {reason}."
+                        ));
+                    }
+                    unchecked_commands = true;
+                }
             }
             notices.extend(
                 session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())

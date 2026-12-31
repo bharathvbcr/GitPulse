@@ -328,20 +328,39 @@ export function oscAttentionLabel(status: AgentOscStatus | null | undefined): st
  */
 export type GatePosture = "none" | "advisory" | "enforced";
 
+/** Runtime signals that affect whether a session's pre-execution gate is active. */
+export interface GatePostureOptions {
+  /** True when the host reported that command gating could not be attached. */
+  readonly commandsUnchecked?: boolean;
+  /** True when the session runs over SSH without a remote gate binary. */
+  readonly ssh?: boolean;
+  /** Explicit runtime status of the `waylode-shell-gate` wrapper shim. */
+  readonly shellGateActive?: boolean;
+}
+
 /**
- * The gate posture of a local session started by `launcher`, or null when
+ * The gate posture of a session started by `launcher`, or null when
  * this build states none for it. The dock tab and the Agents row both ask
  * here, so the two can never disagree (spec 004 [T-05]).
  *
  * - Claude Code runs Waylode's command gate as its `PreToolUse` hook: advisory.
+ * - Local Codex and Grok run Waylode's `waylode-shell-gate` wrapper shim when
+ *   active: advisory; when wrapper injection fails or the session is unchecked,
+ *   posture drops to `none`.
  * - Antigravity (`agy`) registers no `PreToolUse` hook (`workbench/agy_plugin.rs`:
  *   Antigravity 2.32.1 denies every answer that is not "allow"), so no gate runs.
+ * - Remote SSH sessions without a remote gate binary always have posture `none`.
  *
  * Every other launcher is left unstated: no badge is better than a guessed one.
  */
-export function sessionGatePosture(launcher: TabKind): GatePosture | null {
+export function sessionGatePosture(launcher: TabKind, options?: GatePostureOptions): GatePosture | null {
+  if (options?.commandsUnchecked || options?.ssh || options?.shellGateActive === false) {
+    return "none";
+  }
   switch (launcher) {
     case "claude":
+    case "codex":
+    case "grok":
       return "advisory";
     case "agy":
       return "none";
@@ -358,12 +377,34 @@ export interface GatePostureBadge {
 
 export const NO_GATE_LABEL = "No gate";
 
-export function gatePostureBadge(launcher: TabKind): GatePostureBadge | null {
-  if (sessionGatePosture(launcher) !== "none") return null;
+export function gatePostureBadge(launcher: TabKind, options?: GatePostureOptions): GatePostureBadge | null {
+  if (sessionGatePosture(launcher, options) !== "none") return null;
+  const title = options?.ssh
+    ? "Waylode's command gate does not run on remote SSH sessions without a remote gate binary, so commands are not checked before they run."
+    : options?.commandsUnchecked || options?.shellGateActive === false
+      ? "Waylode's command gate couldn't be attached to this session, so its commands are not checked before they run."
+      : "Waylode's command gate does not run for this agent: it has no pre-tool hook, so its commands and edits are not checked before they run. Waylode still records the files it edits.";
   return {
     label: NO_GATE_LABEL,
-    title:
-      "Waylode's command gate does not run for this agent: it has no pre-tool hook, so its commands and edits are not checked before they run. Waylode still records the files it edits.",
+    title,
+  };
+}
+
+/**
+ * The posture badge for a Mavi thread summary: shows `No gate` whenever the
+ * host reported `commands_unchecked` or the thread runs over SSH.
+ */
+export function maviGatePostureBadge(
+  summary: { readonly commands_unchecked?: boolean; readonly target?: { readonly kind: string } } | null | undefined,
+): GatePostureBadge | null {
+  if (!summary) return null;
+  const ssh = summary.target?.kind === "ssh";
+  if (!summary.commands_unchecked && !ssh) return null;
+  return {
+    label: NO_GATE_LABEL,
+    title: ssh
+      ? "Waylode's command gate does not run on remote SSH threads without a remote gate binary, so commands are not checked before they run."
+      : "Waylode's command gate couldn't be attached to this thread, so its commands are not checked before they run.",
   };
 }
 

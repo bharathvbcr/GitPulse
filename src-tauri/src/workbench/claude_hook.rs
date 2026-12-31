@@ -429,25 +429,91 @@ pub(crate) fn for_collision_guard(provider: &str) -> HookInjection {
     decision
 }
 
-/// What `provider`'s chat thread does about the Claude `--settings` hook. Only
-/// Claude Code accepts inline `--settings` hooks on the CLI. The binary has to
-/// have said what it is: without it a thread starts only where a person approves
-/// the agent's steps, and it says so.
+/// Providers that receive Waylode's pre-execution shell wrapper
+/// (`waylode-shell-gate` via `SHELL`) when the hook binary is verified.
+pub(crate) fn uses_shell_gate(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "codex" | "grok" | "acp"
+    )
+}
+
+/// Whether `provider` receives either Claude `--settings` hooks or the
+/// `waylode-shell-gate` shell wrapper.
+pub(crate) fn supports_command_gate(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("claude") || uses_shell_gate(provider)
+}
+
+/// What `provider`'s chat thread does about command-gate hook/shim injection.
+/// Claude Code accepts inline `--settings` hooks; local `codex`, `grok`, and
+/// `acp` receive the `waylode-shell-gate` shell wrapper shim. The binary has
+/// to have said what it is: without it a thread runs unchecked and says so.
 #[cfg(any(feature = "gui", test))]
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !supports_command_gate(provider) {
         return HookInjection::NotApplicable;
     }
     decide(identified_binary())
 }
 
-/// The Claude `--settings` hook for a terminal whose start has already looked for
-/// the collision guard's binary, so that a program slow to answer is asked once.
+/// The command-gate injection for a terminal whose start has already looked
+/// for the collision guard's binary, so that a program slow to answer is asked
+/// once.
 pub(crate) fn launch_from(provider: &str, found: &HookInjection) -> HookInjection {
+    if !supports_command_gate(provider) {
+        return HookInjection::NotApplicable;
+    }
     match found {
-        _ if provider != "claude" => HookInjection::NotApplicable,
-        HookInjection::NotApplicable => for_collision_guard(provider),
+        HookInjection::NotApplicable => {
+            if provider.trim().eq_ignore_ascii_case("claude") {
+                for_collision_guard(provider)
+            } else {
+                decide(binary_by(not_another_program))
+            }
+        }
         found => found.clone(),
+    }
+}
+
+/// Materializes the `waylode-shell-gate` shim and returns the `SHELL` /
+/// `WAYLODE_SHELL_GATE_REAL_SHELL` environment overrides for a local
+/// non-Claude provider (`codex`, `grok`, `acp`).
+pub(crate) fn shell_gate_env(
+    provider: &str,
+    hook: &HookInjection,
+) -> Result<Vec<(String, String)>, String> {
+    let config_dir = crate::path_layout::state_dir();
+    let current_shell = std::env::var_os("SHELL");
+    let existing_real = std::env::var_os(crate::hooks::shell_gate::REAL_SHELL_ENV);
+    shell_gate_env_in(
+        provider,
+        hook,
+        config_dir.as_deref(),
+        current_shell.as_deref(),
+        existing_real.as_deref(),
+    )
+}
+
+/// [`shell_gate_env`] with explicit directory and shell inputs for testing.
+pub(crate) fn shell_gate_env_in(
+    provider: &str,
+    hook: &HookInjection,
+    config_dir: Option<&Path>,
+    current_shell: Option<&std::ffi::OsStr>,
+    existing_real: Option<&std::ffi::OsStr>,
+) -> Result<Vec<(String, String)>, String> {
+    if !uses_shell_gate(provider) {
+        return Ok(Vec::new());
+    }
+    match hook {
+        HookInjection::Inject(binary) => crate::hooks::shell_gate::launch_env_for_binary(
+            config_dir,
+            binary,
+            current_shell,
+            existing_real,
+        ),
+        HookInjection::BinaryMissing(reason) => Err(reason.clone()),
+        HookInjection::NotApplicable => Ok(Vec::new()),
     }
 }
 
@@ -1623,9 +1689,19 @@ mod tests {
     }
 
     #[test]
-    fn other_providers_are_never_injected() {
-        assert_eq!(for_launch("codex"), HookInjection::NotApplicable);
+    fn ungated_providers_stay_not_applicable_while_shell_gate_providers_resolve() {
         assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("shell"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("manvi"), HookInjection::NotApplicable);
+        assert!(uses_shell_gate("codex"));
+        assert!(uses_shell_gate("grok"));
+        assert!(uses_shell_gate("acp"));
+        assert!(!uses_shell_gate("claude"));
+        assert!(!uses_shell_gate("agy"));
+        // `codex`, `grok`, and `acp` no longer short-circuit to NotApplicable.
+        assert_ne!(for_launch("codex"), HookInjection::NotApplicable);
+        assert_ne!(for_launch("grok"), HookInjection::NotApplicable);
+        assert_ne!(for_launch("acp"), HookInjection::NotApplicable);
     }
 
     #[test]
@@ -2006,5 +2082,69 @@ mod tests {
         let serialized_rm = serde_json::to_string(&after_remove).unwrap();
         assert!(serialized_rm.contains("/usr/local/bin/my-linter check"));
         assert!(!serialized_rm.contains("waylode-hook"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_gate_env_injects_shim_for_local_codex_and_grok_and_fails_cleanly_when_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_hook = dir.path().join("fake-waylode-hook");
+        std::fs::write(
+            &fake_hook,
+            "#!/bin/sh\necho 'waylode-hook 0.2.0'\necho 'subcommands: collision-guard, command-gate, lease, git-wrapper, waylode-shell-gate'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hook, perms).unwrap();
+
+        let state_dir = dir.path().join("state");
+        let injected = HookInjection::Inject(fake_hook.clone());
+        for provider in ["codex", "grok", "acp"] {
+            let env = shell_gate_env_in(
+                provider,
+                &injected,
+                Some(&state_dir),
+                Some(std::ffi::OsStr::new("/bin/zsh")),
+                None,
+            )
+            .expect("shell gate env for local non-Claude provider");
+            let shell = env
+                .iter()
+                .find(|(k, _)| k == "SHELL")
+                .map(|(_, v)| v.as_str());
+            let real = env
+                .iter()
+                .find(|(k, _)| k == crate::hooks::shell_gate::REAL_SHELL_ENV)
+                .map(|(_, v)| v.as_str());
+            assert_eq!(
+                shell,
+                Some(
+                    crate::hooks::shell_gate::shim_path(&state_dir)
+                        .to_string_lossy()
+                        .as_ref()
+                ),
+                "{provider}"
+            );
+            assert_eq!(real, Some("/bin/zsh"), "{provider}");
+        }
+
+        // Claude and agy do not receive the shell-gate shim env.
+        assert!(
+            shell_gate_env_in("claude", &injected, Some(&state_dir), None, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            shell_gate_env_in("agy", &injected, Some(&state_dir), None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Missing hook binary returns Err so caller falls back cleanly / marks unchecked.
+        let missing = HookInjection::BinaryMissing("not installed".into());
+        assert!(shell_gate_env_in("codex", &missing, Some(&state_dir), None, None).is_err());
+        assert!(shell_gate_env_in("grok", &missing, Some(&state_dir), None, None).is_err());
     }
 }
