@@ -87,7 +87,7 @@ const MAX_POLICY_CHARS: usize = 4000;
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
-pub(crate) type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
+pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
 /// Backend agent runtime powering a Mavi thread.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl From<DelegateBackend> for MaviBackend {
 
 /// Which thread a session belongs to, fixed when it starts.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ThreadTies {
+pub struct ThreadTies {
     /// The page's key for the thread, the same across resumes.
     pub thread_key: Option<String>,
     /// The key of the thread that delegated this one. Set only by the host.
@@ -160,6 +160,9 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Fast SSH retries exhausted; remote relay may still be running, waiting
+    /// for OS wake, network return, or manual Reconnect.
+    Disconnected,
     Ended,
 }
 
@@ -471,6 +474,9 @@ struct Core {
     /// The agent is saying something in a turn nobody here sent (see
     /// `turn_ends`): the phase stays `Idle`, but it is not between turns.
     own_turn: bool,
+    /// Phase before entering [`MaviPhase::Disconnected`], restored when a live
+    /// remote relay reattaches.
+    pre_disconnect_phase: Option<MaviPhase>,
     limit: usage_limit::Limit,
 }
 
@@ -611,13 +617,13 @@ impl Core {
 /// and the thread's current mode and model (`Core::mode` and `Core::model`,
 /// which a live switch may have changed since start) so the relaunched agent
 /// runs in those.
-pub(crate) type ReconnectFactory =
+pub type ReconnectFactory =
     Arc<dyn Fn(Option<&str>, &str, Option<&str>) -> Result<Command, String> + Send + Sync>;
 
 /// Bounded auto-reconnect policy for transient transport drops (e.g. Mavi SSH
 /// over VPN/sleep-wake).
 #[derive(Clone)]
-pub(crate) struct ReconnectPolicy {
+pub struct ReconnectPolicy {
     pub delays: Vec<Duration>,
     /// Minimum child uptime before consecutive reconnect attempts reset to 0.
     pub stable_after: Duration,
@@ -627,7 +633,7 @@ pub(crate) struct ReconnectPolicy {
 /// Ends what the session may have left running on its host, and removes the
 /// attachment directory given to it. `Err` when that could not be done, or not
 /// confirmed.
-pub(crate) type EndRemote = Box<EndRemoteFn>;
+pub type EndRemote = Box<EndRemoteFn>;
 
 type EndRemoteFn = dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync;
 
@@ -648,8 +654,10 @@ struct RemoteEnd {
 
 /// Refuses what a thread cannot do while its connection is being brought back.
 const RECONNECTING: &str = "Reconnecting SSH session; try again in a moment.";
+/// Refuses what a thread cannot do while parked in [`MaviPhase::Disconnected`].
+const DISCONNECTED: &str = "Disconnected from the host; reconnect to continue.";
 
-pub(crate) struct Session {
+pub struct Session {
     pub id: String,
     pub backend: MaviBackend,
     pub target: MaviTarget,
@@ -687,6 +695,11 @@ pub(crate) struct Session {
     core: Mutex<Core>,
     /// Told each time a request's check is done.
     gated: Condvar,
+    /// Signals a parked `Disconnected` wait loop to attempt a fresh reconnect
+    /// cycle (on OS wake, network return, or manual Reconnect).
+    wake_reconnect: (Mutex<bool>, Condvar),
+    /// Highest remote relay sequence number acknowledged by this session.
+    last_relay_seq: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     judge: Mutex<Option<Judge>>,
     /// What this thread last told the notification hub it stands asking for
@@ -896,10 +909,17 @@ pub(crate) enum Msg {
     Reconnecting {
         attempt: usize,
         max: usize,
+        relay_backed: bool,
     },
-    /// The new child's agent is about to start on the host: it is connected.
+    /// Fast SSH retries exhausted; session parked in `Disconnected` waiting for
+    /// wake or manual reconnect.
+    Disconnected {
+        relay_backed: bool,
+    },
+    /// The new child's agent is about to start or reattached on the host.
     Reconnected {
         attempt: usize,
+        live_relay: bool,
     },
     /// The process group a backend driver started its agent in.
     Group(u32),
@@ -1276,8 +1296,26 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+        ties: ThreadTies,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_with_reconnect_options(
+            id, target, mode, model, command, emit, history, reconnect, ties, false, false, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_reconnect_options(
         id: String,
         target: MaviTarget,
         mode: String,
@@ -1287,8 +1325,13 @@ impl Session {
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
         ties: ThreadTies,
+        relay_backed: bool,
+        wake_reconnect: bool,
+        last_relay_seq: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
+        let last_relay_seq =
+            last_relay_seq.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1371,9 +1414,12 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                pre_disconnect_phase: None,
                 limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
+            wake_reconnect: (Mutex::new(false), Condvar::new()),
+            last_relay_seq: Arc::clone(&last_relay_seq),
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -1395,13 +1441,30 @@ impl Session {
 
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        let (readers, done_rx) = Self::attach_pipes(stdin, stdin_rx, stdout, stderr, &tx, None)?;
+        let (readers, done_rx) = Self::attach_pipes(
+            stdin,
+            stdin_rx,
+            stdout,
+            stderr,
+            &tx,
+            None,
+            Arc::clone(&session.last_relay_seq),
+            relay_backed,
+        )?;
         *session.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
 
         let wait_session = Arc::clone(&session);
         let wait_tx = tx.clone();
         crate::supervisor::spawn_one_of_many("mavi-wait", SUBSYSTEM, move || {
-            wait_session.wait_loop(wait_tx, readers, done_rx, reg_arc, reconnect);
+            wait_session.wait_loop(
+                wait_tx,
+                readers,
+                done_rx,
+                reg_arc,
+                reconnect,
+                relay_backed,
+                wake_reconnect,
+            );
         })
         .map_err(|e| e.to_string())?;
         drop(tx);
@@ -1562,9 +1625,12 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                pre_disconnect_phase: None,
                 limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
+            wake_reconnect: (Mutex::new(false), Condvar::new()),
+            last_relay_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -1586,8 +1652,10 @@ impl Session {
     }
 
     /// `reconnect` is the attempt that started this child, if one did: its
-    /// first [`super::ssh::REMOTE_UP_MARK`] line is taken out of the output and
-    /// becomes [`Msg::Reconnected`]. ssh running is not ssh connected.
+    /// first [`super::ssh::REMOTE_UP_MARK`] or `MAVI_RELAY_ATTACHED` line is
+    /// taken out of the output and becomes [`Msg::Reconnected`]. ssh running is
+    /// not ssh connected.
+    #[allow(clippy::too_many_arguments)]
     fn attach_pipes(
         mut stdin: std::process::ChildStdin,
         stdin_rx: mpsc::Receiver<String>,
@@ -1595,6 +1663,8 @@ impl Session {
         stderr: Option<std::process::ChildStderr>,
         tx: &mpsc::Sender<Msg>,
         mut reconnect: Option<(usize, Arc<std::sync::atomic::AtomicBool>)>,
+        last_relay_seq: Arc<std::sync::atomic::AtomicU64>,
+        relay_backed: bool,
     ) -> Result<(usize, mpsc::Receiver<()>), String> {
         crate::supervisor::spawn_one_of_many("mavi-stdin", SUBSYSTEM, move || {
             for line in stdin_rx {
@@ -1613,17 +1683,43 @@ impl Session {
         let out_done = done_tx.clone();
         crate::supervisor::spawn_one_of_many("mavi-stdout", SUBSYSTEM, move || {
             read_lines_admitting(stdout, wire::from_process, |line| {
-                let marked = (line == super::ssh::REMOTE_UP_MARK)
-                    .then(|| reconnect.take())
-                    .flatten();
-                let msg = match marked {
-                    Some((attempt, up)) => {
+                if let Some(state) = super::ssh::parse_relay_attached(&line) {
+                    if let Some((attempt, up)) = reconnect.take() {
                         up.store(true, std::sync::atomic::Ordering::Release);
-                        Msg::Reconnected { attempt }
+                        let live_relay = matches!(
+                            state,
+                            super::ssh::RelayAttachState::Live
+                                | super::ssh::RelayAttachState::Exited(_)
+                        );
+                        let _ = out_tx.send(Msg::Reconnected {
+                            attempt,
+                            live_relay,
+                        });
                     }
-                    None => Msg::Line(line),
-                };
-                let _ = out_tx.send(msg);
+                    return;
+                }
+                if line == super::ssh::REMOTE_UP_MARK {
+                    if let Some((attempt, up)) = reconnect.take() {
+                        up.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = out_tx.send(Msg::Reconnected {
+                            attempt,
+                            live_relay: false,
+                        });
+                        return;
+                    }
+                    if relay_backed {
+                        return;
+                    }
+                }
+                if let Some((seq, payload)) = super::ssh::parse_relay_seq_line(&line) {
+                    let prev = last_relay_seq.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                    if seq <= prev {
+                        return;
+                    }
+                    let _ = out_tx.send(Msg::Line(payload.to_owned()));
+                    return;
+                }
+                let _ = out_tx.send(Msg::Line(line));
             });
             let _ = out_done.send(());
         })
@@ -1646,6 +1742,7 @@ impl Session {
         Ok((readers, done_rx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait_loop(
         &self,
         wait_tx: mpsc::Sender<Msg>,
@@ -1653,6 +1750,8 @@ impl Session {
         mut done_rx: mpsc::Receiver<()>,
         mut current_reg: Arc<crate::procguard::Registration>,
         reconnect: Option<ReconnectPolicy>,
+        relay_backed: bool,
+        wake_reconnect: bool,
     ) {
         let mut attempts = 0usize;
         let mut spawned_at = std::time::Instant::now();
@@ -1683,7 +1782,7 @@ impl Session {
 
             let should_retry = reconnect.as_ref().is_some_and(|policy| {
                 !self.stopped.load(std::sync::atomic::Ordering::Acquire)
-                    && attempts < policy.delays.len()
+                    && (attempts < policy.delays.len() || wake_reconnect)
                     && {
                         // The readers hand each line to the processor, and the
                         // processor is what files stderr in `child_stderr`.
@@ -1741,22 +1840,50 @@ impl Session {
             self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
 
             let policy = reconnect.as_ref().expect("checked");
+            let mut immediate_after_wake = false;
             // Retry loop: sleep through bounded backoff slices, rebuild the SSH
             // command (passing observed conversation_id when available), and
             // attach fresh child pipes without leaving MaviPhase::Ended.
             loop {
-                if self.stopped.load(std::sync::atomic::Ordering::Acquire)
-                    || attempts >= policy.delays.len()
-                {
+                if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = wait_tx.send(Msg::Exit(exit_pair));
+                    let _ = wait_tx.send(Msg::Exit(("stopped".into(), true)));
                     return;
                 }
-                let delay = policy.delays[attempts];
+                if attempts >= policy.delays.len() {
+                    if !wake_reconnect {
+                        self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = wait_tx.send(Msg::Exit(exit_pair));
+                        return;
+                    }
+                    let _ = wait_tx.send(Msg::Disconnected { relay_backed });
+                    let (lock, cvar) = &self.wake_reconnect;
+                    let mut woken = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    while !*woken && !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        woken = cvar.wait(woken).unwrap_or_else(|p| p.into_inner());
+                    }
+                    *woken = false;
+                    drop(woken);
+                    if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = wait_tx.send(Msg::Exit(("stopped".into(), true)));
+                        return;
+                    }
+                    attempts = 0;
+                    immediate_after_wake = true;
+                    continue;
+                }
+                let delay = if immediate_after_wake {
+                    immediate_after_wake = false;
+                    Duration::ZERO
+                } else {
+                    policy.delays[attempts]
+                };
                 attempts += 1;
                 let _ = wait_tx.send(Msg::Reconnecting {
                     attempt: attempts,
                     max: policy.delays.len(),
+                    relay_backed,
                 });
                 let sleep_until = std::time::Instant::now() + delay;
                 while std::time::Instant::now() < sleep_until {
@@ -1827,6 +1954,8 @@ impl Session {
                     new_stderr,
                     &wait_tx,
                     Some((attempts, Arc::clone(&up))),
+                    Arc::clone(&self.last_relay_seq),
+                    relay_backed,
                 ) {
                     Ok((new_readers, new_done_rx)) => {
                         let new_reg_arc = Arc::new(new_reg);
@@ -1861,7 +1990,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn summary(&self) -> MaviSummary {
+    pub fn summary(&self) -> MaviSummary {
         let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         self.summary_of(&core)
     }
@@ -2029,7 +2158,9 @@ impl Session {
             None => {
                 drop(guard);
                 let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-                Err(if core.reconnecting && core.phase != MaviPhase::Ended {
+                Err(if core.phase == MaviPhase::Disconnected {
+                    DISCONNECTED.into()
+                } else if core.reconnecting && core.phase != MaviPhase::Ended {
                     RECONNECTING.into()
                 } else {
                     "The agent has ended.".into()
@@ -2056,6 +2187,7 @@ impl Session {
     fn may_start_turn(core: &Core) -> Result<(), String> {
         match core.phase {
             MaviPhase::Ended => Err("The agent has ended. Start or resume the thread.".into()),
+            MaviPhase::Disconnected => Err(DISCONNECTED.into()),
             MaviPhase::Working | MaviPhase::Approval => {
                 Err("A turn is still running; send this when it ends.".into())
             }
@@ -2124,7 +2256,7 @@ impl Session {
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
     /// it describes the worktree before the agent could touch it.
     #[allow(dead_code)]
-    pub(crate) fn send(&self, text: &str) -> Result<u64, String> {
+    pub fn send(&self, text: &str) -> Result<u64, String> {
         self.send_with_attachments(text, &[])
     }
 
@@ -3247,7 +3379,7 @@ impl Session {
 
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
-    pub(crate) fn stop(self: &Arc<Self>) {
+    pub fn stop(self: &Arc<Self>) {
         self.note_descendants();
         // Before anything that can end the agent, so its exit is known as asked for.
         if !self.has_exited() {
@@ -3257,6 +3389,11 @@ impl Session {
         }
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let (lock, cvar) = &self.wake_reconnect;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cvar.notify_all();
+        }
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -3284,6 +3421,24 @@ impl Session {
         });
     }
 
+    /// Triggers a fresh SSH reconnect attempt for a session parked in
+    /// [`MaviPhase::Disconnected`] (e.g. on OS wake, network return, or manual
+    /// click on Reconnect). Idempotent when already connected or reconnecting.
+    pub fn reconnect(&self) -> Result<MaviSummary, String> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire)
+            || self.exited.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("This session has ended.".into());
+        }
+        let summary = self.summary();
+        if summary.phase == MaviPhase::Disconnected {
+            let (lock, cvar) = &self.wake_reconnect;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cvar.notify_all();
+        }
+        Ok(summary)
+    }
+
     /// Says once, at the start, that no command of this thread is checked.
     pub(crate) fn set_commands_unchecked(&self) {
         self.commands_unchecked
@@ -3296,7 +3451,7 @@ impl Session {
     }
 
     /// What a stop runs once the local ssh is gone ([`RemoteEnd`]).
-    pub(crate) fn set_remote_end(&self, end: EndRemote) {
+    pub fn set_remote_end(&self, end: EndRemote) {
         *self.remote_end.lock().unwrap_or_else(|p| p.into_inner()) = Some(RemoteEnd {
             call: Arc::from(end),
             asking: false,
@@ -3607,8 +3762,16 @@ impl Session {
                     };
                     batch.push(entry);
                 }
-                Some(Msg::Reconnecting { attempt, max }) => {
-                    let unfinished = {
+                Some(Msg::Reconnecting {
+                    attempt,
+                    max,
+                    relay_backed,
+                }) => {
+                    let unfinished = if relay_backed {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.reconnecting = true;
+                        None
+                    } else {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
                         core.close_requests();
@@ -3635,12 +3798,14 @@ impl Session {
                     }
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        let payload = if relay_backed {
+                            json!({"attempt": attempt, "max": max, "relay": true})
+                        } else {
+                            json!({"attempt": attempt, "max": max})
+                        };
                         Self::push(
                             &mut core,
-                            wire::synthetic(
-                                "mavi_reconnecting",
-                                json!({"attempt": attempt, "max": max}),
-                            ),
+                            wire::synthetic("mavi_reconnecting", payload),
                             true,
                         )
                     };
@@ -3650,11 +3815,42 @@ impl Session {
                     window_opened = None;
                     continue;
                 }
-                Some(Msg::Reconnected { attempt }) => {
-                    // Sending is refused until this clears `reconnecting`, so a
-                    // turn still open here went to the old connection.
-                    let lost = {
+                Some(Msg::Disconnected { relay_backed }) => {
+                    let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase != MaviPhase::Disconnected && core.phase != MaviPhase::Ended {
+                            core.pre_disconnect_phase = Some(core.phase);
+                            core.phase = MaviPhase::Disconnected;
+                        }
+                        core.reconnecting = false;
+                        Self::push(
+                            &mut core,
+                            wire::synthetic("mavi_disconnected", json!({"relay": relay_backed})),
+                            true,
+                        )
+                    };
+                    batch.push(entry);
+                    status_dirty = true;
+                    self.flush(&mut batch, &mut status_dirty);
+                    window_opened = None;
+                    continue;
+                }
+                Some(Msg::Reconnected {
+                    attempt,
+                    live_relay,
+                }) => {
+                    // For a live remote relay, the underlying agent kept
+                    // running: preserve in-flight turns and restore the
+                    // pre-disconnect phase. Otherwise settle any lost turn.
+                    let lost = if live_relay {
+                        None
+                    } else {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase == MaviPhase::Disconnected {
+                            if let Some(prev) = core.pre_disconnect_phase.take() {
+                                core.phase = prev;
+                            }
+                        }
                         Self::drop_turn(&mut core)
                     };
                     if let Some((baseline, turn)) = lost {
@@ -3663,11 +3859,22 @@ impl Session {
                     }
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase == MaviPhase::Disconnected {
+                            core.phase =
+                                core.pre_disconnect_phase.take().unwrap_or(MaviPhase::Idle);
+                        } else {
+                            core.pre_disconnect_phase = None;
+                        }
                         core.reconnecting = false;
-                        core.fresh_connection = true;
+                        core.fresh_connection = !live_relay;
+                        let payload = if live_relay {
+                            json!({"attempt": attempt, "relay": true})
+                        } else {
+                            json!({"attempt": attempt})
+                        };
                         Self::push(
                             &mut core,
-                            wire::synthetic("mavi_reconnected", json!({"attempt": attempt})),
+                            wire::synthetic("mavi_reconnected", payload),
                             true,
                         )
                     };

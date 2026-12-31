@@ -111,7 +111,7 @@ interface Scratch {
    */
   turnBase: number;
   /** The notice of a dropped connection that is not back yet. */
-  drop: { readonly id: string; readonly interrupted: boolean } | null;
+  drop: { readonly id: string; readonly interrupted: boolean; readonly relay?: boolean } | null;
 }
 
 interface Stream {
@@ -1079,11 +1079,15 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_reconnecting": {
       // Sent once per attempt: one notice per drop, counting up.
+      // A relay-backed session keeps the remote agent running across SSH drops,
+      // so streaming pauses without settling open turns or voiding approvals.
       const s = scratchOf(state);
-      const interrupted = settleLost(state);
+      const relay = line.relay === true;
+      const interrupted = relay ? false : settleLost(state);
       s.drop = {
         id: s.drop?.id ?? `drop:${uid(state)}`,
         interrupted: interrupted || s.drop?.interrupted === true,
+        relay,
       };
       const attempt = num(line.attempt);
       const max = num(line.max);
@@ -1091,8 +1095,25 @@ function onMavi(state: ThreadState, line: Json): void {
       showDrop(state, s.drop, "warn", `Connection to the host lost; reconnecting${count}.`);
       break;
     }
+    case "mavi_disconnected": {
+      const s = scratchOf(state);
+      const relay = line.relay === true;
+      const interrupted = relay ? false : settleLost(state);
+      s.drop = {
+        id: s.drop?.id ?? `drop:${uid(state)}`,
+        interrupted: interrupted || s.drop?.interrupted === true,
+        relay,
+      };
+      showDrop(state, s.drop, "warn", "Connection to the host lost. Waiting to reconnect.");
+      break;
+    }
     case "mavi_reconnected": {
       const s = scratchOf(state);
+      const liveRelay = line.relay === true;
+      if (!liveRelay && s.drop?.relay) {
+        const interrupted = settleLost(state);
+        s.drop = { ...s.drop, interrupted: interrupted || s.drop.interrupted, relay: false };
+      }
       if (s.drop) showDrop(state, s.drop, "info", "Reconnected to the host.");
       s.drop = null;
       break;

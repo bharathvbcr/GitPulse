@@ -287,7 +287,7 @@ export function threadStatus(
   if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
-  if (phase === "approval") return "needs_you";
+  if (phase === "approval" || phase === "disconnected") return "needs_you";
   if (phase === "working") return "working";
   const unseen = !open && summary.last_activity_ms > record.seenAt;
   if (phase === "ended") {

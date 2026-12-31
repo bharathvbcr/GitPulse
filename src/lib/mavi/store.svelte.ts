@@ -271,6 +271,7 @@ class MaviStore {
   #cancelFrame: (() => void) | null = null;
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  #reconnecting = new Set<string>();
   /** Text placed in a thread's composer from elsewhere, until a message carries it. */
   #placed = new Map<string, { text: string; onSent?: (message: string) => void }[]>();
   #loads = new Map<string, Promise<void>>();
@@ -1586,6 +1587,31 @@ class MaviStore {
   async stop(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.stop(record.sessionId);
+  }
+
+  async reconnect(key: string): Promise<void> {
+    const record = this.record(key);
+    const id = record?.sessionId;
+    if (!id || this.#reconnecting.has(id)) return;
+    this.#reconnecting.add(id);
+    try {
+      const summary = await maviClient.reconnect(id);
+      this.#onSummary(summary);
+    } finally {
+      this.#reconnecting.delete(id);
+    }
+  }
+
+  /** Re-triggers reconnect for every SSH thread parked in `disconnected` (e.g. on wake or `online`). */
+  reconnectDisconnected(): void {
+    for (const record of this.records) {
+      const summary = this.summaryOf(record);
+      if (summary?.phase === "disconnected") {
+        void this.reconnect(record.key).catch(() => {
+          /* next wake or manual Reconnect will retry */
+        });
+      }
+    }
   }
 
   async summarize(

@@ -923,4 +923,119 @@ describe("system/init extensibility catalog and mavi_mcp_update", () => {
     expect(state.mcpServers).toEqual([{ name: "github", status: "connected", source: "workspace" }]);
     expect(state.skills).toEqual(["new-skill"]);
   });
+
+  it("preserves in-flight turns and approvals on relay-backed mavi_reconnecting and deduplicates reattach replay", () => {
+    const state = emptyThread();
+    // Sequence 1..4: start turn with an assistant text block and a running tool call.
+    const seq1 = JSON.stringify({ type: "mavi_user", turn: 1, text: "Run the build" });
+    const seq2 = JSON.stringify({
+      type: "assistant",
+      message: { id: "msg-1", content: [{ type: "text", text: "Starting the build now." }] },
+    });
+    const seq3 = JSON.stringify({
+      type: "assistant",
+      message: {
+        id: "msg-1",
+        content: [{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: "sleep 3 && echo ok" } }],
+      },
+    });
+    const seq4 = JSON.stringify({
+      type: "control_request",
+      request_id: "req-1",
+      request: { subtype: "can_use_tool", tool_use_id: "tool-1", tool_name: "Bash", input: { command: "sleep 3 && echo ok" } },
+    });
+
+    applyLine(state, seq1, 1);
+    applyLine(state, seq2, 2);
+    applyLine(state, seq3, 3);
+    applyLine(state, seq4, 4);
+    expect(state.lastSeq).toBe(4);
+    expect(openApprovals(state)).toHaveLength(1);
+    expect(state.items.filter((i) => i.kind === "assistant")).toHaveLength(1);
+    expect(state.items.filter((i) => i.kind === "tool")).toHaveLength(1);
+
+    // Relay-backed SSH drop: streaming pauses without settling open tools or voiding approvals.
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4, relay: true }), 5);
+    expect(openApprovals(state)).toHaveLength(1);
+    expect(state.items.filter((i) => i.kind === "tool" && i.status === "running")).toHaveLength(1);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "Connection to the host lost; reconnecting (1 of 4).",
+    });
+
+    // Fast retries exhaust -> parked in disconnected, still non-destructive for relay-backed sessions.
+    applyLine(state, JSON.stringify({ type: "mavi_disconnected", relay: true }), 6);
+    expect(openApprovals(state)).toHaveLength(1);
+    expect(state.items.filter((i) => i.kind === "tool" && i.status === "running")).toHaveLength(1);
+
+    // Reattach to live relay: overlapping replay of seq 2..4 must be deduplicated,
+    // and new seq 8..10 complete the turn cleanly with zero duplicate assistant/tool items.
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 1, relay: true }), 7);
+    applyLine(state, seq2, 2);
+    applyLine(state, seq3, 3);
+    applyLine(state, seq4, 4);
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "req-1", decision: "allow" }), 8);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-1", content: "ok" }] },
+      }),
+      9,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "msg-2", content: [{ type: "text", text: "Build succeeded." }] },
+      }),
+      10,
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }), 11);
+
+    expect(state.items.filter((i) => i.kind === "assistant")).toHaveLength(2);
+    expect(state.items.filter((i) => i.kind === "tool")).toHaveLength(1);
+    expect(state.items.find((i) => i.kind === "tool")).toMatchObject({ status: "ok", result: "ok" });
+    expect(state.items.filter((i) => i.kind === "notice").at(-1)).toMatchObject({
+      tone: "info",
+      text: "Reconnected to the host.",
+    });
+  });
+
+  it("settles an open turn if a relay-backed session reattaches to a respawned non-live agent", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "Edit file" }), 1);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "msg-1",
+          content: [{ type: "tool_use", id: "tool-1", name: "Edit", input: { file_path: "a.ts" } }],
+        },
+      }),
+      2,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-1",
+        request: { subtype: "can_use_tool", tool_use_id: "tool-1", tool_name: "Edit", input: { file_path: "a.ts" } },
+      }),
+      3,
+    );
+    expect(openApprovals(state)).toHaveLength(1);
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4, relay: true }), 4);
+    expect(openApprovals(state)).toHaveLength(1);
+    // Remote relay expired during sleep and respawned a fresh agent (relay: false).
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 1, relay: false }), 5);
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(state.items.some((i) => i.kind === "tool" && i.status === "running")).toBe(false);
+    expect(state.items.filter((i) => i.kind === "notice").at(-1)).toMatchObject({
+      tone: "info",
+      text: "Reconnected to the host. The running turn was interrupted.",
+    });
+  });
 });

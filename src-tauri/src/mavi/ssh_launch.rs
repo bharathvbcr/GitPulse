@@ -14,13 +14,13 @@ use super::ssh;
 use crate::runner::mac_signin::Token;
 use crate::runner::ssh::SshEnv;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The Mac's sign-in for this thread's host now, `None` when it uses none.
-pub(super) type SignIn = Box<dyn Fn() -> Result<Option<Token>, String> + Send + Sync>;
+pub type SignIn = Box<dyn Fn() -> Result<Option<Token>, String> + Send + Sync>;
 
-pub(super) struct SshLaunch {
+pub struct SshLaunch {
     env: SshEnv,
     host: String,
     /// Marks every agent of this thread on the host ([`ssh::RemoteAgent`]).
@@ -31,20 +31,28 @@ pub(super) struct SshLaunch {
     /// Counts the agents, so that a sign-in meant for an earlier one is told
     /// from the latest.
     starts: AtomicUsize,
+    /// Whether the remote host supports the detachable POSIX FIFO + log relay.
+    relay: AtomicBool,
+    /// Idle detach grace timeout in seconds for the remote relay.
+    relay_grace_secs: AtomicU64,
+    /// Strict disk cap (bytes) for buffered remote NDJSON output.
+    relay_max_log_bytes: AtomicUsize,
+    /// Highest remote relay sequence number acknowledged by the local session.
+    last_relay_seq: Arc<AtomicU64>,
     session: OnceLock<Weak<Session>>,
     /// The last trouble said in the thread: each retry would repeat it.
     said: Mutex<Option<String>>,
 }
 
 /// A sign-in on its way to the agent waiting at `pipe`.
-pub(super) struct Handover {
+pub struct Handover {
     pipe: String,
     token: Token,
     start: usize,
 }
 
 impl SshLaunch {
-    pub(super) fn new(env: SshEnv, host: &str, sign_in: SignIn) -> Result<Arc<Self>, String> {
+    pub fn new(env: SshEnv, host: &str, sign_in: SignIn) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             env,
             host: host.to_owned(),
@@ -52,9 +60,34 @@ impl SshLaunch {
             sign_in,
             signed_in: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
+            relay: AtomicBool::new(false),
+            relay_grace_secs: AtomicU64::new(ssh::DEFAULT_RELAY_GRACE_SECS),
+            relay_max_log_bytes: AtomicUsize::new(ssh::DEFAULT_RELAY_MAX_LOG_BYTES),
+            last_relay_seq: Arc::new(AtomicU64::new(0)),
             session: OnceLock::new(),
             said: Mutex::new(None),
         }))
+    }
+
+    /// Probes the remote host for relay primitives and enables the detachable
+    /// remote session relay when supported. Returns whether relay mode is active.
+    pub fn probe_and_enable_relay(&self) -> bool {
+        let supported = ssh::probe_relay_in_env(&self.env, &self.host);
+        self.relay.store(supported, Ordering::Release);
+        supported
+    }
+
+    /// Explicitly enables relay mode with custom grace timeout and log cap
+    /// (used by integration tests).
+    pub fn enable_relay(&self, grace_secs: u64, max_log_bytes: usize) {
+        self.relay_grace_secs.store(grace_secs, Ordering::Release);
+        self.relay_max_log_bytes
+            .store(max_log_bytes, Ordering::Release);
+        self.relay.store(true, Ordering::Release);
+    }
+
+    pub fn last_relay_seq(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.last_relay_seq)
     }
 
     /// Where `dir` is on the host ([`ssh::resolve_agent_dir`]).
@@ -94,7 +127,20 @@ impl SshLaunch {
             conversation,
             owner: &self.owner,
         };
-        let remote = ssh::remote_agent_command(dir, program, args, &agent, signin_pipe, again);
+        let remote = if self.relay.load(Ordering::Acquire) && program == "claude" {
+            let relay_cfg = ssh::RelayConfig {
+                after_seq: if again {
+                    self.last_relay_seq.load(Ordering::Acquire)
+                } else {
+                    0
+                },
+                grace_secs: self.relay_grace_secs.load(Ordering::Acquire),
+                max_log_bytes: self.relay_max_log_bytes.load(Ordering::Acquire),
+            };
+            ssh::remote_relay_command(dir, program, args, &agent, signin_pipe, again, relay_cfg)
+        } else {
+            ssh::remote_agent_command(dir, program, args, &agent, signin_pipe, again)
+        };
         ssh::agent_ssh_args(&self.env, &self.host, &remote)
     }
 
@@ -135,7 +181,7 @@ impl SshLaunch {
     }
 
     /// The first agent's command.
-    pub(super) fn start_claude(
+    pub fn start_claude(
         &self,
         dir: &str,
         args: &[String],
@@ -146,7 +192,7 @@ impl SshLaunch {
 
     /// The command of an agent that takes the place of one whose connection
     /// dropped, signed in as that one was. What prevents it is said in the thread.
-    pub(super) fn restart_claude(
+    pub fn restart_claude(
         self: &Arc<Self>,
         dir: &str,
         args: &[String],
@@ -164,7 +210,7 @@ impl SshLaunch {
 
     /// Names the thread that `self` starts agents for, before its first sign-in
     /// is handed over.
-    pub(super) fn attach(&self, session: &Arc<Session>) {
+    pub fn attach(&self, session: &Arc<Session>) {
         let _ = self.session.set(Arc::downgrade(session));
     }
 
@@ -195,7 +241,7 @@ impl SshLaunch {
     }
 
     /// Ends this thread's agents on the host.
-    pub(super) fn end(&self) -> EndRemote {
+    pub fn end(&self) -> EndRemote {
         let (env, host, owner) = (self.env.clone(), self.host.clone(), self.owner.clone());
         Box::new(move |uploads| ssh::end_remote_agents_in_env(&env, &host, &owner, uploads))
     }
