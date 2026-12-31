@@ -380,8 +380,8 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
       const source = readFileSync(join(repoRoot, "src-tauri", "src", ...file.split("/")), "utf8");
       return Number(new RegExp(`const ${name}: Duration = Duration::from_secs\\((\\d+)\\);`).exec(source)?.[1]);
     };
-    // A local model gets one sidecar call before its reply and one after it.
-    const local = seconds("ai/mod.rs", "COMPLETION_TIMEOUT") + 2 * seconds("harness/sidecar.rs", "DEFAULT_CALL_TIMEOUT");
+    // A local model gets up to two sidecar calls before its reply and one after it.
+    const local = seconds("ai/mod.rs", "COMPLETION_TIMEOUT") + 3 * seconds("harness/sidecar.rs", "DEFAULT_CALL_TIMEOUT");
     const manvi = seconds("harness/sidecar.rs", "ASSIST_TIMEOUT");
     expect(COMMAND_DEADLINES_MS.cmd_github_generate_pr_draft).toBeGreaterThan(Math.max(local, manvi) * 1000);
   });
