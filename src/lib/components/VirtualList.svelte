@@ -127,6 +127,10 @@
   let rowSlots = $derived((heldSlots = nextRowSlots(heldSlots, win)));
   let rowIndexes = $derived(rowSlots.slots.map((_, i) => rowSlots.start + i));
 
+  // The rows a content-wide list is as wide as. Its box keeps its size while they
+  // change, so nothing but this says that the sideways bar has to be measured again.
+  let drawnWidth = $derived(contentWidth ? { rowSlots, items } : null);
+
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
   }
@@ -223,6 +227,6 @@
     {@render body()}
   </div>
   <ScrollThumb target={scroller} revision={total * rowHeight} />
-  <ScrollThumb target={scroller} axis="x" revision={contentWidth} />
+  <ScrollThumb target={scroller} axis="x" revision={drawnWidth} />
   {#if scrollCue}<ScrollCue target={scroller} axis="y" />{/if}
 </div>

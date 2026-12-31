@@ -8,7 +8,7 @@
  * The app's `VirtualList`, for a macOS driver that freezes the web process
  * while it is flung and reads what the window server shows.
  * `?native` is the list as WebKit scrolls it, without `ownScroll`;
- * `?wide` gives it rows that scroll sideways too.
+ * `?wide` gives it rows that scroll sideways too, `?wide&from=30` only from row 30 on.
  */
 import "../src/app.css";
 import { mount } from "svelte";
@@ -19,8 +19,8 @@ if (new URLSearchParams(location.search).has("native")) {
   const add = EventTarget.prototype.addEventListener;
   EventTarget.prototype.addEventListener = function (type, ...rest) { if (type !== "wheel") add.call(this, type, ...rest); };
 }
-const wide = new URLSearchParams(location.search).has("wide");
-mount(Host, { target: document.getElementById("host"), props: { wide } });
+const params = new URLSearchParams(location.search);
+mount(Host, { target: document.getElementById("host"), props: { wide: params.has("wide"), from: Number(params.get("from")) } });
 const list = () => document.querySelector("[data-list] .gp-scroll");
 /** Drags a selection from row to row past the bottom edge, for `selection()`. */
 window.selected = () => JSON.stringify({ top: Math.round(list().scrollTop), left: Math.round(list().scrollLeft), chars: String(getSelection()).length });
