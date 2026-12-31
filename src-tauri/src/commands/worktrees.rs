@@ -577,6 +577,33 @@ pub async fn cmd_worktree_merge_teardown(
     .map_err(|e| e.message)?
 }
 
+/// The verdict of a step that the gate did not let run, for a result that is still given. The
+/// gate hands back only a text. Where that is no refusal, no rule fired and nothing was blocked:
+/// the step could not be judged.
+fn stopped_step_verdict(args: &GateArgv<'_>, why: &str) -> crate::harness::PolicyVerdict {
+    use crate::harness::{PolicyStatus, PolicyVerdict};
+    let asked = PolicyVerdict {
+        target: args.full().join(" "),
+        ..no_git_verdict()
+    };
+    if PolicyVerdict::is_refusal(why) {
+        PolicyVerdict {
+            status: PolicyStatus::Blocked,
+            rule: "Refused".to_string(),
+            reason: why.to_string(),
+            detail: "the policy gate refused this step, so it did not run".to_string(),
+            detail_code: "step_refused".to_string(),
+            ..asked
+        }
+    } else {
+        PolicyVerdict {
+            detail: why.to_string(),
+            detail_code: "step_not_judged".to_string(),
+            ..asked
+        }
+    }
+}
+
 /// Body of [`cmd_worktree_merge_teardown`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_teardown_guarded(
@@ -597,9 +624,16 @@ pub(crate) fn merge_teardown_guarded(
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
     let mut policy = None;
+    let mut stopped = None;
     let lane = std::fs::canonicalize(worktree_path).ok();
     let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
-        let verdict = judge(repo_path, args)?;
+        let verdict = match judge(repo_path, args) {
+            Ok(verdict) => verdict,
+            Err(why) => {
+                stopped.get_or_insert_with(|| stopped_step_verdict(args, &why));
+                return Err(why.into());
+            }
+        };
         policy.get_or_insert(verdict);
         // Asked again right before the lane goes: a check of the merge can run for
         // many minutes, and somebody may have started to work there meanwhile.
@@ -657,9 +691,9 @@ pub(crate) fn merge_teardown_guarded(
     };
     let policy = match policy {
         Some(verdict) => verdict,
-        // Merged before, and the lane stays for the reason in the result: nothing ran,
-        // so nothing was judged.
-        None if result.already_landed => no_git_verdict(),
+        // Merged before, and the lane stays for the reason in the result: the gate
+        // refused its removal, or was asked about nothing because nothing was to run.
+        None if result.already_landed => stopped.unwrap_or_else(no_git_verdict),
         None => {
             return Err(MergeTeardownError::from(
                 "The merge ran without being judged by the policy gate.".to_string(),
@@ -1562,7 +1596,7 @@ fn why_not_delivered(delivery: &serde_json::Value) -> Option<&str> {
 
 /// Hands the rows of a person's post to the agents they name, and says what became of them. The
 /// receipt is the first row's; its note also names every other agent that nothing could be handed
-/// to, and every one whose session is over. A name that reaches nobody is not an error, since the
+/// to, and every one no session of which was seen running. A name that reaches nobody is not an error, since the
 /// agent may register later, but the person is told.
 fn handed_over(
     repo_path: &str,
@@ -1590,7 +1624,8 @@ fn handed_over(
         }
         if let (Some(to), Some("requires_resume")) = (&message.to_agent, outcome) {
             notes.push(format!(
-                "The session of {to} is over: it reads this once that session is resumed."
+                "No session of {to} was seen running: it may read this only once that session is \
+                 resumed."
             ));
         }
     }
@@ -3293,12 +3328,30 @@ mod tests {
         assert_eq!(code, "no_mutation");
         assert!(why.contains("always keeps archive/"), "{why}");
 
-        // The gate refuses the removal.
-        let again =
-            merge_a_landed_lane_again("lane", &|_, _, _| Err("no removals today".to_string()));
-        let (code, why) = kept_because(again);
-        assert_eq!(code, "no_mutation");
-        assert!(why.contains("no removals today"), "{why}");
+        // The gate refuses the removal, or cannot judge it. Only the first is a block.
+        use crate::harness::{PolicyStatus, PolicyVerdict};
+        let fault = |status, said: &str| PolicyVerdict {
+            status,
+            reason: said.into(),
+            detail: said.into(),
+            detail_code: "timeout".into(),
+            ..no_git_verdict()
+        };
+        let refusal = fault(PolicyStatus::Blocked, "no removals today").refusal();
+        let failure = fault(PolicyStatus::Unchecked, "it took too long").gate_failure();
+        for (text, status, code) in [
+            (&refusal, PolicyStatus::Blocked, "step_refused"),
+            (&failure, PolicyStatus::Unchecked, "step_not_judged"),
+        ] {
+            let again = merge_a_landed_lane_again("lane", &|_, _, _| Err(text.clone()));
+            let policy = again.policy.clone();
+            assert_eq!(policy.status, status);
+            assert!(policy.target.starts_with("git worktree remove"));
+            assert!(policy.reason == *text || policy.detail == *text);
+            let (said, why) = kept_because(again);
+            assert_eq!(said, code);
+            assert!(why.contains(text.as_str()), "{why}");
+        }
     }
 
     /// Merges a lane on `branch` whose worktree is kept, and then a second time, for

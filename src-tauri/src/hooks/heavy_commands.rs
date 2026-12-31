@@ -506,6 +506,56 @@ fn limits_libfuzzer(word: &str) -> bool {
     number("-runs=").is_some_and(|n| n >= 0) || number("-max_total_time=").is_some_and(|n| n > 0)
 }
 
+/// Flags of `go test`, its build and its test binary that take a value, which may follow as a word
+/// of its own.
+const GO_TEST_VALUE_FLAGS: &[&str] = &[
+    "C",
+    "asmflags",
+    "bench",
+    "benchtime",
+    "blockprofile",
+    "blockprofilerate",
+    "buildmode",
+    "compiler",
+    "count",
+    "covermode",
+    "coverpkg",
+    "coverprofile",
+    "cpu",
+    "cpuprofile",
+    "exec",
+    "fuzz",
+    "fuzzminimizetime",
+    "fuzztime",
+    "gccgoflags",
+    "gcflags",
+    "installsuffix",
+    "ldflags",
+    "list",
+    "memprofile",
+    "memprofilerate",
+    "mod",
+    "modfile",
+    "mutexprofile",
+    "mutexprofilefraction",
+    "o",
+    "outputdir",
+    "overlay",
+    "p",
+    "parallel",
+    "pgo",
+    "pkgdir",
+    "run",
+    "shuffle",
+    "skip",
+    "tags",
+    "timeout",
+    "toolexec",
+    "trace",
+    "vet",
+    "vettool",
+];
+
 /// The value `go test` is given for `name`, in any of the spellings it takes:
 /// `-name=v`, `-name v`, with two dashes, or as `-test.name`. The last one
 /// counts. `go test` hands its own flags to the test binary, then what follows
@@ -536,6 +586,10 @@ fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         match flag.split_once('=') {
             Some((have, value)) if have == name => found = Some(value),
             None if flag == name => found = words.next(),
+            // `-run -fuzz=x` runs the tests that are named so.
+            None if GO_TEST_VALUE_FLAGS.contains(&flag) => {
+                words.next();
+            }
             _ => {}
         }
     }
@@ -568,11 +622,11 @@ fn scan(command: &str, depth: usize, out: &mut Classified) {
     }
 }
 
-fn base_name(word: &str) -> &str {
+pub(super) fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_assignment(word: &str) -> bool {
+pub(super) fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };

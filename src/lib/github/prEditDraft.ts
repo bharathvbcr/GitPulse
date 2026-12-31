@@ -52,6 +52,44 @@ export function resumePrEdit({ start, form }: PrEdit, live: PrEditText): PrEdit 
   };
 }
 
+/**
+ * An edit that was typed on while an earlier one was saved: GitHub has the text
+ * that one sent now, so the fields it sent start from there. What was typed
+ * since stays, and so does what another field's text is measured against. A form
+ * that was opened with `opened`, the text from before that save, and still
+ * shows it takes over what was saved.
+ */
+export function afterPrEditSaved({ start, form }: PrEdit, saved: Partial<PrEditText>, opened?: PrEditText): PrEdit {
+  // The old text again is typed text too, unless the form began with it.
+  const typedSince = (field: PrEditField) =>
+    !opened || !same(field, form[field], start[field]) || !same(field, form[field], opened[field]);
+  return {
+    start: each((field) => saved[field] ?? start[field]),
+    form: each((field) => (typedSince(field) ? form[field] : (saved[field] ?? form[field]))),
+  };
+}
+
+export interface PrEditSaved {
+  /** The draft key of the pull request. */
+  readonly key: string;
+  readonly saved: Partial<PrEditText>;
+}
+
+const savedListeners = new Set<(event: PrEditSaved) => void>();
+
+/**
+ * Tells of each saved edit. The row that sent it may have closed while it was
+ * on its way, and the pull request may be open in another one by now.
+ */
+export function onPrEditSaved(listener: (event: PrEditSaved) => void): () => void {
+  savedListeners.add(listener);
+  return () => savedListeners.delete(listener);
+}
+
+export function announcePrEditSaved(event: PrEditSaved): void {
+  for (const listener of [...savedListeners]) listener(event);
+}
+
 /** The same edit, now meant to replace what GitHub has. */
 export function replaceLive(edit: PrEdit, live: PrEditText): PrEdit {
   return { start: live, form: resumePrEdit(edit, live).form };

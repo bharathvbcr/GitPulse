@@ -1280,6 +1280,13 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
         // In JSON text.
         (r"Look at\n/Users/alice/app", r"Look at\n~/app"),
         (r"a\u2014/Users/alice/app", r"a\u2014~/app"),
+        (r"a\ud83d\ude00/Users/alice/app", r"a\ud83d\ude00~/app"),
+        // A letter or a sign of a path, written as an escape, is a part of it all the same.
+        (
+            r"fixtures\u0078/Users/alice/app",
+            r"fixtures\u0078/Users/alice/app",
+        ),
+        (r"a\u002Db/Users/alice/app", r"a\u002Db/Users/alice/app"),
         (
             r"at\nfixtures/Users/alice/app",
             r"at\nfixtures/Users/alice/app",
@@ -1397,6 +1404,9 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
             "HTTPS://example.com/d/work/app/+/123",
             "[http://[::1]/d/work/app/+/123]",
             "http://[::1]:8080/#/d/work/app",
+            "https://example.test/path;v/d/work/app",
+            "https://example.test/a;v=1.2/d/work/app",
+            "https://example.test/a;v=1/b/d/work/app",
         ] {
             assert_eq!(masked(other), other, "{known}");
         }
@@ -1408,6 +1418,32 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
         (
             "https://a.example/?at=/d/work/app",
             "https://a.example/?at=.",
+        ),
+        (
+            "https://a.example/x;at=/d/work/app",
+            "https://a.example/x;at=.",
+        ),
+        ("https://a.example;/d/work/app", "https://a.example;."),
+        // The next one of a list, or the next command.
+        (
+            "https://a.example/v3/index.json;/d/work/app/x",
+            "https://a.example/v3/index.json;./x",
+        ),
+        (
+            "https://a.example/x;flags=-I/d/work/app",
+            "https://a.example/x;flags=-I.",
+        ),
+        (
+            "https://a.example/x;src=file:/d/work/app",
+            "https://a.example/x;src=file:.",
+        ),
+        (
+            "https://a.example/x;cwd=.:/d/work/app",
+            "https://a.example/x;cwd=.:.",
+        ),
+        (
+            "url=https://a.example/x at=/d/work/app",
+            "url=https://a.example/x at=.",
         ),
         ("file:///d/work/app", "file://."),
         ("[https://a.example]/d/work/app", "[https://a.example]."),

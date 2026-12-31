@@ -15,8 +15,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The answer form is shown only for an ask that still waits**, so a second click no
   longer answers an ended one or, instead, what an agent asked another. The app also
-  says whose session is over, since that agent reads a reply only once the session is
-  resumed.
+  says when no session of an agent was seen running, since that agent may read a reply
+  only once its session is resumed.
 
 ### Fixed
 
@@ -76,7 +76,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   checked-out branch now refuse that push and say where it would go, as they refuse one
   that a `+` in that setting would force. Stack sync asks about every branch, those it
   force pushes too, before it pushes the first. A setting that is for other branches, or
-  that keeps the name, stops no push.
+  that keeps the full name, stops no push. One that sends it to a short name, as
+  `refs/heads/feat:feat` does, is refused too: that can be a tag there.
 - **A branch started from another repository's branch isn't pushed there unasked.** After
   `git switch -c feat upstream/main`, Push in the branch list and stack sync created
   `feat` in the `upstream` repository, even with your fork as `origin`. The branch list

@@ -42,8 +42,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::advisory_once::{marker_dir, private_dir, prune};
-use super::heavy_commands::leased;
+use super::heavy_commands::{base_name, is_assignment, leased};
 use super::load_gate::{availability_live, Availability};
+use super::signal_guard::command_words;
 use crate::sysload::lease::{
     self, capacity, may_take, order, session_of, Dir, Grant, LeaseCapacity, LeaseRecord,
     LeaseWaiter, Load, Own,
@@ -109,7 +110,8 @@ fn has_any_flag(words: &[String], flags: &[&str]) -> bool {
 /// Options of `bun` that take a value, before `run` or after it.
 const BUN_VALUE_FLAGS: &[&str] = &["--cwd", "-c", "--config", "--env-file", "--filter", "-F"];
 
-/// The same for `npm` and `pnpm`, with the ones of `exec`.
+/// The same for `npm` and `pnpm`, with the ones of `exec`. `-p` is none: only `npx` reads it
+/// as `--package`, and to `npm` it is `--parseable`.
 const NPM_VALUE_FLAGS: &[&str] = &[
     "--prefix",
     "-C",
@@ -119,7 +121,6 @@ const NPM_VALUE_FLAGS: &[&str] = &[
     "--workspace",
     "-w",
     "--package",
-    "-p",
 ];
 
 /// Whether a package script's name says that it is a build or a test, and not
@@ -141,10 +142,46 @@ fn is_build_script(name: &str) -> bool {
         })
 }
 
+/// The command line that `npm exec` runs with a shell in place of a program:
+/// `--call='tsc --noEmit'`, `--call …` or `-c …`.
+fn npm_exec_call(rest: &[String]) -> Option<&str> {
+    let mut words = rest.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if matches!(word, "--call" | "-c") {
+            return words.next();
+        }
+        if let Some(call) = ["--call=", "-c="]
+            .iter()
+            .find_map(|flag| word.strip_prefix(flag))
+        {
+            return Some(call);
+        }
+        if NPM_VALUE_FLAGS.contains(&word) {
+            words.next();
+        } else if word == "--" || !word.starts_with('-') {
+            return None;
+        }
+    }
+    None
+}
+
 /// Whether the program that `npm exec` or `pnpm exec` runs, with what follows
 /// it in `rest`, is one that takes a slot. It is started from the project's own
-/// folder of programs, past the wrapper's link, so the slot is taken here.
-fn is_leased_exec(rest: &[String]) -> bool {
+/// folder of programs, past the wrapper's link, so the slot is taken here. A
+/// command line takes one only if it is a single command: a server that starts
+/// after a build would keep the slot for days.
+fn is_leased_exec(manager: &str, rest: &[String]) -> bool {
+    // To `pnpm`, `-c` only says that a shell runs what follows.
+    if let Some(call) = npm_exec_call(rest).filter(|_| manager == "npm") {
+        return match command_words(call).as_deref() {
+            Some([command]) => {
+                // `NODE_ENV=test ./node_modules/.bin/vitest run` runs vitest.
+                let at = command.iter().position(|word| !is_assignment(word));
+                at.is_some_and(|at| is_leased_command(base_name(&command[at]), &command[at + 1..]))
+            }
+            _ => false,
+        };
+    }
     first_subcommand_at(rest, NPM_VALUE_FLAGS).is_some_and(|at| {
         // `vitest@3`: the version is not part of the name.
         let program = rest[at].split('@').next().unwrap_or_default();
@@ -187,7 +224,7 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             let rest = &words[at + 1..];
             match words[at].as_str() {
                 "test" | "t" | "tst" | "build" | "typecheck" | "check" | "lint" => true,
-                "exec" => is_leased_exec(rest),
+                "exec" => is_leased_exec(program, rest),
                 "run" | "run-script" => {
                     first_subcommand(rest, NPM_VALUE_FLAGS).is_some_and(is_build_script)
                 }
@@ -1527,7 +1564,23 @@ mod universal_lease_tests {
             ("bun", &["run", "--cwd", "web", "ci:local"][..]),
             ("bun", &["run", "--filter", "web", "test-unit"][..]),
             ("npm", &["exec", "--", "vitest", "run"][..]),
-            ("npm", &["exec", "-p", "typescript", "tsc", "--noEmit"][..]),
+            (
+                "npm",
+                &["exec", "--package", "typescript", "tsc", "--noEmit"][..],
+            ),
+            ("npm", &["-p", "run", "test:e2e"][..]),
+            ("npm", &["exec", "--call=tsc --noEmit"][..]),
+            ("npm", &["exec", "--call", "vitest run"][..]),
+            ("npm", &["exec", "-c=vitest run"][..]),
+            ("npm", &["exec", "-c", "NODE_ENV=test vitest run"][..]),
+            (
+                "npm",
+                &["exec", "-c", "./node_modules/.bin/tsc --noEmit"][..],
+            ),
+            (
+                "npm",
+                &["exec", "--package", "typescript", "-c", "'tsc' --noEmit"][..],
+            ),
             ("pnpm", &["-r", "exec", "vitest@3", "run"][..]),
             ("vitest", &["run"][..]),
             ("tsc", &["--noEmit"][..]),
@@ -1560,6 +1613,11 @@ mod universal_lease_tests {
             ("npm", &["exec", "vitest", "--watch"][..]),
             ("pnpm", &["exec", "next", "dev"][..]),
             ("npm", &["exec"][..]),
+            ("npm", &["exec", "--call=next dev"][..]),
+            ("npm", &["exec", "--call=vitest --watch"][..]),
+            ("npm", &["exec", "-c", "tsc --noEmit && next dev"][..]),
+            ("npm", &["exec", "-c", "tsc 'unterminated"][..]),
+            ("npm", &["exec", "-c"][..]),
             // A name that does not say what it runs, and none at all.
             ("npm", &["run", "deploy"][..]),
             ("npm", &["run"][..]),

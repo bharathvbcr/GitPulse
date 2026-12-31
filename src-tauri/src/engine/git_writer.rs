@@ -8391,11 +8391,28 @@ fn pushed_elsewhere(
     let refspecs = config_get_outcome(&key, run)?.unwrap_or_default();
     // Git takes the first one that applies, and only then looks at `push.default`.
     if let Some((forced, to)) = refspecs.lines().find_map(|spec| mapped_by(spec, &name)) {
-        return Ok(if to != name {
-            Some(format!("sends it somewhere else, to {to} ({key})"))
-        } else {
-            forced.then(|| format!("forces it, over commits you may not have seen ({key})"))
-        });
+        if to == branch {
+            // Git looks a short name up among the refs the remote has.
+            return Ok(Some(format!(
+                "sends it to the short name {to}, which can be another ref there ({key})"
+            )));
+        }
+        if to != name {
+            return Ok(Some(format!("sends it somewhere else, to {to} ({key})")));
+        }
+        if forced {
+            return Ok(Some(format!(
+                "forces it, over commits you may not have seen ({key})"
+            )));
+        }
+        // For a branch that is excluded as well, git goes on to `push.default`.
+        let excluded = |spec: &str| {
+            let from = spec.strip_prefix('^');
+            from.is_some_and(|from| wildcard(from, &name).is_some())
+        };
+        if !refspecs.lines().any(excluded) {
+            return Ok(None);
+        }
     }
     let upstream = config_get_exact(repo, "push.default")?
         .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
@@ -8417,20 +8434,17 @@ fn mapped_by(spec: &str, name: &str) -> Option<(bool, String)> {
         None => (false, spec),
     };
     let (from, to) = spec.split_once(':').filter(|(_, to)| !to.is_empty())?;
-    let to = match from.split_once('*') {
-        Some((before, after)) => {
-            let kept = name.strip_prefix(before)?.strip_suffix(after)?;
-            to.replacen('*', kept, 1)
-        }
-        None => (from == name).then(|| to.to_string())?,
-    };
-    // Git reads a short name on the right as a branch when it sends a branch.
-    let to = if to.starts_with("refs/") {
-        to
-    } else {
-        format!("refs/heads/{to}")
-    };
-    Some((forced, to))
+    let kept = wildcard(from, name)?;
+    Some((forced, to.replacen('*', kept, 1)))
+}
+
+/// What the one `*` of `pattern` stands for in `name`: empty without one, and `None`
+/// when it does not match.
+fn wildcard<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((before, after)) => name.strip_prefix(before)?.strip_suffix(after),
+        None => (pattern == name).then_some(""),
+    }
 }
 
 /// Refuses a push that would not be the one its words say ([`pushed_elsewhere`]):
@@ -8441,7 +8455,7 @@ fn refuse_pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<()
     };
     Err(format!(
         "Nothing was pushed: when `{branch}` is pushed to {remote}, Git's configuration {what}. \
-         Push it yourself first."
+         Change that setting, or push the branch yourself in a terminal."
     )
     .into())
 }
@@ -15478,11 +15492,6 @@ mod tests {
                 "refs/heads/f*t:refs/heads/x*y",
                 "to refs/heads/xeay (remote.origin.push)",
             ),
-            (
-                "remote.origin.push",
-                "refs/heads/feat:main",
-                "to refs/heads/main (remote.origin.push)",
-            ),
             // Sent by the same name, and forced without a lease.
             (
                 "remote.origin.push",
@@ -15539,7 +15548,6 @@ mod tests {
             "HEAD:refs/for/main",
             "refs/heads/release:refs/heads/prod",
             "+refs/heads/wip/*:refs/heads/wip/*",
-            "refs/heads/feat:feat",
             "refs/heads/*:refs/heads/*",
             "refs/heads/feat:refs/heads/main",
         ] {
@@ -15552,6 +15560,50 @@ mod tests {
         assert_eq!(to.remote, "origin");
         GitWriter::push(&path, None, Some("feat"), false).expect("a push");
         assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // Nor does an exclusion of another branch.
+        let (repo, origin) = start();
+        let path = repo_path(&repo);
+        for [key, value] in [
+            ["push.default", "upstream"],
+            ["remote.origin.push", "refs/heads/*:refs/heads/*"],
+            ["remote.origin.push", "^refs/heads/wip/*"],
+        ] {
+            git_in(repo.path(), &["config", "--add", key, value]);
+        }
+        GitWriter::push(&path, Some("origin"), Some("feat"), false).expect("a push");
+        assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // A short name on the right side can be another ref of the remote's, and a branch
+        // that is excluded goes where `push.default` says.
+        for (settings, why) in [
+            (
+                &[["remote.origin.push", "refs/heads/feat:main"]][..],
+                "to main (remote.origin.push)",
+            ),
+            (
+                &[["remote.origin.push", "refs/heads/*:*"]],
+                "to the short name feat",
+            ),
+            (
+                &[
+                    ["push.default", "upstream"],
+                    ["remote.origin.push", "refs/heads/*:refs/heads/*"],
+                    ["remote.origin.push", "^refs/heads/fe*"],
+                ],
+                "to refs/heads/main (push.default)",
+            ),
+        ] {
+            let (repo, origin) = start();
+            let path = repo_path(&repo);
+            for [key, value] in settings {
+                git_in(repo.path(), &["config", "--add", key, value]);
+            }
+            let refused = GitWriter::push(&path, Some("origin"), Some("feat"), false).unwrap_err();
+            let refused = refused.into_message();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(branches_of(&origin), "main");
+        }
     }
 
     #[test]

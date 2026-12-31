@@ -83,7 +83,7 @@
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
-  import { samePrEditText } from "../../github/prEditDraft";
+  import { afterPrEditSaved, announcePrEditSaved, onPrEditSaved, samePrEditText } from "../../github/prEditDraft";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
@@ -588,6 +588,25 @@
     }
   }
 
+  // An edit sent from this pull request's row before it closed may be saved only now.
+  // What was read here can still be the text from before it.
+  $effect(() =>
+    onPrEditSaved(({ key, saved }) => {
+      // Before the first read nothing says whether it is this pull request.
+      if (detail && key !== editDraftKey) return;
+      if (detail) {
+        detail = {
+          ...detail,
+          title: saved.title ?? detail.title,
+          base_ref: saved.base ?? detail.base_ref,
+          body: saved.body ?? detail.body,
+        };
+      }
+      // A read that is under way can have begun before the save, so it begins again.
+      if (refreshing || (!busy && !newCommits)) void load();
+    }),
+  );
+
   /** The reader's Refresh: the detail, and the conversation and threads once those have been read. */
   async function refresh() {
     if (timelineLoaded) void loadTimeline({ force: true });
@@ -745,7 +764,18 @@
       if (action.kind === "edit") {
         // The row may have been opened again meanwhile, and more typed there.
         const kept = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+        const { title, base, body } = action;
+        const saved = {
+          ...(title === undefined ? {} : { title }),
+          ...(base === undefined ? {} : { base }),
+          ...(body === undefined ? {} : { body }),
+        };
         if (kept && editAtSubmit && samePrEditText(kept, editAtSubmit)) composerDraftStore.delete(editKeyAtSubmit);
+        else if (kept) {
+          const next = afterPrEditSaved({ start: kept.before, form: kept }, saved);
+          composerDraftStore.set(editKeyAtSubmit, { kind: "pr-edit", ...next.form, before: next.start });
+        }
+        announcePrEditSaved({ key: editKeyAtSubmit, saved });
         if (from === detailKey) editing = false;
       }
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);

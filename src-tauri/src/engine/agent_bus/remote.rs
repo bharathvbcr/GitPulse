@@ -1091,7 +1091,7 @@ fn spellings(path: &str) -> Vec<String> {
 /// if it is also relative where each such escape ends one.
 fn ends_a_relative_path(before: &str) -> bool {
     let word = before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./\\~+%".contains(c))
+        .rsplit(|c: char| !is_in_path_name(c))
         .next()
         .unwrap_or("");
     let is_relative = |word: &str| {
@@ -1110,20 +1110,33 @@ fn ends_a_relative_path(before: &str) -> bool {
     std::iter::once(word).chain(after_escapes).all(is_relative)
 }
 
-/// What follows a JSON escape of a character that no path has, given the text behind its backslash.
+/// Whether `c` goes on with a path here, and does not end it.
+fn is_in_path_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_./\\~+%".contains(c)
+}
+
+/// What follows a JSON escape of a character that ends a path, given the text behind its backslash.
+/// `\u0078` is only another way to write `x`.
 fn after_json_escape(rest: &str) -> Option<&str> {
     if rest.starts_with(['n', 'r', 't', 'b', 'f']) {
         return Some(&rest[1..]);
     }
     let (code, after) = rest.strip_prefix('u')?.split_at_checked(4)?;
-    code.bytes().all(|b| b.is_ascii_hexdigit()).then_some(after)
+    if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Half of a pair is no character by itself, and the pair is none of a path either.
+    let c = u32::from_str_radix(code, 16).ok().and_then(char::from_u32);
+    (!c.is_some_and(is_in_path_name)).then_some(after)
 }
 
 /// Whether what follows `before` is in the path of a web address. `/c/chromium/src` is how Git Bash
-/// writes a checkout, and is in the address of every change to that project.
+/// writes a checkout, and is in the address of every change to that project. A parameter of the
+/// address (`/a;v=1/c/work`) is a part of it, but only a plain one: what follows a `;` or a `=` can
+/// also be the next thing in a list, a flag or a value, and then the path is a local one.
 fn is_in_web_address(before: &str) -> bool {
     let word = before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#[]".contains(c))
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#[];=".contains(c))
         .next()
         .unwrap_or("");
     let Some((scheme, address)) = word.rsplit_once("://") else {
@@ -1135,8 +1148,35 @@ fn is_in_web_address(before: &str) -> bool {
         Some(host) => host.split_once(']').map(|(_, path)| path),
         None => Some(address).filter(|address| !address.starts_with('/')),
     };
+    let is_address = |rest: &str| {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        !rest.contains(['[', ']'])
+            && !host.contains([';', '='])
+            && path.split('/').all(has_plain_parameters)
+    };
     (scheme.ends_with("http") || scheme.ends_with("https"))
-        && after_brackets.is_some_and(|path| !path.contains(['[', ']']))
+        && after_brackets.is_some_and(is_address)
+}
+
+/// Whether what a part of a web address's path has of parameters is of the form `;name` or
+/// `;name=value`, in letters, digits, `.`, `_` and `-`. The name itself can be such a pair too.
+fn has_plain_parameters(part: &str) -> bool {
+    let is_plain = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let is_parameter = |word: &str| match word.split_once('=') {
+        Some((name, value)) => is_plain(name) && is_plain(value),
+        None => is_plain(word),
+    };
+    let (name, parameters) = match part.split_once(';') {
+        Some((name, parameters)) => (name, Some(parameters)),
+        None => (part, None),
+    };
+    (!name.contains('=') || is_parameter(name))
+        && parameters.is_none_or(|all| all.split(';').all(is_parameter))
 }
 
 /// Whether `before` ends inside a web address. What follows is then a path of that server, as in

@@ -1199,9 +1199,13 @@
             changedOnGitHub[11] = { title: "Saved first", body: "Typed for minutes" };
             release();
             await until(() => changedMessages.length > beforeRetypeSaved);
+            await tick();
+            check("text typed on in a row opened again can be saved once the first save is through", () =>
+              field("Title")?.value === "Typed while it saved" && !clash() && !button(form(), "Save changes…").disabled);
             await unmount(row);
             row = await editRow(11);
-            check("text typed in a row opened again while its save ran is kept", () => field("Title")?.value === "Typed while it saved");
+            check("text typed in a row opened again while its save ran is kept", () =>
+              field("Title")?.value === "Typed while it saved" && !clash() && !button(form(), "Save changes…").disabled);
             button(form(), "Cancel").click();
             await until(() => !!prompt());
             completePrompt(true);

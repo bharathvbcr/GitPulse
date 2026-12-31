@@ -5,7 +5,7 @@
   /** Title, base branch and description of an open pull request. Only what the person changed is sent. */
   import { untrack } from "svelte";
   import { pullRequestEdit } from "../../github/prActions";
-  import { prEditStatus, prEditText, replaceLive, resumePrEdit, type PrEditField } from "../../github/prEditDraft";
+  import { afterPrEditSaved, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, type PrEditField } from "../../github/prEditDraft";
   import type { PrAction, PullRequestDetail } from "../../github/types";
   import { composerDraftStore, confirmDiscardDraft, type PullRequestEditDraft } from "../../stores/composerDraftStore";
 
@@ -39,7 +39,14 @@
   let base = $state(opened.form.base);
   let body = $state(opened.form.body);
 
-  const live = $derived(prEditText(detail));
+  // What the fields last showed that nobody typed here.
+  let shown = opened.form;
+
+  const live = $derived.by(() => {
+    const read = prEditText(detail);
+    // Only the first part of a long description is read. It is the one this edit started from.
+    return detail.body_truncated && start.body.startsWith(read.body) ? { ...read, body: start.body } : read;
+  });
   const status = $derived(prEditStatus({ start, form: { title, base, body } }, live));
   const bodyCut = $derived(detail.body_truncated && !status.changed.includes("body"));
   /** The whole description GitHub has now is not here, so nothing can say it is safe to replace. */
@@ -68,9 +75,21 @@
     }
   });
 
+  // An edit sent from this row before it closed and was opened again.
+  $effect(() =>
+    onPrEditSaved((event) => {
+      if (event.key !== key) return;
+      const next = afterPrEditSaved({ start, form: { title, base, body } }, event.saved, shown);
+      start = next.start;
+      shown = next.form;
+      ({ title, base, body } = next.form);
+    }),
+  );
+
   function replace() {
     const next = replaceLive({ start, form: { title, base, body } }, live);
     start = next.start;
+    shown = next.form;
     ({ title, base, body } = next.form);
   }
 

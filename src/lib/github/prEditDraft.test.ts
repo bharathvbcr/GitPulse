@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { prEditStatus, prEditText, replaceLive, resumePrEdit, samePrEditText } from "./prEditDraft";
+import { afterPrEditSaved, announcePrEditSaved, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, samePrEditText } from "./prEditDraft";
 
 describe("an unsaved pull request edit against what GitHub has now", () => {
   const start = { title: "Add search", base: "main", body: "One\r\nTwo" };
@@ -45,6 +45,33 @@ describe("an unsaved pull request edit against what GitHub has now", () => {
     for (const field of ["title", "base", "body"] as const) {
       expect(samePrEditText(typed, { ...typed, [field]: "Typed since" })).toBe(false);
     }
+  });
+
+  it("text typed while an earlier edit was saved starts from what that one sent", () => {
+    const live = { ...start, title: "Saved first" };
+    const next = afterPrEditSaved({ start, form: { ...typed, title: "Typed since" } }, { title: "Saved first" });
+    expect(next).toEqual({ start: live, form: { ...typed, title: "Typed since" } });
+    expect(prEditStatus(next, live)).toMatchObject({ changed: ["title", "body"], clashes: [] });
+    // A field nobody typed in takes the saved text.
+    expect(afterPrEditSaved({ start, form: typed }, { title: "Saved first" }, start)).toEqual({ start: live, form: { ...live, body: typed.body } });
+    // One where the old text was typed again keeps it, to be saved.
+    const back = afterPrEditSaved({ start, form: start }, { title: "Saved first" }, live);
+    expect(back.form.title).toBe("Add search");
+    expect(prEditStatus(back, live)).toMatchObject({ changed: ["title"], clashes: [] });
+  });
+
+  it("a saved field leaves the clash of another one", () => {
+    const next = afterPrEditSaved({ start, form: { ...typed, title: "Typed since" } }, { title: "Saved first" });
+    expect(prEditStatus(next, { title: "Saved first", base: "main", body: "Rewritten" }).clashes).toEqual(["body"]);
+  });
+
+  it("tells each listener of a saved edit until it stops", () => {
+    const heard: string[] = [];
+    const stop = onPrEditSaved(({ key }) => heard.push(key));
+    announcePrEditSaved({ key: "one", saved: {} });
+    stop();
+    announcePrEditSaved({ key: "two", saved: {} });
+    expect(heard).toEqual(["one"]);
   });
 
   it("text GitHub already has is not unsaved", () => {
