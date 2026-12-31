@@ -298,24 +298,24 @@ fn read_answer(
     };
     let reviewed_here = answer["reviewed_head_sha"].as_str() == Some(detail.head_oid.as_str());
     let mut warnings = Vec::new();
-    let mut findings: Vec<ManviReviewFinding> = raw
+    let mut parsed: Vec<ParsedFinding> = raw
         .iter()
         .map(|item| read_finding(item, changed, &answer["comments"], reviewed_here))
-        .filter(|finding| !finding.summary.is_empty())
+        .filter(|entry| !entry.finding.summary.is_empty())
         .collect();
-    if findings.len() < raw.len() {
+    if parsed.len() < raw.len() {
         warnings.push(format!(
             "{} findings couldn't be read and are not shown.",
-            raw.len() - findings.len()
+            raw.len() - parsed.len()
         ));
     }
-    findings.sort_by_key(|finding| finding.severity);
-    if findings.len() > MAX_FINDINGS {
+    parsed.sort_by_key(|entry| entry.finding.severity);
+    if parsed.len() > MAX_FINDINGS {
         warnings.push(format!(
             "Manvi reported {} findings; the {MAX_FINDINGS} most severe are shown.",
-            findings.len()
+            parsed.len()
         ));
-        findings.truncate(MAX_FINDINGS);
+        parsed.truncate(MAX_FINDINGS);
     }
     let unfinished = rows(&record["reviewers"])
         .filter(|reviewer| !line(reviewer.get("error"), 200).is_empty())
@@ -338,13 +338,14 @@ fn read_answer(
             "{n} reviewers reached Manvi's limit and may have missed problems."
         )),
     }
-    match unlisted(&answer["unanchored_findings"], &findings) {
+    match unlisted(&answer["unanchored_findings"], &parsed) {
         0 => {}
         1 => warnings.push("1 finding that Manvi couldn't place on a line is not shown.".into()),
         n => warnings.push(format!(
             "{n} findings that Manvi couldn't place on a line are not shown."
         )),
     }
+    let findings: Vec<ManviReviewFinding> = parsed.into_iter().map(|entry| entry.finding).collect();
 
     let recommendation = line(answer["verdict"].get("recommendation"), 40);
     let redacted = matches!(answer["redaction"].as_str(), Some("dcredact" | "builtin"));
@@ -380,8 +381,9 @@ fn read_answer(
         ));
     }
     let budget = &answer["budget"];
-    let spent = budget["settled_nano_usd"]
+    let spent = budget["review_nano_usd"]
         .as_u64()
+        .or_else(|| budget["settled_nano_usd"].as_u64())
         .filter(|_| budget["unpriced"] != true);
     Ok(ManviReview {
         number: detail.number,
@@ -451,19 +453,59 @@ fn degraded_warnings(degraded: &Value) -> Vec<String> {
     warnings
 }
 
-/// How many of the texts Manvi couldn't place on a line are not among the
-/// findings shown. Each shown finding accounts for one text, and the longest
-/// summaries match first, so one inside another does not take its text.
-fn unlisted(unanchored: &Value, shown: &[ManviReviewFinding]) -> usize {
+/// A parsed finding paired with Manvi's finding ID for matching against
+/// `unanchored_findings` without altering the IPC payload shape.
+struct ParsedFinding {
+    id: String,
+    finding: ManviReviewFinding,
+}
+
+/// How many of the entries Manvi couldn't place on a line are not among the
+/// findings shown. Manvi reports finding IDs (such as `"f-1"`), so exact ID
+/// matches are resolved first; older builds that sent formatted summary text
+/// fall back to longest-summary-first substring matching. Each shown finding
+/// accounts for at most one unanchored entry.
+fn unlisted(unanchored: &Value, shown: &[ParsedFinding]) -> usize {
+    let entries: Vec<String> = rows(unanchored)
+        .map(|text| line(Some(text), 4_000))
+        .filter(|text| !text.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return 0;
+    }
+
+    let mut available = vec![true; shown.len()];
+    let mut remaining = Vec::with_capacity(entries.len());
+
+    // Pass 1: exact finding ID match.
+    for entry in &entries {
+        if let Some(at) = shown
+            .iter()
+            .enumerate()
+            .position(|(idx, item)| available[idx] && !item.id.is_empty() && item.id == *entry)
+        {
+            available[at] = false;
+        } else {
+            remaining.push(entry.as_str());
+        }
+    }
+
+    if remaining.is_empty() {
+        return 0;
+    }
+
+    // Pass 2: legacy fallback matching formatted summary text, longest summary first.
     let mut summaries: Vec<&str> = shown
         .iter()
-        .map(|finding| finding.summary.trim_end_matches('…'))
+        .enumerate()
+        .filter(|(idx, _)| available[*idx])
+        .map(|(_, item)| item.finding.summary.trim_end_matches('…'))
         .filter(|summary| !summary.is_empty())
         .collect();
     summaries.sort_by_key(|summary| std::cmp::Reverse(summary.len()));
-    rows(unanchored)
-        .map(|text| line(Some(text), 4_000))
-        .filter(|text| !text.is_empty())
+
+    remaining
+        .into_iter()
         .filter(
             |text| match summaries.iter().position(|summary| text.contains(summary)) {
                 Some(at) => {
@@ -481,7 +523,7 @@ fn read_finding(
     changed: &HashSet<&str>,
     comments: &Value,
     reviewed_here: bool,
-) -> ManviReviewFinding {
+) -> ParsedFinding {
     let location = item["location"].as_str().unwrap_or("").trim();
     // `src/a.rs:12` or `src/a.rs:12-14`; a path the change does not hold is
     // not a place in it.
@@ -493,15 +535,19 @@ fn read_finding(
         _ if changed.contains(location) => (location, None),
         _ => ("", None),
     };
-    ManviReviewFinding {
-        severity: AiReviewSeverity::read(item["severity"].as_str().unwrap_or("")),
-        summary: line(item.get("summary"), 300),
-        note: block(item.get("note"), 4_000),
-        quote: block(item.get("quote"), 1_000),
-        persona: line(item.get("persona"), 60),
-        path: path.to_string(),
-        line: at,
-        line_at_head: reviewed_here && at.is_some_and(|line| !on_old_side(comments, path, line)),
+    ParsedFinding {
+        id: line(item.get("id"), 200),
+        finding: ManviReviewFinding {
+            severity: AiReviewSeverity::read(item["severity"].as_str().unwrap_or("")),
+            summary: line(item.get("summary"), 300),
+            note: block(item.get("note"), 4_000),
+            quote: block(item.get("quote"), 1_000),
+            persona: line(item.get("persona"), 60),
+            path: path.to_string(),
+            line: at,
+            line_at_head: reviewed_here
+                && at.is_some_and(|line| !on_old_side(comments, path, line)),
+        },
     }
 }
 
@@ -880,5 +926,82 @@ mod tests {
         let (result, sent) = run(&gone, &claude(), json!({}));
         assert!(result.is_err());
         assert!(sent.is_none());
+    }
+
+    #[test]
+    fn manvi_fixture_matches_unanchored_ids_and_reads_review_nano_usd() {
+        let pull = pull("last", "changed");
+        let mut reply = answer(&pull, "anthropic_api");
+        reply["review_record"] = json!({
+            "findings": [
+                {
+                    "id": "f-1",
+                    "severity": "high",
+                    "summary": "Missing lock around cache write",
+                    "location": "other.rs:12",
+                    "persona": "security",
+                    "resolution": "open"
+                },
+                {
+                    "id": "f-2",
+                    "severity": "low",
+                    "summary": "Prefer saturating arithmetic",
+                    "location": "src.rs:1",
+                    "persona": "correctness",
+                    "resolution": "open"
+                }
+            ],
+            "reviewers": [
+                {"id": "r-1", "model": "m", "persona": "security", "status": "completed"}
+            ]
+        });
+        reply["unanchored_findings"] = json!(["f-1"]);
+        reply["budget"] = json!({
+            "review_nano_usd": 45_000_000,
+            "settled_nano_usd": 320_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+
+        let review = run(&pull, &claude(), reply.clone()).0.expect("review");
+        assert_eq!(review.warnings, Vec::<String>::new());
+        assert_eq!(review.spent_usd, Some(0.045));
+
+        // An unanchored finding ID that genuinely does not appear in findings still warns.
+        let mut missing_id = reply.clone();
+        missing_id["unanchored_findings"] = json!(["f-1", "f-99"]);
+        let review = run(&pull, &claude(), missing_id).0.expect("review");
+        assert_eq!(
+            review.warnings,
+            vec!["1 finding that Manvi couldn't place on a line is not shown."]
+        );
+
+        // Zero review_nano_usd (e.g. cached/zero-cost run) is valid and must not fall back.
+        let mut zero_cost = reply.clone();
+        zero_cost["budget"] = json!({
+            "review_nano_usd": 0,
+            "settled_nano_usd": 320_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+        let review = run(&pull, &claude(), zero_cost).0.expect("review");
+        assert_eq!(review.spent_usd, Some(0.0));
+
+        // Older Manvi builds without review_nano_usd fall back to settled_nano_usd.
+        let mut legacy_budget = reply.clone();
+        legacy_budget["budget"] = json!({
+            "settled_nano_usd": 120_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+        let review = run(&pull, &claude(), legacy_budget).0.expect("review");
+        assert_eq!(review.spent_usd, Some(0.12));
+
+        // Unpriced reviews report no spend even when budget fields are present.
+        let mut unpriced = reply;
+        unpriced["budget"] = json!({
+            "review_nano_usd": 0,
+            "settled_nano_usd": 120_000_000,
+            "unpriced": true
+        });
+        let review = run(&pull, &claude(), unpriced).0.expect("review");
+        assert_eq!(review.spent_usd, None);
     }
 }
