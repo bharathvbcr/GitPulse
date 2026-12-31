@@ -23,20 +23,22 @@ function frame(extra: Record<string, unknown>): Uint8Array {
 }
 
 describe("collapsed linear runs in a binary frame", () => {
-  it("sit on the row they were folded into, and on no other", () => {
-    const plain = decodeCommitGraphBinary(frame({}));
+  it("sit on the row they were folded into, and on no other", async () => {
+    const plain = await decodeCommitGraphBinary(frame({}));
     expect(plain.rows.map((row) => row.collapsed_run)).toEqual(plain.rows.map(() => undefined));
 
     const run = { count: 12, start_id: "a".repeat(40), end_id: "b".repeat(40) };
-    const { rows } = decodeCommitGraphBinary(frame({ collapsed_runs: [[1, run]] }));
+    const { rows } = await decodeCommitGraphBinary(frame({ collapsed_runs: [[1, run]] }));
     expect(rows.length).toBeGreaterThan(2);
     expect(rows.map((row) => row.collapsed_run)).toEqual(rows.map((_row, index) => (index === 1 ? run : undefined)));
     expect(rows.map((row) => row.id)).toEqual(plain.rows.map((row) => row.id));
   });
 
-  it("refuse a row the frame does not have", () => {
-    const { rows } = decodeCommitGraphBinary(frame({}));
+  it("refuse a row the frame does not have", async () => {
+    const { rows } = await decodeCommitGraphBinary(frame({}));
     const run = { count: 2, start_id: "a", end_id: "b" };
-    expect(() => decodeCommitGraphBinary(frame({ collapsed_runs: [[rows.length, run]] }))).toThrow("out of bounds");
+    await expect(
+      decodeCommitGraphBinary(frame({ collapsed_runs: [[rows.length, run]] })),
+    ).rejects.toThrow("out of bounds");
   });
 });

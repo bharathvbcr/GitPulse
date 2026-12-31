@@ -1280,8 +1280,9 @@ export function createGraphStore(
         const rawPayload = await pending;
         if (!isCurrent(repoPath, token)) return;
         const payload = isBinaryCommitGraph(rawPayload)
-          ? decodeCommitGraphBinary(rawPayload)
+          ? await decodeCommitGraphBinary(rawPayload)
           : rawPayload;
+        if (!isCurrent(repoPath, token)) return;
         decodeCounters.answers += 1;
         decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
         decodeCounters.refsDecoded += payload.refs?.length ?? 0;
@@ -1676,8 +1677,10 @@ export function createGraphStore(
         if (controller.signal.aborted) return;
         if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
         const slice = isBinaryCommitGraph(rawSlice)
-          ? decodeBinaryCommitGraphSlice(rawSlice)
+          ? await decodeBinaryCommitGraphSlice(rawSlice)
           : rawSlice;
+        if (controller.signal.aborted) return;
+        if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
         const current = cache.get(path);
         // A reload that landed meanwhile owns the rows; these are the old graph's.
         if (!current || current.graphHandle !== flight.handle) return;
