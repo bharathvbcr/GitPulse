@@ -2285,9 +2285,10 @@ fn scan_fork_categories(list: &Value, file: &Path, acc: &mut Accumulator) -> boo
     // The nearest folder with a name, from `id` up. A damaged file can hold a loop.
     let named = |mut id: Option<i64>| {
         for _ in 0..FORK_FOLDER_DEPTH {
-            let (name, parent) = categories.get(&id?)?;
+            let current = id?;
+            let (name, parent) = categories.get(&current)?;
             if let Some(name) = name {
-                return Some((id?, name.as_str(), *parent));
+                return Some((current, name.as_str(), *parent));
             }
             id = *parent;
         }
