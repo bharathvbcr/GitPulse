@@ -31,6 +31,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   why. Stack sync asks about every branch, those it force pushes too, before it pushes
   the first. A setting that keeps every name, such as `refs/heads/*:refs/heads/*`, stops
   no push.
+- **A branch started from another repository's branch isn't pushed there unasked.** After
+  `git switch -c feat upstream/main`, Push in the branch list and stack sync created
+  `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
+  now asks first, and stack sync stops before it pushes anything. Once the branch is on
+  that remote, or `branch.<name>.pushRemote` is set, there is no question.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
