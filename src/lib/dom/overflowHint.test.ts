@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CUE_BAND_PX,
@@ -482,6 +483,66 @@ describe("wheelDeltaPixels", () => {
   });
 });
 
+describe("bindHorizontalWheel on macOS owns every horizontal scroll", () => {
+  // WebKit there scrolls an `overflow: auto` strip outside the web process, so
+  // a starved web process left the strip scrolled past what it had painted.
+  function owned(mac: boolean, scrollLeft = 0) {
+    let listener: ((event: WheelEvent) => void) | null = null;
+    const attributes = new Set<string>();
+    const el = {
+      scrollLeft, scrollWidth: 1_000, clientWidth: 400,
+      addEventListener: (_t: "wheel", fn: (event: WheelEvent) => void) => { listener = fn; },
+      removeEventListener: () => { listener = null; },
+      toggleAttribute: (name: string, on?: boolean) => { if (on) attributes.add(name); else attributes.delete(name); return !!on; },
+    };
+    const stop = bindHorizontalWheel(el, mac);
+    const wheel = (init: Partial<WheelEvent>) => {
+      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, preventDefault: vi.fn(), ...init };
+      listener?.(event as unknown as WheelEvent);
+      return event.preventDefault;
+    };
+    return { el, wheel, stop, marked: () => attributes.has("data-gp-wheel-owned") };
+  }
+
+  it("pans with a sideways swipe, clamps, and releases the wheel past the end", () => {
+    const s = owned(true);
+    expect(s.wheel({ deltaX: 80, deltaY: 10 })).toHaveBeenCalledOnce();
+    expect(s.el.scrollLeft).toBe(80);
+    s.wheel({ deltaX: 10_000 });
+    expect(s.el.scrollLeft).toBe(600);
+    expect(s.wheel({ deltaX: 80 })).not.toHaveBeenCalled();
+    expect(s.wheel({ deltaX: -100 })).toHaveBeenCalledOnce();
+    expect(s.el.scrollLeft).toBe(500);
+  });
+
+  it("still leaves pinches and nonsense deltas alone", () => {
+    const s = owned(true);
+    expect(s.wheel({ deltaX: 80, ctrlKey: true })).not.toHaveBeenCalled();
+    expect(s.wheel({ deltaX: Number.NaN, deltaY: 5 })).not.toHaveBeenCalled();
+    expect(s.wheel({})).not.toHaveBeenCalled();
+    expect(s.el.scrollLeft).toBe(0);
+  });
+
+  it("marks the strip only while its listener is bound, so native scrolling returns with it", () => {
+    const s = owned(true);
+    expect(s.marked()).toBe(true);
+    s.stop();
+    expect(s.marked()).toBe(false);
+  });
+
+  it("leaves other platforms scrolling natively, touch included", () => {
+    const s = owned(false);
+    expect(s.marked()).toBe(false);
+    expect(s.wheel({ deltaX: 80 })).not.toHaveBeenCalled();
+    expect(s.el.scrollLeft).toBe(0);
+  });
+
+  it("has the rule that takes the native scroll away from a marked strip", () => {
+    const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
+    expect(css).toMatch(/html\.macos \[data-gp-wheel-owned\] \{\s*overflow-x: hidden;/);
+  });
+});
+
 describe("bindHorizontalWheel leaves the wheel alone when it should", () => {
   function bound(scrollLeft = 0) {
     let listener: ((event: WheelEvent) => void) | null = null;
@@ -702,6 +763,7 @@ describe("observeCueYield", () => {
     overflow: { x: string; y: string };
     listeners: Map<string, () => void>;
     getBoundingClientRect: () => Rect;
+    getAttribute: (name: string) => string | null;
     addEventListener: (type: string, fn: () => void) => void;
     removeEventListener: (type: string, fn: () => void) => void;
   };
@@ -714,6 +776,7 @@ describe("observeCueYield", () => {
       overflow,
       listeners: new Map(),
       getBoundingClientRect: () => n.rect,
+      getAttribute: () => null,
       addEventListener: (type, fn) => n.listeners.set(type, fn),
       removeEventListener: (type, fn) => {
         if (n.listeners.get(type) === fn) n.listeners.delete(type);
@@ -722,7 +785,7 @@ describe("observeCueYield", () => {
     return n;
   }
 
-  function harness(axis: "x" | "y", outerOverflow: { x: string; y: string }) {
+  function harness(axis: "x" | "y", outerOverflow: { x: string; y: string }, owned: string | null = null) {
     const frames = new Map<number, FrameRequestCallback>();
     let nextFrame = 0;
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
@@ -750,6 +813,7 @@ describe("observeCueYield", () => {
     }
     // The sidebar shape: a scrolling body, a plain wrapper, then the list.
     const outer = node(null, { left: 0, right: 300, top: 0, bottom: 500 }, outerOverflow);
+    outer.getAttribute = (name) => (name === owned ? "" : null);
     const wrapper = node(outer, { left: 0, right: 300, top: 0, bottom: 500 });
     const inner = node(wrapper, { left: 0, right: 300, top: 0, bottom: 500 }, { x: "auto", y: "auto" });
     const answers: unknown[] = [];
@@ -780,6 +844,14 @@ describe("observeCueYield", () => {
     expect(h.inner.listeners.size).toBe(0);
     h.stop();
     expect(h.answers).toEqual([NO_CUE_YIELD]);
+  });
+
+  it("knows an enclosing scroller the page scrolls itself, on its own axis only", () => {
+    const hidden = { x: "hidden", y: "hidden" };
+    expect(harness("y", hidden, "data-gp-wheel-owned-y").held.size).toBe(2);
+    expect(harness("x", hidden, "data-gp-wheel-owned").held.size).toBe(2);
+    expect(harness("y", hidden, "data-gp-wheel-owned").held.size).toBe(0);
+    expect(harness("y", hidden).held.size).toBe(0);
   });
 
   it("skips non-scrolling ancestors, answers synchronously, and yields the end chevron the enclosing scroller draws", () => {

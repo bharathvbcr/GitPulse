@@ -12,6 +12,8 @@ import {
   planStackPrChain,
   STACK_NAV_END,
   STACK_NAV_START,
+  stackCreateAction,
+  stackPushRemotes,
   stackReadNote,
   stackSyncRefusal,
   upsertStackNavigationBody,
@@ -279,5 +281,34 @@ describe("stack sync of rewritten branches", () => {
     expect(stackSyncRefusal(rewritten, { push: true, force: true })).toBeNull();
     expect(stackSyncRefusal(rewritten, { push: false, force: false })).toBeNull();
     expect(stackSyncRefusal(plain, { push: true, force: false })).toBeNull();
+  });
+
+  it("opens each pull request from the remote its branch is pushed to", async () => {
+    const published = { ...item("feat/d", null), needsPush: false };
+    const plan = { rootBranch: "main", items: [...rewritten.items, published] };
+    const asked = vi.fn(async (_branch: string) => ({ remote: "fork" }));
+    const remotes = await stackPushRemotes(plan, asked);
+    // A force push goes to the remote it rewrites, and is not asked about.
+    expect(asked.mock.calls).toEqual([["feat/a"]]);
+    const actions = plan.items.map((each) =>
+      stackCreateAction(plan, each, new Map(), { draft: false, pushedTo: remotes.get(each.branch) }),
+    );
+    expect(actions.map(({ head, head_remote }) => [head, head_remote])).toEqual([
+      ["feat/a", "fork"],
+      ["feat/b", "team"],
+      ["feat/c", "origin"],
+      ["feat/d", undefined],
+    ]);
+    expect(actions[0]).toMatchObject({ title: "feat/a", base: "main", draft: false });
+    expect(actions[0].body).toContain(STACK_NAV_START);
+  });
+
+  it("tells every branch that would be refused at once, and the same refusal once", async () => {
+    const plan = { rootBranch: "main", items: ["feat/a", "feat/b", "feat/c", "feat/d"].map((branch) => item(branch, null)) };
+    const running = stackPushRemotes(plan, async (branch) => {
+      if (branch === "feat/b") return { remote: "origin" };
+      throw new Error(branch === "feat/a" ? "choose for feat/a" : "no remotes");
+    });
+    await expect(running).rejects.toThrow(/^choose for feat\/a\n\nno remotes$/);
   });
 });

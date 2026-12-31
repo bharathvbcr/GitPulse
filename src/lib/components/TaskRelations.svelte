@@ -28,6 +28,7 @@
     loadLinkedTaskThreads,
     postTaskAgentAsk,
     replyToTaskThread,
+    undeliveredNote,
     type KickoffMode,
     type KickoffProvider,
   } from "../agents/collaboration";
@@ -351,7 +352,7 @@
     collabError = "";
     collabNotice = "";
     try {
-      await replyToTaskThread({
+      const receipt = await replyToTaskThread({
         repoPath: repositoryPath.trim(),
         threadKey: thread.thread_key,
         toAgent: thread.from_agent,
@@ -359,7 +360,7 @@
       });
       threadReplyText = { ...threadReplyText, [thread.thread_key]: "" };
       await refreshLinkedThreads(repositoryPath.trim(), taskId);
-      collabNotice = `Replied on ${thread.thread_key}.`;
+      collabNotice = undeliveredNote(receipt) || `Replied on ${thread.thread_key}.`;
     } catch (cause) {
       collabError = failure("send", "the reply", cause);
     } finally {

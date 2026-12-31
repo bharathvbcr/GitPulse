@@ -1071,6 +1071,7 @@ fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
             override_preflight: false,
             override_reason: None,
             head: Some(head.into()),
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),

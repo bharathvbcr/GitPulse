@@ -2,10 +2,10 @@
   "schema_version": 1,
   "tool": "devmap",
   "version": "v0.3.0",
-  "devmap_store_schema": 45,
+  "devmap_store_schema": 48,
   "dc_store_schema": 12,
   "workbench_schema": 20,
-  "signature": "U6YtpOTQR8xE7gSHyDjlQcr9yqWSK8WFAOQG4NMJemkTMlI2pc+mZWtUN54Tr4I6tIYnm1iF+7XxpGd23/4LBg==",
+  "signature": "C1VReRcl49vC6SYZ2jqzeWJjE8/PO349zwIRhOL3VpOcT5xgUSxsHee3yIvju5ni19CuUFLZy6AKtFBmIdxdAA==",
   "assets": [
     {
       "target": "aarch64-apple-darwin",

@@ -140,6 +140,8 @@ export interface BatchWithdrawResult {
   withdrawnKeys: string[];
   skippedCount: number;
   errors: string[];
+  /** Why a copy of a withdrawn ask may still be delivered, by thread. */
+  notes: string[];
   updatedThreads: AgentInboxThread[];
 }
 
@@ -156,6 +158,7 @@ export async function batchWithdrawOpenThreads(
   const reason = params.reason?.trim() || "Batch withdrawn by developer";
   const withdrawnKeys: string[] = [];
   const errors: string[] = [];
+  const notes: string[] = [];
   let skippedCount = 0;
 
   const updatedThreads = params.threads.map((t) => ({
@@ -180,6 +183,8 @@ export async function batchWithdrawOpenThreads(
           reason,
         });
         persistedMsg = receipt?.message ?? null;
+        const problem = withdrawalNote(receipt);
+        if (problem) notes.push(`${thread.thread_key}: ${problem}`);
       }
 
       const now = Date.now();
@@ -203,13 +208,15 @@ export async function batchWithdrawOpenThreads(
     }
   }
 
-  return { withdrawnKeys, skippedCount, errors, updatedThreads };
+  return { withdrawnKeys, skippedCount, errors, notes, updatedThreads };
 }
 
 export interface BatchResolveResult {
   resolvedKeys: string[];
   skippedCount: number;
   errors: string[];
+  /** What the receipts say besides, such as an agent that was not reached, by thread. */
+  notes: string[];
   updatedThreads: AgentInboxThread[];
 }
 
@@ -233,6 +240,7 @@ export async function batchResolveThreadsWithNote(
   const invokeFn = deps.invoke ?? invoke;
   const resolvedKeys: string[] = [];
   const errors: string[] = [];
+  const notes: string[] = [];
   let skippedCount = 0;
 
   const updatedThreads = params.threads.map((t) => ({
@@ -258,8 +266,12 @@ export async function batchResolveThreadsWithNote(
           threadKey: thread.thread_key,
           kind,
           body: trimmed,
+          // Resolving ends every ask on the thread, also the person's own.
+          settle: thread.status === "open",
         });
         persistedMsg = receipt?.message ?? null;
+        const problem = undeliveredNote(receipt);
+        if (problem) notes.push(`${thread.thread_key}: ${problem}`);
       }
 
       const now = Date.now();
@@ -285,7 +297,7 @@ export async function batchResolveThreadsWithNote(
     }
   }
 
-  return { resolvedKeys, skippedCount, errors, updatedThreads };
+  return { resolvedKeys, skippedCount, errors, notes, updatedThreads };
 }
 
 export function extractTaskIdFromThreadKey(threadKey: string): string | null {
@@ -640,11 +652,11 @@ export async function replyToTaskThread(
     body: string;
   },
   deps: CollaborationDeps = {}
-): Promise<AgentBusMessage | null> {
+): Promise<InboxMessageReceipt> {
   const trimmed = params.body.trim();
   if (!trimmed) throw new Error("Reply text is required.");
   const invokeFn = deps.invoke ?? invoke;
-  const receipt = await invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
+  return invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
     repoPath: params.repoPath,
     fromAgent: "developer",
     toAgent: params.toAgent ?? undefined,
@@ -652,7 +664,6 @@ export async function replyToTaskThread(
     kind: "reply",
     body: trimmed,
   });
-  return receipt?.message ?? null;
 }
 
 export async function postTaskAgentAsk(
@@ -933,6 +944,55 @@ export async function answerInboxAsk(params: {
     threadKey: params.threadKey,
     body: params.body,
   });
+}
+
+/**
+ * Sends what a person wrote on a thread. Only the answer form of an open structured ask
+ * (`answersAsk`) ends every ask others have there; free text is a reply like any other, so it
+ * leaves the person's own ask, and one agent's question to another, open.
+ */
+export async function respondToThread(params: {
+  repoPath: string;
+  thread: Pick<AgentInboxThread, "thread_key" | "from_agent" | "ask_type" | "status">;
+  body: string;
+  answersAsk: boolean;
+}): Promise<InboxMessageReceipt> {
+  const { repoPath, thread, body } = params;
+  if (params.answersAsk && thread.ask_type !== null && thread.status === "open") {
+    return answerInboxAsk({ repoPath, threadKey: thread.thread_key, body });
+  }
+  return replyToTaskThread({ repoPath, threadKey: thread.thread_key, toAgent: thread.from_agent, body });
+}
+
+/** Whether the backend takes `name` for a person, not for an agent. */
+export function isPersonName(name: string | null | undefined): boolean {
+  return ["developer", "human", "human-dev", "user"].includes(name?.trim().toLowerCase() ?? "");
+}
+
+/**
+ * What a person should be told about a post they made, or an empty string when it went as they
+ * would expect. A post is kept on the bus whatever its recipient's name reaches, so the call
+ * succeeds either way and only the receipt says that nobody was handed it.
+ */
+export function undeliveredNote(receipt: InboxMessageReceipt | null | undefined): string {
+  const to = receipt?.message?.to_agent;
+  // Without a recipient the bus is where the message was meant to stay.
+  if (receipt?.delivery_outcome === "bus_only" && to) {
+    // An agent on another host never reads this bus, so waiting here would reach nobody.
+    if (to.startsWith("remote:")) {
+      return `Posted in this clone only: it was not sent to the agent on the other host. Ask an agent here to send it${receipt.note ? ` (${receipt.note})` : ""}`;
+    }
+    return `Posted, but not delivered to ${to}: it stays in the inbox for an agent of that name${receipt.note ? ` (${receipt.note})` : ""}`;
+  }
+  return receipt?.note ?? "";
+}
+
+/**
+ * What a person should be told about an ask they withdrew. It is not a message to deliver, so only
+ * a copy that could not be taken back counts.
+ */
+export function withdrawalNote(receipt: InboxMessageReceipt | null | undefined): string {
+  return receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
 }
 
 /**

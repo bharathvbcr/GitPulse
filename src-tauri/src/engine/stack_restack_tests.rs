@@ -85,6 +85,7 @@ fn the_gate_sees_every_command_and_can_stop_each() {
             repo.path(),
             &plan,
             &Checks {
+                auto_resolve: false,
                 gate: &|command| {
                     assert!(command.host().is_some(), "{command:?}");
                     asked.borrow_mut().push(form(command));
@@ -128,6 +129,7 @@ fn every_command_is_judged_where_it_runs_and_marked_for_the_app_alone() {
     let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
     let asked = RefCell::new(Vec::new());
     let checks = Checks {
+        auto_resolve: false,
         gate: &|command| {
             let at = command.root(repo.arg())?;
             same_folder::judged(&command.full()[1..], at);
@@ -1374,4 +1376,126 @@ mod mcp {
             "{refused}"
         );
     }
+}
+
+/// `feat/x` and `feat/y` on it, where `feat/x` conflicts with what main has got
+/// since: over imports both have added, or over the same line.
+fn conflicting(same_line: bool) -> (Repo, String) {
+    let source = |import: &str, says: &str| {
+        format!("use std::fmt;\n{import}\nfn main() {{\n    println!(\"{says}\");\n}}\n")
+    };
+    let repo = Repo::new();
+    let base = repo.commit("main", "src.rs", &source("", "hello"));
+    repo.cut("feat/x", "main");
+    let (ours, theirs) = if same_line {
+        (source("", "main"), source("", "feat"))
+    } else {
+        (
+            source("use std::fs;\n", "hello"),
+            source("use std::io;\n", "hello"),
+        )
+    };
+    repo.commit("feat/x", "src.rs", &theirs);
+    repo.child("feat/y", "feat/x");
+    repo.commit("main", "src.rs", &ours);
+    (repo, base)
+}
+
+const BY_RULE: Checks<'static> = Checks {
+    auto_resolve: true,
+    ..FREE
+};
+
+#[test]
+fn a_conflict_stops_the_restack_until_the_person_lets_rules_settle_it() {
+    let (repo, base) = conflicting(false);
+    let before = (repo.tip("feat/x"), repo.tip("feat/y"));
+    let plan = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let refused = apply(repo.arg(), repo.path(), &plan, &FREE).unwrap_err();
+    assert!(refused.message().contains("conflict with"), "{refused:?}");
+    assert!(!refused.message().contains("by rule"), "{refused:?}");
+    assert_eq!((repo.tip("feat/x"), repo.tip("feat/y")), before);
+
+    let done = apply(repo.arg(), repo.path(), &plan, &BY_RULE).unwrap();
+    assert_eq!(done.moved.len(), 2);
+    assert_eq!(repo.git(&["rev-parse", "feat/x^"]), repo.tip("main"));
+    assert_eq!(repo.git(&["rev-parse", "feat/y^"]), repo.tip("feat/x"));
+    let settled = repo.git(&["show", "feat/y:src.rs"]);
+    for line in ["use std::fmt;", "use std::fs;", "use std::io;"] {
+        assert_eq!(settled.matches(line).count(), 1, "{settled}");
+    }
+    assert!(!settled.contains("<<<<<<<"), "{settled}");
+    let files = |at: usize| -> Vec<&str> {
+        let settled = done.moved[at].settled.iter();
+        settled.map(|file| file.path.as_str()).collect()
+    };
+    assert_eq!((files(0), files(1)), (vec!["src.rs"], vec![]));
+    let note = done.note.as_deref().unwrap();
+    assert!(
+        note.contains("'feat/x': ") && note.contains("src.rs (added imports)"),
+        "{note}"
+    );
+    assert!(!note.contains("'feat/y'"), "{note}");
+}
+
+#[test]
+fn a_conflict_no_rule_settles_moves_no_branch_of_the_stack() {
+    let (repo, base) = conflicting(true);
+    let before = (repo.tip("feat/x"), repo.tip("feat/y"));
+    let plan = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let refused = apply(repo.arg(), repo.path(), &plan, &BY_RULE).unwrap_err();
+    let said = refused.message();
+    assert!(said.contains("Nothing was settled by rule"), "{said}");
+    assert!(said.contains("src.rs"), "{said}");
+    assert_eq!((repo.tip("feat/x"), repo.tip("feat/y")), before);
+}
+
+/// What the rules settled is said as well when something fails after the branches have
+/// moved, by a crash or because the checkout cannot follow and they cannot go back.
+#[cfg(unix)]
+#[test]
+fn branches_left_on_settled_files_still_name_them() {
+    use super::super::post_land_restack::{records, tests::wrapped_git};
+    let named = "src.rs (added imports)";
+    let (repo, base) = conflicting(false);
+    let shown = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    crate::engine::git_writer::CRASH_AFTER_REFS.set(true);
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply(repo.arg(), repo.path(), &shown, &BY_RULE)
+    }));
+    assert!(crash.is_err());
+    let found = records(repo.path()).unwrap().remove(0);
+    let notes: Vec<&str> = found
+        .steps
+        .iter()
+        .map(|step| step.note.as_deref().unwrap())
+        .collect();
+    assert!(notes.iter().all(|note| note.contains("may still show")));
+    assert!(notes[0].contains(named), "{notes:?}");
+    assert!(!notes[1].contains(named), "{notes:?}");
+
+    let (repo, base) = conflicting(false);
+    repo.worktree("feat/y");
+    let shown = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let (_dir, path) = wrapped_git(
+        r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+    );
+    let told = crate::engine::git_cli::with_test_git_path(&path, || {
+        apply(repo.arg(), repo.path(), &shown, &BY_RULE).unwrap_err()
+    });
+    let told = told.message();
+    assert!(told.contains("all the same: feat/x, feat/y."), "{told}");
+    assert!(
+        told.contains("'feat/x': ") && told.contains(named),
+        "{told}"
+    );
+    let found = records(repo.path()).unwrap().remove(0);
+    let note = found.steps[0].note.as_deref().unwrap();
+    assert!(
+        note.contains(named) && note.contains("rollback was incomplete"),
+        "{note}"
+    );
 }

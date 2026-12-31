@@ -291,15 +291,22 @@ mod tests {
             assert_eq!(block["type"], "resource");
         }
         assert_eq!(resolved["messages"][0]["role"], "user");
-        // Legacy gitpulse_* prompt name resolves to the exact same payload.
-        assert_eq!(
-            get(
-                "gitpulse_preflight",
-                &json!({ "repo_path": "/no/such/repo" })
-            )
-            .expect("legacy alias resolves"),
-            resolved
-        );
+        // Legacy gitpulse_* prompt name resolves to the exact same payload, but for the time each
+        // one read its facets.
+        let legacy = get(
+            "gitpulse_preflight",
+            &json!({ "repo_path": "/no/such/repo" }),
+        )
+        .expect("legacy alias resolves");
+        let untimed = |prompt: &Value| -> Vec<String> {
+            serde_json::to_string_pretty(prompt)
+                .unwrap()
+                .split("\\n")
+                .filter(|line| !line.contains("captured_at_ms"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(untimed(&legacy), untimed(&resolved));
     }
 
     #[test]

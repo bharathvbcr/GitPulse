@@ -31,6 +31,8 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import AgentDecisions from "./AgentDecisions.svelte";
   import RunActivity from "./RunActivity.svelte";
+  import SettledFiles from "./SettledFiles.svelte";
+  import type { AutoResolvedFile } from "../branches/types";
   import SendToAgent from "./SendToAgent.svelte";
   import TaskHandoffForm from "./TaskHandoffForm.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -158,7 +160,7 @@
    * the pane used to say everything in one line at the top, and the form said
    * what happened after a launch inside itself, after it had folded away.
    */
-  let messages = $state<Record<string, { tone: "note" | "error"; text: string }>>({});
+  let messages = $state<Record<string, { tone: "note" | "error"; text: string; settled?: AutoResolvedFile[] }>>({});
   /**
    * The attempt being prepared, from the moment Launch is pressed until the
    * store answers. Keyed by the id the run will have, so the row the run
@@ -420,8 +422,8 @@
       awaitingStart = null;
     });
   });
-  function say(runId: string, tone: "note" | "error", text: string) {
-    if (!disposed) messages = { ...messages, [runId]: { tone, text } };
+  function say(runId: string, tone: "note" | "error", text: string, settled?: AutoResolvedFile[]) {
+    if (!disposed) messages = { ...messages, [runId]: { tone, text, settled } };
   }
   function unsay(runId: string) {
     if (!messages[runId]) return;
@@ -586,7 +588,7 @@
       const result = await mergeAttemptWorktree(run);
       if (result) {
         if (result.worktreeRemoved) worktreeRemoved(run.id);
-        say(run.id, "note", result.message);
+        say(run.id, "note", result.message, result.settled);
       }
     });
   }
@@ -695,7 +697,7 @@
     {#if run.state === "unresolved"}<div role="alert" class="gp-notice" data-tone="danger">This run's outcome is unresolved and it still holds its checkout. Release it once its agent has stopped; another worktree can run meanwhile.</div>
     {:else if run.outcome_uncertain}<div class="gp-notice" data-tone="warn">Released without an observed exit. Review what it changed before relying on it.</div>{/if}
     {#if expired}<p>This preparation expired before it started, so it no longer holds its checkout. Cancel it to clear it from the history, then prepare a new run.</p>{/if}
-    {#if message}<p class="gp-notice row-message" data-tone={message.tone === "error" ? "danger" : "info"} role={message.tone === "error" ? "alert" : "status"} data-testid="agent-run-message">{message.text}</p>{/if}
+    {#if message}<p class="gp-notice row-message" data-tone={message.tone === "error" ? "danger" : "info"} role={message.tone === "error" ? "alert" : "status"} data-testid="agent-run-message">{message.text}</p><SettledFiles files={message.settled} />{/if}
 
     <!-- Why a button is disabled: this card's own action, or (only on cards with
          a mutating button) another attempt holding the git/checkout slot. -->

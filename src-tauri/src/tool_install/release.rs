@@ -991,7 +991,7 @@ pub fn resolve_with_fallback(
 ///
 /// BEGIN GENERATED: gitpulse-release-rs-compat
 /// - devmap: the latest published release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 4.
+///   reader requires at least 48 (`MIN_READER_SCHEMA_VERSION`) and host contract 4.
 /// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
 ///   build's profile is dc-store 12 / workbench 20, and the profile migrates
@@ -3170,7 +3170,7 @@ mod tests {
             }
         }
     }
-    /// Devmap v0.2.3 writes store schema 22; this reader needs 30. Until a
+    /// Devmap v0.2.3 writes store schema 22; this reader needs 48. Until a
     /// release that writes the current schema is pinned, the lockfile must not
     /// hand out an install that GitPulse then refuses.
     #[test]

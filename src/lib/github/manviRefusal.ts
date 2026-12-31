@@ -17,10 +17,14 @@ export const MANVI_REFUSED =
  * `branch` as a compare page names it, with the fork's owner where it needs one.
  * Null when the remotes do not say whose repository the branch is in.
  */
-export function compareRef(branch: string | null, remotes: readonly GitHubRemoteOption[] | undefined): string | null {
+export function compareRef(
+  branch: string | null,
+  remotes: readonly GitHubRemoteOption[] | undefined,
+  pushedTo = "origin",
+): string | null {
   if (!branch) return null;
-  const known = !remotes?.length || (remotes.some((r) => r.selected) && remotes.some((r) => r.name === "origin"));
-  return known ? compareHead(branch, remotes) : null;
+  const known = !remotes?.length || (remotes.some((r) => r.selected) && remotes.some((r) => r.name === pushedTo));
+  return known ? compareHead(branch, remotes, pushedTo) : null;
 }
 
 /** The page of the pull request shown, of the branch's comparison, or for a new issue. */

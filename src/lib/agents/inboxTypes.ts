@@ -33,6 +33,8 @@ export interface PeerCapabilities {
 
 export interface ReconciledPeer {
   peer_id: string;
+  /** Unique nickname, self-claimed like `role` and `job_id`: shown as the name, never used as the key. */
+  callsign?: string;
   provider: string;
   surface: string;
   provider_session_id?: string;
@@ -41,7 +43,13 @@ export interface ReconciledPeer {
   worktree_path: string;
   branch?: string;
   role?: string;
+  /** The job the peer says it is on; many peers may share one. */
+  job_id?: string;
+  /** Ids it was registered under before a rename, newest last; mail under one is still its own. */
+  former_ids?: string[];
   turn_state: string;
+  /** Why Claude Code ended the session (`clear`, `resume`, `logout`, ...); only when it exited. */
+  end_reason?: string;
   auto_wake: boolean;
   pid?: number;
   proc_start_ns?: number;
@@ -81,8 +89,9 @@ export interface AgentWorkHandoff {
   work_ref?: string;
   work_oid?: string;
   task_id?: string;
+  job_id?: string;
   result_summary?: string;
-  closed_by?: "agent_result" | "person" | "agent_transition";
+  closed_by?: "agent_result" | "person" | "agent_transition" | "ttl";
   verified?: boolean;
   commits_ahead?: number;
   transfer_claims: boolean;
@@ -90,6 +99,8 @@ export interface AgentWorkHandoff {
   created_at_ms: number;
   updated_at_ms: number;
   expires_at_ms?: number;
+  /** Computed on read: nobody accepted the offer in time and the next write closes it. */
+  lapsed?: boolean;
   thread_key: string;
   seq: number;
 }
@@ -108,6 +119,9 @@ export interface AgentLaneClaim {
   owner_proc_start_ns?: number;
   owner_proc_identity?: string;
   session_id?: string;
+  /** Claims another agent's transfer put here since the lane was last registered. */
+  handed_over_files?: string[];
+  handed_over_symbols?: string[];
 }
 
 export interface ClaimTransferResult {
@@ -124,9 +138,95 @@ export interface ClaimTransferResult {
   to_lane: AgentLaneClaim;
 }
 
+/** Where a message that came in a packet is from. Everything but host_id is that host's claim. */
+export interface RemoteOrigin {
+  host_id: string;
+  host_label?: string;
+  peer_id: string;
+  msg_id: string;
+  kind: string;
+  sent_at_ms: number;
+  in_reply_to?: string;
+}
+
+/** `unverified_claim`: it came from another host, and nothing here computed or checked it. */
+export type BriefTrust = "computed_in_this_clone" | "unverified_claim";
+
+export interface BriefFile {
+  path: string;
+  /** The two letters `git status --porcelain` gives it. */
+  status: string;
+}
+
+export interface BriefSymbol {
+  name: string;
+  file: string;
+  distance: number;
+}
+
+/** What DevMap said the change reaches. `ok: false` is "not looked at", never "nothing". */
+export interface BriefImpact {
+  ok: boolean;
+  error: string;
+  /** False when the counts are a floor. */
+  complete: boolean;
+  symbols_total: number;
+  files_total: number;
+  unattributed: number;
+  symbols: BriefSymbol[];
+  tests: string[];
+  tests_total: number;
+  incomplete_because?: string;
+}
+
+export interface BriefFreshness {
+  is_fresh: boolean | null;
+  indexed_head: string | null;
+  reason?: string;
+}
+
+export interface BriefCollision {
+  path: string;
+  branches: string[];
+}
+
+/** `ok: false` is a scan that did not reach every checkout. */
+export interface BriefCollisions {
+  ok: boolean;
+  error: string;
+  total: number;
+  files: BriefCollision[];
+}
+
+/** What a message's sender had changed when it sent it (Rust `ChangeBrief`). */
+export interface ChangeBrief {
+  v: number;
+  trust: BriefTrust;
+  head_oid: string | null;
+  branch: string | null;
+  head_note?: string;
+  /** Null when it could not be told. */
+  base_on_remote: boolean | null;
+  captured_at_ms: number;
+  /** Set when the working tree could not be read, so `files` says nothing. */
+  files_error?: string;
+  files: BriefFile[];
+  files_total: number;
+  /** Names left out because they look like credentials. */
+  withheld: number;
+  truncated: boolean;
+  impact: BriefImpact;
+  freshness?: BriefFreshness;
+  collisions: BriefCollisions;
+}
+
 export interface AgentBusMessage {
   seq: number;
   from_agent: string;
+  /** What the sender called itself when it sent this. */
+  from_callsign?: string;
+  from_role?: string;
+  job_id?: string;
   to_agent: string | null;
   kind: string;
   body: string;
@@ -137,6 +237,14 @@ export interface AgentBusMessage {
   read_by?: string[];
   hop?: number;
   max_hops?: number;
+  /** What the sender had changed, when it asked for that to be sent. */
+  change_brief?: ChangeBrief;
+  /** Set when the message came in a packet from another host. */
+  remote?: RemoteOrigin;
+  /** The seqs of the asks this row ended on its thread. A row of an earlier build says nothing. */
+  closes?: number[];
+  /** The same on every copy of a message sent on a thread to several agents at once. */
+  send_id?: string;
 }
 
 export type BusMessage = AgentBusMessage;
@@ -162,7 +270,9 @@ export interface InboxSnapshot {
   peers?: ReconciledPeer[];
   peers_hidden?: HiddenPeerCounts;
   handoffs?: AgentWorkHandoff[];
+  /** How many threads matched; `truncated` says the list holds fewer. */
   total: number;
+  truncated?: boolean;
 }
 
 /** How many peers the default listing left out, by why (Rust `HiddenPeerCounts`). */
@@ -191,6 +301,10 @@ export interface InboxMessageReceipt {
   ok: boolean;
   thread_key: string | null;
   message: AgentBusMessage;
+  /** What became of the message, in the words of `waylode_agent_send`: `bus_only` reached nobody. */
+  delivery_outcome?: string;
+  /** What the person should know about it, when there is something. */
+  note?: string;
 }
 
 export interface InboxDecomposeSubtask {

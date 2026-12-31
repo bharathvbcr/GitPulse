@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 247 contracts over
- * 683 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 251 contracts over
+ * 695 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -252,6 +252,7 @@ export const CONTRACTS = Object.freeze([
   // clean, complete answer. `MergeCandidate` (the `verdict` of each pair) is an
   // enum, covered by scripts/enum-variant-contract.test.ts.
   { label: "merge-conflicts", rustPath: rust("insights", "merge_conflicts.rs"), tsPath: ts("insights", "types.ts"), structs: ["MergeConflicts", "PairVerdict"] },
+  { label: "remote-lanes", rustPath: rust("insights", "remote_lanes.rs"), tsPath: ts("insights", "types.ts"), structs: ["RemoteBranches", "RemoteBranch"] },
   // The Fleet grid's two wire surfaces. The metrics row is the one that must
   // not drift: every field is nullable ON PURPOSE — a null value with a null
   // timestamp is "never scanned", and a field that silently became
@@ -412,7 +413,7 @@ export const CONTRACTS = Object.freeze([
   { label: "palette-files", rustPath: rust("palette", "index.rs"), tsPath: ts("palette", "files.ts"), structs: ["PaletteContext", "PaletteFileHit", "PaletteFileReport"] },
   { label: "stash-clear", rustPath: rust("engine", "stash_clear.rs"), tsPath: ts("repos", "stashBackup.ts"), structs: ["StashBackup", "StashBackups", "StashesCleared", "StashesBroughtBack"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
-  { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList", "PruneTagsPreview"] },
+  { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["PushDestination", "RemoteInfo", "RemoteList", "PruneTagsPreview"] },
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
@@ -453,6 +454,8 @@ export const CONTRACTS = Object.freeze([
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
+  { label: "agent-bus-remote", rustPath: rust("engine", "agent_bus", "remote.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["RemoteOrigin"] },
+  { label: "agent-change-brief", rustPath: rust("insights", "change_brief.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["ChangeBrief", "BriefFile", "BriefSymbol", "BriefImpact", "BriefFreshness", "BriefCollision", "BriefCollisions"] },
   { label: "launch-preflight", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["RadarScanError", "PreflightClaimHit", "PreflightDirtyHit", "PreflightSemanticHit", "PreflightOdbHit", "PreflightBranchDivergence", "LaunchPreflightVerdict"] },
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
   { label: "agent-peer-listing", rustPath: rust("mcp", "a2a.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HiddenPeerCounts"] },
@@ -509,7 +512,8 @@ export const CONTRACTS = Object.freeze([
   // kind or a refusal reason read under a stale name would show "unknown"
   // instead of why an update cannot be applied.
   { label: "updater", rustPath: rust("desktop", "updater.rs"), tsPath: ts("updates", "updaterClient.ts"), structs: ["UpdaterChannelStatus", "StagedUpdate", "UpdateReadiness", "WindowsInstallerMetadata", "ApplySwapOutcome", "RollbackOutcome"] },
-  { label: "auto-resolve", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "auto-resolve", rustPath: rust("engine", "conflict_service.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "auto-resolved-file", rustPath: rust("engine", "conflict_service.rs"), tsPath: ts("branches", "types.ts"), structs: ["AutoResolvedFile"] },
   { label: "proposal-list", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalListReport"] },
   { label: "proposal-land", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ResolvedProposalLandOutcome"] },
   { label: "best-of-n-promote", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNPromoteResponse"] },

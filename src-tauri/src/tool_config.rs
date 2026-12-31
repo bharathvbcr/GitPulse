@@ -2802,6 +2802,10 @@ pub struct LandQueueSettings {
     /// so existing repositories never undergo unexpected automatic history rewrites.
     #[serde(default)]
     pub post_land_restack: crate::engine::land_queue::PostLandRestackMode,
+    /// Whether merges and restacks settle conflicts by rule where one applies to
+    /// every conflicted file. Off by default: it commits text nobody has read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resolve_conflicts: bool,
     /// Unknown future keys preserved verbatim across save/load round-trips.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -2818,6 +2822,7 @@ impl Default for LandQueueSettings {
             speculative_train_depth: crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH,
             speculative_lookahead: false,
             post_land_restack: crate::engine::land_queue::PostLandRestackMode::Suggest,
+            auto_resolve_conflicts: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -2839,6 +2844,7 @@ impl LandQueueSettings {
             && self.speculative_train_depth == def.speculative_train_depth
             && self.speculative_lookahead == def.speculative_lookahead
             && self.post_land_restack == def.post_land_restack
+            && self.auto_resolve_conflicts == def.auto_resolve_conflicts
             && self.extra.is_empty()
     }
 
@@ -2887,6 +2893,11 @@ impl LandQueueSettings {
             &mut settings.speculative_lookahead,
         );
         field(object, "post_land_restack", &mut settings.post_land_restack);
+        field(
+            object,
+            "auto_resolve_conflicts",
+            &mut settings.auto_resolve_conflicts,
+        );
         for (k, v) in object {
             if !matches!(
                 k.as_str(),
@@ -2894,6 +2905,7 @@ impl LandQueueSettings {
                     | "speculative_train_depth"
                     | "speculative_lookahead"
                     | "post_land_restack"
+                    | "auto_resolve_conflicts"
             ) {
                 settings.extra.insert(k.clone(), v.clone());
             }
@@ -3441,6 +3453,9 @@ pub struct ToolConfigView {
     pub config: ToolConfig,
     pub path: String,
     pub stale: Vec<StalePath>,
+    /// See [`auto_resolve_unavailable`]: the saved setting has no effect then.
+    #[serde(default)]
+    pub auto_resolve_unavailable: Option<String>,
 }
 
 /// What the cached copy was read from: path plus the file's modification time
@@ -5062,6 +5077,7 @@ use McpFamily::{Awake, Browser, Delegation, Devmap, Insights, Tasks, Terminal, W
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_resolve_conflicts", &[Worktrees]),
     ("waylode_checkpoint_restore", &[Worktrees]),
     ("waylode_turn_checkpoints", &[Worktrees]),
     ("waylode_stack_restack", &[Worktrees]),
@@ -5763,6 +5779,11 @@ pub fn save_confirmed_from(
     ) {
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
+    confirm_auto_resolve(
+        current.land_queue.auto_resolve_conflicts,
+        asked.land_queue.auto_resolve_conflicts,
+        confirm,
+    )?;
     confirm_more_on_ssh_hosts(&current, &asked, confirm)?;
     save_with(config, |path, next| {
         let own = read_disk(path);
@@ -5797,7 +5818,9 @@ fn confirm_more_on_ssh_hosts(
         && !confirm(
             "Run Codex and custom agents on SSH hosts?",
             "Chats will be able to start Codex and custom agents on the SSH hosts you can reach. \
-             They run there as the user you sign in as.\n\nOnly continue if you chose this.",
+             They run there as the user you sign in as.\n\nCodex asks before it changes files, \
+             except for commands its own rules on the host allow. A custom agent decides itself \
+             what it asks you, whatever the mode.\n\nOnly continue if you chose this.",
         )
     {
         return Err("Agents on SSH hosts were not turned on: the change was not confirmed".into());
@@ -5849,6 +5872,44 @@ pub fn save_post_land_restack(
     update(|config| {
         config.land_queue.post_land_restack = mode;
         Ok(mode)
+    })
+}
+
+/// Asks before conflicts are settled by rule. The merge is committed without
+/// anybody reading it, so the person has to choose it.
+fn confirm_auto_resolve(
+    current: bool,
+    next: bool,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), String> {
+    if next
+        && !current
+        && !confirm(
+            "Settle simple conflicts by rule?",
+            "When a merge or a restack conflicts, Waylode will settle it without asking if fixed \
+             rules cover every conflicting file: imports, manifest keys or lockfile packages that \
+             both sides added, and edits to separate functions. Each file is named afterwards. A \
+             merge also has to pass the repository's checks first; a restack does not run them. \
+             The result can still be wrong, so check it.\n\nOnly continue if you chose this.",
+        )
+    {
+        return Err(
+            "Settling conflicts by rule was not turned on: the change was not confirmed".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Saves the person's [`LandQueueSettings::auto_resolve_conflicts`] and nothing else.
+pub fn save_auto_resolve_conflicts(
+    on: bool,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<bool, String> {
+    let current = load().unwrap_or_default().land_queue.auto_resolve_conflicts;
+    confirm_auto_resolve(current, on, confirm)?;
+    update(|config| {
+        config.land_queue.auto_resolve_conflicts = on;
+        Ok(on)
     })
 }
 
@@ -6034,6 +6095,7 @@ pub fn view() -> Result<ToolConfigView, String> {
         config,
         path: path.display().to_string(),
         stale,
+        auto_resolve_unavailable: auto_resolve_unavailable().map(str::to_string),
     })
 }
 
@@ -6131,13 +6193,37 @@ pub fn session_alerts() -> SessionAlertSettings {
 pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLandRestackMode {
     use crate::engine::land_queue::PostLandRestackMode;
     let chosen = land_queue().post_land_restack;
-    let redirected = explicit_config_path(TOOL_CONFIG_ENV).is_some()
-        || explicit_config_path(LEGACY_TOOL_CONFIG_ENV).is_some();
-    if redirected {
+    if is_redirected() {
         chosen.min(PostLandRestackMode::Suggest)
     } else {
         chosen
     }
+}
+
+/// Whether the person turned on that conflicts are settled by rule. Never from a
+/// `tools.json` in a folder that an environment variable names, and never from a
+/// repository.
+///
+/// Stricter than [`personal_post_land_restack`], for which `WAYLODE_CONFIG_DIR` and
+/// `WAYLODE_HOME` still name the person's own file: whoever starts `waylode-worktree`
+/// chooses its environment, and a repository stays approved when only the settings
+/// come from elsewhere.
+pub(crate) fn personal_auto_resolve_conflicts() -> bool {
+    auto_resolve_unavailable().is_none() && land_queue().auto_resolve_conflicts
+}
+
+/// Why turning on [`LandQueueSettings::auto_resolve_conflicts`] would do nothing.
+pub(crate) fn auto_resolve_unavailable() -> Option<&'static str> {
+    (is_redirected() || crate::path_layout::folders_moved_by_environment()).then_some(
+        "A merge or restack of one branch settles no conflicts by rule while an environment \
+         variable says where Waylode keeps its settings or its state. Start Waylode without \
+         it to use this",
+    )
+}
+
+fn is_redirected() -> bool {
+    explicit_config_path(TOOL_CONFIG_ENV).is_some()
+        || explicit_config_path(LEGACY_TOOL_CONFIG_ENV).is_some()
 }
 
 /// Host-level LandQueue speculative merge-train and lookahead settings,
@@ -7864,6 +7950,103 @@ mod tests {
     }
 
     #[test]
+    fn settling_conflicts_by_rule_is_off_until_the_person_confirms_it() {
+        type Save = fn(bool, &dyn Fn(&str, &str) -> bool) -> Result<(), String>;
+        let ways: [Save; 2] = [
+            |on, confirm| save_auto_resolve_conflicts(on, confirm).map(drop),
+            |on, confirm| {
+                let mut next = load().unwrap();
+                next.land_queue.auto_resolve_conflicts = on;
+                save_confirmed(&next, confirm).map(drop)
+            },
+        ];
+        for save in ways {
+            with_temp_config(|_| {
+                let saved = || load().unwrap().land_queue.auto_resolve_conflicts;
+                assert!(!saved(), "off by default");
+                let refused = save(true, &|_, _| false).expect_err("a no changes nothing");
+                assert!(refused.contains("not confirmed"), "{refused}");
+                assert!(!saved());
+                save(true, &|_, _| true).expect("confirmed");
+                assert!(saved());
+                save(true, &|_, _| panic!("it is on already")).unwrap();
+                save(false, &|_, _| panic!("off needs no question")).unwrap();
+                assert!(!saved());
+            });
+        }
+    }
+
+    #[test]
+    fn a_redirected_or_unreadable_setting_never_settles_conflicts_by_rule() {
+        let on = r#"{"version":1,"land_queue":{"auto_resolve_conflicts":true}}"#;
+        for variable in [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV] {
+            let serial = crate::test_support::env::env_serial();
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("elsewhere.json");
+            write_raw(&path, on);
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(TOOL_CONFIG_ENV)
+                .remove(LEGACY_TOOL_CONFIG_ENV)
+                .set(variable, &path)
+                .invalidating(invalidate_cache);
+            assert!(!personal_auto_resolve_conflicts(), "{variable}");
+        }
+        // The person's own file, at the place no variable has named.
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let own_folder = || {
+            crate::test_support::env::profile_vars(dir.path())
+                .into_iter()
+                .fold(
+                    crate::test_support::env::bind_env(&serial)
+                        .remove(TOOL_CONFIG_ENV)
+                        .remove(LEGACY_TOOL_CONFIG_ENV),
+                    |env, (name, value)| env.set(name, value),
+                )
+        };
+        let env = own_folder().invalidating(invalidate_cache);
+        let own = config_path().unwrap();
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        assert!(own.starts_with(dir.path()), "{}", own.display());
+        assert!(!personal_auto_resolve_conflicts(), "off without a file");
+        for (says, counts) in [
+            (on, true),
+            (
+                r#"{"version":1,"land_queue":{"auto_resolve_conflicts":"yes"}}"#,
+                false,
+            ),
+            (r#"{"version":1,"land_queue":[]}"#, false),
+            ("{", false),
+        ] {
+            write_raw(&own, says);
+            invalidate_cache();
+            assert_eq!(personal_auto_resolve_conflicts(), counts, "{says}");
+        }
+        drop(env);
+
+        // Waylode's own variables move the settings, or keep the approvals of the
+        // repositories where they are while `HOME` moves the settings.
+        use crate::path_layout::{WAYLODE_CONFIG_DIR_ENV, WAYLODE_HOME_ENV, WAYLODE_STATE_DIR_ENV};
+        for variable in [
+            WAYLODE_CONFIG_DIR_ENV,
+            WAYLODE_HOME_ENV,
+            WAYLODE_STATE_DIR_ENV,
+        ] {
+            let moved = tempfile::TempDir::new().unwrap();
+            let _env = own_folder()
+                .set(variable, moved.path())
+                .invalidating(invalidate_cache);
+            let named = config_path().unwrap();
+            fs::create_dir_all(named.parent().unwrap()).unwrap();
+            write_raw(&named, on);
+            assert!(land_queue().auto_resolve_conflicts, "{variable}");
+            assert!(!personal_auto_resolve_conflicts(), "{variable}");
+            assert!(auto_resolve_unavailable().is_some(), "{variable}");
+            assert!(view().unwrap().auto_resolve_unavailable.is_some());
+        }
+    }
+
+    #[test]
     fn verify_status_posting_is_off_until_a_repository_opts_in_and_an_unreadable_block_is_off() {
         with_temp_config(|path| {
             assert!(!verify_status_enabled("/a/.git").unwrap());
@@ -8223,6 +8406,12 @@ mod tests {
                     assert!(refused.contains("not confirmed"), "{refused}");
                     assert!(!saved(), "a no saves nothing");
                     assert!(asked.borrow()[0].contains(about), "{asked:?}");
+                    // Whose word it is that a step is asked about.
+                    assert_eq!(
+                        asked.borrow()[0].contains("A custom agent decides itself what it asks"),
+                        about == "Codex and custom agents",
+                        "{asked:?}"
+                    );
                     save(true, with_base, true).expect("confirmed");
                     assert_eq!((saved(), asked.borrow().len()), (true, 2));
                     save(true, with_base, false).expect("it is on already");
@@ -8733,6 +8922,7 @@ mod tests {
             "waylode_stack_restack",
             "waylode_claim_transfer",
             "waylode_land_proposals",
+            "waylode_resolve_conflicts",
             "waylode_worktree_merge",
         ] {
             assert_eq!(refused(tool, &mcp), Some("worktrees"), "{tool}");

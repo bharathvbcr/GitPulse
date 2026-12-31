@@ -76,6 +76,10 @@ export interface PolicyVerdict {
   task_id: string;
   detail: string;
   detail_code: string;
+  /** Present when a signed approval ticket cleared the block on a change to a pull request. */
+  ticket_id?: string;
+  /** Fingerprint of the key that signed `ticket_id`. */
+  key_id?: string;
 }
 
 /** A Git action's result together with the verdict it ran under. */

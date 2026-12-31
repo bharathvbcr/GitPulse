@@ -77,6 +77,179 @@ pub(super) struct MemoKey {
     check_ext_super_types: bool,
 }
 
+/// Most member lookups and supertypes one name lookup may hold open at once.
+/// [`INHERITANCE_DEPTH_MAX`] bounds one walk; resolving a supertype's own name
+/// can start another inside it.
+const NAME_DEPTH_MAX: usize = 256;
+
+/// A memoised verdict, with what decides whether it holds at the depth it is
+/// read from.
+///
+/// The memo is shared by every thread, and the same name can be asked for on
+/// its own or from deep inside another lookup, where the bound leaves it less
+/// room. A verdict stored without that would make the graph depend on which
+/// question came first.
+#[derive(Debug, Clone)]
+pub(super) enum MemoEntry {
+    /// Computed whole, holding at most `height` lookups open.
+    Whole { verdict: NameVerdict, height: usize },
+    /// Cut when asked at `depth` open lookups, so also at any more. A cycle is
+    /// cut wherever it is entered, which is `depth` 0.
+    Cut { depth: usize },
+}
+
+impl MemoEntry {
+    fn verdict(&self) -> NameVerdict {
+        match self {
+            Self::Whole { verdict, .. } => verdict.clone(),
+            Self::Cut { .. } => NameVerdict::MaybeExternal,
+        }
+    }
+
+    /// The verdict computing the name here would give, with the same effect on
+    /// the lookup asking; `None` when only computing it can tell.
+    fn answer_here(self) -> Option<NameVerdict> {
+        OPEN_LOOKUPS.with_borrow_mut(|open| match &self {
+            Self::Whole { height, .. } if open.depth + height <= NAME_DEPTH_MAX => {
+                open.peak = open.peak.max(open.depth + height);
+                Some(self.verdict())
+            }
+            Self::Whole { .. } => {
+                open.cut = open.cut.max(Some(Cut::Depth));
+                Some(NameVerdict::MaybeExternal)
+            }
+            Self::Cut { depth } if open.depth >= *depth => {
+                let cut = if *depth == 0 { Cut::Cycle } else { Cut::Depth };
+                open.cut = open.cut.max(Some(cut));
+                Some(NameVerdict::MaybeExternal)
+            }
+            Self::Cut { .. } => None,
+        })
+    }
+}
+
+/// Why a lookup was cut. Ordered: a cycle outranks a depth, because it cuts
+/// the lookup wherever it is asked from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut {
+    Depth,
+    Cycle,
+}
+
+/// The lookups open on this call stack. Thread-local for the reason
+/// [`super::inference`] gives.
+#[derive(Default)]
+struct OpenLookups {
+    /// The open member lookups, by hash of what they ask.
+    members: Vec<u64>,
+    /// Member lookups and supertype walks open now.
+    depth: usize,
+    /// The deepest `depth` the current [`Lookup`] reached.
+    peak: usize,
+    /// Whether the current [`Lookup`] was cut.
+    cut: Option<Cut>,
+}
+
+thread_local! {
+    static OPEN_LOOKUPS: std::cell::RefCell<OpenLookups> =
+        std::cell::RefCell::new(OpenLookups::default());
+}
+
+/// One member lookup or supertype walk, open while it lives.
+#[must_use = "the lookup is open only while the frame lives"]
+struct MemberFrame {
+    member: bool,
+}
+
+impl MemberFrame {
+    /// Open the member lookup `question`, or `None` (and mark the lookup cut)
+    /// when it is already open or there is no depth left.
+    fn open(question: impl std::hash::Hash) -> Option<Self> {
+        use std::hash::Hasher;
+        let mut hasher = std::hash::DefaultHasher::new();
+        question.hash(&mut hasher);
+        let key = hasher.finish();
+        OPEN_LOOKUPS.with_borrow_mut(|open| {
+            if open.members.contains(&key) {
+                open.cut = Some(Cut::Cycle);
+                return None;
+            }
+            open.descend()?;
+            open.members.push(key);
+            Some(Self { member: true })
+        })
+    }
+
+    /// Go one supertype deeper, or `None` when there is no depth left.
+    fn descend() -> Option<Self> {
+        OPEN_LOOKUPS.with_borrow_mut(|open| {
+            open.descend()?;
+            Some(Self { member: false })
+        })
+    }
+}
+
+impl OpenLookups {
+    fn descend(&mut self) -> Option<()> {
+        if self.depth >= NAME_DEPTH_MAX {
+            self.cut = self.cut.max(Some(Cut::Depth));
+            return None;
+        }
+        self.depth += 1;
+        self.peak = self.peak.max(self.depth);
+        Some(())
+    }
+}
+
+impl Drop for MemberFrame {
+    fn drop(&mut self) {
+        OPEN_LOOKUPS.with_borrow_mut(|open| {
+            open.depth -= 1;
+            if self.member {
+                open.members.pop();
+            }
+        });
+    }
+}
+
+/// Measures one memoised lookup: how deep it went, and whether it was cut.
+struct Lookup {
+    depth: usize,
+    outer_peak: usize,
+    outer_cut: Option<Cut>,
+}
+
+impl Lookup {
+    fn begin() -> Self {
+        OPEN_LOOKUPS.with_borrow_mut(|open| {
+            let outer = Self {
+                depth: open.depth,
+                outer_peak: open.peak,
+                outer_cut: open.cut.take(),
+            };
+            open.peak = open.depth;
+            outer
+        })
+    }
+
+    /// The memo entry for `verdict`. A cut lookup abstains whatever it found,
+    /// and so does the lookup that asked for it: the two are then the same
+    /// whether this one was computed or read back.
+    fn finish(self, verdict: NameVerdict) -> MemoEntry {
+        OPEN_LOOKUPS.with_borrow_mut(|open| {
+            let height = open.peak - self.depth;
+            let cut = open.cut;
+            open.peak = open.peak.max(self.outer_peak);
+            open.cut = cut.max(self.outer_cut);
+            match cut {
+                None => MemoEntry::Whole { verdict, height },
+                Some(Cut::Depth) => MemoEntry::Cut { depth: self.depth },
+                Some(Cut::Cycle) => MemoEntry::Cut { depth: 0 },
+            }
+        })
+    }
+}
+
 fn kind_in(kind: SymbolKind, namespace: Namespace) -> bool {
     match namespace {
         Namespace::Type => is_type_kind(kind),
@@ -107,8 +280,8 @@ const INHERITANCE_DEPTH_MAX: usize = 64;
 /// What an inherited-member walk found.
 enum Inherited {
     Hit(NameVerdict),
-    /// A supertype outside the index (or one too deep to follow) could declare
-    /// the name.
+    /// A supertype outside the index (or one too deep to follow, or inheriting
+    /// from itself) could declare the name.
     MaybeSupplied,
     Nothing,
 }
@@ -416,14 +589,16 @@ impl Resolver {
             star_fallback,
             check_ext_super_types,
         };
-        if let Some(found) = self
+        let known = self
             .name_memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-        {
-            return found.clone();
+            .cloned();
+        if let Some(verdict) = known.and_then(MemoEntry::answer_here) {
+            return verdict;
         }
+        let lookup = Lookup::begin();
         let verdict = self.resolve_ranks(
             file,
             language,
@@ -434,10 +609,12 @@ impl Resolver {
             star_fallback,
             check_ext_super_types,
         );
+        let entry = lookup.finish(verdict);
+        let verdict = entry.verdict();
         self.name_memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, verdict.clone());
+            .insert(key, entry);
         verdict
     }
 
@@ -653,6 +830,11 @@ impl Resolver {
         if let Some(verdict) = self.verdict_from_rows(file, &own, namespace) {
             return Some(verdict);
         }
+        // `class A extends B.C` beside `class B extends A.C`: finding `C` in one
+        // asks the other for it. `visited` belongs to one walk and cannot see it.
+        let Some(_frame) = MemberFrame::open((file, owner, name, namespace)) else {
+            return Some(NameVerdict::MaybeExternal);
+        };
         let mut visited: HashSet<usize> = HashSet::from([owner]);
         match self.inherited_member(file, owner, name, namespace, 0, &mut visited) {
             Inherited::Hit(verdict) => Some(verdict),
@@ -677,6 +859,9 @@ impl Resolver {
         if depth >= INHERITANCE_DEPTH_MAX {
             return Inherited::MaybeSupplied;
         }
+        let Some(_frame) = MemberFrame::descend() else {
+            return Inherited::MaybeSupplied;
+        };
         let decl = &self.jvm_decl_rows[owner];
         let declaring_scope = self.parent_type(owner);
         let language = if decl.id.file.ends_with(".java") {

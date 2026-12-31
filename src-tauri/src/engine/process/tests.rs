@@ -1315,6 +1315,38 @@ fn audit_admission_wait_consumes_the_command_deadline() {
     assert!(!marker.exists());
 }
 
+/// The time of a whole operation goes on while one of its commands waits for a slot.
+#[cfg(unix)]
+#[test]
+fn a_wait_for_a_slot_takes_from_the_time_of_the_operation() {
+    let gate: &'static SpawnGate = Box::leak(Box::new(SpawnGate::new(1)));
+    let permits: Vec<_> = (0..gate.limit)
+        .map(|_| {
+            gate.acquire(Instant::now() + Duration::from_secs(30))
+                .unwrap()
+        })
+        .collect();
+    let (waiting, waits) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        super::within_deadline(deadline, || {
+            waiting.send(()).unwrap();
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            let timeout = Duration::from_secs(30);
+            let ran = run_with_gate(&mut cmd, "sleep", timeout, None, 1024, &mut (), gate);
+            (ran, Instant::now().saturating_duration_since(deadline))
+        })
+    });
+    waits.recv().unwrap();
+    thread::sleep(Duration::from_secs(3));
+    drop(permits);
+    let (ran, late) = worker.join().unwrap();
+    assert!(ran.is_err());
+    // Counted from when it got the slot, it would be three seconds.
+    assert!(late < Duration::from_secs(2), "{late:?} after the deadline");
+}
+
 #[cfg(unix)]
 #[test]
 fn audit_retained_stdin_does_not_block_after_child_exit() {

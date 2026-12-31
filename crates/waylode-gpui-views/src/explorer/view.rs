@@ -32,6 +32,7 @@ use super::settings::{EditorSettings, MarginSide};
 use super::text::{human_size, plural, CODE_FONT, UI_FONT};
 use super::theme::{status_mark, Palette};
 use super::ui::{banner, button, placeholder};
+use crate::strip::FollowStrip;
 
 const ROW_HEIGHT: Pixels = px(24.);
 const INDENT: Pixels = px(14.);
@@ -192,6 +193,7 @@ pub struct ExplorerView {
     editors: HashMap<(GroupId, String), Entity<CodeEditor>>,
     previews: HashMap<(GroupId, String), Entity<PreviewPane>>,
     diffs: HashMap<(GroupId, String), Entity<DiffPane>>,
+    tab_strips: HashMap<GroupId, FollowStrip<TabKey>>,
     /// Open history panels.
     histories: HashMap<(GroupId, String), Entity<FileHistory>>,
     /// What each open file has beside its text.
@@ -250,6 +252,7 @@ impl ExplorerView {
             editors: HashMap::new(),
             previews: HashMap::new(),
             diffs: HashMap::new(),
+            tab_strips: HashMap::new(),
             histories: HashMap::new(),
             beside: HashMap::new(),
             settings: cx.new(|_| EditorSettings::default()),
@@ -678,6 +681,9 @@ impl ExplorerView {
             .retain(|(group, path), _| has(*group, path, TabKind::File));
         self.diffs
             .retain(|(group, path), _| has(*group, path, TabKind::Diff));
+        let groups = &self.groups;
+        self.tab_strips
+            .retain(|group, _| groups.group(*group).is_some());
         // A file's changes still being open keeps its draft.
         let is_open = |path: &String| open.iter().any(|(_, key)| key.path == *path);
         self.documents.retain(|path, _| is_open(path));
@@ -1734,6 +1740,12 @@ impl ExplorerView {
         let count = group.tabs().len();
         let active = group.active().cloned();
         let is_active_group = self.groups.active_group().id() == id;
+        let active_at = active
+            .as_ref()
+            .and_then(|key| group.tabs().iter().position(|tab| tab.key == *key));
+        let strip = self.tab_strips.entry(id).or_default();
+        strip.follow(active.as_ref(), active_at);
+        let tab_scroll = strip.scroll.clone();
         let tabs: Vec<_> = (0..count)
             .filter_map(|tab| self.render_tab(id, tab, palette, cx))
             .collect();
@@ -1792,6 +1804,7 @@ impl ExplorerView {
                     .flex_none()
                     .h(px(31.))
                     .overflow_x_scroll()
+                    .track_scroll(&tab_scroll)
                     .bg(palette.surface)
                     .border_b_1()
                     .border_color(if is_active_group {

@@ -113,7 +113,7 @@
       let t5InboxHandler = null;
       // What cmd_inbox_read and cmd_agent_peers report as the default peer listing.
       const NO_HIDDEN_PEERS = { exited: 0, dormant: 0, stale_resumable: 0 };
-      let peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
+      let peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [], handoffs: [] };
       const fixtures = {
         cmd_resolve_repo: (args) => ({
           path: args.repoPath,
@@ -192,7 +192,7 @@
         cmd_repository_trust: (args) => ({ path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 }),
         cmd_agent_peers: (args) => (args.includeHidden
           ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
-          : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] }),
+          : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: peerListing.handoffs ?? [] }),
         cmd_inbox_decompose_task: (args) => t5InboxHandler ? t5InboxHandler.decompose(args) : null,
         cmd_terminal_context: (args) => (
           args.sessionId === "pty-alpha"
@@ -1017,10 +1017,88 @@
           await settle();
           check("unticking select-all clears the selection", () =>
             !allBox().checked && !rowBox("sel-1").checked && !root().querySelector("[data-testid=inbox-batch-toolbar]"));
+          // 3c) Callsign, role and job: names in a real layout, and the job chip as a filter.
+          const LONG_JOB = `T-7-${"long-job-id-".repeat(5)}end`;
+          const labelledThread = (key, title, callsign, role, job) => {
+            const thread = makeAskThread(key, title, "answer");
+            thread.from_agent = thread.latest_msg.from_agent = "claude:08ed0464-1cc2-4f66-a87e-107731d5f268";
+            Object.assign(thread.latest_msg, { from_callsign: callsign, from_role: role, job_id: job });
+            return thread;
+          };
+          peerListing = {
+            peers: [
+              { ...stripPeer("claude:08ed0464-1cc2-4f66-a87e-107731d5f268", "live"), callsign: "amber-otter", role: "reviewer of everything that touches the bus", job_id: LONG_JOB },
+              { ...stripPeer("codex:52d6abcd-6965-454b-a465-56a4a88526e7", "live"), callsign: "brisk-heron", role: "implementer", job_id: "T-8" },
+            ],
+            hidden: NO_HIDDEN_PEERS, hiddenPeers: [],
+            handoffs: ["open-offer", "lapsed-offer"].map((id, seq) => ({
+              handoff_id: id, title: id, summary: "", from_peer: "claude:08ed0464-1cc2-4f66-a87e-107731d5f268", to_peer: "codex:52d6abcd-6965-454b-a465-56a4a88526e7",
+              status: "offered", files: [], symbols: [], acceptance: [], verification_commands: [], transfer_claims: false,
+              created_at_ms: peerAt, updated_at_ms: peerAt, thread_key: id, seq, ...(seq ? { lapsed: true } : { job_id: "T-8" }),
+            })),
+          };
+          repoThreads.set(REPO_A, [
+            labelledThread("job-1", "Labelled One", "amber-otter", "reviewer of everything that touches the bus", LONG_JOB),
+            labelledThread("job-2", "Labelled Two", "brisk-heron", "implementer", "T-8"),
+          ]);
+          root().querySelector("[aria-label='Refresh inbox']").click();
+          await until(() => text().includes("Labelled Two") && root().querySelector("[data-testid=job-filter]"), "the labelled threads and the job filter did not render");
+          const jobSelect = () => root().querySelector("[data-testid=job-filter]");
+          const cardOf = (key) => root().querySelector(`[data-testid=thread-card-${key}]`);
+          check("a card names its sender by callsign", () => cardOf("job-1").querySelector(".agent-name-text").textContent === "amber-otter");
+          check("a long role and job stay inside the card, and the callsign is not cut", () => {
+            const card = cardOf("job-1").getBoundingClientRect();
+            const name = cardOf("job-1").querySelector(".agent-name-text");
+            return [...cardOf("job-1").querySelectorAll(".gp-chip")].every((chip) => chip.getBoundingClientRect().right <= card.right + 0.5)
+              && name.scrollWidth <= name.clientWidth;
+          });
+          check("a long role and job are cut in the strip, so the next peer's chip is still in view", () => {
+            const strip = root().querySelector("[data-testid=active-lanes-strip]");
+            const next = [...strip.querySelectorAll(".gp-chip")].find((chip) => chip.textContent.includes("brisk-heron"));
+            return next.getBoundingClientRect().right <= strip.getBoundingClientRect().right;
+          });
+          root().querySelector("[data-testid=peers-handoffs-btn]").click();
+          await until(() => root().querySelectorAll("[data-testid=peers-live-list] [data-testid=peer-row]").length === 2, "the labelled peers did not list");
+          const jobRow = (name) => [...root().querySelectorAll("[data-testid=peer-row]")].find((row) => row.querySelector("[data-testid=peer-name]")?.textContent === name);
+          check("a peer row shows the callsign and still prints the whole id", () =>
+            jobRow("amber-otter")?.querySelector("[data-testid=peer-id]").textContent === "claude:08ed0464-1cc2-4f66-a87e-107731d5f268");
+          check("a peer row with a long role and job does not spill out of the list", () => {
+            const list = root().querySelector("[data-testid=peers-live-list]");
+            return list.scrollWidth <= list.clientWidth;
+          });
+          const handoffRow = (title) => [...root().querySelectorAll("[data-testid=handoff-row]")].find((row) => row.textContent.includes(title));
+          check("a handoff names both sides by callsign", () => handoffRow("open-offer").textContent.includes("amber-otter → brisk-heron"));
+          check("a lapsed offer says so and offers no action; an open one can be accepted", () =>
+            handoffRow("lapsed-offer").textContent.includes("lapsed") && !handoffRow("lapsed-offer").querySelector("button:not([data-testid=job-chip])")
+            && [...handoffRow("open-offer").querySelectorAll("button")].some((b) => b.textContent.trim() === "Accept"));
+          const jobChip = jobRow("brisk-heron").querySelector("[data-testid=job-chip]");
+          jobChip.focus();
+          check("a job chip takes keyboard focus and says it is off", () =>
+            document.activeElement === jobChip && jobChip.getAttribute("aria-pressed") === "false" && jobChip.getAttribute("aria-label") === "Filter by job T-8");
+          jobChip.click();
+          await settle();
+          check("a job chip filters threads, peers and handoffs, and the select shows the same job", () =>
+            !cardOf("job-1") && Boolean(cardOf("job-2")) && !jobRow("amber-otter") && jobSelect().value === "T-8"
+            && Boolean(handoffRow("open-offer")) && !handoffRow("lapsed-offer")
+            && jobRow("brisk-heron").querySelector("[data-testid=job-chip]").getAttribute("aria-pressed") === "true");
+          root().querySelector("[aria-label='Refresh inbox']").click();
+          await settle();
+          await wait(60);
+          check("a refresh keeps the job filter", () => !cardOf("job-1") && jobSelect().value === "T-8");
+          jobSelect().value = "";
+          jobSelect().dispatchEvent(new Event("change", { bubbles: true }));
+          await settle();
+          check("All jobs brings every thread and peer back", () => Boolean(cardOf("job-1") && cardOf("job-2") && jobRow("amber-otter")));
+          await setField(root().querySelector("[aria-label='Search threads']"), "brisk-heron");
+          check("search finds a thread by the callsign its card shows", () => !cardOf("job-1") && Boolean(cardOf("job-2")));
+          await setField(root().querySelector("[aria-label='Search threads']"), "");
+          root().querySelector("[data-testid=peers-handoffs-drawer] [aria-label='Close peers panel']").click();
+          await settle();
+
           peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
           repoThreads.set(REPO_A, threadsBeforePeers);
           root().querySelector("[aria-label='Refresh inbox']").click();
-          await until(() => !text().includes("Select One"), "the inbox did not return to its threads after the peers checks");
+          await until(() => !text().includes("Labelled One"), "the inbox did not return to its threads after the peers checks");
 
           // 4) handleDecomposeTask
           const beforeDecompose = inboxChangedEvents;

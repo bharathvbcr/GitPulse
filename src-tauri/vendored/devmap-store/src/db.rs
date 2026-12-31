@@ -1254,25 +1254,34 @@ pub struct Store {
     /// generation's. Only the newest asked-about generation is held, so this is
     /// three words of memory rather than a map that grows with history.
     generation_counts: Mutex<Option<(u32, usize, usize)>>,
-    /// `(generation, symbols reachable through the full-text index)` for the
-    /// generation last checked by `status`.
+    /// Symbols reachable through the full-text index, for a handle that cannot
+    /// stamp the store: read-only, or in memory.
     ///
-    /// Memoized for the reason `generation_counts` is — the count is a join
-    /// over every symbol of the generation, 6.5 ms warm and 74 ms cold on this
-    /// repository's 15,034, against a `status` that otherwise costs ~3 ms. Unlike
-    /// those counts it is not immutable: index damage can arrive mid-generation.
-    /// The per-call readability probe in `fts_health_locked` still runs, so
-    /// what the memo can hide is a *partial* loss arriving after the first
-    /// check, until the next generation or the next process.
-    fts_reachable: Mutex<Option<(u32, usize)>>,
+    /// The count is a join over every symbol of the generation, 6.5 ms warm and
+    /// 74 ms cold on this repository's 15,034, against a `status` that otherwise
+    /// costs ~3 ms. A handle that can stamp does not consult this: it counts, and
+    /// the watermark it then leaves on disk answers for the unchanged store. So a
+    /// held count can never be what a watermark is written from.
+    ///
+    /// Unlike `generation_counts` this is not immutable: index damage can arrive
+    /// under a standing generation, from another process. It is therefore keyed
+    /// the way `generation_checks` is, by generation *and* [`ConnectionStamp`],
+    /// and bounded in age by [`GENERATION_CHECK_MAX_AGE`].
+    fts_reachable: Mutex<Option<Keyed<usize>>>,
     /// The analysis status of the generation last asked about.
     ///
-    /// Immutable for the same reason the counts are — a generation's
-    /// `analysis_json` is written once, under a new id — so the id is a
-    /// complete key. Reading it at all means going to the summary blob, which
-    /// on the ScholarLM corpus is milliseconds; `devmap status` asks for it on
-    /// every call and nothing else about it can change.
-    generation_analysis_status: Mutex<Option<(u32, AnalysisStatus)>>,
+    /// Reading it means going to the summary blob, which on the ScholarLM corpus
+    /// is milliseconds, and `devmap status` asks for it on every call. A health
+    /// verdict, so a commit by another connection ends it, as it ends the rest of
+    /// them (see `generation_checks`): `store_health` reads the row afresh after
+    /// one, and the two must not disagree about one store.
+    ///
+    /// This handle's own writes do not end it, so the key is the `data_version`
+    /// alone. A daemon asks on every drain, just after writing its queue, and no
+    /// method of [`Store`] rewrites the status of a generation that stands: a save
+    /// writes it under a new id, and a repair, which can replace the file, clears
+    /// this.
+    generation_analysis_status: Mutex<Option<Keyed<AnalysisStatus, i64>>>,
     /// Whole-generation reads `status` makes on every call.
     ///
     /// Scans of the generation's rows (`generation_files` for the payload
@@ -1525,16 +1534,19 @@ struct ConnectionStamp {
 }
 
 /// A value computed for one generation as one connection saw it, and when.
+///
+/// `S` is what ends it besides the generation and its age: any commit
+/// ([`ConnectionStamp`]), or only another connection's (its `data_version`).
 #[derive(Debug)]
-struct Keyed<T> {
+struct Keyed<T, S = ConnectionStamp> {
     generation: u32,
-    stamp: ConnectionStamp,
+    stamp: S,
     held_at: std::time::Instant,
     value: T,
 }
 
-impl<T> Keyed<T> {
-    fn new(generation: u32, stamp: ConnectionStamp, value: T) -> Self {
+impl<T, S: PartialEq> Keyed<T, S> {
+    fn new(generation: u32, stamp: S, value: T) -> Self {
         Self {
             generation,
             stamp,
@@ -1545,7 +1557,7 @@ impl<T> Keyed<T> {
 
     /// The held value, if it was read for this generation and stamp and is
     /// younger than [`GENERATION_CHECK_MAX_AGE`].
-    fn holds(slot: &Option<Self>, generation: u32, stamp: ConnectionStamp) -> Option<&T> {
+    fn holds(slot: &Option<Self>, generation: u32, stamp: S) -> Option<&T> {
         let now = memo_now();
         slot.as_ref()
             .filter(|held| {

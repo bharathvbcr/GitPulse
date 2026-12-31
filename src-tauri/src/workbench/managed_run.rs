@@ -590,6 +590,7 @@ pub(crate) fn sync_peer_from_run_item(
             proc_start_ns: stamp.as_ref().map(|stamp| stamp.start_ns),
             proc_identity: stamp.map(|stamp| stamp.identity),
             transcript_path: None,
+            ..Default::default()
         },
     );
     thread_sid.is_some()

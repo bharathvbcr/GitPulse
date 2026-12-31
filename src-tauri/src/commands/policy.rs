@@ -4,6 +4,7 @@
 //! Gate verdict machinery shared by every mutating command, plus harness and policy commands.
 
 use super::*;
+pub(super) use crate::harness::{strictest_verdict, VerdictFold};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 
 // ---------------------------------------------------------------------------
@@ -44,6 +45,18 @@ pub(super) fn guard_naming_rule(
     crate::harness::guard_command_naming_rule(repo_path, argv)
 }
 
+/// [`guard_naming_rule`] with a ticket signed for this one action. Every check
+/// is made as without one; the ticket can only answer Manvi's rule against
+/// changes to GitHub, and only when Manvi verifies it.
+pub(super) fn guard_with_ticket(
+    repo_path: &str,
+    argv: &[&str],
+    ticket: &crate::harness::approval_ticket::ApprovalTicket,
+) -> Result<crate::harness::PolicyVerdict, crate::ipc_error::CommandError> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_ticketed_command_naming_rule(repo_path, argv, Some(ticket))
+}
+
 /// Proof that a person acted in the desktop app. Only this layer makes one, and
 /// only the app's own window reaches this layer: phones, runners, MCP and the
 /// hooks each have their own way in. It lets a command Waylode built be marked
@@ -51,6 +64,11 @@ pub(super) fn guard_naming_rule(
 /// guessed dependencies ([`crate::github::orchestrate::RequestedDependencyPolicy`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppAction(());
+
+/// Proof token for desktop-confirmed actions in this command layer.
+pub(super) fn app_action() -> AppAction {
+    AppAction(())
+}
 
 /// The route of a command run because a person clicked something.
 pub(super) fn app_route() -> crate::harness::HostRoute {
@@ -137,67 +155,8 @@ pub(crate) fn no_git_verdict() -> crate::harness::PolicyVerdict {
         task_id: String::new(),
         detail: "no git command was required".to_string(),
         detail_code: "no_mutation".to_string(),
-    }
-}
-
-/// Picks the verdict a multi-command action should report.
-///
-/// Ranking, strictest first:
-/// Blocked > Warned > Widened > Granted > Degraded > Demoted > Unchecked > Allowed.
-///
-/// Blocked never actually reaches here as a survivor — `guard` refuses on it —
-/// but the ranking still documents intent. A warning is an explicit rule
-/// firing, a demotion is posture noise, an unchecked gate is an absence of a
-/// check, and a clean allow carries nothing worth surfacing over its peers.
-///
-/// The three middle rungs are all "a rule fired and something waived it", and
-/// they are ordered by who did the waiving and how long it lasts. `Widened`
-/// outranks `Granted` because a grant expires and appended scope does not: the
-/// widening is still there in the next run with no grant beside it, so it is
-/// the one worth surfacing when a multi-command action produced both.
-/// `Degraded` sits below them because no rule fired at all — some simply could
-/// not be asked — but above `Demoted`, which is a posture the user chose.
-pub(super) fn strictest_verdict(
-    a: crate::harness::PolicyVerdict,
-    b: crate::harness::PolicyVerdict,
-) -> crate::harness::PolicyVerdict {
-    use crate::harness::PolicyStatus::*;
-    let rank = |v: &crate::harness::PolicyVerdict| match v.status {
-        Blocked => 8,
-        Warned => 7,
-        Widened => 6,
-        Granted => 5,
-        Degraded => 4,
-        Demoted => 3,
-        Unchecked => 2,
-        Allowed => 1,
-    };
-    if rank(&a) >= rank(&b) {
-        a
-    } else {
-        b
-    }
-}
-
-/// Accumulates the verdicts of every command and file check one handler judges
-/// and yields the strictest, so a warning on an early line is not overwritten
-/// by a later clean pass. Interior mutability because the gate closures the
-/// engines take are `Fn`, and two closures (command and file) feed one fold.
-#[derive(Default)]
-pub(super) struct VerdictFold(std::cell::RefCell<Option<crate::harness::PolicyVerdict>>);
-
-impl VerdictFold {
-    pub(super) fn record(&self, verdict: crate::harness::PolicyVerdict) {
-        let mut slot = self.0.borrow_mut();
-        *slot = Some(match slot.take() {
-            Some(previous) => strictest_verdict(previous, verdict),
-            None => verdict,
-        });
-    }
-
-    /// Judges nothing yet: `None`, never a fabricated allow.
-    pub(super) fn finish(self) -> Option<crate::harness::PolicyVerdict> {
-        self.0.into_inner()
+        ticket_id: String::new(),
+        key_id: String::new(),
     }
 }
 

@@ -21,13 +21,15 @@
   import { verdictLabel } from "../../stores/harnessStore";
   import { repoStore } from "../../stores/repoStore";
   import { askConfirm } from "../../stores/modalStore";
-  import { confirmAndRunPrAction } from "../../github/prActions";
+  import { confirmAndRunPrAction, readPushDestination } from "../../github/prActions";
+  import { draftNotice as draftNoticeFor } from "../../github/prPresentation";
   import type {
     PrDraftSuggestion,
     PrPreflightReport,
     PrTemplateInfo,
   } from "../../github/types";
   import type { BranchInfo } from "../../branches/types";
+  import type { PushDestination } from "../../repos/remotes";
   import {
     runPrTriage,
     triageRiskTone,
@@ -244,7 +246,7 @@
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
-      draftNotice = `Filled from ${suggestion.commit_count} local commit${suggestion.commit_count === 1 ? "" : "s"}.`;
+      draftNotice = draftNoticeFor(suggestion, "commits");
     } catch (err) {
       if (!stillAsked()) return;
       const copy = describeFailure({ verb: "fill", object: "from local commits" }, err);
@@ -278,11 +280,7 @@
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
-      if (suggestion.fallback || suggestion.warnings.length > 0) {
-        draftNotice = suggestion.warnings.join(" ") || "AI provider unavailable; filled from local commits instead.";
-      } else {
-        draftNotice = `Draft generated with ${suggestion.provider} from ${suggestion.commit_count} commit${suggestion.commit_count === 1 ? "" : "s"}.`;
-      }
+      draftNotice = draftNoticeFor(suggestion, "ai");
     } catch (err) {
       if (!stillAsked()) return;
       const copy = describeFailure({ verb: "generate", object: "pull request draft with AI" }, err);
@@ -507,12 +505,16 @@
     onCancel();
   }
 
-  /** Pushes the head branch; the checked-out one also gets its upstream. False says why in `error`. */
-  async function publish(branch: string, target: ReturnType<typeof repoStore.captureTarget>): Promise<boolean> {
-    const pushed =
-      headBranch === branch
-        ? await repoStore.push(undefined, undefined, false, target)
-        : await repoStore.push(undefined, branch, false, target);
+  /**
+   * Pushes the head branch where the person agreed to; it then tracks that
+   * remote. False says why in `error`.
+   */
+  async function publish(
+    branch: string,
+    to: PushDestination,
+    target: ReturnType<typeof repoStore.captureTarget>,
+  ): Promise<boolean> {
+    const pushed = await repoStore.push(to.remote, branch, false, target, to);
     if (pushed.ok) return true;
     const copy = describeFailure({ verb: "push", object: branch }, pushed.error ?? pushed.cause);
     error = `${copy.headline} No pull request was opened.${copy.detail ? ` ${copy.detail}` : ""}`;
@@ -527,6 +529,7 @@
     const repo = repoPath;
     const shownRepository = repository;
     const target = repoStore.captureTarget();
+    const pushing = publishing;
     const reviewers = parseCsvList(reviewersInput);
     const labels = parseCsvList(labelsInput);
     const assignees = parseCsvList(assigneesInput);
@@ -548,6 +551,17 @@
         error = `Preflight blocked PR creation: ${details}. Resolve blockers or check "Override preflight".`;
         return;
       }
+      let pushTo: PushDestination | null = null;
+      if (pushing) {
+        try {
+          pushTo = await readPushDestination(repo, branch);
+        } catch (err) {
+          const copy = describeFailure({ verb: "find where to push", object: branch }, err);
+          error = `${copy.headline} Nothing was pushed.${copy.detail ? ` ${copy.detail}` : ""}`;
+          return;
+        }
+      }
+      const to = pushTo;
       const trimmedReason = overrideReason.trim();
       const result = await confirmAndRunPrAction(
         repo,
@@ -560,12 +574,13 @@
           override_preflight: overridePreflight,
           ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
           head: branch,
+          ...(to ? { head_remote: to.remote } : {}),
           ...(reviewers.length > 0 ? { reviewers } : {}),
           ...(labels.length > 0 ? { labels } : {}),
           ...(assignees.length > 0 ? { assignees } : {}),
         },
         shownRepository,
-        { headBranch: branch, compareHead: compareRef(branch, remotes), ...(publishing ? { publish: () => publish(branch, target) } : {}) },
+        { headBranch: branch, compareHead: compareRef(branch, remotes, to?.remote), ...(to ? { publish: { to, push: () => publish(branch, to, target) } } : {}) },
       );
       if (!result) return;
       composerDraftStore.delete(draftKey);

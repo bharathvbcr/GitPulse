@@ -6438,6 +6438,22 @@ describe("repositoryTrustRefused reads the kind, never the wording", () => {
 describe("a push the secret scan refused", () => {
   afterEach(() => toastStore.clear());
 
+  it("a push the person confirmed carries the destination they agreed to", async () => {
+    const pushes: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          pushes.push({ ...(args ?? {}) });
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const to = { remote: "company", url: "https://github.com/acme/app.git" };
+    expect((await store.push(to.remote, "feat/x", false, store.captureTarget(), to)).ok).toBe(true);
+    expect(pushes).toEqual([{ repoPath: "/r/a", remote: "company", branch: "feat/x", force: false, confirmed: to }]);
+  });
+
   it("offers Push anyway, which alone sends the override, to the repository that was refused", async () => {
     const pushes: Record<string, unknown>[] = [];
     const detail = {

@@ -62,8 +62,10 @@
       onchange={(next) => void choose({ mavi_remote_agents: next })}
     />
     <p class="text-textMuted text-micro leading-snug mt-1">
-      Off by default. The agent must be installed on the host, and it runs there as the user you sign in as, only in modes
-      where you're asked. If the connection drops, the thread ends.
+      Off by default. The agent must be installed on the host, and it runs there as the user you sign in as. In Plan only,
+      Codex only reads and asks nothing. In Ask first it asks before it changes files, and in Edit files before each edit
+      and each command it does not already trust. Codex's own rules on the host can allow more commands. A custom agent
+      decides itself what it asks you, whatever the mode. If the connection drops, the thread ends.
     </p>
   </div>
   <div>

@@ -13,14 +13,15 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { isTauri } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import Toggle from "./Toggle.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type AutoResolvedFile, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
@@ -62,6 +63,7 @@
     LAND_QUEUE_TRAIN_EVENT,
     planWorktreeMergeQueue,
     selectRangeInCheckout,
+    settledByRule,
     type LandQueueStatusSnapshot,
     type LandQueueTrainEvent,
     type MergeQueuePlanReport,
@@ -84,6 +86,7 @@
   } from "../workbench/postLandRestack";
   import type { PostLandRestackMode, ToolConfigView } from "../tools/externalTools";
   import PostLandRestackSteps from "./PostLandRestackSteps.svelte";
+  import SettledFiles from "./SettledFiles.svelte";
   import { openConflictProposal } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
@@ -229,6 +232,11 @@
   let batchVerifyInScratch = $state(true);
   /** The person's own setting, or null until it is read. Never taken from a repository. */
   let restackSetting = $state<PostLandRestackMode | null>(null);
+  let autoResolveSetting = $state<boolean | null>(null);
+  /** Why what is saved has no effect in this run, if so. */
+  let autoResolveUnavailable = $state<string | null>(null);
+  let autoResolveBusy = $state(false);
+  let autoResolveError = $state<string | null>(null);
   let restackSettingBusy = $state(false);
   let restackSettingError = $state<string | null>(null);
   let restackRecords = $state<RestackRecord[]>([]);
@@ -243,6 +251,8 @@
   let restackBusy = $state<string | null>(null);
   let restackError = $state<string | null>(null);
   let restackLeftOut = $state<string | null>(null);
+  /** What the last single merge settled by rule: kept here, because its notice goes away. */
+  let mergeSettled = $state<{ branch: string; target: string; files: AutoResolvedFile[] } | null>(null);
   /** Why nothing can be restacked in this repository, or null. */
   let restackUnavailable = $state<string | null>(null);
   const earlierRestacks = $derived(restacksToShow(restackRecords, batchResult?.restack_id ?? null));
@@ -380,6 +390,7 @@
       restackError = null;
       restackLeftOut = null;
       restackUnavailable = null;
+      mergeSettled = null;
       batchPlanGuard?.cancel();
       batchPlan = null;
       batchPlanBusy = false;
@@ -440,6 +451,8 @@
       const view = await invoke<ToolConfigView>("cmd_tool_config_get");
       if (!guard.isLive()) return;
       restackSetting = view.config.land_queue?.post_land_restack ?? "suggest";
+      autoResolveSetting = view.config.land_queue?.auto_resolve_conflicts ?? false;
+      autoResolveUnavailable = view.auto_resolve_unavailable ?? null;
       const records = await invoke<RestackRecord[]>("cmd_post_land_restacks", { repoPath: repo });
       if (!guard.isLive()) return;
       restackRecords = records;
@@ -448,6 +461,19 @@
       if (guard.isLive()) restackUnavailable = why;
     } catch (err: unknown) {
       if (guard.isLive()) restackRecordsError = reportPanelError("worktrees", err);
+    }
+  }
+
+  /** The checkbox shows what is saved: turning it on can be declined in the dialog. */
+  async function saveAutoResolveSetting(on: boolean) {
+    autoResolveBusy = true;
+    autoResolveError = null;
+    try {
+      autoResolveSetting = await invoke<boolean>("cmd_set_auto_resolve_conflicts", { on });
+    } catch (err: unknown) {
+      autoResolveError = reportPanelError("worktrees", err);
+    } finally {
+      autoResolveBusy = false;
     }
   }
 
@@ -1050,8 +1076,12 @@
     const squash = mergeSquash;
     if (!target) return;
     const epoch = tabScope.epoch;
+    // The worktrees of the repository that is merged, read before anything is waited
+    // for: by the time the merge answers, the panel can show another repository.
+    const family = new Set(worktrees.map((one) => one.path));
     mergingPath = wt.path;
     error = null;
+    mergeSettled = null;
     try {
       let trusted: string | null;
       try {
@@ -1089,11 +1119,21 @@
       }
       // The merge landed: a cleanup that did not finish is a notice below, not a failure.
       for (const notice of worktreeSetupNotices(merged, "merge")) toastStore.warning(notice);
+      const settled = merged.auto_resolved?.length
+        ? { branch: merged.merged_branch, target: merged.target_branch, files: merged.auto_resolved }
+        : null;
+      if (tabScope.isCurrent(epoch)) mergeSettled = settled;
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
       // that is still there keeps its tab.
       const stranded = merged.worktree_removed ? $repoStore.openTabs.find((tab) => tab.path === wt.path) : undefined;
-      if (stranded) await repoStore.closeTab(stranded.id);
+      if (stranded) {
+        await repoStore.closeTab(stranded.id);
+        // Closing the tab in front clears this panel. The list stays when the next
+        // tab is a worktree of the same repository.
+        await tick();
+        if (settled && family.has($repoStore.currentPath ?? "")) mergeSettled = settled;
+      }
       if (!repoStore.targetIsActive(target)) return;
       await load();
     } finally {
@@ -1883,6 +1923,12 @@
                 hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
               </div>
             {/if}
+            {#if out.ok && out.auto_resolved?.length}
+              <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-settled">
+                {withUnseenShown(settledByRule(out.auto_resolved) ?? "")}
+              </div>
+              <SettledFiles files={out.auto_resolved} />
+            {/if}
             {#if out.ok && out.scan_note}
               <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-scan">
                 {out.scan_note}
@@ -1936,6 +1982,32 @@
       {/if}
     </div>
   {/if}
+
+  {#if mergeSettled}
+    <div class="px-2 text-micro" data-testid="worktrees-merge-settled">
+      <p class="text-warn" role="status">
+        {withUnseenShown(`Merged ${mergeSettled.branch} into ${mergeSettled.target}. ${settledByRule(mergeSettled.files) ?? ""}`)}
+      </p>
+      <SettledFiles files={mergeSettled.files} />
+    </div>
+  {/if}
+  <div class="mx-1 mb-1.5 px-2 text-micro text-textMuted" data-testid="worktrees-auto-resolve">
+    <Toggle
+      label="Settle simple conflicts by rule"
+      description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards, and runs the repository's checks before such a merge, not before a restack. Landing several together always tries these rules, and checks the result."
+      checked={autoResolveSetting === true}
+      disabled={autoResolveSetting === null || autoResolveBusy}
+      onchange={(next) => void saveAutoResolveSetting(next)}
+    />
+    {#if autoResolveUnavailable}
+      <p class="text-warn" role="status" data-testid="worktrees-auto-resolve-unavailable">
+        {autoResolveSetting ? "On, but without effect now. " : ""}{autoResolveUnavailable}.
+      </p>
+    {/if}
+    {#if autoResolveError}
+      <p class="text-danger" role="alert">{autoResolveError}</p>
+    {/if}
+  </div>
 
   {#if restackError}
     <p class="px-2 text-micro text-danger" role="alert" data-testid="worktrees-restack-error">{restackError}</p>

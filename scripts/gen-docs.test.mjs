@@ -64,7 +64,7 @@ test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 l
     const relRs = path.join(tmp, "src-tauri/src/tool_install/release.rs");
     fs.writeFileSync(
       relRs,
-      fs.readFileSync(relRs, "utf8").replace("requires at least 30", "requires at least 29"),
+      fs.readFileSync(relRs, "utf8").replace("requires at least 48", "requires at least 47"),
       "utf8",
     );
     assert.equal(runStackDocsCli(["--check", "--repo", "GitPulse", "--root", tmp]), 1);

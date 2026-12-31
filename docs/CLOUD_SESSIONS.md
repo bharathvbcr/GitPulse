@@ -32,22 +32,35 @@ those and the agent will find it on PATH
 
 ## Pieces
 
-- `scripts/cloud/setup.sh`: installs `devmap` at the commit pinned by
-  `DEVMAP_REV` in `.github/workflows/ci.yml` (the single source of truth; the
-  script reads it, it does not copy it). Idempotent. It exits 0 even when the
-  install fails, because a non-zero setup script stops the session from
-  starting properly
-  ([Script requirements](https://code.claude.com/docs/en/cloud-environments.md#script-requirements)).
-  The last line is `devmap: AVAILABLE <version> ...` or
-  `devmap: UNAVAILABLE: <reason>`, and it says where the pin came from. `--strict`
-  exits 1 instead.
+- `scripts/cloud/setup.sh`: installs `devmap`, in one of two ways. Idempotent.
+  - By default it downloads the prebuilt archive of DevCouncil v0.3.2 for Linux
+    x86_64 or aarch64, checks it against the release's own `.sha256` file and
+    installs `devmap`, `dcstore`, `dcverify` and `dcgrep`. A mismatch installs
+    nothing. `DEVMAP_VERSION` picks another release tag.
+  - With `--from-source` (or `DEVMAP_FROM_SOURCE=1`) it builds `devmap` with
+    `cargo install` at the commit pinned by `DEVMAP_REV` in
+    `.github/workflows/ci.yml` (the script reads the pin, it does not copy it),
+    and the last line says where the pin came from.
+  - Only the source build is known to be at the pin. Nothing in this repository
+    says which commit a release was built from, so after a default install both
+    the last line and the session hook say it was not checked against the pin.
+  - It exits 0 even when the install fails, because a non-zero setup script
+    stops the session from starting properly
+    ([Script requirements](https://code.claude.com/docs/en/cloud-environments.md#script-requirements)).
+    The last line is `devmap: AVAILABLE <version> ...` or
+    `devmap: UNAVAILABLE: <reason>`. An argument it does not know is one such
+    reason: it is named, and nothing is installed. `--strict` (or
+    `DEVMAP_SETUP_STRICT=1`) exits 1 instead.
   - As root (a cloud VM) devmap is a real 0755 copy in `/usr/local/bin` and the
-    stamp is in `/usr/local/share/gitpulse-devmap`, so the session user can run
-    and check it. As a normal user it is `$HOME/.local/bin`.
+    stamp is in `/usr/local/share/waylode-devmap`, so the session user can run
+    and check it. As a normal user it is `$HOME/.local/bin` and
+    `$HOME/.local/share/waylode-devmap`. A stamp an earlier version left in a
+    `gitpulse-devmap` directory beside it is still read.
 - `scripts/cloud/session-start.sh`, wired as a `SessionStart` hook (matcher
   `startup|resume`, the matcher the cloud-environments page uses) in
   `.claude/settings.json`:
-  - Does nothing unless `CLAUDE_CODE_REMOTE=true` or `GITPULSE_SESSION_BOOTSTRAP=1`.
+  - Does nothing unless `CLAUDE_CODE_REMOTE=true` or `WAYLODE_SESSION_BOOTSTRAP=1`
+    (`GITPULSE_SESSION_BOOTSTRAP=1` is the older name and still works).
   - Never downloads or installs anything.
   - Runs `devmap build --manifest` (bounded to 120 s).
   - Says what `waylode-mcp` (or the legacy `gitpulse-mcp`) is on this host,
@@ -60,9 +73,11 @@ those and the agent will find it on PATH
     answer. An answer is not a claim that the repository is trusted: a repository whose
     own Git setup runs nothing answers reads without approval. A probe that
     could not run is never reported as available. The hook never runs `trust`.
-  - Compares the installed build's stamp with the pin in the repo's own `ci.yml`
-    and tells the agent when it is NOT at the pin, is the stale release, or has
-    no stamp. When devmap is missing it says DevMap is unavailable and to use source
+  - Reads the stamp `setup.sh` left and tells the agent what is installed: a
+    source build that is at the pin in the repo's own `ci.yml`, one that is NOT,
+    a release archive (named, with its match to the pin unverified), or a
+    `devmap` with no stamp. Only a source build at the pin is called available
+    without a caution. When devmap is missing it says DevMap is unavailable and to use source
     inspection; the separate `waylode-mcp` note follows and may say it answered.
 - `.devcontainer/setup.sh` calls the same installer (`--strict`).
 
@@ -77,38 +92,41 @@ committed for a cloud session to see it.
 2. Paste the full contents of `scripts/cloud/setup.sh`. It is a Bash script run
    as root on Ubuntu 24.04 before Claude Code launches
    ([Setup scripts](https://code.claude.com/docs/en/cloud-environments.md#setup-scripts)).
-   When the repository is not beside it, the script fetches `ci.yml` from
-   `raw.githubusercontent.com` (on the default allowlist) to read the pin and
-   says `pin ... from github main ci.yml`; set `DEVMAP_REV` at the top of the
-   pasted script to avoid that.
-3. Rust (`rustc` and `cargo`) and Go are preinstalled
+   The default install needs no Rust: it downloads one archive and its checksum
+   from the DevCouncil release on `github.com`, each bounded by
+   `DEVMAP_DOWNLOAD_TIMEOUT` (default 120 s).
+3. To build the pinned commit instead, set `DEVMAP_FROM_SOURCE=1` at the top of
+   the pasted script. Rust (`rustc` and `cargo`) and Go are preinstalled
    ([Installed tools](https://code.claude.com/docs/en/cloud-environments.md#installed-tools)),
-   so there is no toolchain step. The install is a source build
-   (`cargo install --git ... --rev <pin> --locked`), bounded by
-   `DEVMAP_INSTALL_TIMEOUT` (default 1800 s).
+   so there is no toolchain step. The build is
+   `cargo install --git ... --rev <pin> --locked`, bounded by
+   `DEVMAP_INSTALL_TIMEOUT` (default 1800 s). When the repository is not beside
+   it, the script fetches `ci.yml` from `raw.githubusercontent.com` (on the
+   default allowlist) to read the pin and says
+   `pin ... from github main ci.yml`; set `DEVMAP_REV` too to avoid that.
 
-### Caching: read this before relying on the build
+### Caching: read this before building from source
 
 The environment is cached only when the setup script finishes within roughly
 five minutes; the snapshot is reused for later sessions and rebuilt after about
 seven days or when the script or allowed hosts change
 ([Environment caching](https://code.claude.com/docs/en/cloud-environments.md#environment-caching)).
-A cold `cargo install` of devmap may well take longer than five minutes on the
-VM (not measured, see Unverified). If it does, the environment is **not**
+The default download should fit (not measured on the VM). A
+cold `cargo install` of devmap (`--from-source`) may well take longer than five
+minutes on the VM (not measured, see Unverified). If it does, the environment is **not**
 cached, the build runs on every new session, and the 1800 s bound is what stops
 it. Lowering `DEVMAP_INSTALL_TIMEOUT` below the cache limit does not help,
 because a build that is cut off leaves devmap unavailable.
 
-### The stale release fallback
+### The default release is not the pin
 
-The only Linux release is DevCouncil v0.2.3, x86_64 only, which writes store
-schema 22 while the current schema is 29. `setup.sh` uses it only when you pass
-`--allow-stale-release` (or `DEVMAP_ALLOW_STALE_RELEASE=1`), after the source
-build failed, and only when the tarball's sha256 equals the value pinned in the
-script (taken from the published `.sha256` and cross-checked against the GitHub
-release asset's own digest). A mismatch discards the download and reports
-UNAVAILABLE. The session hook warns the agent when the stale build is the one
-installed.
+The two ways to install do not replace each other: when the download fails, the
+script reports UNAVAILABLE and does not start a source build, and the other way
+round. The DevMap index has a schema of its own, and a `devmap` built from a commit
+other than the one this repository expects can refuse to write an index the app made,
+or leave one the app rebuilds. So the hook tells the agent to treat the answers
+of a release build as unverified. Use `--from-source` where that matters more
+than a short setup.
 
 ## SSH hosts
 
@@ -117,10 +135,10 @@ An SSH session runs on your host with that host's `~/.claude`; the cloud
 
 1. Run `scripts/cloud/setup.sh` once on the host (as your user, it installs
    under `~/.local`).
-2. Opt in to the hook by setting `GITPULSE_SESSION_BOOTSTRAP=1` for sessions on
-   that host: either `export GITPULSE_SESSION_BOOTSTRAP=1` in the remote shell
+2. Opt in to the hook by setting `WAYLODE_SESSION_BOOTSTRAP=1` for sessions on
+   that host: either `export WAYLODE_SESSION_BOOTSTRAP=1` in the remote shell
    profile, or put it in the remote `~/.claude/settings.json` under the `env`
-   key (`"env": { "GITPULSE_SESSION_BOOTSTRAP": "1" }`;
+   key (`"env": { "WAYLODE_SESSION_BOOTSTRAP": "1" }`;
    [`env` is a documented settings key](https://code.claude.com/docs/en/settings-reference#env)).
    It is deliberately not keyed off `SSH_CONNECTION`.
 
@@ -164,7 +182,8 @@ sessions run as:
    command. [Security](SECURITY.md#explicit-repository-trust) says what the
    command can and cannot prove on a host where the agent runs as the same
    user.
-5. Opt the SessionStart hook in with `GITPULSE_SESSION_BOOTSTRAP=1`, as above.
+5. Opt the SessionStart hook in with `WAYLODE_SESSION_BOOTSTRAP=1`
+   (`GITPULSE_SESSION_BOOTSTRAP=1` works too), as above.
 
 An agent must not run `waylode-mcp trust`, and its grant forms refuse inside
 an agent session (`--list` and `--revoke` are not gated: they grant nothing);
@@ -184,16 +203,41 @@ is provided only as above:
   trusted folder, or inert. That grant is the person's: the desktop app on
   macOS, `waylode-mcp trust` on a headless host.
 
+## Agents on two hosts
+
+A cloud session, an SSH host and your Mac each have a clone of their own, and
+the agent bus ends at one clone. Being in the same Claude project does not join
+them.
+
+- **What reaches another host.** Messages, their change briefs, read receipts
+  and the names of the agents there, and only when a person carries a packet
+  with `wl a2a export` and `wl a2a import`
+  ([Agents](AGENTS_GUIDE.md#agent-to-agent-messaging)). Waylode has no network
+  carrier: nothing is sent by itself, and an agent that is not listed is not
+  known to be absent.
+- **What Git carries.** Commits, once pushed and fetched. After a fetch,
+  `waylode_merge_conflicts` also compares the remote-tracking branches with your
+  worktrees and says how old that fetch is.
+- **What stays.** Claims, handoffs, uncommitted files, the code graph and running
+  sessions. A structured ask to an agent on another host crosses as a message, but
+  whether it is open or answered is known only where it was asked: the answer that
+  comes back does not close it.
+- **A cloud session has neither end of this.** `wl` and `waylode-mcp` are in no
+  published Linux build, so there is nothing to export or import with until one
+  is published or you build them there from source. Until then, work with it
+  through Git: it pushes a branch, you fetch.
+
 ## Unverified
 
-- Whether `cargo install --git https://github.com/bharathvbcr/DevCouncil` works
-  from the cloud VM. `github.com` and `static.crates.io`/`index.crates.io` are on
+- Whether the default release download, or `cargo install --git
+  https://github.com/bharathvbcr/DevCouncil`, works from the cloud VM. `github.com` and `static.crates.io`/`index.crates.io` are on
   the default allowlist, but GitHub traffic goes through a proxy scoped to the
   repositories attached to the session
   ([GitHub proxy](https://code.claude.com/docs/en/cloud-environments.md#github-proxy)),
-  and DevCouncil is not one of them. The release download is likewise
-  unconfirmed. If blocked the script reports `devmap: UNAVAILABLE: ...` and the
+  and DevCouncil is not one of them. If blocked the script reports `devmap: UNAVAILABLE: ...` and the
   session proceeds without it. Check the first session's setup log.
+- Which DevCouncil commit release v0.3.2 was built from, and so whether it writes
+  the index schema this repository expects.
 - How long the cold source build takes on the VM, and so whether the environment
   gets cached (see Caching).
 - Whether the repository is already cloned when the setup script runs (the

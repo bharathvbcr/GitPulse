@@ -58,6 +58,9 @@ const LIST: Record<string, Row[]> = {
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
+  "cli/proposals.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Landing or dropping a parked proposal. An agent can run `wl` too, so it is judged as anybody's, and a refusal names the app and the MCP tool."],
+  ],
   "cli/provenance.rs": [
     ["set_config_gated", "HostRoute::PersonsOwn", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's, and a refusal says how a person sets it."],
   ],
@@ -68,8 +71,7 @@ const LIST: Record<string, Row[]> = {
   "commands/forge.rs": [
     ["cmd_github_create_issue", "guard", 1, "either-way", "gh, not git."],
     ["cmd_github_checkout_pr", "guard", 1, "own", "gh pr checkout."],
-    ["cmd_github_pr_action", "guard", 1, "either-way", "gh, not git."],
-    ["cmd_github_pr_create_check", "guard", 1, "either-way", "gh pr create, asked before its branch is pushed; it is not run."],
+    ["guard_confirmed_pr_line", "guard", 1, "either-way", "gh, not git: a pull request action, and gh pr create asked before its branch is pushed."],
     ["cmd_github_trigger_workflow", "guard", 1, "own", "gh workflow run."],
     ["cmd_github_rerun_run", "guard", 1, "own", "gh run rerun."],
     ["cmd_github_cancel_run", "guard", 1, "own", "gh run cancel."],
@@ -95,6 +97,7 @@ const LIST: Record<string, Row[]> = {
     ["guard", "guard_command", 1, "entry", "What the commands call for plain words."],
     ["guard_background", "guard_command", 1, "entry", "The same, for a command nobody clicked."],
     ["guard_naming_rule", "guard_command_naming_rule", 1, "entry", "The same as guard, for the pull request and issue actions."],
+    ["guard_with_ticket", "guard_ticketed_command_naming_rule", 1, "entry", "The same, with the ticket signed for the action."],
   ],
   "commands/refs.rs": [
     ["cmd_checkout_branch", "guard", 1, "own", "git switch."],
@@ -165,6 +168,9 @@ const LIST: Record<string, Row[]> = {
     ["merge_worktree_pipeline_verified", "guard_command", 2, "own", "git merge, and git branch -d or -D."],
     ["add_sparse_worktree_zero_copy_optional_branch", "plain_args", 2, "own", "git checkout -q HEAD, and git branch -D when the worktree could not be set up."],
   ],
+  "engine/conflict_service.rs": [
+    ["(top level)", "HostRoute::PersonsOwn", 1, "unrouted", "Writing settled conflicts to a checkout and its index, for `wl conflict` and waylode_resolve_conflicts. Neither is on the owner's list of marked tools, and a refusal names the app."],
+  ],
   "engine/worktree_tool.rs": [
     ["route_for", "HostRoute::PersonsOwn", 4, "unrouted", "A place or a base a caller chose, or the worktree tools off: judged as anyone's is, and a refusal says why."],
   ],
@@ -174,6 +180,7 @@ const LIST: Record<string, Row[]> = {
   ],
   "github/orchestrate.rs": [
     ["guard", "guard_command_naming_rule", 1, "either-way", "gh, not git: a plan from the app's panel, from wl pr execute or from an agent's tool."],
+    ["guard_with_ticket", "guard_ticketed_command_naming_rule", 1, "either-way", "The same, with the plan's ticket when there is one."],
   ],
   "github/pr_worktree.rs": [
     ["open_pull_request_worktree", "plain_args", 2, "own", "git remote -v, then the git config read of the chosen remote."],
@@ -192,12 +199,16 @@ const LIST: Record<string, Row[]> = {
     ["guard", "judge_marked", 1, "entry", "A command on its route, a refusal turned into an error."],
   ],
   "harness/mod.rs": [
-    ["guard_command_naming_rule", "judge_marked", 1, "entry", "The gate for plain words, a refusal naming its rule."],
+    ["guard_command_naming_rule", "guard_ticketed_command_naming_rule", 1, "entry", "The gate for plain words, a refusal naming its rule."],
+    ["guard_ticketed_command_naming_rule", "judge_marked_with_ticket", 1, "entry", "The same, with a ticket when there is one."],
+    ["guard_command_with_ticket", "judge_marked_with_ticket", 1, "entry", "The gate for plain words that carry an approval ticket."],
     ["guard_command", "guard_command_allowing", 1, "entry", "The gate for plain words."],
     ["guard_command_allowing", "judge_marked", 1, "entry", "The same, with a declared allowlist."],
     ["guard_argv", "judge_marked", 1, "entry", "The same, for a gate closure."],
     ["judge_command", "judge_marked", 1, "entry", "The same, answering with the verdict."],
-    ["judge_marked", "check_own_command", 1, "entry", "What they all end in."],
+    ["judge_marked", "judge_marked_with_ticket", 1, "entry", "What they end in, with no ticket."],
+    ["judge_marked_with_ticket", "check_own_command", 1, "entry", "What they all end in."],
+    ["judge_marked_with_ticket", "check_command_with_ticket", 1, "entry", "The same, for a line that carries a ticket."],
     ["check_command_in_scope", "command_in_scope", 1, "entry", "A verdict on a command line, for a shell at the root of the checkout."],
     ["check_agent_command_in_scope", "command_in_scope", 1, "entry", "The same for an agent's line, holding it to its task's own list."],
     ["command_in_scope", "check_agent_command_on", 1, "entry", "What the agent's line ends in."],
@@ -245,8 +256,11 @@ const LIST: Record<string, Row[]> = {
     ["waylode_kickoff_agent", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["waylode_worktree_overlay_sync", "guard_command", 1, "own", "git status."],
     ["waylode_pr_create", "guard_command", 1, "unrouted", "An agent's gh pr create."],
+    ["waylode_pr_create", "guard_command_with_ticket", 1, "unrouted", "The same, with the approval ticket the agent was given."],
     ["waylode_pr_review", "guard_command", 1, "unrouted", "An agent's gh pr review."],
+    ["waylode_pr_review", "guard_command_with_ticket", 1, "unrouted", "The same, with the approval ticket the agent was given."],
     ["waylode_pr_merge", "guard_command", 1, "unrouted", "An agent's gh pr merge."],
+    ["waylode_pr_merge", "guard_command_with_ticket", 1, "unrouted", "The same, with the approval ticket the agent was given."],
     ["waylode_pr_sync", "guard_command", 1, "own", "git fetch --no-tags."],
     ["handle_session_teardown", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["handle_worktree_merge_batch", "guard_command", 2, "own", "git merge, and git branch -D once it has landed."],
@@ -298,7 +312,7 @@ const TOOL = crate("crates/waylode-worktree");
 
 /** The names that take plain words, or stand for having no route. */
 const FORMS =
-  /\b(?:guard_command_naming_rule|guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|PersonsOwn|default))\b/g;
+  /\b(?:guard_ticketed_command_naming_rule|guard_command_naming_rule|guard_command_with_ticket|guard_command_allowing|guard_command|guard_background|judge_command|judge_marked_with_ticket|judge_marked|check_command_with_ticket|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|PersonsOwn|default))\b/g;
 /** `commands/` has a `guard` for plain words, and a `guard_argv` that is on the app's route. */
 const IN_COMMANDS = /(?<![\w.])guard(?=\s*[(,)])|\bharness::guard_argv\b/g;
 /** Everywhere else `guard_argv` is the harness's, which has no route. */

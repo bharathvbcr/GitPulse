@@ -295,7 +295,54 @@ pub(crate) fn pull_request_head(
     } else {
         push_remote
     };
-    match by_name(remote_v, push_remote, resolve) {
+    head_in(by_name(remote_v, push_remote, resolve), base, branch)
+}
+
+/// [`pull_request_head`] of a branch pushed to `remote`: the repository is the
+/// one that remote's push URL names, which need not be the one it fetches from.
+/// Refused when `--head` has no name for the branch there: the bare name would
+/// mean a branch of `base`.
+pub(crate) fn published_head(
+    remote_v: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+    remote: &str,
+    resolve: Resolve<'_>,
+) -> Result<String, String> {
+    // A remote can push to more than one URL; one that GitHub can use is enough.
+    let pushed_to: Vec<GitHubRepoRef> = remote_v
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            (name == remote && parts.next() == Some("(push)")).then_some(url)
+        })
+        .filter_map(|url| trusted_github_remote(url, resolve))
+        .filter(|head| head.host.eq_ignore_ascii_case(&base.host))
+        .collect();
+    let can_name = |head: &&GitHubRepoRef| {
+        same_repository(head, base) || !head.owner.eq_ignore_ascii_case(&base.owner)
+    };
+    if let Some(head) = pushed_to.iter().find(can_name) {
+        return Ok(head_in(Some(head.clone()), base, branch));
+    }
+    let name = super::gh_repo_flag_value;
+    let why = match pushed_to.first() {
+        Some(other) => format!(
+            "it pushes to {}, another repository of the same owner",
+            name(other)
+        ),
+        None => format!("it does not push to a repository on {}", base.host),
+    };
+    Err(format!(
+        "A pull request into {} cannot be opened from `{branch}` on the remote `{remote}`: {why}. \
+         Push `{branch}` to {0} or to a fork of it first, then try again.",
+        name(base)
+    ))
+}
+
+fn head_in(head: Option<GitHubRepoRef>, base: &GitHubRepoRef, branch: &str) -> String {
+    match head {
         Some(head)
             if head.host.eq_ignore_ascii_case(&base.host)
                 && !head.owner.eq_ignore_ascii_case(&base.owner) =>
@@ -477,6 +524,36 @@ mod tests {
         assert_eq!(head("gone", &base), "feat/x");
         let fork = by_name(FORK, "origin", &no_alias).expect("the fork is a remote");
         assert_eq!(head("origin", &fork), "feat/x");
+    }
+
+    #[test]
+    fn a_branch_pushed_where_github_cannot_name_it_is_refused() {
+        let remotes = "origin\thttps://gitlab.com/me/app.git (fetch)\n\
+                       origin\thttps://gitlab.com/me/app.git (push)\n\
+                       other\thttps://github.com/acme/app-private.git (fetch)\n\
+                       other\thttps://github.com/acme/app-private.git (push)\n\
+                       corp\thttps://acme.ghe.com/me/app.git (fetch)\n\
+                       corp\thttps://acme.ghe.com/me/app.git (push)\n\
+                       both\thttps://github.com/me/app.git (fetch)\n\
+                       both\thttps://gitlab.com/me/app.git (push)\n\
+                       both\thttps://github.com/me/app.git (push)\n";
+        let base = by_slug(FORK, "acme/app", &no_alias).expect("the parent is a remote");
+        let head = |remote: &str| published_head(remotes, &base, "feat/x", remote, &no_alias);
+        for (remote, why) in [
+            ("origin", "does not push to a repository on github.com"),
+            ("corp", "does not push to a repository on github.com"),
+            ("other", "pushes to acme/app-private, another repository"),
+        ] {
+            let refused = head(remote).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert!(refused.contains(&format!("`{remote}`")), "{refused}");
+        }
+        assert_eq!(head("both").as_deref(), Ok("me:feat/x"));
+
+        // A fork and the repository itself are named as before.
+        let usual = |remote: &str| published_head(FORK, &base, "feat/x", remote, &no_alias);
+        assert_eq!(usual("origin").as_deref(), Ok("me:feat/x"));
+        assert_eq!(usual("upstream").as_deref(), Ok("feat/x"));
     }
 
     /// `git switch -c topic upstream/main`, then `git push origin topic`: the
