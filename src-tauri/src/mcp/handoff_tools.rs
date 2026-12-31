@@ -454,19 +454,18 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
                 "dirty_files_warning": record.dirty_files_warning,
             }))
         } else if a.transfer_claims == Some(true) {
-            let moved = agent_bus::execute_claim_transfer(agent_bus::ClaimTransferRequest {
-                repo_path: a.repo_path.clone(),
-                from_peer: record.from_peer.clone(),
-                to_peer: record.to_peer.clone(),
-                files: record.files.clone(),
-                symbols: record.symbols.clone(),
-                worktree_path: a
-                    .worktree_path
-                    .clone()
-                    .or_else(|| record.worktree_path.clone()),
-            })
-            .map_err(CommandError::into_message)?;
-            Some(json!(moved))
+            // The claims are the offerer's, who may still be at work on these files.
+            Some(json!({
+                "ok": false,
+                "from_peer": record.from_peer,
+                "to_peer": record.to_peer,
+                "transferred_files": [],
+                "transferred_symbols": [],
+                "reason": format!(
+                    "the offer does not give its claims away; ask '{}' for them",
+                    record.from_peer
+                ),
+            }))
         } else {
             None
         }

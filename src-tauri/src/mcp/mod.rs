@@ -3086,7 +3086,7 @@ tool_args! {
         to_peer: String = Spec::bytes("Recipient peer/agent identifier", 1, 128),
         files: Option<Vec<String>> = Spec::bytes_array("Repository-relative file paths to transfer", 64, 512),
         symbols: Option<Vec<String>> = Spec::bytes_array("Symbol names to transfer", 64, 256),
-        worktree_path: Option<String> = path_spec("Optional destination worktree path for recipient lane"),
+        worktree_path: Option<String> = path_spec("Optional worktree of this repository for the recipient's lane, used only when it has no lane and no running process is recorded for it; otherwise the lane is in its own worktree"),
     }
 }
 

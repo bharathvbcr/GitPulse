@@ -322,28 +322,37 @@ pub(crate) fn render_message(
 /// human-confirmed message has no bus copy, so there is nothing to mark. Call
 /// it only for a message that is being delivered: it is what tells the sender
 /// it was read.
+///
+/// Mail addressed to another name of the same agent is read under both: the one it was sent to is
+/// the one the sender asks about, and the one a later inbox read may go by.
 pub(crate) fn acknowledge_read(
     envelope: &ClaimedEnvelope,
     repo_root: Option<&Path>,
     reader_id: Option<&str>,
 ) {
-    let (msg_id, prov_repo_root) = match &envelope.provenance {
+    let (msg_id, prov_repo_root, to_provider) = match &envelope.provenance {
         EnvelopeProvenance::PeerAgent {
             msg_id,
             repo_root: prov_repo_root,
+            to_provider,
             ..
-        }
-        | EnvelopeProvenance::SystemSteward {
+        } => (
+            msg_id.as_str(),
+            prov_repo_root.as_str(),
+            Some(to_provider.as_str()),
+        ),
+        EnvelopeProvenance::SystemSteward {
             msg_id,
             repo_root: prov_repo_root,
             ..
-        } => (msg_id.as_str(), prov_repo_root.as_str()),
+        } => (msg_id.as_str(), prov_repo_root.as_str(), None),
         // Its id counts here only when this clone gave it: any other was chosen by the sender,
         // and acknowledging it would mark whatever message has that id here as read.
         EnvelopeProvenance::TeammatePeerAgent {
             msg_id,
             from_peer,
             repo_root: prov_repo_root,
+            to_provider,
             ..
         } => {
             let imported = trusted_bus_root(repo_root, prov_repo_root).is_some_and(|root| {
@@ -356,7 +365,11 @@ pub(crate) fn acknowledge_read(
             if !imported {
                 return;
             }
-            (msg_id.as_str(), prov_repo_root.as_str())
+            (
+                msg_id.as_str(),
+                prov_repo_root.as_str(),
+                Some(to_provider.as_str()),
+            )
         }
         EnvelopeProvenance::HumanConfirmed => return,
     };
@@ -366,11 +379,17 @@ pub(crate) fn acknowledge_read(
     ) else {
         return;
     };
-    let _ = crate::engine::agent_bus::ack_messages(
-        &root.to_string_lossy(),
-        reader,
-        &[msg_id.to_string()],
-    );
+    use crate::engine::agent_bus::{ack_messages, list_stored_peers, other_name_of};
+    let root = root.to_string_lossy();
+    // Mail for an agent of Claude Code does not say whom it is for: see `addressed_provider`.
+    let to_provider = to_provider.map(|to| if to.is_empty() { "claude" } else { to });
+    let addressed = to_provider.and_then(|to_provider| {
+        let peers = list_stored_peers(&root).ok()?;
+        other_name_of(&peers, reader, to_provider)
+    });
+    for name in addressed.as_deref().into_iter().chain([reader]) {
+        let _ = ack_messages(&root, name, &[msg_id.to_string()]);
+    }
 }
 
 pub(crate) fn format_steward_xml(

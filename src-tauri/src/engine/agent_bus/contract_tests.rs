@@ -896,6 +896,33 @@ fn a_callsign_is_found_with_or_without_the_at_sign_and_before_a_role() {
     ));
 }
 
+/// A terminal is where its agent runs, whether or not the agent said so. A peer that names it as its
+/// own gets no mail for it alone, unless it is the only one there.
+#[test]
+fn a_terminal_an_agent_is_seen_in_is_no_other_peers_alone() {
+    let seen_in = |leftover: bool| {
+        let mut peer = known("claude:victim", "live", None);
+        peer.seen = Some(SeenSession {
+            terminal_session_id: Some("term-2".into()),
+            leftover,
+            ..Default::default()
+        });
+        peer
+    };
+    let mut says_so = known("claude:other", "live", None);
+    says_so.record.terminal_session_id = Some("term-2".into());
+    let found = |peers: &[ReconciledPeer]| {
+        resolve_target_from_list(peers, "term-2").map(|p| p.record.peer_id)
+    };
+    assert_eq!(found(&[seen_in(false)]).unwrap(), "claude:victim");
+    let both = found(&[says_so.clone(), seen_in(false)]).unwrap_err();
+    assert!(
+        matches!(&both, PeerResolutionError::AmbiguousPeer { candidates, .. }
+        if candidates.len() == 2)
+    );
+    assert_eq!(found(&[says_so, seen_in(true)]).unwrap(), "claude:other");
+}
+
 // Files of other builds
 
 #[test]
@@ -1860,6 +1887,7 @@ fn a_thread_stays_open_while_another_askers_ask_waits() {
     assert_eq!(thread_status(&bus, "t"), "open");
     let open = list_inbox_threads(bus.repo(), None, Some("open")).unwrap();
     assert_eq!(open.len(), 1);
+    assert_eq!(open[0].open_asks, [waits.seq]);
     let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
     let pinned = pinned_message_seqs(&rows, u64::MAX, &HashSet::new());
     assert!(pinned.contains(&waits.seq) && !pinned.contains(&gone.seq));
@@ -2705,6 +2733,7 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         &files,
         &[],
         None,
+        false,
     )
     .unwrap_err();
     assert!(refused.message().starts_with("bus_file_full:"));
@@ -2717,6 +2746,7 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         &files,
         &[],
         None,
+        false,
     )
     .expect("there is room again");
 }
@@ -2754,6 +2784,7 @@ fn a_transfer_takes_the_file_from_whichever_lane_of_a_renamed_peer_has_it() {
         &["src/b.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -2780,6 +2811,7 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
         &["src/a.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
@@ -2793,6 +2825,7 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
         &["src/a.rs".into()],
         &[],
         None,
+        false,
     )
     .unwrap();
     let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
@@ -2818,7 +2851,7 @@ fn a_transfer_leaves_the_lane_that_another_providers_peer_had_before_it_was_rena
         claim_file(&bus, "cursor:shared", "src/a.rs");
         let gives = |from: &str, to: &str| {
             let files = ["src/a.rs".to_string()];
-            transfer_claims_atomic(bus.repo(), from, to, &files, &[], None).unwrap();
+            transfer_claims_atomic(bus.repo(), from, to, &files, &[], None, false).unwrap();
             let holders = claimed(&bus).into_iter().map(|(id, _)| id);
             holders.collect::<Vec<_>>()
         };
@@ -2855,7 +2888,8 @@ fn a_transfer_leaves_the_lane_another_providers_peer_has_under_its_earlier_id() 
     let holders = || -> Vec<String> { claimed(&bus).into_iter().map(|(id, _)| id).collect() };
     assert_eq!(holders(), ["cursor:shared", "zz-codex"]);
     let give = |from: &str, to: &str| {
-        transfer_claims_atomic(bus.repo(), from, to, &["src/a.rs".into()], &[], None).unwrap();
+        transfer_claims_atomic(bus.repo(), from, to, &["src/a.rs".into()], &[], None, false)
+            .unwrap();
     };
     give("cursor:shared", "claude:taker");
     assert_eq!(holders(), ["claude:taker", "zz-codex"]);
