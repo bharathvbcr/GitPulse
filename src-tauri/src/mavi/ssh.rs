@@ -233,6 +233,10 @@ pub(crate) struct RemoteAgent<'a> {
     /// holds, or the thread of a Codex or custom agent. A later start under the
     /// same name ends this agent first, whoever started it.
     pub conversation: &'a str,
+    /// The conversation it continues (a UUID), when that is not what its record is
+    /// filed under. An older Waylode filed the agent holding it under this, and that
+    /// one is ended first too.
+    pub continues: Option<&'a str>,
     /// The Mavi thread that starts it (a UUID). Every agent of the thread
     /// carries it, and a stop ends only those.
     pub owner: &'a str,
@@ -292,10 +296,17 @@ pub(crate) fn remote_agent_command(
     } else {
         String::new()
     };
+    // One sweep a name, its own last: that is what the record is then filed under.
+    let earlier = agent
+        .continues
+        .filter(|id| *id != agent.conversation)
+        .map_or_else(String::new, |id| {
+            format!("mavi_conv={}; mavi_sweep; ", quote(id))
+        });
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
-        quote(agent.conversation),
+        r#"{AGENT_RECORDS}mavi_owner={}; {earlier}mavi_conv={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
         quote(agent.owner),
+        quote(agent.conversation),
     );
     in_sh(&remote_script(dir, &before, program, args))
 }
@@ -1483,6 +1494,7 @@ mod tests {
 
     const AGENT: RemoteAgent<'static> = RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
 

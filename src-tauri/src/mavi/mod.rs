@@ -1521,7 +1521,13 @@ fn start_inner(
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(&cwd);
             cfg.program = remote.program().to_path_buf();
-            cfg.args = remote.args(&cwd, &agent.program, &args, &conversation)?;
+            cfg.args = remote.args(
+                &cwd,
+                &agent.program,
+                &args,
+                &conversation,
+                resume_id.as_deref(),
+            )?;
             cfg.confine_ssh_env = true;
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
@@ -1615,6 +1621,7 @@ fn start_inner(
                 &agent.program,
                 &profile.args,
                 &remote_conversation(request.thread_key.as_deref(), None)?,
+                None,
             )?;
             cfg.confine_ssh_env = true;
             if !profile.env.is_empty() {

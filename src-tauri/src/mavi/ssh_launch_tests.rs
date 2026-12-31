@@ -295,6 +295,7 @@ fn the_wait_for_a_sign_in_ends_by_itself() {
     let host = Host::new();
     let agent = ssh::RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
     let wait = format!("sleep {}", crate::runner::launch::MAC_SIGNIN_WAIT_SECS);
@@ -337,6 +338,7 @@ fn a_claude_that_cannot_keep_the_sign_in_never_gets_it() {
     let host = Host::new();
     let agent = ssh::RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
     let (major, minor, patch) = crate::runner::launch::MIN_SCRUB_CLAUDE;
@@ -441,6 +443,7 @@ fn a_claude_that_does_not_say_its_version_is_not_waited_for_for_good() {
     host.install("claude", "#!/bin/sh\nexec sleep 60\n");
     let agent = ssh::RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
     let pipe = ssh::make_signin_pipe(&host.env, "devbox").unwrap();
@@ -542,6 +545,40 @@ fn a_new_start_in_a_thread_ends_the_agent_it_left_on_the_host_and_no_other() {
         );
         stop_all(&state, &[&second, &bystander]);
     }
+}
+
+/// An older Waylode filed a resumed Codex agent under its conversation. The thread's
+/// next start ends that one too, and no agent that holds another conversation.
+#[test]
+fn a_new_start_ends_the_agent_an_older_waylode_filed_under_its_conversation() {
+    let host = with_remote_agents();
+    let conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    let elsewhere = "7c1f0b52-9a3e-4d6b-8f20-1b2c3d4e5f60";
+    // A key that is no UUID is filed the way that version did it.
+    let older = MaviState::default();
+    let left = start_in(&older, "codex", "t1795634163229abc", Some(conversation));
+    let bystander = start_in(&older, "codex", "t1795634163229abd", Some(elsewhere));
+    let record = |name: &str| host.read(&format!("home/.waylode-mavi/{name}.agent"));
+    assert!(!record(conversation).is_empty());
+    let other = record(elsewhere);
+    assert!(!other.is_empty());
+
+    let state = MaviState::default();
+    let key = ssh::new_uuid().unwrap();
+    let new = start_in(&state, "codex", &key, Some(conversation));
+    assert!(
+        wait_until(LIMIT, || ended(&older, &left)),
+        "two agents hold one conversation"
+    );
+    assert_eq!(record(conversation), "", "a stale record stays");
+    assert!(!record(&key).is_empty(), "filed under the thread");
+    assert_eq!(record(elsewhere), other);
+    assert!(
+        !ended(&older, &bystander),
+        "another conversation's agent ended"
+    );
+    stop_all(&older, &[&bystander]);
+    stop_all(&state, &[&new]);
 }
 
 /// The record's name comes from the thread. Without a UUID for its key a start
