@@ -91,6 +91,7 @@
     newCommitsArrived,
     patchHeadState,
     preflightBlocks,
+    preflightUnknownMergeabilityReason,
     type CheckRow,
   } from "../../github/prDetailView";
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
@@ -686,6 +687,9 @@
   const mergeDisabled = $derived(
     busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight),
   );
+  const unknownMergeabilityReason = $derived(
+    preflightBlocked && preflight ? preflightUnknownMergeabilityReason(preflight) : null,
+  );
   const branchProtectionChecklist = $derived(
     detail ? buildBranchProtectionChecklist(detail, preflight) : null,
   );
@@ -833,6 +837,8 @@
         actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
         actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
+      } else if (latestPreflight && preflightUnknownMergeabilityReason(latestPreflight)) {
+        actionError = `Preflight blocked merge: ${preflightUnknownMergeabilityReason(latestPreflight)}`;
       } else {
         actionError = `Preflight blocked merge: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
       }
@@ -2596,6 +2602,11 @@
               This repository's gate policy makes these findings advisory, so Waylode does not hold the merge back.
             </div>
           {/if}
+          {#if unknownMergeabilityReason}
+            <div class="text-warn text-meta" data-testid="pr-preflight-unknown-block">
+              {unknownMergeabilityReason}
+            </div>
+          {/if}
           {#each preflight.warnings as warning, wIdx (wIdx)}
             <div class="text-warn text-meta">• {warning}</div>
           {/each}
@@ -2859,7 +2870,7 @@
           title={detail.is_draft
             ? "A draft cannot be merged"
             : mergeBlocked && !overridePreflight
-              ? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight"
+              ? (unknownMergeabilityReason ?? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight")
               : `Merge, pinned to ${shortHash(detail.head_oid)}`}
           onclick={() => void merge("now")}
         >Merge…</button>
