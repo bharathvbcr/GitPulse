@@ -426,6 +426,9 @@ printf '%s %s\n' "${{CLAUDE_CODE_OAUTH_TOKEN:-none}}" "$1" >> "$HOME/claude-saw"
                 wait_until(LIMIT, || writer.try_wait().unwrap().is_some()),
                 "{shell} {answer}: the sign-in is still on its way"
             );
+            // A write that is cut off would be told as a reason of its own.
+            let sent = writer.wait().unwrap();
+            assert!(sent.success(), "{shell} {answer}: {sent}");
             assert!(host.pipes().is_empty(), "{:?}", host.pipes());
         }
     }

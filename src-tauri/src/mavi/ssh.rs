@@ -692,16 +692,18 @@ pub(crate) const CLAUDE_VERSION_WAIT_SECS: u32 = 10;
 /// its version: the one the runner check recorded may be another `claude`, or an
 /// earlier state of this one. Unless it is
 /// [`MIN_SCRUB_CLAUDE`](crate::runner::launch::MIN_SCRUB_CLAUDE) or newer, the
-/// token is not taken and the script ends with [`EXIT_NO_SIGNIN`]. A number the
+/// token is dropped and the script ends with [`EXIT_NO_SIGNIN`]. A number the
 /// shell cannot compare counts as older. The answer goes to a file, not a
 /// substitution, which a program left behind could hold open for good.
 fn signin_script(pipe: &str, program: &str) -> String {
     use crate::runner::launch::{MAC_SIGNIN_WAIT_SECS, MIN_SCRUB_CLAUDE, SUBPROCESS_ENV_SCRUB};
     let (major, minor, patch) = MIN_SCRUB_CLAUDE;
     // `exec` passes over a function of that name, as the start of the agent does.
-    // Opening the pipe on the way out lets go of the Mac's write waiting there.
+    // On the way out one line is read and dropped, or waited for as long as the
+    // version: a write cut off there would be told as a second, wrong reason. The
+    // pipe is deleted while it is open, so no write is left waiting on it.
     let check = format!(
-        r#"mavi_ver="$mavi_pipe.version"; ( umask 077; exec {program} --version </dev/null >"$mavi_ver" 2>/dev/null ) 2>/dev/null & mavi_ask=$! ; ( sleep {CLAUDE_VERSION_WAIT_SECS}; kill -KILL "$mavi_ask" ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; set -- ; wait "$mavi_ask" 2>/dev/null && set -- $(sed -n "s,^\([0-9][0-9]*\)[.]\([0-9][0-9]*\)[.]\([0-9][0-9]*\).*,\1 \2 \3,p" "$mavi_ver" 2>/dev/null); kill "$mavi_dog" 2>/dev/null; rm -f "$mavi_ver"; {{ [ "$#" -ge 3 ] && {{ [ "$1" -gt {major} ] || {{ [ "$1" -eq {major} ] && {{ [ "$2" -gt {minor} ] || {{ [ "$2" -eq {minor} ] && [ "$3" -ge {patch} ]; }}; }}; }}; }}; }} 2>/dev/null || {{ if [ "$#" -ge 3 ]; then mavi_ver="is $1.$2.$3"; else mavi_ver="did not say its version"; fi; echo "The Mac's sign-in needs Claude Code {major}.{minor}.{patch} or newer on this host: that is the first version that can keep it out of the commands the agent runs, and the one that would start $mavi_ver. The agent was not started. Update Claude Code there, or turn the Mac's sign-in off for this host." >&2; [ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" && exec 3>&-; rm -f "$mavi_pipe" "$mavi_pipe.abort"; exit {EXIT_NO_SIGNIN}; }}; "#,
+        r#"mavi_ver="$mavi_pipe.version"; ( umask 077; exec {program} --version </dev/null >"$mavi_ver" 2>/dev/null ) 2>/dev/null & mavi_ask=$! ; ( sleep {CLAUDE_VERSION_WAIT_SECS}; kill -KILL "$mavi_ask" ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; set -- ; wait "$mavi_ask" 2>/dev/null && set -- $(sed -n "s,^\([0-9][0-9]*\)[.]\([0-9][0-9]*\)[.]\([0-9][0-9]*\).*,\1 \2 \3,p" "$mavi_ver" 2>/dev/null); kill "$mavi_dog" 2>/dev/null; rm -f "$mavi_ver"; {{ [ "$#" -ge 3 ] && {{ [ "$1" -gt {major} ] || {{ [ "$1" -eq {major} ] && {{ [ "$2" -gt {minor} ] || {{ [ "$2" -eq {minor} ] && [ "$3" -ge {patch} ]; }}; }}; }}; }}; }} 2>/dev/null || {{ if [ "$#" -ge 3 ]; then mavi_ver="is $1.$2.$3"; else mavi_ver="did not say its version"; fi; echo "The Mac's sign-in needs Claude Code {major}.{minor}.{patch} or newer on this host: that is the first version that can keep it out of the commands the agent runs, and the one that would start $mavi_ver. The agent was not started. Update Claude Code there, or turn the Mac's sign-in off for this host." >&2; [ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" && {{ ( sleep {CLAUDE_VERSION_WAIT_SECS}; echo >&3 ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; IFS= read -r mavi_ver <&3; mavi_ver=; kill "$mavi_dog" 2>/dev/null; }}; rm -f "$mavi_pipe" "$mavi_pipe.abort"; exit {EXIT_NO_SIGNIN}; }}; "#,
         program = quote(program),
     );
     // The watchdog holds none of the connection's streams, or ssh would wait
