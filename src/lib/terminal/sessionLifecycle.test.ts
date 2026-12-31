@@ -201,6 +201,47 @@ describe("restarting a session whose process is still running", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([
+    ["while the session is slow to answer", true],
+    ["before it has been asked for", false],
+  ])("keeps an idle shell being taken over when Try again is pressed %s", async (_name, asked) => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>(), ready = deferred<() => void>();
+      let taking = true;
+      const f = asking(async () => idle, { adopting: () => taking }, { spawn: () => { taking = false; return pending.promise; } });
+      f.prepare.mockReturnValueOnce(ready.promise);
+      const started = f.owner.start(); await flush();
+      const early = asked ? null : f.owner.restart();
+      ready.resolve(() => {}); await flush();
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("error", TERMINAL_ATTACH_SLOW);
+      const restarted = early ?? f.owner.restart();
+      pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
+      expect(await restarted).toBe("started");
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.hooks.reset).not.toHaveBeenCalled();
+      expect(f.transport.spawn).toHaveBeenCalledTimes(1);
+      expect(f.owner.isCurrent("late")).toBe(true);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("starts a new one when the takeover Try again waited for fails", async () => {
+    let taking = true;
+    const refused = deferred<void>();
+    const f = asking(async () => idle, { adopting: () => taking });
+    f.transport.spawn.mockImplementationOnce(async () => { taking = false; await refused.promise; throw new Error("gone"); });
+    const started = f.owner.start(); await flush();
+    const restarted = f.owner.restart();
+    refused.resolve(); await started;
+    expect(await restarted).toBe("started");
+    expect(f.transport.spawn).toHaveBeenCalledTimes(2);
+    expect(f.owner.isCurrent("native-a")).toBe(true);
+    f.owner.dispose(); await flush();
+  });
+
   it("asks once however often Restart is pressed", async () => {
     const f = asking(async () => ({ ...idle, busy: true }));
     await f.owner.start();

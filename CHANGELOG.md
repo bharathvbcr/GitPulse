@@ -85,6 +85,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Generate with AI waits for slow models.** Drafting a pull request gave up after a
   minute, while the model was still allowed three. The draft, or the one made from your
   commits, now arrives.
+- **Try again no longer ends a session that is slow to appear.** Pressing it while a
+  terminal taken over from Sessions had not answered yet ended an idle shell as soon as it
+  did, with its scrollback, and opened a new one. The terminal is now kept and shown. A new
+  one starts only if taking it over fails.
 - **One Escape closes one thing over a pull request.** With a menu or a repository tab's
   hover card open, Escape closed it and the pull request behind it. It now closes only the
   menu or card.
