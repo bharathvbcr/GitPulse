@@ -23,7 +23,7 @@ mod receipts;
 pub mod server;
 #[cfg(unix)]
 pub mod takeover;
-mod transcripts;
+pub mod transcripts;
 
 use std::path::PathBuf;
 

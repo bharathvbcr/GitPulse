@@ -6,7 +6,7 @@
  * The Rust terminal engine against xterm.js as the app sets it up (WebGL, glides, part rows), on
  * this machine, in one command:
  *
- *   node scripts/terminal-engines-bench.mjs [webkit|chrome|both] [rounds]
+ *   node scripts/terminal-engines-bench.mjs [webkit|chrome|both] [rounds] [--json <path>]
  *
  * Both engines run in every round, in an order that turns, and are compared within the round. Per
  * scenario it prints each engine's median over the rounds, the median of the differences with their
@@ -25,6 +25,7 @@
  * A busy machine measures itself. Nothing is printed and the exit code is 2 when the load is high
  * before or after, or when an empty page in the same run could not keep the display's rhythm.
  */
+import { mkdirSync, writeFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,25 +33,44 @@ import { runHarnessPage } from "./harness-page-runner.mjs";
 import { quantile, trialMetrics } from "./terminal-scroll-bench.mjs";
 
 /** Runnable processes per core above which the browser has to wait its turn. */
-const MAX_LOAD_PER_CORE = 0.6;
+export const MAX_LOAD_PER_CORE = 0.6;
 /** Share of the control's frames that may be late. */
-const MAX_LATE_FRAMES = 0.02;
+export const MAX_LATE_FRAMES = 0.02;
 const LINES = 40;
 
 /** @typedef {{ name: string, unit: string, xterm: number, rust: number, change: number, low: number, high: number, better: number, rounds: number }} Row */
+/** @typedef {{ frames: number, usual_ms: number, late_frames: number, late_ratio: number }} NoiseFloor */
 
 /** Why the machine is too busy, or null. @param {number} load @param {number} cores */
 export function busyLoad(load, cores) {
   return load / cores > MAX_LOAD_PER_CORE ? `the load is ${load.toFixed(1)} on ${cores} cores; it has to be under ${(cores * MAX_LOAD_PER_CORE).toFixed(1)}` : null;
 }
 
-/** Whether an empty page kept the display's rhythm. @param {any[]} rows */
-export function busyFrames(rows) {
+/**
+ * Extracts control-frame noise floor metrics from the empty-page control rows.
+ * @param {any[]} rows
+ * @returns {NoiseFloor | null}
+ */
+export function controlFrameNoiseFloor(rows) {
   const frames = rows.filter((row) => row.kind === "control").flatMap((row) => row.frameMs);
-  if (frames.length === 0) return "no control frame was measured";
+  if (frames.length === 0) return null;
   const usual = quantile(frames, 0.5);
   const late = frames.filter((ms) => ms > usual * 1.5).length;
-  return late / frames.length > MAX_LATE_FRAMES ? `${late} of ${frames.length} frames of an empty page came late (its usual frame is ${usual.toFixed(1)} ms)` : null;
+  return {
+    frames: frames.length,
+    usual_ms: Number(usual.toFixed(3)),
+    late_frames: late,
+    late_ratio: Number((late / frames.length).toFixed(6)),
+  };
+}
+
+/** Whether an empty page kept the display's rhythm. @param {any[]} rows */
+export function busyFrames(rows) {
+  const nf = controlFrameNoiseFloor(rows);
+  if (!nf) return "no control frame was measured";
+  return nf.late_ratio > MAX_LATE_FRAMES
+    ? `${nf.late_frames} of ${nf.frames} frames of an empty page came late (its usual frame is ${nf.usual_ms.toFixed(1)} ms)`
+    : null;
 }
 
 /** The longest time the picture did not change between the first and the last time it did. @param {{ frameMs: number[], shownPx: number[] }} trial */
@@ -117,26 +137,118 @@ async function measure(engine, rounds) {
   return rows;
 }
 
-async function main() {
-  const [which = "both", count = "9"] = process.argv.slice(2);
-  const rounds = Number(count);
-  if (!["webkit", "chrome", "both"].includes(which) || !Number.isInteger(rounds) || rounds < 1) {
-    throw new Error("usage: terminal-engines-bench.mjs [webkit|chrome|both] [rounds]");
+/**
+ * Parses CLI arguments: `[webkit|chrome|both] [rounds] [--json <path>]`.
+ * @param {string[]} argv
+ */
+export function parseArgs(argv) {
+  /** @type {string[]} */
+  const positional = [];
+  /** @type {string | null} */
+  let jsonPath = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--json") {
+      const next = argv[(i += 1)];
+      if (!next) throw new Error("--json requires a file path");
+      jsonPath = next;
+    } else if (arg.startsWith("--json=")) {
+      const value = arg.slice("--json=".length);
+      if (!value) throw new Error("--json requires a file path");
+      jsonPath = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown argument: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
   }
+  const [which = "both", count = "9"] = positional;
+  const rounds = Number(count);
+  if (positional.length > 2 || !["webkit", "chrome", "both"].includes(which) || !Number.isInteger(rounds) || rounds < 1) {
+    throw new Error("usage: terminal-engines-bench.mjs [webkit|chrome|both] [rounds] [--json <path>]");
+  }
+  return { which: /** @type {"webkit" | "chrome" | "both"} */ (which), rounds, jsonPath };
+}
+
+/**
+ * Builds the structured JSON report emitted by `--json <path>`.
+ * @param {{
+ *   rounds: number,
+ *   load1Before: number,
+ *   load1After: number,
+ *   cpuModel: string,
+ *   cpuCount: number,
+ *   runnerClass?: string,
+ *   osName?: string,
+ *   archName?: string,
+ *   tables: Array<{ engine: string, table: Row[], noiseFloor: NoiseFloor }>,
+ * }} input
+ */
+export function buildJsonReport(input) {
+  const osName = input.osName ?? (process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux");
+  const archName = input.archName ?? (process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch);
+  const runnerClass = input.runnerClass ?? process.env.GITPULSE_BENCH_RUNNER_CLASS ?? `local-${osName}-${archName}`;
+  /** @type {Record<string, { noise_floor: NoiseFloor, rows: Row[] }>} */
+  const engines = {};
+  for (const { engine, table, noiseFloor } of input.tables) {
+    engines[engine] = {
+      noise_floor: noiseFloor,
+      rows: table,
+    };
+  }
+  return {
+    schema: 1,
+    bench: "terminal_engines_parity",
+    runner_class: runnerClass,
+    os: osName,
+    arch: archName,
+    cpu_model: input.cpuModel,
+    cpu_count: input.cpuCount,
+    load1_before: Number(input.load1Before.toFixed(3)),
+    load1_after: Number(input.load1After.toFixed(3)),
+    rounds: input.rounds,
+    lines_per_16ms: LINES,
+    limits: {
+      max_load_per_core: MAX_LOAD_PER_CORE,
+      max_late_frames: MAX_LATE_FRAMES,
+    },
+    engines,
+  };
+}
+
+async function main() {
+  const { which, rounds, jsonPath } = parseArgs(process.argv.slice(2));
   const cores = cpus().length;
+  const load1Before = loadavg()[0];
   const refuse = (/** @type {string} */ why) => { console.error(`Not measured: ${why}.`); process.exitCode = 2; };
-  const before = busyLoad(loadavg()[0], cores);
+  const before = busyLoad(load1Before, cores);
   if (before) { refuse(before); return; }
+  /** @type {Array<{ engine: string, table: Row[], noiseFloor: NoiseFloor }>} */
   const tables = [];
   for (const engine of which === "both" ? ["webkit", "chrome"] : [which]) {
     const rows = await measure(engine, rounds);
+    const noiseFloor = controlFrameNoiseFloor(rows);
     const busy = busyFrames(rows) ?? busyLoad(loadavg()[0], cores);
-    if (busy) { refuse(`${engine}: ${busy}`); return; }
-    tables.push({ engine, table: compare(rows) });
+    if (busy || !noiseFloor) { refuse(`${engine}: ${busy ?? "no control frame was measured"}`); return; }
+    tables.push({ engine, table: compare(rows), noiseFloor });
   }
-  console.log(`${cpus()[0]?.model}, ${cores} cores, load ${loadavg()[0].toFixed(1)}; ${rounds} rounds; ${LINES} lines every 16 ms while output streams; less is better`);
-  for (const { engine, table } of tables) {
-    console.log(`\n${engine.padEnd(38)} ${"xterm".padStart(8)} ${"rust".padStart(8)} ${"change".padStart(8)}  ${"range".padEnd(18)} rust better`);
+  const load1After = loadavg()[0];
+  if (jsonPath) {
+    const report = buildJsonReport({
+      rounds,
+      load1Before,
+      load1After,
+      cpuModel: cpus()[0]?.model ?? "unknown",
+      cpuCount: cores,
+      tables,
+    });
+    const outPath = path.resolve(jsonPath);
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
+  }
+  console.log(`${cpus()[0]?.model}, ${cores} cores, load ${load1After.toFixed(1)}; ${rounds} rounds; ${LINES} lines every 16 ms while output streams; less is better`);
+  for (const { engine, table, noiseFloor } of tables) {
+    console.log(`\n${engine.padEnd(38)} ${"xterm".padStart(8)} ${"rust".padStart(8)} ${"change".padStart(8)}  ${"range".padEnd(18)} rust better  (control: ${noiseFloor.usual_ms.toFixed(1)} ms, ${noiseFloor.late_frames}/${noiseFloor.frames} late)`);
     for (const row of table) {
       const n = (/** @type {number} */ value) => value.toFixed(1).padStart(8);
       console.log(`${`${row.name} (${row.unit})`.padEnd(38)} ${n(row.xterm)} ${n(row.rust)} ${n(row.change)}  ${`${row.low.toFixed(1)} to ${row.high.toFixed(1)}`.padEnd(18)} ${row.better}/${row.rounds}`);

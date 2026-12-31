@@ -133,6 +133,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -233,6 +235,14 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
 
+      - name: Run waylode-term headless benchmarks (smoke)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          node scripts/bench-waylode-term.mjs --smoke --out-dir "$GITPULSE_BENCH_JSON_DIR"
+
       - name: Upload bench reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,7 +269,7 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --disk-ratio 1.25 --strict-new
 
   # Tier 2: Dedicated Apple Silicon self-hosted runner.
   # Completely independent of Tier 1 (`benches`) so a self-hosted runner outage
@@ -290,6 +300,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -406,6 +418,47 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
 
+      - name: Run waylode-term headless benchmarks (full mode)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          node scripts/bench-waylode-term.mjs --out-dir "$GITPULSE_BENCH_JSON_DIR"
+
+      - name: Run browser terminal parity benchmark (Chrome + WebKit)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
+          report="$WAYLODE_DEDICATED_REPORTS_DIR/terminal_engines_parity.json"
+          max_attempts=3
+          attempt=1
+          status=0
+          while [[ "$attempt" -le "$max_attempts" ]]; do
+            echo "::group::terminal-engines-bench (attempt $attempt/$max_attempts)"
+            node scripts/terminal-engines-bench.mjs both 5 --json "$report"
+            status=$?
+            echo "::endgroup::"
+            if [[ "$status" -eq 0 ]]; then
+              break
+            fi
+            if [[ "$status" -eq 2 ]]; then
+              if [[ "$attempt" -lt "$max_attempts" ]]; then
+                echo "::warning::terminal-engines-bench exited 2 (busy host or late control frames) on attempt $attempt/$max_attempts; retrying after cooldown"
+                sleep 15
+              else
+                echo "::error::terminal-engines-bench exited 2 on all $max_attempts attempts (host load or control-frame noise floor exceeded); failing gate"
+              fi
+            else
+              echo "::error::terminal-engines-bench failed with exit code $status"
+              break
+            fi
+            attempt=$((attempt + 1))
+          done
+          exit "$status"
+
       - name: Run reproducible OSS competitor parity and desktop startup harnesses
         shell: bash
         run: |
@@ -446,3 +499,21 @@ jobs:
             exit 1
           fi
           node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new
+
+      - name: Compare browser terminal parity against baseline
+        shell: bash
+        env:
+          BOOTSTRAP_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true }}
+        run: |
+          set -euo pipefail
+          baseline="src-tauri/benches/baselines/browser-parity/dedicated-macos-aarch64.json"
+          report="$WAYLODE_DEDICATED_REPORTS_DIR/terminal_engines_parity.json"
+          if [[ ! -f "$baseline" ]]; then
+            if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
+              echo "::notice title=Browser parity baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree."
+              exit 0
+            fi
+            echo "::error title=Missing browser parity baseline::Configured baseline ${baseline} is missing."
+            exit 1
+          fi
+          node scripts/terminal-engines-compare.mjs --report "$report" --baseline "$baseline"

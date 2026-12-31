@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { busyFrames, busyLoad, compare, longestStill } from "./terminal-engines-bench.mjs";
+import {
+  buildJsonReport,
+  busyFrames,
+  busyLoad,
+  compare,
+  controlFrameNoiseFloor,
+  longestStill,
+  parseArgs,
+} from "./terminal-engines-bench.mjs";
 
 const control = (frameMs: number[]) => ({ kind: "control", round: 0, frameMs });
 const typing = (renderer: string, round: number, delayMs: number[], stream = false) => ({ kind: "typing", renderer, round, delayMs, stream });
@@ -34,5 +42,45 @@ describe("the terminal engines' comparison", () => {
     expect(median).toMatchObject({ name: "echo median, quiet", unit: "ms", rounds: 3, better: 2, change: -2, low: -3, high: 1 });
     // A round only one engine finished says nothing about the other.
     expect(compare([typing("rust", 0, [1])])[0].rounds).toBe(0);
+  });
+
+  it("parses --json CLI arguments and computes control-frame noise floor metrics", () => {
+    expect(parseArgs(["both", "5", "--json", "/tmp/parity.json"])).toEqual({
+      which: "both",
+      rounds: 5,
+      jsonPath: "/tmp/parity.json",
+    });
+    expect(parseArgs(["webkit", "3"])).toEqual({ which: "webkit", rounds: 3, jsonPath: null });
+    expect(() => parseArgs(["invalid", "3"])).toThrow(/usage:/);
+
+    const even = Array.from({ length: 100 }, () => 16.7);
+    expect(controlFrameNoiseFloor([control([...even.slice(1), 33.4])])).toEqual({
+      frames: 100,
+      usual_ms: 16.7,
+      late_frames: 1,
+      late_ratio: 0.01,
+    });
+    expect(controlFrameNoiseFloor([typing("rust", 0, [1])])).toBeNull();
+
+    const report = buildJsonReport({
+      rounds: 3,
+      load1Before: 0.5,
+      load1After: 0.6,
+      cpuModel: "Test CPU",
+      cpuCount: 8,
+      runnerClass: "dedicated-macos-aarch64",
+      osName: "macos",
+      archName: "aarch64",
+      tables: [
+        {
+          engine: "chrome",
+          table: compare([typing("webgl", 0, [10]), typing("rust", 0, [8])]),
+          noiseFloor: { frames: 100, usual_ms: 16.7, late_frames: 0, late_ratio: 0 },
+        },
+      ],
+    });
+    expect(report.schema).toBe(1);
+    expect(report.engines.chrome.noise_floor.usual_ms).toBe(16.7);
+    expect(report.engines.chrome.rows[0].name).toBe("echo median, quiet");
   });
 });

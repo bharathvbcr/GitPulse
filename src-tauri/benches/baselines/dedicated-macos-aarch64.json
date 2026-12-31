@@ -2692,6 +2692,126 @@
         }
       }
     },
+    "transcript_write_cost": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 0.5,
+      "rows": {
+        "capacity: log lines": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 65000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 45,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "capacity: no newlines": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 55000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 40,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "capacity: coloured no newlines": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 95000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 75,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "capacity: credential names": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 90000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 70,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "flood: log lines 50 MB/s": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 84000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 55,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "flood: no newlines 100 MB/s": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 45000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 45,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "flood: coloured no newlines 25 MB/s": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 168000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 80,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        },
+        "flood: credential names 25 MB/s": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 168000000,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          },
+          "metrics": {
+            "cpu_ms": 75,
+            "rss_kib": 65536,
+            "noise_floor_ns": 250000
+          }
+        }
+      }
+    },
     "watcher": {
       "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
       "smoke": false,
@@ -2709,6 +2829,326 @@
             "kinds": 3,
             "paths_recorded": 64,
             "truncated": 1
+          }
+        }
+      }
+    },
+    "waylode_term_frame_native": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 0.35,
+      "rows": {
+        "Log / Idle": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 1030,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 7
+          }
+        },
+        "Log / OneDirtyRow": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 9381,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 131
+          }
+        },
+        "Log / FullRepaint": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 289463,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          },
+          "metrics": {
+            "noise_floor_ns": 2814
+          }
+        },
+        "Log / ScrollPixel": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 1195,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          },
+          "metrics": {
+            "noise_floor_ns": 13
+          }
+        },
+        "Log / ScrollRow": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 5775,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 107
+          }
+        },
+        "Dense / Idle": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 1028,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 7
+          }
+        },
+        "Dense / OneDirtyRow": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 13737,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 109
+          }
+        },
+        "Dense / FullRepaint": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 518930,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          },
+          "metrics": {
+            "noise_floor_ns": 6348
+          }
+        },
+        "Dense / ScrollPixel": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 1310,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          },
+          "metrics": {
+            "noise_floor_ns": 13
+          }
+        },
+        "Dense / ScrollRow": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 9804,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 128
+          }
+        }
+      }
+    },
+    "waylode_term_frame_wasm": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 0.41,
+      "rows": {
+        "Log / Idle": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 1559,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 21
+          }
+        },
+        "Log / OneDirtyRow": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 13115,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 355
+          }
+        },
+        "Log / FullRepaint": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 401283,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          },
+          "metrics": {
+            "noise_floor_ns": 3929
+          }
+        },
+        "Log / ScrollPixel": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 1413,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          },
+          "metrics": {
+            "noise_floor_ns": 14
+          }
+        },
+        "Log / ScrollRow": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 7861,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 201
+          }
+        },
+        "Dense / Idle": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 1555,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 24
+          }
+        },
+        "Dense / OneDirtyRow": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 16308,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 154
+          }
+        },
+        "Dense / FullRepaint": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 587373,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          },
+          "metrics": {
+            "noise_floor_ns": 12580
+          }
+        },
+        "Dense / ScrollPixel": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 1498,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          },
+          "metrics": {
+            "noise_floor_ns": 19
+          }
+        },
+        "Dense / ScrollRow": {
+          "n": 11,
+          "time_gated": true,
+          "min_ns": 11043,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          },
+          "metrics": {
+            "noise_floor_ns": 85
+          }
+        }
+      }
+    },
+    "waylode_term_vt": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 0.35,
+      "rows": {
+        "feed: log_lines": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4637379,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 59
+          },
+          "metrics": {
+            "noise_floor_ns": 3720
+          }
+        },
+        "feed: ansi_colour": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 8316168,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 283
+          },
+          "metrics": {
+            "noise_floor_ns": 7352
+          }
+        },
+        "feed: dense_screen": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 3870010,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 94
+          },
+          "metrics": {
+            "noise_floor_ns": 32195
+          }
+        }
+      }
+    },
+    "waylode_term_wasm_size": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 0.35,
+      "rows": {
+        "waylode_term.wasm": {
+          "n": 1,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "stale": 0
+          },
+          "metrics": {
+            "disk_bytes": 318384,
+            "noise_floor_ns": 0
           }
         }
       }

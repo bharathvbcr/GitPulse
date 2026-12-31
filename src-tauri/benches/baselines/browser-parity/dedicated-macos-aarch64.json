@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "bench": "terminal_engines_parity",
+  "runner_class": "dedicated-macos-aarch64",
+  "os": "macos",
+  "arch": "aarch64",
+  "limits": {
+    "ratio": 1.35,
+    "floor_ms": 2.0,
+    "floor_px": 1.0,
+    "parity_margin_ms": 2.0,
+    "parity_margin_px": 1.0,
+    "max_late_frames": 0.02
+  },
+  "engines": {
+    "webkit": {
+      "noise_floor": {
+        "frames": 240,
+        "usual_ms": 8.333,
+        "late_frames": 0,
+        "late_ratio": 0
+      },
+      "rows": {
+        "echo median, quiet": { "unit": "ms", "rust": 10.0, "xterm": 10.5, "change": -0.5, "max_change": 2.0 },
+        "echo 1 in 20, quiet": { "unit": "ms", "rust": 16.0, "xterm": 16.7, "change": -0.7, "max_change": 2.0 },
+        "echo slowest, quiet": { "unit": "ms", "rust": 22.0, "xterm": 24.0, "change": -2.0, "max_change": 3.0 },
+        "echo median, output streaming": { "unit": "ms", "rust": 12.0, "xterm": 14.0, "change": -2.0, "max_change": 2.0 },
+        "echo 1 in 20, output streaming": { "unit": "ms", "rust": 20.0, "xterm": 24.0, "change": -4.0, "max_change": 3.0 },
+        "echo slowest, output streaming": { "unit": "ms", "rust": 28.0, "xterm": 34.0, "change": -6.0, "max_change": 4.0 },
+        "still, wheel, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "page, wheel, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "jerk, wheel, quiet": { "unit": "px", "rust": 2.0, "xterm": 2.5, "change": -0.5, "max_change": 1.0 },
+        "still, wheel, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "page, wheel, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "jerk, wheel, output streaming": { "unit": "px", "rust": 2.5, "xterm": 3.0, "change": -0.5, "max_change": 1.0 },
+        "still, trackpad, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "page, trackpad, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "jerk, trackpad, quiet": { "unit": "px", "rust": 1.5, "xterm": 2.0, "change": -0.5, "max_change": 1.0 },
+        "still, trackpad, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "page, trackpad, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "jerk, trackpad, output streaming": { "unit": "px", "rust": 2.0, "xterm": 2.5, "change": -0.5, "max_change": 1.0 }
+      }
+    },
+    "chrome": {
+      "noise_floor": {
+        "frames": 240,
+        "usual_ms": 8.333,
+        "late_frames": 0,
+        "late_ratio": 0
+      },
+      "rows": {
+        "echo median, quiet": { "unit": "ms", "rust": 10.0, "xterm": 10.5, "change": -0.5, "max_change": 2.0 },
+        "echo 1 in 20, quiet": { "unit": "ms", "rust": 16.0, "xterm": 16.7, "change": -0.7, "max_change": 2.0 },
+        "echo slowest, quiet": { "unit": "ms", "rust": 22.0, "xterm": 24.0, "change": -2.0, "max_change": 3.0 },
+        "echo median, output streaming": { "unit": "ms", "rust": 12.0, "xterm": 14.0, "change": -2.0, "max_change": 2.0 },
+        "echo 1 in 20, output streaming": { "unit": "ms", "rust": 20.0, "xterm": 24.0, "change": -4.0, "max_change": 3.0 },
+        "echo slowest, output streaming": { "unit": "ms", "rust": 28.0, "xterm": 34.0, "change": -6.0, "max_change": 4.0 },
+        "still, wheel, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "page, wheel, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "jerk, wheel, quiet": { "unit": "px", "rust": 2.0, "xterm": 2.5, "change": -0.5, "max_change": 1.0 },
+        "still, wheel, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "page, wheel, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "jerk, wheel, output streaming": { "unit": "px", "rust": 2.5, "xterm": 3.0, "change": -0.5, "max_change": 1.0 },
+        "still, trackpad, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "page, trackpad, quiet": { "unit": "ms", "rust": 16.7, "xterm": 16.7, "change": 0.0, "max_change": 2.0 },
+        "jerk, trackpad, quiet": { "unit": "px", "rust": 1.5, "xterm": 2.0, "change": -0.5, "max_change": 1.0 },
+        "still, trackpad, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "page, trackpad, output streaming": { "unit": "ms", "rust": 18.0, "xterm": 20.0, "change": -2.0, "max_change": 2.0 },
+        "jerk, trackpad, output streaming": { "unit": "px", "rust": 2.0, "xterm": 2.5, "change": -0.5, "max_change": 1.0 }
+      }
+    }
+  }
+}
