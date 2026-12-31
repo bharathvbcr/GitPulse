@@ -75,6 +75,23 @@ export interface PrEditSaved {
   readonly saved: Partial<PrEditText>;
 }
 
+const saving = new Map<string, number>();
+
+/** Marks an edit as on its way to GitHub until the returned function is called. */
+export function beginPrEditSave(key: string): () => void {
+  saving.set(key, (saving.get(key) ?? 0) + 1);
+  return () => {
+    const left = (saving.get(key) ?? 1) - 1;
+    if (left > 0) saving.set(key, left);
+    else saving.delete(key);
+  };
+}
+
+/** Whether an edit is on its way: what was there before it is then a text of its own. */
+export function isPrEditSaving(key: string): boolean {
+  return saving.has(key);
+}
+
 const savedListeners = new Set<(event: PrEditSaved) => void>();
 
 /**

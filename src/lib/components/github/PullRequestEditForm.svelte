@@ -3,9 +3,9 @@
 
 <script lang="ts">
   /** Title, base branch and description of an open pull request. Only what the person changed is sent. */
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { pullRequestEdit } from "../../github/prActions";
-  import { afterPrEditSaved, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, type PrEditField } from "../../github/prEditDraft";
+  import { afterPrEditSaved, isPrEditSaving, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, type PrEditField } from "../../github/prEditDraft";
   import type { PrAction, PullRequestDetail } from "../../github/types";
   import { composerDraftStore, confirmDiscardDraft, type PullRequestEditDraft } from "../../stores/composerDraftStore";
 
@@ -30,7 +30,10 @@
   const kept = composerDraftStore.get<PullRequestEditDraft>(key);
   const opened = untrack(() => {
     const live = prEditText(detail);
-    return kept ? resumePrEdit({ start: kept.before, form: kept }, live) : { start: live, form: live };
+    if (!kept) return { start: live, form: live };
+    const edit = { start: kept.before, form: { title: kept.title, base: kept.base, body: kept.body } };
+    // Text as it was before a save that is still on its way was typed again, to undo it.
+    return isPrEditSaving(key) ? edit : resumePrEdit(edit, live);
   });
   // What the edit started from. The row can reload under an open form, and
   // text is only replaced while GitHub still has this.
@@ -39,8 +42,8 @@
   let base = $state(opened.form.base);
   let body = $state(opened.form.body);
 
-  // What the fields last showed that nobody typed here.
-  let shown = opened.form;
+  // What the fields last showed that nobody typed. Text that was kept was typed.
+  let shown = kept ? undefined : opened.form;
 
   const live = $derived.by(() => {
     const read = prEditText(detail);
@@ -68,7 +71,7 @@
 
   // The row can close at any time: another one opens, a filter, a refresh, Escape.
   $effect(() => {
-    if (status.changed.length > 0) {
+    if (status.changed.length > 0 || isPrEditSaving(key)) {
       composerDraftStore.set(key, { kind: "pr-edit", title, base, body, before: start });
     } else {
       composerDraftStore.delete(key);
@@ -76,7 +79,7 @@
   });
 
   // An edit sent from this row before it closed and was opened again.
-  $effect(() =>
+  onDestroy(
     onPrEditSaved((event) => {
       if (event.key !== key) return;
       const next = afterPrEditSaved({ start, form: { title, base, body } }, event.saved, shown);

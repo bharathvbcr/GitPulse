@@ -8389,8 +8389,14 @@ fn pushed_elsewhere(
     let key = format!("remote.{remote}.push");
     let run = git_captured(repo, &["config", "--get-all", &key])?;
     let refspecs = config_get_outcome(&key, run)?.unwrap_or_default();
+    // None applies to a branch that is excluded, whatever it says of it.
+    let excluded = refspecs.lines().any(|spec| {
+        let from = spec.strip_prefix('^');
+        from.is_some_and(|from| wildcard(from, &name).is_some())
+    });
+    let mut mapped = refspecs.lines().filter_map(|spec| mapped_by(spec, &name));
     // Git takes the first one that applies, and only then looks at `push.default`.
-    if let Some((forced, to)) = refspecs.lines().find_map(|spec| mapped_by(spec, &name)) {
+    if let Some((forced, to)) = mapped.next().filter(|_| !excluded) {
         if to == branch {
             // Git looks a short name up among the refs the remote has.
             return Ok(Some(format!(
@@ -8405,14 +8411,7 @@ fn pushed_elsewhere(
                 "forces it, over commits you may not have seen ({key})"
             )));
         }
-        // For a branch that is excluded as well, git goes on to `push.default`.
-        let excluded = |spec: &str| {
-            let from = spec.strip_prefix('^');
-            from.is_some_and(|from| wildcard(from, &name).is_some())
-        };
-        if !refspecs.lines().any(excluded) {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let upstream = config_get_exact(repo, "push.default")?
         .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
@@ -15573,6 +15572,23 @@ mod tests {
         }
         GitWriter::push(&path, Some("origin"), Some("feat"), false).expect("a push");
         assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // One that renames or forces does not apply to a branch that is excluded.
+        for of_it in [
+            "refs/heads/feat:refs/heads/main",
+            "+refs/heads/*:refs/heads/*",
+        ] {
+            let (repo, origin) = start();
+            let path = repo_path(&repo);
+            for value in [of_it, "^refs/heads/feat"] {
+                git_in(
+                    repo.path(),
+                    &["config", "--add", "remote.origin.push", value],
+                );
+            }
+            GitWriter::push(&path, Some("origin"), Some("feat"), false).expect("a push");
+            assert_eq!(branches_of(&origin), "feat\nmain");
+        }
 
         // A short name on the right side can be another ref of the remote's, and a branch
         // that is excluded goes where `push.default` says.

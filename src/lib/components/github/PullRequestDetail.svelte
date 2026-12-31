@@ -83,7 +83,7 @@
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
-  import { afterPrEditSaved, announcePrEditSaved, onPrEditSaved, samePrEditText } from "../../github/prEditDraft";
+  import { afterPrEditSaved, announcePrEditSaved, beginPrEditSave, onPrEditSaved, samePrEditText } from "../../github/prEditDraft";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
@@ -590,7 +590,7 @@
 
   // An edit sent from this pull request's row before it closed may be saved only now.
   // What was read here can still be the text from before it.
-  $effect(() =>
+  onDestroy(
     onPrEditSaved(({ key, saved }) => {
       // Before the first read nothing says whether it is this pull request.
       if (detail && key !== editDraftKey) return;
@@ -745,6 +745,7 @@
     const commentKeyAtSubmit = commentDraftKey;
     const editKeyAtSubmit = editDraftKey;
     const editAtSubmit = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+    const editSaveEnded = action.kind === "edit" ? beginPrEditSave(editKeyAtSubmit) : null;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail });
       if (!result) return;
@@ -799,6 +800,12 @@
         failed(from, baseError);
       }
     } finally {
+      if (editSaveEnded) {
+        editSaveEnded();
+        // Without the save there is nothing to undo.
+        const kept = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+        if (kept && samePrEditText(kept, kept.before)) composerDraftStore.delete(editKeyAtSubmit);
+      }
       end();
     }
   }

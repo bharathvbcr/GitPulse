@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { afterPrEditSaved, announcePrEditSaved, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, samePrEditText } from "./prEditDraft";
+import { afterPrEditSaved, announcePrEditSaved, beginPrEditSave, isPrEditSaving, onPrEditSaved, prEditStatus, prEditText, replaceLive, resumePrEdit, samePrEditText } from "./prEditDraft";
 
 describe("an unsaved pull request edit against what GitHub has now", () => {
   const start = { title: "Add search", base: "main", body: "One\r\nTwo" };
@@ -63,6 +63,14 @@ describe("an unsaved pull request edit against what GitHub has now", () => {
   it("a saved field leaves the clash of another one", () => {
     const next = afterPrEditSaved({ start, form: { ...typed, title: "Typed since" } }, { title: "Saved first" });
     expect(prEditStatus(next, { title: "Saved first", base: "main", body: "Rewritten" }).clashes).toEqual(["body"]);
+  });
+
+  it("knows an edit is on its way until each save of it ended", () => {
+    const ends = [beginPrEditSave("one"), beginPrEditSave("one")];
+    ends[0]();
+    expect([isPrEditSaving("one"), isPrEditSaving("two")]).toEqual([true, false]);
+    ends[1]();
+    expect(isPrEditSaving("one")).toBe(false);
   });
 
   it("tells each listener of a saved edit until it stops", () => {

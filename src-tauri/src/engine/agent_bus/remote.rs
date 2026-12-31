@@ -1088,7 +1088,8 @@ fn spellings(path: &str) -> Vec<String> {
 /// there.
 ///
 /// In JSON text a line break is `\n`, which reads as a part of the word. So a path is relative only
-/// if it is also relative where each such escape ends one.
+/// if it is also relative from the last such escape on. Nothing here says whether the text is JSON:
+/// it can also be a line of a log that quotes some.
 fn ends_a_relative_path(before: &str) -> bool {
     let word = before
         .rsplit(|c: char| !is_in_path_name(c))
@@ -1100,14 +1101,14 @@ fn ends_a_relative_path(before: &str) -> bool {
     // Two backslashes are one that is escaped, and a letter after them is only a letter. One pass, as
     // a message can have a long run of them.
     let mut rest = word;
-    let after_escapes = std::iter::from_fn(|| loop {
+    let mut after_escapes = std::iter::from_fn(|| loop {
         let after = &rest[rest.find('\\')? + 1..];
         rest = after.strip_prefix('\\').unwrap_or(after);
         if let Some(after) = after_json_escape(after) {
             return Some(after);
         }
     });
-    std::iter::once(word).chain(after_escapes).all(is_relative)
+    is_relative(word) && after_escapes.by_ref().last().is_none_or(is_relative)
 }
 
 /// Whether `c` goes on with a path here, and does not end it.

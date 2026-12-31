@@ -1212,6 +1212,31 @@
             await until(() => !form());
 
             button(pane(11), "Edit").click(); await tick();
+            await set(field("Title"), "To be undone");
+            holdAction = new Promise(resolve => { release = resolve; });
+            const sentBeforeUndo = sent.length;
+            button(form(), "Save changes…").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => sent.length > sentBeforeUndo);
+            await unmount(row);
+            row = await editRow(11);
+            await set(field("Title"), "Saved first");
+            await unmount(row);
+            const beforeUndoSaved = changedMessages.length;
+            holdAction = null;
+            changedOnGitHub[11] = { title: "To be undone", body: "Typed for minutes" };
+            release();
+            await until(() => changedMessages.length > beforeUndoSaved);
+            row = await editRow(11);
+            check("the old text typed again while its replacement was saved is kept", () =>
+              field("Title")?.value === "Saved first" && !clash() && !button(form(), "Save changes…").disabled);
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => !form());
+
+            button(pane(11), "Edit").click(); await tick();
             await set(field("Title"), "Not this");
             button(form(), "Cancel").click();
             await until(() => !!prompt());

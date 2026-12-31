@@ -1292,6 +1292,10 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
             r"at\nfixtures/Users/alice/app",
         ),
         (r"look\n/Users/alice/x", r"look\n~/x"),
+        (
+            r"Look at\n/other\nfixtures/Users/alice/app\n/Users/alice/x",
+            r"Look at\n/other\nfixtures/Users/alice/app\n~/x",
+        ),
         (r"look\\n/Users/alice/x", r"look\\n/Users/alice/x"),
     ] {
         for any_case in [false, true] {

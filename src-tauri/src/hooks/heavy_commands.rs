@@ -487,7 +487,9 @@ fn may_never_end(program: &str, verb: &str, rest: &[String]) -> bool {
         ("cargo", "llvm-cov") => matches!(llvm_cov_reading(rest), LlvmCov::Runs),
         ("cargo", "fuzz") => sub == Some("run") && !rest.iter().any(|word| limits_libfuzzer(word)),
         ("go", "test") => {
-            go_test_flag(rest, "fuzz").is_some_and(|name| !name.is_empty())
+            // With `-c` the tests are built and not run.
+            go_test_flag(rest, "c").is_none_or(|on| matches!(on, "0" | "f" | "F" | "false" | "FALSE" | "False"))
+                && go_test_flag(rest, "fuzz").is_some_and(|name| !name.is_empty())
                 // `0s` and `0x` are Go's "no limit".
                 && go_test_flag(rest, "fuzztime")
                     .is_none_or(|limit| !limit.contains(|c: char| matches!(c, '1'..='9')))
@@ -561,7 +563,8 @@ const GO_TEST_VALUE_FLAGS: &[&str] = &[
 /// counts. `go test` hands its own flags to the test binary, then what follows
 /// `-args`, where only `-test.name` is this flag. The binary reads flags up to the
 /// first word that is none, which here includes a value given apart to a flag of the
-/// tests' own: a limit after that is not counted. No flag is read after `--`.
+/// tests' own: a limit after that is not counted. No flag is read after `--`. A flag
+/// that takes no value has `true`, unless it is written with one.
 fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let mut words = args.iter().map(String::as_str).take_while(|w| *w != "--");
     let mut found = None;
@@ -585,6 +588,7 @@ fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         };
         match flag.split_once('=') {
             Some((have, value)) if have == name => found = Some(value),
+            None if flag == name && !GO_TEST_VALUE_FLAGS.contains(&name) => found = Some("true"),
             None if flag == name => found = words.next(),
             // `-run -fuzz=x` runs the tests that are named so.
             None if GO_TEST_VALUE_FLAGS.contains(&flag) => {
