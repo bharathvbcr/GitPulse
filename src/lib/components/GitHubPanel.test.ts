@@ -234,6 +234,18 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
     expect(source).toContain("onRefreshPrOrder={loadPrOrder}");
   });
 
+  it("keys PrOrchestrationPanel on $currentRepoPath and guards onExecuted against repository switches", () => {
+    const mountSite = source.slice(
+      source.indexOf('data-testid="repo-merge-queue-orchestration"'),
+      source.indexOf("</div>", source.indexOf('data-testid="repo-merge-queue-orchestration"')),
+    );
+    expect(mountSite).toContain("{#key $currentRepoPath}");
+    expect(mountSite).toContain("{/key}");
+    expect(mountSite).toContain("onExecuted={(message, executedRepo) => {");
+    expect(mountSite).toContain("if ($repoStore.currentPath !== executedRepo) return;");
+    expect(mountSite).toContain("void reloadThenNotice(message);");
+  });
+
   it("wires batch PR triage, risk chips, risk sorting, and pre-creation branch triage", () => {
     expect(source).toContain("runPrTriageBatch(");
     expect(source).toContain('data-testid="pr-sort-control"');
