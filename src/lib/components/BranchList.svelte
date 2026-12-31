@@ -55,6 +55,8 @@
   import { LAYERS } from "../ui/layers";
   import BranchHealthDot from "./BranchHealthDot.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { bindHorizontalWheel } from "../dom/overflowHint";
+  import ScrollThumb from "./ScrollThumb.svelte";
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
@@ -1591,7 +1593,7 @@
 
   <!-- Quick Filter Chips -->
   <div class="relative min-w-0">
-  <div bind:this={chipScroller} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
+  <div bind:this={chipScroller} {@attach (el: HTMLDivElement) => bindHorizontalWheel(el)} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
     <button
       type="button"
       onclick={() => (activeTab = "all")}
@@ -1763,6 +1765,7 @@
       </div>
     {/if}
   </div>
+  <ScrollThumb target={containerEl} />
   <ScrollCue target={containerEl} axis="y" />
   </div>
 </div>

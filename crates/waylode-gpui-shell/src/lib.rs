@@ -24,4 +24,5 @@ pub mod bench;
 pub mod bridge;
 pub mod explorer;
 pub mod handle;
+pub mod repo_window;
 pub mod shell;
