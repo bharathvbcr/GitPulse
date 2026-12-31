@@ -1391,6 +1391,63 @@ pub(crate) fn git_rebase_with_todo(
     Err(clamp_failure_message(diagnosis, sub).into())
 }
 
+/// Runs `args` (a `git commit --fixup=amend:` or `--fixup=reword:`) once with
+/// `GIT_EDITOR` copying `msg_file` over Git's `COMMIT_EDITMSG`.
+///
+/// Git rejects `-m` and `-F` alongside `--fixup=amend:` / `--fixup=reword:`, so
+/// passing the prepared message through an editor file keeps the exact CLI flag
+/// while remaining non-interactive and cross-platform.
+pub(crate) fn git_text_with_editor_file(
+    repo: &Path,
+    args: &[&str],
+    msg_file: &Path,
+) -> Result<String, CommandError> {
+    let scope = admit(repo, args)?;
+    let sub = subcommand(args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
+    // Git runs GIT_EDITOR through its shell with the file to edit as the last
+    // argument. The path is only ever a variable, never part of the command.
+    cmd.env("GIT_EDITOR", r#"cp -- "$WAYLODE_COMMIT_MSG""#)
+        .env("WAYLODE_COMMIT_MSG", plain_variable(msg_file));
+    let hooked = hooks::HookedRun::enter(repo, sub);
+    let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
+    let run = run_observed(
+        &mut cmd,
+        &format!("git {sub}"),
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+        &mut HookObserver {
+            run: &hooked,
+            read: None,
+            sub,
+        },
+    )?;
+    if run.cancelled {
+        return Err(hooks::cancelled_error(repo, sub));
+    }
+    if let Some(Incomplete::Deadline { message, .. }) = &run.incomplete {
+        return Err(hooks::timeout_message(repo, sub, message).into());
+    }
+    if let Some(reason) = run.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if run.success {
+        return Ok(text_from_bytes(run.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnosis.is_empty() {
+        return Err(format!("git {sub} failed with status {}", run.status_code).into());
+    }
+    Err(clamp_failure_message(diagnosis, sub).into())
+}
+
 /// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
 /// binary and extended `PATH`, returning the child PID immediately.
 ///

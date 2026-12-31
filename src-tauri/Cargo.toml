@@ -862,6 +862,10 @@ name = "session_provenance_wiring"
 required-features = ["gui"]
 
 [[test]]
+name = "fixup_amend_reword_autosquash"
+required-features = ["gui"]
+
+[[test]]
 name = "hook_gate_bench"
 required-features = ["gui"]
 

@@ -436,6 +436,7 @@ pub(super) fn rebase_planned_commands(
             first.action,
             crate::engine::git_writer::RebaseActionKind::Squash
                 | crate::engine::git_writer::RebaseActionKind::Fixup
+                | crate::engine::git_writer::RebaseActionKind::FixupAmend
         ) {
             return Err(format!(
                 "Cannot '{}' commit {} without a previous commit to combine into",
@@ -495,6 +496,15 @@ pub(super) fn rebase_planned_commands(
                     step.commit_id.clone(),
                 ]);
             }
+            crate::engine::git_writer::RebaseActionKind::FixupAmend => {
+                planned.push(vec![
+                    "git".into(),
+                    "cherry-pick".into(),
+                    "-n".into(),
+                    "--allow-empty".into(),
+                    step.commit_id.clone(),
+                ]);
+            }
             crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
         match &step.action {
@@ -503,6 +513,14 @@ pub(super) fn rebase_planned_commands(
             crate::engine::git_writer::RebaseActionKind::Squash
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(commit_amend_argv("", true, false, None, None)?);
+            }
+            crate::engine::git_writer::RebaseActionKind::FixupAmend => {
+                let raw = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let replacement = match crate::engine::git_writer::strip_amend_prefix(&raw) {
+                    Some(body) => body,
+                    None => raw.trim_end().to_string(),
+                };
+                planned.push(commit_amend_argv(&replacement, true, false, None, None)?);
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;

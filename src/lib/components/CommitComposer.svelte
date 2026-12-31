@@ -122,10 +122,27 @@
   );
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
+  function commitTargetBadge(kind: "fixup" | "fixup-amend" | "fixup-reword" | "squash"): string {
+    switch (kind) {
+      case "fixup":
+        return "fixup!";
+      case "fixup-amend":
+        return "fixup=amend!";
+      case "fixup-reword":
+        return "fixup=reword!";
+      case "squash":
+        return "squash!";
+    }
+  }
+
+  let targetRequiresMessage = $derived(
+    commitTarget?.kind === "fixup-amend" || commitTarget?.kind === "fixup-reword",
+  );
+  let targetAllowsEmptyIndex = $derived(commitTarget?.kind === "fixup-reword");
   let quickCommit = $derived(includeUnstaged && !isAmending && commitTarget === null);
   let commitCount = $derived(quickCommit ? dirtyCount : stagedFiles.length);
   let nothingToCommit = $derived(
-    quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
+    quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && !targetAllowsEmptyIndex,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
   /** What describes the message box: its chords always, and the amend note under it when one shows. */
@@ -140,6 +157,7 @@
   let commitDisabled = $derived(
     commitRunning ||
       (!commitMessage.trim() && !isAmending && commitTarget === null) ||
+      (!commitMessage.trim() && targetRequiresMessage) ||
       isTrailerOnlyAmend ||
       uneditedTemplate ||
       conflictedCount > 0 ||
@@ -154,8 +172,10 @@
           ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
         : uneditedTemplate
           ? "Edit the commit template before you commit"
+          : targetRequiresMessage && !commitMessage.trim()
+            ? `Enter a replacement commit message for ${commitTarget ? commitTargetBadge(commitTarget.kind) : "fixup"}`
           : commitTarget
-            ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            ? `Create ${commitTargetBadge(commitTarget.kind)} commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
             : isAmending && !commitMessage.trim()
               ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
               : quickCommit
@@ -351,17 +371,22 @@
     const useQuick = (forceQuick || includeUnstaged) && !isAmending && activeTarget === null;
     lastAttemptQuick = useQuick;
     if (!message && !isAmending && activeTarget === null) return;
+    if (!message && (activeTarget?.kind === "fixup-amend" || activeTarget?.kind === "fixup-reword")) return;
     if (isAmending && isCoAuthorTrailerOnly(message)) return;
     if (uneditedTemplate) return;
     if (conflictedCount > 0) return;
-    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
+    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && activeTarget?.kind !== "fixup-reword") return;
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
     const targetOpts = activeTarget
       ? activeTarget.kind === "fixup"
         ? { fixupTarget: activeTarget.commitId }
-        : { squashTarget: activeTarget.commitId }
+        : activeTarget.kind === "fixup-amend"
+          ? { fixupTarget: activeTarget.commitId, fixupMode: "amend" as const }
+          : activeTarget.kind === "fixup-reword"
+            ? { fixupTarget: activeTarget.commitId, fixupMode: "reword" as const }
+            : { squashTarget: activeTarget.commitId }
       : undefined;
     const sessionContext = sessionAttribution.context;
     const options = {
@@ -591,7 +616,7 @@
       data-testid="commit-target-banner"
     >
       <div class="min-w-0 flex-1 truncate">
-        <span class="font-mono font-semibold text-accent">{commitTarget.kind}!</span>
+        <span class="font-mono font-semibold text-accent">{commitTargetBadge(commitTarget.kind)}</span>
         <span class="ml-1 font-mono text-textMuted">{commitTarget.commitId.slice(0, 8)}</span>
         {#if commitTarget.summary}
           <span class="ml-1 text-textPrimary">{commitTarget.summary}</span>
@@ -601,7 +626,7 @@
         type="button"
         onclick={() => repoStore.setCommitTarget(null)}
         aria-label="Clear {commitTarget.kind} target"
-        title="Cancel {commitTarget.kind}! commit"
+        title="Cancel {commitTargetBadge(commitTarget.kind)} commit"
         data-testid="commit-target-dismiss"
         class="gp-icon-btn shrink-0"
         data-size="sm"
@@ -621,7 +646,11 @@
     placeholder={commitTarget
       ? commitTarget.kind === "fixup"
         ? "Optional note (leave empty for automatic fixup! message)…"
-        : "Optional additional message (leave empty for --no-edit)…"
+        : commitTarget.kind === "fixup-amend"
+          ? "Replacement commit message (required for fixup=amend!)…"
+          : commitTarget.kind === "fixup-reword"
+            ? "Replacement commit message (required for fixup=reword!)…"
+            : "Optional additional message (leave empty for --no-edit)…"
       : isAmending
         ? "Keep existing message (--no-edit), or type a new message…"
         : "Commit message (e.g. feat: add auth)…"}
@@ -878,7 +907,15 @@
         data-variant="primary"
       >
         <Send size={12} />
-        <span>{commitTarget ? (commitTarget.kind === "fixup" ? "Fixup" : "Squash") : quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        <span>{commitTarget
+          ? commitTarget.kind === "fixup-reword"
+            ? "Fixup reword"
+            : commitTarget.kind === "fixup-amend"
+              ? `Fixup amend (${commitCount})`
+              : commitTarget.kind === "fixup"
+                ? `Fixup (${commitCount})`
+                : `Squash (${commitCount})`
+          : `${quickCommit ? "Commit all" : "Commit"} (${commitCount})`}</span>
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->

@@ -30,18 +30,22 @@ describe("rebasePlanProblem against the table the backend and real git are also 
 });
 
 describe("rebasePlanProblem", () => {
-  const plan = (...actions: Array<"Pick" | "Squash" | "Fixup" | "Drop" | "Reword">) =>
+  const plan = (...actions: Array<"Pick" | "Squash" | "Fixup" | "FixupAmend" | "Drop" | "Reword">) =>
     actions.map((action, index) => ({ id: `c${index}00000000`, action }));
 
   it("refuses a squash or fixup with only drops (or nothing) before it", () => {
     expect(rebasePlanProblem(plan("Squash"))).toMatch(/squash/);
     expect(rebasePlanProblem(plan("Drop", "Squash"))).toMatch(/squash/);
     expect(rebasePlanProblem(plan("Drop", "Fixup"))).toMatch(/fixup/);
+    expect(rebasePlanProblem(plan("FixupAmend"))).toMatch(/fixup/);
+    expect(rebasePlanProblem(plan("Drop", "FixupAmend"))).toMatch(/fixup/);
     expect(rebasePlanProblem(plan("Drop", "Drop", "Squash"))).toMatch(/squash/);
   });
 
   it("allows a fold into a kept commit, even across a drop", () => {
     expect(rebasePlanProblem(plan("Pick", "Squash"))).toBeNull();
+    expect(rebasePlanProblem(plan("Pick", "FixupAmend"))).toBeNull();
+    expect(rebasePlanProblem(plan("Pick", "Drop", "FixupAmend"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Squash"))).toBeNull();
     expect(rebasePlanProblem(plan("Reword", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Drop", "Pick", "Fixup"))).toBeNull();
@@ -239,6 +243,27 @@ describe("autosquashRebasePlan", () => {
       ["c2000000", "Pick"],
       ["c3000000", "Pick"],
       ["c4000000", "Pick"],
+    ]);
+    expect(rebasePlanProblem(out)).toBeNull();
+  });
+
+  it("groups amend! commits as FixupAmend after their target, including chained prefixes and OID targets", () => {
+    const input = [
+      item("11111111aaaa", "feat: auth"),
+      item("22222222bbbb", "docs: readme"),
+      item("33333333cccc", "amend! feat: auth"),
+      item("44444444dddd", "fixup! amend! feat: auth"),
+      item("55555555eeee", "amend! 22222222"),
+      item("66666666ffff", "amend! nonexistent target"),
+    ];
+    const out = autosquashRebasePlan(input);
+    expect(out.map((c) => [c.id, c.action])).toEqual([
+      ["11111111aaaa", "Pick"],
+      ["33333333cccc", "FixupAmend"],
+      ["44444444dddd", "Fixup"],
+      ["22222222bbbb", "Pick"],
+      ["55555555eeee", "FixupAmend"],
+      ["66666666ffff", "Pick"],
     ]);
     expect(rebasePlanProblem(out)).toBeNull();
   });
