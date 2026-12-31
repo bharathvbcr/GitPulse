@@ -7,9 +7,9 @@ views of one number, so each control names the scope it governs.
 
 | Scope | Where you set it | What it reaches | Where it is stored |
 | --- | --- | --- | --- |
-| **Host-wide default** | Settings → Repo hygiene → Hygiene defaults | Every repository you preview cleanup in, unless that repository overrides it | `gitpulse:hygiene:defaults:v2` in app storage |
+| **Host-wide default** | Settings → Repository hygiene → Hygiene defaults | Every repository you preview cleanup in, unless that repository overrides it | `gitpulse:hygiene:defaults:v2` in app storage |
 | **Repository override** | Insights → Storage → Repository hygiene | That one repository. Never the default, never the schedule | `gitpulse:hygiene:repo:v2:<repo>` in app storage |
-| **Scheduled cleaner policy** | Fleet → Global build cleaner, or Settings → Repo hygiene | Every repository beneath its project roots, including ones not open in Waylode | `hygiene/state.json` in Waylode's config folder |
+| **Scheduled cleaner policy** | Fleet → Global build cleaner, or Settings → Repository hygiene | Every repository beneath its project roots, including ones not open in Waylode | `hygiene/state.json` in Waylode's config folder |
 
 The scheduled cleaner keeps its own retention deliberately. Its sweep runs from
 a headless worker with no window — on macOS from a launchd job while Waylode is
@@ -56,7 +56,7 @@ it off.
 
 ## Scheduled cleanup
 
-Open **Fleet → Global build cleaner** or **Settings → Repo hygiene** to maintain
+Open **Fleet → Global build cleaner** or **Settings → Repository hygiene** to maintain
 repositories beneath selected project roots, including repositories that are not
 open in Waylode. Save roots, exclusions, retention, byte/target limits and an
 optional schedule. Defaults are off, 30-day retention, a weekly interval,
@@ -317,7 +317,7 @@ removed except by a click, which goes through the guarded worktree removal.
 ### Build-cache clones
 
 A new worktree gets an APFS clone of the main checkout's Cargo `target`.
-**Settings → Repo hygiene → Build-cache clones** limits how many linked
+**Settings → Repository hygiene → Global build cleaner** (the **Build-cache clones** sub-card) limits how many linked
 worktrees of one repository may hold one (`clone_budget.max_target_clones`, 0
 for no limit); at the limit the new worktree is made without one and its
 creation result says so. The default is no limit, from a measurement on

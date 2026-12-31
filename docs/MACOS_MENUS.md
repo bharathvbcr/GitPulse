@@ -6,7 +6,7 @@ Audit date: 2026-09-09. Baseline: `3d61e2e` in the task checkout.
 
 ## Compact status icon
 
-Enable **Settings → Layout → Menu bar status icon**. The menu bar shows one monochrome pulse icon. Optional counts beside the glyph are **off by default** (Settings → Show counts beside the icon).
+Enable **Settings → Layout → Menu bar status icon**. The menu bar shows one monochrome pulse icon. Optional counts beside the glyph are **off by default** (Settings → Layout → Background and startup, **Show counts beside the icon**).
 
 **Click routing (verified on macOS 27):** the status item does **not** keep an `NSMenu` attached at rest. Left click toggles the status popover; right click temporarily attaches the native escape menu, shows it, then detaches it again. Phase 0 instrumentation dumps button/overlay frames in debug builds and logs every `TrayIconEvent`. On this machine the tray-icon overlay covers the button; the earlier defect was the attached menu eating left clicks. No separate `NSStatusBarButton` action was required.
 
