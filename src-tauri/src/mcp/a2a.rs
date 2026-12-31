@@ -89,20 +89,27 @@ fn provider_for_agent_kind(kind: crate::sysload::procscan::AgentKind) -> &'stati
 
 #[cfg(test)]
 thread_local! {
-    static TEST_ANCESTOR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TEST_ANCESTOR: std::cell::Cell<Option<Option<u32>>> =
+        const { std::cell::Cell::new(None) };
     static TEST_ANCESTOR_KIND: std::cell::Cell<&'static str> =
         const { std::cell::Cell::new("claude") };
 }
 
-/// Makes the calling thread's handlers see `pid` as their agent ancestor process (a test has no
-/// agent process above it), until dropped. The caller's environment cannot do this.
+/// Makes the calling thread's handlers see `pid` as their agent ancestor process, until dropped.
+/// The caller's environment cannot do this. Unbound, the real processes above the test are read,
+/// and there is an agent among them when an agent runs the tests.
 #[cfg(test)]
-pub(crate) struct TestAncestor(Option<u32>);
+pub(crate) struct TestAncestor(Option<Option<u32>>);
 
 #[cfg(test)]
 impl TestAncestor {
     pub(crate) fn bind(pid: u32) -> Self {
-        Self(TEST_ANCESTOR.with(|cell| cell.replace(Some(pid))))
+        Self(TEST_ANCESTOR.with(|cell| cell.replace(Some(Some(pid)))))
+    }
+
+    /// No agent process above the caller, whoever runs the test.
+    pub(crate) fn none() -> Self {
+        Self(TEST_ANCESTOR.with(|cell| cell.replace(Some(None))))
     }
 }
 
@@ -176,13 +183,13 @@ fn resolve_caller_identity() -> CallerIdentity {
         (env_session_id, env_terminal_id)
     });
     #[cfg(test)]
-    if let Some(pid) = TEST_ANCESTOR.with(std::cell::Cell::get) {
+    if let Some(anc_pid) = TEST_ANCESTOR.with(std::cell::Cell::get) {
         return CallerIdentity {
             env_session_id,
             env_terminal_id,
-            anc_pid: Some(pid),
+            anc_pid,
             anc_start_ns: None,
-            anc_provider: Some(TEST_ANCESTOR_KIND.with(std::cell::Cell::get)),
+            anc_provider: anc_pid.map(|_| TEST_ANCESTOR_KIND.with(std::cell::Cell::get)),
         };
     }
     let (anc_pid, anc_start_ns, anc_provider) =

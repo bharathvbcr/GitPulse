@@ -812,6 +812,8 @@ fn an_agent_registers_the_session_its_own_hook_could_not_name() {
         let taken = register("ses_x").expect_err("the session runs in another process");
         assert_eq!(refusal_code(&taken), "peer_takeover_refused");
     }
+    // Which process an agent of an unknown host runs in is not known either.
+    let _ancestor = TestAncestor::none();
     let own = register("ses_x").expect("its own session");
     assert_eq!(own["peer"]["provider"], "grok", "{own}");
     let taken = register("ses_y").expect_err("the session is codex's");
