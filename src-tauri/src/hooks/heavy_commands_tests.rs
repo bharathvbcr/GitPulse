@@ -587,6 +587,7 @@ fn a_call_that_may_never_end_is_never_leased_and_one_with_a_limit_is() {
         // After -args the words are the test binary's.
         "go test -fuzz=FuzzParse -args -fuzztime=10s",
         "go test -fuzz=FuzzParse -- -test.fuzztime=10s",
+        "go test -fuzz=FuzzParse -args corpus -test.fuzztime=10s",
         // The last of a repeated flag counts.
         "go test -fuzz= -fuzz=FuzzParse",
         "go test -fuzz=FuzzParse -fuzztime=10s -fuzztime=0s",

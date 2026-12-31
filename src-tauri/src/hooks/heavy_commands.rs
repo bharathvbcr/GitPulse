@@ -509,7 +509,9 @@ fn limits_libfuzzer(word: &str) -> bool {
 /// The value `go test` is given for `name`, in any of the spellings it takes:
 /// `-name=v`, `-name v`, with two dashes, or as `-test.name`. The last one
 /// counts. `go test` hands its own flags to the test binary, then what follows
-/// `-args`, where only `-test.name` is this flag. No flag is read after `--`.
+/// `-args`, where only `-test.name` is this flag. The binary reads flags up to the
+/// first word that is none, which here includes a value given apart to a flag of the
+/// tests' own: a limit after that is not counted. No flag is read after `--`.
 fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let mut words = args.iter().map(String::as_str).take_while(|w| *w != "--");
     let mut found = None;
@@ -519,7 +521,10 @@ fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
             forwarded = true;
             continue;
         }
-        let Some(flag) = word.strip_prefix('-') else {
+        let Some(flag) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            if forwarded {
+                break;
+            }
             continue;
         };
         let flag = flag.strip_prefix('-').unwrap_or(flag);
