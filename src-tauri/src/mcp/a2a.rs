@@ -1461,11 +1461,12 @@ fn refuse_peer_takeover(
         let bound = held.provider_session_id.is_some() || held.pid.is_some();
         // Mailboxes, proofs and claims go by the session id alone, so an agent of another provider
         // does not get the id of one that runs. A hook that cannot tell its host records it as
-        // "claude", whose own ids are UUIDs: that record may be the caller's.
-        let holds_session = !matched
-            && sid.is_some()
-            && held.provider_session_id == sid
-            && agent_bus::canonical_provider(&held.provider) != "claude";
+        // "claude", whose own ids are UUIDs: that record may be the caller's, unless the processes
+        // of both are known (one and the same passes below).
+        let may_be_callers = agent_bus::canonical_provider(&held.provider) == "claude"
+            && (caller.anc_pid.is_none() || peer.process().is_none());
+        let holds_session =
+            !matched && sid.is_some() && held.provider_session_id == sid && !may_be_callers;
         if !(matched || holds_session || on_its_process)
             || !bound
             || !(peer.is_running() || peer.liveness == "unknown")

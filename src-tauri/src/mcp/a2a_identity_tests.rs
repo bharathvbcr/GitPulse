@@ -805,6 +805,13 @@ fn an_agent_registers_the_session_its_own_hook_could_not_name() {
                     "provider_session_id": sid}),
         )
     };
+    // An agent seen to run in another process is not the one that hook spoke for.
+    let other = StandInProcess::spawn();
+    {
+        let _ancestor = TestAncestor::bind(other.pid());
+        let taken = register("ses_x").expect_err("the session runs in another process");
+        assert_eq!(refusal_code(&taken), "peer_takeover_refused");
+    }
     let own = register("ses_x").expect("its own session");
     assert_eq!(own["peer"]["provider"], "grok", "{own}");
     let taken = register("ses_y").expect_err("the session is codex's");
