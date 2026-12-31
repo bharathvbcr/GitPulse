@@ -5,6 +5,7 @@ import { planForcePush } from "../branches/forcePush";
 import type { BranchInfo } from "../branches/types";
 import type { GitHubContext, PrAction, PullRequestDetail, PullRequestInfo } from "../github/types";
 import { pullRequestsByHead } from "../github/pullRequestMatch";
+import type { PushDestination } from "../repos/remotes";
 import { formatError } from "../ui/formatError";
 import type { StackedBranchNode } from "./types";
 
@@ -272,28 +273,28 @@ export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; fo
 }
 
 /**
- * The remote each branch of the plan is pushed to, by branch, asked before the
- * first push. A force push names the remote it rewrites, and is asked about too.
+ * Where each branch of the plan is pushed to, by branch, asked before the
+ * first push; the pushes are then held to it. A force push names the remote it rewrites, and is asked about too.
  * `destination` rejects for a branch the host would not push; those refusals are
  * told together, so that one round of settings answers them all.
  */
-export async function stackPushRemotes(
+export async function stackPushDestinations(
   plan: StackPrPlan,
-  destination: (branch: string, remote?: string) => Promise<{ remote: string }>,
-): Promise<Map<string, string>> {
-  const remotes = new Map<string, string>();
+  destination: (branch: string, remote?: string) => Promise<PushDestination>,
+): Promise<Map<string, PushDestination>> {
+  const destinations = new Map<string, PushDestination>();
   const refused = new Map<string, unknown>();
   for (const { branch, needsPush, rewrites } of plan.items) {
     if (!needsPush) continue;
     try {
-      remotes.set(branch, (await destination(branch, rewrites?.remote)).remote);
+      destinations.set(branch, await destination(branch, rewrites?.remote));
     } catch (error) {
       refused.set(formatError(error, "stack"), error);
     }
   }
   if (refused.size === 1) throw [...refused.values()][0];
   if (refused.size > 1) throw new Error([...refused.keys()].join("\n\n"));
-  return remotes;
+  return destinations;
 }
 
 /**

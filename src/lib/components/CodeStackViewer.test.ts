@@ -247,7 +247,7 @@ describe("CodeStackViewer stack sync", () => {
   it("forces only the branches the person was asked about, never checks out a branch, and names the head", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
     expect(run).toContain("repoStore.push(item.rewrites.remote, item.branch, true, target)");
-    expect(run).toContain("repoStore.push(undefined, item.branch, false, target)");
+    expect(run).toContain("repoStore.push(to.remote, item.branch, false, target, to)");
     expect(run.indexOf("askConfirm(forcePush)")).toBeGreaterThan(-1);
     expect(run.indexOf("askConfirm(forcePush)")).toBeLessThan(run.indexOf("repoStore.push("));
     expect(source).toContain("let allowForcePush = $state(false);");
@@ -256,7 +256,7 @@ describe("CodeStackViewer stack sync", () => {
 
   it("asks where every push goes before the first push", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    const asked = run.indexOf("await stackPushRemotes(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))");
+    const asked = run.indexOf("await stackPushDestinations(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))");
     expect(asked).toBeGreaterThan(run.indexOf("try {"));
     expect(asked).toBeLessThan(run.indexOf("repoStore.push("));
     expect(run).toContain("const pushedTo = push\n");
@@ -274,12 +274,12 @@ describe("CodeStackViewer stack sync", () => {
 
   it("names the remote a branch is pushed to in the check before the push and in what is sent", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    expect(run).toContain("pushedTo: pushedTo.get(item.branch),");
+    expect(run).toContain("pushedTo: pushedTo.get(item.branch)?.remote,");
     const checked = run.indexOf("await checkPullRequestCreate(repoPath, repository, createAction(item), ");
     const pushed = run.indexOf("repoStore.push(");
     const sent = run.indexOf("const action = createAction(item);");
-    expect(run.indexOf("await stackPushRemotes(")).toBeGreaterThan(-1);
-    expect(checked).toBeGreaterThan(run.indexOf("await stackPushRemotes("));
+    expect(run.indexOf("await stackPushDestinations(")).toBeGreaterThan(-1);
+    expect(checked).toBeGreaterThan(run.indexOf("await stackPushDestinations("));
     expect(pushed).toBeGreaterThan(checked);
     expect(sent).toBeGreaterThan(pushed);
     expect(run).toContain("await sendPrAction(repoPath, repository, action, ");

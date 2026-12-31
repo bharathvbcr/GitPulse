@@ -42,6 +42,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A pull request names a branch where it was pushed to.** With one remote that fetches
   from a repository and pushes to your fork of it, trying again after a failure, or an
   agent opening the pull request, looked for the branch in the first repository.
+- **Stack sync pushes each branch where it said it would.** It worked out the remote a
+  second time at the push, so a setting changed while it asked or checked could send a
+  branch to another remote than its pull request names. That push is now refused. The
+  first push of a branch by stack sync also makes the branch track what it was pushed to.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
