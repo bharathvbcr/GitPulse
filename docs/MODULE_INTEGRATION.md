@@ -27,7 +27,7 @@ the configured executable and restarting it.
 | Policy, local-model discovery and chat preparation | Manvi `serve` | Protocol v1 in `src-tauri/src/harness/`; advertised `hello.ops` capabilities |
 | Code intelligence through a process boundary | Manvi `serve.DevmapModule` | Available to other hosts through `devmap.status` and `devmap.query`; Waylode retains its in-process readers |
 | Additional vendored DevCouncil & MarkDev crates | DevCouncil / MarkDev | `src-tauri/vendored/` carries 20 crates total (`dc-evidence`, `dc-glob`, `dc-grep`, `dc-lappi`, `dc-parse-repair`, `dc-proc`, `dc-redact`, `dc-regress`, `dc-regress-store`, `dc-store`, `devmap-analyze`, `devmap-extract`, `devmap-query`, `devmap-resolve`, `devmap-store`, `mcp-negotiation`, and MarkDev `markdev-highlight`, `markdev-html`, `markdev-md`, `markdev-vault`) — manifest tracked in `VENDOR.json` |
-| Mobile E2EE protocol & Go gusset check | Waylode | `src-tauri/crates/waylode-protocol` (UniFFI bridge for `apps/mobile/`) and `go/cmd/gusset-check` (`bun run gusset:check`) |
+| Mobile E2EE protocol & Go gusset check | Waylode | `src-tauri/crates/waylode-protocol` (the protocol `apps/mobile/` shares; its native binding is not shipped yet) and `go/cmd/gusset-check` (`bun run gusset:check`) |
 
 The module owner implements behavior once. Host adapters translate their UI or
 transport types; they do not copy policy decisions, schema migrations, parsers

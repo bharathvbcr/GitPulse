@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_COUNT_TRACKED_FILES,
@@ -120,6 +121,83 @@ describe("check-mcp-docs-contract", () => {
 
     expect(issues.length).toBeGreaterThanOrEqual(3);
     expect(issues.every((item) => item.line === 1)).toBe(true);
+  });
+
+  // The shape of docs/WHY_WAYLODE.md: a colon instead of a bracket, on a line that also
+  // speaks of beta.1, which used to exempt the whole line.
+  it("flags a stale tool count in the colon form, on a line that mentions beta.1", () => {
+    const root = makeTempRepo();
+    const input = { rootDir: root, trackedFiles: ["README.md"], total: 112, waylodeCount: 99, devmapCount: 13 };
+    const doc = path.join(root, "README.md");
+    const colonForm = (tools: string) =>
+      `over MCP (${tools}, or 99 with \`WAYLODE_MCP_NO_DEVMAP=1\`, plus 4 prompts; beta.1 ships 66 tools under \`gitpulse_*\` names).`;
+
+    writeFileSync(doc, colonForm("110 tools: 97 `waylode_*` and 13 `devmap_*`"));
+    expect(checkStaleToolCounts(input)).toEqual([
+      expect.objectContaining({ line: 1, found: "110 tools", expected: "112 tools" }),
+      expect.objectContaining({ line: 1, found: "97 `waylode_*", expected: "99 waylode_*" }),
+    ]);
+    // The total alone can be right while a part is not.
+    writeFileSync(doc, colonForm("112 tools: 97 `waylode_*` and 13 `devmap_*`"));
+    expect(checkStaleToolCounts(input)).toHaveLength(1);
+    writeFileSync(doc, colonForm("112 tools: 99 `waylode_*` and 13 `devmap_*`"));
+    expect(checkStaleToolCounts(input)).toEqual([]);
+  });
+
+  it("reports every count of the current server's tools in the tracked docs when it goes stale", () => {
+    const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const { total, waylodeCount, devmapCount } = runMcpDocsContract().counts;
+    const root = makeTempRepo();
+    const tracked = path.join(root, "doc.md");
+    // Any of the three counts with one of these nouns near it, whatever the punctuation between.
+    // Wider than the checker's own patterns, so a new way to write a count fails here.
+    const noun = /^[^\d\n;,]{0,30}?(?:\btools\b|waylode_\*|devmap_\*|WAYLODE_MCP_NO_DEVMAP|\(66 in beta\.1\))/;
+    const missed: string[] = [];
+    const perFile: Record<string, number> = {};
+    for (const file of DEFAULT_COUNT_TRACKED_FILES) {
+      const text = readFileSync(path.join(repo, file), "utf8");
+      for (const m of text.matchAll(/(?<![\w.-])\d+(?![\w.-])/g)) {
+        const end = m.index + m[0].length;
+        if (![total, waylodeCount, devmapCount].includes(Number(m[0])) || !noun.test(text.slice(end))) continue;
+        perFile[file] = (perFile[file] ?? 0) + 1;
+        writeFileSync(tracked, `${text.slice(0, m.index)}4242${text.slice(end)}`);
+        const line = text.slice(0, m.index).split("\n").length;
+        const issues = checkStaleToolCounts({ rootDir: root, trackedFiles: ["doc.md"], total, waylodeCount, devmapCount });
+        if (!issues.some((issue) => issue.line === line && issue.found.includes("4242"))) {
+          missed.push(`${file}:${line} ${text.slice(m.index, end + 40)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // The pages that also speak of beta.1 are the ones a skipped line used to hide.
+    for (const file of ["docs/FEATURES.md", "docs/WHY_WAYLODE.md", "docs/launch/MIGRATING_FROM_CONDUCTOR.md", "docs/launch/WHALE_FIELD_GUIDE.md", "wiki/MCP and Agents.md"]) {
+      expect(perFile[file] ?? 0, file).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("leaves beta.1's own counts and the do-not-say row alone", () => {
+    const root = makeTempRepo();
+    writeFileSync(
+      path.join(root, "README.md"),
+      [
+        "| 77 or 87 MCP tools | 112 tools on `main` (99 `waylode_*` + 13 `devmap_*`); beta.1 ships 66 as `gitpulse_*` | Use 112 on `main` (66 in beta.1) |",
+        "5 views on `main` (4 in beta.1); `gitpulse-mcp` in beta.1, 66 tools; protocol 6 on `main`, 4 in beta.1.",
+      ].join("\n"),
+    );
+    expect(
+      checkStaleToolCounts({ rootDir: root, trackedFiles: ["README.md"], total: 112, waylodeCount: 99, devmapCount: 13 }),
+    ).toEqual([]);
+  });
+
+  it("flags stale resource and facet counts written with a colon", () => {
+    const root = makeTempRepo();
+    const check = (content: string) => {
+      writeFileSync(path.join(root, "README.md"), content);
+      return checkStaleResourceCounts({ rootDir: root, trackedFiles: ["README.md"], total: 17, facetCount: 15 });
+    };
+    expect(check("plus 4 prompts and 12 resources: 10 facets, a manifest")).toHaveLength(1);
+    expect(check("plus 4 prompts and 17 resources: 10 facets, a manifest")).toHaveLength(1);
+    expect(check("plus 4 prompts and 17 resources: 15 facets, a manifest")).toEqual([]);
   });
 
   it("counts facets and server documents from resources.rs, and refuses a source it cannot read", () => {

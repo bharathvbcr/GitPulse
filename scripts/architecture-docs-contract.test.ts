@@ -91,6 +91,18 @@ describe("architecture documentation contract", () => {
     expect(architecture).not.toContain("Tokio is present, but transitively through Tauri");
   });
 
+  it("describes updates/ as the facade over the updater, not only a release check", () => {
+    const facade = readFileSync(new URL("../src-tauri/src/updates/mod.rs", import.meta.url), "utf8");
+    expect(facade).toMatch(/pub use crate::desktop::updater::\{[^}]*\bapply_staged_update_with_health_check\b/);
+    const bullet = /^- \*\*`updates\/`.*$/m.exec(architecture)?.[0] ?? "";
+    for (const part of ["`desktop/updater`", "signed", "staging", "rollback", "Automatic checks are off by default"]) {
+      expect(bullet, "ARCHITECTURE.md updates/ bullet").toContain(part);
+    }
+    // The preference the last sentence is about.
+    const store = readFileSync(new URL("../src/lib/stores/interfaceStore.ts", import.meta.url), "utf8");
+    expect(store).toMatch(/^ {2}checkForUpdates: false,$/m);
+  });
+
   it("does not name Tokio in the backend diagram alongside a real dependency", () => {
     const diagram = /subgraph Backend\["[^"]*"\]/.exec(architecture)?.[0] ?? "";
     expect(diagram, "ARCHITECTURE.md must have a backend subgraph").not.toBe("");

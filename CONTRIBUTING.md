@@ -269,7 +269,7 @@ flowchart TD
 | `bun run check` | Runs `svelte-check` (TypeScript 6 compatibility API for Svelte) and stable TypeScript 7 `tsc` type validation on `tsconfig.node.json` |
 | `bun run test` | Runs the Vitest frontend unit and integration test suite (2,000+ tests) |
 | `bun run test:tz` | Runs local-time frontend tests (due dates, pulse metrics, commit cadence) across `America/New_York`, `Pacific/Auckland`, and `Asia/Kolkata` to catch timezone and DST regressions |
-| `bun run gusset:check` | Runs `go/cmd/gusset-check` (`Go 1.27.4`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |
+| `bun run gusset:check` | Runs `go/cmd/gusset-check` (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |
 | `bun run check:ipc` | Verifies the Rust `cmd_*` registry (658 handlers) and frontend `invoke()` calls match with zero untracked orphans, and that every `#[tauri::command]` in the crate is actually registered |
 | `bun run vendor:check` | Verifies no vendored crate has been edited here, and compares the complete transformed snapshot against upstream when that repository is present — including deleted files and resolved `Cargo.toml` changes. `bun run vendor -- --crate=NAME` stages an isolated crate refresh while preserving the other recorded crates; every refresh replaces the live tree only after the full requested snapshot is ready. |
 | `bun run check:vendor-edits` | The gate CI and `ci:local` run: `vendor:check` with `--allow-drift`, so a vendored file edited here fails while upstream drift is printed but does not. Bare `vendor:check` fails on drift alone by design — it is the check to run right after `bun run vendor`, not a gate |
@@ -499,11 +499,11 @@ GitPulse/
 │   ├── lib/canvas/       GPU-accelerated commit-graph renderer
 │   ├── lib/views/        View registry + navigation (routerless, 5 views)
 │   └── lib/<domain>/     Pure logic: files, diff, filter, graph, coverage, health…
-├── apps/mobile/          Expo SDK 58 companion app (iOS + Android, UniFFI waylode-protocol)
+├── apps/mobile/          Expo SDK 58 companion app (iOS + Android; pairing is not available yet)
 ├── go/                   Go 1.27 helper module (go/cmd/gusset-check)
 ├── crates/               Top-level crates (waylode-worktree, waylode-term, waylode-cred-broker, waylode-gate-proxy, and 3 isolated GPUI prototypes)
 ├── src-tauri/crates/     Internal headless crates (waylode-core-lib, waylode-explorer, waylode-protocol, waylode-vt)
-├── src-tauri/framework/  Patched Tauri / GTK3 / GLib / wry / tao / muda / notify crates
+├── src-tauri/framework/  Patched Tauri, wry, tao, muda, notify and libappindicator-sys crates
 └── src-tauri/src/        Rust core
     ├── commands/         #[tauri::command] handlers — the ONLY IPC entry points (658 handlers)
     ├── engine/           git CLI wrapper: reader, writer, sparse worktrees, CoW clone, agent bus, sandboxing
@@ -528,9 +528,9 @@ and `crates/waylode-worktree` builds `waylode-worktree` and `waylode-rustc`:
 
 | Binary | Shape | What it is for |
 | --- | --- | --- |
-| `wl` | Headless CLI (`--no-default-features`) | `status`, `doctor`, `open`, `worktree`, `daemon`, `policy` (`install`, `status`, `check`, `console`), and `update` without Tauri/GTK/WebKit. |
+| `wl` | Headless CLI (`--no-default-features`) | `status`, `doctor`, `open`, `worktree`, `daemon`, `best-of-n`, `conflict`, `proposals`, `workspace`, `pr`, `provenance`, `landed`, `a2a`, `policy` (`install`, `status`, `check`, `console`) and `update` (`check`, `apply`), without Tauri/GTK/WebKit. |
 | `waylode-hook` | Host hook JSON on stdin/stdout | Runs the shared hook dispatcher for agent integrations; failures yield no decision plus diagnostics, leaving the host permission flow in control. |
-| `waylode-mcp` | JSON-RPC over stdio (MCP 2026-07-28) | Exposes the control plane to coding agents: 113 tools (100 `waylode_*` + 13 `devmap_*`, or 99 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts, and 17 `waylode://` resources (15 facets, a manifest and a health document) — read-only (`readOnlyHint: true`) insights, collisions, 3-layer agent radar, agent inbox, change context, ledger, task view, in-process DevMap code graph, and provenance, plus repository-trust-gated task-board tools (`waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_delete_task`, `waylode_merge_tasks`) and `waylode_worktree_*` lifecycle/coordination tools. Dual-era: modern per-request `_meta` plus legacy `initialize`. Packaged for Codex, Claude Code, Cursor, and Antigravity under `plugins/waylode/`. |
+| `waylode-mcp` | JSON-RPC over stdio (MCP 2026-07-28) | Exposes the control plane to coding agents: 113 tools (100 `waylode_*` + 13 `devmap_*`, or 100 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts, and 17 `waylode://` resources (15 facets, a manifest and a health document) — read-only (`readOnlyHint: true`) insights, collisions, 3-layer agent radar, agent inbox, change context, ledger, task view, in-process DevMap code graph, and provenance, plus repository-trust-gated task-board tools (`waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_delete_task`, `waylode_merge_tasks`) and `waylode_worktree_*` lifecycle/coordination tools. Dual-era: modern per-request `_meta` plus legacy `initialize`. Packaged for Codex, Claude Code, Cursor, and Antigravity under `plugins/waylode/`. |
 | `wayloded` | NDJSON on stdout, interval loop | *Writes* what nothing else was writing. Attribution catch-up — transcripts and reflog into the ledger — used to run only when the desktop app opened a repository, so hours of agent work with Waylode closed left a hole in the record that nothing on screen reported. |
 | `waylode-ptyd` | Length-prefixed frames over a Unix socket (protocol 6) | Not a control-plane entry: the Unix terminal host, started unconditionally on Unix so PTY sessions survive a quit or crash (`keep_terminals_running` defaults to `true` for managed runs). See [docs/TERMINAL_HOST.md](docs/TERMINAL_HOST.md). |
 | `waylode-worktree` | CLI (`--json` or human text) | Standalone zero-copy worktree & `--cone` sparse-checkout orchestrator, DevMap `StackedStore` (`delta.sqlite`) overlay sync, `<git-common-dir>/gitpulse/lanes/` multi-agent coordination bus, `land-batch` merge train, listing and sweeping of ODB conflict proposals (`proposals`), and 6-point merge/prune driver. See [docs/ZERO_COPY_AGENTIC_WORKTREES.md](docs/ZERO_COPY_AGENTIC_WORKTREES.md). |

@@ -14,6 +14,8 @@
  *   3. No tracked documentation file states a stale total, waylode_*, or devmap_*
  *      tool count (while preserving historical v0.2.0-beta.1 66-tool gitpulse_* notes),
  *      or a stale resource or facet count (src-tauri/src/mcp/resources.rs).
+ *      Counts of waylode_* and devmap_*, and totals stated with them or "on `main`",
+ *      are checked on beta.1 lines too: that release had neither prefix.
  *   4. Every relative Markdown link across README.md, docs/**\/*.md, and wiki/**\/*.md
  *      resolves to an existing file (skipping fenced code blocks and inline code spans,
  *      and URL-decoding encoded spaces such as %20).
@@ -344,70 +346,53 @@ export function checkStaleToolCounts({
   waylodeCount,
   devmapCount,
 }) {
+  // Counts that are always about the current server, also on a line that mentions
+  // beta.1: that release's tools were `gitpulse_*`, and it had no waylode_* or devmap_*.
+  /** @type {Array<{ pattern: RegExp, count: number, unit: string }>} */
+  const current = [
+    // "<N> tools (<W> waylode_*", "<N> tools: <W> waylode_*" and "<N> tools on `main`"
+    {
+      pattern: /\b(\d+)\s+(?:MCP\s+)?tools\b(?=\*{0,2}(?:\s+on\s+`main`|\s*[(:]\s*`?\d+\s+`?waylode_\*))/gi,
+      count: total,
+      unit: "tools",
+    },
+    // "<N> on `main` (66 in beta.1)", the short form next to the older count
+    { pattern: /\b(\d+)\s+on\s+`main`(?=\s+\(66 in beta\.1\))/gi, count: total, unit: "tools on `main`" },
+    { pattern: /\b(\d+)\s+`?waylode_\*/gi, count: waylodeCount, unit: "waylode_*" },
+    { pattern: /\b(\d+)\s+`?devmap_\*/gi, count: devmapCount, unit: "devmap_*" },
+    // What is left when the devmap_* tools are turned off
+    {
+      pattern: /\b(\d+)\s+with\s+`WAYLODE_MCP_NO_DEVMAP=1`/gi,
+      count: waylodeCount,
+      unit: "with `WAYLODE_MCP_NO_DEVMAP=1`",
+    },
+  ];
+  // "<N> MCP tools" alone can be about beta.1, so it is read only where the line is not.
+  const anyRelease = {
+    pattern: /\b(\d+)\s+(?:canonical\s+)?(?:Waylode\s+)?MCP\s+tools\b/gi,
+    count: total,
+    unit: "MCP tools",
+  };
+
   /** @type {Array<{ file: string, line: number, found: string, expected: string }>} */
   const issues = [];
 
   for (const relPath of trackedFiles) {
     const absPath = path.join(rootDir, relPath);
     if (!existsSync(absPath)) continue;
-    const content = readFileSync(absPath, "utf8");
-    const lines = maskFencedCodeLines(content);
+    const lines = maskFencedCodeLines(readFileSync(absPath, "utf8"));
 
     for (let idx = 0; idx < lines.length; idx++) {
       const line = lines[idx];
-      if (!line || isHistoricalOrDoNotSayLine(line)) continue;
-
-      // 1. Explicit "<N> MCP tools" or "<N> canonical MCP tools"
-      for (const m of line.matchAll(/\b(\d+)\s+(?:canonical\s+)?(?:Waylode\s+)?MCP\s+tools\b/gi)) {
-        const found = Number(m[1]);
-        if (found !== total) {
-          issues.push({
-            file: relPath,
-            line: idx + 1,
-            found: m[0],
-            expected: `${total} MCP tools`,
-          });
-        }
-      }
-
-      // 2. Explicit "<N> waylode_*" tool counts
-      for (const m of line.matchAll(/\b(\d+)\s+`?waylode_\*`?/gi)) {
-        const found = Number(m[1]);
-        if (found !== waylodeCount) {
-          issues.push({
-            file: relPath,
-            line: idx + 1,
-            found: m[0],
-            expected: `${waylodeCount} waylode_*`,
-          });
-        }
-      }
-
-      // 3. Explicit "<N> devmap_*" tool counts (skip subset counts like "all 9 devmap_*")
-      for (const m of line.matchAll(/\b(\d+)\s+`?devmap_\*`?/gi)) {
-        const found = Number(m[1]);
-        if (found !== devmapCount) {
-          issues.push({
-            file: relPath,
-            line: idx + 1,
-            found: m[0],
-            expected: `${devmapCount} devmap_*`,
-          });
-        }
-      }
-
-      // 4. "<N> tools (<W> waylode_* + <D> devmap_*)" total check
-      for (const m of line.matchAll(
-        /\b(\d+)\s+tools\s*\(\s*(\d+)\s+`?waylode_\*`?\s*(?:\+|and)\s*(\d+)\s+`?devmap_\*`?/gi,
-      )) {
-        const foundTotal = Number(m[1]);
-        if (foundTotal !== total) {
-          issues.push({
-            file: relPath,
-            line: idx + 1,
-            found: m[0],
-            expected: `${total} tools (${waylodeCount} waylode_* + ${devmapCount} devmap_*)`,
-          });
+      if (!line) continue;
+      const rules = isHistoricalOrDoNotSayLine(line) ? current : [...current, anyRelease];
+      /** @type {Set<number>} one report per number, though two patterns can match it */
+      const reported = new Set();
+      for (const { pattern, count, unit } of rules) {
+        for (const m of line.matchAll(pattern)) {
+          if (Number(m[1]) === count || reported.has(m.index)) continue;
+          reported.add(m.index);
+          issues.push({ file: relPath, line: idx + 1, found: m[0], expected: `${count} ${unit}` });
         }
       }
     }
@@ -435,7 +420,7 @@ export function checkStaleResourceCounts({ rootDir, trackedFiles, total, facetCo
     if (!existsSync(absPath)) continue;
     const text = maskFencedCodeLines(readFileSync(absPath, "utf8")).join("\n");
     // A count of `waylode://` resources is read with or without its facets.
-    const claims = /\b(\d+)\s+(?:`?waylode:\/\/`?\s+resources\b(?:\s+\((\d+)\s+facets\b)?|resources\s+\((\d+)\s+facets\b)/g;
+    const claims = /\b(\d+)\s+(?:`?waylode:\/\/`?\s+resources\b(?:(?:\s+\(|\s*:\s*)(\d+)\s+facets\b)?|resources(?:\s+\(|\s*:\s*)(\d+)\s+facets\b)/g;
     for (const m of text.matchAll(claims)) {
       const facets = m[2] ?? m[3];
       if (Number(m[1]) === total && (facets === undefined || Number(facets) === facetCount)) continue;

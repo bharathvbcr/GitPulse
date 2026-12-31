@@ -115,7 +115,7 @@ These are the most important changes. Several of them stop Waylode from removing
 - Waylode does not land where a Git commit hook is set up, because the hook would not run. It says so; merge with Git instead.
 - Waylode remembers that a change failed its tests only within the same batch. If you submit it again, a smaller selection of tests may run. To run all tests every time, set `scratch_verification_policy = "require_full_suite"` under `[land_queue]` in `.waylode/ci.toml`.
 - Automatic conflict resolution cannot see that two edits depend on each other if the text does not show it. Only your tests can find that.
-- If you turn on "Settle simple conflicts by rule" (off by default), merging a single branch does not run the repository checks on the result first. The Land Queue does. Check the files Waylode names. A fix is planned for beta 3.
+- If you turn on "Settle simple conflicts by rule" (off by default), a restack does not run the repository checks on what it settled. A merge does, and in a repository without check steps it settles nothing. Check the files Waylode names.
 
 **With Manvi installed**
 
