@@ -979,7 +979,7 @@ fn common_dir_hash(common_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
-    format!("{digest:x}")[..16].to_string()
+    waylode_protocol::canonical::hex_encode(&digest)[..16].to_string()
 }
 
 /// Returns the legacy `<git-common-dir>/waylode-hooks` directory used before
