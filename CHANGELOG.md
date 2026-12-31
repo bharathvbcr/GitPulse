@@ -92,6 +92,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Scrollbars on macOS follow text that changes in place.** When a file or diff got a
   longer line but kept its number of lines, the sideways scrollbar was missing or had the
   wrong size until you scrolled, and so was the vertical one with wrapped lines.
+- **Reversing a swipe on macOS scrolls one thing.** When a swipe reached the end of a list
+  and went on to scroll the page around it, turning back without lifting moved the list and
+  the page together. The page now keeps that swipe while it can scroll.
 - **One Escape closes one thing over a pull request.** With a menu or a repository tab's
   hover card open, Escape closed it and the pull request behind it. It now closes only the
   menu or card.
