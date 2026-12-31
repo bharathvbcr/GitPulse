@@ -49,6 +49,67 @@ export const PERSISTED_METRIC_KEYS = /** @type {const} */ ([
   "disk_bytes",
   "noise_floor_ns",
 ]);
+/** Benches whose committed baseline rows must carry all `PERSISTED_METRIC_KEYS`. */
+export const RESOURCE_METRIC_REQUIRED_BENCHES = new Set([
+  "fleet_coordination",
+  "fleet_coordination_production",
+]);
+
+/**
+ * Checks whether a committed baseline carries complete resource/noise-floor
+ * metrics (`cpu_ms`, `rss_kib`, `disk_bytes`, `noise_floor_ns`) on every row
+ * of benches that emit them (or all benches when `allBenches` is true), and
+ * flags baselines explicitly marked `reseed_required: true`.
+ * @param {any} baseline
+ * @param {{ allBenches?: boolean }} [options]
+ */
+export function checkBaselineSchemaCompleteness(baseline, options = {}) {
+  /** @type {{ bench: string, row: string, missingKeys: string[] }[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const issues = [];
+  if (!baseline || baseline.schema !== SCHEMA || typeof baseline.benches !== "object") {
+    issues.push("the baseline is not a schema-1 baseline file");
+    return {
+      complete: false,
+      reseedRequired: false,
+      reseedReason: null,
+      missing,
+      issues,
+    };
+  }
+  const reseedRequired = baseline.reseed_required === true;
+  const reseedReason = typeof baseline.reseed_reason === "string" ? baseline.reseed_reason : null;
+  if (reseedRequired) {
+    issues.push(
+      `baseline ${baseline.runner_class ?? "unknown"} is marked reseed_required=true` +
+        (reseedReason ? ` (${reseedReason})` : ""),
+    );
+  }
+  for (const [bench, entry] of Object.entries(baseline.benches)) {
+    if (!options.allBenches && !RESOURCE_METRIC_REQUIRED_BENCHES.has(bench)) continue;
+    const rows = /** @type {any} */ (entry)?.rows ?? {};
+    for (const [rowName, row] of Object.entries(rows)) {
+      const metrics = /** @type {any} */ (row)?.metrics;
+      const missingKeys = PERSISTED_METRIC_KEYS.filter(
+        (key) => typeof metrics?.[key] !== "number" || !Number.isFinite(metrics[key]),
+      );
+      if (missingKeys.length > 0) {
+        missing.push({ bench, row: rowName, missingKeys });
+        issues.push(
+          `${bench} / ${rowName}: stale baseline row missing required metrics (${missingKeys.join(", ")})`,
+        );
+      }
+    }
+  }
+  return {
+    complete: missing.length === 0 && !reseedRequired,
+    reseedRequired,
+    reseedReason,
+    missing,
+    issues,
+  };
+}
 
 /** @param {unknown} error */
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
@@ -236,6 +297,7 @@ function extractNoiseFloorNs(report) {
  *   ratio?: number,
  *   floorUs?: number,
  *   strictNew?: boolean,
+ *   requireCompleteMetrics?: boolean,
  *   resourceRatio?: number,
  *   cpuRatio?: number,
  *   rssRatio?: number,
@@ -290,6 +352,16 @@ export function compare(baseline, results, options = {}) {
   };
   if (!baseline || baseline.schema !== SCHEMA || typeof baseline.benches !== "object") {
     return { code: 2, failures: ["the baseline is not a schema-1 baseline file"], notes, summary };
+  }
+  const completeness = checkBaselineSchemaCompleteness(baseline);
+  if (options.requireCompleteMetrics && !completeness.complete) {
+    return { code: 2, failures: completeness.issues, notes, summary };
+  }
+  if (completeness.reseedRequired) {
+    notes.push(
+      `baseline ${baseline.runner_class ?? "unknown"} is marked reseed_required=true` +
+        (completeness.reseedReason ? ` (${completeness.reseedReason})` : ""),
+    );
   }
   for (const report of Object.values(results)) {
     if (report.runner_class !== baseline.runner_class) {
@@ -482,8 +554,8 @@ function fmtMetric(key, value) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, resourceRatio?: number, cpuRatio?: number, rssRatio?: number, diskRatio?: number, strictNew: boolean, counterOnly: boolean }} */
-  const out = { strictNew: false, counterOnly: false };
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, checkBaseline?: string, ratio?: number, floorUs?: number, resourceRatio?: number, cpuRatio?: number, rssRatio?: number, diskRatio?: number, strictNew: boolean, requireCompleteMetrics: boolean, counterOnly: boolean }} */
+  const out = { strictNew: false, requireCompleteMetrics: false, counterOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -494,6 +566,7 @@ export function parseArgs(argv) {
     if (arg === "--results") out.results = value();
     else if (arg === "--baseline") out.baseline = value();
     else if (arg === "--write-baseline") out.writeBaseline = value();
+    else if (arg === "--check-baseline") out.checkBaseline = value();
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--resource-ratio") out.resourceRatio = Number(value());
@@ -501,8 +574,15 @@ export function parseArgs(argv) {
     else if (arg === "--rss-ratio") out.rssRatio = Number(value());
     else if (arg === "--disk-ratio") out.diskRatio = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
+    else if (arg === "--require-complete-metrics") out.requireCompleteMetrics = true;
     else if (arg === "--counter-only") out.counterOnly = true;
     else throw new Error(`unknown argument ${arg}`);
+  }
+  if (out.checkBaseline) {
+    if (out.baseline || out.writeBaseline || out.results) {
+      throw new Error("--check-baseline cannot be combined with --results, --baseline, or --write-baseline");
+    }
+    return out;
   }
   if (!out.results) throw new Error("--results <dir> is required");
   if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
@@ -561,6 +641,26 @@ export function main(argv) {
     console.error(`bench-compare: ${messageOf(error)}`);
     return 2;
   }
+  if (args.checkBaseline) {
+    if (!existsSync(args.checkBaseline)) {
+      console.error(`bench-compare: baseline ${args.checkBaseline} does not exist`);
+      return 2;
+    }
+    let baseline;
+    try {
+      baseline = JSON.parse(readFileSync(args.checkBaseline, "utf8"));
+    } catch (error) {
+      console.error(`bench-compare: ${args.checkBaseline}: ${messageOf(error)}`);
+      return 2;
+    }
+    const completeness = checkBaselineSchemaCompleteness(baseline);
+    if (!completeness.complete) {
+      for (const issue of completeness.issues) console.error(`FAIL: ${issue}`);
+      return 1;
+    }
+    console.log(`OK: baseline ${args.checkBaseline} (${baseline.runner_class}) has complete resource and noise-floor metrics`);
+    return 0;
+  }
   let results;
   try {
     results = loadResults(/** @type {string} */ (args.results));
@@ -605,6 +705,7 @@ export function main(argv) {
     rssRatio: args.rssRatio,
     diskRatio: args.diskRatio,
     strictNew: args.strictNew,
+    requireCompleteMetrics: args.requireCompleteMetrics,
   });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);

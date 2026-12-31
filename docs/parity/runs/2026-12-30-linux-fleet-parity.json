@@ -1,0 +1,944 @@
+{
+  "schema": 1,
+  "report": "fleet_coordination_competitor_parity",
+  "generated_at": "2026-12-30",
+  "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_count": 4,
+  "runner_class": "linux-x86_64",
+  "mode": "smoke",
+  "scales": [
+    10,
+    50,
+    100
+  ],
+  "paid_accounts_required": 0,
+  "plain_git_compatible_only": true,
+  "pinned_tools": {
+    "git-town": {
+      "version": "24.3.0",
+      "sha256": "541e1a8d3147c53fcc231244afa5aa5fafc0e0f00003a6a218555be8384bb90d",
+      "fallback": false
+    },
+    "wt": {
+      "version": "0.86.0",
+      "sha256": "e04548e77d62be50afccf9117acbac1daf51f0f882e1b2718b5bf9def84488a2",
+      "fallback": false
+    },
+    "gtr": {
+      "version": "3.3.1",
+      "sha256": "bbf47f4de0f1cba79b4b3d94fe07b93e319c35c26e1f1968c016682deb086f2f",
+      "fallback": false
+    }
+  },
+  "arms": {
+    "waylode_unthrottled": {
+      "10": {
+        "counters": {
+          "attributed_commits": 10,
+          "branches": 10,
+          "collisions_caught_before_landing": 2,
+          "git_processes": 126,
+          "landed_branches": 8,
+          "lanes_updated": 10,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 10,
+          "worktrees": 10
+        },
+        "max_ns": 990565456,
+        "metric_ranges": {
+          "cpu_ms": [
+            938.902,
+            1026.713
+          ],
+          "disk_bytes": [
+            685391,
+            685391
+          ],
+          "noise_floor_ns": [
+            81653,
+            81653
+          ],
+          "rss_kib": [
+            88604,
+            95120
+          ],
+          "setup_ms": [
+            1011.321546,
+            1011.321546
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 989.76,
+          "disk_bytes": 685391,
+          "noise_floor_ns": 81653,
+          "rss_kib": 92316,
+          "setup_ms": 1011.321546
+        },
+        "min_ns": 896575357,
+        "n": 3,
+        "p50_ns": 946232258,
+        "p95_ns": 990565456,
+        "spread_ns": 93990099,
+        "time_gated": true
+      },
+      "50": {
+        "counters": {
+          "attributed_commits": 50,
+          "branches": 50,
+          "collisions_caught_before_landing": 90,
+          "git_processes": 481,
+          "landed_branches": 40,
+          "lanes_updated": 50,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 50,
+          "worktrees": 50
+        },
+        "max_ns": 4423913810,
+        "metric_ranges": {
+          "cpu_ms": [
+            4264.338000000001,
+            4719.954
+          ],
+          "disk_bytes": [
+            2288937,
+            2288937
+          ],
+          "noise_floor_ns": [
+            74983,
+            74983
+          ],
+          "rss_kib": [
+            89504,
+            92808
+          ],
+          "setup_ms": [
+            5076.152983,
+            5076.152983
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 4461.88,
+          "disk_bytes": 2288937,
+          "noise_floor_ns": 74983,
+          "rss_kib": 91052,
+          "setup_ms": 5076.152983
+        },
+        "min_ns": 4032941529,
+        "n": 3,
+        "p50_ns": 4179997803,
+        "p95_ns": 4423913810,
+        "spread_ns": 390972281,
+        "time_gated": true
+      },
+      "100": {
+        "counters": {
+          "attributed_commits": 100,
+          "branches": 100,
+          "collisions_caught_before_landing": 128,
+          "git_processes": 924,
+          "landed_branches": 80,
+          "lanes_updated": 100,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 100,
+          "worktrees": 100
+        },
+        "max_ns": 10127138803,
+        "metric_ranges": {
+          "cpu_ms": [
+            9647.051,
+            10746.003
+          ],
+          "disk_bytes": [
+            4533297,
+            4533297
+          ],
+          "noise_floor_ns": [
+            33491,
+            33491
+          ],
+          "rss_kib": [
+            90500,
+            94896
+          ],
+          "setup_ms": [
+            11027.419565,
+            11027.419565
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 10222.778,
+          "disk_bytes": 4533297,
+          "noise_floor_ns": 33491,
+          "rss_kib": 92064,
+          "setup_ms": 11027.419565
+        },
+        "min_ns": 8975984752,
+        "n": 3,
+        "p50_ns": 9526713636,
+        "p95_ns": 10127138803,
+        "spread_ns": 1151154051,
+        "time_gated": true
+      }
+    },
+    "waylode_production": {
+      "10": {
+        "counters": {
+          "attributed_commits": 10,
+          "branches": 10,
+          "collisions_caught_before_landing": 2,
+          "landed_branches": 8,
+          "lanes_updated": 10,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 10,
+          "spawn_gate_burst": 192,
+          "spawn_gate_per_sec": 8,
+          "verify_in_scratch": 1,
+          "worktrees": 10
+        },
+        "max_ns": 18074452662,
+        "metric_ranges": {
+          "cpu_ms": [
+            1203.242,
+            1424.974
+          ],
+          "disk_bytes": [
+            85255,
+            85255
+          ],
+          "git_processes": [
+            139,
+            146
+          ],
+          "noise_floor_ns": [
+            111445,
+            111445
+          ],
+          "rss_kib": [
+            51756,
+            98248
+          ],
+          "setup_ms": [
+            1008.897285,
+            1008.897285
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 1424.974,
+          "disk_bytes": 85255,
+          "git_processes": 146,
+          "noise_floor_ns": 111445,
+          "rss_kib": 98248,
+          "setup_ms": 1008.897285
+        },
+        "min_ns": 18003313476,
+        "n": 2,
+        "p50_ns": 18074452662,
+        "p95_ns": 18074452662,
+        "spread_ns": 71139186,
+        "time_gated": true
+      },
+      "50": {
+        "counters": {
+          "attributed_commits": 50,
+          "branches": 50,
+          "collisions_caught_before_landing": 90,
+          "landed_branches": 40,
+          "lanes_updated": 50,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 50,
+          "spawn_gate_burst": 192,
+          "spawn_gate_per_sec": 8,
+          "verify_in_scratch": 1,
+          "worktrees": 50
+        },
+        "max_ns": 67199752216,
+        "metric_ranges": {
+          "cpu_ms": [
+            5048.746999999999,
+            5315.630999999999
+          ],
+          "disk_bytes": [
+            345473,
+            345473
+          ],
+          "git_processes": [
+            495,
+            538
+          ],
+          "noise_floor_ns": [
+            120282,
+            120282
+          ],
+          "rss_kib": [
+            65508,
+            88736
+          ],
+          "setup_ms": [
+            51414.857707999996,
+            51414.857707999996
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 5315.630999999999,
+          "disk_bytes": 345473,
+          "git_processes": 538,
+          "noise_floor_ns": 120282,
+          "rss_kib": 88736,
+          "setup_ms": 51414.857707999996
+        },
+        "min_ns": 62004828573,
+        "n": 2,
+        "p50_ns": 67199752216,
+        "p95_ns": 67199752216,
+        "spread_ns": 5194923643,
+        "time_gated": true
+      },
+      "100": {
+        "counters": {
+          "attributed_commits": 100,
+          "branches": 100,
+          "collisions_caught_before_landing": 128,
+          "landed_branches": 80,
+          "lanes_updated": 100,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 100,
+          "spawn_gate_burst": 192,
+          "spawn_gate_per_sec": 8,
+          "verify_in_scratch": 1,
+          "worktrees": 100
+        },
+        "max_ns": 128005560263,
+        "metric_ranges": {
+          "cpu_ms": [
+            10616.6,
+            10668.88
+          ],
+          "disk_bytes": [
+            719619,
+            719619
+          ],
+          "git_processes": [
+            924,
+            1019
+          ],
+          "noise_floor_ns": [
+            62355,
+            62355
+          ],
+          "rss_kib": [
+            75680,
+            90580
+          ],
+          "setup_ms": [
+            125110.636571,
+            125110.636571
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 10668.88,
+          "disk_bytes": 719619,
+          "git_processes": 1019,
+          "noise_floor_ns": 62355,
+          "rss_kib": 90580,
+          "setup_ms": 125110.636571
+        },
+        "min_ns": 116029189109,
+        "n": 2,
+        "p50_ns": 128005560263,
+        "p95_ns": 128005560263,
+        "spread_ns": 11976371154,
+        "time_gated": true
+      }
+    },
+    "plain_git": {
+      "10": {
+        "counters": {
+          "branches": 10,
+          "collisions_caught_before_landing": 0,
+          "git_processes": 27,
+          "landed_branches": 8,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 20,
+          "worktrees": 10
+        },
+        "max_ns": 110132180,
+        "metric_ranges": {
+          "cpu_ms": [
+            107.722,
+            110.808
+          ],
+          "disk_bytes": [
+            67265,
+            67265
+          ],
+          "noise_floor_ns": [
+            81653,
+            81653
+          ],
+          "rss_kib": [
+            88604,
+            95120
+          ],
+          "setup_ms": [
+            371.39302299999997,
+            371.39302299999997
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 107.871,
+          "disk_bytes": 67265,
+          "noise_floor_ns": 81653,
+          "rss_kib": 90500,
+          "setup_ms": 371.39302299999997
+        },
+        "min_ns": 106103820,
+        "n": 3,
+        "p50_ns": 106509034,
+        "p95_ns": 110132180,
+        "spread_ns": 4028360,
+        "time_gated": true
+      },
+      "50": {
+        "counters": {
+          "branches": 50,
+          "collisions_caught_before_landing": 0,
+          "git_processes": 131,
+          "landed_branches": 40,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 100,
+          "worktrees": 50
+        },
+        "max_ns": 571579779,
+        "metric_ranges": {
+          "cpu_ms": [
+            555.684,
+            566.57
+          ],
+          "disk_bytes": [
+            212613,
+            212613
+          ],
+          "noise_floor_ns": [
+            74983,
+            74983
+          ],
+          "rss_kib": [
+            89504,
+            92808
+          ],
+          "setup_ms": [
+            1566.413423,
+            1566.413423
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 566.269,
+          "disk_bytes": 212613,
+          "noise_floor_ns": 74983,
+          "rss_kib": 91052,
+          "setup_ms": 1566.413423
+        },
+        "min_ns": 549660885,
+        "n": 3,
+        "p50_ns": 564556140,
+        "p95_ns": 571579779,
+        "spread_ns": 21918894,
+        "time_gated": true
+      },
+      "100": {
+        "counters": {
+          "branches": 100,
+          "collisions_caught_before_landing": 0,
+          "git_processes": 261,
+          "landed_branches": 80,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 200,
+          "worktrees": 100
+        },
+        "max_ns": 1196170281,
+        "metric_ranges": {
+          "cpu_ms": [
+            1193.905,
+            1197.778
+          ],
+          "disk_bytes": [
+            391719,
+            391719
+          ],
+          "noise_floor_ns": [
+            33491,
+            33491
+          ],
+          "rss_kib": [
+            90500,
+            94896
+          ],
+          "setup_ms": [
+            3313.257766,
+            3313.257766
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 1194.559,
+          "disk_bytes": 391719,
+          "noise_floor_ns": 33491,
+          "rss_kib": 92064,
+          "setup_ms": 3313.257766
+        },
+        "min_ns": 1193095848,
+        "n": 3,
+        "p50_ns": 1195590817,
+        "p95_ns": 1196170281,
+        "spread_ns": 3074433,
+        "time_gated": true
+      }
+    },
+    "git_town": {
+      "10": {
+        "counters": {
+          "branches": 10,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 8,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 24,
+          "worktrees": 10
+        },
+        "max_ns": 1197480426,
+        "metric_ranges": {
+          "cpu_ms": [
+            1344.374,
+            1367.225
+          ],
+          "disk_bytes": [
+            143685,
+            145598
+          ],
+          "noise_floor_ns": [
+            81653,
+            81653
+          ],
+          "rss_kib": [
+            88604,
+            92316
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 1358.523,
+          "disk_bytes": 145204,
+          "noise_floor_ns": 81653,
+          "rss_kib": 90500
+        },
+        "min_ns": 1175689820,
+        "n": 3,
+        "p50_ns": 1196837313,
+        "p95_ns": 1197480426,
+        "spread_ns": 21790606,
+        "time_gated": false
+      },
+      "50": {
+        "counters": {
+          "branches": 50,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 40,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 104,
+          "worktrees": 50
+        },
+        "max_ns": 6217366456,
+        "metric_ranges": {
+          "cpu_ms": [
+            6875.449,
+            7097.813999999999
+          ],
+          "disk_bytes": [
+            492730,
+            503768
+          ],
+          "noise_floor_ns": [
+            74983,
+            74983
+          ],
+          "rss_kib": [
+            89504,
+            92808
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 6938.139999999999,
+          "disk_bytes": 498249,
+          "noise_floor_ns": 74983,
+          "rss_kib": 91052
+        },
+        "min_ns": 6043781618,
+        "n": 3,
+        "p50_ns": 6066880628,
+        "p95_ns": 6217366456,
+        "spread_ns": 173584838,
+        "time_gated": false
+      },
+      "100": {
+        "counters": {
+          "branches": 100,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 80,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 204,
+          "worktrees": 100
+        },
+        "max_ns": 13049657765,
+        "metric_ranges": {
+          "cpu_ms": [
+            14502.477,
+            14726.506000000001
+          ],
+          "disk_bytes": [
+            1030759,
+            1051797
+          ],
+          "noise_floor_ns": [
+            33491,
+            33491
+          ],
+          "rss_kib": [
+            90500,
+            94896
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 14598.779999999999,
+          "disk_bytes": 1041278,
+          "noise_floor_ns": 33491,
+          "rss_kib": 92032
+        },
+        "min_ns": 12871683296,
+        "n": 3,
+        "p50_ns": 12942453971,
+        "p95_ns": 13049657765,
+        "spread_ns": 177974469,
+        "time_gated": false
+      }
+    },
+    "wt": {
+      "10": {
+        "counters": {
+          "branches": 10,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 8,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 21,
+          "worktrees": 10
+        },
+        "max_ns": 1687580721,
+        "metric_ranges": {
+          "cpu_ms": [
+            1770.491,
+            1886.371
+          ],
+          "disk_bytes": [
+            167076,
+            168991
+          ],
+          "noise_floor_ns": [
+            39626,
+            39626
+          ],
+          "rss_kib": [
+            658960,
+            662328
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 1836.206,
+          "disk_bytes": 168596,
+          "noise_floor_ns": 39626,
+          "rss_kib": 660492
+        },
+        "min_ns": 1580411573,
+        "n": 3,
+        "p50_ns": 1642699718,
+        "p95_ns": 1687580721,
+        "spread_ns": 107169148,
+        "time_gated": false
+      },
+      "50": {
+        "counters": {
+          "branches": 50,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 40,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 101,
+          "worktrees": 50
+        },
+        "max_ns": 10448296861,
+        "metric_ranges": {
+          "cpu_ms": [
+            9540.449,
+            11372.34
+          ],
+          "disk_bytes": [
+            749807,
+            760847
+          ],
+          "noise_floor_ns": [
+            94504,
+            94504
+          ],
+          "rss_kib": [
+            659876,
+            662816
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 9553.215,
+          "disk_bytes": 755327,
+          "noise_floor_ns": 94504,
+          "rss_kib": 661016
+        },
+        "min_ns": 8609136732,
+        "n": 3,
+        "p50_ns": 8693800997,
+        "p95_ns": 10448296861,
+        "spread_ns": 1839160129,
+        "time_gated": false
+      },
+      "100": {
+        "counters": {
+          "branches": 100,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 80,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 201,
+          "worktrees": 100
+        },
+        "max_ns": 18907396664,
+        "metric_ranges": {
+          "cpu_ms": [
+            20609.197,
+            20686.017
+          ],
+          "disk_bytes": [
+            1757614,
+            1778654
+          ],
+          "noise_floor_ns": [
+            115122,
+            115122
+          ],
+          "rss_kib": [
+            660492,
+            663536
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 20627.474,
+          "disk_bytes": 1768134,
+          "noise_floor_ns": 115122,
+          "rss_kib": 661948
+        },
+        "min_ns": 18798304912,
+        "n": 3,
+        "p50_ns": 18848504406,
+        "p95_ns": 18907396664,
+        "spread_ns": 109091752,
+        "time_gated": false
+      }
+    },
+    "gtr": {
+      "10": {
+        "counters": {
+          "branches": 10,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 8,
+          "lost_or_conflicting_work": 2,
+          "setup_steps": 21,
+          "worktrees": 10
+        },
+        "max_ns": 5779983338,
+        "metric_ranges": {
+          "cpu_ms": [
+            4969.866,
+            6050.995999999999
+          ],
+          "disk_bytes": [
+            129044,
+            130959
+          ],
+          "noise_floor_ns": [
+            32300,
+            32300
+          ],
+          "rss_kib": [
+            88532,
+            91620
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 4985.63,
+          "disk_bytes": 130564,
+          "noise_floor_ns": 32300,
+          "rss_kib": 90456
+        },
+        "min_ns": 4762845823,
+        "n": 3,
+        "p50_ns": 4805034079,
+        "p95_ns": 5779983338,
+        "spread_ns": 1017137515,
+        "time_gated": false
+      },
+      "50": {
+        "counters": {
+          "branches": 50,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 40,
+          "lost_or_conflicting_work": 10,
+          "setup_steps": 101,
+          "worktrees": 50
+        },
+        "max_ns": 22273880318,
+        "metric_ranges": {
+          "cpu_ms": [
+            23028.263,
+            23200.263
+          ],
+          "disk_bytes": [
+            486227,
+            497267
+          ],
+          "noise_floor_ns": [
+            307809,
+            307809
+          ],
+          "rss_kib": [
+            89140,
+            92308
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 23199.391,
+          "disk_bytes": 491747,
+          "noise_floor_ns": 307809,
+          "rss_kib": 90776
+        },
+        "min_ns": 22127525961,
+        "n": 3,
+        "p50_ns": 22232906613,
+        "p95_ns": 22273880318,
+        "spread_ns": 146354357,
+        "time_gated": false
+      },
+      "100": {
+        "counters": {
+          "branches": 100,
+          "collisions_caught_before_landing": 0,
+          "landed_branches": 80,
+          "lost_or_conflicting_work": 20,
+          "setup_steps": 201,
+          "worktrees": 100
+        },
+        "max_ns": 44701335764,
+        "metric_ranges": {
+          "cpu_ms": [
+            45837.975,
+            46553.948
+          ],
+          "disk_bytes": [
+            1032654,
+            1053694
+          ],
+          "noise_floor_ns": [
+            138307,
+            138307
+          ],
+          "rss_kib": [
+            90456,
+            93664
+          ]
+        },
+        "metrics": {
+          "cpu_ms": 46080.306,
+          "disk_bytes": 1043174,
+          "noise_floor_ns": 138307,
+          "rss_kib": 91008
+        },
+        "min_ns": 43900204857,
+        "n": 3,
+        "p50_ns": 44227078787,
+        "p95_ns": 44701335764,
+        "spread_ns": 801130907,
+        "time_gated": false
+      }
+    }
+  },
+  "oss_cli_baseline": {
+    "bench": "competitor_parity_oss",
+    "noise_floor_ns": 122263,
+    "rows": {
+      "git log --topo-order -n 2000": {
+        "n": 3,
+        "min_ns": 170075464,
+        "p50_ns": 187107428,
+        "p95_ns": 197504557,
+        "max_ns": 197504557,
+        "spread_ns": 27429093,
+        "time_gated": false,
+        "counters": {
+          "output_bytes": 342448
+        },
+        "metrics": {
+          "spread_ns": 27429093,
+          "noise_floor_ns": 122263,
+          "ab_interleaved": 1
+        },
+        "metric_ranges": {}
+      },
+      "git status --porcelain=v2": {
+        "n": 3,
+        "min_ns": 41814315,
+        "p50_ns": 42418364,
+        "p95_ns": 60389798,
+        "max_ns": 60389798,
+        "spread_ns": 18575483,
+        "time_gated": false,
+        "counters": {
+          "output_bytes": 1474
+        },
+        "metrics": {
+          "spread_ns": 18575483,
+          "noise_floor_ns": 122263,
+          "ab_interleaved": 1
+        },
+        "metric_ranges": {}
+      },
+      "noise_floor null A": {
+        "n": 3,
+        "min_ns": 5082968,
+        "p50_ns": 5533905,
+        "p95_ns": 5813077,
+        "max_ns": 5813077,
+        "spread_ns": 730109,
+        "time_gated": false,
+        "counters": {},
+        "metrics": {
+          "spread_ns": 730109
+        },
+        "metric_ranges": {}
+      },
+      "noise_floor null B": {
+        "n": 3,
+        "min_ns": 4960705,
+        "p50_ns": 5526955,
+        "p95_ns": 5726357,
+        "max_ns": 5726357,
+        "spread_ns": 765652,
+        "time_gated": false,
+        "counters": {},
+        "metrics": {
+          "spread_ns": 765652
+        },
+        "metric_ranges": {}
+      }
+    }
+  }
+}
