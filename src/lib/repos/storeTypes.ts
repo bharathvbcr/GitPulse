@@ -431,6 +431,15 @@ export interface RepoSession {
  */
 export type RepoStatusViewState = "loading" | "error" | "stale" | "clean" | "dirty";
 
+/**
+ * One-shot error notification forwarded to toasts and diagnostics without
+ * overwriting persistent repository health (`RepoSession.error` / `RepoState.error`).
+ */
+export interface RepoErrorNotice {
+  readonly id: number;
+  readonly message: string;
+}
+
 export interface RepoState {
   openTabs: OpenRepoTab[];
   activeTabId: string | null;
@@ -506,6 +515,8 @@ export interface RepoState {
   terminalOpen: boolean;
   isLoading: boolean;
   error: string | null;
+  /** Transient one-shot error notification for toasts and diagnostics; never clears `error`. */
+  errorNotice: RepoErrorNotice | null;
   /** Active session needs trust before Git or background work may run. */
   trustRequired: boolean;
   isAmending: boolean;
@@ -545,6 +556,7 @@ export interface InternalState {
   workspace: WorkspaceTabs;
   sessions: Record<string, RepoSession>;
   workspaceError: string | null;
+  errorNotice: RepoErrorNotice | null;
 }
 
 export interface RepoStoreDeps {

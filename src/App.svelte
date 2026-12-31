@@ -455,22 +455,23 @@
     });
   });
 
-  // Forward legacy repoStore.error to the centralized toast queue AND to the
-  // diagnostics ring.
+  // Forward transient repoStore.errorNotice events to the centralized toast
+  // queue AND to the diagnostics ring without clearing persistent
+  // $repoStore.error repository health states.
   //
   // The toast alone was the only record a failed git operation left. It used
   // to expire after eight seconds and take the message with it, so a user who
   // looked away had nothing to report and nothing to copy. Diagnostics already
   // captures uncaught errors, rejections and console output; a store error is
   // the same class of event and belongs in the same log.
-  const repoError = $derived($repoStore.error);
+  const repoErrorNotice = $derived($repoStore.errorNotice);
   $effect(() => {
-    const err = repoError;
-    if (err) {
+    const notice = repoErrorNotice;
+    if (notice) {
       untrack(() => {
-        mirrorUserFacingError("repo:operation", err);
-        toastStore.error(err);
-        repoStore.setError(null);
+        mirrorUserFacingError("repo:operation", notice.message);
+        toastStore.error(notice.message);
+        repoStore.clearErrorNotice(notice.id);
       });
     }
   });
