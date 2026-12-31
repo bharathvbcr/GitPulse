@@ -145,6 +145,7 @@ fn sample_peers() -> Vec<ReconciledPeer> {
                 branch: Some(format!("feat/{id}")),
                 role: Some("worker".to_string()),
                 turn_state: "idle".to_string(),
+                end_reason: None,
                 auto_wake: false,
                 pid: None,
                 proc_start_ns: None,
@@ -160,9 +161,13 @@ fn sample_peers() -> Vec<ReconciledPeer> {
                 current_task_summary: None,
                 workspace_paths: Vec::new(),
                 artifact_dir: None,
+                callsign: None,
+                job_id: None,
+                former_ids: Vec::new(),
             },
             liveness: "live".to_string(),
             liveness_reason: None,
+            seen: None,
         })
         .collect()
 }

@@ -15,7 +15,8 @@
 
 use crate::engine::agent_bus::{self, AgentBusMessage, MAX_MESSAGE_BODY_BYTES};
 use crate::engine::git_cli::{
-    self, git_captured, git_captured_with_stdin, git_text, git_with_index,
+    self, git_captured, git_captured_with_stdin, git_captured_with_stdin_timeout, git_text,
+    git_with_index,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
@@ -794,6 +795,72 @@ pub struct Verification {
     pub commits_ahead: Option<u64>,
 }
 
+/// Why a commit id nobody here has is refused, and the way on: the usual cause is work done in
+/// another clone, whose branch was pushed and not fetched here.
+fn unknown_commit(what: &str, id: &str) -> String {
+    format!(
+        "{what} {id} names no commit in this repository; it may exist only in another clone or on a remote: fetch the branch that holds it (git fetch <remote> <branch>), then retry"
+    )
+}
+
+/// Longest [`base_on_remote`] looks. It is a hint beside an answer, not worth waiting for.
+const ON_REMOTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a remote-tracking ref of this repository contains `base`, as last fetched: `Some(true)`
+/// means another clone can fetch it, `Some(false)` that no fetched remote branch holds it, and
+/// `None`, with the reason, that this could not be told, or not in time. It never contacts a
+/// remote.
+pub fn base_on_remote(repo: &Path, base: &str) -> (Option<bool>, Option<String>) {
+    base_on_remote_within(repo, base, ON_REMOTE_BUDGET)
+}
+
+fn base_on_remote_within(
+    repo: &Path,
+    base: &str,
+    budget: std::time::Duration,
+) -> (Option<bool>, Option<String>) {
+    let until = std::time::Instant::now() + budget;
+    // Whether git named anything.
+    let ask = |args: &[&str]| -> Result<bool, String> {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let late = || "whether a remote branch holds the commit was not told in time".to_string();
+        if left.is_zero() {
+            return Err(late());
+        }
+        let ran = git_captured_with_stdin_timeout(repo, args, &[], left).map_err(|e| {
+            if std::time::Instant::now() >= until {
+                late()
+            } else {
+                e.into_message()
+            }
+        })?;
+        if ran.success {
+            Ok(!ran.stdout.trim_ascii().is_empty())
+        } else {
+            Err(String::from_utf8_lossy(&ran.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect())
+        }
+    };
+    if let Err(why) = oid("base_oid", base) {
+        return (None, Some(why));
+    }
+    let told = ask(&["for-each-ref", "--count=1", "refs/remotes/"]).and_then(|any| {
+        if !any {
+            return Err("this clone has no remote-tracking branches".into());
+        }
+        // One walk down from the base, which ends at the first commit no remote branch holds.
+        // Asking each branch whether it contains the base walks once per branch.
+        ask(&["rev-list", "--max-count=1", base, "--not", "--remotes"]).map(|ahead| !ahead)
+    });
+    match told {
+        Ok(held) => (Some(held), None),
+        Err(why) => (None, Some(why)),
+    }
+}
+
 /// Checks that `head` is a commit in this repository and descends from `base`. A claim that
 /// fails a check is `Ok` with `verified: false`; `Err` is a check that could not run, never a
 /// pass and never a failed claim.
@@ -807,9 +874,20 @@ pub fn verify_descends(repo: &Path, base: &str, head: &str) -> Result<Verificati
     if !exists.success {
         return Ok(Verification {
             verified: false,
-            reasons: vec![format!(
-                "head_oid {head} names no commit in this repository"
-            )],
+            reasons: vec![unknown_commit("head_oid", head)],
+            commits_ahead: None,
+        });
+    }
+    // A clone that never had the base cannot say what descends from it. Git answers that with
+    // an error, which would read here as a check that broke.
+    let base_object = format!("{base}^{{commit}}");
+    if !git_captured(repo, &["cat-file", "-e", &base_object])
+        .map_err(ran)?
+        .success
+    {
+        return Ok(Verification {
+            verified: false,
+            reasons: vec![unknown_commit("base_oid", base)],
             commits_ahead: None,
         });
     }
@@ -882,29 +960,40 @@ pub fn done_gate(
 /// Who may answer a stored handoff, and who hears the answer. The addressee may report any
 /// status; the delegator may only cancel; anyone else is refused. `from_peer` is self-asserted
 /// on this bus, so this stops a wrong or careless peer, not a determined impostor.
+///
+/// `peers` says which names are one peer's: a handoff may name the callsign or role its worker
+/// was launched as, and the worker answers under its peer id.
 pub fn authorize_result(
     ask: &AgentBusMessage,
+    peers: &[agent_bus::PeerRecord],
     from_peer: &str,
     status: ResultStatus,
 ) -> Result<String, String> {
     let from = from_peer.trim();
     let to = ask.to_agent.as_deref();
-    if to == Some(from) {
+    if to.is_some_and(|to| agent_bus::identity::acts_for(peers, to, from)) {
         return Ok(ask.from_agent.clone());
     }
-    if status == ResultStatus::Cancelled && ask.from_agent == from {
+    if status == ResultStatus::Cancelled
+        && agent_bus::identity::is_sender(peers, &ask.from_agent, from)
+    {
         if let Some(worker) = to {
             return Ok(worker.to_string());
         }
         return Ok(from.to_string());
     }
+    let note = if status == ResultStatus::Cancelled {
+        agent_bus::identity::role_sender_note(peers, &ask.from_agent, from)
+    } else {
+        ""
+    };
     Err(match to {
         Some(to) => format!(
-            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation",
+            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation{note}",
             ask.from_agent
         ),
         None => format!(
-            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled",
+            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled{note}",
             ask.from_agent
         ),
     })
@@ -1012,13 +1101,8 @@ pub fn open_handoffs(repo_path: &str) -> Result<Vec<OpenHandoff>, String> {
     }
     // The record is the truth where one exists: a handoff ended without a result row (a person's
     // completion in the UI posts only a `handoff_update`) is not open.
-    let ended: std::collections::HashSet<String> =
-        agent_bus::list_work_handoffs(repo_path, None, None)
-            .map_err(crate::ipc_error::CommandError::into_message)?
-            .into_iter()
-            .filter(|h| h.status.is_terminal())
-            .map(|h| h.thread_key)
-            .collect();
+    let ended = agent_bus::ended_handoff_threads(repo_path)
+        .map_err(crate::ipc_error::CommandError::into_message)?;
     open.retain(|o| !ended.contains(&o.thread_key));
     Ok(open)
 }
@@ -1528,11 +1612,50 @@ mod tests {
         let missing = verify_descends(root, &base, &"9".repeat(40)).unwrap();
         assert!(!missing.verified);
         assert!(missing.reasons[0].contains("no commit"), "{missing:?}");
+        assert!(missing.reasons[0].contains("git fetch"), "{missing:?}");
+        // A base from another clone is an unmet claim that names the fetch, not a broken check.
+        let foreign = verify_descends(root, &"9".repeat(40), &child).unwrap();
+        assert!(!foreign.verified);
+        assert!(
+            foreign.reasons[0].contains("base_oid") && foreign.reasons[0].contains("git fetch"),
+            "{foreign:?}"
+        );
         // A tree is an object but not a commit.
         let tree = run_ok(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
         assert!(!verify_descends(root, &base, &tree).unwrap().verified);
         // An abbreviation never reaches git.
         assert!(verify_descends(root, &base, &child[..12]).is_err());
+    }
+
+    #[test]
+    fn a_base_is_on_a_remote_only_as_last_fetched() {
+        let (dir, _repo) = repo_with_commit();
+        let root = dir.path();
+        let base = head_oid(root).unwrap();
+        // Without a remote-tracking branch there is nothing to answer from.
+        let (known, why) = base_on_remote(root, &base);
+        assert_eq!(known, None);
+        assert!(why.unwrap().contains("no remote-tracking"));
+
+        git_in(root, &["update-ref", "refs/remotes/origin/main", &base]);
+        assert_eq!(base_on_remote(root, &base), (Some(true), None));
+        std::fs::write(root.join("tracked.txt"), "not pushed\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "local only"]);
+        let local = head_oid(root).unwrap();
+        assert_eq!(base_on_remote(root, &local), (Some(false), None));
+        // A remote branch further on holds it too.
+        git_in(root, &["update-ref", "refs/remotes/origin/ahead", &local]);
+        git_in(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(base_on_remote(root, &base), (Some(true), None));
+
+        // Not told in time is neither answer.
+        let (late, why) = base_on_remote_within(root, &base, std::time::Duration::ZERO);
+        assert_eq!(late, None);
+        assert!(why.unwrap().contains("in time"));
+
+        let (unknown, why) = base_on_remote(root, &"9".repeat(40));
+        assert_eq!(unknown, None);
+        assert!(why.is_some());
     }
 
     #[test]

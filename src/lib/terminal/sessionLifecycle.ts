@@ -8,8 +8,9 @@ import {
   TerminalTimeoutError, createTerminalInput, sessionIsGone, terminalDeadline, type DeadlineClock,
 } from "./inputQueue";
 import { SessionCapacityError, type createSessionRegistry } from "./sessionRegistry";
-import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import { TASK_TERMINAL_STARTING, TERMINAL_ATTACH_SLOW } from "./sessionMessages";
 import type { LauncherKind } from "./tabs";
+import type { SessionEnding } from "./sessionContext";
 import { describeError } from "../ui/copy/describeFailure";
 import { protectedSkipOf, type KillOrigin } from "./killOrigin";
 import { readIpcError } from "../ipc/invoke";
@@ -126,8 +127,8 @@ export function createSessionLifecycle(options: {
   adopting?: () => boolean;
   /** Panel-owned "bring this tab on screen"; see `TerminalSessionRecord.reveal`. */
   reveal?: () => void;
-  /** Panel-owned question before a close; see `TerminalSessionRecord.confirmClose`. */
-  confirmClose?: () => Promise<boolean>;
+  /** Panel-owned question before a close, and before a restart that ends a live process; see `TerminalSessionRecord.confirmClose`. */
+  confirmClose?: (ending?: SessionEnding) => Promise<boolean>;
   /** See `TerminalSessionRecord.title`, `.taskRunId` and `.continuesRunId`. */
   title?: string;
   taskRunId?: string;
@@ -375,16 +376,18 @@ export function createSessionLifecycle(options: {
       state("starting");
       ready = await bus.prepare();
       if (disposed) { release(); return; }
-      // A timeout is visible, but an unresolved spawn still owns its slot. A
-      // retry must not spawn a duplicate, and a late success must be reclaimed.
-      watchdog = setTimeout(() => {
-        timedOut = !options.singleAttempt;
-        state("error", options.singleAttempt
-          ? TASK_TERMINAL_STARTING
-          : "Starting terminal timed out; awaiting native cleanup");
-      }, 15000);
       // Asked before the spawn, which is what takes the pending attach.
       const takingOver = Boolean(options.adopting?.());
+      // A timeout is visible, but an unresolved spawn still owns its slot. A
+      // retry must not spawn a duplicate, and a late success must be reclaimed.
+      // A session taken over was running before this tab: late, it is shown, never ended.
+      watchdog = setTimeout(() => {
+        timedOut = !options.singleAttempt && !takingOver;
+        state("error", options.singleAttempt
+          ? TASK_TERMINAL_STARTING
+          : takingOver ? TERMINAL_ATTACH_SLOW
+          : "Starting terminal timed out; awaiting native cleanup");
+      }, 15000);
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
@@ -599,9 +602,11 @@ export function createSessionLifecycle(options: {
       sentSize = { rows, cols };
     },
     /**
-     * Ends the current process (if any) and starts a new one. Never rejects:
+     * Ends the current process (if any) and starts a new one. A process still
+     * held is asked about first, as a close is (`confirmClose`), whichever
+     * button led here; with none there is nothing to ask. Never rejects:
      * resolves with what the start did, so a caller counting relaunches counts
-     * only real ones.
+     * only real ones. A declined question started nothing and is "failed".
      */
     restart(): Promise<LaunchOutcome> {
       if (restarting) return restarting;
@@ -610,6 +615,14 @@ export function createSessionLifecycle(options: {
         if (disposed) return "failed";
         lastLaunch = "failed";
         if (options.singleAttempt) { await start(true); return lastLaunch; }
+        const asked = id;
+        if (asked && options.confirmClose) {
+          if (!(await options.confirmClose("restart"))) return "failed";
+          // The host may have been showing the session again meanwhile.
+          if (starting) await starting;
+          // The answer was about that process: it may have ended, but no other is ended for it.
+          if (disposed || (id && id !== asked)) return "failed";
+        }
         await closeCurrent();
         await terminalDeadline(Promise.resolve(hooks.reset()), RENDERER_DRAIN_MS, "Draining terminal renderer", { clock: options.clock, pauseWhileHidden: true });
         await start();
@@ -651,6 +664,8 @@ export function createSessionLifecycle(options: {
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
+    /** Whether a process is held or may yet be: one that `started` never announced, or a start still unanswered. */
+    holding: () => id !== null || starting !== null,
     dispose() {
       disposed = true;
       input?.dispose();

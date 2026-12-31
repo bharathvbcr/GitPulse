@@ -105,6 +105,7 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
   import ScrollCue from "./ScrollCue.svelte";
+  import ScrollThumb from "./ScrollThumb.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { prefersReducedMotion } from "../motion/easing";
@@ -1118,6 +1119,7 @@
         {/if}
       </div>
     </div>
+    <ScrollThumb target={bodyScroller} />
     <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />
     </div>
 

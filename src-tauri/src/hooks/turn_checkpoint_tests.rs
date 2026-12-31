@@ -322,7 +322,10 @@ fn a_stop_that_ends_the_turn_takes_a_turn_end_checkpoint_and_one_that_continues_
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
+                labels: Default::default(),
                 repo_root: w.repo.to_string_lossy().into_owned(),
+                to_provider: String::new(),
             },
             std::time::SystemTime::now(),
         )

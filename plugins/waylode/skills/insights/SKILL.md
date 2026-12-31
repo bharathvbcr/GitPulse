@@ -11,7 +11,7 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **112 canonical tools** (**99 `waylode_*`** + **13 `devmap_*`**) and **4 MCP Prompts** (**64** read-only tools with `readOnlyHint: true`, and **48** mutating tools — **39** non-destructive and **9** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 13 embedded `devmap_*` tools and expose only the **99 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`). Five of them, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default.
+Waylode's `waylode-mcp` server exposes **113 canonical tools** (**100 `waylode_*`** + **13 `devmap_*`**) and **4 MCP Prompts** (**64** read-only tools with `readOnlyHint: true`, and **49** mutating tools — **40** non-destructive and **9** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 13 embedded `devmap_*` tools and expose only the **100 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`). Five of them, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default.
 
 Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`) and `waylode_stack_restack`, the Best-of-N reads and the pull request reads, which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`, `waylode_pr_merge`, `waylode_pr_execute_plan`) are marked `destructiveHint: true`.
 
@@ -30,12 +30,12 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | When |
 | --- | --- |
-| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health |
+| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health; `coordination` has live peers, jobs, open handoffs, your unread mail and agents of other hosts with their age |
 | `waylode_sessions` | Live sessions (`is_caller`, `run_id`, `tree`, `task_id`, `state`: `working`/`blocked`/`done`/`idle`/`unknown`, `state_source`, `state_age_s`) without spawning git |
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
-| `waylode_active_changes` | Detailed uncommitted file list across worktrees |
-| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
+| `waylode_active_changes` | Detailed uncommitted file list, with the `head_oid`, `branch` and `captured_at_ms` it was read at |
+| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix of worktrees and recent remote-tracking branches (`remote_branches`, as last fetched; it never fetches) (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
 | `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |

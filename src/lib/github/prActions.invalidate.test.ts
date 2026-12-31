@@ -109,22 +109,23 @@ describe("the repository on screen", () => {
 
 describe("a create that publishes its branch first", () => {
   const create = { kind: "create", title: "t", body: "", base: "main", draft: false } as const;
+  const to = { remote: "origin", url: "https://github.com/me/app.git" };
   const sent = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_pr_action").length;
 
   it("pushes only after the confirmation, and before the pull request is sent", async () => {
     let sentAtPush = -1;
-    const publish = vi.fn(async () => {
+    const push = vi.fn(async () => {
       sentAtPush = sent();
       return true;
     });
-    await confirmAndRunPrAction("/repo", create, "o/r", { headBranch: "feat/x", publish });
+    await confirmAndRunPrAction("/repo", create, "o/r", { headBranch: "feat/x", publish: { to, push } });
     expect(sentAtPush).toBe(0);
     expect(sent()).toBe(1);
 
-    publish.mockClear();
+    push.mockClear();
     confirmed.value = false;
-    await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish })).resolves.toBeNull();
-    expect(publish).not.toHaveBeenCalled();
+    await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish: { to, push } })).resolves.toBeNull();
+    expect(push).not.toHaveBeenCalled();
   });
 
   it("asks the host whether it may be opened before the push, and pushes nothing when it may not", async () => {
@@ -135,9 +136,12 @@ describe("a create that publishes its branch first", () => {
       if (command === "cmd_github_pr_create_check" && refuse) throw new Error("policy refuses it");
       return { policy: null, output: "done" };
     });
-    const publish = async () => {
-      order.push("push");
-      return true;
+    const publish = {
+      to,
+      push: async () => {
+        order.push("push");
+        return true;
+      },
     };
     await confirmAndRunPrAction("/repo", create, "o/r", { publish });
     expect(order).toEqual(["cmd_github_pr_create_check", "push", "cmd_github_pr_action"]);
@@ -156,7 +160,7 @@ describe("a create that publishes its branch first", () => {
 
   it("opens nothing when the push did not happen", async () => {
     await expect(
-      confirmAndRunPrAction("/repo", create, "o/r", { publish: async () => false }),
+      confirmAndRunPrAction("/repo", create, "o/r", { publish: { to, push: async () => false } }),
     ).resolves.toBeNull();
     expect(sent()).toBe(0);
   });

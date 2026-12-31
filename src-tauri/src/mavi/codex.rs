@@ -57,6 +57,22 @@ pub fn codex_policy_for_mode(
     }
 }
 
+/// [`codex_policy_for_mode`] for a thread on an ssh host. Waylode's command gate
+/// does not run there, so wherever the sandbox lets Codex write, it asks before
+/// each edit and before every command it does not already trust.
+pub(crate) fn codex_policy_over_ssh(
+    mode: &str,
+    acknowledged: bool,
+) -> Result<(CodexApprovalPolicy, CodexSandboxMode), String> {
+    let (approval, sandbox) = codex_policy_for_mode(mode, acknowledged)?;
+    Ok(match sandbox {
+        CodexSandboxMode::ReadOnly => (approval, sandbox),
+        CodexSandboxMode::WorkspaceWrite | CodexSandboxMode::DangerFullAccess => {
+            (CodexApprovalPolicy::Untrusted, sandbox)
+        }
+    })
+}
+
 /// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
 pub(crate) fn codex_decision_from_mavi(decision: super::wire::Decision) -> ApprovalDecisionKind {
     match decision {

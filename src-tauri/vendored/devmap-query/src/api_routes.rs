@@ -432,13 +432,14 @@ fn graph_files(graph: &Value) -> Vec<String> {
 const SOURCE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 const HANDLER_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 
-fn scan_sites(
-    root: &Path,
-    graph: &Value,
-    budget: &ScanBudget,
-) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
-    let files = graph_files(graph);
-    scan_sites_for_files(root, &files, budget, None)
+/// What a live scan found.
+struct SiteScan {
+    sites: Vec<Site>,
+    report: ScanReport,
+    sources: BTreeMap<String, String>,
+    /// Files that were not searched to the end. A file that is no longer there
+    /// is not one of them, because it calls nothing.
+    unsearched: BTreeSet<String>,
 }
 
 fn scan_sites_for_files(
@@ -446,13 +447,14 @@ fn scan_sites_for_files(
     files: &[String],
     budget: &ScanBudget,
     retain_sources: Option<&BTreeSet<&str>>,
-) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
+) -> SiteScan {
     let mut report = ScanReport {
         files_eligible: files.len(),
         ..Default::default()
     };
     let mut sites: Vec<Site> = Vec::new();
     let mut sources = BTreeMap::new();
+    let mut unsearched = BTreeSet::new();
 
     for (position, rel) in files.iter().enumerate() {
         if budget.cancel.check().is_err() {
@@ -464,6 +466,7 @@ fn scan_sites_for_files(
             || report.source_bytes_read >= SOURCE_BYTES_LIMIT
         {
             report.files_skipped_budget += 1;
+            unsearched.insert(rel.clone());
             continue;
         }
         report.files_attempted += 1;
@@ -481,10 +484,14 @@ fn scan_sites_for_files(
                 } else {
                     report.files_over_size += 1;
                 }
+                unsearched.insert(rel.clone());
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
                 report.files_unreadable += 1;
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    unsearched.insert(rel.clone());
+                }
                 continue;
             }
         };
@@ -508,6 +515,7 @@ fn scan_sites_for_files(
             }
             if sites.len() >= budget.max_sites.min(2_000) {
                 report.sites_dropped_budget += 1;
+                unsearched.insert(rel.clone());
                 continue;
             }
             sites.push(Site {
@@ -523,7 +531,12 @@ fn scan_sites_for_files(
             sources.insert(rel.clone(), text);
         }
     }
-    (sites, report, sources)
+    SiteScan {
+        sites,
+        report,
+        sources,
+        unsearched,
+    }
 }
 
 fn read_handler_sources(
@@ -895,8 +908,43 @@ fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
 
 /// Routes, their handlers and the clients that call them.
 pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
+    route_map_for_change(root, graph, budget, &BTreeSet::new()).0
+}
+
+/// [`route_map`] for a check of the `changed` files, and the files that it did
+/// not search to the end.
+///
+/// The changed files are read first and the files that hold a handler next, so
+/// that a budget which runs out cuts files that the change does not concern.
+pub fn route_map_for_change(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    changed: &BTreeSet<String>,
+) -> (Value, BTreeSet<String>) {
     let (by_id, by_name) = node_index(graph);
-    let (sites, mut report, sources) = scan_sites(root, graph, budget);
+    let mut files = graph_files(graph);
+    if !changed.is_empty() {
+        let handlers: BTreeSet<String> = routes_from_graph(graph)
+            .0
+            .iter()
+            .flat_map(|row| &row.handlers)
+            .filter_map(|handler| {
+                let node = resolve_handler(handler, &by_id, &by_name);
+                node["path"].as_str().map(str::to_string)
+            })
+            .collect();
+        // Stable, so that the files of each group stay in the order of their names.
+        files.sort_by_key(|file| (!changed.contains(file), !handlers.contains(file)));
+    }
+    let SiteScan {
+        mut sites,
+        mut report,
+        sources,
+        unsearched,
+    } = scan_sites_for_files(root, &files, budget, None);
+    // The order of reading decides what a budget cuts, not how clients are listed.
+    sites.sort_by(|a, b| a.path.cmp(&b.path));
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();
     let (rows, provenance) = routes_from_graph(graph);
@@ -1020,7 +1068,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
         .with_summary(scan_report_caveats(&report))
         .apply_to_json(map);
     }
-    out
+    (out, unsearched)
 }
 
 /// Keep only routes matching `filter`, leaving the scan report intact.
@@ -1087,6 +1135,11 @@ fn route_matches_filter(route: &Value, filter: &str) -> bool {
         return true;
     }
     paths_match(path, query)
+}
+
+/// Whether the graph holds a route at all. Reads no source file.
+pub fn graph_has_routes(graph: &Value) -> bool {
+    !routes_from_graph(graph).0.is_empty()
 }
 
 /// Compare what a handler returns against what its callers read.
@@ -1426,11 +1479,14 @@ fn push_caveat_onto_json(target: &mut Value, caveat: &crate::honesty::HonestyCav
     }
 }
 
+/// [`api_impact`] over an existing map, for a caller asking about many routes:
+/// each `api_impact` call scans the whole tree.
+///
 /// `corpus_incomplete` is why the corpus `mapped` was built from cannot
 /// support an absence claim (its analysis was partial, timed out or
 /// unreadable, or a lane's edits are not in it), or `None` when it can or the
 /// caller has no store to ask.
-fn api_impact_over(mapped: &Value, target: &str, corpus_incomplete: Option<&str>) -> Value {
+pub fn api_impact_over(mapped: &Value, target: &str, corpus_incomplete: Option<&str>) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1953,7 +2009,8 @@ fn route_map_with_analysis_from_store(
         }
         None => {
             let indexed_files = store.latest_indexed_file_paths()?;
-            scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths))
+            let scan = scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths));
+            (scan.sites, scan.report, scan.sources)
         }
     };
 

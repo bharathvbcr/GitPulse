@@ -49,7 +49,7 @@ pub(crate) fn is_hosted_forge(host: &str) -> bool {
 
 /// The web/API host behind a resolved ssh host: the services' ssh-over-443
 /// endpoints serve the same repositories but answer no API call.
-fn canonical_ssh_host(host: &str) -> String {
+pub(crate) fn canonical_ssh_host(host: &str) -> String {
     let lower = host.trim().to_ascii_lowercase();
     match lower.as_str() {
         "ssh.github.com" => "github.com".to_string(),

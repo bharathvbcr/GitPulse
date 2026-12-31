@@ -181,8 +181,70 @@ fn fixture_observation(path: &Path) -> Observation {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OBSERVATION: std::cell::RefCell<Option<Observation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A session as the scan sees a running Claude Code process that its registry calls busy.
+#[cfg(test)]
+pub(crate) fn scanned_claude(cwd: &str, sid: &str, pid: u32) -> LiveSession {
+    LiveSession {
+        kind: "claude".into(),
+        pid,
+        entrypoint: "cli".into(),
+        status: "busy".into(),
+        cwd: cwd.into(),
+        tree: None,
+        run_id: None,
+        parent_pid: None,
+        session_id: Some(sid.into()),
+        proc_start: None,
+        registry_cwd: None,
+        start_us: process_birth::started_unix_nanos(pid).map(|ns| ns / 1_000),
+        is_caller: false,
+        ide_hosted: false,
+        terminal_session_id: None,
+    }
+}
+
+/// A scan that found `live` and nothing else.
+#[cfg(test)]
+pub(crate) fn claude_scan(live: Vec<LiveSession>) -> Observation {
+    vec![KindObservation {
+        kind: "claude".into(),
+        ok: true,
+        live,
+        ..Default::default()
+    }]
+}
+
+/// Makes [`observe`] answer with a given scan on the calling thread, until dropped.
+#[cfg(test)]
+pub(crate) struct ObservationOverride;
+
+#[cfg(test)]
+impl ObservationOverride {
+    pub(crate) fn set(observation: Observation) -> Self {
+        TEST_OBSERVATION.with(|cell| *cell.borrow_mut() = Some(observation));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ObservationOverride {
+    fn drop(&mut self) {
+        TEST_OBSERVATION.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
 /// Observes every agent kind on this machine.
 pub(crate) fn observe() -> Observation {
+    #[cfg(test)]
+    if let Some(given) = TEST_OBSERVATION.with(|cell| cell.borrow().clone()) {
+        return given;
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
         return fixture_observation(Path::new(&path));
@@ -2193,7 +2255,7 @@ fn resolve_session_state(
     ("unknown".into(), "none".into(), None)
 }
 
-fn normalize_registry_status(raw: &str) -> &'static str {
+pub(crate) fn normalize_registry_status(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "busy" | "working" | "running" => "working",
         "idle" => "idle",

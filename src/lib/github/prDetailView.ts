@@ -66,6 +66,16 @@ export function checksSummary(checks: readonly PullRequestCheckRun[]): string {
 }
 
 /**
+ * Whether the required approvals are missing, by the rule the host's gates use:
+ * where the details could not be read in full, the count may be short, and
+ * GitHub's own approved decision counts.
+ */
+function approvalsMissing(reviewDecision: string, bp: PrBranchProtectionSummary): boolean {
+  if (!bp.available && reviewDecision === "APPROVED") return false;
+  return bp.approving_review_count < (bp.required_approving_review_count ?? 0);
+}
+
+/**
  * Whether branch-protection, merge state, review decision, CODEOWNERS, or
  * unresolved review threads block merging.
  */
@@ -79,9 +89,7 @@ export function branchProtectionBlocks(
   const rd = (reviewDecision ?? "").trim().toUpperCase();
   if (rd === "REVIEW_REQUIRED" || rd === "CHANGES_REQUESTED") return true;
   if (!bp) return false;
-  if (bp.required_approving_review_count !== null && bp.required_approving_review_count > 0) {
-    if (bp.approving_review_count < bp.required_approving_review_count) return true;
-  }
+  if (approvalsMissing(rd, bp)) return true;
   if (bp.requires_code_owner_reviews === true && bp.code_owner_approval_satisfied !== true) return true;
   return bp.requires_conversation_resolution === true && bp.unresolved_thread_count > 0;
 }
@@ -172,14 +180,17 @@ export function buildBranchProtectionChecklist(
 
   // 2. Required approvals
   if (bp && bp.required_approving_review_count !== null && bp.required_approving_review_count > 0) {
-    const met = bp.approving_review_count >= bp.required_approving_review_count && reviewDecision !== "CHANGES_REQUESTED";
+    const met = !approvalsMissing(reviewDecision, bp) && reviewDecision !== "CHANGES_REQUESTED";
+    const uncounted = met && bp.approving_review_count < bp.required_approving_review_count;
     items.push({
       id: "approvals",
       label: "Required approvals",
       detail:
         reviewDecision === "CHANGES_REQUESTED"
           ? `Changes requested (${bp.approving_review_count}/${bp.required_approving_review_count} approved)`
-          : `${bp.approving_review_count}/${bp.required_approving_review_count} approved`,
+          : uncounted
+            ? "Approved"
+            : `${bp.approving_review_count}/${bp.required_approving_review_count} approved`,
       tone: reviewDecision === "CHANGES_REQUESTED" ? "danger" : met ? "ok" : "warn",
       blocking: !met,
     });

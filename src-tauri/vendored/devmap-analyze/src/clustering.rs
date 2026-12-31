@@ -17,7 +17,7 @@ use devmap_extract::model::*;
 use devmap_extract::{PackageBoundary, PackageManifestSet};
 use devmap_resolve::interned::ResolutionView;
 use devmap_resolve::model::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Louvain aggregation levels. Each level strictly increases modularity or the
 /// loop stops; the bound only guards pathological graphs.
@@ -101,30 +101,82 @@ pub fn detect_communities_with_packages(
     detect_communities_with_packages_view(extractions, resolution, packages)
 }
 
+/// A file an extraction or an edge names.
+struct FileNode<'a> {
+    path: &'a str,
+    is_test: bool,
+    is_contract: bool,
+    /// Whether it is a node of the community graph.
+    named: bool,
+}
+
+/// Files numbered as they are met, so each path is classified once.
+#[derive(Default)]
+struct FileNumbers<'a> {
+    nodes: Vec<FileNode<'a>>,
+    number_of: HashMap<&'a str, usize>,
+}
+
+impl<'a> FileNumbers<'a> {
+    fn number(&mut self, path: &'a str) -> usize {
+        *self.number_of.entry(path).or_insert_with(|| {
+            self.nodes.push(FileNode {
+                path,
+                is_test: devmap_extract::languages::is_test_path(path),
+                is_contract: is_contract_node(path),
+                named: false,
+            });
+            self.nodes.len() - 1
+        })
+    }
+}
+
 /// [`detect_communities_with_packages`] generalized over any [`ResolutionView`].
 pub fn detect_communities_with_packages_view<R: ResolutionView>(
     extractions: &[Extraction],
     resolution: &R,
     packages: Option<&PackageManifestSet>,
 ) -> CommunityDetection {
-    // Sorted node index; ordering is the determinism anchor for everything below.
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut files = FileNumbers::default();
     for ext in extractions {
-        if !devmap_extract::languages::is_test_path(&ext.file_path) {
-            names.insert(ext.file_path.clone());
-        }
+        let file = files.number(&ext.file_path);
+        files.nodes[file].named = !files.nodes[file].is_test;
     }
+    let mut last: Option<(&str, usize)> = None;
+    // The file pairs edges join, one entry per edge between two files.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     for edge in resolution.edges_iter() {
-        if devmap_extract::languages::is_test_path(edge.source_file)
-            || devmap_extract::languages::is_test_path(edge.target_file)
-            || (edge.source_file == edge.target_file && is_contract_node(edge.source_file))
+        // Edges come in runs of one source file.
+        let source = match last {
+            Some((path, source)) if std::ptr::eq(path, edge.source_file) => source,
+            _ => files.number(edge.source_file),
+        };
+        last = Some((edge.source_file, source));
+        let target = if edge.target_file == edge.source_file {
+            source
+        } else {
+            files.number(edge.target_file)
+        };
+        let nodes = &mut files.nodes;
+        if nodes[source].is_test
+            || nodes[target].is_test
+            || (source == target && nodes[source].is_contract)
         {
             continue;
         }
-        names.insert(edge.source_file.to_string());
-        names.insert(edge.target_file.to_string());
+        nodes[source].named = true;
+        nodes[target].named = true;
+        // Self-calls carry no partitioning information.
+        if source != target {
+            pairs.push((source, target));
+        }
     }
-    let names: Vec<String> = names.into_iter().collect();
+
+    // Sorted node index; ordering is the determinism anchor for everything below.
+    let nodes = files.nodes;
+    let mut sorted: Vec<usize> = (0..nodes.len()).filter(|&n| nodes[n].named).collect();
+    sorted.sort_unstable_by_key(|&n| nodes[n].path);
+    let names: Vec<String> = sorted.iter().map(|&n| nodes[n].path.to_string()).collect();
     if names.is_empty() {
         // Nothing to partition is a complete answer, not a degraded one.
         return CommunityDetection {
@@ -137,28 +189,28 @@ pub fn detect_communities_with_packages_view<R: ResolutionView>(
         .enumerate()
         .map(|(i, n)| (n.as_str(), i))
         .collect();
+    let mut rank = vec![0usize; nodes.len()];
+    for (place, &node) in sorted.iter().enumerate() {
+        rank[node] = place;
+    }
 
     // Edge weight is call multiplicity: every resolved edge between two files
-    // adds one, so heavily-coupled file pairs resist being split apart.
+    // adds one, so heavily-coupled file pairs resist being split apart. A pair
+    // with a contract node in it weighs the same however many edges it has.
     // Directed inbound callers are tracked alongside so `emit` can rank
     // cross-community boundary hubs independently of alphabetical member order.
+    pairs.sort_unstable();
     let mut weights: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
-    for edge in resolution.edges_iter() {
-        let (Some(&s), Some(&t)) = (index.get(edge.source_file), index.get(edge.target_file))
-        else {
-            continue;
-        };
-        if s == t {
-            continue; // Self-calls carry no partitioning information.
-        }
+    for same in pairs.chunk_by(|a, b| a == b) {
+        let (source, target) = same[0];
+        let (s, t) = (rank[source], rank[target]);
         inbound_callers[t].insert(s);
-        let key = if s < t { (s, t) } else { (t, s) };
-        if is_contract_node(edge.source_file) || is_contract_node(edge.target_file) {
-            let entry = weights.entry(key).or_insert(0.0);
-            *entry = (*entry + CONTRACT_EDGE_WEIGHT).min(CONTRACT_EDGE_WEIGHT);
+        let weight = weights.entry((s.min(t), s.max(t))).or_insert(0.0);
+        if nodes[source].is_contract || nodes[target].is_contract {
+            *weight = CONTRACT_EDGE_WEIGHT;
         } else {
-            *weights.entry(key).or_insert(0.0) += 1.0;
+            *weight += same.len() as f64;
         }
     }
 

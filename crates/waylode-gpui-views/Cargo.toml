@@ -37,7 +37,8 @@ waylode = { path = "../../src-tauri", default-features = false, optional = true 
 waylode-explorer = { path = "../../src-tauri/crates/waylode-explorer" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-gpui_platform = { version = "=0.3.0", optional = true }
+# macOS draws no text at all without `font-kit`; Windows takes no notice of it.
+gpui_platform = { version = "=0.3.0", features = ["font-kit"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }

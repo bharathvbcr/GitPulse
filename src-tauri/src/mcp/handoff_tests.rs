@@ -111,6 +111,14 @@ fn a_handoff_with_uncommitted_work_posts_an_envelope_and_leaves_the_sender_alone
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["thread_key"], "handoff-ho-e2e-1");
     assert_eq!(out["base_oid"], head);
+    // This clone has no remote, so whether another could fetch the base is not known.
+    assert!(out["base_on_remote"].is_null(), "{out}");
+    assert!(
+        out["base_on_remote_note"]
+            .as_str()
+            .is_some_and(|why| why.contains("remote")),
+        "{out}"
+    );
     assert_eq!(out["work_ref"], "refs/waylode/handoffs/ho-e2e-1");
     let work_oid = out["work_oid"].as_str().unwrap();
     assert_eq!(
@@ -302,6 +310,36 @@ fn only_the_addressed_peer_may_answer_and_only_the_delegator_may_cancel() {
     );
     let own = result(&fx, "ho-auth-1", "blocked", None).expect("the addressee answers");
     assert_eq!(own["to_peer"], "claude:lead");
+}
+
+/// The record of an ended handoff may have made room for a newer one. How it ended still counts.
+#[test]
+fn an_ended_handoff_whose_record_made_room_is_not_cancelled_again() {
+    let fx = fixture();
+    handoff(&fx, json!({"handoff_id": "ho-gone-1"})).expect("handoff");
+    let path = fx.dir.path().join(".git/gitpulse/lanes/handoffs.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["handoffs"] = json!([]);
+    state["dropped"] = json!([{"handoff_id": "ho-gone-1", "status": "declined"}]);
+    std::fs::write(&path, state.to_string()).unwrap();
+
+    let err = result_as(&fx, "claude:lead", "ho-gone-1", "cancelled", None).unwrap_err();
+    assert!(
+        err.contains("this one is declined"),
+        "the refusal does not say how the handoff ended"
+    );
+    let late = result(&fx, "ho-gone-1", "blocked", None).expect("the addressee may still answer");
+    let note = late["record_note"].as_str().unwrap();
+    assert!(note.contains("its end stays declined"), "{note}");
+
+    // One that only the clock ended takes the result it was waiting for.
+    state["dropped"] =
+        json!([{"handoff_id": "ho-gone-1", "status": "cancelled", "by_clock": true}]);
+    std::fs::write(&path, state.to_string()).unwrap();
+    let late = result(&fx, "ho-gone-1", "failed", None).expect("the addressee reports");
+    let note = late["record_note"].as_str().unwrap();
+    assert!(note.contains("the handoff counts as failed"), "{note}");
+    assert_eq!(thread_status(&fx, "ho-gone-1"), "failed");
 }
 
 #[test]
@@ -791,6 +829,39 @@ fn the_result_tool_and_the_closing_actions_are_one_verification_and_one_record_u
     assert_eq!(record(&fx, "ho-eq-b")["status"], "failed");
 }
 
+/// A peer goes by its id, its callsign and, while nobody else has it, its role: every step takes
+/// any of them, and the record keeps the id.
+#[test]
+fn every_step_of_a_handoff_takes_the_names_a_peer_goes_by() {
+    let fx = fixture();
+    let peers = handle_tool_call("waylode_agent_peers", &json!({"repo_path": fx.repo})).unwrap();
+    let callsign = peers["peers"][0]["callsign"].as_str().unwrap().to_string();
+    let offered = handoff(
+        &fx,
+        json!({"handoff_id": "ho-names", "to_peer": callsign, "job_id": "gp-names"}),
+    )
+    .expect("offer to a callsign");
+    assert_eq!(offered["to_peer"], WORKER, "{offered}");
+    assert_eq!(record(&fx, "ho-names")["job_id"], "gp-names");
+
+    let taken = act(&fx, "accept", "ho-names", "handoff-worker", json!({})).expect("by role");
+    assert_eq!(taken["handoff"]["status"], "accepted", "{taken}");
+    act(
+        &fx,
+        "progress",
+        "ho-names",
+        &callsign,
+        json!({"notes": "half way"}),
+    )
+    .expect("by callsign");
+    let head = commit_child(&fx);
+    let done = result_as(&fx, "handoff-worker", "ho-names", "done", Some(&head)).expect("by role");
+    assert_eq!(done["verified"], true, "{done}");
+    assert_eq!(record(&fx, "ho-names")["status"], "completed");
+    assert_eq!(records(&fx, json!({"job_id": "gp-names"})).len(), 1);
+    assert!(records(&fx, json!({"job_id": "gp-other"})).is_empty());
+}
+
 #[test]
 fn the_handoff_tool_requires_only_a_repo_and_names_its_actions() {
     let tool = crate::mcp::tools()
@@ -945,12 +1016,14 @@ mod judged {
             verification_commands: Vec::new(),
             include_uncommitted: true,
             force_ignored: false,
+            job_id: None,
             task_id: None,
             branch: None,
             worktree_path: None,
             base_commit: None,
             handoff_id: Some(id.into()),
             transfer_claims: false,
+            include_change_brief: false,
             route,
         }
     }

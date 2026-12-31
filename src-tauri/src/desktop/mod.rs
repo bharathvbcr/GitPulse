@@ -699,9 +699,10 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                 .map(str::trim)
                 .filter(|r| !r.is_empty() && crate::repository_trust::require(Path::new(r)).is_ok())
             {
-                let provider_sid =
-                    crate::workbench::terminal_command::is_canonical_uuid(&conversation_id)
-                        .then(|| conversation_id.to_ascii_lowercase());
+                let provider_sid = crate::engine::agent_bus::identity::provider_session_key(
+                    &conversation_id,
+                    Some(&terminal_id),
+                );
                 let _ = crate::engine::agent_bus::upsert_peer_with_meta(
                     repo,
                     crate::engine::agent_bus::PeerRichUpsert {
@@ -721,6 +722,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                             proc_identity: None,
                             proc_start_ns: None,
                             transcript_path: None,
+                            ..Default::default()
                         },
                         artifact_dir: artifact_dir.clone(),
                         ..Default::default()
@@ -1602,6 +1604,7 @@ fn managed_peer_xml(
         m.hop.unwrap_or(1),
         m.max_hops.unwrap_or(6),
         Some(to_peer),
+        &crate::engine::agent_bus::MessageLabels::on(m),
         &m.body,
     )
 }
@@ -2373,6 +2376,13 @@ mod tests {
             read_by: vec![],
             hop: Some(1),
             max_hops: Some(6),
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
+            change_brief: None,
+            remote: None,
+            closes: None,
+            send_id: None,
         };
         let xml = managed_peer_xml("m-1", &m, "managed:run_1");
         assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");
@@ -2897,6 +2907,7 @@ mod tests {
                 proc_identity: None,
                 proc_start_ns: Some(my_birth),
                 transcript_path: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2921,6 +2932,7 @@ mod tests {
                 proc_identity: None,
                 proc_start_ns: Some(my_birth),
                 transcript_path: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3448,6 +3460,7 @@ mod tests {
             branch: None,
             role: None,
             turn_state: turn_state.into(),
+            end_reason: None,
             auto_wake,
             pid: None,
             proc_identity: None,
@@ -3463,6 +3476,9 @@ mod tests {
             current_task_summary: None,
             workspace_paths: Vec::new(),
             artifact_dir: None,
+            callsign: None,
+            job_id: None,
+            former_ids: Vec::new(),
         }
     }
 
@@ -3636,6 +3652,7 @@ mod tests {
                     std::process::id(),
                 ),
                 transcript_path: None,
+                ..Default::default()
             },
         )
         .unwrap();

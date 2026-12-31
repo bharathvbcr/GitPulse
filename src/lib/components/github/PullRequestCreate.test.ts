@@ -40,9 +40,8 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     const submit = source.slice(source.indexOf("async function submit()"), source.indexOf("</script>"));
     // Never called from here directly: confirmAndRunPrAction runs it after the yes.
     expect(submit).not.toContain("repoStore.push(");
-    expect(submit).toContain("publishing ? { publish: () => publish(branch, target) }");
+    expect(submit).toContain("to ? { publish: { to, push: () => publish(branch, to, target) } }");
     expect(submit.indexOf("repoStore.captureTarget()")).toBeLessThan(submit.indexOf("await "));
-    expect(source).toContain("repoStore.push(undefined, undefined, false, target)");
     // The pull request opens in that same repository, whatever tab is active by then.
     for (const captured of ["const repo = repoPath;", "const shownRepository = repository;"]) {
       expect(submit).toContain(captured);
@@ -55,7 +54,20 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
   it("reads the preflight of the chosen branch, and pushes that one", () => {
     expect(source).toContain("headRef: effectiveHead,");
     const publish = source.slice(source.indexOf("async function publish("), source.indexOf("async function submit()"));
-    expect(publish).toContain("repoStore.push(undefined, branch, false, target)");
+    expect(publish).toContain("repoStore.push(to.remote, branch, false, target, to)");
+  });
+
+  it("asks once where the branch is pushed, before the confirmation, and uses that for the push and the head", () => {
+    const submit = source.slice(source.indexOf("async function submit()"), source.indexOf("</script>"));
+    const asked = submit.indexOf("await readPushDestination(repo, branch)");
+    expect(asked).toBeGreaterThan(-1);
+    expect(asked).toBeLessThan(submit.indexOf("await confirmAndRunPrAction("));
+    expect(source.split("readPushDestination(").length - 1).toBe(1);
+    expect(submit).toContain("...(to ? { head_remote: to.remote } : {})");
+    // No destination, no push and no pull request.
+    const refused = submit.slice(asked, submit.indexOf("const to = pushTo;"));
+    expect(refused).toContain("Nothing was pushed.");
+    expect(refused).toContain("return;");
   });
 
   it("is told by the panel when the checked-out branch tracks nothing or lost its remote branch", () => {

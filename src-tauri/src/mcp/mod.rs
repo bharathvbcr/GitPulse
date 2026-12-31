@@ -49,6 +49,7 @@ mod adversarial_probe_tests;
 mod adversarial_tests;
 mod budget;
 pub mod complete;
+mod coordination;
 pub mod devmap_parity;
 #[cfg(test)]
 mod git_argv_injection_tests;
@@ -95,7 +96,7 @@ pub mod validate;
 mod worktree_seed_tests;
 
 use crate::engine::worktree_hooks::HookCaller;
-use crate::harness::{HostCommand, HostRoute, McpTool};
+use crate::harness::{HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use devmap_query::contract::with_repository_output;
 use serde::{Deserialize, Serialize};
@@ -1726,7 +1727,7 @@ tool_args! {
             "Allow closing a repo-scoped terminal session in this trusted repository that was not spawned as a direct child (default false)",
         ),
         force_busy: Option<bool> = Spec::flag(
-            "When allow_repo_session is true, close even if a command is currently running (default false)",
+            "When allow_repo_session is true, close even if a command is running or an agent is at work in it (default false); a session with a running agent other than the caller is still refused",
         ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
@@ -1785,6 +1786,11 @@ tool_args! {
             128,
         ),
         branch: Option<String> = Spec::bytes("Optional branch name", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job this message is about (letters, digits, '.', '_', '-'); the sender's own job when omitted",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -1799,6 +1805,11 @@ tool_args! {
         unread_only: Option<bool> = Spec::flag("When true, keep only threads containing unread messages for agent_id/peer"),
         include_messages: Option<bool> = Spec::flag("Include full message timeline in each thread (default true)"),
         limit: Option<u32> = Spec::int("Maximum number of threads to return (default 100)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only threads with a message on this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -1825,7 +1836,7 @@ tool_args! {
 }
 
 const KICKOFF_PROVIDERS: &[&str] = &["claude", "agy", "codex"];
-const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex", "cursor"];
+const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex", "cursor", "grok"];
 const KICKOFF_SPAWN_SURFACES: &[&str] = &["terminal", "managed"];
 const KICKOFF_PERMISSION_MODES: &[&str] = &["edit", "auto_review", "preapproved", "ask", "inspect"];
 const PEER_SURFACES: &[&str] = &["terminal", "managed", "external_cli", "ide"];
@@ -1836,7 +1847,7 @@ tool_args! {
     struct KickoffAgentArgs {
         repo_path: String = repo_spec(),
         from_agent: String = Spec::bytes("Orchestrator or sender agent identifier", 1, 128),
-        to_agent: String = Spec::bytes("Target worker agent identifier to kick off", 1, 128),
+        to_agent: String = Spec::bytes("Name of the worker to kick off. An existing peer (peer_id, callsign, role) is sent the ask when no spawn is requested; a new worker is told to register with this name as its callsign", 1, 128),
         task_id: String = task_ref_spec("Board task or subtask id to delegate to the target agent"),
         provider: Option<String> = Spec::one_of(
             "Agent harness provider ('claude', 'agy', or 'codex')",
@@ -1847,7 +1858,7 @@ tool_args! {
             KICKOFF_SPAWN_SURFACES,
         ),
         branch: Option<String> = Spec::bytes(
-            "Target branch for the worker lane (defaults to feat/<task_id>)",
+            "Target branch for the worker lane (defaults to feat/ and the task id as a slug, with a short hash when the slug alone could name another task)",
             1,
             256,
         ),
@@ -1857,7 +1868,7 @@ tool_args! {
             8_192,
         ),
         claimed_files: Option<Vec<String>> = Spec::bytes_array(
-            "Pre-edit file paths reserved for this worker lane",
+            "Pre-edit file paths reserved for this worker lane. Leave out both claim lists to keep the claims transferred to it or held for this branch; an empty list means none",
             64,
             512,
         ),
@@ -1885,6 +1896,16 @@ tool_args! {
         ),
         force: Option<bool> = Spec::flag(
             "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
+        ),
+        role: Option<String> = Spec::bytes(
+            "Role the worker is told to register with (e.g. 'reviewer')",
+            1,
+            64,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this work belongs to (letters, digits, '.', '_', '-'); derived from task_id when omitted",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
     }
 }
@@ -1914,7 +1935,7 @@ tool_args! {
             128,
         ),
         provider: Option<String> = Spec::one_of(
-            "Agent runtime provider ('claude', 'agy', 'antigravity', 'codex', or 'cursor'; inferred from existing session when omitted)",
+            "Agent runtime provider ('claude', 'agy', 'antigravity', 'codex', 'cursor', or 'grok'; inferred from existing session when omitted)",
             PEER_PROVIDERS,
         ),
         surface: Option<String> = Spec::one_of(
@@ -1937,9 +1958,19 @@ tool_args! {
             128,
         ),
         role: Option<String> = Spec::bytes(
-            "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner')",
-            1,
+            "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner'). Several peers may hold one role, and 'role:<name>' reaches them all; an empty string clears it",
+            0,
             64,
+        ),
+        callsign: Option<String> = Spec::bytes(
+            "Unique short name for this peer (2-32 characters: a letter, then letters, digits or '-'). A name another peer holds is refused with name_taken. One is derived from the peer id when none was chosen, and an empty string goes back to that",
+            0,
+            crate::engine::agent_bus::identity::MAX_CALLSIGN_LEN,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this peer is on (letters, digits, '.', '_', '-'), so 'job:<id>' reaches everyone working on it; an empty string clears it",
+            0,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
         branch: Option<String> = Spec::bytes(
             "Branch this peer is working on (defaults to current worktree HEAD branch)",
@@ -1951,7 +1982,7 @@ tool_args! {
             PEER_WAKE_MODES,
         ),
         pid: Option<u32> = Spec::int(
-            "Live agent OS process id for liveness reconciliation",
+            "Live agent OS process id for liveness reconciliation. Leave it out for yourself: your own process is recorded. The process of another running peer is refused",
             1,
             u32::MAX as u64,
         ),
@@ -1986,13 +2017,13 @@ tool_args! {
             16,
         ),
         current_task_id: Option<String> = Spec::bytes(
-            "Optional task identifier currently owned by this peer",
-            1,
+            "Optional task identifier currently owned by this peer; an empty string clears it",
+            0,
             128,
         ),
         current_task_summary: Option<String> = Spec::bytes(
-            "Optional short summary of current task work",
-            1,
+            "Optional short summary of current task work; an empty string clears it",
+            0,
             512,
         ),
         capabilities: Option<Vec<String>> = Spec::bytes_array(
@@ -2012,7 +2043,7 @@ tool_args! {
     pub(crate) struct AgentPeersArgs {
         repo_path: String = repo_spec(),
         provider: Option<String> = Spec::one_of(
-            "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', or 'cursor')",
+            "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', 'cursor', or 'grok')",
             PEER_PROVIDERS,
         ),
         include_exited: Option<bool> = Spec::flag(
@@ -2026,6 +2057,16 @@ tool_args! {
         split: Option<String> = Spec::one_of(
             "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app (the caller is identified by WAYLODE_TERMINAL_SESSION, else by its agent process). The answer gains a split object: state in_split, not_in_split or unknown, the group, and every pane with the live peers registered from it (a pane with none runs no reachable agent). unknown (the app is not running, never published, or cannot vouch for the pane) sets ok false. Split membership is the app's claim, no more private than 'all'",
             PEER_SPLIT_SCOPES,
+        ),
+        role: Option<String> = Spec::bytes(
+            "Optional role filter: only peers registered with this role, in any case",
+            1,
+            64,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only peers on this job, by job_id or by the task they registered",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
     }
 }
@@ -2041,20 +2082,28 @@ fn agent_status_output_schema() -> Value {
             "read": { "type": "boolean", "description": "Read by this recipient: its receipt's read stamp, else the message's read_by" },
             "read_at_ms": { "type": ["integer", "null"], "description": "When the receipt says it was read" },
             "receipt": { "type": "boolean", "description": "Whether a delivery receipt exists for this message and recipient; false means delivery and read come from the message itself" },
-            "delivery_outcome": { "type": ["string", "null"], "description": "The delivery outcome the receipt recorded" },
+            "delivery_outcome": { "type": ["string", "null"], "description": "The delivery outcome the receipt recorded. For a recipient on another host: queued_for_export (no packet written yet), exported (written, no answer yet), received_by_host, read_by_remote, refused_by_host (see reason), or export_unanswered (offered for 30 days without an answer)" },
             "mailbox_deposited": { "type": ["boolean", "null"] },
             "delivered_at_ms": { "type": ["integer", "null"] },
             "mailbox": {
                 "type": "string",
-                "enum": ["pending", "claimed", "absent", "expired", "no_session", "unavailable"]
+                "enum": ["pending", "claimed", "absent", "expired", "no_session", "unavailable", "remote_host"],
+                "description": "Where the recipient session's mailbox holds it. remote_host: the recipient is on another host, whose mailbox cannot be seen from here; delivery_outcome says what that host reported"
+            },
+            "exported_at_ms": { "type": ["integer", "null"], "description": "For a recipient on another host: when a packet with the message was last written" },
+            "export_count": { "type": "integer", "minimum": 0 },
+            "reason": { "type": ["string", "null"], "description": "For a recipient on another host: what that host said about it" },
+            "delivery_expired": {
+                "type": ["object", "null"],
+                "description": "The notice that this recipient's copy expired unread, when there is one"
             }
         },
-        "required": ["peer_id", "session_id", "read", "mailbox"]
+        "required": ["peer_id", "session_id", "read", "mailbox", "delivery_expired"]
     });
     let message = json!({
         "type": "object",
         "properties": {
-            "seq": { "type": "integer", "minimum": 1 },
+            "seq": { "type": ["integer", "null"], "minimum": 1, "description": "null for a message to another host whose row has left the bus" },
             "msg_id": { "type": "string" },
             "kind": { "type": "string" },
             "from": { "type": "string" },
@@ -2067,7 +2116,14 @@ fn agent_status_output_schema() -> Value {
             "created_at_ms": { "type": "integer", "minimum": 0 },
             "read_by": { "type": "array", "items": { "type": "string" } },
             "recipients": { "type": "array", "items": recipient },
-            "delivery_expired": { "type": ["object", "null"] }
+            "delivery_expired": {
+                "type": ["object", "null"],
+                "description": "The first recipient's expiry notice; each recipient has its own"
+            },
+            "change_brief": {
+                "type": "object",
+                "description": "What the sender had changed, when it was sent with include_change_brief. Only with msg_id, and also once the message has been read"
+            }
         },
         "required": [
             "seq", "msg_id", "kind", "from", "to", "broadcast", "thread_key", "hop",
@@ -2106,7 +2162,7 @@ tool_args! {
             80,
         ),
         for_peer: Option<String> = Spec::bytes(
-            "Optional recipient filter: peer_id, role, or session id of one recipient",
+            "Optional recipient filter: peer_id, callsign, role, or session id of one recipient",
             1,
             128,
         ),
@@ -2132,7 +2188,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         from_peer: String = Spec::bytes("Sender peer or agent identifier", 1, 128),
         to_peer: Option<String> = Spec::bytes(
-            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers",
+            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, callsign with or without '@', role, branch, bare provider when unambiguous, '<callsign or peer_id>@<host label or id>' or a 'remote:' id for an agent of another host as remote_peers lists it, or 'all' to broadcast to all live peers except from_peer). An exact id or callsign is always that peer: a message to one that has exited waits in its mailbox. A role, branch or provider picks a live peer first, then a dormant, then a resumable one. 'role:<name>' and 'job:<id>' reach every live peer with that role or on that job except the sender, with the same limits as provider: below. 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers",
             1,
             128,
         ),
@@ -2181,6 +2237,14 @@ tool_args! {
             1,
             64,
         ),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job this message is about (letters, digits, '.', '_', '-'). When omitted it is the job of the in_reply_to message, else of the handoff, else the sender's own",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
+        include_change_brief: Option<bool> = Spec::flag(
+            "Read the checkout the sender is registered in (else repo_path) and store a bounded summary beside the body, as change_brief: head, branch, uncommitted files, DevMap impact and freshness, files other checkouts also changed (default false). It shares the 16 KiB of the body; credential-like names are left out and counted. The answer's message carries it",
+        ),
     }
 }
 
@@ -2206,7 +2270,7 @@ tool_args! {
             128,
         ),
         to_peer: Option<String> = Spec::bytes(
-            "Receiving peer selector (required for 'offer'): peer_id, provider_session_id, role, branch, or a bare provider when unambiguous. A handoff goes to exactly one peer, and a single selector prefers a live peer over a dormant or resumable one; use waylode_agent_send to reach several",
+            "Receiving peer selector (required for 'offer'): peer_id, callsign, provider_session_id, role, branch, or a bare provider when unambiguous. A handoff goes to exactly one peer, and a single selector prefers a live peer over a dormant or resumable one; use waylode_agent_send to reach several",
             1,
             128,
         ),
@@ -2294,6 +2358,14 @@ tool_args! {
         transfer_claims: Option<bool> = Spec::flag(
             "On 'offer', move the listed files' and symbols' claims from from_peer to to_peer when the handoff is accepted",
         ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this handoff belongs to (letters, digits, '.', '_', '-'); on 'offer' it is derived from task_id when omitted, and on 'list' it filters by job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
+        include_change_brief: Option<bool> = Spec::flag(
+            "On 'offer', store a bounded summary of the checkout beside the offer, as change_brief, exactly as waylode_agent_send does; the checkout is worktree_path when given (default false)",
+        ),
     }
 }
 
@@ -2331,7 +2403,7 @@ tool_args! {
     pub(crate) struct AgentInboxArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier reading its inbox",
+            "Recipient peer_id, callsign, role, or agent identifier reading its inbox",
             1,
             128,
         ),
@@ -2362,6 +2434,11 @@ tool_args! {
             "Acknowledge returned messages across agent_bus and agent_mailbox (default false: a read only peeks, so reading never consumes the owner's messages)",
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return (default 50)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2369,7 +2446,7 @@ tool_args! {
     pub(crate) struct AgentPeekArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier whose inbox to peek without acknowledging",
+            "Recipient peer_id, callsign, role, or agent identifier whose inbox to peek without acknowledging",
             1,
             128,
         ),
@@ -2397,6 +2474,11 @@ tool_args! {
             "Include broadcast coordination messages where to_agent is null (default false)",
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return (default 50)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2404,7 +2486,7 @@ tool_args! {
     pub(crate) struct AgentWaitArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier waiting for a peer message",
+            "Recipient peer_id, callsign, role, or agent identifier waiting for a peer message",
             1,
             128,
         ),
@@ -2445,7 +2527,7 @@ tool_args! {
             64,
         ),
         from_peer: Option<String> = Spec::bytes(
-            "Optional sender peer filter (peer_id, role, or session id)",
+            "Optional sender peer filter (peer_id, callsign, role, or session id)",
             1,
             128,
         ),
@@ -2455,6 +2537,11 @@ tool_args! {
             64,
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return on wake (default 20)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2502,7 +2589,7 @@ tool_args! {
             TEARDOWN_MODES,
         ),
         force_busy: Option<bool> = Spec::flag(
-            "Allow closing sessions that are currently running a command (default false: busy sessions are skipped or refused)",
+            "Allow closing sessions that are running a command or have an agent at work in them (default false: these are skipped or refused); still refused while a terminal it would close has a running agent other than the caller",
         ),
         dry_run: Option<bool> = Spec::flag(
             "Report which idle sessions would be closed without terminating them (default false)",
@@ -2628,13 +2715,97 @@ tool_args! {
 
 const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
-const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
+const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs", "content", "chunks"];
+const LAND_PROPOSAL_CHUNK_CHOICES: &[&str] = &[
+    "accept_ours",
+    "accept_theirs",
+    "accept_both_ours_first",
+    "accept_both_theirs_first",
+    "custom",
+];
+
+tool_args! {
+    struct ResolveConflictRevisionArg {
+        file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
+        revision: String = Spec::bytes(
+            "Revision token returned by waylode_resolve_conflicts preview mode",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct ResolveConflictsArgs {
+        repo_path: String = repo_spec(),
+        apply: Option<bool> = Spec::flag(
+            "When false (default), previews deterministic Tier 1 / Tier 2 resolution and returns revision tokens without modifying the working tree or index. When true, writes and stages verified marker-free resolutions only if expected_revisions match and harness policy allows every write.",
+        ),
+        file_path: Option<String> = Spec::bytes(
+            "Optional repo-relative conflicted file path to target; when omitted, evaluates all conflicted files in the worktree",
+            1,
+            1024,
+        ),
+        expected_revisions: Option<Vec<ResolveConflictRevisionArg>> = Spec::ObjArray {
+            desc: "Optimistic-concurrency revision tokens from preview mode; required for every auto-resolvable file when apply is true",
+            min_items: 0,
+            max_items: 512,
+            item: ResolveConflictRevisionArg::object_schema,
+        },
+    }
+}
+
+tool_args! {
+    struct LandProposalChunkArg {
+        choice: String = Spec::one_of(
+            "Per-chunk resolution choice: 'accept_ours', 'accept_theirs', 'accept_both_ours_first', 'accept_both_theirs_first', or 'custom'",
+            LAND_PROPOSAL_CHUNK_CHOICES,
+        ),
+        custom: Option<String> = Spec::bytes(
+            "Custom replacement text when choice is 'custom'",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct CommitSessionContextArg {
+        session_id: String = Spec::bytes("Agent or user session identifier", 1, 256),
+        actor_kind: Option<String> = Spec::bytes(
+            "Actor kind (e.g. 'claude', 'codex', 'cursor', 'user', 'mcp')",
+            1,
+            128,
+        ),
+        transcript_path: Option<String> = Spec::bytes(
+            "Optional local transcript file path for provenance notes",
+            1,
+            1024,
+        ),
+        summary: Option<String> = Spec::chars(
+            "Optional short summary of the session episode",
+            1,
+            1024,
+        ),
+    }
+}
+
+impl From<CommitSessionContextArg> for crate::engine::git_writer::CommitSessionContext {
+    fn from(arg: CommitSessionContextArg) -> Self {
+        Self {
+            session_id: arg.session_id,
+            actor_kind: arg.actor_kind.unwrap_or_default(),
+            transcript_path: arg.transcript_path,
+            summary: arg.summary,
+        }
+    }
+}
 
 tool_args! {
     struct LandProposalResolutionArg {
         file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
         choice: String = Spec::one_of(
-            "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+            "Resolution choice: 'accept_proposal', 'ours', 'theirs', 'content', or 'chunks'",
             LAND_PROPOSAL_CHOICES,
         ),
         revision: Option<String> = Spec::bytes(
@@ -2642,6 +2813,17 @@ tool_args! {
             1,
             128,
         ),
+        content: Option<String> = Spec::bytes(
+            "Full merged UTF-8 file content when choice is 'content' (bounded by MAX_PROPOSAL_FILE_BYTES)",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+        chunks: Option<Vec<LandProposalChunkArg>> = Spec::ObjArray {
+            desc: "Ordered per-chunk resolution choices when choice is 'chunks'",
+            min_items: 1,
+            max_items: 4096,
+            item: LandProposalChunkArg::object_schema,
+        },
         hold_reason: Option<String> = Spec::bytes(
             "Optional non-empty hold reason; any held file blocks landing",
             1,
@@ -2726,6 +2908,14 @@ tool_args! {
             1,
             4096,
         ),
+        session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional originating session provenance recorded as commit trailers/notes on action 'land'",
+            schema: CommitSessionContextArg::object_schema,
+        },
+        resolver_session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional conflict-resolver session provenance recorded as commit trailers/notes on action 'land'",
+            schema: CommitSessionContextArg::object_schema,
+        },
         origin: Option<String> = Spec::one_of(
             "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
@@ -3044,6 +3234,103 @@ tool_args! {
 }
 
 tool_args! {
+    struct ApprovalTicketItemArgs {
+        number: u64 = Spec::int("Pull request number (0 for create, >0 otherwise)", 0, u32::MAX as u64),
+        action: String = Spec::one_of(
+            "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
+            &["create", "review", "api_mutation", "merge", "close"],
+        ),
+        head_oid: Option<String> = Spec::bytes(
+            "Pinned 40- or 64-character hex head commit SHA (required for merge/close)",
+            0,
+            64,
+        ),
+        method: Option<String> = Spec::one_of(
+            "Merge strategy when action is 'merge'",
+            &["merge", "squash", "rebase"],
+        ),
+        delete_branch: Option<bool> = Spec::flag("Whether head branch deletion is authorized"),
+        comment: Option<String> = Spec::chars("Optional comment bound to the item", 0, 1024),
+    }
+}
+
+tool_args! {
+    struct ApprovalTicketArgs {
+        version: u64 = Spec::int("Approval ticket schema version (1)", 1, 1),
+        ticket_id: String = Spec::bytes("Unique ticket identifier", 1, 128),
+        nonce: String = Spec::bytes("Single-use cryptographic nonce", 1, 128),
+        repo: String = Spec::chars("Target GitHub repository slug (owner/name)", 1, 256),
+        plan_digest: String = Spec::bytes("Canonical SHA-256 hex digest over repo and items", 64, 64),
+        items: Vec<ApprovalTicketItemArgs> = Spec::ObjArray {
+            desc: "Ordered list of PR mutations authorized by this ticket",
+            min_items: 1,
+            max_items: 256,
+            item: ApprovalTicketItemArgs::object_schema,
+        },
+        issued_at: String = Spec::bytes("RFC3339 UTC issue timestamp", 1, 64),
+        expires_at: String = Spec::bytes("RFC3339 UTC expiry timestamp", 1, 64),
+        issued_by: String = Spec::chars("Approver identity", 1, 256),
+        key_id: String = Spec::bytes("16-char hex Ed25519 public key fingerprint", 16, 16),
+        signature: String = Spec::bytes("Base64 Ed25519 signature over canonical ticket message", 1, 256),
+    }
+}
+
+impl ApprovalTicketArgs {
+    fn into_ticket(self) -> crate::harness::approval_ticket::ApprovalTicket {
+        crate::harness::approval_ticket::ApprovalTicket {
+            version: self.version as i32,
+            ticket_id: self.ticket_id,
+            nonce: self.nonce,
+            repo: self.repo,
+            plan_digest: self.plan_digest,
+            items: self
+                .items
+                .into_iter()
+                .map(|i| crate::harness::approval_ticket::BulkPlanItem {
+                    number: i.number,
+                    action: i.action,
+                    head_oid: i.head_oid.unwrap_or_default(),
+                    method: i.method.unwrap_or_default(),
+                    delete_branch: i.delete_branch.unwrap_or(false),
+                    comment: i.comment.unwrap_or_default(),
+                })
+                .collect(),
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            issued_by: self.issued_by,
+            key_id: self.key_id,
+            signature: self.signature,
+        }
+    }
+}
+
+fn approval_ticket_spec() -> Spec {
+    Spec::Obj {
+        desc: if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+            "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)"
+        } else {
+            "Do not send. The Manvi this build is made for takes no approval tickets, so a call with one is refused"
+        },
+        schema: ApprovalTicketArgs::object_schema,
+    }
+}
+
+/// The ticket a call came with. One that could not be passed on is refused here,
+/// so its caller does not read Manvi's refusal as a verdict on the ticket.
+fn given_ticket(
+    ticket: Option<Box<ApprovalTicketArgs>>,
+) -> Result<Option<crate::harness::approval_ticket::ApprovalTicket>, String> {
+    if ticket.is_some() && !crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+        return Err(
+            "This build's Manvi takes no approval tickets, so `approval_ticket` cannot allow \
+             this. Nothing was sent to GitHub. Ask a person to do it in Waylode."
+                .into(),
+        );
+    }
+    Ok(ticket.map(|t| t.into_ticket()))
+}
+
+tool_args! {
     struct PrCreateArgs {
         repo_path: String = repo_spec(),
         title: String = Spec::chars("Pull request title", 1, 256),
@@ -3063,6 +3350,7 @@ tool_args! {
             1,
             256,
         ),
+        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3089,6 +3377,7 @@ tool_args! {
             1,
             256,
         ),
+        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3121,6 +3410,7 @@ tool_args! {
             1,
             256,
         ),
+        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3186,6 +3476,9 @@ tool_args! {
             "Optional extra branch names treated as locked-in and protected from deletion",
             64,
             256,
+        ),
+        auto_resolve: Option<bool> = Spec::flag(
+            "Also report, as auto_resolvable, which conflicting pull requests the conflict rules would settle (default false). Read-only: such a pull request is skipped all the same, and the plan_hash does not change",
         ),
     }
 }
@@ -3253,6 +3546,7 @@ tool_args! {
             1,
             256,
         ),
+        approval_ticket: Option<Box<ApprovalTicketArgs>> = approval_ticket_spec(),
     }
 }
 
@@ -3788,12 +4082,46 @@ pub(crate) fn maybe_trigger_claim_collision_push(repo_path: &str) {
     }
 }
 
+/// The branches other clones pushed, as `waylode_insights` and
+/// `waylode_merge_conflicts` report them.
+fn remote_branches_output() -> Value {
+    ok_error_output(
+        json!({
+            "deferred": deferred_property(),
+            "retry_after_ms": retry_after_property(),
+            "total": { "type": "integer", "minimum": 0 },
+            "left_out_old": { "type": "integer", "minimum": 0 },
+            "left_out_cap": { "type": "integer", "minimum": 0 },
+            "last_fetch_age_ms": { "type": ["integer", "null"], "minimum": 0 },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "ref_name": { "type": "string" },
+                        "head": { "type": "string" },
+                        "tip_age_ms": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["ref_name", "head", "tip_age_ms"]
+                }
+            }
+        }),
+        &[
+            "total",
+            "left_out_old",
+            "left_out_cap",
+            "last_fetch_age_ms",
+            "items",
+        ],
+    )
+}
+
 fn build_tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
             "waylode_insights",
             "Repository insights",
-            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability. Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel); a stage that did not run in this process is absent.",
+            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability. Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel, coordination); a stage that did not run in this process is absent. coordination says who else is at work here, read by this process from the agent bus of this clone: peers (live and unknown ones, with how many are hidden), jobs, open_handoffs, unread (messages the calling agent has not read; null with unread_note when the caller is not a registered peer) and remote_peers (agents of other hosts, only as the last imported packet described them, with age_ms: never proof that one still runs). It has its own ok and error, and a part that could not be read is null, never empty; needs_approval says that the mail, handoffs and remote peers of a repository nobody approved were not read; Windows reads no part of the section for such a repository, and error says so. remote_branches lists the unmerged branches other clones pushed, as last fetched (last_fetch_age_ms, null when no fetch is on record).",
             RepoArgs::properties(),
             &RepoArgs::required(),
             json!({
@@ -3806,6 +4134,20 @@ fn build_tools() -> Vec<Value> {
                     "collisions": collision_risk_output(),
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
+                    "coordination": ok_error_output(
+                        json!({
+                            "peers": { "type": ["object", "null"] },
+                            "jobs": { "type": ["object", "null"] },
+                            "open_handoffs": { "type": ["object", "null"] },
+                            "unread": { "type": ["object", "null"] },
+                            "unread_note": { "type": "string" },
+                            "remote_peers": { "type": ["object", "null"] },
+                            "needs_approval": { "type": "string" },
+                            "scan_error": { "type": "string" }
+                        }),
+                        &["peers", "jobs", "open_handoffs", "unread", "remote_peers"],
+                    ),
+                    "remote_branches": remote_branches_output(),
                     "served_by": {
                         "type": "object",
                         "properties": {
@@ -3820,7 +4162,7 @@ fn build_tools() -> Vec<Value> {
                         "additionalProperties": { "type": "integer", "minimum": 0 }
                     }
                 },
-                "required": ["repo_path", "worktrees", "agents", "changes", "collisions", "ledger", "codeintel"]
+                "required": ["repo_path", "worktrees", "agents", "changes", "collisions", "ledger", "codeintel", "coordination", "remote_branches"]
             }),
         ),
         tool(
@@ -3913,13 +4255,17 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_active_changes",
             "Active changes",
-            "Working-tree file list for a worktree (path, staged, conflicted, churn), capped. A failed read is reported rather than an empty list.",
+            "Working-tree file list for a worktree (path, staged, conflicted, churn), capped, with the commit and branch it is measured against (head_oid, branch) and when the read began (captured_at_ms). The commit and the list are one moment: a HEAD that moved during the read is read again. head_oid is null, with head_note, before the first commit or when HEAD could not be read or never held still; branch alone is null on a detached HEAD. A failed read is reported rather than an empty list.",
             ActiveChangesArgs::properties(),
             &ActiveChangesArgs::required(),
             ok_error_output(
                 json!({
                     "repo_path": { "type": "string" },
                     "worktree_path": { "type": "string" },
+                    "head_oid": { "type": ["string", "null"] },
+                    "branch": { "type": ["string", "null"] },
+                    "head_note": { "type": "string" },
+                    "captured_at_ms": { "type": "integer", "minimum": 0 },
                     "files": { "type": "array" },
                     "total": { "type": "integer" },
                     "shown": { "type": "integer" },
@@ -3927,7 +4273,7 @@ fn build_tools() -> Vec<Value> {
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 }),
-                &["repo_path", "files", "total", "shown", "truncated"],
+                &["repo_path", "head_oid", "branch", "captured_at_ms", "files", "total", "shown", "truncated"],
             ),
         ),
         tool(
@@ -3941,7 +4287,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_merge_conflicts",
             "Merge conflicts between worktrees",
-            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and every other pair gets the verdict `git merge-tree` gives: files both sides changed are merged by git once however many pairs share them, and a pair that takes more than that is merged whole. The answer survives a commit where `waylode_collision_risk` (uncommitted files only) does not. `items` lists the pairs that do not merge cleanly, and `clean` only counts the ones that do: a pair that is not listed merges cleanly, shares no changed path, or is on the same commit, provided `truncated` is false and the list was not cut to fit the reply. Each listed pair's `verdict.state` is `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 8128 candidate pairs, every pair of 128 checkouts, are answered: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were looked at, so the counts are a floor. `not_tried` is how many of the `unknown` pairs the time ran out for before a merge began; what was worked out is kept in memory, so asking again goes on from there. Fetched pull requests are included, newest first, except those the default branch already contains. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
+            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and every other pair gets the verdict `git merge-tree` gives: files both sides changed are merged by git once however many pairs share them, and a pair that takes more than that is merged whole. The answer survives a commit where `waylode_collision_risk` (uncommitted files only) does not. `items` lists the pairs that do not merge cleanly, and `clean` only counts the ones that do: a pair that is not listed merges cleanly, shares no changed path, or is on the same commit, provided `truncated` is false and the list was not cut to fit the reply. Each listed pair's `verdict.state` is `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 8128 candidate pairs, every pair of 128 checkouts, are answered: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were looked at, so the counts are a floor. `not_tried` is how many of the `unknown` pairs the time ran out for before a merge began; what was worked out is kept in memory, so asking again goes on from there. Fetched pull requests are included, newest first, except those the default branch already contains. So are the branches other clones pushed (`refs/remotes/...`, newest first, at most 32, no commit older than thirty days), as this clone last fetched them: `remote_branches` lists them, says how many were left out and why, and gives `last_fetch_age_ms` (null when no fetch is on record); this call never fetches. A remote branch is left out without being counted when a lane already stands for it: the default branch and what it contains, the upstream of a branch checked out here, and a commit a checkout or pull request already has. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
             RepoArgs::properties(),
             &RepoArgs::required(),
             ok_error_output(
@@ -3956,6 +4302,7 @@ fn build_tools() -> Vec<Value> {
                     "conflict": { "type": "integer" },
                     "unknown": { "type": "integer" },
                     "truncated": { "type": "boolean" },
+                    "remote_branches": remote_branches_output(),
                     "items": {
                         "type": "array",
                         "items": {
@@ -4498,7 +4845,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge",
             "Merge worktree",
-            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it",
+            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it. When the person turned on settling conflicts by rule and a rule settled one, the repository's CI steps run on the result first: a failure, or a repository with none, merges nothing. That can outlast this call, and a server that keeps running still finishes the merge, so read the target branch before you try again",
             WorktreeMergeArgs::properties(),
             &WorktreeMergeArgs::required(),
             json!({
@@ -4513,6 +4860,7 @@ fn build_tools() -> Vec<Value> {
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
                     "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
                     "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
+                    "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files that were settled by rule, each with its path and tier; empty when there are none. Only happens when the person turned that on, and only after the repository's checks passed. The merge commit names them too. Read each of them" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]
@@ -4592,7 +4940,7 @@ fn build_tools() -> Vec<Value> {
             &WorktreeSendMessageArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "message": {
                         "type": "object",
@@ -4610,8 +4958,8 @@ fn build_tools() -> Vec<Value> {
                             "branch", "created_at_ms"
                         ]
                     }
-                },
-                "required": ["ok", "message"]
+                })),
+                "required": ["ok", "message", "delivery_outcome"]
             }),
             false,
         ),
@@ -4961,17 +5309,17 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_inbox_post",
             "Post message or ask to agent inbox thread",
-            "Post a structured ask (decide, do, answer, review) or update message to a persistent inbox thread",
+            "Post a structured ask (decide, do, answer, review) or update message to a persistent inbox thread. With to_agent it is delivered to that peer, and unresolved_target says so when the name reaches nobody; without it the message is on the bus only",
             InboxPostArgs::properties(),
             &InboxPostArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
                     "message": { "type": "object" }
-                },
-                "required": ["ok", "thread_key", "message"]
+                })),
+                "required": ["ok", "thread_key", "message", "delivery_outcome"]
             }),
             false,
         ),
@@ -4988,15 +5336,19 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "threads": { "type": "array" },
                     "lanes": { "type": "array" },
-                    "total": { "type": "integer", "minimum": 0 }
+                    "total": { "type": "integer", "minimum": 0, "description": "How many threads matched, before limit cut the list" },
+                    "shown": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean", "description": "Whether limit left threads out" },
+                    "handoffs_ok": { "type": "boolean", "description": "False when the handoff records could not be read: a handoff thread's status is then a guess from its last row" },
+                    "handoffs_error": { "type": ["string", "null"] }
                 },
-                "required": ["ok", "repo_path", "threads", "lanes", "total"]
+                "required": ["ok", "repo_path", "threads", "lanes", "total", "shown", "truncated", "handoffs_ok", "handoffs_error"]
             }),
         ),
         mutating_tool(
             "waylode_inbox_withdraw",
             "Withdraw open agent ask",
-            "Cancel or withdraw an outstanding structured ask when resolved independently",
+            "Take back your own open ask on a thread. Copies nobody has read are removed from the mailboxes they wait in, and a recipient that has read it is told. Refused when the thread has no open ask (ask_not_found) or it is another agent's (ask_not_yours)",
             InboxWithdrawArgs::properties(),
             &InboxWithdrawArgs::required(),
             json!({
@@ -5004,38 +5356,47 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
-                    "message": { "type": "object" }
+                    "message": { "type": "object" },
+                    "withdrawn_msg_ids": { "type": "array", "items": { "type": ["string", "null"] } },
+                    "undelivered_copies_removed": { "type": "integer", "minimum": 0, "description": "Mailbox copies of the ask nobody had read, taken back" },
+                    "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
+                    "deliveries": { "type": "array", "description": "What became of the notice to each recipient that had already read the ask" },
+                    "note": { "type": "string" },
+                    "mailbox_error": { "type": ["string", "null"] }
                 },
-                "required": ["ok", "thread_key", "message"]
+                "required": ["ok", "thread_key", "message", "delivery_outcome"]
             }),
             false,
         ),
         mutating_tool(
             "waylode_inbox_answer",
             "Answer an open agent inbox ask",
-            "Post a reply answering an open structured ask in a persistent inbox thread (wraps agent_bus::answer_ask)",
+            "Post a reply answering the ask open on an inbox thread. It is addressed and delivered to whoever asked (one copy each when several agents did); open_ask is false when the thread had none",
             InboxAnswerArgs::properties(),
             &InboxAnswerArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
-                    "message": { "type": "object" }
-                },
-                "required": ["ok", "thread_key", "message"]
+                    "message": { "type": "object" },
+                    "open_ask": { "type": "boolean", "description": "False when the thread had no open ask to answer: see note" },
+                    "note": { "type": "string" },
+                    "deliveries": { "type": "array", "description": "One entry per agent answered" }
+                })),
+                "required": ["ok", "thread_key", "message", "open_ask", "delivery_outcome"]
             }),
             false,
         ),
         mutating_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit', or less if the caller may do less)",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record) and, without spawn, delivering it to the peer to_agent names, and optionally launching an unattended terminal or managed run (default permission_mode: 'edit', or less if the caller may do less)",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_kickoff_properties(json!({
                     "ok": { "type": "boolean" },
                     "task_id": { "type": "string" },
                     "task_updated": { "type": "boolean" },
@@ -5113,7 +5474,7 @@ fn build_tools() -> Vec<Value> {
                         "type": ["string", "null"],
                         "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (a desktop build did not answer and nothing is recorded), or no_desktop_on_host (a headless build where no desktop exists to spawn it and nothing was queued). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
                     }
-                },
+                })),
                 "required": [
                     "ok", "task_id", "task_updated", "to_agent", "branch"
                 ]
@@ -5123,7 +5484,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_register",
             "Register live peer agent identity and wake mode",
-            "Register or update a live coding agent session (claude, agy, codex, or cursor) in peers.json with role, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
+            "Register or update a live coding agent session (claude, agy, codex, cursor or grok) in peers.json with callsign, role, job_id, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
             AgentRegisterArgs::properties(),
             &AgentRegisterArgs::required(),
             json!({
@@ -5141,7 +5502,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_agent_peers",
             "List live and resumable peer agents across worktrees",
-            "Discover live and resumable Claude Code, Antigravity (agy CLI and IDE), and Manvi Managed sessions across all worktrees of a trusted repository with reconciled liveness states",
+            "Discover live and resumable Claude Code, Antigravity (agy CLI and IDE), and Manvi Managed sessions across all worktrees of a trusted repository with reconciled liveness states. It sees this clone on this machine only: an agent of another clone or host (a cloud session, say) is never in peers, and is in remote_peers only once a person imported a packet from it, so an empty remote_peers is not proof that none is running",
             AgentPeersArgs::properties(),
             &AgentPeersArgs::required(),
             json!({
@@ -5151,6 +5512,24 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "total": { "type": "integer", "minimum": 0 },
                     "peers": { "type": "array" },
+                    "remote_peers": {
+                        "type": "array",
+                        "description": "Agents of other hosts, as the last packet imported from each said (`wl a2a import`). Never live: liveness is remote, or remote_stale when that packet is over 30 minutes old. Names and roles are the other host's claims. Send to peer_id or address; the message waits here until a person carries a packet over. The provider, role, job_id and skill filters apply; empty with split. Not counted in total",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "peer_id": { "type": "string" },
+                                "address": { "type": "string", "description": "<callsign>@<host>" },
+                                "host_id": { "type": "string" },
+                                "host_label": { "type": ["string", "null"] },
+                                "liveness": { "type": "string", "enum": ["remote", "remote_stale"] },
+                                "stale": { "type": "boolean" },
+                                "last_seen_ms": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": ["peer_id", "address", "host_id", "liveness", "stale", "last_seen_ms"]
+                        }
+                    },
+                    "remote_peers_error": { "type": "string", "description": "Why the agents of other hosts could not be read" },
                     "worktrees_ok": { "type": "boolean", "description": "Whether `git worktree list` answered" },
                     "worktrees_source": { "type": "string", "enum": ["git", "metadata", "this_checkout"], "description": "Where the set of worktrees came from" },
                     "scan_ok": { "type": "boolean", "description": "Whether the live-session scan observed every agent kind. When false, a peer of an unobserved kind is `liveness: \"unknown\"`, never `\"exited\"`" },
@@ -5243,7 +5622,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_send",
             "Send peer-to-peer message, broadcast, or fan-out across sessions",
-            "Send an A2A message to one peer (to_peer), broadcast to all live peers except from_peer (to_peer: 'all'), or fan out to multiple peers (to_peers), persisting up to 16 KiB in agent_bus, depositing mailbox envelopes, and waking live GUI/managed/waiter targets within hop limits",
+            "Send an A2A message to one peer (to_peer), broadcast to all live peers of this clone except from_peer (to_peer: 'all', which reaches no other host), or fan out to multiple peers (to_peers), persisting up to 16 KiB in agent_bus, depositing mailbox envelopes, and waking live GUI/managed/waiter targets within hop limits",
             AgentSendArgs::properties(),
             &AgentSendArgs::required(),
             json!({
@@ -5252,7 +5631,9 @@ fn build_tools() -> Vec<Value> {
                     "ok": { "type": "boolean" },
                     "repo_path": { "type": "string" },
                     "msg_id": { "type": "string" },
+                    "from_peer": { "type": "string", "description": "The peer id the message is stored under, whichever name from_peer was given as" },
                     "to_peer": { "type": "string" },
+                    "job_id": { "type": ["string", "null"], "description": "The job the message is about" },
                     "liveness": { "type": "string" },
                     "delivery_outcome": {
                         "type": "string",
@@ -5268,15 +5649,20 @@ fn build_tools() -> Vec<Value> {
                     },
                     "mailbox": {
                         "type": "object",
-                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, failed, hop_limit (a message past the thread's hop limit: on the bus only, not deposited), or already_delivered (an exact retry that was not deposited again). A message exactly at its hop limit is still deposited and shown at the recipient's next hook boundary, but never wakes anyone: see auto_wake_suppressed"
+                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, no_recipient, unresolved_target, failed, hop_limit (a message past the thread's hop limit: on the bus only, not deposited), already_delivered (an exact retry that was not deposited again), other_host (the recipient is on another host: the message waits in this clone's outbox), or outbox_full (too many already wait for other hosts, so it is on the bus only). A message exactly at its hop limit is still deposited and shown at the recipient's next hook boundary, but never wakes anyone: see auto_wake_suppressed"
                     },
+                    "remote_host": {
+                        "type": "object",
+                        "description": "Present when the recipient is on another host: host_id, host_label, last_seen_ms and stale (its last packet is over 30 minutes old). A stale one is still sent to"
+                    },
+                    "queued_for_export_count": { "type": "integer", "minimum": 0, "description": "Copies of a fan-out that wait for a packet to another host" },
                     "hop": { "type": "integer", "minimum": 0 },
                     "max_hops": { "type": "integer", "minimum": 1 },
                     "truncated_in_mailbox": { "type": "boolean" },
                     "message": { "type": "object" },
                     "broadcast": { "type": "boolean" },
-                    "delivered_count": { "type": "integer", "minimum": 0 },
-                    "failed_count": { "type": "integer", "minimum": 0 },
+                    "delivered_count": { "type": "integer", "minimum": 0, "description": "Copies a mailbox or the app took" },
+                    "failed_count": { "type": "integer", "minimum": 0, "description": "Copies that reached nobody: refused, or on the bus only" },
                     "deliveries": { "type": "array" }
                 },
                 "required": [
@@ -5289,7 +5675,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_handoff",
             "Offer, answer, move or list a work handoff to another agent",
-            "One tool for the whole life of a handoff (action: offer, accept, decline, progress, complete, fail, block, cancel, list; offer when omitted). An offer hands work to ONE peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send, and recorded in lanes/handoffs.json. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid. The snapshot refuses secret-like names (.env, keys, credentials) and, unless force_ignored is set, files the repository ignores. Only the addressee accepts, declines or reports progress; complete, fail, block and cancel are results, checked exactly like waylode_agent_result (a verified done needs a head_commit with commits_ahead > 0). The ref is deleted when a verified done or a cancelled result closes the handoff, and refs of handoffs no longer open and untouched for 14 days are swept whenever a new handoff is created",
+            "One tool for the whole life of a handoff (action: offer, accept, decline, progress, complete, fail, block, cancel, list; offer when omitted). An offer hands work to ONE peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send, and recorded in lanes/handoffs.json. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid. The snapshot refuses secret-like names (.env, keys, credentials) and, unless force_ignored is set, files the repository ignores. Only the addressee accepts, declines or reports progress; complete, fail, block and cancel are results, checked exactly like waylode_agent_result (a verified done needs a head_commit with commits_ahead > 0). The ref is deleted when a verified done or a cancelled result closes the handoff. An offer nobody accepted in 24 hours closes as cancelled by the clock: both peers are told, its ref stays, and a result the addressee reports is still recorded. Refs of handoffs no longer open and untouched for 14 days are swept whenever a new handoff is created",
             AgentHandoffArgs::properties(),
             &AgentHandoffArgs::required(),
             json!({
@@ -5306,6 +5692,8 @@ fn build_tools() -> Vec<Value> {
                     "handoff_id": { "type": "string" },
                     "thread_key": { "type": "string" },
                     "base_oid": { "type": "string" },
+                    "base_on_remote": { "type": ["boolean", "null"], "description": "Whether a remote branch held base_oid when this clone last fetched. False: it exists only here, so push before anyone in another clone starts from it. Null when it could not be told" },
+                    "base_on_remote_note": { "type": ["string", "null"], "description": "What to do about base_on_remote, or why it could not be told" },
                     "work_ref": { "type": ["string", "null"] },
                     "work_oid": { "type": ["string", "null"] },
                     "commits_ahead": { "type": ["integer", "null"] },
@@ -5319,7 +5707,9 @@ fn build_tools() -> Vec<Value> {
                     "truncated_in_mailbox": { "type": "boolean" },
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
-                    "to_peer": { "type": "string" },
+                    "to_peer": { "type": ["string", "null"] },
+                    "from_peer": { "type": "string" },
+                    "job_id": { "type": ["string", "null"] },
                     "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "mailbox": { "type": "object" },
                     "message": { "type": ["object", "null"] }
@@ -5396,7 +5786,7 @@ fn build_tools() -> Vec<Value> {
                         "items": { "type": "integer", "minimum": 0 }
                     },
                     "has_more": { "type": "boolean" },
-                    "messages": { "type": "array" }
+                    "messages": { "type": "array", "description": INBOX_ROWS_DESCRIPTION }
                 },
                 "required": [
                     "ok", "repo_path", "for_peer", "acked", "acked_count",
@@ -5429,7 +5819,7 @@ fn build_tools() -> Vec<Value> {
                         "items": { "type": "integer", "minimum": 0 }
                     },
                     "has_more": { "type": "boolean" },
-                    "messages": { "type": "array" }
+                    "messages": { "type": "array", "description": INBOX_ROWS_DESCRIPTION }
                 },
                 "required": [
                     "ok", "repo_path", "for_peer", "acked", "acked_count",
@@ -5472,7 +5862,7 @@ fn build_tools() -> Vec<Value> {
                         "items": { "type": "integer", "minimum": 0 }
                     },
                     "has_more": { "type": "boolean" },
-                    "messages": { "type": "array" }
+                    "messages": { "type": "array", "description": INBOX_ROWS_DESCRIPTION }
                 },
                 "required": [
                     "ok", "repo_path", "for_peer", "timed_out", "waited_ms",
@@ -5922,6 +6312,7 @@ fn build_tools() -> Vec<Value> {
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
                                 "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
+                                "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files of the branch that were settled by rule, each with its path and tier. The checks passed with them, but nobody has read them: read each" },
                                 "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                                 "error": { "type": ["string", "null"] },
                                 "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
@@ -5994,6 +6385,31 @@ fn build_tools() -> Vec<Value> {
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "action", "repo_path"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_resolve_conflicts",
+            "Preview or apply deterministic Tier 1 / Tier 2 conflict resolution",
+            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating. A file edited since the merge, a binary, deleted or submodule conflict, and a file with a merge driver of its own are left alone, each with its reason. Where Manvi is installed it refuses apply mode, and the person settles the file in the app.",
+            ResolveConflictsArgs::properties(),
+            &ResolveConflictsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "apply": { "type": "boolean" },
+                    "total_conflicted": { "type": "integer", "minimum": 0 },
+                    "resolved_count": { "type": "integer", "minimum": 0 },
+                    "applied_count": { "type": "integer", "minimum": 0 },
+                    "unresolved_count": { "type": "integer", "minimum": 0 },
+                    "stopped_on_error": { "type": ["string", "null"] },
+                    "policy": { "type": ["object", "null"] },
+                    "files": { "type": "array" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "repo_path", "apply", "total_conflicted", "resolved_count", "applied_count", "unresolved_count", "files"]
             }),
             false,
         ),
@@ -6627,7 +7043,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (108 canonical tools listed by default: 95 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_resolve_conflicts, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_terminal_adopt_pool, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_resolve_conflicts, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6789,9 +7205,58 @@ fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -
     f(&lookup)
 }
 
-/// The values of `delivery_outcome` on `waylode_agent_send`, `waylode_agent_handoff` and
-/// `waylode_agent_result`: one wording, so the three schemas cannot drift apart.
-const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a waiting listener or a managed run answered, so a live recipient was reached. queued_for_next_turn: a managed run took it for its next turn, or the recipient is a dormant IDE conversation that reads it on its next human turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read (also the default for a live recipient nothing is waiting on, and for an exited or unknown one). wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is hibernated and is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: at or past the hop limit, so it never auto-wakes anyone (auto_wake_suppressed true); a message exactly at the limit is deposited, one past it is on the bus only (mailbox reason hop_limit). bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out (to_peers or provider:<name>)";
+/// Adds what became of a stored message to the answer of the call that stored it.
+fn with_delivery(mut answer: Value, delivery: Value) -> Value {
+    if let (Some(answer), Value::Object(delivery)) = (answer.as_object_mut(), delivery) {
+        answer.extend(delivery);
+    }
+    answer
+}
+
+/// The output properties [`with_delivery`] adds to `own`.
+fn with_delivery_properties(mut own: Value) -> Value {
+    if let (Some(own), Value::Object(added)) = (
+        own.as_object_mut(),
+        json!({
+            "to_peer": { "type": ["string", "null"], "description": "The peer the recipient name stands for, or null when it stands for none" },
+            "to_given": { "type": ["string", "null"], "description": "The recipient name as it was given" },
+            "liveness": { "type": ["string", "null"] },
+            "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
+            "mailbox": { "type": "object", "description": "Whether the recipient's mailbox took the message, and why not when it did not" },
+            "unresolved_target": {
+                "type": ["object", "null"],
+                "description": "Why the recipient name reaches nobody (target, reason, detail): unknown, or shared by several peers. The message is then on the bus only"
+            }
+        }),
+    ) {
+        own.extend(added);
+    }
+    own
+}
+
+/// The output properties of a kickoff that say who the worker is and, without a spawn, what became
+/// of the ask. Kept apart from the rest, which one `json!` cannot nest any deeper.
+fn with_kickoff_properties(own: Value) -> Value {
+    let mut all = with_delivery_properties(own);
+    if let (Some(all), Value::Object(added)) = (
+        all.as_object_mut(),
+        json!({
+            "callsign": { "type": ["string", "null"], "description": "to_agent as the callsign a spawned worker is told to register with, or null when it cannot be one" },
+            "role": { "type": ["string", "null"] },
+            "job_id": { "type": "string" }
+        }),
+    ) {
+        all.extend(added);
+    }
+    all
+}
+
+/// The rows of the three inbox tools: one wording, as for [`DELIVERY_OUTCOME_DESCRIPTION`].
+const INBOX_ROWS_DESCRIPTION: &str = "Messages, each with trust: unverified_peer_agent (an agent of this repository), untrusted_teammate_agent (from another host: remote is set and says which, and its kind reads remote_<kind>, except that note stays note), host_governor (the resource steward) or person. Only person is an instruction from the user. A message with an id that starts 'teammate:' is not on this bus and cannot be replied to with in_reply_to. change_brief is what the sender had changed when it asked for that to be sent: its trust is computed_in_this_clone, or unverified_claim when it came from another host, which nothing here checked. impact.ok or collisions.ok false is not looked at, never none";
+
+/// The values of `delivery_outcome` on every tool that stores a message for somebody: one wording,
+/// so the schemas cannot drift apart.
+const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a waiting listener or a managed run answered, so a live recipient was reached. queued_for_next_turn: a managed run took it for its next turn, or the recipient is a dormant IDE conversation that reads it on its next human turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read (also the default for a live recipient nothing is waiting on, and for an unknown one). wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is hibernated and is being woken to deliver it. requires_resume: the recipient's session is resumable or exited, not live, so no hook shows it the message: it is read when that session is resumed, or by an agent that reads the inbox under that name. paused_hop_limit: at or past the hop limit, so it never auto-wakes anyone (auto_wake_suppressed true); a message exactly at the limit is deposited, one past it is on the bus only (mailbox reason hop_limit). bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out (to_peers, provider:<name>, role:<name>, job:<id> or split:mine). It counts copies a mailbox or the app took: partial_delivery when some reached nobody, bus_only when none did. queued_for_export: the recipient is on another host, and the message waits until a person runs `wl a2a export` and imports the packet there; an exact retry may instead say exported, received_by_host, read_by_remote, refused_by_host or export_unanswered, as waylode_agent_status does";
 
 #[cfg(not(test))]
 fn task_profile_path() -> Result<std::path::PathBuf, String> {
@@ -6835,10 +7300,16 @@ fn workbench_message(error: crate::workbench::WorkbenchError) -> String {
 /// (`the_retry_is_bounded_and_respects_the_deadline`). So the worst case is a
 /// first pass that ends just inside the window, the delay, and a second pass of
 /// up to 12 s: [`WORST_CASE_DEFERRED_READ`] (5 s + 2 x 12 s = 29 s as a ceiling
-/// that counts both passes at their maximum), under the 60 s
-/// `DEFAULT_CALL_BUDGET` (pinned by a test in `gitpulse-mcp`). The retry itself
-/// is owned by [`crate::engine::process::deferral_retry`], which the policy
-/// gate's binding lookup shares.
+/// that counts both passes at their maximum), plus, for each pass, the read of
+/// the branches other clones pushed (`remote_lanes::READ_BUDGET`, 5 s): it ends
+/// with the snapshot's clock, but the lookups before its first git child do not.
+/// That makes 39 s, under the 60 s `DEFAULT_CALL_BUDGET` (pinned by a test in
+/// `gitpulse-mcp`). It holds where gix answers those lookups (the refs, the
+/// default branch and the remotes) in this process. A repository gix cannot
+/// read, with reftable refs for one, asks git for them, each under git's
+/// ordinary timeout, and the call budget is then what ends the wait. The retry
+/// itself is owned by [`crate::engine::process::deferral_retry`], which the
+/// policy gate's binding lookup shares.
 pub(crate) use crate::engine::process::deferral_retry::{retry_once_on_deferral, DeferralRetry};
 
 /// Longest a read may run, counted from the start of the request, and still be
@@ -6847,12 +7318,14 @@ pub(crate) use crate::engine::process::deferral_retry::{retry_once_on_deferral, 
 const DEFERRAL_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A ceiling on one insights read that was deferred and retried: the retry
-/// window, plus two passes each at the snapshot's soft deadline and one spawn's
-/// wait for budget. `gitpulse-mcp` asserts it stays under its per-call budget.
+/// window, plus two passes each at the snapshot's soft deadline, one spawn's
+/// wait for budget and the look at pushed branches. `gitpulse-mcp` asserts it
+/// stays under its per-call budget.
 pub const WORST_CASE_DEFERRED_READ: std::time::Duration = std::time::Duration::from_secs(
     DEFERRAL_RETRY_WINDOW.as_secs()
         + 2 * (insights::SNAPSHOT_DEADLINE.as_secs()
-            + crate::engine::process::SPAWN_QUEUE_BUDGET.as_secs()),
+            + crate::engine::process::SPAWN_QUEUE_BUDGET.as_secs()
+            + insights::remote_lanes::READ_BUDGET.as_secs()),
 );
 
 /// [`retry_once_on_deferral`] for an insights payload: marks every deferred
@@ -8075,6 +8548,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_kept_reason": res.worktree_kept_reason,
                 "scan_note": res.scan_note,
                 "hook_notice": res.hook_notice,
+                "auto_resolved": res.auto_resolved,
                 "error": res.error
             }))
         }
@@ -8129,24 +8603,33 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
-            let message = crate::engine::agent_bus::post_thread_message(
+            let recipient = a2a::recipient_of(&a.repo_path, a.to_agent.as_deref());
+            // It is handed to a live peer like an inbox post, so it is a turn of its thread too.
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
-                a.to_agent.as_deref(),
+                &actor.peer_id,
+                recipient.stored.as_deref(),
                 a.thread_key.as_deref(),
                 kind,
                 &a.body,
                 a.branch.as_deref(),
+                None,
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            Ok(json!({
-                "ok": true,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "message": message
+                }),
+                a2a::deliver_to_recipient(&a.repo_path, &recipient, &message),
+            ))
         }
         "waylode_browser_open" => {
             let a: BrowserOpenArgs = parse(name, arguments)?;
@@ -8466,7 +8949,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
-                "messages": page.messages,
+                "messages": a2a::bus_rows(&page.messages),
                 "latest_seq": page.latest_seq,
                 "next_since_seq": next_since_seq,
                 "dropped_before_seq": page.dropped_before_seq,
@@ -8478,7 +8961,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let recipient = a2a::recipient_of(&a.repo_path, a.to_agent.as_deref());
+            let mut labels = actor.labels;
+            labels.job_id = a.job_id.clone().or(labels.job_id);
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -8501,56 +8987,56 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 } else {
                     a.body.clone()
                 };
-            let message = crate::engine::agent_bus::post_thread_message(
+            // It is delivered to a live peer, so it is a turn of the thread: a flat post here
+            // would let two agents wake each other without ever reaching the hop limit.
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
-                a.to_agent.as_deref(),
+                &actor.peer_id,
+                recipient.stored.as_deref(),
                 Some(&a.thread_key),
                 kind,
                 &effective_body,
                 a.branch.as_deref(),
+                None,
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                labels,
             )
             .map_err(CommandError::into_message)?;
-            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": message
+                }),
+                a2a::deliver_to_recipient(&a.repo_path, &recipient, &message),
+            ))
         }
         "waylode_inbox_read" => {
             let a: InboxReadArgs = parse(name, arguments)?;
-            let mut threads = crate::engine::agent_bus::list_inbox_threads_filtered(
+            let reader = a.peer.as_deref().or(a.agent_id.as_deref());
+            let listing = crate::engine::agent_bus::list_inbox_threads_reporting(
                 &a.repo_path,
                 crate::engine::agent_bus::InboxThreadFilter {
                     agent_id: a.agent_id.clone(),
                     status: a.status.clone(),
                     kind: a.kind.clone(),
                     peer: a.peer.clone(),
-                    limit: None,
+                    job_id: a.job_id.clone(),
+                    thread_key: a.thread_key.clone(),
+                    unread_by: a
+                        .unread_only
+                        .unwrap_or(false)
+                        .then(|| reader.unwrap_or_default().to_string()),
+                    limit: Some(a.limit.map_or(100, |l| l as usize)),
                 },
             )
             .map_err(CommandError::into_message)?;
-            if let Some(ref tk) = a.thread_key {
-                threads.retain(|t| &t.thread_key == tk);
-            }
-            if a.unread_only.unwrap_or(false) {
-                let reader_filter = a.peer.as_deref().or(a.agent_id.as_deref());
-                threads.retain(|t| {
-                    t.messages.iter().any(|m| match reader_filter {
-                        Some(reader) => !m.read_by.iter().any(|r| r == reader),
-                        None => m.read_by.is_empty(),
-                    })
-                });
-            }
+            let mut threads = listing.threads;
             let lanes = crate::engine::agent_bus::list_lanes(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            let total = threads.len();
-            let cap = a.limit.map(|l| l as usize).unwrap_or(100);
-            if threads.len() > cap {
-                threads.truncate(cap);
-            }
             if a.include_messages == Some(false) {
                 for t in &mut threads {
                     t.messages.clear();
@@ -8559,9 +9045,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
-                "threads": threads,
+                "shown": threads.len(),
+                "truncated": listing.total > threads.len(),
+                "threads": a2a::thread_rows(&threads),
                 "lanes": lanes,
-                "total": total
+                "total": listing.total,
+                "handoffs_ok": listing.handoffs_error.is_none(),
+                "handoffs_error": listing.handoffs_error
             }))
         }
         "waylode_inbox_withdraw" => {
@@ -8569,63 +9059,48 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
-            let message = crate::engine::agent_bus::withdraw_ask(
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let done = crate::engine::agent_bus::withdraw_open_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                &actor.peer_id,
                 &a.thread_key,
                 &a.reason,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": done.messages.first()
+                }),
+                a2a::retract_withdrawn_asks(&a.repo_path, &done),
+            ))
         }
         "waylode_inbox_answer" => {
             let a: InboxAnswerArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
-            let message = crate::engine::agent_bus::answer_ask(
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let answer = crate::engine::agent_bus::answer_open_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                &actor.peer_id,
                 &a.thread_key,
                 &a.body,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            if message.to_agent.is_some() {
-                a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            } else {
-                a2a::notify_in_process_waiters();
-                if let Ok(threads) = crate::engine::agent_bus::list_inbox_threads(
-                    &a.repo_path,
-                    None,
-                    Some(&a.thread_key),
-                ) {
-                    if let Some(asker) = threads.into_iter().find_map(|t| {
-                        t.messages
-                            .into_iter()
-                            .find(|m| m.kind == "ask" && m.from_agent != a.from_agent)
-                            .map(|m| m.from_agent)
-                    }) {
-                        a2a::deliver_bus_message_to_selector_if_live(
-                            &a.repo_path,
-                            &asker,
-                            &message,
-                        );
-                    }
-                }
-            }
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": answer.messages.first()
+                }),
+                a2a::deliver_answer(&a.repo_path, &answer),
+            ))
         }
         "waylode_kickoff_agent" => {
             let mut a: KickoffAgentArgs = parse(name, arguments)?;
@@ -8634,16 +9109,37 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             ))
             .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            // A callsign may be written with its '@'. The worker registers without one, and the
+            // name stored here is what its inbox looks for.
+            if let Some(callsign) = a.to_agent.trim().strip_prefix('@') {
+                a.to_agent = callsign.to_string();
+            }
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
-            crate::engine::agent_bus::require_agent_sender(&a.from_agent)
-                .map_err(CommandError::into_message)?;
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let given_from = std::mem::replace(&mut a.from_agent, actor.peer_id);
+            let mut labels = actor.labels;
+            let job_id = match a.job_id.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+                Some(job) if crate::engine::agent_bus::identity::is_valid_job_id(job) => {
+                    job.to_string()
+                }
+                Some(job) => {
+                    return Err(format!(
+                        "job_id_invalid: '{job}' is no job id; use letters, digits, '.', '_' and '-', starting with a letter or digit"
+                    ))
+                }
+                None => crate::engine::agent_bus::job_id_for_task(&a.task_id).unwrap_or_default(),
+            };
+            labels.job_id = Some(job_id.clone());
+            if let Some(role) = a.role.as_deref() {
+                crate::engine::agent_bus::require_role_not_steward(role)
+                    .map_err(CommandError::into_message)?;
+            }
+            a2a::refuse_other_host(&a.repo_path, &a.to_agent, "a kickoff")?;
             let provider = a.provider.as_deref().unwrap_or("claude");
-            let branch = a
-                .branch
-                .clone()
-                .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
+            let mut slug = handoff_tools::kickoff_slug(&a.task_id);
+            let mut branch = a.branch.clone().unwrap_or_else(|| format!("feat/{slug}"));
+            let mut thread_key = crate::engine::handoff::thread_key(&slug);
             // Asked first too: the app decides whether this agent may start that one.
             let mut spawn_caller = a2a::DeliverCaller::default();
             let mut lowered = None;
@@ -8684,35 +9180,63 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     }
                 }
             }
-            let mut slug = ft::slugify(&a.task_id);
-            if slug.len() > 64 {
-                slug.truncate(64);
+            // A kickoff that leaves both lists out keeps the claims the agent has for this work.
+            // An empty list says none.
+            let claims_named = a.claimed_files.is_some() || a.claimed_symbols.is_some();
+            let claims_on = |branch: &str| {
+                if claims_named {
+                    Ok(a2a::KickoffClaims {
+                        files: a.claimed_files.clone().unwrap_or_default(),
+                        symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                        left: None,
+                    })
+                } else {
+                    a2a::claims_for_kickoff(&a.repo_path, &a.to_agent, branch)
+                }
+            };
+            let mut claims = claims_on(&branch)?;
+            let is_repeated = |thread_key: &str, branch: &str, claims: &a2a::KickoffClaims| {
+                a2a::is_repeated_kickoff(
+                    &a.repo_path,
+                    thread_key,
+                    &a.task_id,
+                    [&a.from_agent, &given_from],
+                    &a.to_agent,
+                    branch,
+                    (&claims.files, &claims.symbols),
+                )
+            };
+            let mut repeated = is_repeated(&thread_key, &branch, &claims)?;
+            // A kickoff made before ids carried a hash runs under the plain slug: asking for it
+            // again is still the same kickoff, on the thread its worker is answering.
+            let plain = ft::slugify(&a.task_id);
+            if !repeated && plain != slug {
+                let plain_key = crate::engine::handoff::thread_key(&plain);
+                let plain_branch = a.branch.clone().unwrap_or_else(|| format!("feat/{plain}"));
+                let plain_claims = claims_on(&plain_branch)?;
+                if is_repeated(&plain_key, &plain_branch, &plain_claims)? {
+                    (slug, branch, thread_key) = (plain, plain_branch, plain_key);
+                    claims = plain_claims;
+                    repeated = true;
+                }
             }
-            let thread_key = format!("handoff-{slug}");
-            let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
-            if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
-                let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
-                a.claimed_files = Some(files);
-                a.claimed_symbols = Some(symbols);
-            }
-            let repeated = a2a::is_repeated_kickoff(
-                &a.repo_path,
-                &thread_key,
-                &a.from_agent,
-                &a.to_agent,
-                &branch,
-                (
-                    a.claimed_files.as_deref().unwrap_or(&[]),
-                    a.claimed_symbols.as_deref().unwrap_or(&[]),
-                ),
-            )?;
+            a.claimed_files = Some(claims.files);
+            a.claimed_symbols = Some(claims.symbols);
+            let left = claims.left;
             if !repeated {
                 a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
             }
             // No session of the target runs with the claims it holds, so they are for this
-            // launch, unless another kickoff already launched it with them.
-            let own_claims = (repeated || !a2a::claims_are_launched(&a.repo_path, &a.to_agent)?)
-                .then(|| a.to_agent.clone());
+            // launch, unless another kickoff already launched it with them. Those hold this one,
+            // which would replace them, as if it had named them.
+            let launched = !repeated && a2a::claims_are_launched(&a.repo_path, &a.to_agent)?;
+            let own_claims = (!launched).then(|| a.to_agent.clone());
+            let mut candidate_files = a.claimed_files.clone().unwrap_or_default();
+            let mut candidate_symbols = a.claimed_symbols.clone().unwrap_or_default();
+            if let Some(left) = left.as_ref().filter(|_| launched) {
+                candidate_files.extend(left.files.iter().cloned());
+                candidate_symbols.extend(left.symbols.iter().cloned());
+            }
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8743,8 +9267,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     repo_path: a.repo_path.clone(),
                     checkout_path: Some(a.repo_path.clone()),
                     target_branch: Some(branch.clone()),
-                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
-                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_files,
+                    candidate_symbols,
                     candidate_file_symbols: std::collections::BTreeMap::new(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: own_claims.clone(),
@@ -8881,38 +9405,57 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             #[cfg(feature = "research-watchdog")]
             maybe_trigger_claim_collision_push(&a.repo_path);
 
-            let kickoff = handoff_tools::kickoff_body(&handoff_tools::KickoffParts {
+            let lane_path = worktree_path.clone();
+            let parts = handoff_tools::KickoffParts {
                 repo_path: &a.repo_path,
                 from_agent: &a.from_agent,
                 to_agent: &a.to_agent,
                 task_id: &a.task_id,
                 provider,
                 branch: &branch,
-                worktree_path: worktree_path.as_deref(),
+                worktree_path: lane_path.as_deref(),
                 instructions,
                 claimed_files: &claim.claimed_files,
                 claimed_symbols: &claim.claimed_symbols,
                 handoff_id: &slug,
-            })?;
-            let message = crate::engine::agent_bus::post_thread_message(
+            };
+            let kickoff = handoff_tools::kickoff_body(&parts)?;
+            // With a spawn the ask is for the session that is about to start, which its prompt
+            // brings it to. Without one it is for a peer that is already there, if one is.
+            let recipient = a
+                .spawn
+                .is_none()
+                .then(|| a2a::recipient_of(&a.repo_path, Some(&a.to_agent)));
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
                 &a.from_agent,
-                Some(&a.to_agent),
+                Some(
+                    recipient
+                        .as_ref()
+                        .and_then(|r| r.stored.as_deref())
+                        .unwrap_or(&a.to_agent),
+                ),
                 Some(&thread_key),
                 "ask",
                 &kickoff.body,
                 Some(&branch),
+                None,
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                labels,
             )
             .map_err(CommandError::into_message)?;
+            let delivery = recipient
+                .as_ref()
+                .map(|r| a2a::deliver_to_recipient(&a.repo_path, r, &message));
 
             let mut warnings = kickoff.warnings;
             warnings.extend(lowered);
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
-                let kickoff_prompt = format!(
-                    "Delegated task {} on branch {}: {}",
-                    a.task_id, branch, instructions
-                );
+                let kickoff_prompt =
+                    handoff_tools::kickoff_prompt(&parts, a.role.as_deref(), &job_id);
                 let msg_id = message
                     .msg_id
                     .clone()
@@ -8948,6 +9491,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "task_updated": task_updated,
                 "provider": provider,
                 "to_agent": a.to_agent,
+                "callsign": crate::engine::agent_bus::identity::as_callsign(&a.to_agent),
+                "role": a.role,
+                "job_id": job_id,
                 "branch": branch,
                 "worktree_path": worktree_path,
                 "run_id": run_id,
@@ -8960,8 +9506,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "spawn_outcome": spawn_outcome,
                 "started": spawn.started,
             });
+            if let Some(delivery) = delivery {
+                result = with_delivery(result, delivery);
+            }
             if let Some(warning) = spawn.warning {
                 result["warning"] = json!(warning);
+            }
+            if let Some(left) = left {
+                warnings.push(format!(
+                    "'{}' held claims for branch '{}' that this kickoff on '{branch}' does not name: they were dropped, not carried over; name the files in claimed_files if this task needs them",
+                    a.to_agent, left.branch
+                ));
             }
             if !warnings.is_empty() {
                 result["warnings"] = json!(warnings);
@@ -9112,6 +9667,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
         "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
+        "waylode_resolve_conflicts" => handle_resolve_conflicts(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
@@ -9451,6 +10007,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_create" => {
             let a: PrCreateArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9474,6 +10031,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 override_preflight,
                 override_reason: override_reason.clone(),
                 head: None,
+                head_remote: None,
                 reviewers: Vec::new(),
                 labels: Vec::new(),
                 assignees: Vec::new(),
@@ -9498,7 +10056,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+            let policy = match ticket.as_ref() {
+                Some(ticket) => {
+                    crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
+                }
+                None => crate::harness::guard_command(&a.repo_path, &refs)?,
+            };
             let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -9510,6 +10073,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_review" => {
             let a: PrReviewArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let target =
@@ -9543,8 +10107,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::github::ensure_approval_head(&a.repo_path, &remote, &action)
                 .map_err(CommandError::into_message)?;
             let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
-            let policy = crate::github::judge_pr_action(&lines, |words| {
-                crate::harness::guard_command(&a.repo_path, words)
+            let policy = crate::github::judge_pr_action(&lines, |words| match ticket.as_ref() {
+                Some(ticket) => {
+                    crate::harness::guard_command_with_ticket(&a.repo_path, words, ticket)
+                }
+                None => crate::harness::guard_command(&a.repo_path, words),
             })?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv, stdin.as_deref())
                 .map_err(CommandError::into_message)?;
@@ -9561,6 +10128,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_merge" => {
             let a: PrMergeArgs = parse(name, arguments)?;
+            let ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let remote =
@@ -9596,7 +10164,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+            let policy = match ticket.as_ref() {
+                Some(ticket) => {
+                    crate::harness::guard_command_with_ticket(&a.repo_path, &refs, ticket)?
+                }
+                None => crate::harness::guard_command(&a.repo_path, &refs)?,
+            };
             let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
@@ -9690,6 +10263,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 delete_branch: a.delete_branch.unwrap_or(false),
                 locked_branches: a.locked_branches.unwrap_or_default(),
                 dependency_policy: Default::default(),
+                auto_resolve: a.auto_resolve.unwrap_or(false),
             };
             let plan = crate::github::orchestrate::plan_dry_run(&req)
                 .map_err(CommandError::into_message)?;
@@ -9698,6 +10272,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_execute_plan" => {
             let a: PrExecutePlanArgs = parse(name, arguments)?;
+            let approval_ticket = given_ticket(a.approval_ticket)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let merge_method = match a.merge_method.as_deref() {
@@ -9724,6 +10299,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 expected_head_shas,
                 rate_limit_delay_ms: a.rate_limit_delay_ms,
                 admin: a.admin.unwrap_or(false),
+                approval_ticket,
             };
             // The command gate, the merge gate and the receipt check all live in
             // `execute_plan`, the one function every surface calls: each merge
@@ -10747,6 +11323,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
                         "scan_note": landed.scan_note,
+                        "auto_resolved": landed.auto_resolved,
                         "hook_notice": hook_notice,
                         "error": note,
                     })
@@ -11009,14 +11586,11 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             }))
         }
         "land" => {
-            use crate::diff::conflict_session::{
-                build_proposal_tree_for_landing, BuildProposalTreeRequest, ConflictFileChoice,
-                ProposalFileResolution, ProposalResolutionChoice,
+            use crate::engine::conflict_service::{
+                land_proposal_with_resolutions, LandProposalServiceRequest,
+                ProposalChunkChoiceInput, ProposalRefusal, ProposalResolutionInput,
             };
-            use crate::engine::land_queue::{
-                global_land_queue, LandError, ResolvedProposalLandRequest,
-            };
-            use std::collections::HashMap;
+            use crate::engine::land_queue::LandError;
 
             let target_branch = a
                 .target_branch
@@ -11046,143 +11620,46 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 lp::proposal_ref_name(&target_branch, oid).map_err(CommandError::into_message)?
             };
 
-            let target_ref = format!("refs/heads/{target_branch}");
-            route.guard(
-                &a.repo_path,
-                &HostCommand::git(["update-ref"])
-                    .reference(&target_ref)
-                    .line(),
-            )?;
-
-            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
-
-            let resolution_args = a.resolutions.unwrap_or_default();
-            if resolution_args.is_empty() {
-                return Err(
-                    "action 'land' requires per-file resolutions; tree_oid only checks the tree they build".to_string(),
-                );
-            }
-
-            let mut parsed_resolutions = Vec::with_capacity(resolution_args.len());
-            let mut choice_by_path: HashMap<String, (&str, Option<String>)> =
-                HashMap::with_capacity(resolution_args.len());
-            for item in &resolution_args {
-                let choice = match item.choice.as_str() {
-                    "accept_proposal" => ProposalResolutionChoice::AcceptProposal,
-                    "ours" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours),
-                    "theirs" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs),
-                    other => {
-                        return Err(format!("unsupported proposal resolution choice {other:?}"))
-                    }
-                };
-                choice_by_path.insert(
-                    item.file_path.clone(),
-                    (item.choice.as_str(), item.hold_reason.clone()),
-                );
-                parsed_resolutions.push(ProposalFileResolution {
-                    file_path: item.file_path.clone(),
-                    revision: item.revision.clone(),
-                    choice,
-                });
-            }
-
-            let built = build_proposal_tree_for_landing(
-                &a.repo_path,
-                &BuildProposalTreeRequest {
-                    proposal_ref: exact_ref.clone(),
-                    expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
-                    target_tip_oid: a.expected_target_tip_oid.clone(),
-                    resolutions: parsed_resolutions,
-                },
-                a.tree_oid.as_deref(),
-            )
-            .map_err(CommandError::into_message)?;
-
-            let global_held = a.held.unwrap_or(false);
-            let mut verdicts: Vec<lp::FileResolutionVerdict> = built
-                .keys
+            let resolutions = a
+                .resolutions
+                .unwrap_or_default()
                 .into_iter()
-                .map(|key| {
-                    let entry = choice_by_path.get(&key.path);
-                    let hold = entry
-                        .and_then(|(_, h)| h.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(reason) = hold {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            reason.to_string(),
-                        )
-                    } else if global_held {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            "held for manual review",
-                        )
-                    } else if matches!(entry.map(|(c, _)| *c), Some("ours" | "theirs")) {
-                        lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
-                    } else {
-                        lp::FileResolutionVerdict::proposed_by_model(key, None, None)
-                    }
+                .map(|item| ProposalResolutionInput {
+                    file_path: item.file_path,
+                    choice: item.choice,
+                    revision: item.revision,
+                    content: item.content,
+                    chunks: item.chunks.map(|chunks| {
+                        chunks
+                            .into_iter()
+                            .map(|chunk| ProposalChunkChoiceInput {
+                                choice: chunk.choice,
+                                custom: chunk.custom,
+                            })
+                            .collect()
+                    }),
+                    hold_reason: item.hold_reason,
                 })
                 .collect();
-            if verdicts.is_empty() {
-                let dummy_key = lp::ConflictFileKey::new(
-                    "proposal",
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "100644",
-                    "100644",
-                    "100644",
-                );
-                let v = if global_held {
-                    lp::FileResolutionVerdict::held(
-                        dummy_key,
-                        lp::ResolutionOrigin::Model,
-                        "held for manual review",
-                    )
-                } else {
-                    lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
-                };
-                verdicts.push(v);
-            }
-
-            let resolver = a
-                .resolver
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.resolver.trim().is_empty()).then(|| pkg.summary.resolver.clone())
-                })
-                .unwrap_or_else(|| "waylode-mcp".to_string());
-            let requested_by = a
-                .requested_by
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.requested_by.trim().is_empty())
-                        .then(|| pkg.summary.requested_by.clone())
-                })
-                .unwrap_or_else(|| "mcp-agent".to_string());
-
-            match global_land_queue().land_resolved_proposal(ResolvedProposalLandRequest {
-                repo,
+            let request = LandProposalServiceRequest {
+                repo_path: a.repo_path.clone(),
                 proposal_ref: exact_ref,
                 target_branch,
                 expected_proposal_commit_oid: a.expected_proposal_commit_oid,
-                expected_target_tip_oid: built.target_tip_oid,
-                tree_oid: built.tree_oid,
-                answer: lp::LandAnswer { files: verdicts },
-                resolver,
-                requested_by,
+                expected_target_tip_oid: a.expected_target_tip_oid,
+                tree_oid: a.tree_oid,
+                resolutions,
+                held: a.held.unwrap_or(false),
+                resolver: a.resolver,
+                default_resolver: "waylode-mcp".to_string(),
+                requested_by: a.requested_by,
+                default_requested_by: "mcp-agent".to_string(),
                 commit_message: a.commit_message,
-                session: None,
-                resolver_session: None,
-                route,
-                cancel: None,
-            }) {
+                session: a.session.map(Into::into),
+                resolver_session: a.resolver_session.map(Into::into),
+            };
+
+            match land_proposal_with_resolutions(request, route) {
                 Ok(outcome) => Ok(json!({
                     "ok": true,
                     "action": "land",
@@ -11195,12 +11672,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     },
                     "error": null,
                 })),
-                Err(
+                Err(ProposalRefusal::Land(
                     err @ (LandError::Rejected { .. }
                     | LandError::CasExhausted { .. }
                     | LandError::Held { .. }
                     | LandError::Failed { .. }),
-                ) => {
+                )) => {
                     let msg = err.to_string();
                     Ok(json!({
                         "ok": false,
@@ -11220,6 +11697,42 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),
     }
+}
+
+fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
+    use crate::engine::conflict_service::{
+        auto_resolve_conflicts_with_gate, require_no_lock, AutoResolveAllRequest,
+        AutoResolveBatchFileInput, CHECKOUT_ROUTE,
+    };
+
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let apply = a.apply.unwrap_or(false);
+    if apply {
+        require_no_lock().map_err(CommandError::into_message)?;
+    }
+    let req = AutoResolveAllRequest {
+        apply,
+        expected_revisions: a
+            .expected_revisions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| AutoResolveBatchFileInput {
+                file_path: r.file_path,
+                revision: r.revision,
+            })
+            .collect(),
+    };
+    let outcome = auto_resolve_conflicts_with_gate(
+        &a.repo_path,
+        &req,
+        a.file_path.as_deref(),
+        |file, op| crate::harness::guard_file(&a.repo_path, file, op),
+        |argv| CHECKOUT_ROUTE.guard(&a.repo_path, argv),
+    )
+    .map_err(CommandError::into_message)?;
+
+    outcome.to_answer(&a.repo_path)
 }
 
 /// How many commits a stack is first read from here. What forks off further down is
@@ -12282,6 +12795,54 @@ mod tests {
             .contains("waylode_insights"));
     }
 
+    /// The instructions are the first thing a client reads, and it looks for no tool they leave
+    /// out. Only the two families they name with a `*` may go unlisted.
+    #[test]
+    fn the_server_instructions_name_every_offered_tool_and_no_other() {
+        let result = modern_call("server/discover", json!({}));
+        let text = result["instructions"].as_str().unwrap();
+        let named: std::collections::BTreeSet<&str> = text
+            .split(|c: char| {
+                !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '*')
+            })
+            .filter(|word| word.starts_with("waylode_") || word.starts_with("devmap_"))
+            .collect();
+        let offered = offered_tools();
+        let offered: Vec<&str> = offered
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .filter(|name| !name.starts_with(TOOL_ALIAS_PREFIX))
+            // Offered only by a build and a flag of their own, which this text does not know.
+            .filter(|name| *name != "waylode_watchdog_status")
+            .collect();
+        let families = ["waylode_codeintel_", "devmap_"];
+        for family in families {
+            assert!(named.contains(format!("{family}*").as_str()), "{family}*");
+        }
+        let missing: Vec<&str> = offered
+            .iter()
+            .copied()
+            .filter(|name| !named.contains(name) && !families.iter().any(|f| name.starts_with(f)))
+            .collect();
+        assert!(missing.is_empty(), "the instructions leave out {missing:?}");
+        let known = tools();
+        let unknown: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|word| !word.ends_with('*'))
+            .filter(|word| !known.iter().any(|tool| tool["name"] == *word))
+            .collect();
+        assert!(unknown.is_empty(), "the instructions name {unknown:?}");
+        let count = |prefix: &str| offered.iter().filter(|n| n.starts_with(prefix)).count();
+        let counts = format!(
+            "{} canonical tools listed by default: {} waylode_* + {} devmap_*",
+            offered.len(),
+            count("waylode_"),
+            count("devmap_")
+        );
+        assert!(text.contains(&counts), "the counts are now: {counts}");
+    }
+
     #[test]
     fn discover_advertises_every_capability_the_server_actually_answers() {
         // The drift this catches is a capability declared and not implemented,
@@ -12870,6 +13431,7 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
+                            | "waylode_resolve_conflicts"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -12983,6 +13545,92 @@ mod tests {
         }
     }
 
+    /// Every argument under `properties` has a bound, at any depth.
+    fn assert_bounded(name: &str, properties: &serde_json::Map<String, Value>) {
+        for (argument, schema) in properties {
+            match schema["type"].as_str() {
+                // An unbounded integer argument is how `limit: 4294967295`
+                // becomes a single unbounded read.
+                Some("integer" | "number") => {
+                    assert!(
+                        schema["minimum"].is_number() && schema["maximum"].is_number(),
+                        "{name}.{argument} is numeric with no bounds"
+                    );
+                }
+                Some("string") => {
+                    assert!(
+                        schema["maxLength"].is_number(),
+                        "{name}.{argument} is a string with no maxLength"
+                    );
+                }
+                Some("array") => {
+                    assert!(
+                        schema["maxItems"].is_number(),
+                        "{name}.{argument} is an array with no maxItems"
+                    );
+                    if schema["items"]["type"] == "object" {
+                        assert_closed_object(&format!("{name}.{argument}[]"), &schema["items"]);
+                    }
+                }
+                Some("object") => assert_closed_object(&format!("{name}.{argument}"), schema),
+                Some("boolean") => {}
+                other => panic!("{name}.{argument} has unexpected type {other:?}"),
+            }
+        }
+    }
+
+    /// An object argument takes only the fields it names, each with a bound.
+    fn assert_closed_object(name: &str, schema: &Value) {
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "{name} takes fields it does not name"
+        );
+        assert_bounded(name, schema["properties"].as_object().unwrap());
+    }
+
+    /// A ticket the pinned Manvi cannot read is refused with that reason, before
+    /// anything is checked or sent. The folder is no repository, so an answer about
+    /// it would show that the call went on.
+    #[test]
+    fn a_ticket_this_build_cannot_pass_on_is_refused_before_anything_runs() {
+        if crate::harness::protocol::CONTRACT_TAKES_TICKETS {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = json!({
+            "version": 1, "ticket_id": "tkt_1", "nonce": "n".repeat(32), "repo": "a/b",
+            "plan_digest": "d".repeat(64), "items": [{"number": 1, "action": "merge"}],
+            "issued_at": "2026-12-29T00:00:00Z", "expires_at": "2026-12-29T00:05:00Z",
+            "issued_by": "me", "key_id": "0".repeat(16), "signature": "c2ln",
+        });
+        let head = "a".repeat(40);
+        let plan = "d".repeat(64);
+        for (name, more) in [
+            ("waylode_pr_create", json!({"title": "t", "base": "main"})),
+            (
+                "waylode_pr_review",
+                json!({"number": 1, "verdict": "comment", "body": "b"}),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({"number": 1, "method": "merge", "head_oid": head}),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({"plan_hash": plan, "approval_receipt": format!("approve {plan}")}),
+            ),
+        ] {
+            let mut arguments = more;
+            arguments["repo_path"] = json!(dir.path().to_str().unwrap());
+            arguments["approval_ticket"] = ticket.clone();
+            let refused = handle_tool_call(name, &arguments).unwrap_err();
+            assert!(
+                refused.contains("takes no approval tickets"),
+                "{name}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn every_tool_declares_an_output_schema_and_bounds_every_numeric_argument() {
         for tool in tools() {
@@ -12991,33 +13639,7 @@ mod tests {
                 tool["outputSchema"]["type"], "object",
                 "{name} declares no outputSchema"
             );
-            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
-            for (argument, schema) in properties {
-                match schema["type"].as_str() {
-                    // An unbounded integer argument is how `limit: 4294967295`
-                    // becomes a single unbounded read.
-                    Some("integer" | "number") => {
-                        assert!(
-                            schema["minimum"].is_number() && schema["maximum"].is_number(),
-                            "{name}.{argument} is numeric with no bounds"
-                        );
-                    }
-                    Some("string") => {
-                        assert!(
-                            schema["maxLength"].is_number(),
-                            "{name}.{argument} is a string with no maxLength"
-                        );
-                    }
-                    Some("array") => {
-                        assert!(
-                            schema["maxItems"].is_number(),
-                            "{name}.{argument} is an array with no maxItems"
-                        );
-                    }
-                    Some("boolean") => {}
-                    other => panic!("{name}.{argument} has unexpected type {other:?}"),
-                }
-            }
+            assert_bounded(name, tool["inputSchema"]["properties"].as_object().unwrap());
         }
     }
 
@@ -13780,10 +14402,6 @@ mod tests {
             "one worktree switch receipt, no list",
         ),
         (
-            "waylode_worktree_merge",
-            "one merge pipeline receipt, no list",
-        ),
-        (
             "waylode_worktree_release",
             "one lane release receipt, no list",
         ),
@@ -13792,14 +14410,6 @@ mod tests {
             "one coordination message receipt, no list",
         ),
         ("waylode_inbox_post", "one inbox post receipt, no list"),
-        (
-            "waylode_inbox_withdraw",
-            "one inbox ask withdrawal receipt, no list",
-        ),
-        (
-            "waylode_inbox_answer",
-            "one inbox ask answer receipt, no list",
-        ),
         (
             "waylode_worktree_overlay_sync",
             "one worktree overlay sync report, no list",
@@ -13898,6 +14508,14 @@ mod tests {
         (
             "waylode_turn_checkpoints",
             "no fixture worktree holds a checkpoint; the list and patch bounds are held by the turn_checkpoint engine tests",
+        ),
+        (
+            "waylode_worktree_merge",
+            "no fixture merge conflicts, and at most 64 files are settled by rule in one",
+        ),
+        (
+            "waylode_resolve_conflicts",
+            "no fixture checkout is in a conflict; at most 512 files are looked at",
         ),
         (
             "waylode_land_proposals",
@@ -15193,6 +15811,11 @@ mod tests {
                 }],
                 "remove_worktrees": true
             }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_resolve_conflicts",
+            json!({ "repo_path": wt_repo }),
             &mut validated,
         );
         call_writer(
@@ -18249,6 +18872,7 @@ mod tests {
                     "waylode_land_proposals",
                     json!({ "repo_path": repo, "action": "list" }),
                 ),
+                ("waylode_resolve_conflicts", json!({ "repo_path": repo })),
                 (
                     "waylode_stack_restack",
                     json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
@@ -19578,6 +20202,7 @@ mod tests {
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
             ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
+            ("waylode_resolve_conflicts", ResolveConflictsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -19758,6 +20383,7 @@ mod tests {
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
                 ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
+                ("waylode_resolve_conflicts", ResolveConflictsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -23811,7 +24437,7 @@ mod deferral_retry_tests {
         }
         crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
         for (agent, file) in [
-            ("claude:other", "src/mine.rs"),
+            ("claude:lead", "src/mine.rs"),
             ("claude:sibling", "src/shared.rs"),
         ] {
             crate::engine::agent_bus::register_or_update_lane(
@@ -23825,6 +24451,16 @@ mod deferral_retry_tests {
             )
             .unwrap();
         }
+        handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": "claude:other",
+                "files": ["src/mine.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
         let kickoff = |instructions: &str| {
             handle_tool_call(
                 "waylode_kickoff_agent",
@@ -24730,6 +25366,349 @@ done
         assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
         assert_eq!(payload["sensor_state"], "fresh", "{payload}");
     }
+
+    #[test]
+    fn mcp_resolve_conflicts_preview_stale_revision_and_apply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn as _;
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write base");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "base"]);
+
+        run_git(&["checkout", "-b", "feat/io"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write feat");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "feat: add io"]);
+
+        run_git(&["checkout", "main"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write main");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "main: add fs"]);
+
+        // Trigger a real working-tree merge conflict
+        use crate::procguard::LockedSpawn as _;
+        let merge = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["merge", "feat/io"])
+            .output_locked()
+            .expect("git merge");
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
+
+        // 1. Preview mode returns resolved tier + revision without writing
+        let preview = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": false,
+            }),
+        )
+        .expect("preview should succeed");
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["apply"], false, "{preview}");
+        assert_eq!(preview["resolved_count"], 1, "{preview}");
+        assert_eq!(preview["applied_count"], 0, "{preview}");
+        let rev = preview["files"][0]["revision"]
+            .as_str()
+            .expect("revision")
+            .to_string();
+        assert!(!rev.is_empty());
+
+        // 2. Apply mode with stale revision fails closed without modifying working tree
+        let stale = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": "deadbeef" }],
+            }),
+        );
+        match stale {
+            Ok(val) => {
+                assert_eq!(val["applied_count"], 0, "{val}");
+                assert!(
+                    val["ok"] == false || val["stopped_on_error"].is_string(),
+                    "expected stale revision to fail closed: {val}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.to_lowercase().contains("revision")
+                        || err.to_lowercase().contains("changed")
+                        || err.to_lowercase().contains("stale"),
+                    "unexpected error on stale revision: {err}"
+                );
+            }
+        }
+        let still_conflicted = std::fs::read_to_string(repo.join("src.rs")).expect("read src.rs");
+        assert!(still_conflicted.contains("<<<<<<<"), "{still_conflicted}");
+
+        // 3. An organization's lock, or a policy that cannot be read, stops the tool and
+        // the command line before anything is written. A preview still answers.
+        {
+            use crate::cli::conflict::{execute_json, ConflictCommand};
+            use crate::enterprise_policy::{locks::with_policy, parse_policy, PolicyLoadOutcome};
+            let locked = PolicyLoadOutcome::Loaded {
+                policy: parse_policy(
+                    r#"{"locked_tool_config":{"land_queue":{"auto_resolve_conflicts":false}}}"#,
+                )
+                .unwrap(),
+                path: "/etc/waylode/policy.json".into(),
+            };
+            let unreadable = PolicyLoadOutcome::Rejected {
+                path: "/etc/waylode/policy.json".into(),
+                reason: "not JSON".into(),
+            };
+            let index = std::fs::read(repo.join(".git/index")).unwrap();
+            let arguments = serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": rev }],
+            });
+            let apply = ConflictCommand::Apply {
+                repo: Some(repo_str.clone()),
+                file: None,
+                expected_revisions: vec![("src.rs".into(), rev.clone())],
+                revisions_json: None,
+                json: true,
+            };
+            for (policy, said) in [
+                (&locked, "land_queue.auto_resolve_conflicts"),
+                (&unreadable, "was refused"),
+            ] {
+                let (tool, line) = with_policy(policy, || {
+                    (
+                        handle_resolve_conflicts(
+                            parse("waylode_resolve_conflicts", &arguments).unwrap(),
+                        ),
+                        execute_json(&apply),
+                    )
+                });
+                assert!(tool.unwrap_err().contains(said));
+                assert!(line.unwrap_err().contains(said));
+            }
+            let seen = with_policy(&locked, || {
+                execute_json(&ConflictCommand::Preview {
+                    repo: Some(repo_str.clone()),
+                    file: None,
+                    json: true,
+                })
+            });
+            assert_eq!(seen.unwrap()["resolved_count"], 1);
+            let on_disk = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+            assert_eq!(on_disk, still_conflicted);
+            assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+        }
+
+        // 4. Apply mode with matching revision writes and stages the resolved file
+        let applied = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": rev }],
+            }),
+        )
+        .expect("apply should succeed");
+        // Manvi, where there is one, judges the tool as the agent that called it.
+        let writes = ["git", "hash-object", "-w", "--stdin"];
+        if crate::harness::guard_command(&repo_str, &writes).is_err() {
+            assert_eq!(applied["ok"], false, "{applied}");
+            let why = applied["error"].as_str().unwrap();
+            assert!(why.contains("in the Waylode app"), "{why}");
+            let on_disk = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+            assert_eq!(on_disk, still_conflicted);
+            return;
+        }
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["applied_count"], 1, "{applied}");
+        assert_eq!(applied["files"][0]["applied"], true, "{applied}");
+        assert_eq!(applied["files"][0]["staged"], true, "{applied}");
+        let on_disk = std::fs::read_to_string(repo.join("src.rs")).expect("read src.rs");
+        assert!(on_disk.contains("use std::fs;"), "{on_disk}");
+        assert!(on_disk.contains("use std::io;"), "{on_disk}");
+        assert!(!on_disk.contains("<<<<<<<"), "{on_disk}");
+    }
+
+    #[test]
+    fn mcp_land_proposals_supports_content_chunks_and_session_trailers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn as _;
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+
+        std::fs::create_dir_all(repo.join(".waylode")).expect("mkdir .waylode");
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .expect("write ci.toml");
+        std::fs::write(repo.join("a.txt"), "base-a\n").expect("write a");
+        std::fs::write(repo.join("b.txt"), "base-b\n").expect("write b");
+        run_git(&["add", ".waylode/ci.toml", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "base"]);
+
+        run_git(&["checkout", "-b", "feat/prop"]);
+        std::fs::write(repo.join("a.txt"), "theirs-a\n").expect("write a feat");
+        std::fs::write(repo.join("b.txt"), "theirs-b\n").expect("write b feat");
+        run_git(&["add", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "feat changes"]);
+        let feat_sha = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "main"]);
+        std::fs::write(repo.join("a.txt"), "ours-a\n").expect("write a main");
+        std::fs::write(repo.join("b.txt"), "ours-b\n").expect("write b main");
+        run_git(&["add", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "main changes"]);
+        let main_sha = run_git(&["rev-parse", "HEAD"]);
+
+        // Before the first call that needs it: Windows admits no repository without a grant.
+        let repo_str = repo.to_string_lossy().to_string();
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
+        let summary = crate::engine::land_proposals::create_proposal(
+            repo,
+            &crate::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_sha.clone(),
+                source_commit_oid: feat_sha.clone(),
+                resolver: "test-resolver".to_string(),
+                requested_by: "test-user".to_string(),
+                files: vec![
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "a.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-a\n".to_vec(),
+                    },
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "b.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-b\n".to_vec(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create conflict proposal");
+
+        run_git(&["config", "waylode.provenanceTrailers", "true"]);
+        let landed = handle_tool_call(
+            "waylode_land_proposals",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "action": "land",
+                "ref_name": summary.ref_name,
+                "target_branch": "main",
+                "resolutions": [
+                    {
+                        "file_path": "a.txt",
+                        "choice": "content",
+                        "content": "custom-merged-a\n"
+                    },
+                    {
+                        "file_path": "b.txt",
+                        "choice": "chunks",
+                        "chunks": [
+                            { "choice": "accept_both_ours_first" }
+                        ]
+                    }
+                ],
+                "session": {
+                    "actor_kind": "claude",
+                    "session_id": "sess-author-1"
+                },
+                "resolver_session": {
+                    "actor_kind": "codex",
+                    "session_id": "sess-resolver-2"
+                }
+            }),
+        )
+        .expect("land proposal with content + chunks + sessions");
+        assert_eq!(landed["ok"], true, "{landed}");
+        let landed_oid = landed["landed_oid"]
+            .as_str()
+            .or_else(|| landed["landed"]["landed_oid"].as_str())
+            .expect("landed_oid");
+        assert_eq!(run_git(&["show", "main:a.txt"]), "custom-merged-a");
+        let b_content = run_git(&["show", "main:b.txt"]);
+        assert!(b_content.contains("ours-b"), "{b_content}");
+        assert!(b_content.contains("theirs-b"), "{b_content}");
+        let commit_msg = run_git(&["log", "-1", "--format=%B", landed_oid]);
+        assert!(
+            commit_msg.contains("Waylode-Session: sess-author-1"),
+            "expected author session trailer in commit message:\n{commit_msg}"
+        );
+        assert!(
+            commit_msg.contains("Waylode-Actor: claude"),
+            "expected author actor trailer in commit message:\n{commit_msg}"
+        );
+        let note = crate::engine::provenance::read_session_note(&repo_str, landed_oid)
+            .expect("read_session_note")
+            .expect("session note recorded on landed commit");
+        assert_eq!(note.session_id, "sess-author-1");
+        assert!(
+            note.summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("sess-resolver-2"),
+            "expected resolver session in note summary: {:?}",
+            note.summary
+        );
+    }
 }
 
 #[cfg(test)]
@@ -24749,6 +25728,12 @@ mod ledger_brief_adv_tests;
 
 #[cfg(test)]
 mod a2a_tests;
+
+#[cfg(test)]
+mod a2a_remote_tests;
+
+#[cfg(test)]
+mod a2a_identity_tests;
 
 #[cfg(test)]
 mod orchestrate_identity_tests;

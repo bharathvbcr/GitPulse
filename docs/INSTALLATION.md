@@ -94,7 +94,8 @@ Applications. The `waylode-mcp` and `waylode-hook` binaries ship inside
 `Waylode.app/Contents/MacOS/`; connecting links them into `~/.local/bin` and
 registers the MCP server through each agent's own CLI, after showing you the
 plan. On macOS the links are symbolic links into the app, so they follow the app
-when you update it. Connecting does not install Waylode's Claude Code plugin, which is what
+when you update it. The command line, `wl`, is in the same folder and is not linked: run it as
+`/Applications/Waylode.app/Contents/MacOS/wl`. Connecting does not install Waylode's Claude Code plugin, which is what
 wires its hooks; **Copy setup prompt** includes the plugin's install commands,
 and its hooks find `waylode-hook` only when `~/.local/bin` is on your shell's
 `PATH`. The plugin also provides the `waylode` server, so use the plugin or
@@ -474,7 +475,7 @@ that it could not check, rather than claiming the app is up to date.
 store (dc-store) migrates one way: a profile migrated to a newer schema cannot be
 read back by a host built against an older one.
 <!-- BEGIN GENERATED: gitpulse-install-schema-compat -->
-(The `dc-store` vendored in this tree is store schema 12 with workbench schema 20; DevMap requires `MIN_READER_SCHEMA_VERSION` 30 and host contract 4.)
+(The `dc-store` vendored in this tree is store schema 12 with workbench schema 20; DevMap requires `MIN_READER_SCHEMA_VERSION` 48 and host contract 4.)
 <!-- END GENERATED: gitpulse-install-schema-compat -->
 Waylode, Manvi and DevCouncil
 share that profile, so update all three together, built from the same dc-store

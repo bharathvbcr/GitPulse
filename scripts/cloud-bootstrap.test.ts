@@ -84,6 +84,36 @@ function sandbox() {
   return { dir, home, stubs, stub, run, installDevmap };
 }
 
+/**
+ * A release feed for setup.sh's default path: a tarball of stub binaries, its
+ * checksum file, and a `curl` stub that copies from the feed and logs each call.
+ */
+function archiveFeed(s: ReturnType<typeof sandbox>): { dir: string; archiveName: string; curlLog: string } {
+  const arch = process.arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
+  const archiveName = `devmap-${arch}.tar.xz`;
+  const feedDir = path.join(s.dir, "feed");
+  const pkgDir = path.join(s.dir, `pkg/devmap-${arch}`);
+  mkdirSync(feedDir, { recursive: true });
+  mkdirSync(pkgDir, { recursive: true });
+  for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep"]) {
+    const p = path.join(pkgDir, bin);
+    writeFileSync(p, `#!/bin/sh\necho "${bin} 0.3.2"\n`);
+    chmodSync(p, 0o755);
+  }
+  const tarRes = spawnSync("tar", ["-C", path.join(s.dir, "pkg"), "-cJf", path.join(feedDir, archiveName), `devmap-${arch}`], { encoding: "utf8" });
+  expect(tarRes.status).toBe(0);
+  const shaRes = spawnSync("sha256sum", [archiveName], { cwd: feedDir, encoding: "utf8" });
+  expect(shaRes.status).toBe(0);
+  writeFileSync(path.join(feedDir, `${archiveName}.sha256`), shaRes.stdout);
+
+  const curlLog = path.join(s.dir, "curl.log");
+  s.stub(
+    "curl",
+    `echo "$*" >> "${curlLog}"\nout=""\nurl=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\nbase="$(basename "$url")"\ncp "${feedDir}/$base" "$out"`,
+  );
+  return { dir: feedDir, archiveName, curlLog };
+}
+
 const PIN = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1] ?? "";
 
 /** The additional context, whether emitted as hook JSON or as plain stdout. */
@@ -139,6 +169,35 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
       expect(text).toMatch(/NOT at the repo's pin/);
       expect(text).not.toMatch(/DevMap is available/);
     }
+  });
+
+  // setup.sh's default install leaves an `archive <tag>` stamp. The hook knew only
+  // `source <rev>`, so it told every such session there was no install stamp.
+  it("names the release behind an archive stamp, and says it is not verified against the pin", () => {
+    const s = sandbox();
+    s.installDevmap("true", "archive v9.9.9");
+    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+    expect(text).toMatch(/release archive v9\.9\.9/);
+    expect(text).not.toMatch(/no install stamp/);
+    expect(text).toMatch(new RegExp(`UNVERIFIED[^.]*${PIN.slice(0, 12)}|${PIN.slice(0, 12)}[^.]*UNVERIFIED`));
+    expect(text).toMatch(/treat graph answers as unverified/);
+    expect(text).toMatch(/setup\.sh --from-source/);
+    // Naming the release is not a claim that it matches.
+    expect(text).not.toMatch(/DevMap is available|Build is at the repo's pin/);
+    expect(text).toMatch(/not verified to match the repo/);
+  });
+
+  it("reads the exact stamp setup.sh's default install writes", () => {
+    const s = sandbox();
+    archiveFeed(s);
+    const installed = s.run(setup, [], { DEVMAP_VERSION: "v0.3.2", DEVMAP_RELEASE_BASE: "https://example.invalid/releases" });
+    expect(installed.stdout).toMatch(/devmap: AVAILABLE/);
+    // The outcome line must not read as an install at the pin either.
+    expect(installed.stdout.trim().split("\n").at(-1)).toMatch(/not checked against the repo's DEVMAP_REV pin/);
+    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+    expect(text).toMatch(/release archive v0\.3\.2/);
+    expect(text).not.toMatch(/no install stamp/);
+    expect(text).not.toMatch(/DevMap is available/);
   });
 
   it("finds a devmap and stamp installed under the root layout (waylode-devmap and legacy gitpulse-devmap)", () => {
@@ -456,28 +515,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const cargoLog = path.join(s.dir, "cargo.log");
     s.stub("cargo", `echo "unexpected cargo $*" >> "${cargoLog}"\nexit 1`);
 
-    const arch = process.arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
-    const archiveName = `devmap-${arch}.tar.xz`;
-    const feedDir = path.join(s.dir, "feed");
-    const pkgDir = path.join(s.dir, `pkg/devmap-${arch}`);
-    mkdirSync(feedDir, { recursive: true });
-    mkdirSync(pkgDir, { recursive: true });
-    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep"]) {
-      const p = path.join(pkgDir, bin);
-      writeFileSync(p, `#!/bin/sh\necho "${bin} 0.3.2"\n`);
-      chmodSync(p, 0o755);
-    }
-    const tarRes = spawnSync("tar", ["-C", path.join(s.dir, "pkg"), "-cJf", path.join(feedDir, archiveName), `devmap-${arch}`], { encoding: "utf8" });
-    expect(tarRes.status).toBe(0);
-    const shaRes = spawnSync("sha256sum", [archiveName], { cwd: feedDir, encoding: "utf8" });
-    expect(shaRes.status).toBe(0);
-    writeFileSync(path.join(feedDir, `${archiveName}.sha256`), shaRes.stdout);
-
-    const curlLog = path.join(s.dir, "curl.log");
-    s.stub(
-      "curl",
-      `echo "$*" >> "${curlLog}"\nout=""\nurl=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\nbase="$(basename "$url")"\ncp "${feedDir}/$base" "$out"`,
-    );
+    const { dir: feedDir, archiveName, curlLog } = archiveFeed(s);
 
     const first = s.run(setup, [], { DEVMAP_VERSION: "v0.3.2", DEVMAP_RELEASE_BASE: "https://example.invalid/releases" });
     expect(first.status).toBe(0);
@@ -510,8 +548,50 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(content).not.toContain("v0.2.3");
     expect(content).not.toContain("schema 22");
     const s = sandbox();
+    // The flag is gone, so it is an unknown argument like any other (below).
     const r = s.run(setup, ["--allow-stale-release"], {}, false);
-    expect(r.status).toBe(2);
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE: unknown argument: --allow-stale-release/);
+  });
+
+  // A setup script that exits non-zero stops the cloud session from starting,
+  // so a mistyped or retired flag must cost DevMap and not the session.
+  it("reports an unknown argument as UNAVAILABLE and exits 0, installing nothing; --strict anywhere still fails", () => {
+    const s = sandbox();
+    const curlLog = path.join(s.dir, "curl.log");
+    s.stub("curl", `echo "$*" >> "${curlLog}"\nexit 1`);
+    const r = s.run(setup, ["--bogus", "--from-source", "--other"]);
+    expect(r.status).toBe(0);
+    const last = r.stdout.trim().split("\n").at(-1) ?? "";
+    expect(last).toMatch(/^devmap: UNAVAILABLE: unknown argument: --bogus --other/);
+    expect(last).toMatch(/--strict, --from-source/);
+    expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
+    expect(existsSync(curlLog)).toBe(false);
+    expect(existsSync(path.join(s.home, "bin"))).toBe(false);
+
+    for (const args of [["--bogus", "--strict"], ["--strict", "--bogus"]]) {
+      const strict = s.run(setup, args);
+      expect(strict.status, args.join(" ")).toBe(1);
+      expect(strict.stdout, args.join(" ")).toMatch(/UNAVAILABLE: unknown argument: --bogus/);
+    }
+    expect(s.run(setup, ["--bogus"], { DEVMAP_SETUP_STRICT: "1" }).status).toBe(1);
+  });
+
+  it("docs/CLOUD_SESSIONS.md documents the flags and the layout setup.sh really has", () => {
+    const script = readFileSync(setup, "utf8");
+    const doc = readFileSync(path.join(root, "docs/CLOUD_SESSIONS.md"), "utf8");
+    const accepted = new Set([...script.matchAll(/^ {4}(--[a-z-]+)\)/gm)].map((m) => m[1]));
+    expect([...accepted].sort()).toEqual(["--from-source", "--strict"]);
+    for (const flag of accepted) expect(doc, flag).toContain(`\`${flag}\``);
+    // Every DEVMAP_* variable the document names is one the scripts read.
+    const scripts = script + readFileSync(hook, "utf8");
+    for (const [, name] of doc.matchAll(/\b(DEVMAP_[A-Z_]+)\b/g)) expect(scripts, name).toContain(name);
+    expect(doc).not.toMatch(/stale-release|STALE_RELEASE|v0\.2\.3|stale release/i);
+    expect(doc).toContain("/usr/local/share/waylode-devmap");
+    // The default release, named where the document says what it installs.
+    const release = /^DEVMAP_VERSION="\$\{DEVMAP_VERSION:-(v[0-9.]+)\}"$/m.exec(script)?.[1];
+    expect(release).toBeDefined();
+    expect(doc).toContain(`DevCouncil ${release}`);
   });
 
   it("installs from the ci.yml pin with --locked under --from-source, and a second run does not rebuild", () => {

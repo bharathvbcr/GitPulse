@@ -103,7 +103,9 @@
     let el = $("[data-row]");
     while (el && el !== pane()) {
       const style = getComputedStyle(el);
-      if ((style.overflowY === "auto" || style.overflowY === "scroll") && el.clientHeight > 0) return el;
+      // On macOS the page scrolls its lists itself, and they are `hidden` to the browser.
+      const scrolls = style.overflowY === "auto" || style.overflowY === "scroll" || el.hasAttribute("data-gp-wheel-owned-y");
+      if (scrolls && el.clientHeight > 0) return el;
       el = el.parentElement;
     }
     return null;

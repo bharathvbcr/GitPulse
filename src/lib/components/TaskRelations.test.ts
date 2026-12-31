@@ -194,6 +194,10 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
     expect(draft).not.toContain('data-testid="task-readiness"');
   });
 
+  it("shows what the receipt of a reply says when nobody was handed it", () => {
+    expect(relationsSource).toContain("collabNotice = undeliveredNote(receipt) ||");
+  });
+
   it("renders DAG readiness states via getTaskReadiness (ready, blocked by tasks, open subtasks)", () => {
     expect(relationsSource).toContain("getTaskReadiness");
 

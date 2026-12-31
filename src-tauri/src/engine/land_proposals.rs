@@ -22,14 +22,17 @@
 //! - **CAS safety**: Ref writes and sweeper/drop deletions always pass exact
 //!   expected old OIDs (`update-ref --no-deref`), leaving concurrent newer
 //!   overwrites intact and ignoring already-absent refs on post-land drop.
+//!   A deletion somebody asked for runs the line the policy gate judged, which
+//!   has no old OID, so the ref is read again right before it.
 //! - **Auto-land safety gate (`decide_land`)**: Model-originated resolutions
 //!   NEVER auto-land without exact `verified_tree_oid == candidate_tree_oid`;
 //!   held resolutions (e.g. dual-model disagreement) NEVER auto-land even when
 //!   verified.
 
 use crate::diff::conflict_session::refuse_conflict_markers;
+use crate::engine::conflict_resolver::ResolutionTier;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
+    git_captured, git_captured_quarantined, git_captured_with_stdin, git_text,
     resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
@@ -37,14 +40,13 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
 use crate::engine::object_quarantine::{parse_merge_tree_message_count, ObjectQuarantine};
-use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,7 +69,6 @@ pub const MECHANICAL_RESOLVER_ID: &str = "mechanical-pre-resolver";
 
 const BRANCH_HASH_HEX_LEN: usize = 16;
 const MAX_TRAILER_BYTES: usize = 1024;
-const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 // ── Ref Naming & Validation ──────────────────────────────────────────────────
 
@@ -262,6 +263,9 @@ pub(crate) struct QuarantinedMergeInspection {
     /// split between two new ones, and when a file is in the way of one that is
     /// to follow a renamed folder.
     pub conflict_without_file: bool,
+    /// The first kind of conflict git names that is not two edits of one text
+    /// file, such as `CONFLICT (modify/delete)` or one about a rename.
+    pub other_kind: Option<String>,
 }
 
 /// Origin of a conflict resolution verdict.
@@ -294,6 +298,8 @@ pub struct FileResolutionVerdict {
     /// Optional resolved blob mode and bytes cached for reuse.
     pub resolved_mode: Option<String>,
     pub resolved_bytes: Option<Vec<u8>>,
+    /// The rule that settled it, as far as the Land Queue has asked one.
+    pub(crate) tier: Option<ResolutionTier>,
 }
 
 impl FileResolutionVerdict {
@@ -309,6 +315,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -324,6 +331,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -340,6 +348,7 @@ impl FileResolutionVerdict {
             hold_reason: Some(reason.into()),
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 
@@ -351,6 +360,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 
@@ -858,27 +868,8 @@ fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError
         .map_err(|e| format!("Failed to construct alternates path: {e}").into())
 }
 
-fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, bool), String> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok((buf, false)),
-            Ok(n) => {
-                if buf.len().saturating_add(n) > cap {
-                    let take = cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    return Ok((buf, true));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
-fn run_quarantined_with_stdin(
+/// Runs git with its object writes in `quarantine`, and stops it at `timeout`.
+pub(crate) fn run_quarantined_with_stdin(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
@@ -886,62 +877,26 @@ fn run_quarantined_with_stdin(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, CommandError> {
-    let mut child =
-        git_spawn_quarantined_streaming(repo, args, quarantine.path(), alternates, timeout)?;
-    let Some(mut stdin) = child.take_stdin() else {
-        return Err("Quarantined git command missing stdin pipe".into());
-    };
-    let Some(stdout) = child.take_stdout() else {
-        return Err("Quarantined git command missing stdout pipe".into());
-    };
-    let stderr = child.take_stderr();
-
-    let (write_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || -> Result<(), String> {
-            let res = stdin.write_all(stdin_bytes).and_then(|()| stdin.flush());
-            drop(stdin);
-            res.map_err(|e| e.to_string())
-        });
-        let err_reader = scope.spawn(move || -> Vec<u8> {
-            match stderr {
-                Some(pipe) => read_bounded_stream(pipe, MAX_STDERR_BYTES)
-                    .map(|(b, _)| b)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        });
-        let out_res = read_bounded_stream(stdout, MAX_OUTPUT_BYTES);
-        let write_res = writer
-            .join()
-            .unwrap_or_else(|_| Err("stdin writer panicked".to_string()));
-        let err_bytes = err_reader.join().unwrap_or_default();
-        (write_res, out_res, err_bytes)
-    });
-
-    let status = child
-        .wait_and_reap()
-        .map_err(|e| format!("Failed waiting for quarantined git command: {e}"))?;
-    let (out_bytes, truncated) =
-        stdout_res.map_err(|e| format!("Failed reading quarantined git stdout: {e}"))?;
-    if truncated {
-        return Err("Quarantined git output exceeded cap".into());
-    }
-    if !status.success() {
-        let err_text = String::from_utf8_lossy(&stderr_res).trim().to_string();
-        let write_note = write_res.err().unwrap_or_default();
+    let run = git_captured_quarantined(
+        repo,
+        args,
+        quarantine.path(),
+        alternates,
+        None,
+        Some(stdin_bytes),
+        timeout,
+    )?
+    .require_complete("Quarantined git")?;
+    if !run.success {
         return Err(format!(
-            "Quarantined git {:?} failed (exit {:?}): {} {}",
+            "Quarantined git {:?} failed (exit {}): {}",
             args.first().copied().unwrap_or("git"),
-            status.code(),
-            err_text,
-            write_note
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
         )
-        .trim()
-        .to_string()
         .into());
     }
-    write_res.map_err(|e| format!("Failed writing stdin to quarantined git command: {e}"))?;
-    Ok(out_bytes)
+    Ok(run.stdout)
 }
 
 // ── Path & Tree Building ─────────────────────────────────────────────────────
@@ -1219,7 +1174,7 @@ pub fn create_proposal(
     }
     commit_args.extend(["-F", "-"]);
 
-    // `git_spawn_quarantined_streaming` strips GIT_AUTHOR_DATE and
+    // `git_captured_quarantined` strips GIT_AUTHOR_DATE and
     // GIT_COMMITTER_DATE via `pin_git_environment`, so Git records server `now`.
     let commit_out = run_quarantined_with_stdin(
         repo,
@@ -1562,23 +1517,41 @@ pub(crate) fn drop_proposal_with_gate(
     ref_name: &str,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
+    match delete_with_gate(repo, ref_name, None, gate)? {
+        CasDeleteOutcome::Deleted => Ok(true),
+        CasDeleteOutcome::AlreadyGone => Ok(false),
+        CasDeleteOutcome::Moved => {
+            Err(format!("{ref_name} changed while it was being dropped").into())
+        }
+    }
+}
+
+/// Deletes `ref_name` once `gate` has allowed the line that does it, as long as it
+/// still is at `expected`, or without one at what it was before the gate was asked.
+fn delete_with_gate(
+    repo: &Path,
+    ref_name: &str,
+    expected: Option<&str>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> Result<CasDeleteOutcome, CommandError> {
     validate_proposal_ref(ref_name)?;
     let delete = HostCommand::git(["update-ref", "-d"]).reference(ref_name);
     let lock = repo_mutation_lock(repo);
     let _guard = lock.lock()?;
     let Some((seen, _)) = read_exact_proposal_ref(repo, ref_name)? else {
-        return Ok(false);
+        return Ok(CasDeleteOutcome::AlreadyGone);
     };
+    if expected.is_some_and(|expected| expected != seen) {
+        return Ok(CasDeleteOutcome::Moved);
+    }
     gate(&delete.args())?;
     match read_exact_proposal_ref(repo, ref_name)? {
-        None => return Ok(false),
-        Some((now, _)) if now != seen => {
-            return Err(format!("{ref_name} changed while it was being dropped").into());
-        }
+        None => return Ok(CasDeleteOutcome::AlreadyGone),
+        Some((now, _)) if now != seen => return Ok(CasDeleteOutcome::Moved),
         Some(_) => {}
     }
     git_text(repo, &delete.args())?;
-    Ok(true)
+    Ok(CasDeleteOutcome::Deleted)
 }
 
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
@@ -1651,11 +1624,21 @@ impl ProposalSweeper {
     /// Guarantees that any caller returning `Ok` was covered by a sweep that
     /// started listing *after* the caller arrived.
     pub fn sweep_branch(&self, repo: &Path, branch: &str) -> Result<SweepReport, CommandError> {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs() as i64;
-        self.sweep_branch_coalesced_at(repo, branch, now_unix)
+        self.sweep_branch_coalesced_at(repo, branch, now_unix())
+    }
+
+    /// [`Self::sweep_branch`] for somebody who asked for it: `gate` judges each
+    /// deletion, and one it refuses ends the sweep. It does not join a sweep that is
+    /// already running, whose deletions were not asked about.
+    pub(crate) fn sweep_branch_with_gate(
+        &self,
+        repo: &Path,
+        branch: &str,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<SweepReport, CommandError> {
+        self.sweep_deleting_with(repo, branch, now_unix(), &mut |ref_name, observed_oid| {
+            delete_with_gate(repo, ref_name, Some(observed_oid), gate)
+        })
     }
 
     /// Coalesced sweep at an explicit unix timestamp (in seconds).
@@ -1755,6 +1738,20 @@ impl ProposalSweeper {
         now_unix: i64,
         mut before_delete: impl FnMut(&str, &str),
     ) -> Result<SweepReport, CommandError> {
+        self.sweep_deleting_with(repo, branch, now_unix, &mut |ref_name, observed_oid| {
+            before_delete(ref_name, observed_oid);
+            cas_delete_proposal_ref(repo, ref_name, observed_oid)
+        })
+    }
+
+    /// The sweep itself. `delete(ref_name, observed_oid)` removes one proposal.
+    fn sweep_deleting_with(
+        &self,
+        repo: &Path,
+        branch: &str,
+        now_unix: i64,
+        delete: &mut dyn FnMut(&str, &str) -> Result<CasDeleteOutcome, CommandError>,
+    ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
         let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
         let raw = git_text(
@@ -1803,8 +1800,7 @@ impl ProposalSweeper {
             let expired =
                 now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
             if expired {
-                before_delete(ref_name, oid);
-                match cas_delete_proposal_ref(repo, ref_name, oid)? {
+                match delete(ref_name, oid)? {
                     CasDeleteOutcome::Deleted => report.deleted_expired += 1,
                     CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                     CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1829,8 +1825,7 @@ impl ProposalSweeper {
         let keep_count = self.max_per_branch.min(survivors.len());
         report.kept = keep_count;
         for excess in survivors.into_iter().skip(keep_count) {
-            before_delete(&excess.ref_name, &excess.oid);
-            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
+            match delete(&excess.ref_name, &excess.oid)? {
                 CasDeleteOutcome::Deleted => report.deleted_excess += 1,
                 CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                 CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1839,6 +1834,13 @@ impl ProposalSweeper {
 
         Ok(report)
     }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs() as i64
 }
 
 enum CasDeleteOutcome {
@@ -1913,26 +1915,60 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
+    let mut inspection = inspect_merge_conflicts_in_quarantine_with_base(
+        repo,
+        quarantine,
+        ours_commit,
+        theirs_commit,
+        None,
+        usize::MAX,
+    )?;
+    for conflict in &mut inspection.conflicts {
+        (conflict.conflict_blob_mode, conflict.conflict_blob_bytes) =
+            read_blob_from_quarantined_tree(
+                repo,
+                quarantine,
+                alternates,
+                &inspection.merged_tree_oid,
+                &conflict.key.path,
+            )?;
+    }
+    Ok(inspection)
+}
+
+/// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
+/// [`ObjectQuarantine`], optionally overriding the merge base via
+/// `--merge-base=<base_commit>` (used for 3-way cherry-pick / restack replay).
+///
+/// More than `max_files` conflicted files are an error. None of them is read:
+/// `conflict_blob_bytes` and `conflict_blob_mode` stay empty.
+pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    ours_commit: &str,
+    theirs_commit: &str,
+    merge_base_override: Option<&str>,
+    max_files: usize,
+) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
     }
+    if let Some(base) = merge_base_override {
+        if !is_full_oid(base) {
+            return Err("Merge base override must be a full commit OID".into());
+        }
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    let merge_base_flag = merge_base_override.map(|b| format!("--merge-base={b}"));
+    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--messages", "-z"];
+    if let Some(ref flag) = merge_base_flag {
+        args.push(flag.as_str());
+    }
+    args.push(ours_commit);
+    args.push(theirs_commit);
 
-    let run = without_lazy_fetch(|| {
-        quarantine.run(
-            repo,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--messages",
-                "-z",
-                ours_commit,
-                theirs_commit,
-            ],
-            deadline,
-        )
-    })
-    .map_err(|e| CommandError::plain(e.to_string()))?;
+    let run = without_lazy_fetch(|| quarantine.run(repo, &args, deadline))
+        .map_err(|e| CommandError::plain(e.to_string()))?;
 
     if !matches!(run.status_code, 0 | 1) {
         return Err(format!(
@@ -1956,6 +1992,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             merged_tree_oid,
             conflicts: Vec::new(),
             conflict_without_file: false,
+            other_kind: None,
         });
     }
 
@@ -1992,8 +2029,15 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             });
     }
 
-    let conflict_without_file =
-        per_path.is_empty() || names_conflict_without_file(fields, &per_path)?;
+    if per_path.len() > max_files {
+        return Err(format!(
+            "{} files conflict, and at most {max_files} are looked at",
+            per_path.len()
+        )
+        .into());
+    }
+    let named = read_conflict_messages(fields, &per_path)?;
+    let conflict_without_file = per_path.is_empty() || named.without_file;
 
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
@@ -2018,14 +2062,11 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             theirs_mode,
         );
 
-        let (conflict_blob_mode, conflict_blob_bytes) =
-            read_blob_from_quarantined_tree(repo, quarantine, alternates, &merged_tree_oid, &path)?;
-
         conflicts.push(ExtractedConflictFile {
             key,
             stages,
-            conflict_blob_bytes,
-            conflict_blob_mode,
+            conflict_blob_bytes: None,
+            conflict_blob_mode: None,
         });
     }
 
@@ -2034,18 +2075,29 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
         merged_tree_oid,
         conflicts,
         conflict_without_file,
+        other_kind: named.other_kind,
     })
 }
 
-/// Whether one of git's messages is about a conflict in none of the `unmerged`
-/// files. The messages of `merge-tree -z` are each a number of paths, the paths,
-/// a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
+/// How git names two edits of one text file that overlap.
+const CONTENT_CONFLICT: &[u8] = b"CONFLICT (contents)";
+
+#[derive(Debug, Default)]
+struct ConflictMessages {
+    /// One is about a conflict in none of the unmerged files.
+    without_file: bool,
+    /// See [`QuarantinedMergeInspection::other_kind`].
+    other_kind: Option<String>,
+}
+
+/// What git's messages say about the conflicts. The messages of `merge-tree -z`
+/// are each a number of paths, the paths, a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
 /// (`CONFLICT(directory rename unclear split)`) without a space after it.
-fn names_conflict_without_file<'a>(
+fn read_conflict_messages<'a>(
     mut fields: impl Iterator<Item = &'a [u8]>,
     unmerged: &BTreeMap<String, Vec<MergeStageEntry>>,
-) -> Result<bool, CommandError> {
-    let mut found = false;
+) -> Result<ConflictMessages, CommandError> {
+    let mut said = ConflictMessages::default();
     while let Some(count) = fields.next().filter(|count| !count.is_empty()) {
         let count = parse_merge_tree_message_count(count)
             .map_err(|e| CommandError::plain(e.to_string()))?;
@@ -2056,9 +2108,14 @@ fn names_conflict_without_file<'a>(
         let has_file = paths
             .iter()
             .any(|path| std::str::from_utf8(path).is_ok_and(|path| unmerged.contains_key(path)));
-        found |= kind.starts_with(b"CONFLICT") && !has_file;
+        if kind.starts_with(b"CONFLICT") {
+            said.without_file |= !has_file;
+            if kind != CONTENT_CONFLICT && said.other_kind.is_none() {
+                said.other_kind = Some(String::from_utf8_lossy(kind).into_owned());
+            }
+        }
     }
-    Ok(found)
+    Ok(said)
 }
 
 /// Reads a single blob by OID inside `quarantine` (reading through `alternates`),
@@ -2439,6 +2496,51 @@ mod tests {
             })
         });
         assert!(dropped.unwrap());
+        seen.assert_only_what_was_allowed_ran();
+        assert_eq!(seen.allowed, [format!("update-ref -d {ref_name}")]);
+        assert!(held().is_none());
+    }
+
+    #[test]
+    fn a_requested_sweep_deletes_only_what_the_gate_allows() {
+        let (_dir, repo) = init_test_repo();
+        let first = commit_file(&repo, "a.txt", "a\n", "a");
+        let second = commit_file(&repo, "a.txt", "b\n", "b");
+        let ref_name = proposal_ref_name("main", &first).unwrap();
+        let point = |oid: &str| crate::test_support::git_in(&repo, &["update-ref", &ref_name, oid]);
+        let held = || read_exact_proposal_ref(&repo, &ref_name).unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        let keep_none = ProposalSweeper::new(day, 0, PROPOSAL_SWEEP_TIMEOUT);
+        point(&first);
+
+        keep_none
+            .sweep_branch_with_gate(&repo, "main", &mut |_| Err("no".into()))
+            .unwrap_err();
+        assert!(held().is_some(), "refused, and deleted all the same");
+
+        // Another process proposes something newer while the gate is asked.
+        let report = keep_none
+            .sweep_branch_with_gate(&repo, "main", &mut |_| {
+                point(&second);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((report.deleted_excess, report.cas_conflicts), (0, 1));
+        assert_eq!(held().unwrap().0, second);
+
+        // Nothing to delete, so nothing to ask.
+        let report = ProposalSweeper::default()
+            .sweep_branch_with_gate(&repo, "main", &mut |_| panic!("asked for nothing"))
+            .unwrap();
+        assert_eq!(report.kept, 1);
+
+        let (report, seen) = crate::harness::same_folder::during(|| {
+            keep_none.sweep_branch_with_gate(&repo, "main", &mut |argv| {
+                crate::harness::same_folder::allowed(argv);
+                Ok(())
+            })
+        });
+        assert_eq!(report.unwrap().deleted_excess, 1);
         seen.assert_only_what_was_allowed_ran();
         assert_eq!(seen.allowed, [format!("update-ref -d {ref_name}")]);
         assert!(held().is_none());
@@ -2888,7 +2990,8 @@ mod tests {
 
     #[test]
     fn mechanical_resolver_merges_additive_imports_for_ts_rust_python_go() {
-        // TypeScript additive imports (sorted & deduplicated)
+        // Each side keeps its written order: only groups that are sorted on both sides are sorted.
+        // TypeScript additive imports
         let ts_base = b"import { alpha } from './alpha';\n\nexport const v = 1;\n";
         let ts_ours = b"import { alpha } from './alpha';\nimport { zebra } from './zebra';\nimport { common } from './common';\n\nexport const v = 1;\n";
         let ts_theirs = b"import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\n\nexport const v = 1;\n";
@@ -2897,7 +3000,7 @@ mod tests {
         assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\nimport { zebra } from './zebra';\n\nexport const v = 1;\n"
+            "import { alpha } from './alpha';\nimport { zebra } from './zebra';\nimport { beta } from './beta';\nimport { common } from './common';\n\nexport const v = 1;\n"
         );
 
         // Rust additive `use` statements
@@ -2909,7 +3012,18 @@ mod tests {
         assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "use std::collections::HashMap;\nuse std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n"
+            "use std::path::Path;\nuse std::sync::Mutex;\nuse std::collections::HashMap;\n\nfn main() {}\n"
+        );
+
+        // Both sides sorted: the result is sorted too
+        let sorted_base = b"use std::fmt;\n\nfn main() {}\n";
+        let sorted_ours = b"use std::fmt;\nuse std::sync::Mutex;\n\nfn main() {}\n";
+        let sorted_theirs = b"use std::fmt;\nuse std::path::Path;\n\nfn main() {}\n";
+        let (_, out) = resolve_stages("src/lib.rs", sorted_base, sorted_ours, sorted_theirs)
+            .expect("sorted imports should resolve");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "use std::fmt;\nuse std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n"
         );
 
         // Python additive imports
@@ -2920,7 +3034,7 @@ mod tests {
             .expect("Python additive imports should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "from pathlib import Path\nimport os\nimport sys\n\ndef run():\n    pass\n"
+            "import os\nimport sys\nfrom pathlib import Path\n\ndef run():\n    pass\n"
         );
 
         // Go parenthesized import block
@@ -2932,7 +3046,7 @@ mod tests {
             .expect("Go additive import block should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n"
+            "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"context\"\n)\n\nfunc main() {}\n"
         );
     }
 

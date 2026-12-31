@@ -106,6 +106,21 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     }
   });
 
+  // RUSTSEC-2026-0724 and -0740 (zbus) and -0741 (zvariant): a message can cut the
+  // app off from D-Bus on Linux, or use up its memory. Both Tauri plugins that
+  // bring zbus in need zbus 5, whose fixed releases are 5.19.2 and 5.15.2.
+  it("keeps src-tauri/Cargo.lock on zbus 5.19.2 and zvariant 5.15.2 or later", () => {
+    for (const [name, floor] of [["zbus", "5.19.2"], ["zvariant", "5.15.2"]]) {
+      const versions = lockedVersions(LOCK, name);
+      expect(versions.length, `src-tauri/Cargo.lock locks ${name}; if it is gone, remove this check`).toBeGreaterThan(0);
+      for (const v of versions) {
+        expect(atLeast(v, floor), `${name} ${v} is at least ${floor}`).toBe(true);
+        // 6.0.0 to 6.9.x are affected too, and are above the floor of zbus 5.
+        if (name === "zbus" && !v.startsWith("5.")) expect(atLeast(v, "6.10.0"), `zbus ${v} is at least 6.10.0`).toBe(true);
+      }
+    }
+  });
+
   it("locks urlpattern 0.6, which does not depend on unic-*", () => {
     expect(packageVersion("urlpattern")).toBe("0.6.0");
     expect(LOCK, "unic-ucd-ident is the urlpattern 0.3 leaf").not.toMatch(
@@ -298,15 +313,6 @@ const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
   "RUSTSEC-2026-0543": "chrono",
   "RUSTSEC-2024-0436": "paste",
   "RUSTSEC-2026-0192": "ttf-parser",
-  "RUSTSEC-2026-0724": "zbus",
-};
-
-// The first fixed release of an advisory that is excepted only because an older
-// major has none. An ignore covers every version in the lockfile, so one that
-// also holds an unfixed version of the fixed major goes without the ignore: that
-// version can be updated, and must stay reported until it is.
-const FIXED_IN: Record<string, string> = {
-  "RUSTSEC-2026-0724": "6.9.0",
 };
 
 /** The versions of `name` that a Cargo.lock resolves. */
@@ -315,14 +321,6 @@ function lockedVersions(lockText: string, name: string): string[] {
     .split("[[package]]\n")
     .filter((block) => block.startsWith(`name = "${name}"\n`))
     .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1] ?? "");
-}
-
-/** Whether ignoring `id` for this lockfile would hide a version that an update fixes. */
-function hidesAnUpdate(lockText: string, id: string): boolean {
-  const fixed = FIXED_IN[id];
-  if (fixed === undefined) return false;
-  const olderMajor = (v: string) => Number.parseInt(v, 10) < Number.parseInt(fixed, 10);
-  return lockedVersions(lockText, IGNORED_ADVISORY_PACKAGE[id]).some((v) => !olderMajor(v) && !atLeast(v, fixed));
 }
 
 function repoFiles(...globs: string[]): string[] {
@@ -379,38 +377,6 @@ function lockHasPackage(lockText: string, lockPath: string, name: string): boole
   return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
 }
 
-/**
- * RUSTSEC-2026-0724 is a real flaw that is accepted, not a notice, so the
- * exception must not outlive its reasons quietly. It was accepted for the two
- * plugins that need zbus 5, and until a date by which someone looks again.
- */
-describe("the accepted zbus 5 flaw (RUSTSEC-2026-0724)", () => {
-  const REVISIT_BY = "2027-03-27";
-  /** The whole of the review date counts, in UTC. */
-  const insideReview = (now: Date) => now.toISOString().slice(0, 10) <= REVISIT_BY;
-
-  it("covers only the two Tauri plugins it was accepted for", () => {
-    const zbus5 = lockedVersions(LOCK, "zbus").filter((v) => v.startsWith("5."));
-    expect(zbus5, "one zbus 5 in src-tauri/Cargo.lock; if it is gone, remove the exception").toHaveLength(1);
-    const dependents = LOCK.split("[[package]]\n")
-      .filter((block) => /^ "zbus(?: 5\.[^"]*)?",$/m.test(block))
-      .map((block) => /^name = "([^"]+)"/m.exec(block)?.[1]);
-    expect(dependents.sort(), "another crate that needs zbus 5 needs its own decision").toEqual([
-      "tauri-plugin-opener",
-      "tauri-plugin-single-instance",
-    ]);
-  });
-
-  it("is inside its review date", () => {
-    expect(insideReview(new Date("2027-03-27T23:59:59.999Z"))).toBe(true);
-    expect(insideReview(new Date("2027-03-28T00:00:00.000Z"))).toBe(false);
-    expect(
-      insideReview(new Date()),
-      `the review date ${REVISIT_BY} has passed: remove the exception if both plugins accept zbus 6.9, or decide again and move the date (docs/SECURITY.md, section 3)`,
-    ).toBe(true);
-  });
-});
-
 describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
   const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
   const configs = repoFiles("*osv-scanner.toml");
@@ -430,20 +396,6 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     const bunLock = '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
     expect(lockHasPackage(bunLock, "x/bun.lock", "kept")).toBe(true);
     expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
-  });
-
-  it("tells a version that an update fixes from one that has no fix", () => {
-    const lock = (...versions: string[]) => versions.map((v) => `[[package]]\nname = "zbus"\nversion = "${v}"\n`).join("\n");
-    const zbus = "RUSTSEC-2026-0724";
-    expect(hidesAnUpdate(lock("5.19.0"), zbus)).toBe(false);
-    expect(hidesAnUpdate(lock("5.19.0", "6.8.0"), zbus)).toBe(true);
-    expect(hidesAnUpdate(lock("5.19.0", "6.9.0"), zbus)).toBe(false);
-    expect(hidesAnUpdate(lock("5.19.0", "6.10.1"), zbus)).toBe(false);
-    // atLeast reads plain x.y.z only, so a prerelease never counts as fixed.
-    expect(hidesAnUpdate(lock("5.19.0", "6.8.0-rc.1"), zbus)).toBe(true);
-    expect(hidesAnUpdate(lock("5.19.0", "6.9.0-rc.1"), zbus)).toBe(true);
-    expect(hidesAnUpdate(lock("5.20.0-rc.1"), zbus)).toBe(false);
-    expect(hidesAnUpdate(lock("6.6.0"), "RUSTSEC-2026-0370"), "an advisory without a fixed release").toBe(false);
   });
 
   it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
@@ -471,10 +423,6 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
     const excepted = new Set([...denyIds, ...auditIds]);
     for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
-      if (hidesAnUpdate(lockText, id)) {
-        expect(listed, `${config} must not ignore ${id}: update ${pkg} to ${FIXED_IN[id]} first`).not.toContain(id);
-        continue;
-      }
       const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
       if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
     }

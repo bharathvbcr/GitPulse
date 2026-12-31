@@ -165,6 +165,7 @@ impl Repo {
 }
 
 pub(in crate::engine) const FREE: Checks<'static> = Checks {
+    auto_resolve: false,
     gate: &|_| Ok(()),
     worktree_free: &|_| Ok(()),
 };
@@ -969,6 +970,7 @@ fn an_agent_that_starts_between_the_check_and_the_rewrite_is_refused_or_seen() {
     let after = repo.after(
         PostLandRestackMode::Auto,
         &Checks {
+            auto_resolve: false,
             gate: &|_| Ok(()),
             worktree_free: &|_| match running.get() {
                 true => Err("its worktree is in use: pid 1".to_string()),
@@ -1031,6 +1033,7 @@ fn a_gate_that_refuses_any_one_command_leaves_everything_as_it_was() {
         let after = repo.after(
             PostLandRestackMode::Auto,
             &Checks {
+                auto_resolve: false,
                 gate: &|command| {
                     assert!(command.host().is_some(), "{command:?}");
                     asked.borrow_mut().push(form(command));
@@ -1134,6 +1137,7 @@ case " $* " in *" read-tree "*) if [ ! -e "$here/failed" ]; then : > "$here/fail
             PostLandRestackMode::Auto,
             Ok(stack),
             &Checks {
+                auto_resolve: false,
                 gate: &|command| {
                     judged.borrow_mut().push(command.full()[1..].join(" "));
                     Ok(())
@@ -1273,6 +1277,19 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
             &["commands/restack.rs", "lib.rs"][..],
         ),
         (
+            "save_auto_resolve_conflicts(",
+            &["tool_config.rs", "commands/restack.rs"][..],
+        ),
+        (
+            "cmd_set_auto_resolve_conflicts",
+            &["commands/restack.rs", "lib.rs"][..],
+        ),
+        // The save that asks, and the tests of the unasked one.
+        (
+            "land_queue.auto_resolve_conflicts = ",
+            &["tool_config.rs"][..],
+        ),
+        (
             "cmd_worktree_merge_batch",
             &["commands/worktrees.rs", "lib.rs"][..],
         ),
@@ -1393,6 +1410,7 @@ fn an_ignored_file_that_appears_while_the_gate_is_asked_is_not_overwritten() {
         PostLandRestackMode::Auto,
         Ok(stack),
         &Checks {
+            auto_resolve: false,
             gate: &|command| {
                 if command.contains(&"update-ref") {
                     std::fs::write(at.join("local.cfg"), "mine, ignored\n").unwrap();
@@ -1827,6 +1845,7 @@ fn a_failure_of_the_restack_is_only_a_note() {
     let after = repo.after(
         PostLandRestackMode::Auto,
         &Checks {
+            auto_resolve: false,
             gate: &|_| panic!("the gate broke"),
             worktree_free: &|_| Ok(()),
         },
@@ -1874,6 +1893,7 @@ fn a_conflict_stops_its_chain_only_and_runs_nothing_in_the_worktree() {
         PostLandRestackMode::Auto,
         Ok(stack),
         &Checks {
+            auto_resolve: false,
             gate: &|argv| {
                 let words = argv.iter().map(|word| word.to_string());
                 ran.borrow_mut().extend(words);
@@ -1895,6 +1915,117 @@ fn a_conflict_stops_its_chain_only_and_runs_nothing_in_the_worktree() {
     );
     for word in ["rebase", "--abort", "--continue", "--skip", "--quit"] {
         assert!(!ran.borrow().iter().any(|w| w == word), "{word}: {ran:?}");
+    }
+}
+
+/// `feat/parent` has landed, and then `feat/child` and main have both added an import.
+fn child_over_imports(child_in_worktree: bool) -> (Repo, Vec<StackedBranchNode>) {
+    let source = |name: &str| format!("use std::fmt;\n{name}\nfn main() {{}}\n");
+    let repo = Repo::new();
+    repo.commit("feat/parent", "src.rs", &source(""));
+    repo.cut("feat/child", "feat/parent");
+    repo.commit("feat/child", "src.rs", &source("use std::io;\n"));
+    if child_in_worktree {
+        repo.worktree("feat/child");
+    }
+    let stack = repo.land_parent();
+    repo.commit("main", "src.rs", &source("use std::fs;\n"));
+    (repo, stack)
+}
+
+const BY_RULE: Checks<'static> = Checks {
+    auto_resolve: true,
+    ..FREE
+};
+
+/// Killed after the branch moved, or the checkout cannot follow and the branch cannot
+/// go back either. The branch is on text nobody has read, and used to say only that
+/// something else had gone wrong.
+#[cfg(unix)]
+#[test]
+fn a_child_left_on_settled_files_still_names_them() {
+    let named = "src.rs (added imports)";
+    let (repo, stack) = child_over_imports(true);
+    crate::engine::git_writer::CRASH_AFTER_REFS.set(true);
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE);
+    assert!(after.note.is_some(), "{after:?}");
+    let found = records(repo.path()).unwrap().remove(0);
+    let step = &found.steps[0];
+    let note = step.note.as_deref().unwrap();
+    assert_eq!(step.settled[0].path, "src.rs");
+    assert!(
+        note.contains(named) && note.contains("may still show"),
+        "{note}"
+    );
+    // Seen and put aside, it keeps them. Put back, there are none.
+    acknowledge(repo.path(), &found.id).unwrap();
+    let kept = records(repo.path()).unwrap().remove(0);
+    assert_eq!(kept.steps[0].settled, step.settled);
+    let undone = undo(repo.arg(), repo.path(), &found.id, &FREE).unwrap();
+    assert!(undone.undone, "{undone:?}");
+    assert!(undone.steps[0].settled.is_empty(), "{undone:?}");
+
+    for stuck in [true, false] {
+        let (repo, stack) = child_over_imports(true);
+        let before = repo.tip("feat/child");
+        let (dir, path) = wrapped_git(
+            r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ] && [ -e "$here/stuck" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+        );
+        if stuck {
+            std::fs::write(dir.path().join("stuck"), "").unwrap();
+        }
+        let after = crate::engine::git_cli::with_test_git_path(&path, || {
+            repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE)
+        });
+        let (state, note) = status(&after, "feat/child");
+        assert_eq!(state, RestackStatus::Failed, "{note}");
+        assert_eq!(repo.tip("feat/child") != before, stuck, "{note}");
+        assert_eq!(note.contains(named), stuck, "{note}");
+        assert_eq!(after.steps[0].settled.is_empty(), !stuck, "{after:?}");
+        assert!(
+            note.contains("rollback") || note.contains("rolled back"),
+            "{note}"
+        );
+    }
+}
+
+/// A record that is too large to be read again is not written: it would hide the others.
+#[test]
+fn a_record_that_could_not_be_read_again_is_refused() {
+    let (repo, stack) = child_over_imports(false);
+    repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE);
+    let store = Store::open(repo.path()).unwrap();
+    let mut record = store.read_all().unwrap().remove(0);
+    let file = record.steps[0].settled[0].clone();
+    record.steps[0].settled = vec![file; RECORD_CAP_BYTES / 16];
+    let refused = store.write(&record).unwrap_err();
+    assert!(refused.message().contains("too large"), "{refused:?}");
+    assert_eq!(store.read_all().unwrap().len(), 1);
+}
+
+/// The child and main have both added an import. Its step names the file then.
+#[test]
+fn a_landing_settles_a_conflict_of_a_child_only_when_that_is_on() {
+    for on in [false, true] {
+        let (repo, stack) = child_over_imports(false);
+        let before = repo.tip("feat/child");
+        let checks = Checks {
+            auto_resolve: on,
+            ..FREE
+        };
+        let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &checks);
+        let (state, note) = status(&after, "feat/child");
+        if on {
+            assert_eq!(state, RestackStatus::Restacked, "{note}");
+            assert!(note.contains("src.rs (added imports)"), "{note}");
+            assert_eq!(repo.git(&["rev-parse", "feat/child^"]), repo.tip("main"));
+        } else {
+            assert_eq!(state, RestackStatus::Conflict, "{note}");
+            assert_eq!(repo.tip("feat/child"), before);
+        }
     }
 }
 
@@ -1973,6 +2104,7 @@ fn undo_after_a_crash_between_the_branch_and_its_worktree_moves_only_the_branch(
     std::fs::write(at.join("notes.txt"), "since then\n").unwrap();
     let asked = RefCell::new(Vec::new());
     let checks = Checks {
+        auto_resolve: false,
         gate: &|command| {
             asked.borrow_mut().push(form(command));
             Ok(())
@@ -2029,6 +2161,7 @@ fn an_undo_whose_record_cannot_be_written_is_still_an_undo() {
         .unwrap();
     let stacks = repo.path().join(".git/gitpulse/stacks.json");
     let damaging = Checks {
+        auto_resolve: false,
         gate: &|command| {
             if command.contains(&"update-ref") {
                 std::fs::write(&stacks, "not json").unwrap();
@@ -2081,6 +2214,7 @@ fn an_undo_that_was_cut_short_is_finished_by_the_next_one() {
         assert_eq!(repo.tip("feat/child"), before.0, "{why}");
     };
     let in_use = Checks {
+        auto_resolve: false,
         gate: &|_| Ok(()),
         worktree_free: &|_| Err("an agent works in it".to_string()),
     };
@@ -2107,6 +2241,7 @@ fn an_undo_that_was_cut_short_is_finished_by_the_next_one() {
     let answer = |refuse: usize| {
         let asked = std::cell::Cell::new(0);
         let checks = Checks {
+            auto_resolve: false,
             gate: &|_| {
                 assert_eq!(repo.tip("feat/child"), before.0, "it has moved already");
                 asked.set(asked.get() + 1);
@@ -2264,6 +2399,7 @@ fn a_worktree_that_is_added_while_the_gate_is_asked_stops_the_move() {
     let after = repo.after(
         PostLandRestackMode::Auto,
         &Checks {
+            auto_resolve: false,
             gate: &|command| {
                 if command.contains(&"update-ref") {
                     repo.worktree("feat/child");
@@ -2465,6 +2601,7 @@ fn a_record_id_is_one_file_name() {
                 new_tip: None,
                 status: RestackStatus::Suggested,
                 note: None,
+                settled: Vec::new(),
             }],
         };
         store
@@ -2522,6 +2659,7 @@ fn only_full_commit_ids_of_a_record_reach_git() {
                 new_tip: Some("HEAD".to_string()),
                 status: RestackStatus::Restacked,
                 note: None,
+                settled: Vec::new(),
             }],
         },
         stack_before: Vec::new(),
@@ -2576,6 +2714,7 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
             new_tip: Some(old_tip.clone()),
             status: RestackStatus::Restacked,
             note: None,
+            settled: Vec::new(),
         }],
     };
     store.write(&valid).expect("valid record must write");

@@ -11,6 +11,7 @@
   import { offerBranchUndo } from "../repos/branchUndo";
   import { offerForceMoveUndo } from "../branches/commitActions";
   import { confirmForcePush, planForcePush } from "../branches/forcePush";
+  import { pushNamedBranch } from "../branches/pushBranch";
   import {
     canDeleteRemoteBranch,
     chooseUpstream,
@@ -54,6 +55,8 @@
   import { LAYERS } from "../ui/layers";
   import BranchHealthDot from "./BranchHealthDot.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { ownScroll } from "../dom/ownedScroll";
+  import ScrollThumb from "./ScrollThumb.svelte";
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
@@ -1590,7 +1593,7 @@
 
   <!-- Quick Filter Chips -->
   <div class="relative min-w-0">
-  <div bind:this={chipScroller} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
+  <div bind:this={chipScroller} {@attach (el: HTMLDivElement) => ownScroll(el, "x")} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
     <button
       type="button"
       onclick={() => (activeTab = "all")}
@@ -1762,6 +1765,7 @@
       </div>
     {/if}
   </div>
+  <ScrollThumb target={containerEl} />
   <ScrollCue target={containerEl} axis="y" />
   </div>
 </div>
@@ -1951,7 +1955,7 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…
         </button>
-        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
+        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void pushNamedBranch(name); }}>
           <Upload size={12} /> Push
         </button>
         {#if planForcePush(b).ok}

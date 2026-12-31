@@ -291,7 +291,14 @@ use super::*;
 /// digest covers what each of these is read from, and how bucket fingerprints
 /// are summed changed. Stored Rust, Python and JS/TS edges, unresolved rows,
 /// dead verdicts and digests are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "50";
+///
+/// 51: v50 together with a change made beside it, which was numbered 49 there. A
+/// Go import that no `replace`, module path or `vendor/` directory maps is
+/// outside the repository when a `go.mod` covers the importing file. It no
+/// longer binds to a directory its path ends with (`github.com/pkg/errors` to
+/// the module's own `pkg/errors`), so stored Go edges and unresolved classes
+/// are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "51";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2453,7 +2460,11 @@ impl Resolver {
                 let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
                     chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
                 });
+                let is_go_import = go_index
+                    .as_ref()
+                    .is_some_and(|index| self.go_receiver_is_import(&ext.file_path, index, call));
                 if let Some(class_type) = if is_type_qualifier_chain
+                    || is_go_import
                     || ts_member != TsChainMember::NotDecided
                     || resolution.is_some()
                 {

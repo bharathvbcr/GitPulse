@@ -11,6 +11,7 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{redefined_checks, run_ci_local_since, CiLocalReport};
+use crate::engine::conflict_service::auto_resolved_note;
 use crate::engine::git_cli::{
     git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
 };
@@ -24,6 +25,7 @@ use crate::engine::lane_hooks::{
     edit_refusal, index_write_refusal, program_refusal, unattended_hooks,
 };
 use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::post_land_restack::joined;
 use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT};
 use crate::engine::retired_lane::{
     retire_lane, save_and_remove_worktree, save_branch_tip, save_deleted_tip, saved_lane,
@@ -2050,8 +2052,12 @@ impl BestOfNCoordinator {
             candidate_oid: Some(landed.batch_tip),
             checkout_advanced: landed.checkout_advanced,
             checkout_fallback: false,
-            checkout_note: landed.checkout_note,
+            checkout_note: joined(
+                auto_resolved_note(&landed.auto_resolved),
+                landed.checkout_note,
+            ),
             scan_note: landed.scan_note,
+            auto_resolved: landed.auto_resolved,
         };
 
         let promoted_sha = merge
@@ -4784,6 +4790,16 @@ mod tests {
     /// A two-candidate race whose first candidate holds one commit and a
     /// passing verification, ready to promote.
     fn promotable_race(coordinator: &BestOfNCoordinator, root: &Path, title: &str) -> BestOfNRace {
+        promotable_race_with(coordinator, root, title, "pub fn v() -> i32 { 99 }\n")
+    }
+
+    /// [`promotable_race`] whose first candidate makes `lib.rs` what is given.
+    fn promotable_race_with(
+        coordinator: &BestOfNCoordinator,
+        root: &Path,
+        title: &str,
+        lib: &str,
+    ) -> BestOfNRace {
         let race = coordinator
             .create_race(
                 &root.to_string_lossy(),
@@ -4805,7 +4821,7 @@ mod tests {
             )
             .expect("create race");
         let winner_wt = PathBuf::from(&race.candidates[0].worktree_path);
-        std::fs::write(winner_wt.join("lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        std::fs::write(winner_wt.join("lib.rs"), lib).unwrap();
         git(&winner_wt, &["add", "."]);
         git(&winner_wt, &["commit", "-qm", "alpha change"]);
         coordinator
@@ -4815,6 +4831,42 @@ mod tests {
             .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 800), None)
             .unwrap();
         race
+    }
+
+    /// The winner lands through the Land Queue, which settles conflicts by rule. The
+    /// result said that there were none.
+    #[test]
+    fn a_promoted_winner_names_the_files_that_were_settled_by_rule() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let source =
+            |import: &str| format!("use std::fmt;\n{import}\npub fn v() -> i32 {{\n    1\n}}\n");
+        let on_main = |import: &str| {
+            std::fs::write(root.join("lib.rs"), source(import)).unwrap();
+            git(&root, &["commit", "-qam", "source"]);
+        };
+        on_main("");
+        let io = source("use std::io;\n");
+        let race = promotable_race_with(&coordinator, &root, "Imports", &io);
+        on_main("use std::fs;\n");
+
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
+        let merge = coordinator
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
+            .expect("the imports of both sides fit together")
+            .merge;
+        let files: Vec<&str> = merge.auto_resolved.iter().map(|f| &*f.path).collect();
+        assert_eq!(files, ["lib.rs"], "{merge:?}");
+        let note = merge.checkout_note.unwrap_or_default();
+        assert!(note.contains("lib.rs (added imports)"), "{note}");
     }
 
     #[test]

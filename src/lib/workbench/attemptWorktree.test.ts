@@ -170,6 +170,15 @@ describe("merge and discard", () => {
     expect(closeTab).not.toHaveBeenCalled();
   });
 
+  it("hands on every file the merge settled by rule", async () => {
+    askChoice.mockResolvedValueOnce("confirm");
+    repoState.set({ openTabs: [{ id: "t", path: WT, familyRoot: "/work/repo", currentBranch: "gitpulse/x" }] });
+    const files = Array.from({ length: 12 }, (_, i) => ({ path: `f${i}.rs`, tier: "Tier1Imports" }));
+    invoke.mockImplementationOnce(async () => listing(0))
+      .mockImplementationOnce(async () => ({ policy: null, output: teardown({ auto_resolved: files }) }));
+    expect((await mergeAttemptWorktree(run()))?.settled).toEqual(files);
+  });
+
   it("closes the tab of a worktree the teardown removed", async () => {
     askChoice.mockResolvedValueOnce("confirm");
     repoState.set({ openTabs: [{ id: "t", path: WT, familyRoot: "/work/repo", currentBranch: "gitpulse/x" }] });

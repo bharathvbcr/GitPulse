@@ -4041,6 +4041,19 @@ pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
     is_unborn_head_error(error) && head_ref_is_absent(repo)
 }
 
+/// The commit HEAD names now, `None` when its branch has no commit yet. Read
+/// past the ref cache, for a caller that compares two readings of it.
+pub(crate) fn head_oid_or_unborn(repo: &Path) -> Result<Option<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(oid) = crate::engine::gix_refs::head_oid(repo)? {
+        return Ok(Some(oid));
+    }
+    match git_text(repo, &["rev-parse", "HEAD"]) {
+        Ok(oid) => Ok(Some(oid.trim().to_string())),
+        Err(error) if head_is_unborn(repo, error.message()) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// True when `HEAD` is symbolic and the ref it names has no file: the branch
 /// has never had a commit. A present ref is not absent, so a damaged one is
 /// never reported as unborn. A probe that cannot answer is not "absent".
