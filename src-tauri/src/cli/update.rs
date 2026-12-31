@@ -12,13 +12,13 @@ use crate::desktop::updater::{
     apply_staged_update_with_health_check, check_for_update_with_options, compiled_updater_keyring,
     configured_broker_origin, current_updater_target, default_staging_dir, detect_install_method,
     download_and_extract_verified_suite_asset_async, download_and_stage_update_with_keyring,
-    evaluate_channel_manifest_with_keyring, extract_suite_tar_gz_safe,
-    fetch_and_verify_headless_suite_asset_async, headless_suite_archive_name, load_channel,
-    local_install_id, parse_and_validate_suite_lockfile, resolve_headless_suite_target_key,
-    stage_verified_payload, updater_http_client, updates_disabled_by_policy, validate_updater_url,
-    verify_minisign_signature, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
-    DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError,
-    UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
+    evaluate_channel_manifest_with_keyring, fetch_and_verify_headless_suite_asset_async,
+    headless_suite_archive_name, load_channel, local_install_id, parse_and_validate_suite_lockfile,
+    resolve_headless_suite_target_key, stage_verified_payload, updater_http_client,
+    updates_disabled_by_policy, validate_updater_url, verify_minisign_signature,
+    BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind,
+    LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError, UpdaterKeyring,
+    VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
 };
 use crate::engine::process::capture_command;
 use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
@@ -824,7 +824,11 @@ fn resolve_lockfile_staged_dir(
             });
         }
         if asset.format == "tar.gz" {
-            extract_suite_tar_gz_safe(&bytes, &extracted_dir)?;
+            crate::desktop::updater::stage_and_extract_verified_suite_archive(
+                staging_dir,
+                asset,
+                &bytes,
+            )?;
         } else if asset.format == "binary" {
             let bin_name = asset.binaries.first().ok_or_else(|| {
                 UpdaterError::InvalidManifestJson(format!(

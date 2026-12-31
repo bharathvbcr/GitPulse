@@ -245,11 +245,26 @@ export function buildManifest({ version, signatures, pubDate, notes, channel, me
     platforms[key] = { signature, url };
   }
   const tag = /** @type {string} */ (tagForVersion(version));
+  const notesUrl = `https://github.com/${repo}/releases/tag/${tag}`;
+  const notesPattern = notesUrlPatternFor(repo);
+  if (!notesPattern.test(notesUrl)) throw new Error(`waylode.notes_url ${notesUrl} is not a release page of ${repo}`);
+  let parsedMeta = null;
+  try {
+    parsedMeta = JSON.parse(metaText);
+  } catch {
+    parsedMeta = null;
+  }
+  if (parsedMeta && typeof parsedMeta === "object" && /** @type {Record<string, unknown>} */ (parsedMeta).notes_url !== undefined) {
+    const signedNotesUrl = /** @type {Record<string, unknown>} */ (parsedMeta).notes_url;
+    if (signedNotesUrl !== notesUrl) {
+      throw new Error(`waylode.notes_url ${JSON.stringify(notesUrl)} disagrees with signed meta.notes_url ${JSON.stringify(signedNotesUrl)}`);
+    }
+  }
   return {
     version, notes, pub_date: pubDate, platforms,
     waylode: {
       schema: WAYLODE_SCHEMA, channel, halted: state.halted, halt_reason: state.haltReason, rollout: { percent: parseRolloutPercent(state.percent) },
-      notes_url: `https://github.com/${repo}/releases/tag/${tag}`, meta: Buffer.from(metaText, "utf8").toString("base64"), meta_sig: metaSig.trim(),
+      notes_url: notesUrl, meta: Buffer.from(metaText, "utf8").toString("base64"), meta_sig: metaSig.trim(),
     },
   };
 }
@@ -292,7 +307,23 @@ export function validateManifest(doc, repo = RELEASE_REPO) {
   const percent = /** @type {{ percent?: unknown } | undefined} */ (w.rollout)?.percent;
   if (typeof percent !== "number" || !Number.isInteger(percent) || percent < 0 || percent > 100) throw new Error("waylode.rollout.percent is not an integer from 0 to 100");
   if (typeof w.notes_url !== "string" || !notesPattern.test(w.notes_url)) throw new Error(`waylode.notes_url is not a release page of ${repo}`);
+  const expectedTag = tagForVersion(manifest.version);
+  if (expectedTag === null || w.notes_url !== `https://github.com/${repo}/releases/tag/${expectedTag}`) {
+    throw new Error(`waylode.notes_url ${JSON.stringify(w.notes_url)} does not match ${repo} release tag ${String(expectedTag)}`);
+  }
   if (typeof w.meta !== "string" || !BASE64.test(w.meta)) throw new Error("waylode.meta is not base64");
+  let decodedMeta = null;
+  try {
+    decodedMeta = JSON.parse(Buffer.from(w.meta, "base64").toString("utf8"));
+  } catch {
+    decodedMeta = null;
+  }
+  if (decodedMeta && typeof decodedMeta === "object" && /** @type {Record<string, unknown>} */ (decodedMeta).notes_url !== undefined) {
+    const signedNotesUrl = /** @type {Record<string, unknown>} */ (decodedMeta).notes_url;
+    if (signedNotesUrl !== w.notes_url) {
+      throw new Error(`waylode.notes_url ${JSON.stringify(w.notes_url)} disagrees with signed meta.notes_url ${JSON.stringify(signedNotesUrl)}`);
+    }
+  }
   if (typeof w.meta_sig !== "string" || !SIGNATURE.test(w.meta_sig)) throw new Error("waylode.meta_sig is not a base64 .sig payload");
   return /** @type {Manifest} */ (manifest);
 }
@@ -486,7 +517,7 @@ export function loadRelease(context, tag, expectedVersion) {
   const metaText = readAsset(gh, repo, uploaded(metaName), sleep);
   const metaSig = readAsset(gh, repo, uploaded(`${metaName}.sig`), sleep).trim();
   verified(`${metaName}.sig`, () => verifyUpdaterSignature({ content: Buffer.from(metaText, "utf8"), name: metaName, version, sigText: metaSig, publicKey }));
-  const meta = verified(metaName, () => validateUpdateMeta(metaText, version));
+  const meta = verified(metaName, () => validateUpdateMeta(metaText, version, { repo }));
 
   /** @type {Record<string, string>} */
   const signatures = {};

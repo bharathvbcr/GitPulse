@@ -167,7 +167,7 @@ impl UpdaterKeyring {
 
     /// Internal helper for callers supplying an explicit verification key
     /// (including unit-test keys) without re-running production placeholder checks.
-    fn from_verification_key(active: &str) -> Self {
+    pub(crate) fn from_verification_key(active: &str) -> Self {
         Self {
             active: active.trim().to_string(),
             next: None,
@@ -959,6 +959,11 @@ pub struct SignedUpdateMeta {
     #[serde(default)]
     pub critical: bool,
     pub notes_sha256: String,
+    /// Release-notes URL bound inside the signed metadata. Optional during
+    /// staged migration of legacy `schema: 1` manifests; when present it must
+    /// exactly equal `waylode.notes_url` and pass the release-notes allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_url: Option<String>,
     pub platforms: BTreeMap<String, SignedPlatformHash>,
 }
 
@@ -2171,7 +2176,6 @@ pub fn evaluate_channel_manifest_with_keyring_and_broker(
             manifest.waylode.rollout.percent
         )));
     }
-    validate_https_url(&manifest.waylode.notes_url)?;
 
     let meta_bytes = base64::engine::general_purpose::STANDARD
         .decode(manifest.waylode.meta.trim())
@@ -2241,6 +2245,13 @@ pub fn evaluate_channel_manifest_with_keyring_and_broker(
 
     let env_broker = configured_broker_origin();
     let effective_broker = broker_origin.or(env_broker.as_deref());
+    let notes_url = resolve_and_verify_notes_url(
+        &manifest.waylode.notes_url,
+        &meta,
+        effective_channel,
+        required_base_url,
+        effective_broker,
+    )?;
     let (sha256, url, installer_file, signature) =
         if let Some(platform_entry) = manifest.platforms.get(target_platform) {
             let meta_platform = meta
@@ -2298,7 +2309,6 @@ pub fn evaluate_channel_manifest_with_keyring_and_broker(
         };
 
     let version = manifest.version.trim().to_string();
-    let notes_url = manifest.waylode.notes_url;
     let verified_target =
         signature
             .filter(|_| offer_update)
@@ -3127,6 +3137,14 @@ pub fn stage_and_extract_verified_suite_archive(
     remove_path_if_exists(&extracted_dir)?;
     ensure_private_dir(&extracted_dir)?;
     extract_suite_tar_gz_safe(archive_bytes, &extracted_dir)?;
+    let binaries = hash_suite_tar_gz_entries(archive_bytes)?;
+    persist_staged_suite_verification(
+        staging_dir,
+        &asset.name,
+        &actual_sha,
+        archive_bytes,
+        binaries,
+    )?;
     Ok(extracted_dir)
 }
 
@@ -4984,6 +5002,16 @@ where
     // or written.
     install_kind.require_self_swap()?;
 
+    // 1b. Block unauthorized apply-time downgrades before touching disk.
+    let current_ver = SemVer::parse(previous_version)?;
+    let candidate_ver = SemVer::parse(&staged.version)?;
+    if candidate_ver < current_ver && !staged.is_downgrade {
+        return Err(UpdaterError::DowngradeRefused {
+            current: previous_version.to_string(),
+            candidate: staged.version.clone(),
+        });
+    }
+
     // 2. Enterprise policy + busy-gated readiness check.
     let validated = ValidatedUpdate {
         version: staged.version.clone(),
@@ -5017,7 +5045,9 @@ where
         .file_type()
         .is_dir();
 
-    if !staged_is_dir {
+    if staged_is_dir {
+        verify_staged_suite_directory(staging_dir, staged, keyring)?;
+    } else {
         let payload_bytes = read_regular_file_bytes(&staged.staged_path)?;
         let actual_sha = sha256_hex(&payload_bytes);
         if actual_sha != staged.sha256.trim().to_ascii_lowercase() {
@@ -5244,6 +5274,380 @@ pub fn validate_updater_url(
         "URL is not on an allowlisted updater origin for channel '{}': {url}",
         channel.as_str()
     )))
+}
+
+const SUITE_STAGED_MANIFEST_FILE: &str = "suite-staged-manifest.json";
+const SUITE_STAGED_ARCHIVE_FILE: &str = "suite-staged-archive.tar.gz";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StagedSuiteDigestManifest {
+    schema: u32,
+    archive_name: String,
+    archive_sha256: String,
+    binaries: BTreeMap<String, String>,
+}
+
+fn hash_suite_tar_gz_entries(
+    archive_bytes: &[u8],
+) -> Result<BTreeMap<String, String>, UpdaterError> {
+    let mut decoder = flate2::read::GzDecoder::new(archive_bytes);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_PAYLOAD_BYTES.saturating_add(1))
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| UpdaterError::StagingIo(format!("failed to decompress suite .tar.gz: {e}")))?;
+    if tar_bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err(UpdaterError::PayloadTooLarge {
+            size: tar_bytes.len() as u64,
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+
+    let mut offset = 0usize;
+    let mut pending_pax_path: Option<String> = None;
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut digests = BTreeMap::new();
+
+    while offset + 512 <= tar_bytes.len() {
+        let header = &tar_bytes[offset..offset + 512];
+        offset += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let size = parse_tar_octal(&header[124..136])? as usize;
+        let typeflag = header[156];
+        let padded_size = size.div_ceil(512).saturating_mul(512);
+        if offset.saturating_add(padded_size) > tar_bytes.len() {
+            return Err(UpdaterError::StagingIo(
+                "truncated tar entry in suite archive".to_string(),
+            ));
+        }
+        let data = &tar_bytes[offset..offset + size];
+        offset += padded_size;
+
+        match typeflag {
+            b'x' => {
+                pending_pax_path = parse_pax_path(data);
+            }
+            b'g' => {}
+            b'L' => {
+                pending_gnu_longname = Some(parse_tar_cstr(data)?);
+            }
+            b'1' | b'2' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| parse_tar_cstr(&header[0..100]).unwrap_or_default());
+                return Err(UpdaterError::SymlinkRefused(format!(
+                    "suite archive contains link entry '{raw_name}'"
+                )));
+            }
+            b'5' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                if raw_name.starts_with('/') || raw_name.split('/').any(|p| p == "..") {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "refusing unsafe directory entry '{raw_name}' in suite archive"
+                    )));
+                }
+            }
+            b'0' | 0 => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                let bin_name = validate_suite_archive_entry_name(&raw_name)?;
+                if digests.insert(bin_name.clone(), sha256_hex(data)).is_some() {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "duplicate binary '{bin_name}' in suite archive"
+                    )));
+                }
+            }
+            other => {
+                return Err(UpdaterError::StagingIo(format!(
+                    "refusing unsupported tar entry type '{}' in suite archive",
+                    other as char
+                )));
+            }
+        }
+    }
+
+    if digests.is_empty() {
+        return Err(UpdaterError::StagingIo(
+            "suite archive contained no binaries".to_string(),
+        ));
+    }
+    Ok(digests)
+}
+
+fn persist_staged_suite_verification(
+    staging_dir: &Path,
+    archive_name: &str,
+    archive_sha256: &str,
+    archive_bytes: &[u8],
+    binaries: BTreeMap<String, String>,
+) -> Result<(), UpdaterError> {
+    let archive_path = staging_dir.join(SUITE_STAGED_ARCHIVE_FILE);
+    write_private_atomic(&archive_path, archive_bytes)?;
+    let manifest = StagedSuiteDigestManifest {
+        schema: 1,
+        archive_name: archive_name.to_string(),
+        archive_sha256: archive_sha256.to_string(),
+        binaries,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| UpdaterError::StagingIo(format!("failed to serialize suite manifest: {e}")))?;
+    let manifest_path = staging_dir.join(SUITE_STAGED_MANIFEST_FILE);
+    write_private_atomic(&manifest_path, format!("{manifest_json}\n").as_bytes())?;
+    Ok(())
+}
+
+fn verify_staged_suite_directory(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    keyring: &UpdaterKeyring,
+) -> Result<(), UpdaterError> {
+    let expected_archive_sha = staged.sha256.trim().to_ascii_lowercase();
+    if expected_archive_sha.len() != 64
+        || !expected_archive_sha.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(UpdaterError::InvalidSha256(staged.sha256.clone()));
+    }
+
+    let manifest_path = staging_dir.join(SUITE_STAGED_MANIFEST_FILE);
+    let manifest_bytes = read_regular_file_bytes(&manifest_path).map_err(|e| {
+        UpdaterError::StagingIo(format!(
+            "missing or unreadable staged suite digest manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: StagedSuiteDigestManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            UpdaterError::StagingIo(format!("invalid staged suite digest manifest: {e}"))
+        })?;
+    if manifest.schema != 1 || manifest.binaries.is_empty() {
+        return Err(UpdaterError::StagingIo(
+            "invalid or empty staged suite digest manifest".to_string(),
+        ));
+    }
+    if manifest.archive_sha256.trim().to_ascii_lowercase() != expected_archive_sha {
+        return Err(UpdaterError::PayloadDigestMismatch {
+            expected: expected_archive_sha,
+            actual: manifest.archive_sha256,
+        });
+    }
+
+    let archive_path = staging_dir.join(SUITE_STAGED_ARCHIVE_FILE);
+    let archive_bytes = read_regular_file_bytes(&archive_path).map_err(|e| {
+        UpdaterError::StagingIo(format!(
+            "missing or unreadable staged suite archive '{}': {e}",
+            archive_path.display()
+        ))
+    })?;
+    let actual_archive_sha = sha256_hex(&archive_bytes);
+    if actual_archive_sha != expected_archive_sha {
+        return Err(UpdaterError::PayloadDigestMismatch {
+            expected: expected_archive_sha,
+            actual: actual_archive_sha,
+        });
+    }
+    if !staged.signature.trim().is_empty() {
+        verify_minisign_signature_with_keyring(
+            keyring,
+            &staged.signature,
+            &archive_bytes,
+            &staged.file_name,
+            &staged.version,
+        )?;
+    }
+
+    let archive_digests = hash_suite_tar_gz_entries(&archive_bytes)?;
+    if archive_digests != manifest.binaries {
+        return Err(UpdaterError::StagingIo(
+            "staged suite digest manifest disagrees with verified archive contents".to_string(),
+        ));
+    }
+
+    let mut staged_digests = BTreeMap::new();
+    for entry in std::fs::read_dir(&staged.staged_path).map_err(|e| {
+        UpdaterError::StagingIo(format!(
+            "failed to read staged suite dir '{}': {e}",
+            staged.staged_path.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| UpdaterError::StagingIo(e.to_string()))?;
+        let path = entry.path();
+        let meta =
+            std::fs::symlink_metadata(&path).map_err(|e| UpdaterError::StagingIo(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(UpdaterError::SymlinkRefused(path.display().to_string()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(UpdaterError::StagingIo(format!(
+                "unexpected non-file entry '{}' in staged suite directory",
+                path.display()
+            )));
+        }
+        let raw_name = entry.file_name().to_string_lossy().into_owned();
+        let bin_name = validate_suite_archive_entry_name(&raw_name)?;
+        let bytes = read_regular_file_bytes(&path)?;
+        let actual_sha = sha256_hex(&bytes);
+        let Some(expected_sha) = manifest.binaries.get(&bin_name) else {
+            return Err(UpdaterError::StagingIo(format!(
+                "unexpected staged suite binary '{bin_name}' not in verified manifest"
+            )));
+        };
+        if actual_sha != *expected_sha {
+            return Err(UpdaterError::PayloadDigestMismatch {
+                expected: expected_sha.clone(),
+                actual: actual_sha,
+            });
+        }
+        staged_digests.insert(bin_name, actual_sha);
+    }
+
+    if staged_digests.len() != manifest.binaries.len() {
+        return Err(UpdaterError::StagingIo(
+            "staged suite directory is missing one or more verified binaries".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn has_valid_release_tag_suffix(url: &str, prefix: &str) -> bool {
+    let Some(rest) = url.strip_prefix(prefix) else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains('/')
+        && !rest.contains('?')
+        && !rest.contains('#')
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Validates a release-notes URL against the strict allowlist aligned with
+/// [`validate_updater_url`]:
+/// - Enterprise `custom_base_url` pins `notes_url` strictly via
+///   [`enforce_custom_base_url`] without falling back to public GitHub.
+/// - Public channels permit only HTTPS `/releases/tag/<tag>` URLs on
+///   `REPOSITORY_URL` and `https://github.com/bharathvbcr/waylode-releases`.
+/// - Labs channels additionally permit `/releases/tag/<tag>` on the configured
+///   HTTPS Labs broker origin.
+pub fn validate_release_notes_url(
+    raw: &str,
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
+    broker_origin: Option<&str>,
+) -> Result<String, UpdaterError> {
+    let url = validate_https_url(raw)?;
+    if custom_base_url.is_some() {
+        enforce_custom_base_url(&url, custom_base_url)?;
+        return Ok(url);
+    }
+
+    let public_notes_prefix = format!(
+        "{}/releases/tag/",
+        REPOSITORY_URL
+            .trim_end_matches(".git")
+            .trim_end_matches('/')
+    );
+    const DEDICATED_PUBLIC_NOTES_PREFIX: &str =
+        "https://github.com/bharathvbcr/waylode-releases/releases/tag/";
+    if has_valid_release_tag_suffix(&url, &public_notes_prefix)
+        || has_valid_release_tag_suffix(&url, DEDICATED_PUBLIC_NOTES_PREFIX)
+    {
+        return Ok(url);
+    }
+
+    if channel.requires_labs_entitlement() {
+        if let Some(origin) = broker_origin {
+            let valid_origin = validate_https_url(origin)?;
+            let normalized = valid_origin.trim_end_matches('/');
+            let broker_notes_prefix = format!("{normalized}/releases/tag/");
+            if has_valid_release_tag_suffix(&url, &broker_notes_prefix) {
+                return Ok(url);
+            }
+        }
+    }
+
+    Err(UpdaterError::InsecureUrl(format!(
+        "release notes URL is not on an allowlisted origin for channel '{}': {url}",
+        channel.as_str()
+    )))
+}
+
+fn deterministic_release_notes_url(
+    version: &str,
+    custom_base_url: Option<&str>,
+) -> Result<String, UpdaterError> {
+    let clean = version.trim();
+    let tag = if clean.contains("-labs.") {
+        format!("labs-{clean}")
+    } else if let Some((_, date)) = clean.split_once("-nightly.") {
+        format!("nightly-{date}")
+    } else {
+        format!("v{clean}")
+    };
+    let base = if let Some(custom) = custom_base_url {
+        validate_https_url(custom)?
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        REPOSITORY_URL
+            .trim_end_matches(".git")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    validate_https_url(&format!("{base}/releases/tag/{tag}"))
+}
+
+fn resolve_and_verify_notes_url(
+    manifest_notes_url: &str,
+    meta: &SignedUpdateMeta,
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
+    broker_origin: Option<&str>,
+) -> Result<String, UpdaterError> {
+    let validated_manifest =
+        validate_release_notes_url(manifest_notes_url, channel, custom_base_url, broker_origin)?;
+    match meta.notes_url.as_deref() {
+        Some(signed_raw) => {
+            let validated_signed =
+                validate_release_notes_url(signed_raw, channel, custom_base_url, broker_origin)?;
+            if validated_manifest != validated_signed {
+                return Err(UpdaterError::InvalidSignature(format!(
+                    "manifest notes_url '{validated_manifest}' does not match signed meta.notes_url '{validated_signed}'"
+                )));
+            }
+            Ok(validated_signed)
+        }
+        None => {
+            let derived = deterministic_release_notes_url(meta.version.trim(), custom_base_url)?;
+            validate_release_notes_url(&derived, channel, custom_base_url, broker_origin)
+        }
+    }
 }
 
 /// Canonical byte payload signed by the Waylode release signing key (legacy format).
@@ -5687,7 +6091,7 @@ pub fn preflight_verify_channel_manifest_with_options(
     platform_key: &str,
     install_id: &str,
     manual: bool,
-    encoded_pubkey: &str,
+    keyring: &UpdaterKeyring,
     outcome: &PolicyLoadOutcome,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
@@ -5743,10 +6147,10 @@ pub fn preflight_verify_channel_manifest_with_options(
         .decode(manifest.waylode.meta.trim())
         .map_err(|e| UpdaterError::InvalidSignature(format!("invalid waylode.meta base64: {e}")))?;
     let expected_meta_file = format!("Waylode_{}_update-meta.json", manifest.version.trim());
-    verify_minisign_signature(
-        encoded_pubkey,
+    verify_minisign_signature_box_with_keyring(
+        keyring,
         &manifest.waylode.meta_sig,
-        &meta_bytes,
+        Some(&meta_bytes),
         &expected_meta_file,
         manifest.version.trim(),
     )?;
@@ -5784,8 +6188,15 @@ pub fn preflight_verify_channel_manifest_with_options(
         ));
     }
 
-    let notes_url = validate_https_url(&manifest.waylode.notes_url)?;
-    enforce_custom_base_url(&notes_url, required_base_url)?;
+    let env_broker = configured_broker_origin();
+    let effective_broker = env_broker.as_deref();
+    let notes_url = resolve_and_verify_notes_url(
+        &manifest.waylode.notes_url,
+        &meta,
+        effective_channel,
+        required_base_url,
+        effective_broker,
+    )?;
 
     let current = SemVer::parse(current_version)?;
     let candidate = SemVer::parse(&manifest.version)?;
@@ -5815,13 +6226,19 @@ pub fn preflight_verify_channel_manifest_with_options(
             if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(UpdaterError::InvalidSha256(signed_platform.sha256.clone()));
             }
-            let url = validate_https_url(&platform.url)?;
-            enforce_custom_base_url(&url, required_base_url)?;
-            if platform.signature.trim().is_empty() {
-                return Err(UpdaterError::InvalidSignature(
-                    "platform updater signature is empty".into(),
-                ));
-            }
+            let url = validate_updater_url(
+                &platform.url,
+                effective_channel,
+                required_base_url,
+                effective_broker,
+            )?;
+            verify_minisign_signature_box_with_keyring(
+                keyring,
+                &platform.signature,
+                None,
+                &signed_platform.file,
+                manifest.version.trim(),
+            )?;
             (
                 url,
                 platform.signature.clone(),
@@ -5833,7 +6250,7 @@ pub fn preflight_verify_channel_manifest_with_options(
                 manifest.version.trim(),
                 effective_channel,
                 required_base_url,
-                configured_broker_origin().as_deref(),
+                effective_broker,
             )?;
             let expected_asset = headless_suite_archive_name(manifest.version.trim(), arch)
                 .ok_or_else(|| {
@@ -5878,6 +6295,36 @@ pub fn preflight_verify_channel_manifest_with_options(
     }))
 }
 
+/// Keyring-aware wrapper over [`preflight_verify_channel_manifest_with_options`].
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_verify_channel_manifest_with_keyring(
+    manifest: &ChannelManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    platform_key: &str,
+    install_id: &str,
+    manual: bool,
+    keyring: &UpdaterKeyring,
+    outcome: &PolicyLoadOutcome,
+) -> Result<PreflightDecision, UpdaterError> {
+    preflight_verify_channel_manifest_with_options(
+        manifest,
+        current_version,
+        subscribed_channel,
+        subscribed_channel,
+        platform_key,
+        install_id,
+        manual,
+        keyring,
+        outcome,
+        &LabsEntitlementState::Entitled {
+            subject: None,
+            expires_at_unix: None,
+        },
+        DowngradePolicy::Disallow,
+    )
+}
+
 /// Backward-compatible wrapper over [`preflight_verify_channel_manifest_with_options`].
 #[allow(clippy::too_many_arguments)]
 pub fn preflight_verify_channel_manifest(
@@ -5890,22 +6337,52 @@ pub fn preflight_verify_channel_manifest(
     encoded_pubkey: &str,
     outcome: &PolicyLoadOutcome,
 ) -> Result<PreflightDecision, UpdaterError> {
-    preflight_verify_channel_manifest_with_options(
+    let keyring = UpdaterKeyring::from_verification_key(encoded_pubkey);
+    preflight_verify_channel_manifest_with_keyring(
         manifest,
         current_version,
-        subscribed_channel,
         subscribed_channel,
         platform_key,
         install_id,
         manual,
-        encoded_pubkey,
+        &keyring,
         outcome,
-        &LabsEntitlementState::Entitled {
-            subject: None,
-            expires_at_unix: None,
-        },
-        DowngradePolicy::Disallow,
     )
+}
+
+/// Dual-layer verification gate using an [`UpdaterKeyring`] (`active` + `next`
+/// rotation keys).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dual_layer_update_with_keyring(
+    manifest: &ChannelManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    platform_key: &str,
+    install_id: &str,
+    manual: bool,
+    keyring: &UpdaterKeyring,
+    outcome: &PolicyLoadOutcome,
+    payload_verifier: &dyn Fn(&VerifiedUpdaterTarget) -> Result<(), String>,
+) -> Result<VerifiedUpdaterTarget, DualLayerError> {
+    let decision = preflight_verify_channel_manifest_with_keyring(
+        manifest,
+        current_version,
+        subscribed_channel,
+        platform_key,
+        install_id,
+        manual,
+        keyring,
+        outcome,
+    )
+    .map_err(DualLayerError::Preflight)?;
+
+    match decision {
+        PreflightDecision::Eligible(target) => {
+            payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
+            Ok(target)
+        }
+        other => Err(DualLayerError::NotEligible(Box::new(other))),
+    }
 }
 
 /// Dual-layer verification gate: runs [`preflight_verify_channel_manifest`]
@@ -5923,25 +6400,18 @@ pub fn verify_dual_layer_update(
     outcome: &PolicyLoadOutcome,
     payload_verifier: &dyn Fn(&VerifiedUpdaterTarget) -> Result<(), String>,
 ) -> Result<VerifiedUpdaterTarget, DualLayerError> {
-    let decision = preflight_verify_channel_manifest(
+    let keyring = UpdaterKeyring::from_verification_key(encoded_pubkey);
+    verify_dual_layer_update_with_keyring(
         manifest,
         current_version,
         subscribed_channel,
         platform_key,
         install_id,
         manual,
-        encoded_pubkey,
+        &keyring,
         outcome,
+        payload_verifier,
     )
-    .map_err(DualLayerError::Preflight)?;
-
-    match decision {
-        PreflightDecision::Eligible(target) => {
-            payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
-            Ok(target)
-        }
-        other => Err(DualLayerError::NotEligible(Box::new(other))),
-    }
 }
 
 #[cfg(test)]
@@ -6411,6 +6881,7 @@ mod tests {
             min_supported: None,
             critical: false,
             notes_sha256: sha256_hex(notes.as_bytes()),
+            notes_url: Some(format!("{base_url}/releases/tag/v{version}")),
             platforms: meta_platforms,
         };
         let meta_text = serde_json::to_string_pretty(&meta).unwrap();
@@ -7602,5 +8073,549 @@ mod tests {
             ),
             "unknown"
         );
+    }
+
+    #[test]
+    fn tampered_or_mismatched_notes_url_is_rejected_by_evaluator_and_preflight() {
+        let (sk, pub_b64) = test_minisign_keypair([0x51; 32], *b"NOTES001");
+        let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+        let valid_json = test_signed_channel_manifest_json(
+            &sk,
+            *b"NOTES001",
+            "0.4.0",
+            "oss-stable",
+            &["oss-stable"],
+            REPOSITORY_URL,
+            false,
+            100,
+        );
+        let entitlement = LabsEntitlementState::NotEntitled {
+            reason: "oss".to_string(),
+        };
+
+        // Case A: Attacker replaces manifest.waylode.notes_url with an arbitrary HTTPS URL
+        // while keeping the valid waylode.meta_sig intact.
+        let mut attacker_manifest: ChannelManifest = serde_json::from_str(&valid_json).unwrap();
+        attacker_manifest.waylode.notes_url = "https://evil.example/phish".to_string();
+        let attacker_json = serde_json::to_string(&attacker_manifest).unwrap();
+
+        let eval_err = evaluate_channel_manifest_with_keyring_and_broker(
+            &attacker_json,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                eval_err,
+                UpdaterError::InsecureUrl(_) | UpdaterError::InvalidManifestJson(_)
+            ),
+            "expected attacker notes_url to fail closed, got {eval_err:?}"
+        );
+
+        let preflight_err = preflight_verify_channel_manifest_with_options(
+            &attacker_manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-1",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                preflight_err,
+                UpdaterError::InsecureUrl(_) | UpdaterError::InvalidManifestJson(_)
+            ),
+            "expected preflight to reject attacker notes_url, got {preflight_err:?}"
+        );
+
+        // Case B: manifest.waylode.notes_url uses an allowlisted host, but disagrees with signed meta.notes_url.
+        let mut mismatched_manifest: ChannelManifest = serde_json::from_str(&valid_json).unwrap();
+        mismatched_manifest.waylode.notes_url =
+            "https://github.com/bharathvbcr/waylode-releases/releases/tag/v0.4.0".to_string();
+        let mismatched_json = serde_json::to_string(&mismatched_manifest).unwrap();
+
+        let mismatch_eval = evaluate_channel_manifest_with_keyring_and_broker(
+            &mismatched_json,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(mismatch_eval, UpdaterError::InvalidManifestJson(_)),
+            "expected mismatched notes_url to return InvalidManifestJson, got {mismatch_eval:?}"
+        );
+
+        let mismatch_preflight = preflight_verify_channel_manifest_with_options(
+            &mismatched_manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-1",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(mismatch_preflight, UpdaterError::InvalidManifestJson(_)),
+            "expected preflight mismatched notes_url to return InvalidManifestJson, got {mismatch_preflight:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_schema_1_manifest_without_signed_notes_url_uses_deterministic_url() {
+        let (sk, pub_b64) = test_minisign_keypair([0x52; 32], *b"LEGAC001");
+        let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+        let entitlement = LabsEntitlementState::NotEntitled {
+            reason: "oss".to_string(),
+        };
+
+        let make_legacy_manifest = |base_url: &str, waylode_notes_url: &str| -> ChannelManifest {
+            let version = "0.4.0";
+            let notes = format!("Waylode {version} release notes");
+            let installer_name = format!("Waylode_{version}_amd64.AppImage");
+            let installer_bytes = format!("signed-installer-payload-{version}");
+            let installer_sha = sha256_hex(installer_bytes.as_bytes());
+            let installer_sig = test_minisign_sign(
+                &sk,
+                *b"LEGAC001",
+                installer_bytes.as_bytes(),
+                &installer_name,
+                version,
+            );
+            let mut meta_platforms = BTreeMap::new();
+            meta_platforms.insert(
+                "linux-x86_64-appimage".to_string(),
+                SignedPlatformHash {
+                    file: installer_name.clone(),
+                    sha256: installer_sha,
+                },
+            );
+            let meta = SignedUpdateMeta {
+                schema: 1,
+                version: version.to_string(),
+                channels: vec!["oss-stable".to_string()],
+                min_supported: None,
+                critical: false,
+                notes_sha256: sha256_hex(notes.as_bytes()),
+                notes_url: None,
+                platforms: meta_platforms,
+            };
+            let meta_text = serde_json::to_string_pretty(&meta).unwrap();
+            let meta_name = format!("Waylode_{version}_update-meta.json");
+            let meta_sig =
+                test_minisign_sign(&sk, *b"LEGAC001", meta_text.as_bytes(), &meta_name, version);
+            let mut platforms = BTreeMap::new();
+            platforms.insert(
+                "linux-x86_64-appimage".to_string(),
+                PlatformTarget {
+                    url: format!("{base_url}/releases/download/v{version}/{installer_name}"),
+                    signature: installer_sig,
+                },
+            );
+            ChannelManifest {
+                version: version.to_string(),
+                notes,
+                pub_date: "2026-12-19T00:00:00Z".to_string(),
+                platforms,
+                waylode: WaylodeManifestBlock {
+                    schema: 1,
+                    channel: "oss-stable".to_string(),
+                    halted: false,
+                    halt_reason: String::new(),
+                    rollout: RolloutConfig { percent: 100 },
+                    notes_url: waylode_notes_url.to_string(),
+                    meta: base64::engine::general_purpose::STANDARD.encode(meta_text.as_bytes()),
+                    meta_sig,
+                },
+            }
+        };
+
+        // Allowlisted public legacy manifest succeeds with deterministic tag URL.
+        let legacy_public = make_legacy_manifest(
+            REPOSITORY_URL,
+            &format!("{REPOSITORY_URL}/releases/tag/v0.4.0"),
+        );
+        let decision = evaluate_channel_manifest_with_keyring_and_broker(
+            &serde_json::to_string(&legacy_public).unwrap(),
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .expect("legacy schema:1 manifest with allowlisted notes_url must succeed");
+        assert_eq!(
+            decision.notes_url,
+            "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.4.0"
+        );
+
+        // Legacy manifest with attacker notes_url is still rejected.
+        let legacy_evil = make_legacy_manifest(REPOSITORY_URL, "https://evil.example/phish");
+        let err = evaluate_channel_manifest_with_keyring_and_broker(
+            &serde_json::to_string(&legacy_evil).unwrap(),
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, UpdaterError::InsecureUrl(_)));
+
+        // Enterprise custom_update_base_url uses strict enterprise origin (no fallback to GitHub).
+        let corp_base = "https://updates.corp.example/waylode";
+        let mut policy = crate::enterprise_policy::EnterprisePolicy::default();
+        policy.custom_update_base_url = Some(corp_base.to_string());
+        let outcome = PolicyLoadOutcome::Loaded {
+            policy,
+            path: PathBuf::from("/etc/waylode/policy.json"),
+        };
+
+        let legacy_corp = make_legacy_manifest(
+            corp_base,
+            "https://updates.corp.example/waylode/releases/tag/v0.4.0",
+        );
+        let corp_decision = evaluate_channel_manifest_with_keyring_and_broker(
+            &serde_json::to_string(&legacy_corp).unwrap(),
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &outcome,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .expect("enterprise custom_update_base_url legacy manifest must succeed");
+        assert_eq!(
+            corp_decision.notes_url,
+            "https://updates.corp.example/waylode/releases/tag/v0.4.0"
+        );
+
+        let corp_github_fallback = make_legacy_manifest(
+            corp_base,
+            "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.4.0",
+        );
+        let err = evaluate_channel_manifest_with_keyring_and_broker(
+            &serde_json::to_string(&corp_github_fallback).unwrap(),
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &outcome,
+            &entitlement,
+            DowngradePolicy::Disallow,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdaterError::CustomUpdateUrlMismatch { .. } | UpdaterError::InsecureUrl(_)
+        ));
+    }
+
+    #[test]
+    fn linux_headless_suite_apply_rejects_tampered_binary_and_missing_digest_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let install_target = dir.path().join("bin");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::create_dir_all(&install_target).unwrap();
+
+        std::fs::write(install_target.join("wl"), b"#!/bin/sh\necho old-wl\n").unwrap();
+        std::fs::write(install_target.join("wayloded"), b"#!/bin/sh\necho old-d\n").unwrap();
+
+        let archive = build_test_tar_gz(&[
+            ("waylode-suite-0.4.0/wl", b'0', b"#!/bin/sh\necho new-wl\n"),
+            (
+                "waylode-suite-0.4.0/wayloded",
+                b'0',
+                b"#!/bin/sh\necho new-d\n",
+            ),
+        ]);
+        let archive_sha = sha256_hex(&archive);
+        let asset = SuiteLockAsset {
+            name: "waylode-suite-0.4.0-x86_64-unknown-linux-musl.tar.gz".to_string(),
+            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.4.0/waylode-suite-0.4.0-x86_64-unknown-linux-musl.tar.gz".to_string(),
+            sha256: archive_sha.clone(),
+            format: "tar.gz".to_string(),
+            binaries: vec!["wl".to_string(), "wayloded".to_string()],
+        };
+        let extracted = stage_and_extract_verified_suite_archive(&staging_dir, &asset, &archive)
+            .expect("valid archive must stage and extract");
+        let (sk, pub_b64) = test_minisign_keypair([0x53; 32], *b"SUITE001");
+        let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+        let archive_sig = test_minisign_sign(&sk, *b"SUITE001", &archive, &asset.name, "0.4.0");
+        let staged = StagedUpdate {
+            version: "0.4.0".to_string(),
+            channel: ReleaseChannel::OssStable,
+            platform: "linux-x86_64-musl".to_string(),
+            file_name: asset.name.clone(),
+            sha256: archive_sha,
+            signature: archive_sig,
+            staged_path: extracted.clone(),
+            size_bytes: archive.len() as u64,
+            staged_at_unix: 1,
+            is_downgrade: false,
+        };
+
+        // Case A: Modify a staged binary after extraction; apply must fail closed without touching install_target.
+        std::fs::write(extracted.join("wl"), b"#!/bin/sh\necho pwned\n").unwrap();
+        let err = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxHeadlessSuite,
+            &install_target,
+            "0.3.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdaterError::PayloadDigestMismatch { .. }),
+            "expected PayloadDigestMismatch on tampered staged suite binary, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(install_target.join("wl")).unwrap(),
+            b"#!/bin/sh\necho old-wl\n"
+        );
+
+        // Restore valid binary, then remove the digest manifest; apply must still fail closed.
+        std::fs::write(extracted.join("wl"), b"#!/bin/sh\necho new-wl\n").unwrap();
+        let manifest_path = staging_dir.join(SUITE_STAGED_MANIFEST_FILE);
+        let saved_manifest = std::fs::read(&manifest_path).unwrap();
+        std::fs::remove_file(&manifest_path).unwrap();
+        let err = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxHeadlessSuite,
+            &install_target,
+            "0.3.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                UpdaterError::InvalidManifestJson(_) | UpdaterError::ConfigIo(_)
+            ),
+            "expected failure when staged suite manifest is missing, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(install_target.join("wl")).unwrap(),
+            b"#!/bin/sh\necho old-wl\n"
+        );
+
+        // Restore digest manifest; unmodified suite must now swap cleanly.
+        std::fs::write(&manifest_path, saved_manifest).unwrap();
+        let outcome = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxHeadlessSuite,
+            &install_target,
+            "0.3.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .expect("verified unmodified staged suite must swap cleanly");
+        assert!(outcome.applied);
+        assert_eq!(
+            std::fs::read(install_target.join("wl")).unwrap(),
+            b"#!/bin/sh\necho new-wl\n"
+        );
+    }
+
+    #[test]
+    fn apply_staged_update_refuses_unauthorized_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let install_target = dir.path().join("Waylode.AppImage");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(&install_target, b"current-0.3.0-binary").unwrap();
+
+        let payload = b"older-0.2.0-binary";
+        let file_name = "Waylode_0.2.0_amd64.AppImage";
+        let staged_path = staging_dir.join(file_name);
+        std::fs::write(&staged_path, payload).unwrap();
+
+        let (sk, pub_b64) = test_minisign_keypair([0x54; 32], *b"DWNAPL01");
+        let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+        let sig = test_minisign_sign(&sk, *b"DWNAPL01", payload, file_name, "0.2.0");
+
+        let staged = StagedUpdate {
+            version: "0.2.0".to_string(),
+            channel: ReleaseChannel::OssStable,
+            platform: "linux-x86_64-appimage".to_string(),
+            file_name: file_name.to_string(),
+            sha256: sha256_hex(payload),
+            signature: sig,
+            staged_path,
+            size_bytes: payload.len() as u64,
+            staged_at_unix: 1,
+            is_downgrade: false,
+        };
+
+        let err = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxAppImage,
+            &install_target,
+            "0.3.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdaterError::DowngradeRefused { .. }),
+            "expected DowngradeRefused at apply time, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&install_target).unwrap(),
+            b"current-0.3.0-binary"
+        );
+    }
+
+    #[test]
+    fn preflight_verify_accepts_next_pubkey_and_rejects_bad_urls_and_garbage_platform_sig() {
+        let (_primary_sk, primary_pub) = test_minisign_keypair([0x55; 32], *b"PRIMKY01");
+        let (next_sk, next_pub) = test_minisign_keypair([0x56; 32], *b"NEXTKY01");
+        let keyring = UpdaterKeyring::new(&primary_pub, Some(next_pub)).expect("valid keyring");
+        let entitlement = LabsEntitlementState::NotEntitled {
+            reason: "oss".to_string(),
+        };
+
+        let manifest_json = test_signed_channel_manifest_json(
+            &next_sk,
+            *b"NEXTKY01",
+            "0.4.0",
+            "oss-stable",
+            &["oss-stable"],
+            REPOSITORY_URL,
+            false,
+            100,
+        );
+        let manifest: ChannelManifest = serde_json::from_str(&manifest_json).unwrap();
+
+        // Manifest signed with nextPubkey must succeed.
+        let decision = preflight_verify_channel_manifest_with_options(
+            &manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-1",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+        )
+        .expect("preflight must accept manifest signed with nextPubkey");
+        assert!(
+            matches!(decision, PreflightDecision::Eligible(ref target) if target.version == "0.4.0"),
+            "expected Eligible(0.4.0), got {decision:?}"
+        );
+
+        // Non-allowlisted platform URL must be rejected.
+        let mut bad_url_manifest = manifest.clone();
+        bad_url_manifest
+            .platforms
+            .get_mut("linux-x86_64-appimage")
+            .unwrap()
+            .url = "https://evil.example/Waylode_0.4.0_amd64.AppImage".to_string();
+        let err = preflight_verify_channel_manifest_with_options(
+            &bad_url_manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-1",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+        )
+        .unwrap_err();
+        assert!(matches!(err, UpdaterError::InsecureUrl(_)));
+
+        // Non-empty garbage platform signature must be rejected.
+        let mut bad_sig_manifest = manifest;
+        bad_sig_manifest
+            .platforms
+            .get_mut("linux-x86_64-appimage")
+            .unwrap()
+            .signature = "not-a-valid-minisign-box".to_string();
+        let err = preflight_verify_channel_manifest_with_options(
+            &bad_sig_manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-1",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::Disallow,
+        )
+        .unwrap_err();
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
     }
 }

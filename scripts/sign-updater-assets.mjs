@@ -43,7 +43,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expectedGpgSignatureNames, expectedSignatureNames, expectedStagedNames, platformAssets, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
-import { CHANNELS_WRITTEN, channelOf, parseReleaseVersion } from "./check-release-version.mjs";
+import { CHANNELS_WRITTEN, channelOf, parseReleaseVersion, tagForVersion } from "./check-release-version.mjs";
 import { notesFor, readTagAnnotation } from "./release-inputs.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -144,10 +144,61 @@ export function tauriSigner(file, version) {
 
 export const UPDATE_META_SCHEMA = 1;
 
+export const DEFAULT_RELEASE_REPO = "bharathvbcr/GitPulse";
+export const ALLOWED_RELEASE_REPOS = Object.freeze([
+  "bharathvbcr/GitPulse",
+  "bharathvbcr/waylode-releases",
+  "bharathvbcr/GitPulse-labs",
+]);
+
+/**
+ * Returns the canonical HTTPS GitHub release-tag notes URL for `version` on an
+ * allowlisted repository.
+ *
+ * @param {string} version
+ * @param {string} [repo]
+ * @returns {string}
+ */
+export function releaseNotesUrl(version, repo = DEFAULT_RELEASE_REPO) {
+  if (typeof repo !== "string" || !ALLOWED_RELEASE_REPOS.includes(repo)) {
+    throw new Error(`release repo ${JSON.stringify(repo)} is not in allowlist (${ALLOWED_RELEASE_REPOS.join(", ")})`);
+  }
+  const tag = tagForVersion(version);
+  if (tag === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
+  return `https://github.com/${repo}/releases/tag/${tag}`;
+}
+
+/**
+ * Validates that `notesUrl` matches an allowlisted repository's exact
+ * `/releases/tag/<tag>` URL for `version`.
+ *
+ * @param {unknown} notesUrl
+ * @param {string} version
+ * @param {string} [repo]
+ * @returns {string}
+ */
+export function validateReleaseNotesUrl(notesUrl, version, repo) {
+  if (typeof notesUrl !== "string") throw new Error("update metadata notes_url is not a string");
+  const tag = tagForVersion(version);
+  if (tag === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
+  if (repo !== undefined) {
+    const expected = releaseNotesUrl(version, repo);
+    if (notesUrl !== expected) {
+      throw new Error(`update metadata notes_url ${JSON.stringify(notesUrl)} does not match ${JSON.stringify(expected)}`);
+    }
+    return notesUrl;
+  }
+  const allowed = ALLOWED_RELEASE_REPOS.map((r) => `https://github.com/${r}/releases/tag/${tag}`);
+  if (!allowed.includes(notesUrl)) {
+    throw new Error(`update metadata notes_url ${JSON.stringify(notesUrl)} is not an allowlisted release tag URL for ${version}`);
+  }
+  return notesUrl;
+}
+
 /**
  * @typedef {{
  *   schema: 1, version: string, edition?: unknown, channels: string[], min_supported: string | null, critical: boolean,
- *   notes_sha256: string, platforms: Record<string, { file: string, sha256: string }>,
+ *   notes_sha256: string, notes_url?: string, platforms: Record<string, { file: string, sha256: string }>,
  * }} UpdateMeta
  */
 
@@ -156,20 +207,26 @@ const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex")
 
 /**
  * The update metadata a release signs: what it is, which channels may offer
- * it, the hash of each platform payload and of the notes text.
+ * it, the hash of each platform payload and of the notes text, and the bound
+ * release notes URL.
  *
- * @param {{ version: string, notes: string, minSupported?: string | null, critical?: boolean, payloadSha256: (file: string) => string }} input
+ * @param {{ version: string, notes: string, minSupported?: string | null, critical?: boolean, repo?: string, notesUrl?: string, payloadSha256: (file: string) => string }} input
  * @returns {UpdateMeta}
  */
-export function buildUpdateMeta({ version, notes, minSupported = null, critical = false, payloadSha256 }) {
+export function buildUpdateMeta({ version, notes, minSupported = null, critical = false, repo = DEFAULT_RELEASE_REPO, notesUrl, payloadSha256 }) {
   const kind = channelOf(version);
   if (kind === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
+  const resolvedNotesUrl = validateReleaseNotesUrl(
+    notesUrl ?? releaseNotesUrl(version, repo),
+    version,
+    notesUrl === undefined ? repo : undefined,
+  );
   /** @type {UpdateMeta["platforms"]} */
   const platforms = {};
   for (const [key, file] of Object.entries(platformAssets(version))) platforms[key] = { file, sha256: payloadSha256(file) };
   return {
     schema: UPDATE_META_SCHEMA, version, channels: [...CHANNELS_WRITTEN[kind]], min_supported: kind === "nightly" ? null : minSupported,
-    critical: kind === "nightly" ? false : critical, notes_sha256: sha256(notes), platforms,
+    critical: kind === "nightly" ? false : critical, notes_sha256: sha256(notes), notes_url: resolvedNotesUrl, platforms,
   };
 }
 
@@ -184,9 +241,10 @@ export function serializeUpdateMeta(meta) {
  *
  * @param {string} text
  * @param {string} version
+ * @param {{ repo?: string }} [options]
  * @returns {UpdateMeta}
  */
-export function validateUpdateMeta(text, version) {
+export function validateUpdateMeta(text, version, options = {}) {
   /** @type {Record<string, unknown>} */
   let meta;
   try {
@@ -202,6 +260,7 @@ export function validateUpdateMeta(text, version) {
   if (meta.min_supported !== null && (typeof meta.min_supported !== "string" || parseReleaseVersion(meta.min_supported) === null)) throw new Error("update metadata min_supported is not a release version or null");
   if (typeof meta.critical !== "boolean") throw new Error("update metadata critical is not a boolean");
   if (typeof meta.notes_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(meta.notes_sha256)) throw new Error("update metadata notes_sha256 is not a sha256");
+  if (meta.notes_url !== undefined) validateReleaseNotesUrl(meta.notes_url, version, options.repo);
   const expected = platformAssets(version);
   const platforms = /** @type {Record<string, { file?: unknown, sha256?: unknown }>} */ (meta.platforms ?? {});
   if (JSON.stringify(Object.keys(platforms).sort()) !== JSON.stringify(Object.keys(expected).sort())) throw new Error("update metadata platforms are not exactly this release's platform keys");
@@ -223,7 +282,7 @@ export function validateUpdateMeta(text, version) {
  * anything is signed.
  * @returns {{ signed: string[], meta: UpdateMeta }}
  */
-export function signUpdaterAssets({ dir, version, pubkey, notes, minSupported = null, critical = false, sign = tauriSigner, env = process.env }) {
+export function signUpdaterAssets({ dir, version, pubkey, notes, minSupported = null, critical = false, repo = DEFAULT_RELEASE_REPO, sign = tauriSigner, env = process.env }) {
   if (parseReleaseVersion(version) === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
   if (typeof pubkey !== "string" || pubkey.trim() === "") throw new Error("updater public key missing from tauri.conf.json");
   const publicKey = parseUpdaterPublicKey(pubkey);
@@ -253,7 +312,7 @@ export function signUpdaterAssets({ dir, version, pubkey, notes, minSupported = 
 
   // The signed metadata describes the payloads that were just signed.
   const meta = buildUpdateMeta({
-    version, notes, minSupported, critical,
+    version, notes, minSupported, critical, repo,
     payloadSha256: (file) => createHash("sha256").update(readFileSync(path.join(dir, file))).digest("hex"),
   });
   writeFileSync(path.join(dir, updateMetaName(version)), serializeUpdateMeta(meta));
