@@ -29,7 +29,7 @@ use super::resolve_repo_arg;
 
 /// Judged as an agent's own command line, which Manvi does not let move a ref.
 const BY_COMMAND_LINE: HostRoute = HostRoute::PersonsOwn(
-    "Land or drop the proposal in the Waylode app instead, or with the MCP tool \
+    "Land or drop proposals in the Waylode app instead, or with the MCP tool \
      waylode_land_proposals.",
 );
 
@@ -380,11 +380,18 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
         ProposalsCommand::Sweep(_) => {
             let target_branch = match opts.branch.clone() {
                 Some(b) => b,
+                // A read that failed is no answer: `main` could be another branch than the default.
                 None => compute_default_base(&repo)
                     .checked()
-                    .ok()
-                    .and_then(|d| d.base.map(|(n, _)| n))
-                    .unwrap_or_else(|| "main".to_string()),
+                    .map_err(|e| {
+                        format!(
+                            "The default branch could not be read, so nothing was swept: {}",
+                            e.message()
+                        )
+                    })?
+                    .base
+                    .map(|(name, _)| name)
+                    .ok_or("No default branch could be found; name one with `--branch`")?,
             };
             let sweeper = ProposalSweeper::new(
                 Duration::from_secs(opts.ttl_secs.unwrap_or(PROPOSAL_TTL_SECS)),

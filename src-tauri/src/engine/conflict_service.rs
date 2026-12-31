@@ -32,7 +32,7 @@ use crate::diff::conflict_session::{
 use crate::engine::conflict_resolver::{
     resolve_with_budget, DeterministicResolution, DevMapFallbackBudget, ResolutionTier,
 };
-use crate::engine::git_cli::{git_text, resolve_git_common_dir, validate_repo};
+use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
 use crate::engine::git_writer::CommitSessionContext;
 use crate::engine::land_proposals::{
     self, inspect_merge_conflicts_in_quarantine_with_base, is_full_lowercase_oid,
@@ -96,6 +96,8 @@ pub(crate) struct AutoResolveBudget {
     files: usize,
     bytes: usize,
     deadline: Instant,
+    /// Git's `merge.default`, once it was looked up.
+    default_driver: Option<Option<String>>,
 }
 
 impl AutoResolveBudget {
@@ -105,6 +107,7 @@ impl AutoResolveBudget {
             files,
             bytes,
             deadline: Instant::now() + AUTO_RESOLVE_TIME,
+            default_driver: None,
         }
     }
 
@@ -139,13 +142,13 @@ impl AutoResolveBudget {
         })
     }
 
-    fn charge(&mut self, sides: [Option<&[u8]>; 3]) -> Result<(), String> {
+    /// Takes one file whose versions have `size` bytes together.
+    fn charge(&mut self, size: usize) -> Result<(), String> {
         self.check_time()?;
         self.files = self
             .files
             .checked_sub(1)
             .ok_or("too many files conflict to settle them in one go")?;
-        let size = sides.into_iter().flatten().map(<[u8]>::len).sum();
         self.bytes = self
             .bytes
             .checked_sub(size)
@@ -157,15 +160,44 @@ impl AutoResolveBudget {
 /// Why the repository's own settings keep a rule away from `file`: it names a
 /// merge driver, or says that the file is not to be merged as text. That covers
 /// generated files and Git LFS pointers.
-fn own_merge_driver(repo: &Path, file: &str) -> Result<Option<String>, CommandError> {
+fn own_merge_driver(
+    repo: &Path,
+    file: &str,
+    budget: &mut AutoResolveBudget,
+) -> Result<Option<String>, CommandError> {
     let raw = git_text(repo, &["check-attr", "-z", "merge", "--", file])?;
     let value = raw.split('\0').nth(2).unwrap_or_default();
     match value {
-        "unspecified" | "set" | "text" => Ok(None),
+        "set" | "text" => Ok(None),
+        // Then Git takes the driver that `merge.default` names, if it does.
+        "unspecified" => {
+            let driver = match &budget.default_driver {
+                Some(known) => known.clone(),
+                None => {
+                    let read = default_merge_driver(repo)?;
+                    budget.default_driver.insert(read).clone()
+                }
+            };
+            Ok(driver
+                .filter(|driver| !driver.is_empty() && driver != "text")
+                .map(|driver| format!("`merge.default` in Git's settings is `{driver}`")))
+        }
         "" => Err(format!("The merge attribute of {file} could not be read").into()),
         driver => Ok(Some(format!(
             "its merge attribute in .gitattributes is `{driver}`"
         ))),
+    }
+}
+
+fn default_merge_driver(repo: &Path) -> Result<Option<String>, CommandError> {
+    let run = git_captured(repo, &["config", "--get", "merge.default"])?
+        .require_complete("git config")?;
+    match run.status_code {
+        0 => Ok(Some(
+            String::from_utf8_lossy(&run.stdout).trim().to_string(),
+        )),
+        1 => Ok(None),
+        code => Err(format!("git config could not read merge.default (exit {code})").into()),
     }
 }
 
@@ -276,20 +308,19 @@ fn evaluate_file(
     budget: &mut AutoResolveBudget,
 ) -> Result<AutoResolveFilePreview, CommandError> {
     let snap = conflict_session::snapshot(repo_path, file_path)?;
-    let (key, base, ours, theirs) = conflict_session::extract_stage_blobs(repo_path, &snap)?;
-    let sides = [base.as_deref(), ours.as_deref(), theirs.as_deref()];
-    let settled = match budget.charge(sides) {
+    let settled = match budget.charge(conflict_session::stage_bytes(&snap)) {
         Err(limit) => Err(limit),
-        Ok(()) => match own_merge_driver(repo, file_path)? {
+        Ok(()) => match own_merge_driver(repo, file_path, budget)? {
             Some(driver) => Err(driver),
             None => {
-                let [base, ours, theirs] = sides;
+                let (key, base, ours, theirs) =
+                    conflict_session::extract_stage_blobs(repo_path, &snap)?;
                 settled_by_rule(resolve_with_budget(
                     repo,
                     &key,
-                    base,
-                    ours,
-                    theirs,
+                    base.as_deref(),
+                    ours.as_deref(),
+                    theirs.as_deref(),
                     &mut budget.devmap,
                 ))
             }
@@ -495,6 +526,46 @@ pub(crate) fn auto_resolved_note(files: &[AutoResolvedFile]) -> Option<String> {
     ))
 }
 
+/// The trailer a merge commit names each file with that a rule settled. It is written
+/// before the target moves, so the names last whoever merged and whatever stops after.
+pub(crate) const SETTLED_TRAILER: &str = "Waylode-Settled-By-Rule";
+
+/// `message` with one [`SETTLED_TRAILER`] for each of `files`.
+pub(crate) fn name_settled(
+    repo: &Path,
+    message: &str,
+    files: &[AutoResolvedFile],
+) -> Result<String, CommandError> {
+    let lines = files
+        .iter()
+        .map(|file| {
+            let path = land_proposals::sanitize_proposal_trailer_value(&file.path)?;
+            Ok(format!("{SETTLED_TRAILER}: {path} ({})", file.tier.label()))
+        })
+        .collect::<Result<Vec<_>, CommandError>>()?;
+    Ok(crate::engine::git_writer::append_trailers(
+        repo, message, &lines,
+    ))
+}
+
+/// Why a merge that rules settled was not made: `why` is what its check said.
+/// `own_checks` when that is the check a settled merge gets because nobody asked for one.
+pub(crate) fn settled_but_failed(
+    files: &[AutoResolvedFile],
+    own_checks: bool,
+    why: &str,
+) -> String {
+    let Some(note) = auto_resolved_note(files) else {
+        return why.to_string();
+    };
+    let failed = if own_checks {
+        "Such a merge has to pass the repository's checks first, and it did not."
+    } else {
+        "The merge did not pass the check it was made with."
+    };
+    format!("{note} {failed} {why}")
+}
+
 struct SettledFile {
     tier: ResolutionTier,
     mode: String,
@@ -526,6 +597,53 @@ pub(crate) fn read_conflict_sides(
             .ok()
             .flatten()
     })
+}
+
+/// The bytes of the three versions of each of `conflicts` together, without reading them.
+/// What is not a blob here counts for nothing: it is not read either.
+fn sizes_of_sides(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    conflicts: &[ExtractedConflictFile],
+) -> Result<Vec<usize>, CommandError> {
+    let sides = |conflict: &ExtractedConflictFile| {
+        let key = &conflict.key;
+        [&key.base_oid, &key.ours_oid, &key.theirs_oid]
+            .into_iter()
+            .filter(|oid| !oid.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let asked: String = conflicts
+        .iter()
+        .flat_map(sides)
+        .map(|oid| oid + "\n")
+        .collect();
+    let out = run_quarantined_with_stdin(
+        repo,
+        quarantine,
+        quarantine.alternates(),
+        &["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+        asked.as_bytes(),
+        AUTO_RESOLVE_TIME,
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    let mut answers = text.lines();
+    let mut size = || -> Result<usize, CommandError> {
+        let answer = answers.next().ok_or("git cat-file left out an object")?;
+        Ok(answer
+            .strip_prefix("blob ")
+            .and_then(|size| size.parse().ok())
+            .unwrap_or(0))
+    };
+    conflicts
+        .iter()
+        .map(|conflict| {
+            sides(conflict)
+                .iter()
+                .try_fold(0usize, |sum, _| Ok(sum.saturating_add(size()?)))
+        })
+        .collect()
 }
 
 /// What the rules make of one merge.
@@ -570,7 +688,6 @@ fn merge_in_time(
     let inspection = inspect_merge_conflicts_in_quarantine_with_base(
         repo,
         quarantine,
-        alternates,
         ours,
         theirs,
         merge_base,
@@ -599,12 +716,13 @@ fn merge_in_time(
 
     let mut files = Vec::with_capacity(inspection.conflicts.len());
     let mut inputs = Vec::with_capacity(inspection.conflicts.len());
-    for conflict in &inspection.conflicts {
+    let sizes = sizes_of_sides(repo, quarantine, &inspection.conflicts)?;
+    for (conflict, size) in inspection.conflicts.iter().zip(sizes) {
         let path = &conflict.key.path;
+        budget.charge(size)?;
         let sides = read_conflict_sides(repo, quarantine, conflict);
         let [base, ours, theirs] = [0, 1, 2].map(|side| sides[side].as_deref());
-        budget.charge([base, ours, theirs])?;
-        if let Some(driver) = own_merge_driver(repo, path)? {
+        if let Some(driver) = own_merge_driver(repo, path, budget)? {
             return left(format!("{path}: {driver}"));
         }
         let settled = settled_by_rule(resolve_with_budget(

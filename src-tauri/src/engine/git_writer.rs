@@ -1988,13 +1988,72 @@ fn sanitize_trailer_value(raw: &str) -> String {
         .to_string()
 }
 
-fn is_git_trailer_line(line: &str) -> bool {
-    let Some((key, value)) = line.split_once(':') else {
+/// Whether Git reads the last paragraph of `message` as trailers, so that more can join
+/// it. The rules are those of `git interpret-trailers`: a space after the colon is not
+/// needed, an indented line continues the one before, and a block with a trailer Git
+/// writes itself may hold other lines. The first paragraph is the title and never one.
+///
+/// A line that begins with `comment` is a comment to Git and counts for neither.
+fn ends_with_trailers(message: &str, comment: &str) -> bool {
+    let lines: Vec<&str> = message.trim_end().lines().map(str::trim_end).collect();
+    let Some(blank) = lines.iter().rposition(|line| line.is_empty()) else {
         return false;
     };
-    !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && value.starts_with(' ')
+    if lines[..blank].iter().all(|line| line.is_empty()) {
+        return false;
+    }
+    let (mut trailers, mut others, mut from_git) = (0, 0, false);
+    // Lines that continue nothing yet, or an ordinary line.
+    let mut in_trailer = false;
+    for line in &lines[blank + 1..] {
+        if line.starts_with(comment) {
+            in_trailer = false;
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            others += usize::from(!in_trailer);
+            continue;
+        }
+        let by_git =
+            line.starts_with("Signed-off-by: ") || line.starts_with("(cherry picked from commit ");
+        in_trailer = by_git
+            || line.split_once(':').is_some_and(|(key, value)| {
+                let key = key.trim_end_matches([' ', '\t']);
+                !key.is_empty()
+                    && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    // Git takes a bare link for a trailer. Nothing is lost by not.
+                    && !value.starts_with("//")
+            });
+        from_git |= by_git;
+        trailers += usize::from(in_trailer);
+        others += usize::from(!in_trailer);
+    }
+    trailers > 0 && (others == 0 || (from_git && trailers * 3 >= others))
+}
+
+/// What begins a comment in a commit message here: `#`, or what `core.commentChar` or
+/// `core.commentString` names, the later of the two.
+fn comment_prefix(repo: &Path) -> String {
+    let args = [
+        "config",
+        "-z",
+        "--get-regexp",
+        "^core\\.comment(char|string)$",
+    ];
+    git_captured(repo, &args)
+        .ok()
+        .filter(|run| run.success)
+        .and_then(|run| {
+            let set = String::from_utf8_lossy(&run.stdout).into_owned();
+            let (_, prefix) = set
+                .trim_end_matches('\0')
+                .rsplit('\0')
+                .next()?
+                .split_once('\n')?;
+            Some(prefix.to_string())
+        })
+        .filter(|prefix| !prefix.is_empty() && !prefix.eq_ignore_ascii_case("auto"))
+        .unwrap_or_else(|| "#".into())
 }
 
 /// Appends structured plain-Git provenance trailers (`Waylode-Session`,
@@ -2011,13 +2070,14 @@ pub(crate) fn apply_provenance_trailers(
     if message.is_empty() || !provenance_trailers_enabled(repo) {
         return message.to_string();
     }
-    apply_provenance_trailers_with_enabled(true, message, session)
+    apply_provenance_trailers_with_enabled(repo, true, message, session)
 }
 
 /// Same as [`apply_provenance_trailers`] using a pre-evaluated
 /// `waylode.provenanceTrailers` boolean so batch loops avoid spawning
 /// `git config` per commit.
 pub(crate) fn apply_provenance_trailers_with_enabled(
+    repo: &Path,
     enabled: bool,
     message: &str,
     session: Option<&CommitSessionContext>,
@@ -2054,22 +2114,31 @@ pub(crate) fn apply_provenance_trailers_with_enabled(
     if !has_actor_trailer {
         to_append.push(format!("Waylode-Actor: {actor_kind}"));
     }
-    if to_append.is_empty() {
+    append_trailers(repo, message, &to_append)
+}
+
+/// `message` with `lines` as its last trailers, in the block it already ends with if
+/// it has one. Git reads only the last paragraph as trailers.
+pub(crate) fn append_trailers(repo: &Path, message: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
         return message.to_string();
     }
-
-    let trimmed = message.trim_end_matches(['\r', '\n']);
-    let last_paragraph_has_trailers = trimmed.rsplit("\n\n").next().is_some_and(|para| {
-        let lines: Vec<&str> = para.lines().collect();
-        !lines.is_empty() && lines.iter().all(|line| is_git_trailer_line(line))
-    }) && trimmed.contains("\n\n");
-
-    let separator = if last_paragraph_has_trailers {
-        "\n"
+    let lines = lines.join("\n");
+    let trimmed = message.trim_end();
+    // Git looks for the trailers above the comments a message ends with.
+    let comment = comment_prefix(repo);
+    let mut head = trimmed;
+    while let Some(line) = head.rfind('\n').map(|end| end + 1) {
+        if !head[line..].starts_with(&comment) {
+            break;
+        }
+        head = head[..line].trim_end();
+    }
+    if ends_with_trailers(head, &comment) {
+        format!("{head}\n{lines}{}", &trimmed[head.len()..])
     } else {
-        "\n\n"
-    };
-    format!("{trimmed}{separator}{}", to_append.join("\n"))
+        format!("{trimmed}\n\n{lines}")
+    }
 }
 
 /// Records a deterministic session note for `commit_sha` under the shared

@@ -233,6 +233,10 @@
   /** The person's own setting, or null until it is read. Never taken from a repository. */
   let restackSetting = $state<PostLandRestackMode | null>(null);
   let autoResolveSetting = $state<boolean | null>(null);
+  /** Why what is saved has no effect in this run, if so. */
+  let autoResolveUnavailable = $state<string | null>(null);
+  let autoResolveBusy = $state(false);
+  let autoResolveError = $state<string | null>(null);
   let restackSettingBusy = $state(false);
   let restackSettingError = $state<string | null>(null);
   let restackRecords = $state<RestackRecord[]>([]);
@@ -448,6 +452,7 @@
       if (!guard.isLive()) return;
       restackSetting = view.config.land_queue?.post_land_restack ?? "suggest";
       autoResolveSetting = view.config.land_queue?.auto_resolve_conflicts ?? false;
+      autoResolveUnavailable = view.auto_resolve_unavailable ?? null;
       const records = await invoke<RestackRecord[]>("cmd_post_land_restacks", { repoPath: repo });
       if (!guard.isLive()) return;
       restackRecords = records;
@@ -461,14 +466,14 @@
 
   /** The checkbox shows what is saved: turning it on can be declined in the dialog. */
   async function saveAutoResolveSetting(on: boolean) {
-    restackSettingBusy = true;
-    restackSettingError = null;
+    autoResolveBusy = true;
+    autoResolveError = null;
     try {
       autoResolveSetting = await invoke<boolean>("cmd_set_auto_resolve_conflicts", { on });
     } catch (err: unknown) {
-      restackSettingError = reportPanelError("worktrees", err);
+      autoResolveError = reportPanelError("worktrees", err);
     } finally {
-      restackSettingBusy = false;
+      autoResolveBusy = false;
     }
   }
 
@@ -1778,15 +1783,6 @@
               {/if}
             </p>
           {/if}
-          <div class="basis-full" data-testid="worktrees-auto-resolve">
-            <Toggle
-              label="Settle simple conflicts by rule"
-              description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards."
-              checked={autoResolveSetting === true}
-              disabled={autoResolveSetting === null || restackSettingBusy}
-              onchange={(next) => void saveAutoResolveSetting(next)}
-            />
-          </div>
           {#if restackUnavailable && restackSetting !== "off"}
             <p class="basis-full text-warn" role="status" data-testid="worktrees-restack-unavailable">
               Nothing can be restacked here: {restackUnavailable}
@@ -1995,6 +1991,24 @@
       <SettledFiles files={mergeSettled.files} />
     </div>
   {/if}
+  <div class="mx-1 mb-1.5 px-2 text-micro text-textMuted" data-testid="worktrees-auto-resolve">
+    <Toggle
+      label="Settle simple conflicts by rule"
+      description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards, and runs the repository's checks before such a merge, not before a restack. Landing several together always tries these rules, and checks the result."
+      checked={autoResolveSetting === true}
+      disabled={autoResolveSetting === null || autoResolveBusy}
+      onchange={(next) => void saveAutoResolveSetting(next)}
+    />
+    {#if autoResolveUnavailable}
+      <p class="text-warn" role="status" data-testid="worktrees-auto-resolve-unavailable">
+        {autoResolveSetting ? "On, but without effect now. " : ""}{autoResolveUnavailable}.
+      </p>
+    {/if}
+    {#if autoResolveError}
+      <p class="text-danger" role="alert">{autoResolveError}</p>
+    {/if}
+  </div>
+
   {#if restackError}
     <p class="px-2 text-micro text-danger" role="alert" data-testid="worktrees-restack-error">{restackError}</p>
   {/if}

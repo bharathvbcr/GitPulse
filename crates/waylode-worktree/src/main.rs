@@ -236,6 +236,8 @@ SUBCOMMANDS:
       --no-squash        Preserve merge commit / fast-forward instead of squash
       --message <msg>    Explicit commit message
       --keep-worktree    Keep worktree and branch after merge
+      Conflicts settled by rule (your setting, off by default) have to pass the
+      repository's CI steps first, which can take a while
 
     prune                Prune clean, 6-point-integrated worktrees with process reaping
       --repo <path>      Repository checkout path (required)

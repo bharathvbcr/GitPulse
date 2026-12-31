@@ -7368,7 +7368,10 @@ fn integrate_branch_locked<'a>(
     let mut scan = None;
     let mut auto = crate::engine::conflict_service::AutoResolve::when(req.config.auto_resolve);
     if object_db {
-        let integrate_result = if verify.is_none() && req.commit_message.is_none() {
+        // With the setting on, a settled candidate is checked before it lands.
+        let lands_at_once =
+            verify.is_none() && req.commit_message.is_none() && !req.config.auto_resolve;
+        let integrate_result = if lands_at_once {
             let touch = checkout_holders(repo, target)?;
             crate::engine::merge_tree::integrate(
                 repo,
@@ -7412,12 +7415,28 @@ fn integrate_branch_locked<'a>(
             };
             match prepared {
                 Ok(candidate) => {
+                    // Nobody has read what a rule settled, so the repository's checks run
+                    // on it even when the caller asked for none, as in the Land Queue.
+                    let mut own_checks = |scratch: &Path, candidate: &str| {
+                        crate::engine::land_queue::run_ci_local_verifier(scratch, candidate)
+                    };
+                    let checks_added = verify.is_none() && !auto.files.is_empty();
+                    let verify = if checks_added {
+                        Some(
+                            &mut own_checks
+                                as &mut crate::engine::merge_tree::CandidateVerifier<'_>,
+                        )
+                    } else {
+                        verify
+                    };
                     if let Some(verify) = verify {
+                        // Only a caller with a check of its own vouches for the tip it
+                        // expects. The panel names the one it showed, checked or not.
                         let covered = crate::engine::merge_tree::already_covered(
                             repo,
                             &candidate,
                             &before_oid,
-                            req.expected_tip,
+                            req.expected_tip.filter(|_| !checks_added),
                         )
                         .map_err(map_integrate_failure)?;
                         if !covered {
@@ -7428,11 +7447,27 @@ fn integrate_branch_locked<'a>(
                             // The check's own answer comes before a lock that
                             // could not be taken again.
                             let relocked = repo_lock.lock();
-                            verdict.map_err(map_integrate_failure)?;
+                            verdict.map_err(|failure| match map_integrate_failure(failure) {
+                                MergeTeardownError::CandidateFailed { message, candidate }
+                                    if !auto.files.is_empty() =>
+                                {
+                                    MergeTeardownError::CandidateFailed {
+                                        message:
+                                            crate::engine::conflict_service::settled_but_failed(
+                                                &auto.files,
+                                                checks_added,
+                                                &message,
+                                            ),
+                                        candidate,
+                                    }
+                                }
+                                other => other,
+                            })?;
                             guard = relocked?;
                             recheck_after_verify(
                                 repo,
                                 req.source_wt,
+                                req.filter_runtime_artifacts_on_source,
                                 branch,
                                 target,
                                 &before_oid,
@@ -7625,6 +7660,7 @@ fn integrate_branch_locked<'a>(
 fn recheck_after_verify(
     repo: &Path,
     worktree: Option<&Path>,
+    filter_runtime_artifacts: bool,
     branch: &str,
     target: &str,
     before_oid: &str,
@@ -7678,7 +7714,12 @@ fn recheck_after_verify(
                     "The worktree path is not UTF-8, so it could not be re-checked. Nothing was merged."
                         .into(),
             })?;
-        let (changed, _) = changed_paths(text)?;
+        // The files the check before the merge looked at, or it could never pass.
+        let (changed, _) = if filter_runtime_artifacts {
+            user_changed_paths(text)?
+        } else {
+            changed_paths(text)?
+        };
         if !changed.is_empty() {
             return Err(MergeTeardownError::Refused {
                 message: format!(
@@ -13186,6 +13227,34 @@ mod tests {
         assert_eq!(rev(repo, "refs/heads/main"), main_before);
         crate::test_support::git_in(repo, &["config", "--unset", "waylode.verifyOnMerge"]);
 
+        // Waylode's own files in the lane are not somebody's work, after the check as
+        // little as before it. A file of theirs is.
+        let own = wt_path.join(".devcouncil/ledger.sqlite");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        // Nothing hides them from Git here.
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "!*\n").unwrap();
+        let tip = rev(repo, "refs/heads/feat/verified-pipe");
+        let recheck = |filter: bool| {
+            recheck_after_verify(
+                repo,
+                Some(&wt_path),
+                filter,
+                "feat/verified-pipe",
+                "main",
+                &main_before,
+                &tip,
+            )
+        };
+        recheck(true).unwrap();
+        recheck(false).unwrap_err();
+        std::fs::write(wt_path.join("mine.txt"), "").unwrap();
+        recheck(true).unwrap_err();
+        std::fs::remove_file(wt_path.join("mine.txt")).unwrap();
+        std::fs::remove_file(&own).unwrap();
+
         // 3. Passing verifier must land and advance refs/gitpulse/green/main.
         let mut pass_verify = |scratch: &Path, candidate: &str| {
             assert!(scratch.join("feat.txt").is_file());
@@ -16820,16 +16889,52 @@ some-future-field whatever
     /// setting is on.
     #[test]
     fn a_conflict_is_settled_by_rule_only_when_the_setting_is_on() {
-        for (on, squash) in [(false, false), (true, false), (true, true)] {
-            let (dir, wt) = both_import_fixture();
+        // The last: what the repository's own check does, if it has one.
+        let (passes, fails) = (Some("--version"), Some("--no-such-option"));
+        let new_import = "fmt;\nuse std::io";
+        // Has main's import too, so that the settled tree is the branch's own.
+        let both_imports = "fmt;\nuse std::fs;\nuse std::io";
+        for (on, squash, check, on_branch) in [
+            (false, false, passes, new_import),
+            (true, false, passes, new_import),
+            (true, true, passes, new_import),
+            (true, false, fails, new_import),
+            (true, true, fails, new_import),
+            (true, false, None, new_import),
+            (true, false, passes, both_imports),
+            (true, false, fails, both_imports),
+        ] {
+            let (dir, wt) = teardown_fixture(None);
             let repo = dir.path();
+            if let Some(arg) = check {
+                std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+                std::fs::write(
+                    repo.join(".waylode/ci.toml"),
+                    format!(
+                        "[[step]]\nname = \"check\"\nprogram = \"cargo\"\nargs = [\"{arg}\"]\n"
+                    ),
+                )
+                .unwrap();
+                crate::test_support::git_in(repo, &["add", ".waylode/ci.toml"]);
+            }
+            let source = |name: &str| format!("use std::{name};\n\nfn main() {{}}\n");
+            std::fs::write(repo.join("src.rs"), source("fmt")).unwrap();
+            crate::test_support::git_in(repo, &["add", "src.rs"]);
+            crate::test_support::git_in(repo, &["commit", "-qm", "source"]);
+            crate::test_support::git_in(wt.path(), &["merge", "-q", "--no-edit", "main"]);
+            for (at, name) in [(repo, "fmt;\nuse std::fs"), (wt.path(), on_branch)] {
+                std::fs::write(at.join("src.rs"), source(name)).unwrap();
+                crate::test_support::git_in(at, &["commit", "-qam", "an import"]);
+            }
             let before = rev(repo, "HEAD");
+            // As the panel does: the tip its row showed, which nobody checked.
+            let shown = rev(wt.path(), "HEAD");
             let merged = merge_and_teardown_configured(
                 repo.to_str().unwrap(),
                 wt.path().to_str().unwrap(),
                 Some("main"),
                 squash,
-                None,
+                Some(&shown),
                 HookCaller::Person,
                 crate::engine::merge_tree::IntegrateConfig {
                     auto_resolve: on,
@@ -16848,7 +16953,31 @@ some-future-field whatever
                 assert_eq!(rev(repo, "HEAD"), before);
                 continue;
             }
+            if check != passes {
+                // Nobody read what the rule wrote and nothing vouches for it.
+                let Err(MergeTeardownError::CandidateFailed { message, .. }) = merged else {
+                    panic!("{merged:?}");
+                };
+                assert!(message.contains("src.rs (added imports)"), "{message}");
+                assert!(message.contains("repository's checks"), "{message}");
+                assert_eq!(rev(repo, "HEAD"), before);
+                assert!(wt.path().exists() && branch_exists(repo, "feature-x"));
+                main_checkout_is_idle(repo);
+                continue;
+            }
             let merged = merged.unwrap();
+            // Read as Git does, so that it is a trailer and not only a line.
+            let named = git_text(
+                repo,
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Waylode-Settled-By-Rule,valueonly)",
+                    "main",
+                ],
+            )
+            .unwrap();
+            assert_eq!(named.trim(), "src.rs (added imports)");
             let settled = std::fs::read_to_string(repo.join("src.rs")).unwrap();
             assert!(
                 settled.contains("std::fs;") && settled.contains("std::io;"),
@@ -16920,6 +17049,46 @@ some-future-field whatever
             main_checkout_is_idle(repo);
             assert!(wt.path().exists() && branch_exists(repo, "feature-x"));
         }
+    }
+
+    /// The target already has all that a rule would write: nothing lands, so nothing
+    /// is reported as settled either.
+    #[test]
+    fn a_squash_with_nothing_new_reports_no_settled_file() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let source = |names: &str| format!("use std::fmt;\n{names}\nfn main() {{}}\n");
+        std::fs::write(repo.join("src.rs"), source("")).unwrap();
+        crate::test_support::git_in(repo, &["add", "src.rs"]);
+        crate::test_support::git_in(repo, &["commit", "-qm", "source"]);
+        crate::test_support::git_in(wt.path(), &["reset", "-q", "--hard", "main"]);
+        for (at, names) in [
+            (repo, "use std::fs;\nuse std::io;\n"),
+            (wt.path(), "use std::io;\n"),
+        ] {
+            std::fs::write(at.join("src.rs"), source(names)).unwrap();
+            crate::test_support::git_in(at, &["commit", "-qam", "an import"]);
+        }
+        let before = rev(repo, "HEAD");
+        let merged = merge_and_teardown_configured(
+            repo.to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            true,
+            None,
+            HookCaller::Person,
+            crate::engine::merge_tree::IntegrateConfig {
+                auto_resolve: true,
+                ..object_config(true, true)
+            },
+            None,
+            &mut allow_all,
+            &mut |_| {},
+            &mut delete_dir_tree,
+        )
+        .unwrap();
+        assert_eq!(rev(repo, "HEAD"), before);
+        assert_eq!(merged.auto_resolved, []);
     }
 
     /// A verifier that accepts a combined tree lets the ref move, and the

@@ -3094,12 +3094,9 @@ impl LandQueueRegistry {
         }
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut check_failed = false;
         let mut gate = |args: &GateArgv<'_>| self.ask_policy_gate(route, repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
-            let outcome = self
-                .verify_candidate(scratch, candidate, policy, Some(&manifest))
-                .inspect_err(|_| check_failed = true)?;
+            let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
             Ok(())
         };
@@ -3139,6 +3136,8 @@ impl LandQueueRegistry {
                 })
             }
             Err(failure) => {
+                // Also a check that passed on something else than the candidate.
+                let check_failed = matches!(failure, IntegrateFailure::CandidateFailed { .. });
                 let err = map_integrate_failure(failure);
                 if let Some(tree_oid) = candidate_tree_oid.filter(|_| check_failed) {
                     failed_trees
@@ -6962,6 +6961,15 @@ impl LandQueueRegistry {
                     tree
                 }
             };
+            let settled: Vec<AutoResolvedFile> = step_auto_verdicts
+                .iter()
+                .filter_map(|verdict| {
+                    Some(AutoResolvedFile {
+                        path: verdict.key.path.clone(),
+                        tier: verdict.tier?,
+                    })
+                })
+                .collect();
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
@@ -7014,6 +7022,7 @@ impl LandQueueRegistry {
                 let enabled = *trailers_enabled
                     .get_or_insert_with(|| quarantine.provenance_trailers_enabled());
                 let message = apply_provenance_trailers_with_enabled(
+                    repo,
                     enabled,
                     &raw_message,
                     effective_session.as_ref().map(|session| &session.context),
@@ -7023,20 +7032,16 @@ impl LandQueueRegistry {
                 } else {
                     Some(req.source_oid.as_str())
                 };
+                let message =
+                    crate::engine::conflict_service::name_settled(repo, &message, &settled)
+                        .map_err(|e| LandError::Failed {
+                            message: e.into_message(),
+                        })?;
                 quarantine.commit_tree(&merged_tree, &cur, second, &message)?
             };
 
             cur = next_cur;
             cur_tree_oid = Some(merged_tree);
-            let settled = step_auto_verdicts
-                .iter()
-                .filter_map(|verdict| {
-                    Some(AutoResolvedFile {
-                        path: verdict.key.path.clone(),
-                        tier: verdict.tier?,
-                    })
-                })
-                .collect();
             if !step_auto_verdicts.is_empty() {
                 auto_resolved_verdicts.extend(step_auto_verdicts);
                 auto_resolved_members.insert(orig_idx);
@@ -16430,7 +16435,8 @@ qa = "require_full_suite"
     /// just failed. Once lane 0 has landed, landing lane 1 would publish it.
     #[test]
     fn a_lane_that_skips_checks_cannot_land_a_tree_that_failed() {
-        for scratch_pool_capacity in [1, 2] {
+        // Failed by the check, or refused after it for changing what it checked.
+        for (scratch_pool_capacity, edits) in [(1, false), (2, false), (1, true)] {
             let lanes = LaneSet::new(2);
             let mut reqs = lanes.requests("train");
             reqs[1].verify_in_scratch = false;
@@ -16439,19 +16445,28 @@ qa = "require_full_suite"
                     scratch_pool_capacity,
                     ..one_batch_of(2)
                 },
-                Arc::new(|scratch, _| {
-                    let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
-                    if has(0) && has(1) {
+                Arc::new(move |scratch, _| {
+                    let lane = |i: usize| scratch.join(format!("lane-{i}.txt"));
+                    if lane(0).exists() && lane(1).exists() {
+                        if edits {
+                            std::fs::write(lane(1), "made to pass").unwrap();
+                            return Ok(());
+                        }
                         return Err("the two lanes do not work together".into());
                     }
                     Ok(())
                 }),
             ));
+            let why = if edits {
+                "changed files that the repository tracks"
+            } else {
+                "the two lanes do not work together"
+            };
             let outcomes = submit_batch_within_limit(&registry, reqs);
             assert_eq!(lanes.landed("train"), [0], "{outcomes:?}");
             assert!(
                 matches!(&outcomes[1], Err(LandError::Failed { message })
-                    if message.contains("the two lanes do not work together")
+                    if message.contains(why)
                         && message.contains("already failed")),
                 "{:?}",
                 outcomes[1]
@@ -18236,6 +18251,14 @@ exit 0
                 tier,
             }),
             "the lane names what nobody has read"
+        );
+        let format = "--format=%(trailers:key=Waylode-Settled-By-Rule,valueonly)";
+        assert_eq!(
+            git(repo, &["log", "-1", format, "integration"]).trim(),
+            "Cargo.lock (added lockfile packages)\n\
+             package.json (separate manifest keys)\n\
+             src/main.rs (added imports)",
+            "and so does its commit"
         );
 
         let merged_rs = git(repo, &["show", "refs/heads/integration:src/main.rs"]);
