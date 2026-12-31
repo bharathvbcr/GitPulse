@@ -88,4 +88,43 @@ describe("which stacked branches need a push before their PR", () => {
       ["s/e", true, null],
     ]);
   });
+
+  it("plans force-with-lease rewrites after an initial push sets upstream and an amend/restack diverges the stack", () => {
+    const nodes = [
+      node("main", null, ["feat/stack-a"]),
+      node("feat/stack-a", "main", ["feat/stack-b"]),
+      node("feat/stack-b", "feat/stack-a", []),
+    ];
+
+    // Before first push: no upstream is configured yet, so plain pushes publish each branch.
+    const initialPlan = planStackPrChain(
+      nodes,
+      "main",
+      [
+        branch("feat/stack-a", { upstream: null, ahead_count: 1, behind_count: 0 }),
+        branch("feat/stack-b", { upstream: null, ahead_count: 1, behind_count: 0 }),
+      ],
+      [],
+    );
+    expect(initialPlan.items.map((item) => [item.branch, item.needsPush, item.rewrites])).toEqual([
+      ["feat/stack-a", true, null],
+      ["feat/stack-b", true, null],
+    ]);
+
+    // After first push sets upstream with `-u` and a subsequent amend + restack rewrites both tips:
+    // planStackPrChain populates `item.rewrites` so Submit Stack uses `--force-with-lease`.
+    const restackedPlan = planStackPrChain(
+      nodes,
+      "main",
+      [
+        branch("feat/stack-a", { upstream: "origin/feat/stack-a", ahead_count: 1, behind_count: 1 }),
+        branch("feat/stack-b", { upstream: "origin/feat/stack-b", ahead_count: 1, behind_count: 2 }),
+      ],
+      [],
+    );
+    expect(restackedPlan.items.map((item) => [item.branch, item.needsPush, item.rewrites])).toEqual([
+      ["feat/stack-a", true, { remote: "origin", dropped: 1 }],
+      ["feat/stack-b", true, { remote: "origin", dropped: 2 }],
+    ]);
+  });
 });
