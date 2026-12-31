@@ -430,15 +430,19 @@ pub async fn cmd_push(
 ///
 /// With `unconfirmed` it is where that push goes without a confirmation, and an
 /// error when `cmd_push` would refuse it: a stack asks this of every branch
-/// before it pushes the first.
+/// before it pushes the first. With `remote` it is the push to that remote, as a
+/// force push names it, and refused the same way.
 #[tauri::command(async)]
 pub async fn cmd_push_destination(
     repo_path: String,
     branch: String,
     unconfirmed: Option<bool>,
+    remote: Option<String>,
 ) -> Result<crate::engine::remotes::PushDestination, IpcError> {
     off_thread(move || {
-        if unconfirmed.unwrap_or(false) {
+        if let Some(remote) = remote {
+            GitWriter::named_push_destination(&repo_path, &remote, &branch)
+        } else if unconfirmed.unwrap_or(false) {
             GitWriter::unconfirmed_push_destination(&repo_path, &branch)
         } else {
             GitWriter::push_destination(&repo_path, &branch)
