@@ -106,6 +106,8 @@
         return "ok";
       case "close_duplicate":
         return "accent";
+      case "auto_resolvable_conflict":
+        return "warn";
       case "skip_conflict":
         return "danger";
       case "skip_dependency":
@@ -125,6 +127,8 @@
         return "merge";
       case "close_duplicate":
         return "close duplicate";
+      case "auto_resolvable_conflict":
+        return "auto-resolvable conflict";
       case "skip_conflict":
         return "skip conflict";
       case "skip_dependency":

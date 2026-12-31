@@ -155,6 +155,7 @@ impl From<RequestedDependencyPolicy> for PrDependencyPolicy {
 pub enum PrPlanActionKind {
     Merge,
     CloseDuplicate,
+    AutoResolvableConflict,
     SkipConflict,
     SkipDependency,
     SkipCycle,
@@ -352,6 +353,11 @@ pub struct PrPlanAction {
     pub patch_id: String,
     pub has_conflicts: bool,
     pub conflict_files: Vec<String>,
+    /// Deterministic resolution tiers that can safely resolve every conflicted
+    /// file in this PR without LLM calls (populated when `action` is
+    /// [`PrPlanActionKind::AutoResolvableConflict`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolution_tiers: Vec<crate::engine::conflict_resolver::ResolutionTier>,
     pub is_locked_in: bool,
     pub delete_branch: bool,
     pub reason: String,
@@ -1159,11 +1165,14 @@ fn plan_dry_run_within_options(
     let mut cumulative_tip = base_sha.clone();
     let mut speculative_tips: HashMap<u64, String> = HashMap::new();
     let mut pr_outcomes: HashMap<u64, PrPlanActionKind> = HashMap::new();
+    let mut conflict_budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+    let quarantine_alternates = crate::engine::land_proposals::quarantine_alternates(&repo).ok();
 
     for (idx, pr_num) in ordered_nums.into_iter().enumerate() {
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
         let mut has_conflicts = false;
         let mut conflict_files = Vec::new();
+        let mut auto_resolution_tiers = Vec::new();
         let mut blocked_by = Vec::new();
 
         let (action, reason) = if *is_empty_diff {
@@ -1251,13 +1260,39 @@ fn plan_dry_run_within_options(
                     has_conflicts = true;
                     conflict_files = paths;
                     skipped += 1;
-                    (
-                        PrPlanActionKind::SkipConflict,
-                        format!(
-                            "local merge-tree conflict in {} file(s)",
-                            conflict_files.len()
-                        ),
-                    )
+                    let resolved_tiers = without_lazy_fetch(|| {
+                        quarantine_alternates.as_deref().and_then(|alternates| {
+                            crate::engine::conflict_service::inspect_auto_resolve_in_quarantine(
+                                &repo,
+                                &quarantine,
+                                alternates,
+                                sim_base,
+                                &entry.head_sha,
+                                &mut conflict_budget,
+                            )
+                        })
+                    });
+                    if let Some(tiers) = resolved_tiers.filter(|t| !t.is_empty()) {
+                        let tier_labels: Vec<String> =
+                            tiers.iter().map(|t| format!("{t:?}")).collect();
+                        auto_resolution_tiers = tiers;
+                        (
+                            PrPlanActionKind::AutoResolvableConflict,
+                            format!(
+                                "auto-resolvable conflict in {} file(s) ({})",
+                                conflict_files.len(),
+                                tier_labels.join(", ")
+                            ),
+                        )
+                    } else {
+                        (
+                            PrPlanActionKind::SkipConflict,
+                            format!(
+                                "local merge-tree conflict in {} file(s)",
+                                conflict_files.len()
+                            ),
+                        )
+                    }
                 }
                 Err(err) => {
                     skipped += 1;
@@ -1305,6 +1340,7 @@ fn plan_dry_run_within_options(
             patch_id: patch_id.clone(),
             has_conflicts,
             conflict_files,
+            auto_resolution_tiers,
             is_locked_in: entry.is_locked_in,
             delete_branch,
             reason,
@@ -1399,7 +1435,8 @@ fn is_upstream_satisfied(
                 )
         }
         Some(
-            PrPlanActionKind::SkipConflict
+            PrPlanActionKind::AutoResolvableConflict
+            | PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipUnknown,
@@ -1536,7 +1573,8 @@ fn validate_plan_dependency_order(
                     satisfied_so_far.insert(action.pr_number);
                 }
             }
-            PrPlanActionKind::SkipConflict
+            PrPlanActionKind::AutoResolvableConflict
+            | PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipUnknown => {}
@@ -1802,7 +1840,8 @@ where
                     &action.patch_id,
                 ),
             )),
-            PrPlanActionKind::SkipConflict
+            PrPlanActionKind::AutoResolvableConflict
+            | PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
@@ -1850,7 +1889,8 @@ where
 
     for action in &plan.actions {
         let status = match action.action {
-            PrPlanActionKind::SkipConflict
+            PrPlanActionKind::AutoResolvableConflict
+            | PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
@@ -1918,7 +1958,8 @@ where
                             },
                         );
                     }
-                    PrPlanActionKind::SkipConflict
+                    PrPlanActionKind::AutoResolvableConflict
+                    | PrPlanActionKind::SkipConflict
                     | PrPlanActionKind::SkipDependency
                     | PrPlanActionKind::SkipCycle
                     | PrPlanActionKind::SkipEmpty
@@ -4447,6 +4488,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             patch_id: "pid".to_string(),
             has_conflicts: false,
             conflict_files: vec![],
+            auto_resolution_tiers: vec![],
             is_locked_in: false,
             delete_branch: false,
             reason: String::new(),

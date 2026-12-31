@@ -8980,7 +8980,7 @@ struct ReplayRefUpdate {
 
 /// What replaying one branch came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BranchReplay {
+pub enum BranchReplay {
     NewTip(String),
     Conflict,
 }

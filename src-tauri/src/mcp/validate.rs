@@ -33,7 +33,7 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
@@ -458,6 +458,10 @@ pub enum Spec {
         max_items: usize,
         item: fn() -> Value,
     },
+    Obj {
+        desc: &'static str,
+        schema: fn() -> Value,
+    },
 }
 
 impl Spec {
@@ -594,6 +598,11 @@ impl Spec {
                     schema["minItems"] = json!(min_items);
                 }
                 schema
+            }
+            Self::Obj { desc, schema } => {
+                let mut obj = schema();
+                obj["description"] = json!(desc);
+                obj
             }
         }
     }
@@ -925,6 +934,35 @@ macro_rules! tool_args {
             #[cfg(test)]
             fn to_value(&self) -> serde_json::Value {
                 serde_json::to_value(self).expect("arguments serialize")
+            }
+        }
+
+        impl $crate::mcp::validate::FromArg for $name {
+            const REQUIRED: bool = true;
+
+            fn from_arg(
+                value: &serde_json::Value,
+                _: &$crate::mcp::validate::Spec,
+                path: &str,
+            ) -> Result<Self, $crate::mcp::validate::Violation> {
+                <Self as $crate::mcp::validate::ToolArgs>::from_args(value).map_err(|mut vs| {
+                    let v = vs
+                        .drain(..)
+                        .next()
+                        .unwrap_or_else(|| $crate::mcp::validate::not_an_object(value));
+                    if v.path.is_empty() {
+                        $crate::mcp::validate::Violation::new(path, v.message)
+                    } else {
+                        $crate::mcp::validate::Violation::new(
+                            format!("{path}.{}", v.path),
+                            v.message,
+                        )
+                    }
+                })
+            }
+
+            fn absent(path: &str) -> Result<Self, $crate::mcp::validate::Violation> {
+                Err($crate::mcp::validate::Violation::new(path, "is required"))
             }
         }
     };

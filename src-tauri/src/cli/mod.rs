@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `conflict`, `proposals`, `update`).
 
 pub mod best_of_n;
+pub mod conflict;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod policy;
 pub mod pr;
+pub mod proposals;
 pub mod provenance;
 pub mod status;
 pub mod update;
@@ -47,6 +49,8 @@ pub enum CliCommand {
     Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Policy(policy::PolicyCommand),
+    Conflict(conflict::ConflictCommand),
+    Proposals(proposals::ProposalsCommand),
     Help(&'static str),
 }
 
@@ -126,6 +130,8 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
         "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "policy" => Some(policy::parse(rest).map(CliCommand::Policy)),
+        "conflict" => Some(conflict::parse(rest).map(CliCommand::Conflict)),
+        "proposals" => Some(proposals::parse(rest).map(CliCommand::Proposals)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
@@ -311,6 +317,8 @@ fn run(cmd: CliCommand) -> i32 {
         CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
         CliCommand::Policy(sub) => policy::run(sub),
+        CliCommand::Conflict(sub) => conflict::run(sub),
+        CliCommand::Proposals(sub) => proposals::run(sub),
     }
 }
 
