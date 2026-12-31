@@ -61,6 +61,7 @@
     stackPushDestinations,
     stackSyncRefusal,
     stackReadNote,
+    stackRetargetAction,
     type StackPrPlan,
     type StackPrPlanItem,
   } from "../stack/submitStack";
@@ -278,11 +279,16 @@
       const forcePush = push ? describeStackForcePush(plan) : null;
       if (forcePush && !(await askConfirm(forcePush))) return;
       // Every pull request is checked before the first push, so a refusal
-      // leaves none of the stack published.
+      // leaves none of the stack published. One that is moved to another base
+      // needs that base in the same repository, as a new one does.
       for (const item of plan.items) {
-        if (item.action !== "create" || created.has(item.branch)) continue;
+        const action = item.action === "create" && !created.has(item.branch) ? createAction(item) : stackRetargetAction(item);
+        if (!action) continue;
         submitProgress = `Checking ${item.branch} → ${item.baseBranch}…`;
-        await checkPullRequestCreate(repoPath, repository, createAction(item), pushedTo.has(item.baseBranch));
+        await checkPullRequestCreate(repoPath, repository, action, {
+          remote: pushedTo.get(item.baseBranch)?.remote,
+          inStack: plan.items.some((each) => each.branch === item.baseBranch),
+        });
       }
       for (const item of plan.items) {
         const to = pushedTo.get(item.branch);
@@ -305,15 +311,11 @@
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;
-        } else if (item.action === "update_base" && item.existingPr) {
-          const { number } = item.existingPr;
-          submitProgress = `Retargeting #${number} to ${item.baseBranch}…`;
-          await sendPrAction(
-            repoPath,
-            repository,
-            { kind: "edit", number, base: item.baseBranch },
-            `pr edit #${number} base ${item.baseBranch}`,
-          );
+        }
+        const retarget = stackRetargetAction(item);
+        if (retarget) {
+          submitProgress = `Retargeting #${retarget.number} to ${item.baseBranch}…`;
+          await sendPrAction(repoPath, repository, retarget, `pr edit #${retarget.number} base ${item.baseBranch}`);
           retargetedCount += 1;
         }
       }

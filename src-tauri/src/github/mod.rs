@@ -1151,6 +1151,51 @@ fn published_head(
     .map_err(CommandError::from)
 }
 
+/// Refuses `base` as the base of a pull request in `repository` when it is in
+/// another repository: GitHub would refuse the pull request, after the stack's
+/// branches are pushed. `pushed_to` is the remote `base` is pushed to in the same
+/// go. Without it `base` is refused only when it was seen on another remote and
+/// on none of `repository`'s.
+pub fn check_stack_base(
+    repo_path: &str,
+    repository: &GitHubRepoRef,
+    base: &str,
+    pushed_to: Option<&str>,
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    crate::engine::git_writer::validate_ref_name(base)
+        .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    let resolve = &ssh_alias::resolve_ssh_host;
+    let seen_on = match pushed_to {
+        Some(remote) => {
+            crate::engine::remotes::require_configured(&repo, remote)?;
+            remote.to_string()
+        }
+        None => {
+            let tracked = |remote: &str| format!("refs/remotes/{remote}/{base}");
+            let remotes = remote_choice::remotes_at(&remote_v, repository, resolve);
+            let refs: Vec<String> = remotes.iter().map(|(name, _)| tracked(name)).collect();
+            let mut args = vec!["for-each-ref", "--format=%(refname)"];
+            args.extend(refs.iter().map(String::as_str));
+            let seen = git_text(&repo, &args)?;
+            let mut on = remotes
+                .iter()
+                .filter(|(name, _)| seen.lines().any(|line| line.trim() == tracked(name)));
+            // Seen nowhere, it is not known to be anywhere else.
+            let Some((first, _)) = on.clone().next() else {
+                return Ok(());
+            };
+            if on.any(|(_, there)| *there) {
+                return Ok(());
+            }
+            first.to_string()
+        }
+    };
+    remote_choice::pushed_base(&remote_v, repository, base, &seen_on, resolve)
+        .map_err(CommandError::from)
+}
+
 /// A [`PrAction::Create`] ready to send, and the local branch it opens from:
 /// the one the action names, or the checked-out one. The `--head` in the action
 /// is that branch as GitHub finds it: on the remote the action says it is pushed
@@ -15752,6 +15797,42 @@ mod non_ascii_tail_tests {
         // Only a branch of this checkout can be checked before it is sent.
         assert!(resolve_create_head(&root, &parent, &create(Some("me:feat/b"))).is_err());
         assert!(resolve_create_head(&root, &parent, &PrAction::Close { number: 1 }).is_err());
+    }
+
+    /// GitHub opens no pull request into a branch of another repository, and says
+    /// so only once the stack's branches are pushed.
+    #[test]
+    fn a_stack_base_in_another_repository_is_refused() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("upstream", "https://github.com/acme/app.git"),
+        ] {
+            git(&["remote", "add", name, url]);
+        }
+        git(&["commit", "--allow-empty", "-q", "-m", "base"]);
+        let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
+        let check = |pushed_to| check_stack_base(&root, &parent, "feat/a", pushed_to);
+
+        // Pushed in the same go.
+        assert_eq!(check(Some("upstream")), Ok(()));
+        let refused = check(Some("origin")).unwrap_err();
+        assert!(refused.contains("pushes to me/app"), "{refused:?}");
+        assert!(check(Some("gone")).is_err());
+
+        // Pushed before: where it was last seen decides, and a branch below it
+        // (`feat/a/b`) is another one.
+        assert_eq!(check(None), Ok(()), "seen nowhere");
+        let see = |tracked: &str| git(&["update-ref", tracked, "HEAD"]);
+        see("refs/remotes/upstream/feat/a/b");
+        see("refs/remotes/origin/feat/a");
+        let refused = check(None).unwrap_err();
+        assert!(refused.contains("on the remote `origin`"), "{refused:?}");
+        git(&["update-ref", "-d", "refs/remotes/upstream/feat/a/b"]);
+        see("refs/remotes/upstream/feat/a");
+        assert_eq!(check(None), Ok(()));
     }
 
     /// `--head` names the branch on the remote it was pushed to, whatever git's

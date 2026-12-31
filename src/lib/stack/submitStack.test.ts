@@ -14,6 +14,7 @@ import {
   STACK_NAV_START,
   stackCreateAction,
   stackPushDestinations,
+  stackRetargetAction,
   stackReadNote,
   stackSyncRefusal,
   upsertStackNavigationBody,
@@ -308,6 +309,17 @@ describe("stack sync of rewritten branches", () => {
     ]);
     expect(actions[0]).toMatchObject({ title: "feat/a", base: "main", draft: false });
     expect(actions[0].body).toContain(STACK_NAV_START);
+  });
+
+  it("moves an open pull request to its new base, and no other", () => {
+    const existingPr = { number: 7, base_ref: "old" } as StackPrPlanItem["existingPr"];
+    expect(stackRetargetAction({ ...item("feat/a", null), action: "update_base", existingPr })).toEqual({
+      kind: "edit",
+      number: 7,
+      base: "main",
+    });
+    expect(stackRetargetAction({ ...item("feat/a", null), action: "in_sync", existingPr })).toBeNull();
+    expect(stackRetargetAction(item("feat/a", null))).toBeNull();
   });
 
   it("tells every branch that would be refused at once, and the same refusal once", async () => {

@@ -812,17 +812,32 @@ pub async fn cmd_github_pr_action(
 /// create gate reads the branch it opens from, and policy judges the
 /// `gh pr create` line. Asked before that branch is pushed, so a refusal leaves
 /// nothing published. [`cmd_github_pr_action`] asks both again when it sends.
-/// `base_is_pushed` says the base branch is pushed in the same go, as in a
-/// stack, so the local one is what the merge is checked against.
+///
+/// `base_remote` is the remote the base branch is pushed to in the same go, as in
+/// a stack: the local one is then what the merge is checked against.
+/// `base_in_stack` says the base is a branch of a stack, pushed now or before. It
+/// has to be in `repository` ([`crate::github::check_stack_base`]). For an edit
+/// that changes the base, that is all there is to check.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_create_check(
     repo_path: String,
     action: crate::github::PrAction,
     repository: String,
-    base_is_pushed: bool,
+    base_remote: Option<String>,
+    base_in_stack: Option<bool>,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let check_base = |base: &str| match base_remote.as_deref() {
+            None if !base_in_stack.unwrap_or(false) => Ok(()),
+            pushed_to => crate::github::check_stack_base(&repo_path, &remote, base, pushed_to),
+        };
+        if let crate::github::PrAction::Edit {
+            base: Some(base), ..
+        } = &action
+        {
+            return check_base(base);
+        }
         let (named, branch) = crate::github::resolve_create_head(&repo_path, &remote, &action)?;
         let argv = crate::github::pr_action_argv(&remote, &named, None)?;
         let crate::github::PrAction::Create {
@@ -835,12 +850,13 @@ pub async fn cmd_github_pr_create_check(
         else {
             return Err("Only a new pull request is checked before it is sent".into());
         };
+        check_base(base)?;
         crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
             &repo_path,
             &crate::github::PrCreateGate {
                 head_ref: Some(&branch),
                 base_ref: base,
-                base_source: if base_is_pushed {
+                base_source: if base_remote.is_some() {
                     BaseSource::Local
                 } else {
                     BaseSource::Read

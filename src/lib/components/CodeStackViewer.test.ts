@@ -233,7 +233,7 @@ describe("CodeStackViewer cascade contracts", () => {
 describe("CodeStackViewer stack sync", () => {
   it("retargets a pull request through the gate instead of handing over a command to paste", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    expect(run).toContain('{ kind: "edit", number, base: item.baseBranch }');
+    expect(run).toContain("await sendPrAction(repoPath, repository, retarget, ");
     expect(run).toContain("await fillStackTables(plan, created, {");
     expect(run).toContain('if (item.action === "create" && !created.has(item.branch)) {');
     expect(source).not.toContain("gh pr edit");
@@ -268,14 +268,17 @@ describe("CodeStackViewer stack sync", () => {
     expect(checked).toBeGreaterThan(-1);
     expect(checked).toBeLessThan(run.indexOf("repoStore.push("));
     expect(run.slice(0, run.indexOf("repoStore.push(")).match(/for \(const item of plan\.items\)/g)).toHaveLength(2);
-    // A base that is pushed in the same run is not on the remote yet.
-    expect(run).toContain("pushedTo.has(item.baseBranch)");
+    // One whose base changes too, and where each base is or will be.
+    const checks = run.slice(run.lastIndexOf("for (const item of plan.items)", checked), run.indexOf("repoStore.push("));
+    expect(checks).toContain(": stackRetargetAction(item);");
+    expect(checks).toContain("remote: pushedTo.get(item.baseBranch)?.remote,");
+    expect(checks).toContain("inStack: plan.items.some((each) => each.branch === item.baseBranch),");
   });
 
   it("names the remote a branch is pushed to in the check before the push and in what is sent", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
     expect(run).toContain("pushedTo: pushedTo.get(item.branch)?.remote,");
-    const checked = run.indexOf("await checkPullRequestCreate(repoPath, repository, createAction(item), ");
+    const checked = run.indexOf("await checkPullRequestCreate(repoPath, repository, action, {");
     const pushed = run.indexOf("repoStore.push(");
     const sent = run.indexOf("const action = createAction(item);");
     expect(run.indexOf("await stackPushDestinations(")).toBeGreaterThan(-1);

@@ -46,6 +46,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   second time at the push, so a setting changed while it asked or checked could send a
   branch to another remote than its pull request names. That push is now refused. The
   first push of a branch by stack sync also makes the branch track what it was pushed to.
+- **Stack sync stops before the first push when GitHub can't use a base branch.** With a
+  stack pushed to your fork and pull requests that go to the repository it was forked from,
+  the first one opened, and the next was refused with its branch already published: its base
+  was only in the fork. The refusal says so, and what to do.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

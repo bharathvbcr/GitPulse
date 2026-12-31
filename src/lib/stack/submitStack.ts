@@ -318,6 +318,12 @@ export function stackCreateAction(
   };
 }
 
+/** The edit that moves an item's open pull request to its new base, or null when it stays. */
+export function stackRetargetAction(item: StackPrPlanItem): Extract<PrAction, { kind: "edit" }> | null {
+  if (item.action !== "update_base" || !item.existingPr) return null;
+  return { kind: "edit", number: item.existingPr.number, base: item.baseBranch };
+}
+
 /** The confirmation for the plan's force pushes, or null when it has none. */
 export function describeStackForcePush(
   plan: StackPrPlan,
