@@ -507,26 +507,34 @@ fn limits_libfuzzer(word: &str) -> bool {
 }
 
 /// The value `go test` is given for `name`, in any of the spellings it takes:
-/// `-name=v`, `-name v`, with two dashes, or as `-test.name`. What follows
-/// `-args` is for the test binary.
+/// `-name=v`, `-name v`, with two dashes, or as `-test.name`. The last one
+/// counts. `go test` hands its own flags to the test binary, then what follows
+/// `-args`, where only `-test.name` is this flag. No flag is read after `--`.
 fn go_test_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    let mut words = args
-        .iter()
-        .map(String::as_str)
-        .take_while(|word| !matches!(*word, "-args" | "--args"));
+    let mut words = args.iter().map(String::as_str).take_while(|w| *w != "--");
+    let mut found = None;
+    let mut forwarded = false;
     while let Some(word) = words.next() {
+        if matches!(word, "-args" | "--args") {
+            forwarded = true;
+            continue;
+        }
         let Some(flag) = word.strip_prefix('-') else {
             continue;
         };
         let flag = flag.strip_prefix('-').unwrap_or(flag);
-        let flag = flag.strip_prefix("test.").unwrap_or(flag);
+        let flag = match flag.strip_prefix("test.") {
+            Some(flag) => flag,
+            None if forwarded => continue,
+            None => flag,
+        };
         match flag.split_once('=') {
-            Some((have, value)) if have == name => return Some(value),
-            None if flag == name => return words.next(),
+            Some((have, value)) if have == name => found = Some(value),
+            None if flag == name => found = words.next(),
             _ => {}
         }
     }
-    None
+    found
 }
 
 /// A cheap read of the raw line: whether any program the table knows appears at

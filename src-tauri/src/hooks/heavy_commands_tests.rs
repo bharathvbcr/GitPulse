@@ -586,6 +586,11 @@ fn a_call_that_may_never_end_is_never_leased_and_one_with_a_limit_is() {
         "go test -fuzz=FuzzParse -fuzztime=0s",
         // After -args the words are the test binary's.
         "go test -fuzz=FuzzParse -args -fuzztime=10s",
+        "go test -fuzz=FuzzParse -- -test.fuzztime=10s",
+        // The last of a repeated flag counts.
+        "go test -fuzz= -fuzz=FuzzParse",
+        "go test -fuzz=FuzzParse -fuzztime=10s -fuzztime=0s",
+        "go test -fuzz=FuzzParse -fuzztime=10s -args -test.fuzztime=0x",
     ] {
         let argv = words(line);
         assert!(!leased(&argv[0], &argv[1..]), "{line} must not lease");
@@ -609,6 +614,10 @@ fn a_call_that_may_never_end_is_never_leased_and_one_with_a_limit_is() {
         "go test -fuzz=FuzzParse -fuzztime=30s",
         "go test -fuzz FuzzParse -fuzztime 1000x",
         "go test ./... -args -fuzz=x",
+        "go test -fuzz=FuzzParse -args -test.fuzztime=1x",
+        "go test -fuzz=FuzzParse -args --test.fuzztime 1x",
+        "go test -fuzz=FuzzParse -fuzz=",
+        "go test -fuzz=FuzzParse -fuzztime=0s -fuzztime=10s",
     ] {
         let argv = words(line);
         assert!(leased(&argv[0], &argv[1..]), "{line} must lease");
