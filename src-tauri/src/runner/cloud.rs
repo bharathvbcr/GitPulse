@@ -42,7 +42,7 @@ use super::provision::{
 };
 use super::registry;
 use super::service::plain;
-use super::ssh::{self, is_recorded_path, stderr_tail, validate_alias};
+use super::ssh::{self, is_local_ssh_path, stderr_tail, validate_alias};
 use crate::engine::process::run_bounded_capped;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -195,9 +195,14 @@ impl CloudConfig {
             return bad("the region must be 1..64 safe lowercase characters");
         }
         if let Some(identity_file) = &self.identity_file {
-            if !identity_file.starts_with('/')
-                || !is_recorded_path(identity_file)
-                || identity_file.split('/').any(|part| part == "..")
+            let bytes = identity_file.as_bytes();
+            let is_windows_drive_abs = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/');
+            if !(identity_file.starts_with('/') || is_windows_drive_abs)
+                || !is_local_ssh_path(identity_file)
+                || identity_file.split(['/', '\\']).any(|part| part == "..")
             {
                 return bad("the identity file must be an absolute path of plain characters");
             }

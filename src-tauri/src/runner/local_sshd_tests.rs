@@ -724,6 +724,9 @@ fn open_pty(spec: &TabSpec) -> PtyTab {
         let pair = portable_pty::native_pty_system().openpty(size).unwrap();
         let mut cmd = portable_pty::CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
+        for name in &spec.env_remove {
+            cmd.env_remove(name);
+        }
         cmd.env("TERM", "xterm-256color");
         let child = pair.slave.spawn_command(cmd).unwrap();
         (pair.master, child)

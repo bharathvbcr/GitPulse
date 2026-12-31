@@ -24,7 +24,6 @@ pub mod events;
 mod executor;
 mod flow;
 pub(crate) mod foreground;
-#[cfg(unix)]
 pub mod host;
 pub mod incident;
 #[cfg(unix)]
@@ -4671,7 +4670,7 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
 /// attaching to the live remote session on `create == false`) instead of
 /// spawning a nested local PTY over `ssh -t`.
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(unix, feature = "gui"))]
+#[cfg(feature = "gui")]
 pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -6489,7 +6488,14 @@ pub(crate) fn spawn_at_with_isolation(
         .spawn(events, request, output, observer)
         .map_err(CommandError::from);
     #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
+    let started_res = start_session_with(
+        &state.engine,
+        request,
+        output,
+        events,
+        observer,
+        &hints.scrub_env,
+    );
 
     let started = match started_res {
         Ok(started) => started,
@@ -6607,7 +6613,7 @@ pub(in crate::terminal) fn engine_start_session(
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<dyn SessionObserver>>,
 ) -> Result<Started, CommandError> {
-    start_session_with(engine, request, output, events, observer)
+    start_session_with(engine, request, output, events, observer, &[])
 }
 
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
@@ -6620,7 +6626,7 @@ pub(in crate::terminal) fn engine_start_unobserved(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
 ) -> Result<Started, CommandError> {
-    start_session_with::<NoObserver>(engine, request, output, events, None)
+    start_session_with::<NoObserver>(engine, request, output, events, None, &[])
 }
 
 fn start_session_with<O: SessionObserver + ?Sized + 'static>(
@@ -6629,6 +6635,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<O>>,
+    scrub_env: &[String],
 ) -> Result<Started, CommandError> {
     let SpawnRequest {
         session_id,
@@ -7278,6 +7285,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 && !spec.owner.is_waylode_os_sandbox()
         });
         inject_agent_build_cache_env(&mut cmd, &repo, on_host);
+    }
+    for name in scrub_env {
+        cmd.env_remove(name);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
