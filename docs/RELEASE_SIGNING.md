@@ -4,14 +4,16 @@ Waylode ships release signing in two deliberate phases so cryptographic updater 
 
 ## Phase 1 — Signed Updater Manifests & Checksums (Active)
 
-1. **Ed25519 Minisign Updater Public Key (`src-tauri/tauri.conf.json`)**
-   - `plugins.updater.pubkey` carries a real base64-encoded Ed25519 minisign public key (never the synthetic `WAYLODE1` / `5741594C4F444531` placeholder).
-   - `plugins.updater.endpoints` points to the HTTPS release-channel manifest (`https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json`).
-   - Private keys (`TAURI_SIGNING_PRIVATE_KEY` and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are **never** committed to Git; they live exclusively in the protected `release-signing` GitHub Environment.
+1. **Ed25519 Minisign Updater Public Keys (`src-tauri/tauri.conf.json`)**
+   - Real Ed25519 minisign public keys are already committed in `src-tauri/tauri.conf.json`: active `plugins.updater.pubkey` (key ID `134CAE792A6B5409`) and staged rotation `plugins.updater.nextPubkey` (key ID `6B37F0E13B68AD97`), never the synthetic `WAYLODE1` / `5741594C4F444531` placeholder.
+   - `plugins.updater.endpoints` points to the HTTPS release-channel manifests (`https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/{oss,labs}-{stable,beta}.json`).
+   - Private keys (`TAURI_SIGNING_PRIVATE_KEY` and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are **never** committed to Git; provision them exclusively in the protected `release-signing` GitHub Environment.
+   - To rotate the updater key, stage the new public key in `plugins.updater.nextPubkey` so shipped installs trust both keys, cut a release, then promote it to `plugins.updater.pubkey` and update `TAURI_SIGNING_PRIVATE_KEY` in `release-signing`.
 
 2. **GPG Checksums Signing Key (`docs/security/WAYLODE_RELEASE_GPG.asc`)**
-   - `Waylode_<v>_SHA256SUMS.txt` is signed with `GPG_PRIVATE_KEY` (and optional `GPG_PASSPHRASE`) inside an ephemeral `GNUPGHOME` (`chmod 700`, wiped on exit) to produce `Waylode_<v>_SHA256SUMS.txt.asc`.
-   - Before cutting the first signed release, the repository owner must replace the committed public keys (`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and `docs/security/WAYLODE_RELEASE_GPG.asc`) with their offline/HSM-backed release public keys and populate the `release-signing` GitHub Environment secrets.
+   - The Waylode Release Signing GPG public key is already committed at `docs/security/WAYLODE_RELEASE_GPG.asc`.
+   - `Waylode_<v>_SHA256SUMS.txt` is signed with `GPG_PRIVATE_KEY` (and optional `GPG_PASSPHRASE`) from the `release-signing` GitHub Environment inside an ephemeral `GNUPGHOME` (`chmod 700`, wiped on exit) to produce `Waylode_<v>_SHA256SUMS.txt.asc`.
+   - To rotate the GPG key, replace `docs/security/WAYLODE_RELEASE_GPG.asc` with the new ASCII-armored public key and update `GPG_PRIVATE_KEY` (and `GPG_PASSPHRASE`, if set) in the `release-signing` GitHub Environment before cutting the next signed release.
 
 3. **Isolated `sign-manifests` CI Job (`.github/workflows/release.yml`)**
    - Runs under `environment: release-signing`, whose deployment rules the owner sets in repository settings.
