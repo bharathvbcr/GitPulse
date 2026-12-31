@@ -8199,6 +8199,15 @@ mod unit_tests {
             let err = register(&other, "term-3", &sid(2), json!({}))
                 .expect_err("mail for the terminal would go to this one alone");
             assert!(err.contains("name_taken"));
+            for (field, name) in [
+                ("role", "term-3"),
+                ("callsign", "term-3"),
+                ("callsign", "TERM-3"),
+            ] {
+                let err = register(&other, "claude:other", &sid(2), json!({ field: name }))
+                    .expect_err("mail for that name would go to the agent in the terminal");
+                assert!(err.contains("name_taken"), "{field} {name}");
+            }
             assert_eq!(agent_bus::list_stored_peers(repo_str).unwrap(), before);
             register(&worker, "term-3", &sid(1), json!({})).expect("its own terminal");
         });

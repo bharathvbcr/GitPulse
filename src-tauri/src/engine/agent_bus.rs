@@ -6286,8 +6286,12 @@ pub(crate) fn refuse_names_of_listed_peers(
     // its record need not name one.
     let clashes = |p: &ReconciledPeer, name: &str, wanted: NameUse| {
         name_clash(&p.record, name, wanted).or_else(|| {
-            (wanted == NameUse::Id && !p.is_leftover() && p.terminal() == Some(name))
-                .then_some(HeldAs::Id)
+            let is_in = |terminal: &str| {
+                // A callsign is stored in lower case.
+                terminal == name
+                    || (wanted == NameUse::Callsign && terminal.eq_ignore_ascii_case(name))
+            };
+            (!p.is_leftover() && p.terminal().is_some_and(is_in)).then_some(HeldAs::Id)
         })
     };
     let (id, callsign, role) = (&update.peer_id, &update.callsign, &update.role);

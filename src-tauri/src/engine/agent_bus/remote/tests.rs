@@ -1394,6 +1394,9 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
             "https://example.com/d/work/app/+/123",
             "see (http://example.com:8080/#/d/work/app)",
             "https://example.com/a/d/work/app",
+            "HTTPS://example.com/d/work/app/+/123",
+            "[http://[::1]/d/work/app/+/123]",
+            "http://[::1]:8080/#/d/work/app",
         ] {
             assert_eq!(masked(other), other, "{known}");
         }
@@ -1407,9 +1410,22 @@ fn a_windows_checkout_is_masked_however_it_is_written() {
             "https://a.example/?at=.",
         ),
         ("file:///d/work/app", "file://."),
+        ("[https://a.example]/d/work/app", "[https://a.example]."),
     ] {
         assert_eq!(replace_path(text, of_git_bash, ".", false), clean, "{text}");
     }
+    // Each path is looked at from the start of its word, so a run of backslashes is read as often.
+    let began = std::time::Instant::now();
+    for (run, is_line_break) in [(4000, false), (4001, true)] {
+        let run = "\\".repeat(run);
+        let text = format!("a{run}n{}", of_git_bash.repeat(200));
+        let first = if is_line_break { "." } else { of_git_bash };
+        let masked = replace_path(&text, of_git_bash, ".", false);
+        assert!(masked.starts_with(&format!("a{run}n{first}")));
+    }
+    // A tenth of a second, where a run read again from each of its backslashes takes half a minute.
+    let patient = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(8));
+    assert!(began.elapsed() < patient);
     assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
 }
 

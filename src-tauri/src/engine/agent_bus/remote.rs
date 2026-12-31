@@ -1097,12 +1097,16 @@ fn ends_a_relative_path(before: &str) -> bool {
     let is_relative = |word: &str| {
         !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
     };
-    // After an even number of backslashes the letter is only a letter.
-    let is_escape = |at: usize| (at - word[..at].trim_end_matches('\\').len()).is_multiple_of(2);
-    let after_escapes = word
-        .match_indices('\\')
-        .filter(|(at, _)| is_escape(*at))
-        .filter_map(|(at, _)| after_json_escape(&word[at + 1..]));
+    // Two backslashes are one that is escaped, and a letter after them is only a letter. One pass, as
+    // a message can have a long run of them.
+    let mut rest = word;
+    let after_escapes = std::iter::from_fn(|| loop {
+        let after = &rest[rest.find('\\')? + 1..];
+        rest = after.strip_prefix('\\').unwrap_or(after);
+        if let Some(after) = after_json_escape(after) {
+            return Some(after);
+        }
+    });
     std::iter::once(word).chain(after_escapes).all(is_relative)
 }
 
@@ -1119,12 +1123,20 @@ fn after_json_escape(rest: &str) -> Option<&str> {
 /// writes a checkout, and is in the address of every change to that project.
 fn is_in_web_address(before: &str) -> bool {
     let word = before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#".contains(c))
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#[]".contains(c))
         .next()
         .unwrap_or("");
-    word.rsplit_once("://").is_some_and(|(scheme, address)| {
-        (scheme.ends_with("http") || scheme.ends_with("https")) && !address.starts_with('/')
-    })
+    let Some((scheme, address)) = word.rsplit_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    // Only the host has brackets, as in `http://[::1]/x`.
+    let after_brackets = match address.strip_prefix('[') {
+        Some(host) => host.split_once(']').map(|(_, path)| path),
+        None => Some(address).filter(|address| !address.starts_with('/')),
+    };
+    (scheme.ends_with("http") || scheme.ends_with("https"))
+        && after_brackets.is_some_and(|path| !path.contains(['[', ']']))
 }
 
 /// Whether `before` ends inside a web address. What follows is then a path of that server, as in

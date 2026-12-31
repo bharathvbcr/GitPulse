@@ -30,13 +30,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   registration that only says that a running peer is there no longer changes its
   provider or surface. A message sent to a terminal id is refused as ambiguous when one
   peer registered that terminal and another is seen to run in it, and an agent cannot
-  take such a terminal id as its own `peer_id`.
+  take such a terminal id as its own `peer_id`, role or callsign.
 - **Files given to an agent are held where it works.** An agent that had no lane yet
   could get one in the giver's worktree, and lost its claims when that was removed. A
   running agent now holds them in the worktree it registered in. For one without a
   recorded process, a new lane goes to the given worktree, unless that is the giver's
-  own and the agent is registered in another or accepts from one. The lane names the
-  branch of the worktree it is in. Files given to an agent that has ended and whose
+  own and the agent is registered in another or accepts from one. A new lane names
+  the branch of the worktree it is in. Files given to an agent that has ended and whose
   worktree is gone are no longer held by nobody.
 - **The name of an agent that has ended is free for the next one**, together with claims
   a kickoff kept for it, when the next one registers with its own session id. That goes
