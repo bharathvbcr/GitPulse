@@ -201,6 +201,7 @@
   import Download from "@lucide/svelte/icons/download";
   import Clock from "@lucide/svelte/icons/clock";
   import Bug from "@lucide/svelte/icons/bug";
+  import Settings from "@lucide/svelte/icons/settings";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
@@ -1882,6 +1883,17 @@
           <LazyMount load={loadHarnessBadge} name="Manvi status" props={{ variant: "compact" }} />
         {/if}
       {/if}
+      <button
+        type="button"
+        onclick={() => (isSettingsModalOpen = true)}
+        title="Settings"
+        aria-label="Open Settings"
+        data-tour="settings"
+        data-waylode-protected="true"
+        class="gp-icon-btn"
+      >
+        <Settings size={14} />
+      </button>
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
       {#if showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)}
