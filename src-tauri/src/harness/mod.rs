@@ -18,6 +18,7 @@ pub mod approval_ticket;
 pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
+pub mod fault_suite;
 mod git_program;
 pub mod host_command;
 pub(crate) mod host_route;

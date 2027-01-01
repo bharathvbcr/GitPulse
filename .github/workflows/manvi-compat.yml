@@ -1,9 +1,11 @@
-# Downstream compatibility gate dispatched by Manvi's release.yml and verify.yml.
+# Downstream compatibility gate dispatched by Manvi's release.yml and nightly-verify.yml.
 #
-# Verifies a candidate Manvi Linux amd64 binary (downloaded from a Manvi
-# workflow run artifact or HTTPS URL and verified against manvi_binary_sha256,
-# or built from manvi_sha in nightly commit-SHA mode) against Waylode's
-# Manvi integration tests.
+# Verifies candidate Manvi Linux amd64 and macOS arm64 binaries (downloaded from
+# Manvi workflow run artifacts or HTTPS URLs and verified against per-OS SHA-256
+# digests, or built from manvi_sha in nightly commit-SHA mode) against Waylode's
+# Manvi integration tests and the repeatable host-plane fault + soak suite on
+# both ubuntu-latest and macos-latest, comparing candidate metrics against the
+# current pinned release baseline.
 name: Manvi Compatibility
 
 run-name: "Manvi Compatibility (${{ inputs.correlation_id || inputs.manvi_sha }})"
@@ -16,12 +18,12 @@ on:
         required: true
         type: string
       manvi_binary_url:
-        description: "Optional HTTPS URL to candidate manvi Linux amd64 binary"
+        description: "Optional HTTPS URL to candidate manvi Linux amd64 binary (legacy alias for manvi_linux_binary_url)"
         required: false
         type: string
         default: ""
       manvi_binary_sha256:
-        description: "64-char hex SHA-256 of candidate manvi binary (required with manvi_binary_url or manvi_artifact_name)"
+        description: "64-char hex SHA-256 of candidate manvi Linux binary (legacy alias for manvi_linux_binary_sha256)"
         required: false
         type: string
         default: ""
@@ -31,12 +33,42 @@ on:
         type: string
         default: "bharathvbcr/Manvi"
       manvi_run_id:
-        description: "Manvi workflow run ID carrying the candidate binary artifact"
+        description: "Manvi workflow run ID carrying the candidate binary artifacts"
         required: false
         type: string
         default: ""
       manvi_artifact_name:
-        description: "Artifact name carrying the candidate manvi binary"
+        description: "Artifact name carrying the candidate manvi Linux binary (legacy alias for manvi_linux_artifact_name)"
+        required: false
+        type: string
+        default: ""
+      manvi_linux_binary_url:
+        description: "Optional HTTPS URL to candidate manvi Linux amd64 binary"
+        required: false
+        type: string
+        default: ""
+      manvi_linux_binary_sha256:
+        description: "64-char hex SHA-256 of candidate manvi Linux binary"
+        required: false
+        type: string
+        default: ""
+      manvi_linux_artifact_name:
+        description: "Artifact name carrying the candidate manvi Linux binary"
+        required: false
+        type: string
+        default: ""
+      manvi_macos_binary_url:
+        description: "Optional HTTPS URL to candidate manvi macOS arm64 binary"
+        required: false
+        type: string
+        default: ""
+      manvi_macos_binary_sha256:
+        description: "64-char hex SHA-256 of candidate manvi macOS binary"
+        required: false
+        type: string
+        default: ""
+      manvi_macos_artifact_name:
+        description: "Artifact name carrying the candidate manvi macOS binary"
         required: false
         type: string
         default: ""
@@ -51,8 +83,16 @@ permissions:
 
 jobs:
   manvi-compat:
-    name: Manvi integration compatibility (Linux)
-    runs-on: ubuntu-latest
+    name: Manvi integration & fault suite (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
     # The test programs are built from the whole suite: 19 minutes cold on a
     # shard runner (2026-12-26), before a test runs.
     timeout-minutes: 90
@@ -66,6 +106,7 @@ jobs:
           persist-credentials: false
 
       - name: Install System Dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
@@ -112,14 +153,57 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
-      - name: Check out Manvi at manvi_sha (source fallback mode)
-        if: inputs.manvi_binary_url == '' && inputs.manvi_artifact_name == ''
+      - name: Resolve pinned baseline Manvi revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin_rev="$(node -e 'const p = JSON.parse(require("fs").readFileSync("sidecar-pins.json","utf8")); console.log(p.manvi_rev);')"
+          if [[ ! "$pin_rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "invalid manvi_rev in sidecar-pins.json: $pin_rev" >&2
+            exit 1
+          fi
+          echo "MANVI_PIN_REV=$pin_rev" >> "$GITHUB_ENV"
+
+      - name: Check out Manvi at pinned baseline revision
         shell: bash
         env:
           MANVI_REPO: ${{ inputs.manvi_repo }}
-          MANVI_SHA: ${{ inputs.manvi_sha }}
+          MANVI_PIN_REV: ${{ env.MANVI_PIN_REV }}
         run: |
           set -euo pipefail
+          if [[ ! "$MANVI_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid manvi_repo: $MANVI_REPO" >&2
+            exit 1
+          fi
+          src="$RUNNER_TEMP/manvi-baseline-src/Manvi"
+          git clone --quiet --filter=blob:none "https://github.com/${MANVI_REPO}.git" "$src"
+          git -C "$src" checkout --quiet "$MANVI_PIN_REV"
+
+      - name: Check out Manvi at manvi_sha (source fallback mode)
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          MANVI_REPO: ${{ inputs.manvi_repo }}
+          MANVI_SHA: ${{ inputs.manvi_sha }}
+          MANVI_BINARY_URL: ${{ inputs.manvi_binary_url }}
+          MANVI_ARTIFACT_NAME: ${{ inputs.manvi_artifact_name }}
+          MANVI_LINUX_BINARY_URL: ${{ inputs.manvi_linux_binary_url }}
+          MANVI_LINUX_ARTIFACT_NAME: ${{ inputs.manvi_linux_artifact_name }}
+          MANVI_MACOS_BINARY_URL: ${{ inputs.manvi_macos_binary_url }}
+          MANVI_MACOS_ARTIFACT_NAME: ${{ inputs.manvi_macos_artifact_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_PLATFORM" == "linux" ]]; then
+            url="${MANVI_LINUX_BINARY_URL:-$MANVI_BINARY_URL}"
+            art="${MANVI_LINUX_ARTIFACT_NAME:-$MANVI_ARTIFACT_NAME}"
+          else
+            url="${MANVI_MACOS_BINARY_URL:-}"
+            art="${MANVI_MACOS_ARTIFACT_NAME:-}"
+          fi
+          if [[ -n "$url" || -n "$art" ]]; then
+            echo "CANDIDATE_SOURCE_MODE=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [[ ! "$MANVI_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
             echo "invalid manvi_repo: $MANVI_REPO" >&2
             exit 1
@@ -131,69 +215,127 @@ jobs:
           src="$RUNNER_TEMP/manvi-src/Manvi"
           git clone --quiet --filter=blob:none "https://github.com/${MANVI_REPO}.git" "$src"
           git -C "$src" checkout --quiet "$MANVI_SHA"
+          echo "CANDIDATE_SOURCE_MODE=1" >> "$GITHUB_ENV"
 
-      - name: Setup Go for Manvi (source fallback mode)
-        if: inputs.manvi_binary_url == '' && inputs.manvi_artifact_name == ''
+      - name: Setup Go for Manvi
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+          go-version-file: ${{ runner.temp }}/manvi-baseline-src/Manvi/manvi/go.mod
           cache: false
+
+      - name: Cache baseline Manvi binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi-baseline
+          key: manvi-baseline-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_PIN_REV }}
+
+      - name: Build or reuse pinned baseline Manvi binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/manvi-baseline"
+          mkdir -p "$root/bin"
+          bin="$root/bin/manvi"
+          if [[ ! -x "$bin" ]]; then
+            src="$RUNNER_TEMP/manvi-baseline-src/Manvi"
+            bash "$src/scripts/fetch-modules.sh"
+            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$bin" ./cmd/manvi
+          fi
+          chmod +x "$bin"
+          echo "WAYLODE_BASELINE_MANVI_BIN=$bin" >> "$GITHUB_ENV"
+          "$bin" --version
+
+      - name: Save baseline Manvi binary cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi-baseline
+          key: manvi-baseline-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_PIN_REV }}
 
       - name: Acquire and verify candidate manvi binary
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN || github.token }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
           MANVI_SHA: ${{ inputs.manvi_sha }}
           MANVI_BINARY_URL: ${{ inputs.manvi_binary_url }}
           MANVI_BINARY_SHA256: ${{ inputs.manvi_binary_sha256 }}
           MANVI_REPO: ${{ inputs.manvi_repo }}
           MANVI_RUN_ID: ${{ inputs.manvi_run_id }}
           MANVI_ARTIFACT_NAME: ${{ inputs.manvi_artifact_name }}
+          MANVI_LINUX_BINARY_URL: ${{ inputs.manvi_linux_binary_url }}
+          MANVI_LINUX_BINARY_SHA256: ${{ inputs.manvi_linux_binary_sha256 }}
+          MANVI_LINUX_ARTIFACT_NAME: ${{ inputs.manvi_linux_artifact_name }}
+          MANVI_MACOS_BINARY_URL: ${{ inputs.manvi_macos_binary_url }}
+          MANVI_MACOS_BINARY_SHA256: ${{ inputs.manvi_macos_binary_sha256 }}
+          MANVI_MACOS_ARTIFACT_NAME: ${{ inputs.manvi_macos_artifact_name }}
           CORRELATION_ID: ${{ inputs.correlation_id }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/manvi-candidate"
           mkdir -p "$root/bin"
           bin="$root/bin/manvi"
-          want_sha="$(printf '%s' "$MANVI_BINARY_SHA256" | tr '[:upper:]' '[:lower:]')"
 
-          if [[ -n "$MANVI_BINARY_URL" ]]; then
-            if [[ ! "$MANVI_BINARY_URL" =~ ^https:// ]]; then
-              echo "manvi_binary_url must start with https://" >&2
+          if [[ "$TARGET_PLATFORM" == "linux" ]]; then
+            binary_url="${MANVI_LINUX_BINARY_URL:-$MANVI_BINARY_URL}"
+            binary_sha="${MANVI_LINUX_BINARY_SHA256:-$MANVI_BINARY_SHA256}"
+            artifact_name="${MANVI_LINUX_ARTIFACT_NAME:-$MANVI_ARTIFACT_NAME}"
+          elif [[ "$TARGET_PLATFORM" == "macos" ]]; then
+            binary_url="${MANVI_MACOS_BINARY_URL:-}"
+            binary_sha="${MANVI_MACOS_BINARY_SHA256:-}"
+            artifact_name="${MANVI_MACOS_ARTIFACT_NAME:-}"
+          else
+            echo "unsupported platform: $TARGET_PLATFORM" >&2
+            exit 1
+          fi
+
+          verify_sha256() {
+            local expected="$1" file="$2"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
+            else
+              printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c -
+            fi
+          }
+
+          want_sha="$(printf '%s' "$binary_sha" | tr '[:upper:]' '[:lower:]')"
+
+          if [[ -n "$binary_url" ]]; then
+            if [[ ! "$binary_url" =~ ^https:// ]]; then
+              echo "candidate binary URL must start with https://" >&2
               exit 1
             fi
             if [[ ! "$want_sha" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "manvi_binary_sha256 must be a 64-char hex digest when manvi_binary_url is set" >&2
+              echo "candidate binary SHA-256 must be a 64-char hex digest when binary URL is set" >&2
               exit 1
             fi
-            curl -fsSL -o "$bin" "$MANVI_BINARY_URL"
-            printf '%s  %s\n' "$want_sha" "$bin" | sha256sum -c -
-          elif [[ -n "$MANVI_ARTIFACT_NAME" ]]; then
+            curl -fsSL -o "$bin" "$binary_url"
+            verify_sha256 "$want_sha" "$bin"
+          elif [[ -n "$artifact_name" ]]; then
             if [[ ! "$MANVI_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
               echo "invalid manvi_repo: $MANVI_REPO" >&2
               exit 1
             fi
             if [[ ! "$MANVI_RUN_ID" =~ ^[0-9]+$ ]]; then
-              echo "manvi_run_id must be numeric when manvi_artifact_name is set" >&2
+              echo "manvi_run_id must be numeric when artifact name is set" >&2
               exit 1
             fi
             if [[ ! "$want_sha" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "manvi_binary_sha256 must be a 64-char hex digest when manvi_artifact_name is set" >&2
+              echo "candidate binary SHA-256 must be a 64-char hex digest when artifact name is set" >&2
               exit 1
             fi
             stage="$RUNNER_TEMP/manvi-artifact"
             mkdir -p "$stage"
             gh run download "$MANVI_RUN_ID" \
               --repo "$MANVI_REPO" \
-              --name "$MANVI_ARTIFACT_NAME" \
+              --name "$artifact_name" \
               --dir "$stage"
-            found="$(find "$stage" -type f -name "$MANVI_ARTIFACT_NAME" | head -n 1)"
+            found="$(find "$stage" -type f -name "$artifact_name" | head -n 1)"
             if [[ -z "$found" || ! -s "$found" ]]; then
-              echo "candidate binary ${MANVI_ARTIFACT_NAME} not found in downloaded artifact" >&2
+              echo "candidate binary ${artifact_name} not found in downloaded artifact" >&2
               exit 1
             fi
             cp "$found" "$bin"
-            printf '%s  %s\n' "$want_sha" "$bin" | sha256sum -c -
+            verify_sha256 "$want_sha" "$bin"
           else
             src="$RUNNER_TEMP/manvi-src/Manvi"
             bash "$src/scripts/fetch-modules.sh"
@@ -203,28 +345,33 @@ jobs:
           chmod +x "$bin"
           echo "$root/bin" >> "$GITHUB_PATH"
           echo "GITPULSE_MANVI_BIN=$bin" >> "$GITHUB_ENV"
+          echo "WAYLODE_MANVI_BIN=$bin" >> "$GITHUB_ENV"
           "$bin" --version
 
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
       - name: Build the dependencies and the library first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
 
       # One compile job, which also limits rustc to one code generation thread:
       # this is the build with the highest peak.
       - name: Build the library's unit tests first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         env:
           CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run
 
-      - name: Run Manvi integration tests
+      - name: Run Manvi integration tests (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: |
           xvfb-run -a dbus-run-session -- cargo nextest run \
@@ -233,3 +380,53 @@ jobs:
             --profile ci \
             --no-fail-fast \
             -E 'test(manvi) | test(a_bound_session_is_denied_an_unplanned_write_into_an_unreadable_nested_checkout)'
+
+      - name: Run Manvi integration tests (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo nextest run \
+            --manifest-path src-tauri/Cargo.toml \
+            --locked \
+            --profile ci \
+            --no-fail-fast \
+            -E 'test(manvi) | test(a_bound_session_is_denied_an_unplanned_write_into_an_unreadable_nested_checkout)'
+
+      - name: Build headless wl and dcstore for host-plane fault suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --locked --bin wl
+          cargo build --manifest-path src-tauri/Cargo.toml --locked -p dc-store --bin dcstore
+
+      - name: Run Manvi host-plane fault and soak suite
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          MANVI_STORE_BINARY: ${{ github.workspace }}/src-tauri/target/debug/dcstore
+        run: |
+          set -euo pipefail
+          json_out="$RUNNER_TEMP/manvi-fault-report-${TARGET_PLATFORM}.json"
+          md_out="$RUNNER_TEMP/manvi-fault-summary-${TARGET_PLATFORM}.md"
+          rc=0
+          src-tauri/target/debug/wl manvi-fault-suite \
+            --candidate "$WAYLODE_MANVI_BIN" \
+            --baseline "$WAYLODE_BASELINE_MANVI_BIN" \
+            --soak-seconds 20 \
+            --json-out "$json_out" \
+            --markdown-out "$md_out" || rc=$?
+          if [[ -f "$md_out" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload host-plane fault suite report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: manvi-fault-report-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/manvi-fault-report-${{ matrix.platform }}.json
+            ${{ runner.temp }}/manvi-fault-summary-${{ matrix.platform }}.md
+          if-no-files-found: ignore
+          retention-days: 14
