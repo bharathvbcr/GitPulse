@@ -2052,7 +2052,9 @@ mod cross_platform_tests {
         let decoded: Envelope = proto::decode(&header).unwrap();
         assert_eq!(decoded, env);
         assert_eq!(got_payload, payload);
-        assert!(MAX_HEADER_BYTES > 0 && MAX_PAYLOAD_BYTES >= 64 * 1024);
+        const {
+            assert!(MAX_HEADER_BYTES > 0 && MAX_PAYLOAD_BYTES >= 64 * 1024);
+        }
     }
 
     #[test]
