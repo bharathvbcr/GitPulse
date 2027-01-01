@@ -2508,7 +2508,7 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "facets_ok": 11,
+            "facets_ok": 13,
             "git_processes": 0
           }
         },
