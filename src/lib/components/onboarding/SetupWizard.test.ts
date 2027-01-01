@@ -186,11 +186,11 @@ describe("SetupWizard three-rung ladder copy", () => {
 });
 
 describe("SetupWizard busy guards and error handling", () => {
-  it("guards Quick Install and single-tool install controls while a stack install is active", () => {
+  it("guards Quick Install and single-tool install controls while a stack install is active or status is not ready", () => {
     expect(source).toContain("{#if $stackInstall.active || $installing !== null}");
-    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !anyMissingInstallReady}");
-    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.devmap.install_ready : false)}");
-    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.manvi.install_ready : false)}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !anyMissingInstallReady}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.devmap.install_ready}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.manvi.install_ready}");
   });
 
   it("handles folder-picker errors and guards cloning in the Source step", () => {

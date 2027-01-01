@@ -75,9 +75,43 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
 describe("Setup wizard surfaces failures (SO-2)", () => {
   const wizard = read("onboarding/SetupWizard.svelte");
 
-  it("renders a failed read with Retry in both the Check and Install steps", () => {
+  it("renders a single top-level phase-gated read-error strip covering explain, source, preflight, install, and done", () => {
+    expect(wizard).toContain("const wizardLoadState = onboardingStore.wizardLoadState;");
     expect(wizard).toContain("retryWizardLoad($wizard.tool)");
-    expect(wizard.match(/@render readFailure\(\)/g)).toHaveLength(2);
+    expect(wizard).toContain("explain: [\"status\", \"suite\"]");
+    expect(wizard).toContain("source: [\"status\"]");
+    expect(wizard).toContain("preflight: [\"ladder\"]");
+    expect(wizard).toContain("install: [\"status\", \"suite\", \"ladder\"]");
+    expect(wizard).toContain("done: [\"status\", \"config\"]");
+    expect(wizard).toContain("{#if stepReadError}");
+    expect(wizard.match(/@render readFailure\(\)/g)).toHaveLength(1);
+  });
+
+  it("gates install buttons, source checkout view, and preflight spinner on explicit load phases instead of null fallbacks", () => {
+    expect(wizard).toContain('const statusReady = $derived($wizardLoadState.status.phase === "ready" && $status !== null);');
+    expect(wizard).toContain('const ladderLoading = $derived($wizardLoadState.ladder.phase === "loading");');
+    expect(wizard).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !anyMissingInstallReady}");
+    expect(wizard).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.devmap.install_ready}");
+    expect(wizard).toContain("disabled={$stackInstall.active || $installing !== null || !statusReady || !$status?.manvi.install_ready}");
+    expect(wizard).not.toContain("install_ready ?? true");
+    expect(wizard).not.toContain("($status ? !$status.devmap.install_ready : false)");
+    expect(wizard).not.toContain("($status ? !$status.manvi.install_ready : false)");
+
+    const sourceStep = wizard.slice(
+      wizard.indexOf('$wizard.step === "source"}'),
+      wizard.indexOf('$wizard.step === "preflight"}'),
+    );
+    expect(sourceStep).toContain("{#if !statusReady}");
+
+    const preflightStep = wizard.slice(
+      wizard.indexOf('$wizard.step === "preflight"}'),
+      wizard.indexOf('$wizard.step === "install"}'),
+    );
+    expect(preflightStep).toContain("{#if preflightReady && $preflight}");
+    expect(preflightStep).toContain("{:else if ladderLoading}");
+
+    const doneStep = wizard.slice(wizard.indexOf("{:else}\n          {#if outcome"));
+    expect(doneStep).toContain("{#if statusReady && $status}");
   });
 
   it("disables Install while any tool is installing, and Verify while it runs", () => {
