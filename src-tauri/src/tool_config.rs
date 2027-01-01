@@ -12922,6 +12922,47 @@ mod model_setting_tests {
             assert!(live.speculative_lookahead);
         });
     }
+
+    #[test]
+    fn mcp_import_binary_validation_and_unknown_round_trip() {
+        for bad in [
+            "",
+            "-rf",
+            "npx; rm -rf /",
+            "node | sh",
+            "../../bin/sh",
+            "node\n--eval",
+        ] {
+            assert!(
+                validate_custom_launcher_binary(bad).is_err(),
+                "expected binary {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_custom_launcher_binary("  waylode-mcp  ").unwrap(),
+            "waylode-mcp"
+        );
+
+        with_temp_config(|_| {
+            let payload = serde_json::json!([
+                {
+                    "name": "waylode",
+                    "command": "waylode-mcp",
+                    "args": ["--stdio"],
+                    "source": "cursor"
+                }
+            ]);
+            update(|cfg| {
+                cfg.unknown
+                    .insert("imported_mcp_servers".to_string(), payload.clone());
+                Ok(())
+            })
+            .expect("atomic update");
+            invalidate_cache();
+            let loaded = load().expect("reload tools.json");
+            assert_eq!(loaded.unknown.get("imported_mcp_servers"), Some(&payload));
+        });
+    }
 }
 
 #[cfg(test)]

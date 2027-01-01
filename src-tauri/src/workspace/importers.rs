@@ -29,7 +29,6 @@ const MAX_IMPORT_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_DB_ROWS: usize = 512;
 const MAX_IMPORTED_MCP_SERVERS: usize = 128;
 const MAX_MCP_NAME_BYTES: usize = 128;
-const MAX_MCP_COMMAND_BYTES: usize = 2048;
 const MAX_MCP_ARGS: usize = 64;
 const MAX_MCP_ARG_BYTES: usize = 2048;
 
@@ -243,7 +242,8 @@ pub async fn cmd_workspace_import_preview(
 }
 
 /// Validates a batch of selected repositories and persists user-approved,
-/// redacted MCP server definitions into Waylode's own `tools.json`.
+/// redacted MCP server definitions into Waylode's own `tools.json` after
+/// explicit native OS confirmation.
 ///
 /// Never modifies any external client file and never executes imported MCP commands.
 #[cfg_attr(feature = "gui", tauri::command(async))]
@@ -252,7 +252,11 @@ pub async fn cmd_workspace_import_apply(
 ) -> Result<WorkspaceImportApplyReceipt, IpcError> {
     tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply"), move || {
-            apply_workspace_import(request)
+            #[cfg(feature = "gui")]
+            let confirm = &crate::desktop::confirm::native;
+            #[cfg(not(feature = "gui"))]
+            let confirm = &|_: &str, _: &str| false;
+            apply_workspace_import_confirmed(request, confirm)
         })
     })
     .await
@@ -348,6 +352,87 @@ fn add_existing_mcp_names(
         Ok(saved) => preview.existing_mcp_names = saved.into_iter().map(|s| s.name).collect(),
         Err(e) => preview.warnings.push(e),
     }
+}
+
+fn format_mcp_entry_for_prompt(entry: &SavedMcpServerEntry) -> String {
+    let mut line = format!("{} ({}): {}", entry.name, entry.source, entry.command);
+    if !entry.args.is_empty() {
+        let escaped_args: Vec<String> = entry
+            .args
+            .iter()
+            .map(|arg| crate::tool_config::format_launcher_arg_for_prompt(arg))
+            .collect();
+        line.push_str(&format!(" [{}]", escaped_args.join(", ")));
+    }
+    line
+}
+
+/// Validates selected repositories and persists selected MCP servers into
+/// Waylode's own `tools.json` after explicit native OS confirmation via
+/// `confirm` (matching `set_custom_launchers_confirmed`).
+///
+/// Fails closed if `tools.json` is unreadable or if `confirm` returns `false`,
+/// writing nothing to disk.
+pub fn apply_workspace_import_confirmed(
+    request: WorkspaceImportApplyRequest,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<WorkspaceImportApplyReceipt, CommandError> {
+    let (validated_repositories, missing_repositories) =
+        validate_batch_repositories(&request.repositories);
+    let mut receipt = WorkspaceImportApplyReceipt {
+        validated_repositories,
+        missing_repositories,
+        ..Default::default()
+    };
+    if request.mcp_servers.is_empty() {
+        return Ok(receipt);
+    }
+
+    // Fail closed if tools.json or its existing imported_mcp_servers block is unreadable.
+    let current = crate::tool_config::load().map_err(CommandError::plain)?;
+    let mut preview_existing =
+        saved_mcp_servers_from_config(&current).map_err(CommandError::plain)?;
+    let preview_outcome = apply_mcp_imports_in_memory(&mut preview_existing, &request.mcp_servers);
+
+    if preview_outcome.0.is_empty() {
+        receipt.skipped_mcp_servers = preview_outcome.1;
+        receipt.failed_mcp_servers = preview_outcome.2;
+        return Ok(receipt);
+    }
+
+    let approved = preview_outcome.0;
+    let lines: Vec<String> = approved.iter().map(format_mcp_entry_for_prompt).collect();
+    let message = format!(
+        "Waylode will save these imported MCP server definitions to tools.json:\n\n{}\n\nOnly continue if you trust these commands.",
+        lines.join("\n")
+    );
+    if !confirm("Import MCP server definitions?", &message) {
+        return Err(CommandError::plain(
+            "MCP server import was cancelled: the change was not confirmed.",
+        ));
+    }
+
+    let mcp_outcome = crate::tool_config::update(|cfg| {
+        let mut existing = saved_mcp_servers_from_config(cfg)?;
+        let outcome = apply_mcp_imports_in_memory(&mut existing, &request.mcp_servers);
+        if outcome.0.iter().any(|entry| !approved.contains(entry)) {
+            return Err(
+                "MCP server import was not saved: tools.json changed concurrently; please retry."
+                    .to_owned(),
+            );
+        }
+        if !outcome.0.is_empty() {
+            let val = serde_json::to_value(&existing)
+                .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
+            cfg.unknown.insert(IMPORTED_MCP_SERVERS_KEY.to_owned(), val);
+        }
+        Ok(outcome)
+    })
+    .map_err(CommandError::plain)?;
+    receipt.imported_mcp_servers = mcp_outcome.0;
+    receipt.skipped_mcp_servers = mcp_outcome.1;
+    receipt.failed_mcp_servers = mcp_outcome.2;
+    Ok(receipt)
 }
 
 /// Validates selected repositories and persists selected MCP servers into
@@ -493,19 +578,17 @@ fn apply_mcp_imports_in_memory(
                 continue;
             }
         };
-        let command = item.command.trim();
-        if command.is_empty()
-            || command.len() > MAX_MCP_COMMAND_BYTES
-            || command.chars().any(|c| c.is_control())
-        {
-            failed.push(FailedMcpImport {
-                name: base_name,
-                source,
-                error: "MCP server command is empty, too long, or contains control characters."
-                    .to_owned(),
-            });
-            continue;
-        }
+        let command = match crate::tool_config::validate_custom_launcher_binary(&item.command) {
+            Ok(valid) => valid,
+            Err(err) => {
+                failed.push(FailedMcpImport {
+                    name: base_name,
+                    source,
+                    error: err.replace("Custom launcher binary", "MCP server command"),
+                });
+                continue;
+            }
+        };
         if item.args.len() > MAX_MCP_ARGS
             || item
                 .args
@@ -521,7 +604,7 @@ fn apply_mcp_imports_in_memory(
             continue;
         }
         // Requirement 4: refuse to import unreviewed raw credential strings.
-        if contains_unredacted_secret(command)
+        if contains_unredacted_secret(&command)
             || item.args.iter().any(|arg| contains_unredacted_secret(arg))
             || redact_mcp_args(&item.args) != item.args
         {
@@ -591,7 +674,7 @@ fn apply_mcp_imports_in_memory(
 
         let saved = SavedMcpServerEntry {
             name: desired_name,
-            command: command.to_owned(),
+            command,
             args: item.args.clone(),
             source,
         };
@@ -3968,5 +4051,121 @@ mod tests {
             assert_eq!(store.len(), 1, "{args:?}");
             assert_eq!(store[0].args, args);
         }
+    }
+
+    #[test]
+    fn mcp_import_rejects_unsafe_commands_with_metachars_leading_dash_control_or_traversal() {
+        let bad_commands = [
+            "npx; rm -rf /",
+            "node | cat /etc/passwd",
+            "$(whoami)",
+            "-rf",
+            "--eval",
+            "../../bin/sh",
+            "/usr/local/../../bin/sh",
+            "node\n--eval",
+            "node\0evil",
+            "   ",
+        ];
+        for bad in bad_commands {
+            let mut store = Vec::new();
+            let (imported, skipped, failed) = apply_mcp_imports_in_memory(
+                &mut store,
+                &[McpImportItem {
+                    name: "unsafe".to_owned(),
+                    target_name: None,
+                    command: bad.to_owned(),
+                    args: vec![],
+                    source: "cursor".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                }],
+            );
+            assert!(imported.is_empty(), "command {bad:?} should be rejected");
+            assert!(skipped.is_empty(), "command {bad:?} should fail, not skip");
+            assert_eq!(
+                failed.len(),
+                1,
+                "command {bad:?} should produce one failure"
+            );
+            assert!(store.is_empty(), "store must remain empty for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn apply_workspace_import_confirmed_enforces_confirmation_skips_duplicates_and_fails_closed() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("tools.json");
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("WAYLODE_TOOL_CONFIG", &cfg_path);
+        crate::tool_config::invalidate_cache();
+
+        let req = WorkspaceImportApplyRequest {
+            repositories: vec![],
+            mcp_servers: vec![McpImportItem {
+                name: "waylode".to_owned(),
+                target_name: None,
+                command: "waylode-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                source: "cursor".to_owned(),
+                on_conflict: McpConflictPolicy::Skip,
+            }],
+        };
+
+        // 1. Declining confirmation refuses and writes nothing to disk.
+        let mut saw_prompt = String::new();
+        let declined = apply_workspace_import_confirmed(req.clone(), &|title, body| {
+            assert!(title.contains("Import MCP"));
+            saw_prompt = body.to_owned();
+            false
+        });
+        assert!(declined.is_err());
+        assert!(saw_prompt.contains("waylode-mcp"));
+        assert!(saw_prompt.contains("--stdio"));
+        assert!(
+            !cfg_path.exists(),
+            "declined import must not create tools.json"
+        );
+
+        // 2. Approving confirmation persists atomically and round-trips cleanly.
+        let approved = apply_workspace_import_confirmed(req.clone(), &|_, _| true).unwrap();
+        assert_eq!(approved.imported_mcp_servers.len(), 1);
+        assert_eq!(approved.imported_mcp_servers[0].name, "waylode");
+        assert!(cfg_path.exists());
+        let saved = saved_mcp_servers().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].command, "waylode-mcp");
+        assert_eq!(saved[0].args, vec!["--stdio"]);
+
+        // 3. Re-importing a duplicate skips without prompting again.
+        let duplicate = apply_workspace_import_confirmed(req.clone(), &|_, _| {
+            panic!("confirm must not be called when all MCP entries are skipped");
+        })
+        .unwrap();
+        assert!(duplicate.imported_mcp_servers.is_empty());
+        assert_eq!(duplicate.skipped_mcp_servers.len(), 1);
+
+        // 4. Unreadable tools.json fails closed before prompting and leaves file untouched.
+        std::fs::write(&cfg_path, "{ not valid json").unwrap();
+        crate::tool_config::invalidate_cache();
+        let unreadable = apply_workspace_import_confirmed(
+            WorkspaceImportApplyRequest {
+                repositories: vec![],
+                mcp_servers: vec![McpImportItem {
+                    name: "second".to_owned(),
+                    target_name: None,
+                    command: "npx".to_owned(),
+                    args: vec!["@modelcontextprotocol/server-filesystem".to_owned()],
+                    source: "claude_code".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                }],
+            },
+            &|_, _| panic!("confirm must not be called when tools.json is unreadable"),
+        );
+        assert!(unreadable.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "{ not valid json"
+        );
     }
 }
