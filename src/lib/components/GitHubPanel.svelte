@@ -186,11 +186,16 @@
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let prevForgeRepoPath: string | null | undefined = undefined;
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
   $effect(() => {
     const repo = $currentRepoPath;
+    if (prevForgeRepoPath !== undefined && prevForgeRepoPath !== repo) {
+      forgeModalOpen = false;
+    }
+    prevForgeRepoPath = repo;
     if (!repo) {
       discoveredForge = null;
       return;
@@ -3137,14 +3142,16 @@
   {/if}
   </PageBody>
   {#if forgeModalMounted}
-    <LazyMount
-      load={loadForgeImportModal}
-      name="Forge & Trackers"
-      props={{
-        isOpen: forgeModalOpen,
-        initialTab: "forge",
-        onClose: () => (forgeModalOpen = false),
-      }}
-    />
+    {#key $currentRepoPath ?? ""}
+      <LazyMount
+        load={loadForgeImportModal}
+        name="Forge & Trackers"
+        props={{
+          isOpen: forgeModalOpen,
+          initialTab: "forge",
+          onClose: () => (forgeModalOpen = false),
+        }}
+      />
+    {/key}
   {/if}
 </div>

@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import Check from "@lucide/svelte/icons/check";
   import ExternalLink from "@lucide/svelte/icons/external-link";
@@ -28,7 +29,15 @@
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
-  import { getTask, newID, putTask, type Task } from "../../workbench/client";
+  import {
+    getTask,
+    listRepositories,
+    newID,
+    putTask,
+    type Repository,
+    type Task,
+  } from "../../workbench/client";
+  import { isCaseInsensitiveFs } from "../../repos/paths";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -37,6 +46,11 @@
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import {
+    createRequestGuard,
+    importDisabledHint,
+    resolveEffectiveBoardId,
+  } from "./forgeImportHelpers";
 
   let {
     isOpen = false,
@@ -78,13 +92,71 @@
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
 
+  // Target Task Board picker state
+  let boards = $state<Repository[]>([]);
+  let boardsLoading = $state(false);
+  let boardsLoaded = $state(false);
+  let boardsError = $state<string | null>(null);
+  let selectedBoardId = $state<string | null>(null);
+
+  const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
+  const effectiveRepositoryId = $derived(
+    resolveEffectiveBoardId(
+      selectedBoardId,
+      boards,
+      boardsLoaded,
+      repositoryId,
+      $currentRepoPath,
+      pathOptions,
+    ),
+  );
+  const disabledImportHint = $derived(
+    importDisabledHint(effectiveRepositoryId, boards.length, boardsLoading, boardsError),
+  );
+
+  // Monotonic request guards: cleaned up on unmount so late settlements never mutate state.
+  const requestGuard = createRequestGuard();
+  const boardsGuard = createRequestGuard();
+
   $effect(() => {
-    if (isOpen) {
-      tabOverride = null;
-      if ($currentRepoPath && !discovered) {
-        void handleDiscover();
+    return () => {
+      requestGuard.dispose();
+      boardsGuard.dispose();
+    };
+  });
+
+  async function loadBoards() {
+    if (boardsLoading || boardsGuard.disposed) return;
+    const token = boardsGuard.nextToken();
+    if (token === null) return;
+    boardsLoading = true;
+    boardsError = null;
+    try {
+      const page = await listRepositories();
+      if (!boardsGuard.isCurrent(token)) return;
+      boards = page.items;
+      boardsLoaded = true;
+    } catch (err) {
+      if (!boardsGuard.isCurrent(token)) return;
+      boardsError = formatError(err);
+      boardsLoaded = true;
+    } finally {
+      if (boardsGuard.isCurrent(token)) {
+        boardsLoading = false;
       }
     }
+  }
+
+  $effect(() => {
+    if (!isOpen) return;
+    const repoPath = $currentRepoPath;
+    untrack(() => {
+      tabOverride = null;
+      void loadBoards();
+      if (repoPath && !discovered) {
+        void handleDiscover();
+      }
+    });
   });
 
   function currentForgeRef(): ForgeRepoRef | null {
@@ -104,74 +176,102 @@
   }
 
   async function handleDiscover() {
+    if (busy) return;
     const repo = $currentRepoPath;
     if (!repo) return;
+    const token = requestGuard.nextToken();
+    if (token === null) return;
     busy = true;
     error = null;
     try {
       const found = await discoverForgeRemote(repo);
+      if (!requestGuard.isCurrent(token)) return;
       discovered = found;
       if (found) {
         manualKind = found.kind;
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          const context = await loadForgeContext(found);
+          if (!requestGuard.isCurrent(token)) return;
+          forgeContext = context;
+          selectedPrNumber = context.pull_requests[0]?.number ?? null;
         }
       }
     } catch (err) {
+      if (!requestGuard.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (requestGuard.isCurrent(token)) {
+        busy = false;
+      }
     }
   }
 
   async function handleLoadForge() {
+    if (busy) return;
     const ref = currentForgeRef();
     if (!ref) {
       error = "Enter a GitLab or Bitbucket repository path (e.g. group/repo).";
       return;
     }
+    const token = requestGuard.nextToken();
+    if (token === null) return;
     busy = true;
     error = null;
     notice = null;
     try {
-      forgeContext = await loadForgeContext(ref);
-      selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)} ${forgePrNoun(ref.kind)}(s) and ${forgeCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const context = await loadForgeContext(ref);
+      if (!requestGuard.isCurrent(token)) return;
+      forgeContext = context;
+      selectedPrNumber = context.pull_requests[0]?.number ?? null;
+      notice = `Loaded ${forgeCount(context.pull_requests.length, context.prs_truncated)} ${forgePrNoun(ref.kind)}(s) and ${forgeCount(context.workflow_runs.length, context.runs_truncated)} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
+      if (!requestGuard.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (requestGuard.isCurrent(token)) {
+        busy = false;
+      }
     }
   }
 
   async function handlePostNote(event: SubmitEvent) {
     event.preventDefault();
+    if (busy) return;
     const ref = currentForgeRef();
-    if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
+    const targetPr = selectedPrNumber;
+    if (!ref || targetPr === null || !noteBody.trim()) return;
     const repoPath = $currentRepoPath;
     if (!repoPath) {
       error = "Open a repository before posting a note. Its policy decides whether the note may be sent.";
       return;
     }
+    const token = requestGuard.nextToken();
+    if (token === null) return;
     busy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(repoPath, ref, selectedPrNumber, noteBody.trim());
+      const receipt = await postForgeNote(repoPath, ref, targetPr, noteBody.trim());
+      if (!requestGuard.isCurrent(token)) return;
       lastReceipt = receipt;
       noteBody = "";
-      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
+      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${targetPr}.`;
     } catch (err) {
+      if (!requestGuard.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (requestGuard.isCurrent(token)) {
+        busy = false;
+      }
     }
   }
 
   async function handleFetchTrackerIssues() {
+    if (busy) return;
+    const token = requestGuard.nextToken();
+    if (token === null) return;
     busy = true;
     error = null;
     notice = null;
@@ -185,13 +285,17 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
+      if (!requestGuard.isCurrent(token)) return;
       fetchedTasks = items;
       selectedIds = new Set(items.map((item) => item.id));
       notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
+      if (!requestGuard.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (requestGuard.isCurrent(token)) {
+        busy = false;
+      }
     }
   }
 
@@ -203,26 +307,34 @@
   }
 
   async function handleImportSelected() {
-    if (!repositoryId) {
+    if (busy) return;
+    const targetRepositoryId = effectiveRepositoryId;
+    if (!targetRepositoryId) {
       error = "Choose a repository board before importing tracker issues.";
       return;
     }
     const chosen = fetchedTasks.filter((t) => selectedIds.has(t.id));
     if (chosen.length === 0) return;
+    const token = requestGuard.nextToken();
+    if (token === null) return;
     busy = true;
     error = null;
     notice = null;
     try {
-      const result = await importTasksToWorkbench(chosen, repositoryId, putTask, newID, getTask);
+      const result = await importTasksToWorkbench(chosen, targetRepositoryId, putTask, newID, getTask);
+      if (!requestGuard.isCurrent(token)) return;
       if (result.imported.length > 0) {
         onImported?.(result.imported);
       }
       if (result.failed.length > 0) error = trackerImportSummary(result);
       else notice = trackerImportSummary(result);
     } catch (err) {
+      if (!requestGuard.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (requestGuard.isCurrent(token)) {
+        busy = false;
+      }
     }
   }
 
@@ -440,7 +552,33 @@
               </div>
             {/if}
 
-            <div class="flex justify-end">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <label class="text-micro text-textMuted flex items-center gap-1.5 min-w-0 flex-1">
+                <span class="shrink-0">Target Task Board</span>
+                <select
+                  class="gp-select min-w-0 flex-1 max-w-xs"
+                  aria-label="Target Task Board"
+                  data-testid="tracker-board-select"
+                  value={effectiveRepositoryId ?? ""}
+                  disabled={boardsLoading || (boardsLoaded && boards.length === 0 && !effectiveRepositoryId)}
+                  onchange={(e) => {
+                    const val = (e.currentTarget as HTMLSelectElement).value;
+                    selectedBoardId = val || null;
+                  }}
+                >
+                  {#if boards.length === 0}
+                    {#if effectiveRepositoryId}
+                      <option value={effectiveRepositoryId}>{effectiveRepositoryId}</option>
+                    {:else}
+                      <option value="">{boardsLoading ? "Loading Task Boards…" : "No registered Task Boards"}</option>
+                    {/if}
+                  {:else}
+                    {#each boards as board (board.id)}
+                      <option value={board.id}>{board.name}</option>
+                    {/each}
+                  {/if}
+                </select>
+              </label>
               <button
                 type="button"
                 class="gp-btn"
@@ -458,20 +596,27 @@
 
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
                 <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-variant="primary"
-                  data-size="sm"
-                  disabled={busy || selectedIds.size === 0 || !repositoryId}
-                  onclick={() => void handleImportSelected()}
-                  data-testid="tracker-import-selected-btn"
-                >
-                  <Check size={11} />
-                  <span>Import selected onto Task Board</span>
-                </button>
+                <div class="flex items-center gap-2 flex-wrap justify-end">
+                  {#if disabledImportHint}
+                    <span class="text-micro text-textMuted" data-testid="tracker-import-disabled-hint">
+                      {disabledImportHint}
+                    </span>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || selectedIds.size === 0 || !effectiveRepositoryId}
+                    onclick={() => void handleImportSelected()}
+                    data-testid="tracker-import-selected-btn"
+                  >
+                    <Check size={11} />
+                    <span>Import selected onto Task Board</span>
+                  </button>
+                </div>
               </div>
               <ul class="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
                 {#each fetchedTasks as item (item.id)}
