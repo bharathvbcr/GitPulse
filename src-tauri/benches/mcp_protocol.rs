@@ -112,7 +112,11 @@ impl waylode_lib::alerts::Host for BenchSnapshotHost {
 }
 
 fn checked_tool_call(tool: &str, repo: &str) -> Sample {
-    let params = json!({ "name": tool, "arguments": { "repo_path": repo } });
+    checked_tool_call_with_args(tool, json!({ "repo_path": repo }))
+}
+
+fn checked_tool_call_with_args(tool: &str, arguments: Value) -> Sample {
+    let params = json!({ "name": tool, "arguments": arguments });
     let (response, bytes) = call("tools/call", &params);
     let result = &response["result"];
     if !response["error"].is_null() || result.is_null() {
@@ -132,6 +136,257 @@ fn checked_tool_call(tool: &str, repo: &str) -> Sample {
     Sample::default()
         .counter("facets_ok", passed)
         .metric("bytes", bytes as f64)
+}
+
+/// Calls a populated DevMap MCP tool and asserts it answered from a real,
+/// non-empty code map (never an unavailable or empty fallback).
+fn checked_devmap_call(tool: &str, arguments: Value) -> Sample {
+    let params = json!({ "name": tool, "arguments": arguments });
+    let (response, bytes) = call("tools/call", &params);
+    let result = &response["result"];
+    if !response["error"].is_null() || result.is_null() {
+        panic!(
+            "{tool}: JSON-RPC error instead of a result: {}",
+            response["error"]
+        );
+    }
+    if result["isError"] == true {
+        panic!(
+            "{tool}: the response is isError, so this run would time a refusal, not the work: {}",
+            result["content"][0]["text"]
+        );
+    }
+    let payload = &result["structuredContent"];
+    let passed = common::require_no_failed_facets(tool, payload);
+    assert_eq!(
+        payload["available"],
+        Value::Bool(true),
+        "{tool}: expected populated DevMap store (available=true), got: {payload}"
+    );
+    let items_count: u64 = match tool {
+        "devmap_status" => {
+            let files = payload["total_files"]
+                .as_u64()
+                .or_else(|| payload["files"].as_u64())
+                .unwrap_or(0);
+            assert!(
+                files > 0,
+                "devmap_status: expected populated total_files > 0, got: {payload}"
+            );
+            files
+        }
+        "devmap_search" => {
+            let hits = payload["items"]
+                .as_array()
+                .or_else(|| payload["results"].as_array())
+                .map(|a| a.len() as u64)
+                .unwrap_or(0);
+            assert!(
+                hits > 0,
+                "devmap_search: expected non-empty items, got: {payload}"
+            );
+            hits
+        }
+        "devmap_neighbors" => {
+            let entries = payload["targets"]
+                .as_array()
+                .or_else(|| payload["neighbors"].as_array())
+                .or_else(|| payload["items"].as_array())
+                .map(|a| a.len() as u64)
+                .unwrap_or(0);
+            assert!(
+                entries > 0,
+                "devmap_neighbors: expected non-empty neighbor entries, got: {payload}"
+            );
+            entries
+        }
+        _ => 1,
+    };
+    Sample::default()
+        .counter("facets_ok", passed)
+        .counter("items", items_count)
+        .metric("bytes", bytes as f64)
+}
+
+/// Seeds a populated DevMap SQLite store for the 400-file generated fixture so
+/// `devmap_status`, `devmap_search`, and `devmap_neighbors` measure realistic
+/// indexed-repository query latency rather than an empty map.
+fn seed_devmap_store(repo: &std::path::Path, spec: &Spec) {
+    let repo_str = repo.to_str().expect("fixture path is UTF-8");
+    let db_path = waylode_lib::codeintel::devmap_db_path(repo_str);
+    std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("mkdir devmap dir");
+    let store = devmap_store::Store::open(&db_path).expect("open devmap store");
+    drop(store);
+
+    let head = common::fixture::git(repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    let mut conn = rusqlite::Connection::open(&db_path).expect("open devmap sqlite");
+    let tx = conn.transaction().expect("begin devmap seed tx");
+
+    let total_files = spec.files;
+    let total_symbols = total_files * 2;
+    let total_edges = total_files * 2;
+
+    let analysis_json = json!({
+        "total_files": total_files,
+        "total_symbols": total_symbols,
+        "total_edges": total_edges,
+        "dead_symbols": [],
+        "communities": [],
+        "status": "Ok",
+        "unresolved_calls": 0
+    })
+    .to_string();
+
+    tx.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+         VALUES (1, 0.0, ?1, ?2, ?3)",
+        (&head, &analysis_json, repo_str),
+    )
+    .expect("insert generation");
+
+    let dirs = spec.dirs.max(1);
+    let exts = ["rs", "ts", "go", "md", "json", "py", "css", "html"];
+    let langs = [
+        "rust",
+        "typescript",
+        "go",
+        "markdown",
+        "json",
+        "python",
+        "css",
+        "html",
+    ];
+
+    {
+        let mut ins_path = tx
+            .prepare("INSERT INTO paths (id, path) VALUES (?1, ?2)")
+            .expect("prepare paths");
+        let mut ins_payload = tx
+            .prepare(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, ?3, '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', 'v1', 'v1')",
+            )
+            .expect("prepare file_payloads");
+        let mut ins_file_row = tx
+            .prepare(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+            )
+            .expect("prepare file_rows");
+        let mut ins_node = tx
+            .prepare(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+            )
+            .expect("prepare payload_nodes");
+        let mut ins_fts = tx
+            .prepare(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .expect("prepare nodes_fts");
+
+        for index in 0..total_files {
+            let file_id = (index + 1) as i64;
+            let ext = exts[index % 8];
+            let lang = langs[index % 8];
+            let rel = format!("d{:03}/f{index:06}.{ext}", index % dirs);
+            let content = std::fs::read_to_string(repo.join(&rel)).unwrap_or_default();
+            let hash = devmap_extract::source_identity(&content) as i64;
+            let span_end = (content.len().min(120)).max(20) as i64;
+
+            ins_path.execute((file_id, &rel)).expect("insert path");
+            ins_payload
+                .execute((file_id, hash, lang))
+                .expect("insert file_payload");
+            ins_file_row.execute([file_id]).expect("insert file_row");
+
+            let primary = format!("bench_sym_{index:06}");
+            let helper = format!("bench_helper_{index:06}");
+            for (ord, name) in [(0i64, &primary), (1i64, &helper)] {
+                let qname = format!("d{:03}::{name}", index % dirs);
+                ins_node
+                    .execute((file_id, ord, name, &qname, ord * 20, span_end))
+                    .expect("insert payload_node");
+                let fts_rowid = (file_id << 24) | ord;
+                ins_fts
+                    .execute((fts_rowid, name, &qname, &rel))
+                    .expect("insert fts");
+            }
+        }
+    }
+
+    // Create deterministic call edges across the 400 files (chain + cross-directory fan-out).
+    tx.execute_batch(include_str!("../tests/fixtures/devmap_edge_rows.sql"))
+        .expect("ensure edge_rows table");
+    {
+        let mut ins_edge = tx
+            .prepare(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.9, 1, NULL)",
+            )
+            .expect("prepare edge_rows");
+
+        let mut edge_id = 0i64;
+        for index in 0..total_files {
+            let src_file = (index + 1) as i64;
+            let next_idx = (index + 1) % total_files;
+            let fan_idx = (index + 17) % total_files;
+            let src_sym = format!("bench_sym_{index:06}");
+            let next_sym = format!("bench_sym_{next_idx:06}");
+            let fan_helper = format!("bench_helper_{fan_idx:06}");
+
+            ins_edge
+                .execute((
+                    edge_id,
+                    src_file,
+                    (next_idx + 1) as i64,
+                    &src_sym,
+                    &next_sym,
+                ))
+                .expect("insert chain edge");
+            edge_id += 1;
+
+            ins_edge
+                .execute((
+                    edge_id,
+                    src_file,
+                    (fan_idx + 1) as i64,
+                    &src_sym,
+                    &fan_helper,
+                ))
+                .expect("insert fan edge");
+            edge_id += 1;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO build_history
+           (generation_id, built_at, head_sha, files, symbols, edges,
+            dead_confident, dead_ambiguous, parse_failed, languages_covered,
+            build_ms, db_bytes)
+         VALUES (1, 0.0, ?1, ?2, ?3, ?4, 0, 0, 0, 8, 100, 0)",
+        (
+            &head,
+            total_files as i64,
+            total_symbols as i64,
+            total_edges as i64,
+        ),
+    )
+    .expect("insert build_history");
+
+    tx.commit().expect("commit devmap seed tx");
 }
 
 fn protocol_case(name: &'static str, method: &'static str, params: Value) -> Case<'static> {
@@ -171,8 +426,9 @@ fn main() {
         }
         None => {
             let built = build_repo(temp.path(), &spec);
+            seed_devmap_store(&built.main, &spec);
             report.note(format!(
-                "repository rows run on a generated fixture: {} files in {} dirs, {} commits, {} linked worktrees, hermetic HOME",
+                "repository rows run on a generated fixture: {} files in {} dirs, {} commits, {} linked worktrees, populated DevMap store, hermetic HOME",
                 spec.files,
                 spec.dirs,
                 spec.extra_commits + 1,
@@ -255,7 +511,7 @@ fn main() {
     );
 
     // ---- Real work. These dominate; the rows above exist to show by how much.
-    let work = vec![
+    let mut work = vec![
         Case::new("codeintel status", || {
             checked_tool_call("waylode_status", &repo)
         }),
@@ -269,6 +525,25 @@ fn main() {
             checked_tool_call("waylode_insights", &repo)
         }),
     ];
+    if explicit.is_none() {
+        work.extend([
+            Case::new("devmap_status", || {
+                checked_devmap_call("devmap_status", json!({ "repo_path": repo }))
+            }),
+            Case::new("devmap_search", || {
+                checked_devmap_call(
+                    "devmap_search",
+                    json!({ "repo_path": repo, "query": "bench_sym_0000" }),
+                )
+            }),
+            Case::new("devmap_neighbors", || {
+                checked_devmap_call(
+                    "devmap_neighbors",
+                    json!({ "repo_path": repo, "targets": ["bench_sym_000010"] }),
+                )
+            }),
+        ]);
+    }
     rows.extend(interleave(work, work_rounds, report.opts.warmup(3)));
 
     // The spawn gate is lifted, so its report is not the evidence; git's own
