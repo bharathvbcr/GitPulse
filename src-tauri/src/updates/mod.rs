@@ -31,15 +31,16 @@ pub use crate::desktop::updater::{
     load_channel, load_channel_from, load_channel_with_policy, load_staged_update,
     load_swap_journal, local_install_id, map_manifest_http_404, parse_and_validate_suite_lockfile,
     parse_broker_entitlement_response, parse_minisign_pubkey, preflight_verify_channel_manifest,
-    preflight_verify_channel_manifest_with_options, query_broker_entitlement,
-    release_tag_for_version, resolve_headless_suite_target_key,
+    preflight_verify_channel_manifest_with_keyring, preflight_verify_channel_manifest_with_options,
+    query_broker_entitlement, release_tag_for_version, resolve_headless_suite_target_key,
     resolve_verified_suite_lockfile_asset, rollback_last_swap, rollout_bucket, save_channel,
     save_channel_to, save_channel_with_policy, stage_and_extract_verified_suite_archive,
     stage_verified_payload, stage_verified_payload_with_keyring_and_space_check,
     suite_lockfile_urls, suite_lockfile_workflow_identity, updater_target_for,
     updates_disabled_by_policy, validate_https_url, validate_manifest, validate_manifest_json,
-    validate_manifest_with_policy, validate_sigstore_bundle_structure, validate_updater_url,
-    verify_dual_layer_update, verify_minisign_signature, verify_minisign_signature_box,
+    validate_manifest_with_policy, validate_release_notes_url, validate_sigstore_bundle_structure,
+    validate_updater_url, verify_dual_layer_update, verify_dual_layer_update_with_keyring,
+    verify_minisign_signature, verify_minisign_signature_box,
     verify_minisign_signature_box_with_keyring, verify_minisign_signature_with_keyring,
     verify_suite_lockfile_sigstore_bundle, verify_suite_lockfile_sigstore_bundle_with_verifier,
     verify_suite_lockfile_with_cosign_binary, ApplySwapOutcome, BusyWorkloadSnapshot,
@@ -108,6 +109,35 @@ pub fn check_readonly_fallback_from_manifest(
     encoded_pubkey: &str,
     policy: &crate::enterprise_policy::PolicyLoadOutcome,
 ) -> UpdateCheck {
+    let keyring = crate::desktop::updater::UpdaterKeyring::from_verification_key(encoded_pubkey);
+    check_readonly_fallback_from_manifest_with_keyring(
+        manifest,
+        current_version,
+        subscribed_channel,
+        os,
+        arch,
+        install_method,
+        install_id,
+        manual,
+        &keyring,
+        policy,
+    )
+}
+
+/// Keyring-aware read-only fallback manifest check (`active` + `next` rotation keys).
+#[allow(clippy::too_many_arguments)]
+pub fn check_readonly_fallback_from_manifest_with_keyring(
+    manifest: &crate::desktop::updater::ChannelManifest,
+    current_version: &str,
+    subscribed_channel: crate::desktop::updater::ReleaseChannel,
+    os: &str,
+    arch: &str,
+    install_method: &str,
+    install_id: &str,
+    manual: bool,
+    keyring: &crate::desktop::updater::UpdaterKeyring,
+    policy: &crate::enterprise_policy::PolicyLoadOutcome,
+) -> UpdateCheck {
     let preferred_keys: &[&str] = match (os, arch, install_method) {
         ("macos", "aarch64", _) => &["darwin-aarch64-app"],
         ("macos", "x86_64", _) => &["darwin-x86_64-app"],
@@ -138,14 +168,14 @@ pub fn check_readonly_fallback_from_manifest(
             }
         });
 
-    match crate::desktop::updater::preflight_verify_channel_manifest(
+    match crate::desktop::updater::preflight_verify_channel_manifest_with_keyring(
         manifest,
         current_version,
         subscribed_channel,
         platform_key,
         install_id,
         manual,
-        encoded_pubkey,
+        keyring,
         policy,
     ) {
         Ok(crate::desktop::updater::PreflightDecision::Eligible(target)) => {
@@ -528,6 +558,9 @@ mod tests {
             min_supported: None,
             critical: false,
             notes_sha256: sha256_hex(notes.as_bytes()),
+            notes_url: Some(format!(
+                "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+            )),
             platforms: meta_platforms,
         };
         let meta_json = serde_json::to_string(&meta).unwrap();
@@ -630,6 +663,9 @@ mod tests {
             min_supported: None,
             critical: false,
             notes_sha256: sha256_hex(notes.as_bytes()),
+            notes_url: Some(format!(
+                "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+            )),
             platforms: meta_platforms,
         };
         let meta_json = serde_json::to_string(&meta).unwrap();

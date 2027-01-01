@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { strictBase64 } from "./sign-updater-assets.mjs";
+import { releaseNotesUrl, strictBase64, validateReleaseNotesUrl } from "./sign-updater-assets.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TAURI_CONF = path.join(REPO_ROOT, "src-tauri", "tauri.conf.json");
@@ -173,6 +173,7 @@ export function buildUpdateMeta({
   const sha256 = createHash("sha256").update(checksumsBytes).digest("hex");
   const tag = `v${cleanVersion}`;
   const checksumsName = `Waylode_${cleanVersion}_SHA256SUMS.txt`;
+  const notesUrl = validateReleaseNotesUrl(releaseNotesUrl(cleanVersion, repo), cleanVersion, repo);
   return {
     version: cleanVersion,
     channel,
@@ -180,7 +181,7 @@ export function buildUpdateMeta({
     signature: "",
     url: `https://github.com/${repo}/releases/download/${tag}/${checksumsName}`,
     target: "all",
-    notes_url: `https://github.com/${repo}/releases/tag/${tag}`,
+    notes_url: notesUrl,
     pub_date: pubDate,
   };
 }

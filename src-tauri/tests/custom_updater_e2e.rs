@@ -154,6 +154,7 @@ fn build_signed_manifest(
         min_supported: None,
         critical: false,
         notes_sha256: notes_sha,
+        notes_url: Some(format!("{base_url}/releases/tag/v{version}")),
         platforms: meta_platforms,
     };
     let meta_text = serde_json::to_string_pretty(&meta).unwrap();
@@ -424,7 +425,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         "linux-x86_64-appimage",
         "install-swap",
         true,
-        &pubkey,
+        &UpdaterKeyring::single(&pubkey).unwrap(),
         &PolicyLoadOutcome::Absent,
         &not_entitled,
         DowngradePolicy::Disallow,
@@ -1020,4 +1021,240 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
     .expect("labs-stable payload must apply");
     assert!(applied.applied);
     assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), labs_program);
+}
+
+#[test]
+fn notes_url_binding_preflight_hardening_and_apply_downgrade_refusal_e2e() {
+    let (sk1, id1, pub1) = test_minisign_keypair();
+    let sk2 = SigningKey::from_bytes(&[0xA5u8; 32]);
+    let id2: [u8; 8] = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+    let pub2 = {
+        let mut raw_pub = Vec::with_capacity(42);
+        raw_pub.extend_from_slice(b"Ed");
+        raw_pub.extend_from_slice(&id2);
+        raw_pub.extend_from_slice(sk2.verifying_key().as_bytes());
+        let pub_body = base64::engine::general_purpose::STANDARD.encode(&raw_pub);
+        let pub_text = format!("untrusted comment: minisign public key: next-e2e\n{pub_body}\n");
+        base64::engine::general_purpose::STANDARD.encode(pub_text.as_bytes())
+    };
+    let keyring = UpdaterKeyring::new(pub1.clone(), Some(pub2)).expect("valid dual keyring");
+    let not_entitled = LabsEntitlementState::NotEntitled {
+        reason: "test".to_string(),
+    };
+
+    // 1. Tampered attacker waylode.notes_url with valid waylode.meta_sig is rejected by both
+    //    evaluate_channel_manifest_with_keyring and preflight_verify_channel_manifest_with_options.
+    let payload = b"payload-0.6.0";
+    let mut tampered = build_signed_manifest(
+        &sk1,
+        &id1,
+        "0.6.0",
+        "oss-stable",
+        &["oss-stable", "stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.6.0_amd64.AppImage",
+        payload,
+        "https://github.com/bharathvbcr/GitPulse",
+    );
+    tampered.waylode.notes_url = "https://evil.example/releases/tag/v0.6.0".to_string();
+    let eval_err = evaluate_channel_manifest_with_keyring(
+        &serde_json::to_string(&tampered).unwrap(),
+        "0.5.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &keyring,
+        "install-tamper",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .unwrap_err();
+    assert!(matches!(eval_err, UpdaterError::InsecureUrl(_)));
+
+    let preflight_err = preflight_verify_channel_manifest_with_options(
+        &tampered,
+        "0.5.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        "install-tamper",
+        true,
+        &keyring,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .unwrap_err();
+    assert!(matches!(preflight_err, UpdaterError::InsecureUrl(_)));
+
+    // 2. Mismatched waylode.notes_url (even on allowlisted GitHub origin) is rejected.
+    let mut mismatched = build_signed_manifest(
+        &sk1,
+        &id1,
+        "0.6.0",
+        "oss-stable",
+        &["oss-stable", "stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.6.0_amd64.AppImage",
+        payload,
+        "https://github.com/bharathvbcr/GitPulse",
+    );
+    mismatched.waylode.notes_url =
+        "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.9.9".to_string();
+    assert!(matches!(
+        preflight_verify_channel_manifest_with_options(
+            &mismatched,
+            "0.5.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-mismatch",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &not_entitled,
+            DowngradePolicy::Disallow,
+        ),
+        Err(UpdaterError::InvalidSignature(_))
+    ));
+
+    // 3. Preflight accepts manifests signed by nextPubkey in UpdaterKeyring, rejects
+    //    non-allowlisted platform.url, and rejects non-empty garbage platform.signature.
+    let next_manifest = build_signed_manifest(
+        &sk2,
+        &id2,
+        "0.6.0",
+        "oss-stable",
+        &["oss-stable", "stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.6.0_amd64.AppImage",
+        payload,
+        "https://github.com/bharathvbcr/GitPulse",
+    );
+    let next_ok = preflight_verify_channel_manifest_with_options(
+        &next_manifest,
+        "0.5.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        "install-next",
+        true,
+        &keyring,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("nextPubkey manifest must pass preflight");
+    assert!(matches!(next_ok, PreflightDecision::Eligible(_)));
+
+    let mut bad_url = next_manifest.clone();
+    bad_url
+        .platforms
+        .get_mut("linux-x86_64-appimage")
+        .unwrap()
+        .url = "https://evil.example/Waylode_0.6.0_amd64.AppImage".to_string();
+    assert!(matches!(
+        preflight_verify_channel_manifest_with_options(
+            &bad_url,
+            "0.5.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-bad-url",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &not_entitled,
+            DowngradePolicy::Disallow,
+        ),
+        Err(UpdaterError::InsecureUrl(_))
+    ));
+
+    let mut garbage_sig = next_manifest.clone();
+    garbage_sig
+        .platforms
+        .get_mut("linux-x86_64-appimage")
+        .unwrap()
+        .signature = "not-a-valid-minisign-box".to_string();
+    assert!(matches!(
+        preflight_verify_channel_manifest_with_options(
+            &garbage_sig,
+            "0.5.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            "install-garbage-sig",
+            true,
+            &keyring,
+            &PolicyLoadOutcome::Absent,
+            &not_entitled,
+            DowngradePolicy::Disallow,
+        ),
+        Err(UpdaterError::InvalidSignature(_))
+    ));
+
+    // 4. Apply-time downgrade protection refuses staged.version < previous_version when
+    //    staged.is_downgrade is false.
+    let tmp = tempfile::tempdir().unwrap();
+    let staging_dir = tmp.path().join("staging");
+    let bin_dir = tmp.path().join("suite-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("wl"), b"current-0.5.0").unwrap();
+    let older_program = b"older-0.2.0";
+    let older_payload = suite_archive(older_program);
+    let older_manifest = build_signed_manifest(
+        &sk1,
+        &id1,
+        "0.2.0",
+        "oss-stable",
+        &["oss-stable", "stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.2.0_amd64.AppImage",
+        &older_payload,
+        "https://github.com/bharathvbcr/GitPulse",
+    );
+    let older_target = VerifiedUpdaterTarget {
+        version: "0.2.0".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: "linux-x86_64-appimage".to_string(),
+        file_name: "Waylode_0.2.0_amd64.AppImage".to_string(),
+        url: older_manifest.platforms["linux-x86_64-appimage"]
+            .url
+            .clone(),
+        sha256: sha256_hex(&older_payload),
+        signature: older_manifest.platforms["linux-x86_64-appimage"]
+            .signature
+            .clone(),
+        notes_url: older_manifest.waylode.notes_url.clone(),
+        critical: false,
+    };
+    let staged = stage_verified_payload_with_keyring(
+        &staging_dir,
+        &older_target,
+        &older_payload,
+        &keyring,
+        &not_entitled,
+        false,
+        None,
+    )
+    .expect("stage older payload");
+    let downgrade_err = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
+        "0.5.0",
+        &keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        downgrade_err,
+        UpdaterError::DowngradeRefused { .. }
+    ));
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), b"current-0.5.0");
 }
