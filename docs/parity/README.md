@@ -38,6 +38,7 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | File | Edit by hand? |
 | --- | --- |
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
+| `owners.json` | Yes. Maps every area ID in `criteria.json` to its owning loop name, loop ID, and handoff status |
 | `data/<product>.json` | Yes. One product's cells and sources |
 | `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
 | `runs/` | The `.md` pages. The `.json` results are written by the harness |
@@ -45,9 +46,13 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | `CHANGES.md` | Yes. What each re-check changed |
 | `ADVANTAGES.md` | Yes. What Waylode does that others do not, and the test that guards each promise |
 
-`scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a table that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
+`scripts/parity-matrix.test.ts` and `scripts/parity-gaps.test.ts` run in the normal test suite. They fail on a claim with no source, a "no" that only means "not found", a performance cell without a run, an `owners.json` area mismatch, a missing cited file path in `GAPS.md`, or a table that does not match the data. Neither test reads the clock or the network, so an old source never fails a pull request.
 
 ## Monthly re-check
+
+A scheduled GitHub Actions workflow (`.github/workflows/parity-recheck.yml`) runs on the 1st of every month (and on manual `workflow_dispatch`) with read-only permissions. It runs `--check`, `--stale 31`, `--verify-quotes`, and `--coverage`, and writes a job summary without auto-committing any claims.
+
+To run the same audit locally:
 
 1. List the sources that are due:
 
@@ -55,14 +60,20 @@ Waylode's cells come from reading the source and tracing each feature to somethi
    node scripts/parity-matrix.mjs --stale 31
    ```
 
-2. Fetch each cited page and look for the quote a cell rests on. A quote that is gone means the cell has to be read again:
+2. Fetch each cited page (one request at a time per host) and look for the quote a cell rests on. A quote that is gone means the cell has to be read again:
 
    ```sh
    node scripts/parity-matrix.mjs --verify-quotes
    ```
 
-3. Read each vendor's changelog since the last check, and change the cells it affects. Move a source's `checked` date only after opening it.
-4. Regenerate the matrix, add a dated entry to [CHANGES.md](CHANGES.md) saying what changed (or that nothing did), and move any new gap into [GAPS.md](GAPS.md).
+3. Print total, per-area, and per-product-group verified/unverified coverage counts:
+
+   ```sh
+   node scripts/parity-matrix.mjs --coverage
+   ```
+
+4. Read each vendor's changelog since the last check, and change the cells it affects. Move a source's `checked` date only after opening it.
+5. Regenerate the matrix, add a dated entry to [CHANGES.md](CHANGES.md) saying what changed (or that nothing did), and move any new gap into [GAPS.md](GAPS.md).
 
 ## Rules
 

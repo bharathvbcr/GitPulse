@@ -191,8 +191,13 @@
       ]
     },
     "pr.review": {
-      "status": "unverified",
-      "note": "A key opens the pull request in the browser to comment there; reviewing in the app was not found."
+      "status": "no",
+      "basis": "stated",
+      "note": "lazygit opens the branch's pull request in the browser so the user can comment there rather than reviewing in the app.",
+      "quote": "Open the branch's pull request in your browser, at the line the selection is on, so that you can comment on it there",
+      "sources": [
+        "strings"
+      ]
     },
     "pr.checks": {
       "status": "yes",

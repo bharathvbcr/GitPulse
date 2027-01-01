@@ -82,21 +82,21 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 
 ### V1. Agents in a race or a campaign have no collision guard
 
-- **Owner:** agent sessions, with parallel agents. Not handed over: no loop for either was found.
-- **Evidence:** chat threads got the guard on 2026-12-25. `with_collision_guard` in `src-tauri/src/mavi/mod.rs` leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
+- **Owner:** Agent sessions (`KUIsJS5UEhs`), with Agent coordination, collision radar & Land Queue (`v9A48K718a4`).
+- **Evidence:** chat threads got the guard on 2026-12-25 and local Manvi threads now pass the load gate (A1 closed in `e7a35cf19`), but `with_collision_guard` in `src-tauri/src/mavi/mod.rs` still leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first.
 - **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
 - **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
 
 
 ### V6. An edit the hook cannot read passes without a word
 
-- **Owner:** parallel agents. Not handed over.
+- **Owner:** Agent coordination, collision radar & Land Queue (`v9A48K718a4`).
 - **Evidence:** when the hook's input is over 4 MiB, is not JSON or never ends, `src-tauri/src/bin/waylode-hook.rs` logs it and prints nothing, so the person is not told that no check ran. Two tests pin the silence, to stop the hook guessing a decision; a notice is not a decision.
 - **Done when:** such an edit still goes through, with a notice that the check did not run.
 
 ### V7. The land queue reads a stale map as "no impact"
 
-- **Owner:** parallel agents. Not handed over.
+- **Owner:** Agent coordination, collision radar & Land Queue (`v9A48K718a4`).
 - **Evidence:** `query_branch_impact_devmap` in `src-tauri/src/engine/land_queue.rs` checks that there is an answer, not that the map was fresh. The harm is small: it can only reorder branches that share a changed file.
 - **Done when:** a stale map gives no impact answer and the queue keeps its order.
 

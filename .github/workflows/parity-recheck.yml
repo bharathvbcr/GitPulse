@@ -1,0 +1,76 @@
+name: Parity re-check
+
+# Monthly read-only audit of docs/parity/: checks matrix integrity, flags stale
+# vendor sources, verifies quoted claims against live public pages, and reports
+# coverage percentages in the job summary. Never auto-commits changes.
+on:
+  schedule:
+    - cron: "0 9 1 * *"
+  workflow_dispatch:
+
+# Fail closed: the job gets only read-only repository contents below.
+permissions: {}
+
+jobs:
+  recheck:
+    name: Monthly parity audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+
+      - name: Validate matrix and owner manifest
+        run: node scripts/parity-matrix.mjs --check
+
+      - name: Run stale, quote verification, and coverage audit
+        run: |
+          set -uo pipefail
+          stale_out=$(mktemp)
+          quotes_out=$(mktemp)
+          coverage_out=$(mktemp)
+
+          node scripts/parity-matrix.mjs --stale 31 | tee "$stale_out"
+          stale_rc=${PIPESTATUS[0]}
+
+          node scripts/parity-matrix.mjs --verify-quotes | tee "$quotes_out"
+          quotes_rc=${PIPESTATUS[0]}
+
+          node scripts/parity-matrix.mjs --coverage | tee "$coverage_out"
+          coverage_rc=${PIPESTATUS[0]}
+
+          {
+            echo "## Parity monthly re-check"
+            echo ""
+            echo "### Coverage"
+            echo '```text'
+            cat "$coverage_out"
+            echo '```'
+            echo ""
+            echo "### Sources older than 31 days"
+            echo '```text'
+            cat "$stale_out"
+            echo '```'
+            echo ""
+            echo "### Quote verification"
+            echo '```text'
+            cat "$quotes_out"
+            echo '```'
+            echo ""
+            echo "_Read-only audit: review drifted quotes and update \`docs/parity/data/*.json\` and \`docs/parity/CHANGES.md\` in a pull request._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$stale_rc" -ne 0 ] || [ "$coverage_rc" -ne 0 ]; then
+            exit 1
+          fi
+          if [ "$quotes_rc" -ne 0 ]; then
+            echo "::warning::One or more vendor quotes could not be confirmed; see the job summary."
+            exit "$quotes_rc"
+          fi

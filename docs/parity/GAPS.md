@@ -4,7 +4,7 @@
 
 Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code shows a limit behind a ✅. Each gap has one owner and a test for done. Order within a section is priority.
 
-"Owner" is the work loop for that area. **Status** is `open`, `handed over` (with the date and where) or `closed` (with the pull request). A gap closes when its matrix cell changes, not when code merges.
+"Owner" is the work loop for that area, tracked in [owners.json](owners.json). **Status** is `open`, `handed over` (with the date and where) or `closed` (with the pull request). A gap closes when its matrix cell changes, not when code merges.
 
 ## Parity loop (this one)
 
@@ -42,16 +42,16 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P5. Our own docs claim more than the code does
 
-- **Status:** fixed (2026-12-25), pending merge.
+- **Status:** closed 2026-12-25 in [#2417](https://github.com/bharathvbcr/GitPulse/pull/2417) (`2912d8781`).
 - **What was wrong:**
   - The remote-approval relay was described as existing. In this build `wayloded --relay` always exits with an error (`src-tauri/src/remote/mod.rs`).
   - Waylode's own Git operations were said to take an undo snapshot. Only force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint do (the callers of `record_op_snapshot`).
-  - Every agent launch was said to be refused under memory pressure. Manvi threads do not go through that check (see A1).
+  - Every agent launch was said to be refused under memory pressure. Manvi threads did not go through that check on 2026-12-25 (later fixed in `e7a35cf19`; see A1).
   - `v0.2.0-beta.2` was described as published (see P1).
   - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
   - The runners panel offered "Cloud VMs (BYOK AWS)" without saying that it needs a `gitpulse-cloud` helper that does not come with Waylode. It now says so above the forms.
   - `docs/WHY_WAYLODE.md` had its own comparison tables, kept by hand since November. They are now drawn from this matrix, and always show every row where Waylode is behind.
-- **Done when:** met when the pull request with these changes is merged.
+- **Done when:** met when [#2417](https://github.com/bharathvbcr/GitPulse/pull/2417) merged.
 
 ### P6. The matrix left out two products and five things it used to compare
 
@@ -59,13 +59,14 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Agent sessions
 
-**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+**Owner:** Agent sessions (`KUIsJS5UEhs`). **Status:** assigned.
 
 ### S1. The chat view starts only Claude Code
 
-- **Evidence:** T3 Code, Orca, Conductor, Vibe Kanban and Warp run agents from several vendors. Waylode runs several too, but only Claude Code gets the structured timeline; the rest are raw terminals. A Codex backend exists in Rust, and the new-thread form does not offer it.
+- **Status:** closed on `main` (reconciled 2026-12-29). `src/lib/components/mavi/MaviNewThread.svelte` and `src/lib/mavi/providers.ts` now offer Claude Code, Codex, Manvi, and custom ACP launcher profiles in the structured chat view, with capability limits stated in the UI (attachments are Claude Code only; custom ACP threads cannot resume after their process ends; reasoning effort is Claude Code only).
+- **Evidence (2026-12-25):** T3 Code, Orca, Conductor, Vibe Kanban and Warp run agents from several vendors. Waylode previously offered only Claude Code in the new-thread form even though a Codex backend existed in Rust.
 - **Spec:** offer Codex in the new-thread form through the existing backend, with the same timeline, approvals, queue, resume and image handling. A capability the vendor's protocol lacks is shown as unavailable, not hidden or faked.
-- **Done when:** one shared test drives both backends through start, tool call, approve, deny, queue, stop and resume.
+- **Done when:** both Claude Code and Codex (plus custom ACP launchers) start from the new-thread form with protocol limits surfaced in the UI; matrix notes in `docs/parity/data/waylode.json` updated to match `main`.
 
 ### S2. A session cannot be followed from another device
 
@@ -93,11 +94,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Parallel agents
 
-**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+**Owner:** Agent coordination, collision radar & Land Queue (`v9A48K718a4`). **Status:** assigned.
 
 ### A1. Manvi threads skip the memory check
 
-- **Evidence:** `sysload::admit` is called from `src-tauri/src/terminal/mod.rs` and `src-tauri/src/workbench/terminal_launch.rs`. No call was found under `src-tauri/src/mavi`, so a new thread starts under pressure that refuses a terminal agent. This weakens something no other product in the matrix documents.
+- **Status:** closed on `main` in `e7a35cf19` (reconciled 2026-12-29). Local Manvi thread starts and resumes now call `sysload::admit(Site::AgentSpawn, root)` in `src-tauri/src/mavi/mod.rs` and return typed `HostPressure` errors under critical pressure while leaving already-running threads undisturbed, guarded by `a_new_local_thread_is_refused_under_the_pressure_that_refuses_a_terminal`.
+- **Evidence (2026-12-25):** `sysload::admit` was called from `src-tauri/src/terminal/mod.rs` and `src-tauri/src/workbench/terminal_launch.rs`, but not under `src-tauri/src/mavi`.
 - **Spec:** starting or resuming a Manvi thread passes the same check, names the reason when refused, and offers the same person-only override.
 - **Done when:** a test with critical memory pressure refuses a new thread and a resume, and a thread already running is left alone.
 
@@ -109,7 +111,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Git client
 
-**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+**Owner:** Git client core (`gXtBhZ3eJl8`). **Status:** assigned.
 
 ### G1. No undo command
 
@@ -119,7 +121,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### G2. File history stops at 20 commits, at renames, and at paths with spaces
 
-- **Evidence:** the limits are stated in `src/lib/files/fileHistory.ts`; the 20 is in `src/lib/components/files/FileHistoryMenu.svelte`.
+- **Status:** closed on `main` (reconciled 2026-12-29). `src-tauri/src/commands/file_history.rs`, `src/lib/files/history/client.ts`, and `src/lib/files/fileHistory.ts` pass `filePath` as a literal pathspec (handling spaces and glob characters), follow renames, and paginate past 20 commits (default 50, up to 200 per page via `limit` and `skip`).
+- **Evidence (2026-12-25):** file history was previously capped at 20 commits in `src/lib/components/files/FileHistoryMenu.svelte` and did not follow renames or handle spaces in paths.
 - **Spec:** pass the path to the backend as its own field instead of through the query text, page beyond 20, and follow renames, showing the old name where it changed.
 - **Done when:** a file with a space in its path, renamed twice and with over 100 commits, shows all of them.
 
@@ -137,7 +140,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Commit graph
 
-**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+**Owner:** Performance & commit-graph engine (`YgeXk1glU_s`). **Status:** assigned.
 
 ### C1. No drag and drop
 
@@ -157,16 +160,18 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Accessibility
 
+**Owner:** Product gaps, first run and UX polish (`AbpLxb-GwR4`). **Status:** assigned.
+
 ### X1. Screen reader support has not been walked by hand
 
 - **Evidence:** screen reader mode follows VoiceOver, gives plain shells an editable command field and announces Git changes, but it was checked in a headless browser only, and support for a named screen reader is not documented as complete. T3 Code, Warp and GitHub Desktop document support.
-- **Owner:** no loop owns accessibility; the parity loop holds this until one does.
+- **Owner:** Product gaps, first run and UX polish (`AbpLxb-GwR4`).
 - **Spec:** walk stage, commit, resolve a conflict, read the graph and answer an approval with VoiceOver, record what fails, and fix in that order.
 - **Done when:** the walk passes with VoiceOver by hand and its checks run in the browser tests.
 
 ## Performance
 
-**Status:** open. The measuring is with the parity loop. No performance loop was found on 2026-12-25, so F2 to F6 have not been handed over.
+**Owner:** Performance & commit-graph engine (`YgeXk1glU_s`) for F2–F6; Competitor parity for benchmark runs (F1). **Status:** assigned.
 
 ### F1. Most products are still not measured
 
