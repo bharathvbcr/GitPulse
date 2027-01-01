@@ -65,7 +65,7 @@ function marker(overrides: Partial<CrashMarker> = {}): CrashMarker {
 const SIG = "c103b7e27fb93ffb";
 const RID = "0123456789abcdef0123456789abcdef";
 const FOOTER = `Crash-Report-Id: ${RID}\nCrash-Signature: ${SIG}`;
-const OUTCOME = { url: "https://github.com/bharathvbcr/GitPulse/issues/1", already_posted: false };
+const OUTCOME = { url: "https://github.com/bharathvbcr/WayLode/issues/1", already_posted: false };
 
 function view(overrides: Partial<CrashReportView> = {}): CrashReportView {
   return {
@@ -92,7 +92,7 @@ function deps(overrides: Partial<Mocked> = {}): Mocked {
       blocked: null,
     }),
     post: vi.fn().mockResolvedValue(OUTCOME),
-    comment: vi.fn().mockResolvedValue("https://github.com/bharathvbcr/GitPulse/issues/1#issuecomment-1"),
+    comment: vi.fn().mockResolvedValue("https://github.com/bharathvbcr/WayLode/issues/1#issuecomment-1"),
     bundle: vi.fn().mockResolvedValue({ path: "/tmp/b.zip", redacted_count: 0 }),
     safeMode: vi.fn().mockResolvedValue({ active: false, reason: null }),
     clearSafeMode: vi.fn().mockResolvedValue(undefined),
@@ -330,7 +330,7 @@ describe("the actions", () => {
     expect(d.copy).toHaveBeenCalledWith(outgoingText(view(), text));
     expect(d.resolve).toHaveBeenCalledWith({ signature: SIG, dontAskAgain: false });
     expect(outcome).toEqual({ copied: true, truncated: true, recorded: true });
-    expect(d.open.mock.calls[0][0] as string).toMatch(/^https:\/\/github\.com\/bharathvbcr\/GitPulse\/issues\/new\?/);
+    expect(d.open.mock.calls[0][0] as string).toMatch(/^https:\/\/github\.com\/bharathvbcr\/WayLode\/issues\/new\?/);
   });
 
   it("a browser that will not open leaves the crash pending", async () => {

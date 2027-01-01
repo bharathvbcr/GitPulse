@@ -543,14 +543,14 @@ mod tests {
         platforms.insert(
             "linux-x86_64-appimage".to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
+                url: format!("https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{appimage_file}"),
                 signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
             },
         );
         platforms.insert(
             "linux-x86_64-headless-suite".to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{suite_file}"),
+                url: format!("https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{suite_file}"),
                 signature: sign_box(&sk, &key_id, suite_file, version, suite_payload),
             },
         );
@@ -566,7 +566,7 @@ mod tests {
                 halt_reason: String::new(),
                 rollout: RolloutConfig { percent: 100 },
                 notes_url: format!(
-                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                    "https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"
                 ),
                 meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
                 meta_sig,
@@ -645,7 +645,7 @@ mod tests {
         platforms.insert(
             "linux-x86_64-appimage".to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
+                url: format!("https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{appimage_file}"),
                 signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
             },
         );
@@ -661,7 +661,7 @@ mod tests {
                 halt_reason: String::new(),
                 rollout: RolloutConfig { percent: 100 },
                 notes_url: format!(
-                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                    "https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"
                 ),
                 meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
                 meta_sig,

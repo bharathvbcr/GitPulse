@@ -27,6 +27,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (resolution epoch 51), and some Go import links change. While a worktree record cannot
   be read, only a program you cannot change is run, and a `.devcouncil` in your home
   folder no longer makes the folders under it one project.
+- **Waylode's repository is now `bharathvbcr/WayLode`.** Downloads, updates, the install
+  scripts and their signature checks use that address. Links to the old one still
+  lead there.
 
 ### Added
 

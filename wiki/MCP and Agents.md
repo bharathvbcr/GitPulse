@@ -18,7 +18,7 @@ An existing different registration or link is left alone. The plan shows the com
 **Plugin or direct registration, not both.** If the Waylode Claude Code plugin is installed, it already provides the `waylode` server and the hooks, so Connect marks the Claude Code registration as done instead of adding a second one. The plugin starts `waylode-mcp` and `waylode-hook` by bare name, so `~/.local/bin` must be on the `PATH` of the shell Claude Code starts from. Connect does not install the plugin or the hooks:
 
 ```sh
-claude plugin marketplace add bharathvbcr/GitPulse
+claude plugin marketplace add bharathvbcr/WayLode
 claude plugin install waylode@waylode
 ```
 
@@ -98,7 +98,7 @@ Four properties are deliberate:
 
 Where the transport does not exist (Windows has no Unix socket), `notify` reports `unsupported` once per invocation at info and exits 0, before it looks for a configuration directory, so an unset `APPDATA` is not a warning. That is a third outcome, not a delivery and not a failure; the bridge is not offered on Windows (ft-959d4d26).
 
-Off macOS the report would have nowhere to go even if the socket existed: desktop notifications are a macOS implementation, and every other platform's arm returns `unsupported`. The hooks stay installed and harmless, and Waylode says so rather than offering a switch that does nothing. See [platform coverage](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#platform-coverage).
+Off macOS the report would have nowhere to go even if the socket existed: desktop notifications are a macOS implementation, and every other platform's arm returns `unsupported`. The hooks stay installed and harmless, and Waylode says so rather than offering a switch that does nothing. See [platform coverage](https://github.com/bharathvbcr/WayLode/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#platform-coverage).
 
 The command gate runs without a bound task scope, so it reaches the hard rungs (force-push, destructive commands) and not the scope rungs. That is a smaller gate than the desktop app's, and a real one.
 
@@ -113,10 +113,10 @@ In a checkout bound to a task, both hooks judge writes against the task's plan. 
 
 ## Package layout
 
-One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPulse/tree/main/plugins/waylode) (and Antigravity bundle under `plugins/waylode-agy/`):
+One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/WayLode/tree/main/plugins/waylode) (and Antigravity bundle under `plugins/waylode-agy/`):
 
 - Codex: `.codex-plugin/plugin.json` + `.mcp.json`
-- Cursor: `.cursor-plugin/plugin.json` (identity and logo only; no hooks entry, because Cursor's documented plugin `hooks/hooks.json` is a different format from ours and the fields ours rely on are undocumented there: [plugin hooks per agent host](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#plugin-hooks-per-agent-host))
+- Cursor: `.cursor-plugin/plugin.json` (identity and logo only; no hooks entry, because Cursor's documented plugin `hooks/hooks.json` is a different format from ours and the fields ours rely on are undocumented there: [plugin hooks per agent host](https://github.com/bharathvbcr/WayLode/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#plugin-hooks-per-agent-host))
 - Claude Code compatibility files
 - Agent Plugins 1.0 manifests
 - Shared `skills/`

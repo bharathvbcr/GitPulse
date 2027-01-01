@@ -18,7 +18,7 @@
 # - Never invokes sudo, never modifies ~/.ssh, and never mutates shell rc files.
 set -eu
 
-REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"
+REPO="${WAYLODE_REPO:-bharathvbcr/WayLode}"
 CHANNEL="stable"
 CHANNEL_CHOSEN=0
 VERSION=""
@@ -117,7 +117,7 @@ case "$REPO" in
 esac
 if [ -z "${WAYLODE_REPO:-}" ]; then
   case "$REPO" in
-    bharathvbcr/GitPulse|bharathvbcr/waylode-releases|bharathvbcr/GitPulse-labs) ;;
+    bharathvbcr/WayLode|bharathvbcr/waylode-releases|bharathvbcr/WayLode-labs) ;;
     *) die "refusing unallowlisted default repository '$REPO'" ;;
   esac
 fi

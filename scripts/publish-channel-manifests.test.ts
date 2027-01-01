@@ -117,7 +117,7 @@ describe("the manifest", () => {
     };
     walk(manifest.waylode, "waylode");
     expect(Object.keys(manifest.waylode).sort()).toEqual(["channel", "halt_reason", "halted", "meta", "meta_sig", "notes_url", "rollout", "schema"]);
-    expect(manifest.waylode).toMatchObject({ schema: 1, channel: "stable", halted: false, halt_reason: "", rollout: { percent: 100 }, notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.6" });
+    expect(manifest.waylode).toMatchObject({ schema: 1, channel: "stable", halted: false, halt_reason: "", rollout: { percent: 100 }, notes_url: "https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.6" });
     expect(Buffer.from(manifest.waylode.meta, "base64").toString()).toBe("{}\n");
   });
 
@@ -156,7 +156,7 @@ describe("the manifest", () => {
     expect(() => build({ signatures: sigs })).toThrow(/no signature for Waylode_0.2.6_x64-setup.exe/);
     expect(() => build({ pubDate: "yesterday" })).toThrow(/RFC 3339/);
     expect(() => build({ channel: "weekly" })).toThrow(/unknown channel/);
-    expect(downloadUrl("0.2.6", "a.exe")).toBe("https://github.com/bharathvbcr/GitPulse/releases/download/v0.2.6/a.exe");
+    expect(downloadUrl("0.2.6", "a.exe")).toBe("https://github.com/bharathvbcr/WayLode/releases/download/v0.2.6/a.exe");
     const doc = JSON.parse(JSON.stringify(build()));
     doc.platforms["darwin-aarch64-app"].url = "https://evil.example/a.tar.gz";
     expect(() => validateManifest(doc)).toThrow(/not a download of/);
@@ -658,7 +658,7 @@ describe("labs channel support", () => {
 });
 
 describe("dedicated release repository allowlist", () => {
-  it("supports publishing to bharathvbcr/waylode-releases, legacy bridge bharathvbcr/GitPulse, and bharathvbcr/GitPulse-labs while blocking unauthorized repos", () => {
+  it("supports publishing to bharathvbcr/waylode-releases, the public bharathvbcr/WayLode, and bharathvbcr/WayLode-labs while blocking unauthorized repos", () => {
     const gReleases = setup({ repo: "bharathvbcr/waylode-releases" });
     add(gReleases, { version: "0.2.6" });
     const releasesRes = run(gReleases, { tag: "v0.2.6", repo: "bharathvbcr/waylode-releases" });
@@ -676,13 +676,13 @@ describe("dedicated release repository allowlist", () => {
 
     const gPrimary = setup();
     add(gPrimary, { version: "0.2.6" });
-    const primaryDry = run(gPrimary, { tag: "v0.2.6", repo: "bharathvbcr/GitPulse", dryRun: true });
+    const primaryDry = run(gPrimary, { tag: "v0.2.6", repo: "bharathvbcr/WayLode", dryRun: true });
     expect(primaryDry.dryRun).toBe(true);
     expect(primaryDry.plan.some((p) => p.channel === "stable" && p.write)).toBe(true);
 
     const gLabs = setup({ visibility: "private" });
     add(gLabs, { version: "0.2.6-labs.1" });
-    const labsDry = run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/GitPulse-labs", dryRun: true });
+    const labsDry = run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/WayLode-labs", dryRun: true });
     expect(labsDry.dryRun).toBe(true);
     expect(labsDry.plan.some((p) => p.channel === "labs" && p.write)).toBe(true);
 
@@ -693,6 +693,10 @@ describe("dedicated release repository allowlist", () => {
     expect(() => run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/other", dryRun: true })).toThrow(
       /refusing to publish manifests/,
     );
+    // Exactly one public address is trusted: neither the former name nor another spelling of it.
+    for (const repo of ["bharathvbcr/GitPulse", "bharathvbcr/Waylode"]) {
+      expect(() => run(gPrimary, { tag: "v0.2.6", repo, dryRun: true }), repo).toThrow(/refusing to publish manifests/);
+    }
   });
 });
 

@@ -6,7 +6,7 @@ Waylode ships release signing in two deliberate phases so cryptographic updater 
 
 1. **Ed25519 Minisign Updater Public Key (`src-tauri/tauri.conf.json`)**
    - `plugins.updater.pubkey` carries a real base64-encoded Ed25519 minisign public key (never the synthetic `WAYLODE1` / `5741594C4F444531` placeholder).
-   - `plugins.updater.endpoints` points to the HTTPS release-channel manifest (`https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json`).
+   - `plugins.updater.endpoints` points to the HTTPS release-channel manifest (`https://github.com/bharathvbcr/WayLode/releases/download/update-channels/stable.json`).
    - Private keys (`TAURI_SIGNING_PRIVATE_KEY` and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are **never** committed to Git; they live exclusively in the protected `release-signing` GitHub Environment.
 
 2. **GPG Checksums Signing Key (`docs/security/WAYLODE_RELEASE_GPG.asc`)**
@@ -110,7 +110,7 @@ files `ssh-keygen` writes are not accepted. Use OpenSSL 3 from Homebrew
    choose, so that you can tell keys apart later:
 
    ```sh
-   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse --body "2027-a=$PUBLIC"
+   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode --body "2027-a=$PUBLIC"
    ```
 
    Never put the private key into a variable: GitHub shows variables in build logs, and
@@ -122,14 +122,14 @@ files `ssh-keygen` writes are not accepted. Use OpenSSL 3 from Homebrew
    private key over the old one in both repositories.
 
    ```sh
-   gh variable delete WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse
+   gh variable delete WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode
    ```
 
 6. In a second window, check the variable from a checkout of this repository. It should
    name one key:
 
    ```sh
-   WAYLODE_SIDECAR_VERIFYING_KEYS="$(gh variable get WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse)" node scripts/sidecar-verifying-keys.mjs
+   WAYLODE_SIDECAR_VERIFYING_KEYS="$(gh variable get WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode)" node scripts/sidecar-verifying-keys.mjs
    ```
 
 7. Once the offline copy is stored, delete both files in the first window and close it:
@@ -151,7 +151,7 @@ anything is signed with it.
    replaces the whole variable, so name both:
 
    ```sh
-   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse --body "2027-a=<old public key>,2027-b=$PUBLIC"
+   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode --body "2027-a=<old public key>,2027-b=$PUBLIC"
    ```
 
 2. Publish a Waylode release, and give people time to update to it.

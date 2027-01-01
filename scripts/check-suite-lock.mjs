@@ -444,7 +444,7 @@ export function checkRepositorySuiteLock(repoRoot = REPO_ROOT) {
   });
 
   const generated = buildSuiteLock({
-    repo: "bharathvbcr/GitPulse",
+    repo: "bharathvbcr/WayLode",
     tag,
     version,
     assets: fakeAssets,
