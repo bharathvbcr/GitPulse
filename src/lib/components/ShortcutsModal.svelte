@@ -6,11 +6,12 @@
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
   import { featureReason } from "../features/clamp";
-  import { FIXED_SHORTCUT_CATALOG, UNIFIED_ACTION_CATALOG, type KeybindingSpec } from "../keyboard/keymap";
+  import { FIXED_SHORTCUT_CATALOG, UNIFIED_ACTION_CATALOG, type KeyActionScope, type KeybindingSpec } from "../keyboard/keymap";
   import { validateScopedRebind } from "../keyboard/keymapEditing";
   import {
     canonicalAction,
     detectKeybindingConflicts,
+    effectiveScopeMap,
     eventToConfigChord,
     keymapStore,
   } from "../stores/keymapStore";
@@ -50,7 +51,7 @@
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
 
-  function scopeFor(spec: KeybindingSpec): "global" | "diff" | "terminal" | "tasks" {
+  function scopeFor(spec: KeybindingSpec): KeyActionScope {
     return spec.scope === "leader" ? "global" : spec.scope;
   }
 
@@ -96,7 +97,7 @@
       scope,
       spec.id,
       chord,
-      $keymapStore.keys[scope],
+      effectiveScopeMap($keymapStore.keys, scope, $hostPlatform.os),
       $hostPlatform.os,
       canonicalAction,
     );
@@ -153,7 +154,7 @@
       if (!tokens || tokens.length === 0) continue;
       rows.push({
         keys: tokens,
-        description: SHEET_DESCRIPTIONS[spec.id] ?? spec.description ?? spec.label,
+        description: shortcutTextLabel(SHEET_DESCRIPTIONS[spec.id] ?? spec.description ?? spec.label, os),
       });
     }
     return rows;
@@ -271,26 +272,68 @@
       description: entry.label,
       fixed: entry.reason,
     }));
-    const editorRows = [
-      { keys: ["⌘", "\\"], description: "Split the editor to the right" },
-      { keys: ["Alt", "⇧", "G"], description: "Go to the next editor group" },
-      { keys: ["Alt", "⇧", "T"], description: "Reopen the last closed tab" },
-      { keys: ["Alt", "⇧", "← / →"], description: "Move the focused tab, or send it to the next group" },
-      { keys: ["Alt", "⇧", "H"], description: "Show or hide the open file's history" },
-      { keys: ["Alt", "⇧", "[ / ]"], description: "Show an older / newer version of the open file" },
-      { keys: ["Alt", "F5"], description: "Next change in the open file (⇧ for previous)" },
-      { keys: ["F7"], description: "Next change in a changes tab (⇧F7 for previous)" },
-      { keys: ["⌘", "F"], description: "Find in the open file" },
-      { keys: ["⌘", "G"], description: "Go to line" },
-    ].map((item) => ({
-      keys: shortcutKeyLabels(item.keys, os),
-      description: shortcutTextLabel(item.description, os),
-    })).concat(
-      EDITOR_COMMANDS.filter((command) => command.keys !== "").map((command) => ({
+    const editorRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["Code"], os),
+      ...[
+        { keys: ["Alt", "⇧", "← / →"], description: "Move the focused tab, or send it to the next group", fixed: "Editor-local" },
+        { keys: ["Alt", "F5"], description: "Next change in the open file (⇧ for previous)", fixed: "Editor-local" },
+        { keys: ["F7"], description: "Next change in a changes tab (⇧F7 for previous)", fixed: "Editor-local" },
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
+        fixed: item.fixed,
+      })),
+      ...EDITOR_COMMANDS.filter((command) => command.keys !== "").map((command) => ({
         keys: [shortcutTextLabel(command.keys, os)],
         description: `${command.label}, while editing`,
+        fixed: "Editor-local",
       })),
-    );
+    ];
+    const tasksRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["Tasks"], os),
+      ...[
+        { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards", fixed: "ARIA roving focus" },
+        { keys: ["⌘", "A"], description: "Select all visible cards", fixed: "System Edit menu" },
+        { keys: ["⌘", "Z"], description: "Undo last card deletion", fixed: "System Edit menu" },
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
+        fixed: item.fixed,
+      })),
+    ];
+    const conflictsRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["Conflicts"], os),
+      ...[
+        { keys: ["⌘", "Z"], description: "Undo conflict choice", fixed: "System Edit menu" },
+        { keys: ["⌘", "⇧", "Z"], description: "Redo conflict choice", fixed: "System Edit menu" },
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
+        fixed: item.fixed,
+      })),
+    ];
+    const githubRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["GitHub"], os),
+      ...[
+        { keys: ["Esc"], description: "Close PR composer or clear PR filter", fixed: "OS-reserved" },
+        { keys: ["Enter"], description: "Expand or collapse focused pull request row", fixed: "ARIA widget activation" },
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
+        fixed: item.fixed,
+      })),
+    ];
+    const maviRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["Manvi"], os),
+      ...[
+        { keys: ["↑ / ↓"], description: "Move focus across Manvi rail threads", fixed: "ARIA roving focus" },
+        { keys: ["Enter"], description: "Open focused Manvi thread", fixed: "ARIA widget activation" },
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
+        fixed: item.fixed,
+      })),
+    ];
     const agentRows = liveRowsForCategories(["Agents & Triage"], os);
 
     return [
@@ -320,6 +363,21 @@
         shortcuts: diffRows,
       },
       {
+        title: "Conflict Editor",
+        icon: GitBranch,
+        shortcuts: conflictsRows,
+      },
+      {
+        title: "GitHub & Pull Requests",
+        icon: GitBranch,
+        shortcuts: githubRows,
+      },
+      {
+        title: "Manvi",
+        icon: Layers,
+        shortcuts: maviRows,
+      },
+      {
         title: "Agents & Triage",
         icon: Layers,
         shortcuts: agentRows,
@@ -327,25 +385,7 @@
       {
         title: "Tasks Board",
         icon: LayoutGrid,
-        shortcuts: [
-          { keys: ["X"], description: "Select or deselect the focused card" },
-          { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
-          { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
-          { keys: ["⌘", "A"], description: "Select all visible cards" },
-          { keys: ["← / →"], description: "Move focused card to previous / next status column" },
-          { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
-          { keys: ["E"], description: "Quick-enhance focused card" },
-          { keys: ["O"], description: "Open single selected task" },
-          { keys: ["/"], description: "Focus task search filter" },
-          { keys: ["N"], description: "Create a new task" },
-          { keys: ["A"], description: "Focus quick-add field" },
-          { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
-          { keys: ["⌘", "Z"], description: "Undo last card deletion" },
-          { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
-        ].map((item) => ({
-          keys: shortcutKeyLabels(item.keys, os),
-          description: shortcutTextLabel(item.description, os),
-        })),
+        shortcuts: tasksRows,
       },
       {
         title: "Fleet",

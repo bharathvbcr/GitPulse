@@ -43,6 +43,7 @@
   import X from "@lucide/svelte/icons/x";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
+  import { registerViewScope } from "../keyboard/viewDispatcher";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -1404,6 +1405,104 @@
       if (back) scheduleRefresh();
     };
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
+    listeners.track(
+      registerViewScope({
+        scope: "tasks",
+        getRoot: () => boardEl,
+        isActive: () => active,
+        requireTargetInRoot: true,
+        excludeTargetSelector: "[role=dialog], .task-editor, .workspace-editor, [data-task-menu], .editor-dock",
+        handlers: {
+          "tasks.toggle_select_space": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            if (e.key === " " && !e.metaKey && !e.ctrlKey && selected.size === 0) return false;
+            selected = toggleSelection(selected, card.id);
+            selectionAnchor = card.id;
+            return true;
+          },
+          "tasks.delete_selected": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (card) {
+              if (opening) return false;
+              if (!selected.has(card.id)) selected = new Set([card.id]);
+              void removeSelected();
+              return true;
+            }
+            if (selected.size > 0) {
+              void removeSelected();
+              return true;
+            }
+            return false;
+          },
+          "tasks.quick_enhance": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            void openQuickEnhance(card.id);
+            return true;
+          },
+          "tasks.toggle_select": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            selected = toggleSelection(selected, card.id);
+            selectionAnchor = card.id;
+            return true;
+          },
+          "tasks.nudge_up": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            void nudgeCard(card, -1);
+            return true;
+          },
+          "tasks.nudge_down": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            void nudgeCard(card, 1);
+            return true;
+          },
+          "tasks.move_prev_column": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            const next = neighborStatus(card.status, -1);
+            if (!next) return true;
+            void moveToEnd(card, next);
+            return true;
+          },
+          "tasks.move_next_column": (e) => {
+            const card = focusedCardFromEvent(e);
+            if (!card || opening) return false;
+            const next = neighborStatus(card.status, 1);
+            if (!next) return true;
+            void moveToEnd(card, next);
+            return true;
+          },
+          "tasks.focus_search": () => {
+            boardEl?.querySelector<HTMLInputElement>("#task-search")?.focus();
+            return true;
+          },
+          "tasks.create": () => {
+            void createTask();
+            return true;
+          },
+          "tasks.focus_quick_add": () => {
+            if (!quickAddEl) return false;
+            quickAddEl.focus();
+            return true;
+          },
+          "tasks.copy_for_agent": () => {
+            if (selected.size === 0) return false;
+            void copyCardsForAgent(selectedCards);
+            return true;
+          },
+          "tasks.open_selected": () => {
+            if (selected.size !== 1) return false;
+            const id = [...selected][0];
+            if (id) void openTask(id);
+            return true;
+          },
+        },
+      }),
+    );
     return () => {
       disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
       // Leaving the board ends the undo window rather than dropping it: the
@@ -2147,6 +2246,16 @@
     e.preventDefault();
     menu = { cards: [], column: status, x: e.clientX, y: e.clientY };
   }
+  function focusedCardFromEvent(e: KeyboardEvent): TaskCard | null {
+    const cardEl = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-task-card]") : null;
+    const id = cardEl?.dataset.cardId;
+    if (!id) return null;
+    for (const col of Object.values(displayColumns)) {
+      const found = col?.items?.find((item) => item.id === id);
+      if (found) return found;
+    }
+    return null;
+  }
   function onCardKeydown(e: KeyboardEvent, card: TaskCard, status: TaskStatus) {
     // A card is not `disabled` while a task opens: a disabled button loses
     // focus, so the editor recorded <body> as its opener and returned focus
@@ -2160,39 +2269,7 @@
       openCardMenu(card, status, pos.x, pos.y);
       return;
     }
-    if (e.key === " " && (e.metaKey || e.ctrlKey || selected.size > 0)) {
-      e.preventDefault();
-      selected = toggleSelection(selected, card.id);
-      selectionAnchor = card.id;
-      return;
-    }
-    if (e.key === "Delete" || e.key === "Backspace") {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!selected.has(card.id)) selected = new Set([card.id]);
-      void removeSelected();
-      return;
-    }
-    if (e.key === "e" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      void openQuickEnhance(card.id);
-      return;
-    }
-    // `x` selects without a modifier. Space only toggles once something is
-    // selected, and Command- or Control-Space belong to the system on macOS,
-    // so without this a keyboard could not start a selection at all.
-    if (e.key.toLowerCase() === "x" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      selected = toggleSelection(selected, card.id);
-      selectionAnchor = card.id;
-      return;
-    }
-    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && e.altKey && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      void nudgeCard(card, e.key === "ArrowUp" ? -1 : 1);
-      return;
-    }
-    if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Home" || e.key === "End") {
+    if (!e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Home" || e.key === "End")) {
       const next = cardNeighbor(e.currentTarget as HTMLElement, e.key);
       if (!next) return;
       e.preventDefault();
@@ -2203,13 +2280,7 @@
         if (!selectionAnchor) selectionAnchor = card.id;
         selected = rangeSelect(ids, selectionAnchor, id);
       }
-      return;
     }
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    const next = neighborStatus(card.status, e.key === "ArrowRight" ? 1 : -1);
-    if (!next) return;
-    void moveToEnd(card, next);
   }
   /**
    * The keyboard move to a neighbouring column. The write reloads the board
@@ -2282,39 +2353,6 @@
       e.preventDefault();
       selected = new Set(flattenVisibleIds(drawnColumns, shown, cardVisible));
       selectionAnchor = [...selected][0] ?? null;
-      return;
-    }
-    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      boardEl.querySelector<HTMLInputElement>("#task-search")?.focus();
-      return;
-    }
-    if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      void createTask();
-      return;
-    }
-    // Only claim the key when there is somewhere to put the cursor. A profile
-    // with no repositories draws no quick-add field, and swallowing `a` there
-    // would make the board eat a keystroke and do nothing with it.
-    if (e.key === "a" && !e.metaKey && !e.ctrlKey && !e.altKey && quickAddEl) {
-      e.preventDefault();
-      quickAddEl.focus();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c" && selected.size > 0) {
-      e.preventDefault();
-      void copyCardsForAgent(selectedCards);
-      return;
-    }
-    if (e.key === "o" && !e.metaKey && !e.ctrlKey && !e.altKey && selected.size === 1) {
-      const id = [...selected][0];
-      if (id) void openTask(id);
-      return;
-    }
-    if ((e.key === "Delete" || e.key === "Backspace") && selected.size > 0) {
-      e.preventDefault();
-      void removeSelected();
     }
   }
   async function applyUpdate(batch: TaskBatch) {

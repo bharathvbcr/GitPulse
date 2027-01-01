@@ -38,12 +38,11 @@ describe("Manvi approval shortcuts", () => {
 describe("Manvi find chord", () => {
   it("is taken only for the focused pane in use, before the app's window handler", () => {
     const pane = read("mavi/MaviPane.svelte");
-    const handler = between(pane, "function onFindChord(", "onMount(");
-    for (const guard of ["event.defaultPrevented", "!focused", "!reachesReader(paneEl)", "!inPane && target !== document.body"]) {
-      expect(handler).toContain(guard);
+    const registration = between(pane, "registerViewScope({", "</script>");
+    for (const guard of ['scope: "view:mavi"', "focused && !showNew && Boolean(timelineRef) && reachesReader(paneEl)", "requireTargetInRoot: true", "allowBodyTarget: true", '"mavi.find_in_thread"']) {
+      expect(registration).toContain(guard);
     }
-    expect(handler).toContain("event.preventDefault();");
-    expect(pane).toContain('document.addEventListener("keydown", onFindChord)');
+    expect(registration).toContain("timelineRef?.openFind();");
   });
 });
 
