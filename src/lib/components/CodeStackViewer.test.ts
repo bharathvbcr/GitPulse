@@ -254,9 +254,9 @@ describe("CodeStackViewer stack sync", () => {
     expect(run).not.toContain("checkoutBranch");
   });
 
-  it("asks where every plain push goes before the first push", () => {
+  it("asks where every push goes before the first push", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    const asked = run.indexOf("await stackPushRemotes(plan, (branch) => readPushDestination(repoPath, branch, true))");
+    const asked = run.indexOf("await stackPushRemotes(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))");
     expect(asked).toBeGreaterThan(run.indexOf("try {"));
     expect(asked).toBeLessThan(run.indexOf("repoStore.push("));
     expect(run).toContain("const pushedTo = push\n");

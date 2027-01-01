@@ -937,6 +937,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A push that names a branch no longer lands on another one.** With
+  `push.default=upstream` on a branch started from `origin/main`, or with a
+  `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
+  branch list, stack sync, "Push to" in the push menu and the first push of the
+  checked-out branch now refuse that push and say where it would go. They also refuse
+  one that such a setting would force. Stack sync asks about every branch before it
+  pushes the first. A setting that is for other branches, or that keeps the full name
+  without forcing, stops no push.
 - **Tabs and lists stay painted while a loaded Mac scrolls them.** The tab strips, the
   sidebar, diffs and other long lists could go blank until the machine caught up. On macOS
   Waylode now scrolls them itself and draws their scrollbars; the wheel, the scroll keys
