@@ -82,7 +82,7 @@ function makeFakeEnv(options: {
   });
 
   const lock = buildSuiteLock({
-    repo: "bharathvbcr/GitPulse",
+    repo: "bharathvbcr/WayLode",
     tag: options.version,
     assets,
     schemas: readSuiteSchemas(REPO_ROOT),
@@ -211,10 +211,10 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
   it("prints suite-lock.json + Sigstore bundle URLs on --dry-run", () => {
     const dryRun = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8" });
     expect(dryRun.status, dryRun.stderr).toBe(0);
-    expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json");
-    expect(dryRun.stdout).toContain("bundle_url:   https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json.sigstore.json");
+    expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/WayLode/releases/download/v1.2.3/suite-lock.json");
+    expect(dryRun.stdout).toContain("bundle_url:   https://github.com/bharathvbcr/WayLode/releases/download/v1.2.3/suite-lock.json.sigstore.json");
     expect(dryRun.stdout).toContain("oidc_issuer:  https://token.actions.githubusercontent.com");
-    expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
+    expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/WayLode/.github/workflows/release.yml@refs/tags/v1.2.3");
   });
 
   it("verifies suite-lock.json with cosign and atomically installs all 14 suite binaries into <prefix>/bin", () => {
@@ -236,7 +236,7 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
 
       const args = readFileSync(env.verifierLog, "utf8");
       expect(args).toContain("verify-blob");
-      expect(args).toContain("--certificate-identity https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
+      expect(args).toContain("--certificate-identity https://github.com/bharathvbcr/WayLode/.github/workflows/release.yml@refs/tags/v1.2.3");
       expect(args).toContain("--certificate-oidc-issuer https://token.actions.githubusercontent.com");
 
       // Default --channel stable persists canonical "oss-stable" in channel.json.
@@ -248,10 +248,10 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
     }
   });
 
-  it("defaults to bharathvbcr/GitPulse, allowlists bharathvbcr/waylode-releases, and persists oss-beta for --channel preview", () => {
+  it("defaults to bharathvbcr/WayLode, allowlists bharathvbcr/waylode-releases, and persists oss-beta for --channel preview", () => {
     const installSh = readFileSync(installShPath, "utf8");
-    expect(installSh).toContain('REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"');
-    expect(installSh).toContain("bharathvbcr/GitPulse|bharathvbcr/waylode-releases|bharathvbcr/GitPulse-labs");
+    expect(installSh).toContain('REPO="${WAYLODE_REPO:-bharathvbcr/WayLode}"');
+    expect(installSh).toContain("bharathvbcr/WayLode|bharathvbcr/waylode-releases|bharathvbcr/WayLode-labs");
 
     const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
     try {
@@ -337,7 +337,7 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
           notes: 'Release notes mentioning {"version":"9.9.9","halted":true}',
           pub_date: "2026-04-01T00:00:00Z",
           platforms: {
-            "darwin-aarch64-app": { signature: "sig", url: "https://github.com/bharathvbcr/GitPulse/releases/download/v1.4.0/app.tar.gz" },
+            "darwin-aarch64-app": { signature: "sig", url: "https://github.com/bharathvbcr/WayLode/releases/download/v1.4.0/app.tar.gz" },
           },
           waylode: {
             schema: 1,
@@ -357,8 +357,8 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
       expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
       expect(dryRun.stdout).toContain("channel:      stable");
       expect(dryRun.stdout).toContain("version:      v1.4.0");
-      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.4.0/suite-lock.json");
-      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.4.0");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/WayLode/releases/download/v1.4.0/suite-lock.json");
+      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/WayLode/.github/workflows/release.yml@refs/tags/v1.4.0");
 
       const installed = spawnSync("/bin/sh", [installShPath, "--prefix", env.prefixDir], {
         encoding: "utf8",
@@ -366,7 +366,7 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
       });
       expect(installed.status, installed.stdout + installed.stderr).toBe(0);
       expect(readFileSync(env.manifestLog, "utf8")).toContain(
-        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json",
+        "https://github.com/bharathvbcr/WayLode/releases/download/update-channels/stable.json",
       );
       expect(readFileSync(env.verifierLog, "utf8")).toContain("@refs/tags/v1.4.0");
       for (const bin of SUITE_BINARIES) {
@@ -405,10 +405,10 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
       expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
       expect(dryRun.stdout).toContain("channel:      preview");
       expect(dryRun.stdout).toContain("version:      v1.5.0-beta.2");
-      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.5.0-beta.2/suite-lock.json");
-      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.5.0-beta.2");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/WayLode/releases/download/v1.5.0-beta.2/suite-lock.json");
+      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/WayLode/.github/workflows/release.yml@refs/tags/v1.5.0-beta.2");
       expect(readFileSync(env.manifestLog, "utf8")).toContain(
-        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/beta.json",
+        "https://github.com/bharathvbcr/WayLode/releases/download/update-channels/beta.json",
       );
     } finally {
       rmSync(env.root, { recursive: true, force: true });
@@ -583,7 +583,7 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
       }
       const args = readFileSync(env.verifierLog, "utf8");
       expect(args).toContain("attestation verify");
-      expect(args).toContain("--signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml");
+      expect(args).toContain("--signer-workflow bharathvbcr/WayLode/.github/workflows/release.yml");
       expect(args).toContain("--cert-oidc-issuer https://token.actions.githubusercontent.com");
     } finally {
       rmSync(env.root, { recursive: true, force: true });
@@ -670,11 +670,11 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain("-Channel preview");
     expect(ps1).toContain("-Version vX.Y.Z");
     expect(ps1).toContain("if (-not $LockIsLocal)");
-    expect(ps1).toContain("bharathvbcr/GitPulse-labs");
+    expect(ps1).toContain("bharathvbcr/WayLode-labs");
   });
 
-  it("defaults to bharathvbcr/GitPulse, allowlists bharathvbcr/waylode-releases, and writes canonical oss-stable/oss-beta to channel.json", () => {
-    expect(ps1).toContain('$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPulse" }');
+  it("defaults to bharathvbcr/WayLode, allowlists bharathvbcr/waylode-releases, and writes canonical oss-stable/oss-beta to channel.json", () => {
+    expect(ps1).toContain('$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/WayLode" }');
     expect(ps1).toContain('"bharathvbcr/waylode-releases"');
     expect(ps1).toContain('$PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }');
     expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');

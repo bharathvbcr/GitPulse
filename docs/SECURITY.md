@@ -1135,7 +1135,7 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
   automatically install application updates.
 - When explicitly enabled under **Settings → Updates**, and on **Check now**, Waylode
   makes one HTTPS `GET` for the signed manifest of its update channel:
-  `https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`,
+  `https://github.com/bharathvbcr/WayLode/releases/download/update-channels/<channel>.json`,
   at most once a day for the automatic check. Its signature is verified against
   the public keys built into the app. An enterprise `policy.json` can move this to
   its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).

@@ -29,7 +29,7 @@ pre-release `X.Y.Z-pre` becomes `X.Y.Z-nightly.D`, a stable `X.Y.Z` becomes
 `X.Y.(Z+1)-nightly.D`.
 
 The manifests are assets of one rolling release, `update-channels`:
-`https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`.
+`https://github.com/bharathvbcr/WayLode/releases/download/update-channels/<channel>.json`.
 Every write recomputes the four channel heads from the published, signature-valid,
 non-withdrawn releases, and a channel never moves to a lower version than the file
 (or its staged `<channel>.json.next`) already holds: a rerun, a late older release
@@ -308,7 +308,7 @@ commit that the tag `nightly-YYYYMMDD` points at. To see exactly what it will do
 without running it:
 
 ```sh
-node scripts/nightly-plan.mjs --repo bharathvbcr/GitPulse    # decision only; writes nothing
+node scripts/nightly-plan.mjs --repo bharathvbcr/WayLode    # decision only; writes nothing
 node scripts/bump-release-version.mjs --nightly 20261202 --dry-run --json
 ```
 

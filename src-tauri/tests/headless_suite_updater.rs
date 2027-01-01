@@ -152,7 +152,7 @@ fn build_headless_manifest(
         meta_json.as_bytes(),
     );
 
-    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let base_url = "https://github.com/bharathvbcr/WayLode";
     let mut platforms = BTreeMap::new();
     platforms.insert(
         platform_key,
@@ -603,12 +603,12 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
         channel: ReleaseChannel::OssStable,
         platform: "linux-x86_64-headless-suite".to_string(),
         url: format!(
-            "https://github.com/bharathvbcr/GitPulse/releases/download/v1.0.0/{archive_name}"
+            "https://github.com/bharathvbcr/WayLode/releases/download/v1.0.0/{archive_name}"
         ),
         signature: sig,
         sha256: sha256_hex(&archive_bytes),
         file_name: archive_name.to_string(),
-        notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v1.0.0".to_string(),
+        notes_url: "https://github.com/bharathvbcr/WayLode/releases/tag/v1.0.0".to_string(),
         critical: false,
     };
     let entitlement = LabsEntitlementState::NotEntitled {
@@ -986,12 +986,12 @@ fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
             channel: ReleaseChannel::OssStable,
             platform: "linux-x86_64-headless-suite".to_string(),
             url: format!(
-                "https://github.com/bharathvbcr/GitPulse/releases/download/v1.0.0/{archive_name}"
+                "https://github.com/bharathvbcr/WayLode/releases/download/v1.0.0/{archive_name}"
             ),
             signature: sig,
             sha256: sha256_hex(&archive_bytes),
             file_name: archive_name.to_string(),
-            notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v1.0.0".to_string(),
+            notes_url: "https://github.com/bharathvbcr/WayLode/releases/tag/v1.0.0".to_string(),
             critical: false,
         };
         let staged = stage_verified_payload(
@@ -1065,7 +1065,7 @@ fn build_desktop_only_manifest(
         "linux-x86_64-appimage".to_string(),
         PlatformTarget {
             url: format!(
-                "https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"
+                "https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{appimage_file}"
             ),
             signature: minisign_ed(signing, key_id, &appimage_file, version, appimage_bytes),
         },
@@ -1088,7 +1088,7 @@ fn build_desktop_only_manifest(
             rollout: RolloutConfig {
                 percent: rollout_percent,
             },
-            notes_url: format!("https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"),
+            notes_url: format!("https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"),
             meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
             meta_sig,
         },
@@ -1137,7 +1137,7 @@ fn desktop_only_manifest_routes_headless_suite_through_sigstore_verified_lockfil
     );
     assert_eq!(
         dec_x64.validated.url,
-        "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/suite-lock.json"
+        "https://github.com/bharathvbcr/WayLode/releases/download/v0.9.0/suite-lock.json"
     );
     assert!(dec_x64.validated.sha256.is_empty());
 
@@ -1272,14 +1272,14 @@ fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
     let valid_lock = serde_json::json!({
         "schema_version": 1,
         "suite_version": "v0.9.0",
-        "repo": "bharathvbcr/GitPulse",
+        "repo": "bharathvbcr/WayLode",
         "schemas": {
             "devmap_store_schema": 45,
             "dc_store_schema": 1,
             "workbench_schema": 1
         },
         "components": {
-            "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.9.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+            "waylode": { "repo": "bharathvbcr/WayLode", "tag": "v0.9.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
             "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
             "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
         },
@@ -1287,7 +1287,7 @@ fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
             "x86_64-unknown-linux-musl": {
                 "assets": [{
                     "name": "waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz",
-                    "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz",
+                    "url": "https://github.com/bharathvbcr/WayLode/releases/download/v0.9.0/waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz",
                     "sha256": archive_sha,
                     "format": "tar.gz",
                     "binaries": ["wl", "wayloded"]
@@ -1296,7 +1296,7 @@ fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
             "aarch64-unknown-linux-musl": {
                 "assets": [{
                     "name": "waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz",
-                    "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz",
+                    "url": "https://github.com/bharathvbcr/WayLode/releases/download/v0.9.0/waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz",
                     "sha256": arm_sha,
                     "format": "tar.gz",
                     "binaries": ["wl", "wayloded"]
