@@ -536,4 +536,47 @@ describe("signed OSS updater routing", () => {
     expect(updateChannelMatches("labs-stable", "stable")).toBe(false);
     expect(updateChannelMatches(null, "stable")).toBe(true);
   });
+
+  it("uses canonical updaterChannelStatus over stale interfaceStore.includeBetaUpdates", async () => {
+    const { updaterChannelStatus } = await import("./updaterClient");
+    const invokeSpy = vi
+      .spyOn(invokeModule, "invoke")
+      .mockResolvedValue(result({ channel: "oss-beta" }) as never);
+
+    interfaceStore.setIncludeBetaUpdates(false);
+    updaterChannelStatus.set({
+      current_version: "0.2.0-beta.2",
+      channel: "oss-beta",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+      rollback_available: false,
+    });
+    await checkForAppUpdate({ manual: true });
+    expect(invokeSpy).toHaveBeenLastCalledWith("cmd_updater_check", {
+      channel: "oss-beta",
+      manual: true,
+      confirmLabsToOssDowngrade: undefined,
+    });
+
+    interfaceStore.setIncludeBetaUpdates(true);
+    updaterChannelStatus.set({
+      current_version: "0.2.0-beta.2",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+      rollback_available: false,
+    });
+    await checkForAppUpdate({ manual: false });
+    expect(invokeSpy).toHaveBeenLastCalledWith("cmd_updater_check", {
+      channel: "oss-stable",
+      manual: false,
+      confirmLabsToOssDowngrade: undefined,
+    });
+  });
 });

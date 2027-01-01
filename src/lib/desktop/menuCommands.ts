@@ -9,7 +9,12 @@ import { toastStore } from "../stores/toastStore";
 import { askText, askConfirm } from "../stores/modalStore";
 import { actionConsequence, actionLabel, isDestructive, type OperationAction } from "../repos/operation";
 import { checkForAppUpdate, describeUpdateCheck } from "../updates/updateCheck";
-import { canUpdateInPlace, getUpdaterChannelStatus } from "../updates/updaterClient";
+import {
+  canUpdateInPlace,
+  getUpdaterChannelStatus,
+  resolveActiveUpdateChannel,
+  updaterChannelStatus,
+} from "../updates/updaterClient";
 import { copyText } from "./clipboard";
 import { openExternal } from "./openExternal";
 import { revealRepository } from "./openInShell";
@@ -165,10 +170,16 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
 }
 
 export async function checkUpdatesFromMenu(): Promise<void> {
-  const expectedChannel = get(interfaceStore).includeBetaUpdates ? "beta" : "stable";
+  const expectedChannel = resolveActiveUpdateChannel(
+    get(updaterChannelStatus),
+    get(interfaceStore).includeBetaUpdates,
+  );
   const result = await checkForAppUpdate({ manual: true });
   const channelStillMatches =
-    (get(interfaceStore).includeBetaUpdates ? "beta" : "stable") === expectedChannel;
+    resolveActiveUpdateChannel(
+      get(updaterChannelStatus),
+      get(interfaceStore).includeBetaUpdates,
+    ) === expectedChannel;
   if (result.checked && channelStillMatches) {
     interfaceStore.markUpdateChecked(Date.now());
   }
@@ -188,6 +199,9 @@ export async function checkUpdatesFromMenu(): Promise<void> {
   }
   if (result.updateAvailable) {
     const channelStatus = await Promise.resolve(getUpdaterChannelStatus()).catch(() => null);
+    if (channelStatus) {
+      updaterChannelStatus.set(channelStatus);
+    }
     if (canUpdateInPlace(channelStatus)) {
       toastStore.action(status.message, "Open Updates", () => {
         const target = typeof window !== "undefined" ? window : globalThis;
