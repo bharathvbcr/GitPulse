@@ -105,14 +105,14 @@ describe("release asset completeness contract", () => {
 
   it("rejects stale, wrong-version, missing, and unexpected assets", async () => {
     const names = expectedAssetNames("0.0.3").filter((name) => !name.endsWith(".dmg"));
-    names.push("Waylode_0.0.2_universal.dmg", "old-release.deb");
+    names.push("Waylode_0.0.2_aarch64.dmg", "old-release.deb");
     const result = inspectReleaseAssets({
       tag: "v0.0.3",
       json: payload("0.0.3", names),
     });
     expect(result.ok).toBe(false);
-    expect(result.violations.join("\n")).toMatch(/missing: Waylode_0\.0\.3_universal\.dmg/);
-    expect(result.violations.join("\n")).toMatch(/unexpected: Waylode_0\.0\.2_universal\.dmg/);
+    expect(result.violations.join("\n")).toMatch(/missing: Waylode_0\.0\.3_aarch64\.dmg/);
+    expect(result.violations.join("\n")).toMatch(/unexpected: Waylode_0\.0\.2_aarch64\.dmg/);
     expect(result.violations.join("\n")).toMatch(/unexpected: old-release\.deb/);
 
     const cli = await runScript("v0.0.3", payload("0.0.3", names));
@@ -155,24 +155,27 @@ describe("release asset completeness contract", () => {
       "utf8",
     ).replaceAll("GitPulse", "Waylode");
     //
-    // That release predates the ARM legs and the attest stage, so its seven
-    // names must all still be expected, and what it lacks must be exactly the
-    // five ARM installers, the signatures and the three supplements added since
-    // — no renamed x64 or universal asset may hide in either list.
+    // That release predates the ARM legs and the attest stage, and its macOS
+    // files were universal. So its five other names must all still be expected,
+    // and what it lacks must be exactly the ARM installers (the macOS ones are
+    // among them), the signatures and the supplements added since: no renamed
+    // x64 asset may hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
-    expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
+    expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([
+      "unexpected: Waylode_0.0.3_universal.app.tar.gz",
+      "unexpected: Waylode_0.0.3_universal.dmg",
+    ]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const headless = expectedHeadlessCliNames("0.0.3");
     const suites = expectedSuiteArchiveNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
-    const pkg = "Waylode_0.0.3_universal.pkg";
-    expect(arm).toHaveLength(5);
-    expect(headless).toHaveLength(6);
-    expect(suites).toHaveLength(6);
-    expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...suites, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && name !== pkg));
+    expect(arm).toHaveLength(8);
+    expect(headless).toHaveLength(5);
+    expect(suites).toHaveLength(5);
+    expect(result.violations.filter((violation) => violation.startsWith("missing: ")).map((violation) => violation.slice("missing: ".length)).sort())
+      .toEqual([...arm, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...suites, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
+    expect(result.actual.filter((name) => !name.includes("_universal."))).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
     // Signatures arrived with the updater: 7 for a stable release (macOS app
     // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
     // dmg, deb or rpm.
@@ -190,7 +193,7 @@ describe("release asset completeness contract", () => {
     );
     const result = inspectReleaseAssets({ tag: "v0.0.2", json: payload });
     expect(result.ok).toBe(false);
-    expect(result.violations).toContain("missing: Waylode_0.0.2_universal.app.tar.gz");
+    expect(result.violations).toContain("missing: Waylode_0.0.2_aarch64.app.tar.gz");
     expect(result.violations).toContain("unexpected: GitPulse_universal.app.tar.gz");
   });
 
@@ -293,7 +296,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(44); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
+    expect(betaDraft).toHaveLength(42); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -473,7 +476,6 @@ describe("headless suite archives", () => {
       "aarch64-apple-darwin",
       "aarch64-pc-windows-msvc",
       "aarch64-unknown-linux-musl",
-      "x86_64-apple-darwin",
       "x86_64-pc-windows-msvc",
       "x86_64-unknown-linux-musl",
     ]);
@@ -482,7 +484,6 @@ describe("headless suite archives", () => {
       "waylode-suite-1.2.3-aarch64-apple-darwin.tar.gz",
       "waylode-suite-1.2.3-aarch64-pc-windows-msvc.zip",
       "waylode-suite-1.2.3-aarch64-unknown-linux-musl.tar.gz",
-      "waylode-suite-1.2.3-x86_64-apple-darwin.tar.gz",
       "waylode-suite-1.2.3-x86_64-pc-windows-msvc.zip",
       "waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz",
     ]);
@@ -572,6 +573,14 @@ function fat(cpus: number[]): Buffer {
   return head;
 }
 const universal = () => fat([ARM64, X86_64]);
+/** A thin 64-bit Mach-O program, as the macOS release ships them for arm64. */
+function thin(cpu = ARM64, filetype = 2): Buffer {
+  const out = Buffer.alloc(32);
+  out.writeUInt32LE(0xfeedfacf, 0);
+  out.writeUInt32LE(cpu, 4);
+  out.writeUInt32LE(filetype, 12);
+  return out;
+}
 function elf(machine: number): Buffer {
   const out = Buffer.alloc(64);
   out.writeUInt32BE(0x7f454c46, 0);
@@ -658,7 +667,7 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
       const body = override instanceof Buffer ? override
         : gzipSync(tarball(
           tarEntry("./Waylode.app/Contents/Info.plist", infoPlist(), { mode: 0o644 }),
-          ...bins.map((bin) => tarEntry(`./Waylode.app/Contents/MacOS/${bin}`, universal())),
+          ...bins.map((bin) => tarEntry(`./Waylode.app/Contents/MacOS/${bin}`, thin())),
         ));
       writeFileSync(target, body);
     } else if (spec.format === "deb") {
@@ -694,7 +703,7 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
 }
 const check = (made: Awaited<ReturnType<typeof bundles>>, binaries = BINS, extra: Record<string, unknown> = {}) =>
   inspectBundleContents({ version: VERSION, binaries, files: made.files, extract: made.extract, ...extra });
-const MAC = `Waylode_${VERSION}_universal.app.tar.gz`;
+const MAC = `Waylode_${VERSION}_aarch64.app.tar.gz`;
 const DEB = `Waylode_${VERSION}_amd64.deb`;
 const DEB_ARM = `Waylode_${VERSION}_arm64.deb`;
 const MSI = `Waylode_${VERSION}_x64_en-US.msi`;
@@ -702,7 +711,7 @@ const MSI_ARM = `Waylode_${VERSION}_arm64_en-US.msi`;
 const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
-const macBin = (bin: string, data = universal(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
+const macBin = (bin: string, data = thin(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
 const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version) =>
   tarEntry("Waylode.app/Contents/Info.plist", infoPlist(version, identifier, bundleVersion), { mode: 0o644 });
 const allMacBins = (skip = "") => [
@@ -883,7 +892,7 @@ describe("bundle contents", () => {
     const specs = bundleSpecs(VERSION);
     expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort());
     for (const spec of specs) expect(expectedInstallerNames(VERSION)).toContain(spec.asset);
-    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(3);
+    expect(specs.filter((spec) => spec.arch === "arm64").map((spec) => spec.asset).sort()).toEqual([MAC, DEB_ARM, MSI_ARM, NSIS_ARM].sort());
   });
 
   it("passes when every installer holds every binary, and states what was not opened", async () => {
@@ -928,10 +937,10 @@ describe("bundle contents", () => {
   });
 
   describe("architecture", () => {
-    it("fails a thin Mach-O in the universal archive, in either arch", async () => {
-      for (const thin of [fat([ARM64]), fat([X86_64]), fat([ARM64, X86_64, 7]), fat([ARM64, ARM64]), elf(0x3e)]) {
-        const result = check(await bundles({ [MAC]: macTar(...allMacBins("wayloded"), macBin("wayloded", thin)) }));
-        expect(result.violations, String(thin.subarray(0, 12).toString("hex"))).toEqual([`${MAC}: wrong-arch: wayloded`]);
+    it("fails an Intel, universal or other program in the macOS archive, which is for Apple silicon alone", async () => {
+      for (const wrong of [thin(X86_64), thin(ARM64, 6), thin().subarray(0, 12), universal(), fat([ARM64]), fat([X86_64]), elf(0xb7)]) {
+        const result = check(await bundles({ [MAC]: macTar(...allMacBins("wayloded"), macBin("wayloded", wrong)) }));
+        expect(result.violations, String(wrong.subarray(0, 16).toString("hex"))).toEqual([`${MAC}: wrong-arch: wayloded`]);
       }
     });
 
@@ -971,7 +980,7 @@ describe("bundle contents", () => {
         ["symlink", tarEntry("Waylode.app/Contents/MacOS/waylode-hook", Buffer.alloc(0), { type: "2" })],
         ["hardlink", tarEntry("Waylode.app/Contents/MacOS/waylode-hook", Buffer.alloc(0), { type: "1" })],
         ["empty", macBin("waylode-hook", Buffer.alloc(0))],
-        ["not-executable", macBin("waylode-hook", universal(), { mode: 0o644 })],
+        ["not-executable", macBin("waylode-hook", thin(), { mode: 0o644 })],
         ["not-regular", tarEntry("Waylode.app/Contents/MacOS/waylode-hook", Buffer.alloc(0), { type: "5" })],
       ];
       for (const [violation, entry] of cases) {
@@ -980,19 +989,19 @@ describe("bundle contents", () => {
     });
 
     it("fails a binary listed twice, however the second copy is spelled", async () => {
-      const dup = check(await bundles({ [MAC]: macTar(...allMacBins(), tarEntry("./Waylode.app/Contents/MacOS/waylode-hook", universal())) }));
+      const dup = check(await bundles({ [MAC]: macTar(...allMacBins(), tarEntry("./Waylode.app/Contents/MacOS/waylode-hook", thin())) }));
       expect(dup.violations).toEqual([`${MAC}: duplicate: waylode-hook`]);
     });
 
     it("fails a path that climbs out of the archive", async () => {
-      const result = check(await bundles({ [MAC]: macTar(...allMacBins(), tarEntry("Waylode.app/../../evil", universal())) }));
+      const result = check(await bundles({ [MAC]: macTar(...allMacBins(), tarEntry("Waylode.app/../../evil", thin())) }));
       expect(result.violations).toEqual([`${MAC}: unsafe-path: Waylode.app/../../evil`]);
     });
 
     it("counts the path an extractor would write: a pax path counts, and a decoy header name does not", async () => {
-      const smuggled = paxEntry({ path: "Waylode.app/Contents/MacOS/waylode-hook" }, "decoy", universal());
+      const smuggled = paxEntry({ path: "Waylode.app/Contents/MacOS/waylode-hook" }, "decoy", thin());
       expect(check(await bundles({ [MAC]: macTar(...allMacBins("waylode-hook"), smuggled) })).violations).toEqual([]);
-      const redirected = paxEntry({ path: "somewhere/else" }, "Waylode.app/Contents/MacOS/waylode-hook", universal());
+      const redirected = paxEntry({ path: "somewhere/else" }, "Waylode.app/Contents/MacOS/waylode-hook", thin());
       expect(check(await bundles({ [MAC]: macTar(...allMacBins("waylode-hook"), redirected) })).violations).toEqual([`${MAC}: missing: waylode-hook`]);
     });
 
@@ -1000,13 +1009,13 @@ describe("bundle contents", () => {
       const longName = `Waylode.app/Contents/MacOS/${"x".repeat(120)}`;
       const entry = Buffer.concat([
         tarEntry("././@LongLink", Buffer.from(`Waylode.app/Contents/MacOS/waylode-hook\0`), { type: "L", mode: 0o644 }),
-        tarEntry(longName.slice(0, 100), universal()),
+        tarEntry(longName.slice(0, 100), thin()),
       ]);
       expect(check(await bundles({ [MAC]: macTar(...allMacBins("waylode-hook"), entry) })).violations).toEqual([]);
     });
 
     it("refuses an archive whose sizes lie, whose checksum is wrong, or that never ends", async () => {
-      const lying = macTar(...allMacBins("waylode-hook"), tarEntry("Waylode.app/Contents/MacOS/waylode-hook", universal(), { declaredSize: 4_000_000 }));
+      const lying = macTar(...allMacBins("waylode-hook"), tarEntry("Waylode.app/Contents/MacOS/waylode-hook", thin(), { declaredSize: 4_000_000 }));
       const corrupt = Buffer.from(tarball(...allMacBins()));
       corrupt[0] ^= 0xff;
       const unterminated = Buffer.concat(allMacBins());
@@ -1309,8 +1318,8 @@ describe("bundle contents: adversarial bundles", () => {
       for (const entry of [
         macBin("waylode-hook.bak"),
         macBin("xwaylode-hook"),
-        tarEntry("Waylode.app/Contents/Resources/waylode-hook", universal()),
-        tarEntry("Waylode.app//Contents/MacOS/waylode-hook", universal()),
+        tarEntry("Waylode.app/Contents/Resources/waylode-hook", thin()),
+        tarEntry("Waylode.app//Contents/MacOS/waylode-hook", thin()),
       ]) {
         const result = check(await bundles({ [MAC]: macTar(...allMacBins("waylode-hook"), entry) }));
         expect(result.violations).toEqual([`${MAC}: missing: waylode-hook`]);
@@ -1320,7 +1329,7 @@ describe("bundle contents: adversarial bundles", () => {
     it("HOLDS: a path with spaces and non-ASCII names, and a ustar prefix split, are read", async () => {
       const body = macTar(
         ...allMacBins("waylode-hook"),
-        prefixedEntry("Waylode.app/Contents", "MacOS/waylode-hook", universal()),
+        prefixedEntry("Waylode.app/Contents", "MacOS/waylode-hook", thin()),
         tarEntry("Waylode.app/Contents/Resources/é file 日本.txt", Buffer.from("x"), { mode: 0o644 }),
       );
       expect(check(await bundles({ [MAC]: body })).violations).toEqual([]);
@@ -1374,15 +1383,7 @@ describe("bundle contents: adversarial bundles", () => {
 // POSIX-only: a .app bundle is a macOS artifact whose executables are told apart by mode bits
 // (and its symlinks need no privilege); NTFS reports 0o666 for every file, so nothing there is executable.
 describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
-  function thinMachO(cpu = ARM64): Buffer {
-    const out = Buffer.alloc(32);
-    out.writeUInt32LE(0xfeedfacf, 0);
-    out.writeUInt32LE(cpu, 4);
-    out.writeUInt32LE(2, 12);
-    return out;
-  }
-
-  function makeApp(mutate?: (appDir: string) => void, bins = BINS, machO: () => Buffer = thinMachO): string {
+  function makeApp(mutate?: (appDir: string) => void, bins = BINS, machO: () => Buffer = thin): string {
     const parent = mkdtempSync(path.join(tmpdir(), "waylode-app-"));
     tempDirs.push(parent);
     const appDir = path.join(parent, "Waylode.app");
@@ -1403,15 +1404,19 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     return appDir;
   }
 
-  it("passes on a clean thin or universal .app bundle and checks universal mode when requested", () => {
-    const thinApp = makeApp(undefined, BINS, () => thinMachO(ARM64));
+  it("passes on a clean arm64 .app bundle, and refuses an Intel or universal one as a release", () => {
+    const thinApp = makeApp(undefined, BINS, () => thin(ARM64));
     expect(inspectAppBundle({ appPath: thinApp, binaries: BINS })).toEqual({ ok: true, invalid: false, violations: [] });
-    const thinAsUniversal = inspectAppBundle({ appPath: thinApp, binaries: BINS, universal: true });
-    expect(thinAsUniversal.ok).toBe(false);
-    expect(thinAsUniversal.violations).toEqual(BINS.map((bin) => `wrong-arch: ${bin}`));
+    expect(inspectAppBundle({ appPath: thinApp, binaries: BINS, requireArm64: true })).toEqual({ ok: true, invalid: false, violations: [] });
 
+    // A local build on an Intel Mac can be inspected; it is not what a release ships.
+    const wrongArch = BINS.map((bin) => `wrong-arch: ${bin}`);
+    const intelApp = makeApp(undefined, BINS, () => thin(X86_64));
+    expect(inspectAppBundle({ appPath: intelApp, binaries: BINS }).ok).toBe(true);
+    expect(inspectAppBundle({ appPath: intelApp, binaries: BINS, requireArm64: true }).violations).toEqual(wrongArch);
     const fatApp = makeApp(undefined, BINS, universal);
-    expect(inspectAppBundle({ appPath: fatApp, binaries: BINS, universal: true })).toEqual({ ok: true, invalid: false, violations: [] });
+    expect(inspectAppBundle({ appPath: fatApp, binaries: BINS }).violations).toEqual(wrongArch);
+    expect(inspectAppBundle({ appPath: fatApp, binaries: BINS, requireArm64: true }).violations).toEqual(wrongArch);
 
     const wrongMeta = makeApp((appDir) => {
       writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("9.9.9", "com.legacy.app", "8.8.8"));
@@ -1565,8 +1570,8 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     const combinedErr = await execFileAsync(process.execPath, [scriptPath, "--app", cleanApp, "--tag", "v1.2.3"]).catch((error) => error);
     expect(combinedErr.code).toBe(2);
 
-    const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
-    expect(universalOnlyErr.code).toBe(2);
+    const arm64OnlyErr = await execFileAsync(process.execPath, [scriptPath, "--arm64"]).catch((error) => error);
+    expect(arm64OnlyErr.code).toBe(2);
   });
 });
 
@@ -1581,7 +1586,7 @@ describe("signed updater assets and the nightly installer set", () => {
       `Waylode_${stable}_amd64.AppImage`,
       `Waylode_${stable}_arm64-setup.exe`,
       `Waylode_${stable}_arm64_en-US.msi`,
-      `Waylode_${stable}_universal.app.tar.gz`,
+      `Waylode_${stable}_aarch64.app.tar.gz`,
       `Waylode_${stable}_x64-setup.exe`,
       `Waylode_${stable}_x64_en-US.msi`,
     ].sort());
@@ -1610,8 +1615,8 @@ describe("signed updater assets and the nightly installer set", () => {
       `Waylode_${nightly}_aarch64.AppImage`,
       `Waylode_${nightly}_amd64.AppImage`,
       `Waylode_${nightly}_arm64-setup.exe`,
-      `Waylode_${nightly}_universal.app.tar.gz`,
-      `Waylode_${nightly}_universal.dmg`,
+      `Waylode_${nightly}_aarch64.app.tar.gz`,
+      `Waylode_${nightly}_aarch64.dmg`,
       `Waylode_${nightly}_x64-setup.exe`,
     ].sort());
     expect(expectedSignatureNames(nightly)).toHaveLength(6); // 5 payloads + the update metadata
@@ -1701,17 +1706,17 @@ describe("signed updater assets and the nightly installer set", () => {
     const ok = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
     expect(ok.ok).toBe(true);
     expect(ok.violations).toEqual([]);
-    expect(ok.checked).toContain(`Waylode_${stable}_universal.pkg`);
+    expect(ok.checked).toContain(`Waylode_${stable}_aarch64.pkg`);
     expect(ok.checked).toContain(`Waylode_${stable}_amd64.deb.asc`);
 
     // Missing .pkg fails verification.
-    rmSync(path.join(dir, `Waylode_${stable}_universal.pkg`));
+    rmSync(path.join(dir, `Waylode_${stable}_aarch64.pkg`));
     const missingPkg = verifyOsSignatures({ dir, version: stable, platform: "linux" });
     expect(missingPkg.ok).toBe(false);
-    expect(missingPkg.violations.join("\n")).toContain(`Waylode_${stable}_universal.pkg`);
+    expect(missingPkg.violations.join("\n")).toContain(`Waylode_${stable}_aarch64.pkg`);
 
     // Unsigned PE .exe fails when requireAuthenticode is enabled.
-    writeFileSync(path.join(dir, `Waylode_${stable}_universal.pkg`), "signed-pkg");
+    writeFileSync(path.join(dir, `Waylode_${stable}_aarch64.pkg`), "signed-pkg");
     writeFileSync(path.join(dir, `Waylode_${stable}_x64-setup.exe`), unsignedPe);
     const unsignedWin = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
     expect(unsignedWin.ok).toBe(false);

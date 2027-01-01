@@ -59,7 +59,7 @@ Platform keys carry the installer suffix that tauri-plugin-updater tries first
 
 | Key | Payload |
 |---|---|
-| `darwin-aarch64-app`, `darwin-x86_64-app` | the universal `Waylode_<v>_universal.app.tar.gz` |
+| `darwin-aarch64-app` | `Waylode_<v>_aarch64.app.tar.gz` |
 | `windows-x86_64-nsis`, `windows-aarch64-nsis` | `Waylode_<v>_x64-setup.exe`, `Waylode_<v>_arm64-setup.exe` |
 | `windows-x86_64-msi`, `windows-aarch64-msi` (stable only) | `Waylode_<v>_x64_en-US.msi`, `Waylode_<v>_arm64_en-US.msi` |
 | `linux-x86_64-appimage`, `linux-aarch64-appimage` | `Waylode_<v>_amd64.AppImage`, `Waylode_<v>_aarch64.AppImage` |

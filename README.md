@@ -64,7 +64,7 @@ The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/
 
 | Platform | Status |
 | --- | --- |
-| macOS | Developed and tested here. Signed and notarized from beta.2 |
+| macOS | Developed and tested here. Signed and notarized from beta.2, which needs a Mac with Apple silicon |
 | Windows | From beta.2. Built and tested in CI, with one scripted run on Windows 11 x64. Not code-signed |
 | Linux | From beta.2. Built and tested in CI, never tested by hand |
 

@@ -28,11 +28,6 @@ if [[ "$target" == *-linux-musl ]]; then
   done
 fi
 
-if [[ "$target" == x86_64-apple-darwin ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-  echo "::warning::the x86_64 programs were NOT started: this runner cannot run them (no Rosetta)"
-  exit 0
-fi
-
 for bin in "$@"; do
   case "$bin" in
     manvi-desktop)

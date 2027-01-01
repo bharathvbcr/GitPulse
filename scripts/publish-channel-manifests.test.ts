@@ -79,12 +79,12 @@ describe("the body of an upload", () => {
 describe("platform keys", () => {
   it("are installer-suffixed only, name every signed installer including ARM, with the MSI keys on stable releases alone", () => {
     expect(Object.keys(platformAssets("0.2.6")).sort()).toEqual([
-      "darwin-aarch64-app", "darwin-x86_64-app", "linux-aarch64-appimage", "linux-x86_64-appimage",
+      "darwin-aarch64-app", "linux-aarch64-appimage", "linux-x86_64-appimage",
       "windows-aarch64-msi", "windows-aarch64-nsis", "windows-x86_64-msi", "windows-x86_64-nsis",
     ]);
     for (const v of ["0.2.6-beta.1", NIGHT]) {
       expect(Object.keys(platformAssets(v)).sort()).toEqual([
-        "darwin-aarch64-app", "darwin-x86_64-app", "linux-aarch64-appimage", "linux-x86_64-appimage", "windows-aarch64-nsis", "windows-x86_64-nsis",
+        "darwin-aarch64-app", "linux-aarch64-appimage", "linux-x86_64-appimage", "windows-aarch64-nsis", "windows-x86_64-nsis",
       ]);
     }
   });

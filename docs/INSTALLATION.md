@@ -11,7 +11,7 @@ From beta.2, a beta has these installers, named `Waylode_0.2.0-beta.2_<platform>
 
 | Machine | Download |
 | --- | --- |
-| Mac, Apple Silicon or Intel | `Waylode_0.2.0-beta.2_universal.dmg` |
+| Mac with Apple silicon (M1 or later) | `Waylode_0.2.0-beta.2_aarch64.dmg` |
 | Windows, x64 (Intel or AMD) | `Waylode_0.2.0-beta.2_x64-setup.exe`, or `Waylode_0.2.0-beta.2_x64_en-US.msi` |
 | Windows, arm64 | `Waylode_0.2.0-beta.2_arm64-setup.exe`, or `Waylode_0.2.0-beta.2_arm64_en-US.msi` |
 | Linux | `Waylode_0.2.0-beta.2_amd64.deb`, `_arm64.deb`, `_amd64.AppImage` or `_aarch64.AppImage` |
@@ -25,7 +25,7 @@ checkout and do not establish which release is publicly available.
 
 | Platform | Release target | Package |
 | --- | --- | --- |
-| macOS | Universal: Apple Silicon (`arm64`) and Intel (`x86_64`) | `.dmg` |
+| macOS | Apple silicon (`arm64`); there is no version for Intel Macs | `.dmg` |
 | Linux | `x86_64` and `aarch64`; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` (`.rpm` on stable releases) |
 | Windows | `x64` and `arm64`; Windows 10/11 | `.msi`, `.exe` |
 
