@@ -11,6 +11,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Fixed
+
+- **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
+  again.** It could fail with "index.lock: File exists", because Windows gave another
+  place for the file being deleted.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
