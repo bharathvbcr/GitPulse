@@ -396,11 +396,10 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
 
-it("runs the macOS universal build through the package tauri script so PATH shims are reached", () => {
+it("runs the macOS build through the package tauri script so the codesign shim is reached", () => {
   // tauri-action finds bun.lock and runs `bun tauri`, which resolves to the
   // package.json tauri script, only when the action does not set tauriScript. That script is scripts/tauri.mjs,
-  // which prepends scripts/bin so lipo and codesign wrap the system tools.
-  // Override either and the next universal release dies at bundling/signing.
+  // which prepends scripts/bin so its codesign wraps the system tool.
   expect(workflow).not.toMatch(/^\s*tauriScript:/m);
   expect(buildWorkflow).not.toMatch(/^\s*tauriScript:/m);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -766,13 +765,11 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   }
 });
 
-it("builds macOS as one frontend, two compiles that embed it, and a bundle that compiles nothing", () => {
-  // A `--target universal-apple-darwin` build compiles the architectures one after the
-  // other in one job. Side by side they cost the slower one, but every `vite build` gets
-  // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
-  // different frontend in each half of the app. The frontend is built once and shared.
-  expect(buildWorkflow).not.toContain("args: '--target universal-apple-darwin'");
-  expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
+it("builds macOS for Apple silicon as one frontend, a compile that embeds it, and a bundle that compiles nothing", () => {
+  // No release job builds, downloads or names anything for Intel Macs.
+  for (const [name, source] of Object.entries({ workflow, buildWorkflow, signWorkflow, downloadAction })) {
+    expect(source, name).not.toMatch(/x86_64-apple-darwin|universal-apple-darwin|macos-[a-z0-9-]*intel|_universal\./);
+  }
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
@@ -784,7 +781,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(frontend).toContain("name: macos-frontend-dist");
 
   const arch = buildJob("macos-arch");
-  expect(arch).toContain("triple: [aarch64-apple-darwin, x86_64-apple-darwin]");
+  expect(arch).toContain("triple: [aarch64-apple-darwin]");
   expect(arch).toContain("targets: ${{ matrix.triple }}");
   expect(arch).not.toMatch(/bun run build$/m);
   expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
@@ -801,14 +798,12 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(arch).toContain("if (archs !== expected) throw new Error");
 
   const bundle = buildJob("macos-bundle");
-  expect(bundle).toContain("pattern: macos-bins-*");
-  // Stitched by the repository wrapper, which builds every other [[bin]] from the main one.
-  expect(bundle).toContain('scripts/bin/lipo -create -output "$out/$main"');
-  expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
-  expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
+  expect(bundle).toContain("name: macos-bins-aarch64-apple-darwin\n");
+  expect(bundle).toContain('if [ "$archs" != arm64 ]; then');
+  expect(bundle).toContain("bun tauri bundle --target aarch64-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
-  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
+  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
+  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. sign and publish fetch the installers through
   // the download-release-assets action, each artifact by its exact name, and
@@ -1120,7 +1115,7 @@ it("verifies per-leg installer names, macOS app bundle integrity, and release wa
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = buildJob("build");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
   expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs.preflight.result");

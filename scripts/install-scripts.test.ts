@@ -23,7 +23,7 @@ function currentTarget(): string {
   const isDarwin = process.platform === "darwin";
   const isArm = process.arch === "arm64";
   if (isDarwin) {
-    return isArm ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+    return "aarch64-apple-darwin";
   }
   return isArm ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
 }
@@ -199,6 +199,41 @@ describe("distribution/install.sh on any host with sh", () => {
       // No winget package exists (issue #18): the `GitPulse` winget lists is another publisher's app.
       expect(res.stderr).not.toMatch(/winget/i);
       expect(res.stderr).toContain("distribution/install.ps1");
+    } finally {
+      rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("refuses an Intel Mac, and takes a shell under Rosetta for the Apple silicon Mac it runs on", () => {
+    const fakeBin = mkdtempSync(path.join(tmpdir(), "waylode-fake-mac-"));
+    try {
+      const run = (translated: string) => {
+        writeFileSync(path.join(fakeBin, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; esac\n', { mode: 0o755 });
+        writeFileSync(path.join(fakeBin, "sysctl"), `#!/bin/sh\n${translated}\n`, { mode: 0o755 });
+        return spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
+        });
+      };
+      // An Intel Mac either has no such key or answers 0.
+      for (const answer of ["exit 1", "echo 0"]) {
+        const intel = run(answer);
+        expect(intel.status, intel.stdout + intel.stderr).toBe(1);
+        expect(intel.stderr).toContain("there is no version for Intel Macs");
+      }
+      const rosetta = run('[ "$2" = hw.optional.arm64 ] && echo 1');
+      expect(rosetta.status, rosetta.stderr).toBe(0);
+      expect(rosetta.stdout).toMatch(/^target: +aarch64-apple-darwin$/m);
+      if (process.platform === "darwin" && process.arch === "arm64") {
+        // The real sysctl answers too, when PATH has no /usr/sbin.
+        rmSync(path.join(fakeBin, "sysctl"));
+        const shortPath = spawnSync("/bin/sh", [installShPath, "--version", "v1.2.3", "--dry-run"], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${fakeBin}:/usr/bin:/bin` },
+        });
+        expect(shortPath.status, shortPath.stderr).toBe(0);
+        expect(shortPath.stdout).toMatch(/^target: +aarch64-apple-darwin$/m);
+      }
     } finally {
       rmSync(fakeBin, { recursive: true, force: true });
     }

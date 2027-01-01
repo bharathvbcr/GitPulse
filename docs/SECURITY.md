@@ -1118,7 +1118,7 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
 - When Unix domain sockets are unavailable (such as on Windows), `notify` reports `unsupported` once per invocation and exits 0 cleanly.
 
 ### CI & Release Pipeline Integrity
-- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (fat arm64 + x86_64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
+- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (arm64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
 - **Workflow Pipeline Safety**: `check-workflows.mjs` enforces the `no-pipe-to-shell` rule, rejecting any workflow that pipes downloaded scripts directly into a shell. Actionlint installation is pinned by SHA-256 release tarball checksums.
 
 ### Fuzzing

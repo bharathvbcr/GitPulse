@@ -500,9 +500,6 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            archive: tar.gz
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -638,11 +635,6 @@ jobs:
             runner: macos-15
             goos: darwin
             goarch: arm64
-            archive_ext: tar.gz
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            goos: darwin
-            goarch: amd64
             archive_ext: tar.gz
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
@@ -1075,12 +1067,6 @@ jobs:
           name: release-assets-cli-aarch64-apple-darwin
           path: ${{ runner.temp }}/release-assets
 
-      - name: Download Headless CLI Archive (x86_64-apple-darwin)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-assets-cli-x86_64-apple-darwin
-          path: ${{ runner.temp }}/release-assets
-
       - name: Download Headless CLI Archive (x86_64-pc-windows-msvc)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1109,12 +1095,6 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets-headless-suite-aarch64-apple-darwin
-          path: ${{ runner.temp }}/release-assets
-
-      - name: Download Headless Suite Archive (x86_64-apple-darwin)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-assets-headless-suite-x86_64-apple-darwin
           path: ${{ runner.temp }}/release-assets
 
       - name: Download Headless Suite Archive (x86_64-pc-windows-msvc)

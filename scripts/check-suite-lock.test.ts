@@ -48,7 +48,8 @@ describe("suite-lock.json contract and validator", () => {
     expect(SUITE_BINARIES).toContain("waylode-rustc");
     expect(SUITE_BINARIES).toContain("dc-compat");
     expect(LINUX_SUITE_BINARIES).toEqual(["manvi-proxy-bridge"]);
-    expect(REQUIRED_TARGETS).toHaveLength(6);
+    expect(REQUIRED_TARGETS).toHaveLength(5);
+    expect(REQUIRED_TARGETS.filter((target) => target.endsWith("-apple-darwin"))).toEqual(["aarch64-apple-darwin"]);
     for (const target of REQUIRED_TARGETS) {
       const bins = lock.targets[target].assets[0].binaries;
       if (target.includes("linux")) {

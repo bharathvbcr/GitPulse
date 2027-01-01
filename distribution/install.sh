@@ -139,7 +139,13 @@ case "$OS" in
   Darwin)
     case "$ARCH" in
       arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
-      x86_64|amd64)  TARGET="x86_64-apple-darwin" ;;
+      # A shell under Rosetta says x86_64 on an Apple silicon Mac, so ask the
+      # hardware. sysctl is in /usr/sbin, which not every PATH has.
+      x86_64|amd64)
+        [ "$(PATH="$PATH:/usr/sbin" sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] \
+          || die "Waylode needs a Mac with Apple silicon; there is no version for Intel Macs"
+        TARGET="aarch64-apple-darwin"
+        ;;
       *) die "unsupported macOS architecture: $ARCH" ;;
     esac
     ;;

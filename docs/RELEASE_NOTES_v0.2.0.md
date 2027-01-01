@@ -72,6 +72,8 @@ These are the most important changes. Several of them stop Waylode from removing
 
 ## Upgrade to beta 2
 
+On a Mac, beta 2 needs Apple silicon (M1 or later). Beta 1 also ran on Intel Macs; there is no newer version for them. On an Intel Mac, skip the steps below: the other programs upgrade the task board, and beta 1 cannot open it afterwards.
+
 **Before you upgrade from beta 1**
 
 1. In projects with submodules, do not let beta 1 remove a worktree after a merge. Keep the worktree, or push the submodule's commits first.
