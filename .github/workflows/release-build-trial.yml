@@ -1,0 +1,378 @@
+# A trial of the release's builds, run by pushing the branch below. It builds
+# what a release builds and can publish and sign nothing: a read-only token and
+# no secret. Delete the branch once it has been read; this file is not for main.
+# Without the macOS parts: those are built on a Mac from the same tree.
+name: Release Build Trial
+
+on:
+  push:
+    branches: ['trial/release-builds-5']
+
+permissions:
+  contents: read
+
+env:
+  # What release.yml takes from the tag; this trial has none.
+  RELEASE_TAG: v0.2.0-beta.2
+  DEVMAP_REV: 27c90537784459162d8a12a1540f0f12253b1ba6
+  MANVI_REV: 4bb9a22f394896790346d375c7cb05898b43005b
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-installers.yml
+    with:
+      commit: ${{ github.sha }}
+      retention-days: 1
+
+  # release.yml's two inline jobs, copied from its text. What differs is the
+  # wait for its pre-flight, the commit checked out and the artifacts' days.
+  headless-cli:
+    name: Headless CLI (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install musl toolchain (Linux)
+        if: startsWith(matrix.runner, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.target }}
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
+      - name: Build Headless CLI Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+          elif [[ "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
+            export CC_aarch64_unknown_linux_musl=musl-gcc
+          fi
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
+
+      - name: Package Headless CLI Archive
+        shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version)')"
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          STAGE_DIR="${RUNNER_TEMP}/cli-stage"
+          rm -rf "$OUT_DIR" "$STAGE_DIR"
+          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+          EXE=""
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            EXE=".exe"
+          fi
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
+            cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
+          done
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
+          ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
+          else
+            chmod +x "${STAGE_DIR}"/*
+            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
+          fi
+          ls -lh "${OUT_DIR}/${ASSET}"
+          echo "Staged headless CLI archive: ${ASSET}"
+
+      - name: Upload Headless CLI Archive Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
+  headless-suite:
+    name: Headless Suite (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+            goos: linux
+            goarch: amd64
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+            goos: linux
+            goarch: arm64
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            archive_ext: zip
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            archive_ext: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    steps:
+      # By tag, then compared with the commit preflight identified: see the
+      # tests job for why the commit output is not checked out directly.
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Read Companion Pins
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          DC_COMPAT_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
+          MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          if [ "$DC_COMPAT_REV" != "$DEVMAP_REV" ]; then
+            echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
+            exit 1
+          fi
+          {
+            echo "devmap_rev=$DEVMAP_REV"
+            echo "dc_compat_rev=$DC_COMPAT_REV"
+            echo "manvi_rev=$MANVI_REV"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout DevCouncil Sidecar Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: ${{ steps.pins.outputs.devmap_rev }}
+          path: _suite_deps/DevCouncil
+          persist-credentials: false
+
+      - name: Checkout Manvi Sidecar Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/Manvi
+          ref: ${{ steps.pins.outputs.manvi_rev }}
+          path: _suite_deps/Manvi
+          persist-credentials: false
+
+      - name: Install Static musl Toolchain (Linux, No GTK/WebKit2GTK)
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.target }}
+
+      - name: Setup Go Toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: _suite_deps/Manvi/manvi/go.mod
+          cache: false
+
+      # The Go programs first: they take minutes and the Rust builds below take
+      # hours, so a companion that cannot build stops the job here. They build
+      # with CGO_ENABLED=0, without the Gusset engine. For manvi that leaves out
+      # only its `gusset-check`; its policy decisions do not use the engine.
+      # DevCouncil builds like this on Linux and macOS only from a pin whose
+      # gusset files are tagged `unix && cgo`.
+      - name: Build Go Programs
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+          fi
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
+      - name: Build Waylode Headless Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            export CC="musl-gcc"
+          fi
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --release --target "$TARGET" --bins
+
+      - name: Build DevCouncil Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            export CC="musl-gcc"
+          fi
+          cargo build --manifest-path _suite_deps/DevCouncil/rust/Cargo.toml --locked --release --target "$TARGET" \
+            -p devmap-cli --bin devmap \
+            -p dc-store --bin dcstore \
+            -p dc-verify --bin dcverify \
+            -p dc-grep --bin dcgrep \
+            -p dc-redact-cli --bin dcredact \
+            -p dc-compat --bin dc-compat
+
+      - name: Build Manvi Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            export CC="musl-gcc"
+          fi
+          cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
+
+      - name: Stage Unified Headless Suite Archive
+        shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
+        env:
+          TARGET: ${{ matrix.target }}
+          GOOS: ${{ matrix.goos }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$RELEASE_TAG" ]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' does not start with 'v'."
+            exit 1
+          fi
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          STAGE_DIR="${RUNNER_TEMP}/suite-stage"
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR" "$OUT_DIR"
+
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
+            cp "src-tauri/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
+          done
+          for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
+            cp "_suite_deps/DevCouncil/rust/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
+          done
+          cp "${RUNNER_TEMP}/devcouncil${EXT}" "${STAGE_DIR}/devcouncil${EXT}"
+          cp "${RUNNER_TEMP}/manvi${EXT}" "${STAGE_DIR}/manvi${EXT}"
+          cp "${RUNNER_TEMP}/anthropic-account${EXT}" "${STAGE_DIR}/anthropic-account${EXT}"
+          cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"
+          if [ "$GOOS" = "linux" ]; then
+            cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"
+          fi
+
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            expected+=(manvi-proxy-bridge)
+          fi
+          for bin in "${expected[@]}"; do
+            test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
+          done
+
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
+          ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
+          else
+            chmod 0755 "${STAGE_DIR}"/*
+            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "$STAGE_DIR" .
+          fi
+          ls -lh "${OUT_DIR}/${ASSET}"
+
+      - name: Upload Headless Suite Archive Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-headless-suite-${{ matrix.target }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
