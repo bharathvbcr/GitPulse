@@ -526,6 +526,24 @@ export interface KeymapState {
   fileExists?: boolean;
 }
 
+/** Deep-cloned keymap state captured before a bulk reset or preset switch so Undo can restore it. */
+export interface KeymapUndoSnapshot {
+  preset: KeymapPresetId;
+  leaderKey: string;
+  keys: UserKeysConfig;
+}
+
+function captureKeymapSnapshot(current: KeymapState): KeymapUndoSnapshot {
+  const keys = cloneKeysConfig(current.keys);
+  keys.preset = current.preset;
+  keys.leader_key = current.leaderKey;
+  return {
+    preset: current.preset,
+    leaderKey: current.leaderKey,
+    keys,
+  };
+}
+
 export type KeymapPersistenceHandler = (
   keys: UserKeysConfig,
   options?: { force?: boolean; migrated?: boolean },
@@ -1384,7 +1402,8 @@ function createKeymapStore() {
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
 
-  function applyPreset(preset: KeymapPresetId): void {
+  function applyPreset(preset: KeymapPresetId): KeymapUndoSnapshot {
+    const snapshot = captureKeymapSnapshot(state);
     clearLeaderTimer();
     const keys = cloneDefaultKeys(preset);
     const leaderKey = preset === "vim-triage" && !state.leaderKey ? "Space" : state.leaderKey || "Ctrl+Space";
@@ -1399,6 +1418,7 @@ function createKeymapStore() {
       },
       true,
     );
+    return snapshot;
   }
 
   return {
@@ -1501,7 +1521,8 @@ function createKeymapStore() {
     rebindAction,
     unbindAction,
     applyPreset,
-    resetToDefaults: (options?: { force?: boolean }) => {
+    resetToDefaults: (options?: { force?: boolean }): KeymapUndoSnapshot => {
+      const snapshot = captureKeymapSnapshot(state);
       clearLeaderTimer();
       const defaults = cloneDefaultKeys("default");
       publish(
@@ -1517,6 +1538,7 @@ function createKeymapStore() {
         true,
         { force: options?.force ?? true },
       );
+      return snapshot;
     },
     enterLeader,
     exitLeader,

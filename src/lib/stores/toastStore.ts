@@ -57,7 +57,7 @@ const DEFAULT_DURATIONS: Record<ToastKind, number> = {
  * default, which can expire while the pointer is still travelling to the
  * button. An offer the user cannot reach is not an offer.
  */
-const ACTION_DURATION_MS = 12_000;
+export const ACTION_DURATION_MS = 12_000;
 
 const MAX_TOASTS = 5;
 

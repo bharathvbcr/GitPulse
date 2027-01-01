@@ -6,6 +6,7 @@
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
+  import { resetSectionWithUndo } from "../settings/bulkResetUndo";
   import LazyMount from "./LazyMount.svelte";
   import ExtensionSlot from "./ExtensionSlot.svelte";
   import { extensionSlotRegistry } from "../ui/extensionSlots";
@@ -1466,7 +1467,7 @@
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
-                    onclick={() => interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!)}
+                    onclick={() => resetSectionWithUndo(entry.label, SECTION_RESET_FIELDS[entry.id]!)}
                   >
                     <RotateCcw size={11} />
                     <span>Reset section</span>

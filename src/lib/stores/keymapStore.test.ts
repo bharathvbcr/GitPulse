@@ -439,4 +439,37 @@ describe("action chords", () => {
     expect(Object.keys(keys).length).toBeGreaterThan(1);
     vi.unstubAllGlobals();
   });
+
+  it("returns deep-cloned prior snapshots from resetToDefaults and applyPreset that restore via applyKeys", () => {
+    keymapStore.applyPreset("vim-triage");
+    keymapStore.setLeaderKey("Alt+Space");
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+Shift+X");
+
+    const presetSnap = keymapStore.applyPreset("git-keyboard");
+    expect(presetSnap.preset).toBe("vim-triage");
+    expect(presetSnap.leaderKey).toBe("Alt+Space");
+    expect(presetSnap.keys.preset).toBe("vim-triage");
+    expect(presetSnap.keys.leader_key).toBe("Alt+Space");
+    expect(presetSnap.keys.global["CmdOrCtrl+Shift+X"]).toBe("palette.open");
+
+    // Subsequent rebinds must not mutate the captured snapshot.
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+Shift+Y");
+    expect(presetSnap.keys.global["CmdOrCtrl+Shift+X"]).toBe("palette.open");
+
+    keymapStore.applyKeys(presetSnap.keys);
+    expect(keymapStore.getState().preset).toBe("vim-triage");
+    expect(keymapStore.getState().leaderKey).toBe("Alt+Space");
+    expect(keymapStore.chordForAction("palette.open", "global")).toBe("CmdOrCtrl+Shift+X");
+
+    const resetSnap = keymapStore.resetToDefaults();
+    expect(resetSnap.preset).toBe("vim-triage");
+    expect(resetSnap.leaderKey).toBe("Alt+Space");
+    expect(keymapStore.getState().preset).toBe("default");
+    expect(keymapStore.getState().leaderKey).toBe("Ctrl+Space");
+
+    keymapStore.applyKeys(resetSnap.keys);
+    expect(keymapStore.getState().preset).toBe("vim-triage");
+    expect(keymapStore.getState().leaderKey).toBe("Alt+Space");
+    expect(keymapStore.chordForAction("palette.open", "global")).toBe("CmdOrCtrl+Shift+X");
+  });
 });
