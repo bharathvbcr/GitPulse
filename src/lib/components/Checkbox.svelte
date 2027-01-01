@@ -53,6 +53,8 @@
     id?: string;
     /** Sets `data-testid` on the native input, for a harness or test that selects the box. */
     testId?: string;
+    /** Optional tabindex for roving-focus containers such as ARIA grids. */
+    tabindex?: number;
     onchange?: (next: boolean) => void;
   };
 
@@ -65,6 +67,7 @@
     ariaLabel = "",
     id,
     testId,
+    tabindex,
     onchange,
   }: Props = $props();
 
@@ -92,6 +95,7 @@
     {checked}
     {indeterminate}
     {disabled}
+    {tabindex}
     aria-label={ariaLabel || label || undefined}
     aria-describedby={description ? descriptionId : undefined}
     onchange={press}
