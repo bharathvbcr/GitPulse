@@ -583,7 +583,7 @@ fn repo_cache_hash(repo_root: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(repo_root.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
-    format!("{digest:x}")[..16].to_string()
+    waylode_protocol::canonical::hex_encode(&digest)[..16].to_string()
 }
 
 fn default_cache_dir_for_repo(repo_root: &Path) -> PathBuf {
