@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { interfaceStore, PANE_VEIL_MAX, type ScreenReaderMode,type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
+  import { interfaceStore, PANE_VEIL_MAX, type ScreenReaderMode, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
   import { describeTerminalEngines, terminalEngineStatus } from "../../terminal/engineStatus";
   import { SESSION_TYPES } from "../../terminal/tabs";
   import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, TERMINAL_SCROLLBACK_MAX } from "../../terminal/viewControls";
