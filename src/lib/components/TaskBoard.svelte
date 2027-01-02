@@ -2239,11 +2239,20 @@
     const target = key === "Home" ? 0 : key === "End" ? cards.length - 1 : index + (key === "ArrowUp" ? -1 : 1);
     return target === index ? null : cards[target] ?? null;
   }
+  /** The single steps the menu may offer: one card, on a board showing its columns' own order. */
+  function reorderSteps(cards: readonly TaskCard[]): { up: boolean; down: boolean } | null {
+    const card = cards.length === 1 ? cards[0] : null;
+    if (!card || reorderLocked) return null;
+    const items = displayColumns[card.status]?.items ?? [];
+    const at = items.findIndex((item) => item.id === card.id);
+    return at < 0 ? null : { up: at > 0, down: at < items.length - 1 };
+  }
   /**
    * Move a card one place up or down its column from the keyboard — the drag
    * a pointer would do, through the same position rules and the same write.
    */
   async function nudgeCard(card: TaskCard, delta: -1 | 1) {
+    // Also reached from the card menu's Move up and Move down.
     if (busy) return;
     if (reorderLocked) { announce = boardSort === "priority" ? "Cards are ordered by priority. Switch to Board order in the View menu to move a card within its column." : "Matches are ordered by relevance. Switch to Board order to move a card within its column."; return; }
     const items = displayColumns[card.status]?.items ?? [];
@@ -2790,6 +2799,9 @@
         break;
       case "move":
         void patchCards(cards, { status: item.action.status });
+        break;
+      case "reorder":
+        if (cards[0]) void nudgeCard(cards[0], item.action.delta);
         break;
       case "priority":
         void patchCards(cards, { priority: item.action.priority });
@@ -3691,6 +3703,7 @@
   {#if menu}
     <TaskContextMenu
       items={taskMenuItems({
+        reorder: reorderSteps(menu.cards),
         cards: menu.cards,
         column: menu.column,
         busy,

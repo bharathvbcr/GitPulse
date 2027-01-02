@@ -81,6 +81,43 @@ export function nudgedPaneWidth(key: string, current: number, step: number): num
   return null;
 }
 
+/**
+ * One step smaller (`-1`) or larger (`1`) for a pane sized from its resize
+ * menu, held to `[min, max]`. A `max` under `min`, as a narrow window can
+ * produce, collapses to `min`.
+ */
+export function stepPaneSize(value: number, direction: -1 | 1, step: number, min: number, max: number): number {
+  const bounds: PaneBounds = { min, max: Math.max(min, max), fallback: min };
+  return clampPaneHeight(clampPaneHeight(value, bounds) + direction * step, bounds);
+}
+
+export interface PaneSizePreset {
+  id: "compact" | "default" | "wide";
+  value: number;
+}
+
+/**
+ * The three named sizes a pane's resize menu offers. Unless a pane says
+ * otherwise, compact sits a quarter of the way from the smallest size to the
+ * default, and wide half of the way from the default to the largest.
+ */
+export function paneSizePresets(options: {
+  min: number;
+  max: number;
+  defaultValue: number;
+  compactValue?: number;
+  wideValue?: number;
+}): PaneSizePreset[] {
+  const { min, defaultValue } = options;
+  const bounds: PaneBounds = { min, max: Math.max(min, options.max), fallback: min };
+  const standard = clampPaneHeight(defaultValue, bounds);
+  return [
+    { id: "compact", value: clampPaneHeight(options.compactValue ?? min + (standard - min) * 0.25, bounds) },
+    { id: "default", value: standard },
+    { id: "wide", value: clampPaneHeight(options.wideValue ?? standard + (bounds.max - standard) * 0.5, bounds) },
+  ];
+}
+
 export interface PaneDragHandlers {
   /** The clamped height (or width) the pointer is asking for; called per pointermove. */
   onHeight: (px: number) => void;

@@ -4244,6 +4244,28 @@ if (params.has("check")) {
       await wait(() => writes.length > lockedWrites);
       check("back in Board order the same key moves the card with a write", writes.length === lockedWrites + 1);
 
+      guardStep = "claims: move down from the card menu";
+      {
+        const menuOf = async (id) => {
+          root.querySelector(`[data-task-column="ready"] [data-card-id="${id}"]`).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 80 }));
+          await settle();
+          return document.querySelector('[role="menu"][aria-label="Task actions"]');
+        };
+        const rowOf = (menu, label) => [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find((el) => el.textContent.trim() === label);
+        const closeMenu = async (menu) => { menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await settle(200); };
+        const order = readyIds(), menuWrites = writes.length;
+        const first = await menuOf(order[0]);
+        check("the top card's menu offers Move down and a disabled Move up", rowOf(first, "Move down")?.disabled === false && rowOf(first, "Move up")?.disabled === true);
+        rowOf(first, "Move down")?.click();
+        await wait(() => readyIds()[1] === order[0]);
+        check("Move down in the card menu moves the card one place with one write", readyIds()[1] === order[0] && writes.length === menuWrites + 1);
+        await pickOrder("priority");
+        const locked = await menuOf(readyIds()[0]);
+        check("under Priority first the card menu offers no one-step move", Boolean(locked) && !rowOf(locked, "Move down") && !rowOf(locked, "Move up"));
+        await closeMenu(locked);
+        await pickOrder("board");
+      }
+
       guardStep = "claims: drop onto a column";
       // Every drag above is cancelled; this one is released over another
       // column, which is the only path that writes a status from a drag.

@@ -19,6 +19,8 @@ export type TaskMenuIcon =
   | "id"
   | "brief"
   | "move"
+  | "moveUp"
+  | "moveDown"
   | "priority"
   | "due"
   | "owner"
@@ -53,6 +55,7 @@ export type TaskMenuAction =
   | { kind: "copyBrief" }
   | { kind: "copyAgent" }
   | { kind: "move"; status: TaskStatus }
+  | { kind: "reorder"; delta: -1 | 1 }
   | { kind: "priority"; priority: 0 | 1 | 2 | 3 }
   | { kind: "due"; choice: TaskDueChoice }
   | { kind: "owner"; owner: string | null }
@@ -331,6 +334,11 @@ export function taskMenuItems(options: {
   canHandoff?: boolean;
   /** False while no repository is registered, so there is no remote to file on. */
   canFileIssue?: boolean;
+  /**
+   * Which single steps the card can take within its column. Omitted, or while
+   * the board's order is not the column's own, no reorder rows are offered.
+   */
+  reorder?: { up: boolean; down: boolean } | null;
 }): TaskMenuItem[] {
   const cards = options.cards.filter((card) => isTaskId(card.id) && isRevision(card.revision));
   const busy = options.busy === true;
@@ -420,12 +428,31 @@ export function taskMenuItems(options: {
     items.push({ id: "copy-brief", label: "Saved brief", action: { kind: "copyBrief" }, icon: "brief", group: "copy", disabled: busy });
   }
 
+  const reorder = single ? options.reorder : null;
+  if (reorder) {
+    items.push({
+      id: "move-up",
+      label: "Move up",
+      action: { kind: "reorder", delta: -1 },
+      icon: "moveUp",
+      separatorBefore: true,
+      disabled: busy || !reorder.up,
+    });
+    items.push({
+      id: "move-down",
+      label: "Move down",
+      action: { kind: "reorder", delta: 1 },
+      icon: "moveDown",
+      disabled: busy || !reorder.down,
+    });
+  }
+
   items.push({
     id: "move-menu",
     label: "Move to…",
     action: { kind: "submenu", submenu: "move" },
     icon: "move",
-    separatorBefore: true,
+    separatorBefore: !reorder,
     disabled: busy,
   });
   for (const status of STATUSES) {

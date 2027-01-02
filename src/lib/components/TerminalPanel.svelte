@@ -108,6 +108,7 @@
   import TerminalFilePane from "./TerminalFilePane.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import ExtensionSlot from "./ExtensionSlot.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
@@ -253,6 +254,9 @@
     reorderSplitGroupInStrip,
     replacePane,
     resizeBranch,
+    paneShare,
+    SPLIT_RATIO_MAX,
+    SPLIT_RATIO_MIN,
     serializeSplitWorkspace,
     splitGroupDisplayLabel,
     splitPane,
@@ -8407,6 +8411,17 @@
                     <Maximize2 size={12} />
                   </button>
                 {/if}
+                <PaneResizeMenu
+                  label="Resize file explorer sidebar"
+                  value={explorerSidebarWidth}
+                  min={TERMINAL_EXPLORER_WIDTH_MIN}
+                  max={TERMINAL_EXPLORER_WIDTH_MAX}
+                  defaultValue={TERMINAL_EXPLORER_WIDTH_DEFAULT}
+                  step={24}
+                  orientation="horizontal"
+                  testid="terminal-explorer-resize"
+                  onChange={(next) => terminalExplorerSidebar.setWidth(next)}
+                />
                 <button
                   type="button"
                   class="gp-icon-btn"
@@ -8751,6 +8766,29 @@
                   <span class="split-pane-active-marker gp-chip shrink-0" data-tone="accent" data-testid="terminal-split-active-badge">
                     Active
                   </span>
+                {/if}
+                {#if zoomedPaneId !== tab.id}
+                  {@const held = paneShare(splitRoot, tab.id)}
+                  {#if held}
+                    <PaneResizeMenu
+                      label={`Resize ${tabLabel(tab)} pane ${held.direction === "row" ? "width" : "height"}`}
+                      value={Math.round(held.share * 100)}
+                      min={Math.round(SPLIT_RATIO_MIN * 100)}
+                      max={Math.round(SPLIT_RATIO_MAX * 100)}
+                      defaultValue={50}
+                      compactValue={35}
+                      wideValue={65}
+                      step={5}
+                      unit="%"
+                      orientation={held.direction === "row" ? "horizontal" : "vertical"}
+                      testid="terminal-split-resize"
+                      onChange={(next) => {
+                        const ratio = held.side === "a" ? next / 100 : 1 - next / 100;
+                        setActiveSplitTree(resizeBranch(splitRoot, held.branchId, ratio));
+                      }}
+                      onReset={() => setActiveSplitTree(equalizeSplits(splitRoot, held.branchId))}
+                    />
+                  {/if}
                 {/if}
                 <button
                   type="button"

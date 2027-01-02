@@ -11,6 +11,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Panes can be resized, and task cards reordered, without dragging.** A resize button on
+  the sidebar, commit details, diff file list, terminal file explorer and split terminal
+  panes opens Smaller, Larger and preset sizes. A task card's menu has Move up and Move
+  down.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

@@ -4189,6 +4189,32 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return panes.length === 2 && hasA && hasB && indicator.includes("Pane 2 of 2");
           });
 
+          {
+            const pane = () => visible(`[role="tabpanel"][data-pane-id="${tabB}"]`)[0];
+            const area = () => pane().parentElement.getBoundingClientRect();
+            const share = () => {
+              const box = pane().getBoundingClientRect();
+              return Math.max(box.width, 0) / area().width;
+            };
+            const trigger = () => pane().querySelector('[data-testid="terminal-split-resize"]');
+            const row = (text) => visible('[data-testid="terminal-split-resize-menu"] [role="menuitem"]')
+              .find((el) => el.textContent.includes(text));
+            const before = share();
+            trigger().click();
+            await waitFor(() => row("Larger"));
+            row("Larger").click();
+            await wait(200);
+            check("a split pane's resize menu makes the pane 5% wider with single clicks",
+              () => Math.abs(share() - before - 0.05) < 0.01, () => `${before} -> ${share()}`);
+            check("choosing a size closes the menu and gives the button its focus back", () =>
+              !visible('[data-testid="terminal-split-resize-menu"]').length && document.activeElement === trigger());
+            trigger().click();
+            await waitFor(() => row("Equal shares"));
+            row("Equal shares").click();
+            await wait(200);
+            check("Equal shares puts the split back to halves", () => Math.abs(share() - 0.5) < 0.01, () => String(share()));
+          }
+
           const paneABefore = visible(`[role="tabpanel"][data-pane-id="${tabA}"]`)[0];
           const paneBBefore = visible(`[role="tabpanel"][data-pane-id="${tabB}"]`)[0];
           const rectA0 = paneABefore?.getBoundingClientRect();
@@ -4671,6 +4697,24 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               Boolean(splitTarget)
             );
           });
+          {
+            // The stored width, as the drag handle reports it: a narrow dock draws the tree at 45% at most.
+            const width = () => Number(visible('[data-testid="terminal-explorer-sidebar-sash"]')[0]?.getAttribute("aria-valuenow"));
+            const row = (text) => visible('[data-testid="terminal-explorer-resize-menu"] [role="menuitem"]')
+              .find((el) => el.textContent.includes(text));
+            const choose = async (text) => {
+              explorerAside.querySelector('[data-testid="terminal-explorer-resize"]').click();
+              await waitFor(() => row(text));
+              row(text).click();
+              await wait(150);
+            };
+            const before = width();
+            await choose("Larger");
+            const larger = width();
+            await choose("Default");
+            check(`the explorer's resize menu widens it by a step and puts the default back (${before} -> ${larger} -> ${width()})`,
+              () => Math.abs(larger - before - 24) < 1 && Math.abs(width() - before) < 1);
+          }
           explorerLogMark = explorerResizeLog.entries().length;
           explorerToggle.click();
           await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);

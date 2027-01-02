@@ -406,6 +406,28 @@ function applyRunSizes(branch: SplitBranch, sizes: readonly number[]): SplitBran
   return walk(branch).node as SplitBranch;
 }
 
+/** Where a pane sits in the split that holds it directly. */
+export interface PaneShare {
+  branchId: string;
+  direction: SplitDirection;
+  /** The pane's fraction of that split. */
+  share: number;
+  side: "a" | "b";
+}
+
+/**
+ * The split that holds `paneId` directly, for a control that sizes the pane
+ * rather than dragging a sash. Moving that branch to `ratio` with
+ * `resizeBranch` gives the pane `ratio` on side "a" and `1 - ratio` on side "b".
+ */
+export function paneShare(root: SplitNode | null, paneId: string): PaneShare | null {
+  if (!root || root.kind === "leaf") return null;
+  const { id: branchId, direction, ratio, a, b } = root;
+  if (a.kind === "leaf" && a.paneId === paneId) return { branchId, direction, share: ratio, side: "a" };
+  if (b.kind === "leaf" && b.paneId === paneId) return { branchId, direction, share: 1 - ratio, side: "b" };
+  return paneShare(a, paneId) ?? paneShare(b, paneId);
+}
+
 /**
  * Moves the sash of `branchId` to `ratio` of its own box. Only the two panes
  * beside that sash change size: inside a run (`A | (B | C)`), dragging the

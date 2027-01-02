@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { TaskCard } from "./client";
 import { MAX_TASK_ISSUE_BATCH } from "./taskIssue";
@@ -92,6 +93,26 @@ describe("taskMenuItems", () => {
     expect(submenuTitle("copy")).toBe("Copy");
     expect(submenuTitle("move")).toBe("Move to");
     expect(submenuTitle("root")).toBe("Task actions");
+  });
+
+  it("offers one-step reorder rows only when the board says the card can take them", () => {
+    const rows = (reorder?: { up: boolean; down: boolean } | null) =>
+      taskMenuItems({ cards: [card()], reorder }).filter((item) => item.action.kind === "reorder");
+    expect(rows()).toEqual([]);
+    expect(rows(null)).toEqual([]);
+    expect(rows({ up: false, down: true })).toMatchObject([
+      { id: "move-up", label: "Move up", action: { delta: -1 }, disabled: true },
+      { id: "move-down", label: "Move down", action: { delta: 1 }, disabled: false },
+    ]);
+    const many = taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b" })], reorder: { up: true, down: true } });
+    expect(many.map((item) => item.id)).not.toContain("move-up");
+  });
+
+  it("is given the board's own steps and runs them through the keyboard's move", () => {
+    const board = readFileSync(new URL("../components/TaskBoard.svelte", import.meta.url), "utf8");
+    expect(board).toContain("reorder: reorderSteps(menu.cards),");
+    expect(board).toContain("if (!card || reorderLocked) return null;");
+    expect(board).toContain("if (cards[0]) void nudgeCard(cards[0], item.action.delta);");
   });
 
   it("hides single-task actions for a multi-selection and still allows bulk delete", () => {

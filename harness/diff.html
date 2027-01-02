@@ -182,6 +182,18 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  // --- identity and rows ---------------------------------------------------
  check("the pane is titled from the diff's own file",()=>text().includes("app.ts"));
  check("a changed line is drawn as the removed and the added text",()=>text().includes("old two")&&text().includes("new two"));
+ // --- the file list, sized without a drag ---------------------------------
+ {
+  const trigger=()=>preview.querySelector('[data-testid="diff-file-rail-resize"]');
+  const width=()=>Number(preview.querySelector('[aria-label="Resize the file list"][role="separator"]')?.getAttribute("aria-valuenow"));
+  await until(()=>trigger(),"the file list's resize button");
+  const before=width();
+  trigger().click();
+  const larger=()=>[...document.querySelectorAll('[data-testid="diff-file-rail-resize-menu"] [role="menuitem"]')].find(el=>el.textContent.includes("Larger"));
+  await until(()=>larger(),"file list resize menu");
+  larger().click();await wait(150);
+  check("the file list's resize menu widens it by one step with single clicks",()=>width()===before+24);
+ }
  // --- find, in place ------------------------------------------------------
  // Find used to open a second toolbar row under the first. The pill now
  // widens into the field in the slot it sat in, and Escape folds it back.
