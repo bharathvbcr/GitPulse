@@ -11,7 +11,31 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Campaigns and restack records travel with a portable environment.** `portable.sh pack`
+  and `wl workspace export`, `pack` and `rebind` carry them and move them to the new path.
+  Waylode 0.2.0-beta.2 and older refuse an archive that holds them.
+- **`wl doctor` says what can contain an agent on Linux**: bubblewrap, `pasta` for the
+  allowed-hosts mode, and the Landlock fallback, each on its own.
+- **Signed suite archives for Linux.** The two Linux suite archives of a release carry an
+  update signature and are in the channel manifests, so `wl update` can check them without
+  `cosign` or `gh`.
+
 ### Changed
+
+- **Codex asks before it leaves its sandbox in Edit mode.** A Manvi thread in that mode ran
+  Codex with approval "on failure"; it is "on request" now, as in a terminal.
+- **On Linux, root needs bubblewrap for a contained session.** Without it Waylode fell back
+  to Landlock, which does not stop root from changing the mode of files elsewhere or from
+  signalling other processes. That is refused now. Run as an ordinary user, or install
+  `bubblewrap`.
+- **`waylode_pr_order` reads the live DevMap index**, and falls back to the exported files.
+  It says when the order rests on an index that did not read the pull requests' own code.
+- **The headless image is built on Debian 13** with Git 2.50 or later, bubblewrap and
+  `passt`. The Git it had was too old for Waylode to clone with.
+- **`WAYLODE_HOME` moves caches, logs and container lanes too**, and `WAYLODE_CACHE_DIR`
+  moves the caches alone.
 
 - **The answer form is shown only for an ask that still waits**, so a second click no
   longer answers an ended one or, instead, what an agent asked another. The app also
@@ -138,6 +162,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **One Escape closes one thing over a pull request.** With a menu or a repository tab's
   hover card open, Escape closed it and the pull request behind it. It now closes only the
   menu or card.
+- **A linked worktree can be packed and restored.** Its tasks and ledger belong to the main
+  checkout, and were left out or not moved to the new path. `wl workspace rebind` takes
+  `--old-common-git-dir` for it.
+- **The folders of repositories imported from Fork are kept.**
+
+### Security
+
+- **Pull request sync fetches only from a remote of the repository.** A remote that looks
+  like an option or a URL is refused, and the fetch goes through the command policy.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
