@@ -20,9 +20,11 @@ use crate::graph::{
     CollapsedLinearRun, CommitGraphSlice, CrossingEdge, LaneConnection, RefDecoration,
     SolvedCommitRow, SolvedGraph, SupernodeMetadata, VisualCommitRow,
 };
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io::{Read, Write};
 
 pub const BINARY_GRAPH_MAGIC: u32 = 0x4742_5047; // "GPBG" in little-endian
 pub const BINARY_GRAPH_VERSION: u32 = 1;
@@ -36,6 +38,11 @@ const FLAG_WIDE_LANES: u32 = 1 << 4;
 const FLAG_SEPARATE_FROM_LANE: u32 = 1 << 5;
 const FLAG_SEPARATE_PARENT_STARTS: u32 = 1 << 6;
 const FLAG_WIDE_AUTHORS: u32 = 1 << 7;
+const FLAG_COMPRESSED_SUMMARIES: u32 = 1 << 8;
+
+/// Compress UTF-8 commit summary blocks with raw deflate once uncompressed bytes
+/// reach 64 KiB, keeping small viewport slices uncompressed and fast.
+const SUMMARY_COMPRESS_THRESHOLD_BYTES: usize = 65_536;
 
 const ROW_FLAG_IS_MERGE: u8 = 1 << 0;
 const ROW_FLAG_IS_ROOT: u8 = 1 << 1;
@@ -681,6 +688,15 @@ fn encode_graph_binary_inner<R: GraphRowFields>(
     segments: &[LaneSegment],
     meta: &GraphPayloadMeta,
 ) -> Vec<u8> {
+    encode_graph_binary_inner_with_threshold(rows, segments, meta, SUMMARY_COMPRESS_THRESHOLD_BYTES)
+}
+
+fn encode_graph_binary_inner_with_threshold<R: GraphRowFields>(
+    rows: &[R],
+    segments: &[LaneSegment],
+    meta: &GraphPayloadMeta,
+    summary_compress_threshold: usize,
+) -> Vec<u8> {
     let n = rows.len();
 
     let mut conn_count = 0usize;
@@ -840,13 +856,40 @@ fn encode_graph_binary_inner<R: GraphRowFields>(
         flags |= FLAG_WIDE_AUTHORS;
     }
 
+    let compressed_summary_bytes = if summary_bytes_len >= summary_compress_threshold {
+        let mut encoder = DeflateEncoder::new(
+            Vec::with_capacity(summary_bytes_len / 2),
+            Compression::fast(),
+        );
+        for row in rows {
+            encoder
+                .write_all(row.summary().as_bytes())
+                .expect("compress graph summary bytes");
+        }
+        let compressed = encoder.finish().expect("finish graph summary compression");
+        if compressed.len() < summary_bytes_len {
+            Some(compressed)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let compressed_summary_bytes_len = compressed_summary_bytes.as_ref().map_or(0, Vec::len);
+    if compressed_summary_bytes.is_some() {
+        flags |= FLAG_COMPRESSED_SUMMARIES;
+    }
+    let wire_summary_bytes_len = compressed_summary_bytes
+        .as_ref()
+        .map_or(summary_bytes_len, Vec::len);
+
     // Estimate total capacity to avoid repeated reallocations.
     let est_cap = BINARY_GRAPH_HEADER_BYTES
         + n * 24
         + conn_count * 8
         + segments.len() * 16
         + id_bytes_len
-        + summary_bytes_len
+        + wire_summary_bytes_len
         + author_bytes_len
         + override_parent_bytes_len
         + meta_json.len()
@@ -870,7 +913,7 @@ fn encode_graph_binary_inner<R: GraphRowFields>(
         author_bytes_len as u32,
         override_parent_bytes_len as u32,
         meta_json.len() as u32,
-        0,
+        compressed_summary_bytes_len as u32,
     ];
     for w in header_words {
         out.extend_from_slice(&w.to_le_bytes());
@@ -1040,8 +1083,12 @@ fn encode_graph_binary_inner<R: GraphRowFields>(
             cursor += row.summary().len() as u32;
             out.extend_from_slice(&cursor.to_le_bytes());
         }
-        for row in rows {
-            out.extend_from_slice(row.summary().as_bytes());
+        if let Some(compressed) = &compressed_summary_bytes {
+            out.extend_from_slice(compressed);
+        } else {
+            for row in rows {
+                out.extend_from_slice(row.summary().as_bytes());
+            }
         }
     }
 
@@ -1277,6 +1324,7 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
     let author_bytes_len = header[12] as usize;
     let override_parent_bytes_len = header[13] as usize;
     let meta_json_len = header[14] as usize;
+    let compressed_summary_bytes_len = header[15] as usize;
 
     let has_more = (flags & FLAG_HAS_MORE) != 0;
     let unchanged = (flags & FLAG_UNCHANGED) != 0;
@@ -1286,9 +1334,25 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
     let separate_from_lane = (flags & FLAG_SEPARATE_FROM_LANE) != 0;
     let separate_parent_starts = (flags & FLAG_SEPARATE_PARENT_STARTS) != 0;
     let wide_authors = (flags & FLAG_WIDE_AUTHORS) != 0;
+    let compressed_summaries = (flags & FLAG_COMPRESSED_SUMMARIES) != 0;
 
     if raw_sha1_oids && id_bytes_len != row_count.saturating_mul(20) {
         return Err(BinaryGraphError::new("raw_sha1_oids byte length mismatch"));
+    }
+    if !compressed_summaries && compressed_summary_bytes_len != 0 {
+        return Err(BinaryGraphError::new(
+            "compressed_summary_bytes_len must be 0 without FLAG_COMPRESSED_SUMMARIES",
+        ));
+    }
+    if compressed_summaries && summary_bytes_len > 0 && compressed_summary_bytes_len == 0 {
+        return Err(BinaryGraphError::new(
+            "compressed_summary_bytes_len must be non-zero when FLAG_COMPRESSED_SUMMARIES is set for non-empty summaries",
+        ));
+    }
+    if compressed_summaries && row_count == 0 && compressed_summary_bytes_len != 0 {
+        return Err(BinaryGraphError::new(
+            "compressed_summary_bytes_len must be 0 for empty graph",
+        ));
     }
 
     let timestamps = cur.read_i64_vec(row_count, "timestamps")?;
@@ -1403,7 +1467,34 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
     let (summary_offsets, summary_bytes) = if row_count > 0 {
         let offsets = cur.read_u32_vec(row_count + 1, "summary_offsets")?;
         validate_monotonic_offsets(&offsets, row_count, summary_bytes_len, "summary_offsets")?;
-        let raw = cur.read_slice(summary_bytes_len, "summary_bytes")?.to_vec();
+        let raw = if compressed_summaries {
+            let compressed =
+                cur.read_slice(compressed_summary_bytes_len, "compressed_summary_bytes")?;
+            let mut decoder = DeflateDecoder::new(compressed);
+            // Cap initial allocation against forged headers, and bound reads to
+            // summary_bytes_len + 1 to stop zip-bomb memory exhaustion.
+            let initial_cap = compressed_summary_bytes_len
+                .saturating_mul(4)
+                .min(summary_bytes_len);
+            let mut inflated = Vec::with_capacity(initial_cap);
+            let max_read = (summary_bytes_len as u64).saturating_add(1);
+            decoder
+                .by_ref()
+                .take(max_read)
+                .read_to_end(&mut inflated)
+                .map_err(|e| {
+                    BinaryGraphError::new(format!("failed to inflate summary_bytes: {e}"))
+                })?;
+            if inflated.len() != summary_bytes_len {
+                return Err(BinaryGraphError::new(format!(
+                    "inflated summary_bytes length mismatch: got {}, expected {summary_bytes_len}",
+                    inflated.len()
+                )));
+            }
+            inflated
+        } else {
+            cur.read_slice(summary_bytes_len, "summary_bytes")?.to_vec()
+        };
         (offsets, raw)
     } else {
         (Vec::new(), Vec::new())
@@ -1801,6 +1892,47 @@ mod tests {
         let viewport_slice_bottom_exiting_bytes =
             encode_commit_graph_slice(&viewport_slice_bottom_exiting);
 
+        // Build a compact 32-commit fixture whose UTF-8 summaries exceed 64 KiB so
+        // FLAG_COMPRESSED_SUMMARIES is active on the wire for Rust-to-TypeScript parity.
+        let mut compressed_commits = Vec::with_capacity(32);
+        for i in 0..32u32 {
+            let id = sha(1000 + (31 - i));
+            let parents = if i == 31 {
+                Vec::new()
+            } else {
+                vec![sha(1000 + (30 - i))]
+            };
+            let repeated_clause =
+                format!("feat(graph): compress GPBG summary payload #{i:02} — UTF-8 ✓ 🚀; ");
+            let summary = repeated_clause.repeat(32);
+            compressed_commits.push(commit(
+                id,
+                parents,
+                &summary,
+                if i % 2 == 0 { "Ada" } else { "Grace" },
+            ));
+        }
+        let compressed_rows = LaneSolver::new(12).solve(compressed_commits);
+        let compressed_meta = GraphPayloadMeta {
+            head_id: Some(sha(1031)),
+            graph_token: Some("tok-parity-compressed".to_string()),
+            ..Default::default()
+        };
+        let compressed_bytes = encode_graph_binary(&compressed_rows, &compressed_meta);
+        let compressed_flags = u32::from_le_bytes(compressed_bytes[8..12].try_into().unwrap());
+        let compressed_uncompressed_len =
+            u32::from_le_bytes(compressed_bytes[44..48].try_into().unwrap());
+        let compressed_wire_len = u32::from_le_bytes(compressed_bytes[60..64].try_into().unwrap());
+        assert_ne!(
+            compressed_flags & FLAG_COMPRESSED_SUMMARIES,
+            0,
+            "compressed_summaries fixture must set FLAG_COMPRESSED_SUMMARIES"
+        );
+        assert!(
+            compressed_wire_len > 0 && compressed_wire_len < compressed_uncompressed_len,
+            "compressed_summaries fixture must shrink summary bytes on the wire"
+        );
+
         let fixture = serde_json::json!({
             "multi_branch": {
                 "expected": fixture_payload_json(&multi_rows, &multi_meta),
@@ -1825,6 +1957,10 @@ mod tests {
             "viewport_slice_bottom_exiting": {
                 "expected": serde_json::to_value(&viewport_slice_bottom_exiting).expect("serialize bottom-exiting viewport slice fixture"),
                 "binary_hex": bytes_to_hex(&viewport_slice_bottom_exiting_bytes),
+            },
+            "compressed_summaries": {
+                "expected": fixture_payload_json(&compressed_rows, &compressed_meta),
+                "binary_hex": bytes_to_hex(&compressed_bytes),
             },
         });
 
@@ -2029,5 +2165,192 @@ mod tests {
         let round_tripped =
             decode_commit_graph_slice(&bytes).expect("decode bottom-exiting commit graph slice");
         assert_eq!(round_tripped, slice);
+    }
+
+    #[test]
+    fn round_trips_compressed_summaries_above_64kib() {
+        let mut commits = Vec::with_capacity(1200);
+        for i in 0..1200u32 {
+            let id = sha(5000 + (1199 - i));
+            let parents = if i == 1199 {
+                Vec::new()
+            } else {
+                vec![sha(5000 + (1198 - i))]
+            };
+            let summary = format!(
+                "feat(graph): commit #{i:04} with repeated compressible summary text — UTF-8 ✓"
+            );
+            commits.push(commit(id, parents, &summary, "Ada"));
+        }
+        let rows = LaneSolver::new(12).solve(commits);
+        let meta = GraphPayloadMeta {
+            head_id: Some(sha(6199)),
+            graph_token: Some("tok-compressed-64k".to_string()),
+            ..Default::default()
+        };
+
+        let bytes = encode_graph_binary(&rows, &meta);
+        let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let uncompressed_len = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+        let compressed_len = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+
+        assert!(uncompressed_len >= SUMMARY_COMPRESS_THRESHOLD_BYTES);
+        assert_ne!(flags & FLAG_COMPRESSED_SUMMARIES, 0);
+        assert!(compressed_len > 0 && compressed_len < uncompressed_len);
+
+        let decoded = decode_graph_binary(&bytes).expect("decode compressed summaries");
+        assert_eq!(decoded.meta, meta);
+        assert_eq!(decoded.materialize_rows().expect("materialize"), rows);
+    }
+
+    #[test]
+    fn encode_solved_graph_binary_matches_dense_with_compressed_summaries() {
+        let mut commits = Vec::with_capacity(1200);
+        for i in 0..1200u32 {
+            let id = sha(8000 + (1199 - i));
+            let parents = if i == 1199 {
+                Vec::new()
+            } else if i % 40 == 0 && i + 2 < 1200 {
+                vec![sha(8000 + (1198 - i)), sha(8000 + (1197 - i))]
+            } else {
+                vec![sha(8000 + (1198 - i))]
+            };
+            let summary = format!(
+                "refactor(binary): dense vs sparse parity row #{i:04} with compressible text"
+            );
+            commits.push(commit(id, parents, &summary, "Grace"));
+        }
+        let solved = LaneSolver::new(12).solve_sparse(commits);
+        let dense = solved.to_visual_rows();
+        let meta = GraphPayloadMeta {
+            head_id: Some(sha(9199)),
+            graph_token: Some("tok-dense-sparse-compressed".to_string()),
+            ..Default::default()
+        };
+
+        let sparse_bytes = encode_solved_graph_binary(&solved, &meta);
+        let dense_bytes = encode_graph_binary(&dense, &meta);
+        assert_eq!(
+            sparse_bytes, dense_bytes,
+            "sparse and dense GPBG encoding must match byte-for-byte when summaries are compressed"
+        );
+        let flags = u32::from_le_bytes(sparse_bytes[8..12].try_into().unwrap());
+        assert_ne!(flags & FLAG_COMPRESSED_SUMMARIES, 0);
+
+        let decoded = decode_graph_binary(&sparse_bytes).expect("decode compressed sparse graph");
+        assert_eq!(decoded.materialize_rows().expect("materialize"), dense);
+    }
+
+    #[test]
+    fn falls_back_to_uncompressed_for_incompressible_summaries() {
+        // Use a small high-entropy UTF-8 summary with threshold = 0 so raw deflate's
+        // block/header overhead causes compressed.len() >= summary_bytes_len, directly
+        // exercising the incompressible fallback path in encode_graph_binary_inner_with_threshold.
+        let summary = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#";
+        let rows = LaneSolver::new(12).solve(vec![commit(sha(12_000), vec![], summary, "Ada")]);
+        let segments = extract_lane_segments(&rows, 0);
+        let meta = GraphPayloadMeta::default();
+
+        // Confirm the test input actually expands under Compression::fast().
+        let mut probe = DeflateEncoder::new(Vec::new(), Compression::fast());
+        probe.write_all(summary.as_bytes()).unwrap();
+        let probe_compressed = probe.finish().unwrap();
+        assert!(
+            probe_compressed.len() >= summary.len(),
+            "test fixture must be incompressible (raw={}, compressed={})",
+            summary.len(),
+            probe_compressed.len()
+        );
+
+        let encoded = encode_graph_binary_inner_with_threshold(&rows, &segments, &meta, 0);
+        let flags = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let compressed_len = u32::from_le_bytes(encoded[60..64].try_into().unwrap());
+        assert_eq!(
+            flags & FLAG_COMPRESSED_SUMMARIES,
+            0,
+            "incompressible summaries must fall back to uncompressed wire bytes"
+        );
+        assert_eq!(compressed_len, 0);
+
+        let decoded = decode_graph_binary(&encoded).expect("decode incompressible fallback");
+        assert_eq!(decoded.materialize_rows().expect("materialize"), rows);
+    }
+
+    #[test]
+    fn rejects_corrupt_and_invalid_compressed_summary_frames() {
+        let mut commits = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let id = sha(15_000 + (63 - i));
+            let parents = if i == 63 {
+                Vec::new()
+            } else {
+                vec![sha(15_000 + (62 - i))]
+            };
+            let summary = format!("fix(graph): compressible summary #{i:02} ").repeat(32);
+            commits.push(commit(id, parents, &summary, "Ada"));
+        }
+        let rows = LaneSolver::new(12).solve(commits);
+        let meta = GraphPayloadMeta::default();
+        let valid = encode_graph_binary(&rows, &meta);
+        let valid_flags = u32::from_le_bytes(valid[8..12].try_into().unwrap());
+        let valid_uncompressed = u32::from_le_bytes(valid[44..48].try_into().unwrap());
+        let valid_compressed = u32::from_le_bytes(valid[60..64].try_into().unwrap());
+        assert_ne!(valid_flags & FLAG_COMPRESSED_SUMMARIES, 0);
+        assert!(valid_compressed > 0 && valid_compressed < valid_uncompressed);
+
+        // 1. FLAG_COMPRESSED_SUMMARIES set with header[15] == 0 for non-empty summaries.
+        let mut zero_compressed_len = valid.clone();
+        zero_compressed_len[60..64].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_graph_binary(&zero_compressed_len).is_err());
+
+        // 2. Non-zero header[15] without FLAG_COMPRESSED_SUMMARIES.
+        let small = encode_graph_binary(&rows[..2], &meta);
+        let mut stray_header15 = small.clone();
+        stray_header15[60..64].copy_from_slice(&16u32.to_le_bytes());
+        assert!(decode_graph_binary(&stray_header15).is_err());
+
+        // 3. Inflated output larger than header[11] (zip-bomb / length mismatch cap).
+        // Tamper header[11] down to 100 bytes while keeping offsets clamped? Even simpler:
+        // craft a single-row frame whose compressed stream inflates to 4096 bytes while
+        // header[11] claims only 64 bytes.
+        let one_row =
+            LaneSolver::new(12).solve(vec![commit(sha(16_000), vec![], &"a".repeat(64), "Ada")]);
+        let mut bomb_deflate = DeflateEncoder::new(Vec::new(), Compression::fast());
+        bomb_deflate.write_all(&vec![b'A'; 4096]).unwrap();
+        let bomb_bytes = bomb_deflate.finish().unwrap();
+        assert!(bomb_bytes.len() < 64);
+
+        let uncompressed_one = encode_graph_binary(&one_row, &meta);
+        // Locate the 64 'a' bytes in the uncompressed frame and replace with bomb_bytes.
+        let needle = vec![b'a'; 64];
+        let pos = uncompressed_one
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+            .expect("find summary bytes");
+        let mut bomb_frame = Vec::new();
+        bomb_frame.extend_from_slice(&uncompressed_one[..pos]);
+        bomb_frame.extend_from_slice(&bomb_bytes);
+        // Pad to 4-byte boundary to match section 10 alignment (original 64 bytes was 4-byte aligned).
+        while bomb_frame.len() % 4 != 0 {
+            bomb_frame.push(0);
+        }
+        bomb_frame.extend_from_slice(&uncompressed_one[pos + 64..]);
+        let one_flags = u32::from_le_bytes(bomb_frame[8..12].try_into().unwrap());
+        bomb_frame[8..12].copy_from_slice(&(one_flags | FLAG_COMPRESSED_SUMMARIES).to_le_bytes());
+        bomb_frame[60..64].copy_from_slice(&(bomb_bytes.len() as u32).to_le_bytes());
+        assert!(
+            decode_graph_binary(&bomb_frame).is_err(),
+            "zip-bomb frame inflating past summary_bytes_len must be rejected"
+        );
+
+        // 4. Corrupt deflate stream bytes.
+        let mut corrupt_frame = bomb_frame.clone();
+        for b in &mut corrupt_frame[pos..pos + bomb_bytes.len()] {
+            *b ^= 0xFF;
+        }
+        assert!(
+            decode_graph_binary(&corrupt_frame).is_err(),
+            "corrupt deflate stream must be rejected"
+        );
     }
 }
