@@ -24,11 +24,11 @@ Open **Manvi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   first message. The agent pill chooses who runs the thread: Claude Code,
   **Codex** (`codex app-server`), or a custom launcher set to ACP in
   Settings. A Codex or ACP thread runs on an SSH host only once you
-  [turn that on](#ssh), and takes
-  text only (no attachments), and its mode is fixed when it starts. An ACP
+  [turn that on](#ssh), and both
+  take attachments. An ACP
   launcher is not held to a Manvi mode: it asks through its own permission
-  requests, and resuming it starts a new agent rather than continuing the
-  conversation. A resumed Codex thread continues its conversation, with the
+  requests, and resuming it continues the conversation only where the agent
+  says it can load one. A resumed Codex thread continues its conversation, with the
   earlier turns shown only as this page kept them.
 - **The conversation**: your messages are boxed; the agent's prose is not.
   Runs of tool calls collapse into one row that says what they did
@@ -97,9 +97,10 @@ Pick the agent in the new-thread form's **Agent and model** menu.
 | How it runs | `claude -p` with stream-json | `codex app-server` | the command of a custom launcher in ACP mode (**Settings → Agents**) |
 | Where | this computer or an SSH host | this computer, or an SSH host once turned on | this computer, or an SSH host once turned on |
 | Model | from Claude Code's list | from Codex's list | set by the launcher |
-| Change the permission mode while it runs | yes | no | no |
-| Attach files and images | yes | no, name a file with `@` | no, name a file with `@` |
-| Resume after it ends | yes, with its earlier turns | yes, without its earlier turns | no |
+| Change the permission mode or model while it runs | yes | yes, from its next turn on | where the agent offers it |
+| Attach files and images | yes | yes | files; images where the agent takes them |
+| Send a message into a running turn | no, it waits in the queue | yes, **Send now** (text only) | no, it waits in the queue |
+| Resume after it ends | yes, with its earlier turns | yes, without its earlier turns | where the agent can load a conversation |
 
 What the permission modes mean to Codex:
 
@@ -191,7 +192,7 @@ Manvi view is ever opened.
 | Command palette | **New Manvi thread**, **Ask about the open file in Manvi** (starts a thread with `@path`), and **Open Manvi thread: …** for up to 12 threads, most urgent first. |
 | Settings → Agents | A new thread starts with Claude Code's default permission mode and model from Settings. Bypass still needs its acknowledgement in the form. |
 | New thread, agent menu | A Claude Code thread can start with a reasoning effort, the levels a terminal agent offers. It keeps that effort when it is resumed or an ssh host reconnects. Unset, Claude Code uses its own default: the effort saved in Settings for terminal agents is not applied. |
-| Thread composer, model menu | Changes a running Claude Code thread's model from its next request on, without restarting it; the timeline says so. The thread keeps the model when it is resumed or an ssh host reconnects. A refusal is shown and leaves the model as it was. Codex and ACP threads keep the model they started with. |
+| Thread composer, model menu | Changes a running Claude Code thread's model from its next request on, without restarting it; the timeline says so. The thread keeps the model when it is resumed or an ssh host reconnects. A refusal is shown and leaves the model as it was. A Codex thread changes from its next turn on, and an ACP thread where its agent offers models. |
 | Worktrees | **Run in a new worktree** creates a sibling `<repo>.wt-<slug>` on a `mavi/<slug>` branch, the same way the dock's isolated-agent preset does. It is ticked for you when this repository already has a live thread, which the host would refuse. The form warns when an agent terminal already works in the checkout, since its edits would show as Other changes. |
 | Explorer | Live pulse shows which thread is editing the repository (see above). |
 | Quit | Threads in the middle of a turn are listed in the same "Quit while agents are running?" question as terminal agents, whatever the terminal backend keeps running, because Manvi agents always end with the app. |
@@ -426,8 +427,8 @@ itself.
 - **Isolation.** A child is refused where the isolation level is now weaker than
   the one the parent started under. Reopen the parent to delegate again.
 - **Lowering the parent.** When you lower the parent's mode, or resume the parent
-  in a lower one, running Claude Code children are lowered with it. Codex and
-  custom ACP children cannot change mode while they run, so they are stopped,
+  in a lower one, running Claude Code children are lowered with it. A Codex child would keep its mode
+  until its turn ends, and a custom ACP agent's modes are its own, so they are stopped,
   with the reason in the list; their worktrees stay. When the parent's agent goes
   into plan mode by itself, its running children keep their mode. A child you had
   let do more than its parent, or started as another agent, stays as you set it.
@@ -712,8 +713,16 @@ unlisted, and the thread says so; none of them is taken for a directory outside
 Git or a worktree with nothing changed. A directory reached through a symbolic
 link is tracked by its resolved path, as Claude Code names its files.
 
-Limits of the SSH path today: the agent stops when the connection drops (resume
-continues the conversation from the host's transcript), and each fingerprint is
+A Claude Code thread outlives a dropped connection where the host has `mkfifo`: a
+relay under `~/.waylode-mavi/sessions/` keeps the agent running for up to 3 hours
+without a connection, holds its output (16 MiB at most), and hands it over when
+Waylode reconnects. After the quick retries the thread waits, and reconnects when the
+window is shown again, the network returns, or you press **Reconnect**. Ending the
+thread ends the relay.
+
+Limits of the SSH path today: on other hosts, and for Codex and ACP, the agent stops
+when the connection drops (resume continues the conversation from the host's
+transcript), and each fingerprint is
 one more ssh call, over a connection Waylode shares between its own short calls
 where it can. The SSH path
 is covered by unit tests, a shell round trip of each remote script (the remote
@@ -733,9 +742,8 @@ on in **Settings → Features**. A thread whose worktree is gone is no longer fo
 
 ## Not yet
 
-Attachments in Codex or ACP threads; restoring files to a turn from the
-conversation, delegations that survive a restart of Waylode, and a remote daemon
-that keeps the agent alive across disconnects.
+Restoring files to a turn from the conversation, and delegations that survive a
+restart of Waylode.
 
 ## Design sources
 
