@@ -250,6 +250,21 @@ export interface OpUndoOutcome {
   head_after: string | null;
   /** The branches that stay as they are, each with the reason. */
   kept: string[];
+  /** Pre-undo snapshot sequence number recorded before restoring, enabling Redo. */
+  pre_undo_seq?: number;
+}
+
+export interface LatestOpSnapshot {
+  seq: number;
+  op_ref: string;
+  created_at: number;
+  command: string;
+  label: string;
+  is_redo: boolean;
+  head_ref: string | null;
+  head_oid: string | null;
+  has_stash: boolean;
+  expected_refs: OpUndoExpectation[];
 }
 
 export interface NonStandardRefSample {

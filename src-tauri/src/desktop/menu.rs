@@ -157,6 +157,8 @@ const CATALOG_NO_DEFAULT_ITEMS: &[&str] = &[
     actions::STASH_POP,
     actions::QUICK_COMMIT,
     actions::CREATE_BRANCH,
+    actions::UNDO_OP,
+    actions::REDO_OP,
 ];
 
 /// Canonical host-resolved chord string (`mod+mod+KEY`), or `None` if malformed.
@@ -649,6 +651,9 @@ pub fn build_native_menu<R: Runtime>(
             &item(app, actions::REBASE, "Interactive Rebase…", None)?,
             &item(app, actions::CREATE_BRANCH, "Create Branch…", None)?,
             &item(app, actions::RENAME_BRANCH, "Rename Current Branch…", None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &item(app, actions::UNDO_OP, "Undo Last Git Operation", None)?,
+            &item(app, actions::REDO_OP, "Redo Git Operation", None)?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::OPERATION_CONTINUE, "Continue Operation", None)?,
             &item(app, actions::OPERATION_ABORT, "Abort Operation…", None)?,

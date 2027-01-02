@@ -133,10 +133,19 @@ pub(crate) fn withdrawn(words: &[&str], root: &Path) {
 
 /// Git starts with `args` in `dir`.
 pub(crate) fn started(args: &[&str], dir: &Path) {
+    let is_internal_op_snapshot_ref = args.first() == Some(&"update-ref")
+        && (args
+            .get(1)
+            .is_some_and(|r| r.starts_with("refs/gitpulse/ops/"))
+            || (args.get(1) == Some(&"-d")
+                && args
+                    .get(2)
+                    .is_some_and(|r| r.starts_with("refs/gitpulse/ops/"))));
     let line = args.join(" ");
-    if CHANGING
-        .iter()
-        .any(|verb| line == *verb || line.starts_with(&format!("{verb} ")))
+    if !is_internal_op_snapshot_ref
+        && CHANGING
+            .iter()
+            .any(|verb| line == *verb || line.starts_with(&format!("{verb} ")))
     {
         SEEN.with_borrow_mut(|seen| {
             if let Some(seen) = seen {

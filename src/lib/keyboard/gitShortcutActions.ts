@@ -12,6 +12,8 @@ export type GitShortcutAction =
   | "git.unstage_file"
   | "git.discard_changes"
   | "git.quick_commit"
+  | "git.undo_op"
+  | "git.redo_op"
   | "git.amend_commit"
   | "git.fetch"
   | "git.pull"
@@ -26,6 +28,8 @@ const GIT_SHORTCUT_ACTIONS: ReadonlySet<string> = new Set<GitShortcutAction>([
   "git.unstage_file",
   "git.discard_changes",
   "git.quick_commit",
+  "git.undo_op",
+  "git.redo_op",
   "git.amend_commit",
   "git.fetch",
   "git.pull",
@@ -73,6 +77,8 @@ export interface GitShortcutRepoApi extends Omit<FileDiscardFlow["store"], "disc
     target?: MutationTarget | null,
   ) => Promise<MutationOutcome>;
   stashPop: (target?: MutationTarget | null) => Promise<MutationOutcome>;
+  undoLastOp?: (target?: MutationTarget | null) => Promise<MutationOutcome>;
+  redoLastOp?: (target?: MutationTarget | null) => Promise<MutationOutcome>;
   createBranch: (
     name: string,
     startPoint?: string,
@@ -188,6 +194,14 @@ export function dispatchGitShortcutAction(
     case "git.quick_commit":
       if (!state.currentPath) return fromLeader;
       void quickCommit();
+      return true;
+    case "git.undo_op":
+      if (!state.currentPath || !repo.undoLastOp) return fromLeader;
+      void runGitShortcutMutation(() => repo.undoLastOp!(), "Couldn't undo the Git operation", report);
+      return true;
+    case "git.redo_op":
+      if (!state.currentPath || !repo.redoLastOp) return fromLeader;
+      void runGitShortcutMutation(() => repo.redoLastOp!(), "Couldn't redo the Git operation", report);
       return true;
     case "git.amend_commit": {
       if (!state.currentPath) return fromLeader;

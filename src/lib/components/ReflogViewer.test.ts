@@ -72,8 +72,8 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("Older reflog history may exist");
   });
 
-  it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {
-    expect(source).toContain('label: "Agent ops"');
+  it("offers Operations snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {
+    expect(source).toContain('label: "Operations"');
     expect(source).toContain('invoke<OpSnapshotList>("cmd_list_op_snapshots"');
     expect(source).toContain('invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
     expect(source).toContain("expected_refs: snap.refs.map((r) => ({");
