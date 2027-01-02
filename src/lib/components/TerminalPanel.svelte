@@ -232,6 +232,7 @@
     findGroupForPane,
     flipSplitOrientation,
     hasPane,
+    isPaneVeilEligible,
     planChildSplit,
     leafPaneIds,
     MAX_SPLIT_PANES,
@@ -8507,6 +8508,7 @@
                tell the shell about it. -->
           {@const isVisiblePane = splitIds ? splitIds.includes(tab.id) : tab.id === tabState.activeId}
           {@const isFocusedPane = tab.id === tabState.activeId}
+          {@const isVeiledPane = $interfaceStore.unfocusedPaneVeil > 0 && isPaneVeilEligible(splitRoot, tabState.activeId, zoomedPaneId, tab.id)}
           {@const paneSlot = splitSlotByTabId[tab.id]}
           {@const paneDisplay = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
           {@const paneOscBadge = oscStatusBadge(effectiveAgentStatuses[tab.id])}
@@ -8806,7 +8808,8 @@
                 </button>
               </div>
             {/if}
-            <div class="relative flex-1 min-h-0 min-w-0">
+            <!-- Isolated while dimmed, so the veil below covers this pane's own stacked layers. -->
+            <div class="relative flex-1 min-h-0 min-w-0" class:isolate={isVeiledPane}>
             {#if tab.launcher === "browser"}
             <BrowserSession
               bind:this={browsers[tab.id]}
@@ -8920,6 +8923,17 @@
             <p role="status" class="px-4 py-2 text-meta text-textMuted" data-testid="terminal-not-connected">Connecting to {tabLabel(tab)}…</p>
             {/if}
             </div>
+            <!-- Dims the panes a split is not working in. It follows the selected pane, not
+                 keyboard focus and takes no pointer events. No z-index: the dock's menus and
+                 the drop hints stay above it. -->
+            {#if isVeiledPane}
+              <div
+                class="pointer-events-none absolute inset-0 bg-background"
+                style:opacity={$interfaceStore.unfocusedPaneVeil}
+                data-testid="terminal-unfocused-pane-veil"
+                aria-hidden="true"
+              ></div>
+            {/if}
             {#if tabDropHint?.paneId === tab.id}
               {#if tabDropHint.mode === "swap"}
                 <div

@@ -11,6 +11,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Split terminals dim the panes you are not working in.** The selected pane stays at
+  full strength. Settings → Terminal → Dim unselected split panes changes how strong the
+  dimming is, or turns it off.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

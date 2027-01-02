@@ -4189,6 +4189,27 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return panes.length === 2 && hasA && hasB && indicator.includes("Pane 2 of 2");
           });
 
+          {
+            const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
+            const veilOf = (pane) => pane.querySelector('[data-testid="terminal-unfocused-pane-veil"]');
+            const selected = () => visible('[role="tabpanel"][data-split-active="true"]')[0];
+            const other = () => visible('[role="tabpanel"][data-split-active="false"]')[0];
+            check("the unselected split pane is dimmed 12% and takes no pointer events; the selected one is not", () => {
+              const veil = veilOf(other());
+              if (!veil || veilOf(selected())) return false;
+              const style = getComputedStyle(veil);
+              const box = veil.getBoundingClientRect();
+              return style.opacity === "0.12" && style.pointerEvents === "none"
+                && box.width >= other().getBoundingClientRect().width - 2;
+            });
+            interfaceStore.setUnfocusedPaneVeil(0);
+            await wait(30);
+            check("a dimming strength of zero leaves every split pane clear", () =>
+              visible('[data-testid="terminal-unfocused-pane-veil"]').length === 0);
+            interfaceStore.setUnfocusedPaneVeil(0.12);
+            await wait(30);
+          }
+
           const paneABefore = visible(`[role="tabpanel"][data-pane-id="${tabA}"]`)[0];
           const paneBBefore = visible(`[role="tabpanel"][data-pane-id="${tabB}"]`)[0];
           const rectA0 = paneABefore?.getBoundingClientRect();

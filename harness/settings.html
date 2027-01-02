@@ -1370,6 +1370,18 @@
             srAuto?.click();
             await wait(60);
             check("selecting Screen reader mode Auto restores automatic OS detection", get(interfaceStore).screenReaderMode === "auto" && srAuto?.getAttribute("aria-pressed") === "true");
+            const dim = srRow?.querySelector('input[aria-label="Dim unselected split panes"]');
+            const move = async (value) => {
+              if (!dim) return;
+              dim.value = value;
+              dim.dispatchEvent(new Event("input", { bubbles: true }));
+              await wait(60);
+            };
+            await move("0");
+            check("sliding split pane dimming to the left turns it off", Boolean(dim) && get(interfaceStore).unfocusedPaneVeil === 0 && srRow.textContent.includes("Dim unselected split panes (Off)"));
+            await move("0.3");
+            check("sliding split pane dimming sets and shows the strength", get(interfaceStore).unfocusedPaneVeil === 0.3 && srRow.textContent.includes("Dim unselected split panes (30%)"));
+            interfaceStore.setUnfocusedPaneVeil(0.12);
           }
           tab("profiles").click();
           await wait(400);

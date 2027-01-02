@@ -9,6 +9,7 @@ import {
   equalizeSplits,
   hasPane,
   insertChildSplitPane,
+  isPaneVeilEligible,
   leafPaneIds,
   MAX_SPLIT_PANES,
   movePaneToSplit,
@@ -31,6 +32,19 @@ import {
   upsertSplitGroup,
   type SplitNode,
 } from "./splitTree";
+
+describe("isPaneVeilEligible", () => {
+  it("dims only the unselected panes of a split that is not zoomed", () => {
+    const root = splitPane(null, "a", "b", "row", "after", 0.5);
+    expect(isPaneVeilEligible(root, "a", null, "b")).toBe(true);
+    expect(isPaneVeilEligible(root, "a", null, "a")).toBe(false);
+    expect(isPaneVeilEligible(root, "a", "a", "b")).toBe(false);
+    expect(isPaneVeilEligible(root, "a", null, "c")).toBe(false);
+    expect(isPaneVeilEligible(null, "a", null, "b")).toBe(false);
+    // A zoom naming a pane that is gone does not apply, so the split is still shown.
+    expect(isPaneVeilEligible(root, "a", "gone", "b")).toBe(true);
+  });
+});
 
 describe("minimumSplitHeight", () => {
   const min = MIN_PANE_HEIGHT_PX;

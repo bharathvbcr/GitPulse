@@ -35,6 +35,7 @@ const TERMINAL_PREF_FIELDS = [
   "terminalRustEngine",
   "screenReaderMode",
   "terminalScreenReader",
+  "unfocusedPaneVeil",
 ] as const;
 
 const CONSOLIDATED_SETTERS = [
@@ -96,6 +97,7 @@ describe("terminal settings single-owner contract", () => {
       "GPU terminal rendering",
       "Rust terminal engine",
       "Screen reader mode",
+      "Dim unselected split panes",
     ]) {
       expect(inputBody, `missing toggle aria-label "${ariaLabel}"`).toContain(`aria-label="${ariaLabel}"`);
     }
