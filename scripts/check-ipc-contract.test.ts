@@ -558,9 +558,15 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_steer")).toBe(true);
     expect(found.has("cmd_mavi_reconnect")).toBe(true);
     // 663 with cmd_set_commit_note and cmd_remove_commit_note (plain Git commit notes).
-    expect(found.size).toBe(663);
     expect(found.has("cmd_set_commit_note")).toBe(true);
     expect(found.has("cmd_remove_commit_note")).toBe(true);
+    // 667 with sparse-checkout management (cmd_sparse_checkout_status,
+    // cmd_sparse_checkout_set, cmd_sparse_checkout_add, cmd_sparse_checkout_disable).
+    expect(found.size).toBe(667);
+    expect(found.has("cmd_sparse_checkout_status")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_set")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_add")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_disable")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

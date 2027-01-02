@@ -622,6 +622,35 @@
             onapplied={() => scan(report?.repo_path)}
           />
         {/key}
+        {#if report.tuning && report.tuning.report.sparse_checkout !== null}
+          <div
+            class="gp-card p-3 flex flex-wrap items-center justify-between gap-2"
+            data-testid="storage-sparse-checkout-status"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center gap-1.5 text-meta font-semibold text-textPrimary">
+                <FolderTree size={12} class="shrink-0 text-accent" />
+                <span>Sparse checkout</span>
+                <span class="gp-chip" data-kind="label">
+                  {report.tuning.report.sparse_checkout ? "Enabled" : "Full checkout"}
+                </span>
+              </div>
+              <p class="text-meta text-textMuted">
+                {report.tuning.report.sparse_checkout
+                  ? "This checkout limits materialized directories on disk. Manage cone directories or restore a full checkout in Repository Overview."
+                  : "All tracked directories are checked out on disk. Enable cone-mode sparse checkout in Repository Overview for large monorepos."}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => repoStore.setActiveTab("work", "overview")}
+            >
+              Manage sparse checkout
+            </button>
+          </div>
+        {/if}
       </section>
 
       <!--

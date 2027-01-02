@@ -40,6 +40,7 @@ export type PanelSource =
   | "stash-backups"
   | "config"
   | "exclude"
+  | "sparse-checkout"
   | "conflict"
   | "suspects"
   | "fleet"

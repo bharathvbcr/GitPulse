@@ -52,6 +52,11 @@ import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { parseStashList, type StashAction, type StashActionOptions, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import {
+  EMPTY_SPARSE_STATUS,
+  parseSparseCheckoutStatus,
+  type SparseCheckoutStatus,
+} from "../repos/sparseCheckout";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -1973,6 +1978,32 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "git-exclude",
         ".git/info/exclude",
         (path) => invokeFn("cmd_write_git_exclude", { repoPath: path, content }),
+      ),
+    sparseCheckoutStatus: async (): Promise<SparseCheckoutStatus> => {
+      const session = activeSession();
+      if (!session) return { ...EMPTY_SPARSE_STATUS, paths: [] };
+      const raw = await invokeFn<unknown>("cmd_sparse_checkout_status", {
+        repoPath: session.path,
+      });
+      return parseSparseCheckoutStatus(raw);
+    },
+    sparseCheckoutSet: async (paths: string[]) =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-set",
+        paths.length > 0 ? paths.join(", ") : "root files only",
+        (path) => invokeFn("cmd_sparse_checkout_set", { repoPath: path, paths }),
+      ),
+    sparseCheckoutAdd: async (paths: string[]) =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-add",
+        paths.join(", "),
+        (path) => invokeFn("cmd_sparse_checkout_add", { repoPath: path, paths }),
+      ),
+    sparseCheckoutDisable: async () =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-disable",
+        "full checkout",
+        (path) => invokeFn("cmd_sparse_checkout_disable", { repoPath: path }),
       ),
     cancelHooks: async (): Promise<number> => {
       const session = activeSession();

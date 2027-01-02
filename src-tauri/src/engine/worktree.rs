@@ -11743,7 +11743,7 @@ pub struct SparseWorktreeCreated {
     pub devmap: DevmapOutcome,
 }
 
-fn normalize_sparse_rel_path(raw: &str) -> Result<String, CommandError> {
+pub(crate) fn normalize_sparse_rel_path(raw: &str) -> Result<String, CommandError> {
     let trimmed = raw.trim().replace('\\', "/");
     if trimmed.starts_with('/')
         || Path::new(&trimmed).is_absolute()

@@ -43,6 +43,7 @@
   import Download from "@lucide/svelte/icons/download";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { identityProblem } from "../repos/gitPreflight";
   import {
@@ -103,6 +104,14 @@
     type StashEntry,
   } from "../repos/stash";
   import { BACKUPS_STAY, backupTitle, broughtBackNotice, clearedNotice, clearQuestion, removalLine, STASH_BACKUPS, type StashBackup, type StashBackups } from "../repos/stashBackup";
+  import {
+    describeSparseCheckout,
+    EMPTY_SPARSE_STATUS,
+    parseSparsePathInput,
+    sparseDisableConsequence,
+    sparseSwitchToConeConsequence,
+    type SparseCheckoutStatus,
+  } from "../repos/sparseCheckout";
   import { askConfirm } from "../stores/modalStore";
 
   let remotes = $state<RemoteInfo[]>([]);
@@ -129,6 +138,12 @@
   let excludeError = $state<string | null>(null);
   let excludeLoaded = $state(false);
   const excludeDirty = $derived(excludeDraft !== excludeSaved);
+
+  let sparseStatus = $state<SparseCheckoutStatus>({ ...EMPTY_SPARSE_STATUS, paths: [] });
+  let sparseError = $state<string | null>(null);
+  let sparseLoaded = $state(false);
+  let sparsePathInput = $state("");
+  let sparseInputError = $state<string | null>(null);
 
   let busy = $state<string | null>(null);
   let stashMessage = $state("");
@@ -184,7 +199,9 @@
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
     | { kind: "remote"; key: string; change: RemoteChange }
     | { kind: "prune-tags"; key: "fetch-prune-tags"; preview: PruneTagsPreview }
-    | { kind: "submodule"; key: string; change: SubmoduleChange };
+    | { kind: "submodule"; key: string; change: SubmoduleChange }
+    | { kind: "sparse-disable"; key: "sparse-disable" }
+    | { kind: "sparse-cone-switch"; key: "sparse-cone-switch"; paths: string[] };
   let armed = $state<Armed | null>(null);
   /** The tags on show for confirmation, while they still match the options above them. */
   const shownPruneTags = $derived(
@@ -265,6 +282,11 @@
     configEntries = [];
     configError = null;
     configLoaded = false;
+    sparseStatus = { ...EMPTY_SPARSE_STATUS, paths: [] };
+    sparseError = null;
+    sparseLoaded = false;
+    sparsePathInput = "";
+    sparseInputError = null;
     const setting = path ? repoStore.autoFetchSetting(path) : null;
     autoFetchOn = setting?.enabled ?? false;
     autoFetchMinutes = setting?.minutes ?? DEFAULT_AUTO_FETCH_MINUTES;
@@ -481,6 +503,20 @@
           excludeError = reportPanelError("exclude", err);
         } finally {
           if (active.isLive()) excludeLoaded = true;
+        }
+      })(),
+      (async () => {
+        try {
+          const status = await repoStore.sparseCheckoutStatus();
+          if (!active.isLive()) return;
+          sparseStatus = status;
+          sparseError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          sparseStatus = { ...EMPTY_SPARSE_STATUS, paths: [] };
+          sparseError = reportPanelError("sparse-checkout", err);
+        } finally {
+          if (active.isLive()) sparseLoaded = true;
         }
       })(),
     ]);
@@ -721,6 +757,51 @@
       }
       return outcome;
     });
+  }
+
+  async function submitSparseAdd() {
+    const parsed = parseSparsePathInput(sparsePathInput);
+    sparseInputError = parsed.error;
+    if (parsed.error) return;
+    if (sparseStatus.enabled && !sparseStatus.cone_mode) {
+      if (armed?.kind !== "sparse-cone-switch") {
+        armed = { kind: "sparse-cone-switch", key: "sparse-cone-switch", paths: parsed.paths };
+        return;
+      }
+      await run("sparse-checkout-set", async () => {
+        const outcome = await repoStore.sparseCheckoutSet(parsed.paths);
+        if (outcome.ok) {
+          sparsePathInput = "";
+          sparseInputError = null;
+        }
+        return outcome;
+      });
+      return;
+    }
+    const actionKey = sparseStatus.enabled ? "sparse-checkout-add" : "sparse-checkout-set";
+    await run(actionKey, async () => {
+      const outcome = sparseStatus.enabled
+        ? await repoStore.sparseCheckoutAdd(parsed.paths)
+        : await repoStore.sparseCheckoutSet(parsed.paths);
+      if (outcome.ok) {
+        sparsePathInput = "";
+        sparseInputError = null;
+      }
+      return outcome;
+    });
+  }
+
+  async function removeSparseDirectory(dir: string) {
+    const remaining = sparseStatus.paths.filter((item) => item !== dir);
+    await run(`sparse-remove-${dir}`, () => repoStore.sparseCheckoutSet(remaining));
+  }
+
+  function activateSparseDisable() {
+    if (armed?.kind !== "sparse-disable") {
+      armed = { kind: "sparse-disable", key: "sparse-disable" };
+      return;
+    }
+    void run("sparse-checkout-disable", () => repoStore.sparseCheckoutDisable());
   }
 
   function revertGitExclude() {
@@ -1721,6 +1802,158 @@
             Revert
           </button>
         </div>
+      {/if}
+    </section>
+
+    <!-- Sparse Checkout -->
+    <section class="gp-card rounded-2xl p-4" data-testid="sparse-checkout-section">
+      <header class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <FolderTree size={15} class="shrink-0 text-accent" />
+          <h2 class="font-semibold text-textPrimary">Sparse Checkout</h2>
+          <span class="truncate text-meta {sparseError ? 'text-danger' : 'text-textMuted'}">
+            {sparseError ? "Couldn't read sparse checkout" : sparseLoaded ? describeSparseCheckout(sparseStatus) : null}{#if !sparseError && !sparseLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => void load()}
+          disabled={busy !== null}
+          title="Refresh sparse checkout status"
+          aria-label="Refresh sparse checkout status"
+        >
+          <RefreshCw size={11} />
+        </button>
+      </header>
+
+      {#if sparseError}
+        <p role="alert" class="text-meta text-danger">{sparseError}</p>
+      {:else if !sparseLoaded}
+        <Skeleton variant="rect" height="5rem" />
+      {:else}
+        {#if sparseStatus.enabled && !sparseStatus.cone_mode}
+          <div class="gp-notice mb-3" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <div class="min-w-0 flex-1 space-y-1 text-meta">
+              <p class="font-medium text-textPrimary">Non-cone pattern rules active (read-only)</p>
+              <p class="text-textMuted">{sparseSwitchToConeConsequence(sparseStatus)}</p>
+            </div>
+          </div>
+          {#if sparseStatus.paths.length > 0}
+            <ul class="mb-3 space-y-1">
+              {#each sparseStatus.paths as pattern (pattern)}
+                <li class="rounded-lg border border-edgeSoft px-2.5 py-1.5 font-mono text-xs text-textPrimary">
+                  {pattern}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else if sparseStatus.enabled}
+          {#if sparseStatus.paths.length === 0}
+            <p class="mb-3 text-meta text-textMuted">
+              Only top-level files are checked out. Add folders below to materialize directories in this worktree.
+            </p>
+          {:else}
+            <ul class="mb-3 space-y-1.5">
+              {#each sparseStatus.paths as dir (dir)}
+                <li class="flex items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-1.5">
+                  <span class="min-w-0 truncate font-mono text-xs text-textPrimary" title={dir}>{dir}</span>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    title={`Remove ${dir} from sparse checkout`}
+                    onclick={() => void removeSparseDirectory(dir)}
+                  >
+                    {#if busy === `sparse-remove-${dir}`}<Loader2 size={10} class="animate-spin" />{:else}<Trash2 size={10} />{/if}
+                    Remove
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else}
+          <p class="mb-3 text-meta text-textMuted">
+            Full checkout is active. Enable cone mode to keep only selected directories on disk in large monorepos.
+          </p>
+        {/if}
+
+        <form
+          class="flex flex-wrap items-center gap-2"
+          onsubmit={(event) => { event.preventDefault(); void submitSparseAdd(); }}
+        >
+          <input
+            class="gp-field min-w-0 flex-1 font-mono text-xs"
+            bind:value={sparsePathInput}
+            placeholder="apps/web, packages/ui"
+            aria-label="Sparse checkout folder paths"
+            disabled={busy !== null}
+            oninput={() => {
+              sparseInputError = null;
+              if (armed?.kind === "sparse-cone-switch") armed = null;
+            }}
+          />
+          <button
+            type="submit"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={armed?.kind === "sparse-cone-switch" ? "danger" : "primary"}
+            disabled={busy !== null || !sparsePathInput.trim()}
+          >
+            {#if busy === "sparse-checkout-add" || busy === "sparse-checkout-set"}
+              <Loader2 size={11} class="animate-spin" />
+            {:else}
+              <Plus size={11} />
+            {/if}
+            {#if sparseStatus.enabled && !sparseStatus.cone_mode}
+              {armed?.kind === "sparse-cone-switch" ? "Confirm switch to cone mode" : "Switch to cone mode"}
+            {:else if sparseStatus.enabled}
+              Add folder
+            {:else}
+              Enable cone mode
+            {/if}
+          </button>
+          {#if sparseStatus.enabled}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant={armed?.kind === "sparse-disable" ? "danger" : undefined}
+              disabled={busy !== null}
+              onclick={activateSparseDisable}
+            >
+              {#if busy === "sparse-checkout-disable"}<Loader2 size={11} class="animate-spin" />{/if}
+              {armed?.kind === "sparse-disable" ? "Confirm disable" : "Disable sparse checkout"}
+            </button>
+          {/if}
+        </form>
+
+        {#if sparseInputError}
+          <p role="alert" class="mt-2 text-meta text-danger">{sparseInputError}</p>
+        {/if}
+
+        {#if armed?.kind === "sparse-disable"}
+          <div class="gp-notice mt-2" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <p class="min-w-0 flex-1 text-meta text-textMuted">{sparseDisableConsequence(sparseStatus)}</p>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { armed = null; }}>
+              Cancel
+            </button>
+          </div>
+        {:else if armed?.kind === "sparse-cone-switch"}
+          <div class="gp-notice mt-2" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <p class="min-w-0 flex-1 text-meta text-textMuted">
+              {sparseSwitchToConeConsequence(sparseStatus)} Click again to replace them with {armed.paths.join(", ")}.
+            </p>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { armed = null; }}>
+              Cancel
+            </button>
+          </div>
+        {/if}
       {/if}
     </section>
   </div>
