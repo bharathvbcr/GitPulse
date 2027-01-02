@@ -4299,6 +4299,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return panes.length === 2 && !indicator.includes("Zoomed") && activeSelected && unreadRemaining === 0;
           });
 
+          // The context mock's foreground is a shell, so no local agent sent this status.
+          check("C2b: the pane head and its tab show the status once and say nothing about who sent it", () => {
+            const head = document.querySelector(`[data-pane-id="${tabB}"] [data-testid="terminal-split-pane-header"]`);
+            const texts = [head?.textContent ?? "", document.getElementById(`terminal-tab-${tabB}`)?.textContent ?? ""];
+            return texts.every((text) => text.split("· Input").length === 2 && !text.includes("local agent"));
+          });
+
           pushOutput(ptyB, "\u001b]7501;clear\u0007");
           await wait(120);
 

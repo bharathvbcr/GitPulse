@@ -406,7 +406,6 @@
     parseOsc52,
   } from "../terminal/copyActions";
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
-  import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, tabLauncherLabel, type CustomLauncherRef, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
@@ -750,12 +749,11 @@
     },
     isLive: () => !disposed,
   });
-  /** OSC 7501 statuses name the tab's agent only when a local agent holds the foreground (spec 004 [T-41]). */
-  const osc7501Origin = createOsc7501Origin({
-    readForeground: readForegroundName,
-    emit: (status) => onAgentStatus?.(status),
-    isLive: () => !disposed,
-  });
+  /** Shows an OSC 7501 status on the tab; `null` clears it, even once the tab is gone. */
+  function showAgentStatus(status: AgentOscStatus | null): void {
+    if (status !== null && disposed) return;
+    onAgentStatus?.(status);
+  }
   /** OSC 7 cwds are applied only from this machine's own `file://` host. */
   const osc7Tracker = createOsc7Tracker(
     localHostnames,
@@ -2002,7 +2000,7 @@
     if (created instanceof XTerm) followPromptRepaints(created);
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
-      if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
+      if (parsed) showAgentStatus(parsed.state === "clear" ? null : parsed);
       return true;
     });
     created.onResize(({ cols, rows }) => {
@@ -2576,7 +2574,7 @@
             trustNeeded = null;
             preflightBlocked = false;
             withdrawOffer();
-            osc7501Origin.onStatus(null);
+            showAgentStatus(null);
             osc52Gate.discardHeld();
             devServerUrl = null;
             devServer.reset();
@@ -2594,7 +2592,7 @@
             devServer.reset();
             devServerUrl = null;
           }
-          if (exited) osc7501Origin.onStatus(null);
+          if (exited) showAgentStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
           if (status === "starting") startWatch.starting();
           else if (status === "running") startWatch.running();
@@ -4746,7 +4744,7 @@
           data-waylode-protected="true"
           class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
         >
-          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
+          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab wants to copy text to your clipboard.</span>
           <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
           <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
         </div>

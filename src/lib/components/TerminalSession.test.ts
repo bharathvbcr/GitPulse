@@ -395,12 +395,16 @@ describe("TerminalSession surface colour", () => {
     expect(source).toContain("onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)");
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
-    // Spec 004 T-41: a status reaches the tab only through the origin check,
-    // and every clear goes through it too, so a late read cannot revive one.
-    expect(source).toContain('if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);');
+    // Every status and every clear reaches the tab through the one function.
+    expect(source).toContain('if (parsed) showAgentStatus(parsed.state === "clear" ? null : parsed);');
     expect(source).not.toContain("onAgentStatus?.(parsed");
     expect(source).not.toContain("onAgentStatus?.(null)");
-    expect(source).toContain("emit: (status) => onAgentStatus?.(status),");
+    expect(source.match(/onAgentStatus\?\.\(/g)).toHaveLength(1);
+  });
+
+  it("asks about an OSC 52 write without saying what the program is not", () => {
+    expect(source).toContain("A program in this tab wants to copy text to your clipboard.");
+    expect(source).not.toContain("not a local agent");
   });
 });
 

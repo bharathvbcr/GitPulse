@@ -3890,8 +3890,8 @@ type ForegroundProbeFn = Box<dyn FnMut() -> Option<Option<&'static str>> + Send>
 const FOREGROUND_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a reading that could not tell (a lock held elsewhere) stands
-/// before the next notice asks again: short, so a real agent is not labelled
-/// "not a local agent" for long because a context read was running.
+/// before the next notice asks again: short, so a real agent's notices do
+/// not go unnamed for long because a context read was running.
 const FOREGROUND_UNKNOWN_RETRY: Duration = Duration::from_millis(25);
 
 /// The most the reader thread waits for the session's child or master lock to
@@ -3899,10 +3899,10 @@ const FOREGROUND_UNKNOWN_RETRY: Duration = Duration::from_millis(25);
 #[cfg(unix)]
 const FOREGROUND_LOCK_BUDGET: Duration = Duration::from_millis(10);
 
-/// The label of an `OSC 7501` notice whose sender is not a local agent CLI:
-/// a shell that has `ssh`ed to another host, or a local program that is not
-/// an agent. Both are told apart from a local agent, never from each other.
-pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";
+/// The label of a notice from an agent tab while no local agent CLI holds its
+/// foreground (a shell that has `ssh`ed to another host, or a local program
+/// that is not an agent): a plain terminal, never the agent's name.
+pub(crate) const UNVERIFIED_SENDER_LABEL: &str = "Terminal";
 
 struct SessionWatcher {
     key: String,
@@ -4011,7 +4011,7 @@ impl SessionWatcher {
         if self.foreground_agent().is_some() {
             self.label.clone()
         } else {
-            NOT_LOCAL_AGENT_LABEL.to_owned()
+            UNVERIFIED_SENDER_LABEL.to_owned()
         }
     }
 
@@ -4140,7 +4140,7 @@ impl SessionWatcher {
             let label = if self.foreground_agent() == Some("antigravity") {
                 agent_launcher("agy").unwrap_or("Antigravity").to_owned()
             } else {
-                NOT_LOCAL_AGENT_LABEL.to_owned()
+                UNVERIFIED_SENDER_LABEL.to_owned()
             };
             self.prompt_label = Some(label);
         }
@@ -15591,11 +15591,11 @@ mod tests {
             notices[0].label.clone()
         };
         // Nothing wired to read the foreground: nothing verifies the sender.
-        assert_eq!(run(None), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(None), UNVERIFIED_SENDER_LABEL);
         // The foreground could not be read without waiting.
-        assert_eq!(run(Some(None)), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(Some(None)), UNVERIFIED_SENDER_LABEL);
         // Something that is not an agent (`ssh`, a script) holds it.
-        assert_eq!(run(Some(Some(None))), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(Some(Some(None))), UNVERIFIED_SENDER_LABEL);
         // A local agent CLI holds it: the launcher's name stands.
         assert_eq!(run(Some(Some(Some("claude")))), "Claude Code");
     }
@@ -15681,7 +15681,7 @@ mod tests {
         );
         let notices = events.notices.lock().unwrap();
         assert_eq!(notices.len(), 50);
-        assert!(notices.iter().all(|n| n.label == NOT_LOCAL_AGENT_LABEL));
+        assert!(notices.iter().all(|n| n.label == UNVERIFIED_SENDER_LABEL));
     }
 
     /// Spec 004 [T-41] follow-up: every notice read off an agent tab's output
@@ -15707,8 +15707,8 @@ mod tests {
             notices[0].label.clone()
         };
         let claude = "/usr/local/bin/claude";
-        assert_eq!(run(claude, None), NOT_LOCAL_AGENT_LABEL);
-        assert_eq!(run(claude, Some(Some(None))), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(claude, None), UNVERIFIED_SENDER_LABEL);
+        assert_eq!(run(claude, Some(Some(None))), UNVERIFIED_SENDER_LABEL);
         assert_eq!(run(claude, Some(Some(Some("claude")))), "Claude Code");
         assert_eq!(run("/bin/zsh", None), "Terminal");
     }
@@ -15719,9 +15719,9 @@ mod tests {
     fn a_screen_read_agy_dialog_names_antigravity_only_from_its_foreground() {
         for (foreground, expected) in [
             (Some(Some("antigravity")), "Antigravity"),
-            (Some(Some("claude")), NOT_LOCAL_AGENT_LABEL),
-            (Some(None), NOT_LOCAL_AGENT_LABEL),
-            (None, NOT_LOCAL_AGENT_LABEL),
+            (Some(Some("claude")), UNVERIFIED_SENDER_LABEL),
+            (Some(None), UNVERIFIED_SENDER_LABEL),
+            (None, UNVERIFIED_SENDER_LABEL),
         ] {
             let events = Arc::new(RecordedEvents::default());
             let telemetry = new_shared_telemetry();

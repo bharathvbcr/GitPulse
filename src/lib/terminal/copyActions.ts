@@ -121,15 +121,15 @@ const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set([
   "grok",
   // ... and the CLI's own process name, seen when a host predates that field.
   // Nothing the backend cannot classify belongs here: a launcher it does not
-  // know is labelled not local in its notices, and must be treated the same
-  // here (pinned both ways by the contract test).
+  // know is not named in its notices, and must be treated the same here
+  // (pinned both ways by the contract test).
   "agy",
 ]);
 
 /**
  * Whether `foreground` names one of Waylode's own agent launchers on this Mac.
- * The one classifier for "is this tab's foreground a local launcher" (OSC 52
- * consent here; the OSC 7501 notice label in spec 004 [T-41]).
+ * The frontend's one classifier for "is this tab's foreground a local
+ * launcher" (OSC 52 consent, spec 004 [T-04]).
  *
  * Pass the backend's classified `agent` when the terminal context has one,
  * else the process name: Claude Code runs as a version-named binary, so its
