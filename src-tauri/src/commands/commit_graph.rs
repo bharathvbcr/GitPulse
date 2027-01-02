@@ -1914,32 +1914,16 @@ pub(super) fn graph_fetch_limit(max_commits: usize) -> usize {
     max_commits.clamp(1, GitReader::MAX_HISTORY_COMMITS) + 1
 }
 
-/// Commits the stack's first read takes from the global history. Older forks
-/// are found by the repair pass in [`crate::stack::repaired_hierarchy`].
-const STACK_HISTORY_WINDOW: usize = 2000;
-
+#[cfg(test)]
 pub(super) use crate::stack::StackWalkBudget;
+#[cfg(test)]
+pub(crate) use crate::stack::STACK_DEADLINE;
 
 /// Resolves the local stack hierarchy for `repo_path` with production walk budgets.
 pub(crate) fn stack_hierarchy_for_repo(
     repo_path: &str,
 ) -> Result<crate::stack::StackHierarchyPayload, CommandError> {
-    #[cfg(test)]
-    if let Some(deadline) = STACK_DEADLINE.get() {
-        let budget = StackWalkBudget {
-            deadline,
-            ..StackWalkBudget::PRODUCTION
-        };
-        return stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, budget);
-    }
-    stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, StackWalkBudget::PRODUCTION)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Another deadline for [`stack_hierarchy_for_repo`] on this thread.
-    pub(crate) static STACK_DEADLINE: std::cell::Cell<Option<std::time::Duration>> =
-        const { std::cell::Cell::new(None) };
+    crate::stack::stack_hierarchy_for_repo(repo_path)
 }
 
 #[tauri::command(async)]
@@ -1949,20 +1933,13 @@ pub async fn cmd_get_stack_hierarchy(
     off_thread(move || stack_hierarchy_for_repo(&repo_path)).await
 }
 
+#[cfg(test)]
 pub(super) fn stack_hierarchy(
     repo_path: &str,
     window: usize,
     budget: StackWalkBudget,
 ) -> Result<crate::stack::StackHierarchyPayload, CommandError> {
-    let branches = GitReader::list_branches(repo_path)?;
-    let mut persisted_meta = crate::engine::git_reader::config_snapshot(Path::new(repo_path))
-        .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
-        .unwrap_or_default();
-    if let Ok(json_meta) = crate::engine::GitWriter::read_stack_metadata(Path::new(repo_path)) {
-        persisted_meta.extend(json_meta);
-    }
-
-    crate::stack::repaired_hierarchy(repo_path, &branches, &persisted_meta, window, budget)
+    crate::stack::stack_hierarchy(repo_path, window, budget)
 }
 
 #[cfg(test)]

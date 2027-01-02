@@ -123,7 +123,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/WayLo
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **117 tools** on `main` (`104 waylode_*` + `13 devmap_*`, or 104 with `WAYLODE_MCP_NO_DEVMAP=1`); all 104 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **118 tools** on `main` (`105 waylode_*` + `13 devmap_*`, or 105 with `WAYLODE_MCP_NO_DEVMAP=1`); all 105 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |

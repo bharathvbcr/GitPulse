@@ -232,6 +232,8 @@ struct TrainEventQueue {
 struct WaitingTrainEvents {
     events: VecDeque<LandQueueTrainEvent>,
     closed: bool,
+    in_flight: bool,
+    done: bool,
 }
 
 impl WaitingTrainEvents {
@@ -266,9 +268,31 @@ impl QueuedTrainEventSink {
                 if sent.is_err() {
                     log::error!(target: "land_queue", "the receiver of merge-train events panicked");
                 }
+                served.finish_one();
             }
+            served.mark_done();
         })?;
         Ok(Self { queue })
+    }
+
+    /// Closes the queue and blocks until the background worker has emitted every
+    /// already-queued event. Intended for short-lived CLI processes so stderr
+    /// NDJSON streams flush completely before process exit.
+    pub fn close_and_drain(&self) {
+        let mut waiting = self
+            .queue
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.closed = true;
+        self.queue.changed.notify_all();
+        while !waiting.done {
+            waiting = self
+                .queue
+                .changed
+                .wait(waiting)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -281,6 +305,7 @@ impl TrainEventQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(event) = waiting.events.pop_front() {
+                waiting.in_flight = true;
                 return Some(event);
             }
             if waiting.closed {
@@ -293,24 +318,85 @@ impl TrainEventQueue {
         }
     }
 
+    fn finish_one(&self) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.in_flight = false;
+        self.changed.notify_all();
+    }
+
+    fn mark_done(&self) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.in_flight = false;
+        waiting.done = true;
+        self.changed.notify_all();
+    }
+
     fn change(&self, how: impl FnOnce(&mut WaitingTrainEvents)) {
         how(&mut self
             .waiting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner));
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 }
 
 impl TrainEventSink for QueuedTrainEventSink {
     fn emit(&self, event: LandQueueTrainEvent) {
-        self.queue.change(|waiting| waiting.push(event));
+        self.queue.change(|waiting| {
+            if !waiting.closed {
+                waiting.push(event);
+            }
+        });
     }
 }
 
 impl Drop for QueuedTrainEventSink {
     fn drop(&mut self) {
         self.queue.change(|waiting| waiting.closed = true);
+    }
+}
+
+/// Headless [`TrainEventSink`] that writes one newline-delimited JSON (NDJSON)
+/// [`LandQueueTrainEvent`] record per emission without requiring `feature = "gui"`.
+///
+/// Wrap with [`QueuedTrainEventSink`] before attaching to [`LandQueueRegistry`]
+/// so slow or closed pipes never block merge-train execution.
+pub struct NdjsonTrainEventSink {
+    writer: Mutex<Box<dyn std::io::Write + Send>>,
+}
+
+impl NdjsonTrainEventSink {
+    /// Creates an NDJSON sink targeting an arbitrary `Write + Send` destination.
+    pub fn new<W: std::io::Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            writer: Mutex::new(Box::new(writer)),
+        }
+    }
+
+    /// Creates an NDJSON sink that writes one JSON line per event to `stderr`.
+    pub fn stderr() -> Self {
+        Self::new(std::io::stderr())
+    }
+}
+
+impl TrainEventSink for NdjsonTrainEventSink {
+    fn emit(&self, event: LandQueueTrainEvent) {
+        let Ok(line) = serde_json::to_string(&event) else {
+            return;
+        };
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+            log::debug!(target: "land_queue", "ndjson train event write failed: {error}");
+        }
     }
 }
 

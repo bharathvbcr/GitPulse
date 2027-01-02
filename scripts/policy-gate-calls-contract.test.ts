@@ -130,7 +130,11 @@ const LIST: Record<string, Row[]> = {
     ["cmd_quick_commit", "guard", 2, "own", "git add --all, then git commit."],
   ],
   "commands/worktrees.rs": [
-    ["worktree_merge_batch_guarded_with_mode", "plain_line", 2, "own", "git merge, and git branch -d or -D once it has landed."],
+    ["worktree_merge_batch_guarded_with_mode", "plain_line", 1, "own", "git branch -d or -D once it has landed."],
+  ],
+  "engine/batch_land.rs": [
+    ["coordinate_batch_land", "plain_line", 1, "own", "git merge of each lane, asked about on the caller's route."],
+    ["headless_gate", "guard_argv", 1, "unrouted", "A landing from the command line tool and its restack, for whoever typed it: no route by decision."],
   ],
   "engine/best_of_n.rs": [
     ["create_race", "HostRoute::Unmarked", 1, "unrouted", "Only tests call it; the app starts a race on its own route."],
@@ -268,7 +272,7 @@ const LIST: Record<string, Row[]> = {
     ["waylode_pr_merge", "guard_command_with_ticket", 1, "unrouted", "The same, with the approval ticket the agent was given."],
     ["waylode_pr_sync", "guard_command", 1, "own", "git fetch --no-tags."],
     ["handle_session_teardown", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
-    ["handle_worktree_merge_batch", "guard_command", 2, "own", "git merge, and git branch -D once it has landed."],
+    ["handle_worktree_merge_batch", "guard_command", 1, "own", "git branch -D once it has landed."],
     ["handle_worktree_commit", "guard_command", 6, "own", "git add and git commit, for all files or the named ones; a commit that names its paths asks about staging them as well."],
   ],
   "storage/hygiene/global.rs": [
@@ -285,7 +289,6 @@ const LIST: Record<string, Row[]> = {
     ["Isolate", "guard_command", 1, "own", "Checks that the gate answers; the subcommand's own checks decide."],
     ["Prune", "guard_command", 1, "unrouted", "git worktree remove, for whoever typed it: no route by decision."],
     ["Build", "guard_command", 1, "foreign", "cargo with the arguments somebody typed."],
-    ["LandBatch", "guard_command", 1, "unrouted", "git merge, for whoever typed it: no route by decision, for the landing either."],
     ["CheckpointRestore", "guard_command", 1, "unrouted", "git read-tree --reset -u, for whoever typed it: no route by decision."],
   ],
   "workbench.rs": [
