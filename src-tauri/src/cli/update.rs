@@ -118,6 +118,9 @@ pub struct UpdateApplyReport {
     pub delegated_to_daemon: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// A credential broker started with the suite's pin manifest refuses the new
+    /// binaries until it is restarted.
+    pub broker_restart_needed: bool,
     pub error: Option<String>,
 }
 
@@ -147,6 +150,7 @@ impl UpdateApplyReport {
             daemon_restarted: false,
             delegated_to_daemon: None,
             daemon_version: None,
+            broker_restart_needed: false,
             error: Some(error),
         }
     }
@@ -761,6 +765,12 @@ fn emit_apply_report(report: &UpdateApplyReport, json: bool) -> i32 {
                 report.target_version
             );
         }
+        if report.broker_restart_needed {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "Restart waylode-cred-broker if it was started with --pin-manifest: it refuses the new binaries until then."
+            );
+        }
     }
     if report.ok {
         0
@@ -1358,6 +1368,7 @@ fn run_apply(
                 daemon_restarted: false,
                 delegated_to_daemon: None,
                 daemon_version: None,
+                broker_restart_needed: false,
                 error: None,
             },
             json,
@@ -1677,6 +1688,7 @@ fn run_apply(
         target_version: outcome.version,
         bin_dir: outcome.install_target,
         backup_path: Some(outcome.backup_path),
+        broker_restart_needed: outcome.broker_pins_updated,
         error: None,
         ..failed(String::new())
     };
@@ -1733,6 +1745,7 @@ fn run_apply(
                         ok: false,
                         applied: !rolled_back,
                         rolled_back,
+                        broker_restart_needed: outcome.broker_pins_updated && !rolled_back,
                         delegated_to_daemon: Some(true),
                         error: Some(format!("the suite was swapped, but {wait_err}; {story}")),
                         ..swapped(outcome)

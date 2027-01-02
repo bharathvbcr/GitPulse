@@ -1348,6 +1348,11 @@ pub struct ApplySwapOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_metadata: Option<WindowsInstallerMetadata>,
     pub ptyd_preserves_terminals: bool,
+    /// The credential broker's pin manifest names the new binaries now. A broker
+    /// that was started with it reads it only once, and refuses them until it is
+    /// restarted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broker_pins_updated: bool,
 }
 
 /// Result of rolling back a swapped installation from its backup.
@@ -4697,8 +4702,120 @@ fn rollback_suite_binaries(
             remove_path_if_exists(&target_bin)?;
         }
     }
+    // The binaries are back by now, so this does not undo the rollback.
+    if let Err(err) = restore_broker_pins(install_target, backup_dir) {
+        log::error!(target: "updater", "the credential broker's pin manifest was not restored: {err}");
+    }
     let _ = std::fs::remove_dir(backup_dir);
     Ok(())
+}
+
+/// The digests `waylode-cred-broker --pin-manifest` checks its clients against.
+const BROKER_PIN_MANIFEST_FILE: &str = "cred-broker-pins.sha256";
+
+/// Where `distribution/install.sh` and `scripts/cloud/bootstrap.sh` write the pin
+/// manifest of the suite in `install_target`.
+fn broker_pin_manifest_path(install_target: &Path) -> PathBuf {
+    match install_target.parent() {
+        Some(prefix) if install_target.file_name().is_some_and(|name| name == "bin") => prefix
+            .join("share")
+            .join("waylode")
+            .join(BROKER_PIN_MANIFEST_FILE),
+        _ => install_target.join(BROKER_PIN_MANIFEST_FILE),
+    }
+}
+
+/// The program a `<64-hex-sha256>  <path>` line of a pin manifest names.
+fn pinned_program(line: &str) -> Option<PathBuf> {
+    let digest = line.get(..64)?;
+    if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = line[64..]
+        .strip_prefix([' ', '\t'])?
+        .trim_start_matches([' ', '\t'])
+        .trim_end_matches(['\r', '\n']);
+    std::fs::canonicalize(path.strip_prefix('*').unwrap_or(path)).ok()
+}
+
+/// Writes the digests of the binaries just swapped in into the pin manifest, if
+/// this suite has one, and keeps the old manifest in `backup_dir`. Every other
+/// line stays as it is. Returns whether the manifest changed.
+fn update_broker_pins(
+    install_target: &Path,
+    backup_dir: &Path,
+    swapped: &[SuiteSwappedBinary],
+) -> Result<bool, UpdaterError> {
+    let manifest_path = broker_pin_manifest_path(install_target);
+    if !refuse_if_symlink(&manifest_path)? {
+        return Ok(false);
+    }
+    let old = read_regular_file_string(&manifest_path)?;
+    let canonical_target = std::fs::canonicalize(install_target).map_err(|e| {
+        UpdaterError::SwapIo(format!(
+            "cannot canonicalize '{}': {e}",
+            install_target.display()
+        ))
+    })?;
+
+    let mut new = String::with_capacity(old.len());
+    for line in old.split_inclusive('\n') {
+        let program = pinned_program(line).filter(|program| {
+            swapped
+                .iter()
+                .any(|entry| *program == canonical_target.join(&entry.name))
+        });
+        match program {
+            Some(program) => {
+                new.push_str(&sha256_hex(&read_regular_file_bytes(&program)?));
+                new.push_str(&line[64..]);
+            }
+            None => new.push_str(line),
+        }
+    }
+    if new.eq_ignore_ascii_case(&old) {
+        return Ok(false);
+    }
+    write_private_atomic(&backup_dir.join(BROKER_PIN_MANIFEST_FILE), old.as_bytes())?;
+    replace_broker_pin_manifest(&manifest_path, &new)?;
+    Ok(true)
+}
+
+/// Puts back the pin manifest [`update_broker_pins`] kept in `backup_dir`, if any.
+fn restore_broker_pins(install_target: &Path, backup_dir: &Path) -> Result<(), UpdaterError> {
+    let kept = backup_dir.join(BROKER_PIN_MANIFEST_FILE);
+    if !refuse_if_symlink(&kept)? {
+        return Ok(());
+    }
+    let old = read_regular_file_string(&kept)?;
+    replace_broker_pin_manifest(&broker_pin_manifest_path(install_target), &old)?;
+    remove_path_if_exists(&kept)
+}
+
+/// Replaces the manifest at `path` by rename and keeps its permissions. Not
+/// [`write_private_atomic`], which would close the folder it is in, a shared one,
+/// to everyone else.
+fn replace_broker_pin_manifest(path: &Path, text: &str) -> Result<(), UpdaterError> {
+    let tmp = path.with_file_name(format!(
+        ".{BROKER_PIN_MANIFEST_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    remove_path_if_exists(&tmp)?;
+    let replaced = std::fs::symlink_metadata(path).and_then(|meta| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(meta.permissions())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    });
+    replaced.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        UpdaterError::SwapIo(format!("failed to replace '{}': {e}", path.display()))
+    })
 }
 
 /// The folder the last update's previous binaries are in, beside the suite.
@@ -4976,21 +5093,28 @@ where
     };
     write_swap_journal(staging_dir, &journal)?;
 
-    if let Err(reason) = launch_health_check(install_target) {
-        let rollback_succeeded =
-            rollback_suite_binaries(install_target, &backup_dir, &swapped).is_ok();
-        journal.state = if rollback_succeeded {
-            "rolled_back".to_string()
-        } else {
-            "rollback_failed".to_string()
-        };
-        journal.updated_at_unix = now_unix_secs();
-        let _ = write_swap_journal(staging_dir, &journal);
-        return Err(UpdaterError::SwapRolledBack {
-            reason,
-            rollback_succeeded,
-        });
-    }
+    // The pins before the check, which may already start the new daemon.
+    let checked = update_broker_pins(install_target, &backup_dir, &swapped)
+        .map_err(|e| format!("the credential broker's pin manifest was not updated: {e}"))
+        .and_then(|updated| launch_health_check(install_target).map(|()| updated));
+    let broker_pins_updated = match checked {
+        Ok(updated) => updated,
+        Err(reason) => {
+            let rollback_succeeded =
+                rollback_suite_binaries(install_target, &backup_dir, &swapped).is_ok();
+            journal.state = if rollback_succeeded {
+                "rolled_back".to_string()
+            } else {
+                "rollback_failed".to_string()
+            };
+            journal.updated_at_unix = now_unix_secs();
+            let _ = write_swap_journal(staging_dir, &journal);
+            return Err(UpdaterError::SwapRolledBack {
+                reason,
+                rollback_succeeded,
+            });
+        }
+    };
 
     journal.state = "verified".to_string();
     journal.updated_at_unix = now_unix_secs();
@@ -5009,6 +5133,7 @@ where
         gatekeeper_preserved: false,
         windows_metadata: None,
         ptyd_preserves_terminals: true,
+        broker_pins_updated,
     })
 }
 
@@ -5024,6 +5149,11 @@ where
 ///    before touching `install_target`, the suite's bin directory.
 /// 5. Post-swap `launch_health_check`; on error, automatically restores the backup.
 ///    An earlier backup is deleted only after this check passed.
+///
+/// A staged suite folder with an empty signature is one whose archive
+/// `suite-lock.json` pins, and is compared with `staged.sha256` alone. A caller
+/// that did not verify that lock itself must call [`authenticate_staged_suite`]
+/// first.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_staged_update_with_health_check<F>(
     staging_dir: &Path,
@@ -8586,6 +8716,86 @@ mod tests {
             std::fs::read(install_target.join("wl")).unwrap(),
             b"#!/bin/sh\necho new-wl\n"
         );
+    }
+
+    /// The broker refuses a pinned client whose digest is not the pinned one, so
+    /// the pins must follow the binaries: forward, and back again.
+    #[test]
+    fn a_suite_swap_moves_the_broker_pins_with_the_binaries() {
+        for (layout, manifest) in [
+            ("prefix/bin", "prefix/share/waylode/cred-broker-pins.sha256"),
+            ("tools", "tools/cred-broker-pins.sha256"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let staging_dir = dir.path().join("staging");
+            let bin_dir = dir.path().join(layout);
+            let manifest = dir.path().join(manifest);
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            std::fs::write(bin_dir.join("wayloded"), b"old-d").unwrap();
+            std::fs::write(bin_dir.join("manvi"), b"old-manvi").unwrap();
+
+            let canonical = std::fs::canonicalize(&bin_dir).unwrap();
+            let pins = |wayloded: &[u8]| {
+                format!(
+                    "# pins\n{}  {}\n{}  {}\n",
+                    sha256_hex(wayloded),
+                    canonical.join("wayloded").display(),
+                    "0".repeat(64),
+                    canonical.join("manvi").display()
+                )
+            };
+            std::fs::write(&manifest, pins(b"old-d")).unwrap();
+
+            let file_name = "waylode-suite-9.0.0.tar.gz";
+            let archive = build_test_tar_gz(&[("wayloded", b'0', b"new-d")]);
+            let (sk, pub_b64) = test_minisign_keypair([0x55; 32], *b"PINS0001");
+            let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+            std::fs::create_dir_all(&staging_dir).unwrap();
+            let staged_path = staging_dir.join(file_name);
+            std::fs::write(&staged_path, &archive).unwrap();
+            let staged = StagedUpdate {
+                version: "9.0.0".to_string(),
+                channel: ReleaseChannel::OssStable,
+                platform: "linux-x86_64-musl".to_string(),
+                file_name: file_name.to_string(),
+                sha256: sha256_hex(&archive),
+                signature: test_minisign_sign(&sk, *b"PINS0001", &archive, file_name, "9.0.0"),
+                staged_path,
+                size_bytes: archive.len() as u64,
+                staged_at_unix: 1,
+                is_downgrade: false,
+            };
+            let read = || std::fs::read_to_string(&manifest).unwrap();
+            let apply = |health: Result<(), String>| {
+                apply_staged_update_with_health_check(
+                    &staging_dir,
+                    &staged,
+                    InstallKind::LinuxHeadlessSuite,
+                    &bin_dir,
+                    "0.3.0",
+                    &keyring,
+                    &BusyWorkloadSnapshot::default(),
+                    &PolicyLoadOutcome::Absent,
+                    |_| {
+                        assert_eq!(read(), pins(b"new-d"), "{layout}");
+                        health
+                    },
+                )
+            };
+
+            assert!(apply(Err("does not start".to_string())).is_err());
+            assert_eq!(read(), pins(b"old-d"), "{layout}");
+
+            let outcome = apply(Ok(())).expect("healthy suite swaps");
+            assert!(outcome.broker_pins_updated);
+            assert_eq!(read(), pins(b"new-d"), "{layout}");
+
+            rollback_last_swap(&staging_dir).expect("rolls back");
+            assert_eq!(std::fs::read(bin_dir.join("wayloded")).unwrap(), b"old-d");
+            assert_eq!(read(), pins(b"old-d"), "{layout}");
+            assert!(!bin_dir.join(SUITE_BACKUP_DIR).exists());
+        }
     }
 
     #[test]
