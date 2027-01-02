@@ -1735,6 +1735,9 @@ fn accepts_credential_fd(version: &Value) -> bool {
 
 /// The variable naming the descriptor Manvi reads its credentials from.
 const CREDENTIAL_FD_ENV: &str = "MANVI_CREDENTIAL_FD";
+/// The variable selecting Manvi's PR review LLM provider. Stripped from ambient
+/// env and pinned by `sidecar_command` to match the active `ModelSelection`.
+const MANVI_PR_REVIEW_PROVIDER_ENV: &str = "MANVI_PR_REVIEW_PROVIDER";
 /// The descriptor number the pipe has in Manvi (the first after stdio).
 #[cfg(unix)]
 const CREDENTIAL_FD: std::os::fd::RawFd = 3;
@@ -1980,6 +1983,9 @@ fn sidecar_ambient_env(
                 // Legacy bridge alias rejected by older manvi binaries at startup;
                 // sidecar_command resolves and injects canonical MANVI_PROXY_BRIDGE_BINARY.
                 && upper != crate::tool_install::companion::MANVI_PROXY_BRIDGE_BIN_ENV
+                // Waylode pins the PR review provider to match the active
+                // ModelSelection; an ambient shell override must never leak in.
+                && upper != MANVI_PR_REVIEW_PROVIDER_ENV
                 && !SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)))
     })
     .collect()
@@ -2065,6 +2071,7 @@ fn sidecar_command(
         Some(ModelSelection::Local { base_url, model }) => {
             command
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "local")
+                .env(MANVI_PR_REVIEW_PROVIDER_ENV, "local")
                 .env("MANVI_MODEL", model)
                 .env("MANVI_LLM_LOCAL_BASE_URL", base_url)
                 .env_remove("MANVI_LLM_LOCAL_MODEL")
@@ -2080,6 +2087,7 @@ fn sidecar_command(
             // "no credential for anthropic", the honest failure.
             command
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "anthropic")
+                .env(MANVI_PR_REVIEW_PROVIDER_ENV, "anthropic")
                 .env("MANVI_MODEL", model)
                 .env_remove("MANVI_LLM_LOCAL_BASE_URL")
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
@@ -2087,6 +2095,7 @@ fn sidecar_command(
         None => {
             command
                 .env_remove("MANVI_LLM_PROVIDER_DEFAULT")
+                .env_remove(MANVI_PR_REVIEW_PROVIDER_ENV)
                 .env_remove("MANVI_MODEL")
                 .env_remove("MANVI_LLM_LOCAL_BASE_URL")
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
@@ -5410,6 +5419,9 @@ done
             // Only the app names the credential descriptor; an inherited one
             // would point Manvi at whatever that number is here.
             ("MANVI_CREDENTIAL_FD", "9"),
+            // Waylode pins the PR review provider to match the active
+            // ModelSelection; an ambient override must never leak in.
+            ("MANVI_PR_REVIEW_PROVIDER", "bedrock"),
             ("MANVI_LLM_ANTHROPIC_API_KEY", "k"),
             ("GITHUB_TOKEN", "t"),
             ("AWS_SECRET_ACCESS_KEY", "a"),
@@ -5607,6 +5619,43 @@ done
                 "{key} must not be set when no selection is given: {cleared:?}"
             );
         }
+    }
+
+    #[test]
+    fn sidecar_command_strips_ambient_and_pins_pr_review_provider() {
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("MANVI_PR_REVIEW_PROVIDER", "bedrock");
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let env_value = |command: &Command, key: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .and_then(|(_, v)| v.map(std::ffi::OsStr::to_owned))
+        };
+
+        let local = ModelSelection::Local {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3.8:27b-mlx".into(),
+        };
+        let local_cmd = sidecar_command("manvi", dir.path(), Some(&local), None);
+        assert_eq!(
+            env_value(&local_cmd, "MANVI_PR_REVIEW_PROVIDER"),
+            Some(std::ffi::OsString::from("local"))
+        );
+
+        let claude = ModelSelection::Claude {
+            model: "claude-sonnet-5-5".into(),
+        };
+        let claude_cmd = sidecar_command("manvi", dir.path(), Some(&claude), None);
+        assert_eq!(
+            env_value(&claude_cmd, "MANVI_PR_REVIEW_PROVIDER"),
+            Some(std::ffi::OsString::from("anthropic"))
+        );
+
+        let none_cmd = sidecar_command("manvi", dir.path(), None, None);
+        assert_eq!(env_value(&none_cmd, "MANVI_PR_REVIEW_PROVIDER"), None);
     }
 
     fn caps_of(daily: Option<&str>, run: Option<&str>, dir: &Path) -> ManviCaps {
