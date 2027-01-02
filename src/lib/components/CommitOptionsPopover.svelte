@@ -50,7 +50,8 @@
     inset: 8,
     revision: `${attribution.ambiguous}:${attribution.candidates.length}:${chips}`,
     dismiss: {
-      inside: "[data-commit-options], [data-commit-options-trigger]",
+      // This composer's own panel and buttons: another mounted composer's are outside.
+      inside: `[data-commit-options="${id}"], [data-commit-options-trigger="${id}"]`,
       pointer: "pointerdown",
       escape: "capture",
       scroll: true,
@@ -69,7 +70,7 @@
   use:popover={dismissal}
   out:popoverExit
   {id}
-  data-commit-options
+  data-commit-options={id}
   data-testid="commit-options"
   class="gp-menu gp-pop gp-scroll fixed flex w-72 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] flex-col gap-1 overflow-y-auto p-3 font-sans"
   style="z-index: {LAYERS.MENU}"

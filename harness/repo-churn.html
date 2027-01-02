@@ -490,6 +490,37 @@
         check("CommitComposer: a chip's × turns its option off and drops the row",
           () => !app.querySelector('[data-testid="commit-active-options"]') && document.activeElement === message());
 
+        // An agent session in this checkout: its chip opens the same panel.
+        const { terminalSessions } = await import("../src/lib/terminal/sessionRegistry");
+        const session = terminalSessions.adopt({ key: "churn-session", repoPath: REPO, label: "Claude", launcher: "claude", status: "running", sessionId: "s1" });
+        const sessionChip = () => app.querySelector('[data-testid="commit-session-chip"]');
+        await until(() => sessionChip());
+        check("CommitComposer: a running session's chip names it", () => sessionChip().textContent.trim() === "Claude");
+        sessionChip().click(); await until(() => options()); await settle(5);
+        option("Commit session attribution").value = "unattributed";
+        option("Commit session attribution").dispatchEvent(new Event("change", { bubbles: true })); await settle(10);
+        check("CommitComposer: a chosen Unattributed stays named", () => sessionChip()?.textContent.trim() === "Unattributed");
+        option("Commit signing").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await until(() => !options() && document.activeElement === sessionChip());
+        check("CommitComposer: Escape returns focus to the chip that opened the options", () => !options() && document.activeElement === sessionChip());
+
+        // A second composer in the document: opening its options closes the first's.
+        const host = document.body.appendChild(document.createElement("div"));
+        const second = mount(CommitComposer, { target: host });
+        await settle(5);
+        optionsButton().click(); await until(() => options()); await settle(5);
+        const firstPanel = options();
+        const otherButton = host.querySelector('button[aria-label="Commit options"]');
+        otherButton.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+        otherButton.click();
+        await until(() => !firstPanel.isConnected && options()); await settle(5);
+        check("CommitComposer: another composer's options button closes this one's panel",
+          () => !firstPanel.isConnected && document.querySelectorAll("[data-commit-options]").length === 1 && otherButton.getAttribute("aria-expanded") === "true");
+        unmount(second); host.remove();
+        session.release();
+        repoStore.setSelectedCommitSession("auto"); await settle(5);
+        check("CommitComposer: with no session running the chip is gone", () => !sessionChip());
+
         statusRows = [{ path: "README.md", status_code: "UU", is_staged: false, is_conflicted: true, additions: 0, deletions: 0 }, stagedReadme];
         await repoStore.refresh(); await settle(10);
         await type("With conflicts");
