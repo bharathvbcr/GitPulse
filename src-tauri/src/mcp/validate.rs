@@ -33,7 +33,7 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
@@ -379,7 +379,7 @@ fn render_scalar(value: &Value) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn join(path: &str, name: &str) -> String {
+pub(crate) fn join(path: &str, name: &str) -> String {
     if path.is_empty() {
         name.to_string()
     } else {
@@ -457,6 +457,10 @@ pub enum Spec {
         min_items: usize,
         max_items: usize,
         item: fn() -> Value,
+    },
+    Obj {
+        desc: &'static str,
+        schema: fn() -> Value,
     },
 }
 
@@ -595,6 +599,13 @@ impl Spec {
                 }
                 schema
             }
+            Self::Obj { desc, schema } => {
+                let mut obj = schema();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("description".to_string(), json!(desc));
+                }
+                obj
+            }
         }
     }
 }
@@ -646,7 +657,7 @@ pub trait FromArg: Sized {
     fn absent(path: &str) -> Result<Self, Violation>;
 }
 
-fn missing(path: &str) -> Violation {
+pub(crate) fn missing(path: &str) -> Violation {
     Violation::new(path, "required argument is missing")
 }
 
@@ -662,7 +673,7 @@ impl<T: FromArg> FromArg for Option<T> {
     }
 }
 
-fn wrong_type(path: &str, expected: &str, value: &Value) -> Violation {
+pub(crate) fn wrong_type(path: &str, expected: &str, value: &Value) -> Violation {
     Violation::new(
         path,
         format!(
@@ -866,6 +877,26 @@ impl<T: ToolArgs> FromArg for Vec<T> {
     }
 }
 
+impl<T: ToolArgs> FromArg for Box<T> {
+    const REQUIRED: bool = true;
+
+    fn from_arg(value: &Value, _: &Spec, path: &str) -> Result<Self, Violation> {
+        if !value.is_object() {
+            return Err(wrong_type(path, "object", value));
+        }
+        T::from_args(value)
+            .map(Box::new)
+            .map_err(|violations| match violations.first() {
+                Some(violation) => Violation::new(join(path, &violation.path), &violation.message),
+                None => Violation::new(path, "invalid object"),
+            })
+    }
+
+    fn absent(path: &str) -> Result<Self, Violation> {
+        Err(missing(path))
+    }
+}
+
 /// Declare a tool's arguments once.
 ///
 /// ```ignore
@@ -880,6 +911,33 @@ macro_rules! tool_args {
         #[cfg_attr(test, derive(serde::Serialize))]
         $vis struct $name {
             $($field: $ty),+
+        }
+
+        impl $crate::mcp::validate::FromArg for $name {
+            const REQUIRED: bool = true;
+
+            fn from_arg(
+                value: &serde_json::Value,
+                _: &$crate::mcp::validate::Spec,
+                path: &str,
+            ) -> Result<Self, $crate::mcp::validate::Violation> {
+                if !value.is_object() {
+                    return Err($crate::mcp::validate::wrong_type(path, "object", value));
+                }
+                <Self as $crate::mcp::validate::ToolArgs>::from_args(value).map_err(|violations| {
+                    match violations.first() {
+                        Some(violation) => $crate::mcp::validate::Violation::new(
+                            $crate::mcp::validate::join(path, &violation.path),
+                            &violation.message,
+                        ),
+                        None => $crate::mcp::validate::Violation::new(path, "invalid object"),
+                    }
+                })
+            }
+
+            fn absent(path: &str) -> Result<Self, $crate::mcp::validate::Violation> {
+                Err($crate::mcp::validate::missing(path))
+            }
         }
 
         impl $crate::mcp::validate::ToolArgs for $name {

@@ -2117,6 +2117,130 @@ pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitV
     GitVariable(std::marker::PhantomData)
 }
 
+/// Runs `body`, a git call nobody asked for just now, with every way for git to open a
+/// credential dialog closed. `GIT_TERMINAL_PROMPT` stops the terminal question only: with it
+/// set, git still starts `core.askPass` or an inherited `SSH_ASKPASS`, and ssh its own, so a
+/// timer could put a password window in front of whatever the person was typing into.
+///
+/// Saved credentials keep working: credential helpers and the ssh agent are not touched. A
+/// fetch that a person clicked is not run through this, so a key with a passphrase can still
+/// ask for it there.
+pub(crate) fn without_credential_dialogs<T>(repo: &Path, body: impl FnOnce() -> T) -> T {
+    // An empty `GIT_ASKPASS` is git's own "no program": it is found first, so neither
+    // `core.askPass` nor `SSH_ASKPASS` is looked at.
+    let _askpass = set_for_git("GIT_ASKPASS", "");
+    let _ssh_askpass = set_for_git("SSH_ASKPASS", "");
+    // OpenSSH 8.4 and later; an older one runs the empty program above, which fails.
+    let _never = set_for_git("SSH_ASKPASS_REQUIRE", "never");
+    let _batch =
+        unattended_ssh_command(repo).map(|command| set_for_git("GIT_SSH_COMMAND", command));
+    body()
+}
+
+/// The person's own ssh command told to ask nothing, or `None` when it is not OpenSSH, which
+/// would not know the option, or cannot be read. `GIT_SSH_COMMAND` outranks `core.sshCommand`,
+/// so the configured command is what the option is added to.
+fn unattended_ssh_command(repo: &Path) -> Option<String> {
+    let read = |key: &str| -> Option<Option<String>> {
+        let ran = git_captured(repo, &["config", "--get", key]).ok()?;
+        match ran.status_code {
+            0 => Some(Some(
+                String::from_utf8_lossy(&ran.stdout).trim().to_string(),
+            )),
+            // Git's own answer for "not set".
+            1 => Some(None),
+            _ => None,
+        }
+    };
+    let command = read("core.sshCommand")?.filter(|c| !c.is_empty());
+    let variant = read("ssh.variant")?;
+    batch_mode_ssh(command.as_deref(), variant.as_deref())
+}
+
+/// `command` (OpenSSH when none is configured) with `BatchMode` on, when it is OpenSSH. Of an
+/// option given twice ssh keeps the first, so this one goes before the person's own. Only a
+/// wrapper gets it at the end, where git adds its own options: what may follow its name is not
+/// known. A command whose program cannot be told is left as it is: the other settings of
+/// [`without_credential_dialogs`] still keep a window from opening.
+fn batch_mode_ssh(command: Option<&str>, variant: Option<&str>) -> Option<String> {
+    let command = command.unwrap_or("ssh").trim_start();
+    let program = program_word(command);
+    let is_ssh = program.as_ref().is_some_and(|word| {
+        let path = command[word.clone()].trim_matches(['"', '\'']);
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe")
+    });
+    // Git reads the variant from the program's name when it is not told it.
+    let is_openssh = match variant.map(str::to_ascii_lowercase).as_deref() {
+        Some("ssh") => true,
+        None | Some("auto") => is_ssh,
+        Some(_) => false,
+    };
+    let at = program
+        .filter(|_| is_ssh)
+        .map_or(command.len(), |word| word.end);
+    let (before, after) = command.split_at(at);
+    is_openssh.then(|| format!("{before} -o BatchMode=yes{after}"))
+}
+
+/// Where the program is in `command`, which git hands to a shell: the first word, its quotes
+/// included, after any `NAME=value` that only sets a variable for it. `None` when that takes a
+/// shell to tell: something before the end of that word is a substitution or an operator, or a
+/// quote is left open.
+fn program_word(command: &str) -> Option<std::ops::Range<usize>> {
+    let mut from = 0;
+    loop {
+        from += command[from..].find(|c: char| !c.is_whitespace())?;
+        let end = from + shell_word_len(&command[from..])?;
+        let is_assignment = command[from..end]
+            .split_once('=')
+            .is_some_and(|(name, _)| is_variable_name(name));
+        if !is_assignment {
+            return Some(from..end);
+        }
+        from = end;
+    }
+}
+
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether the `$` before `after` starts more than the value of a variable: `$(...)`, or a
+/// `${...}` that holds anything but a name.
+fn starts_substitution(after: &str) -> bool {
+    match after.strip_prefix('{') {
+        Some(braced) => !braced
+            .split_once('}')
+            .is_some_and(|(name, _)| is_variable_name(name)),
+        None => after.starts_with('('),
+    }
+}
+
+/// The length of the shell word `text` starts with, for [`program_word`].
+fn shell_word_len(text: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some('\''), _) => {}
+            (_, '`') => return None,
+            (_, '$') if starts_substitution(&text[at + 1..]) => return None,
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\n') => return None,
+            (None, _) if c.is_whitespace() => return Some(at),
+            (None, _) => {}
+        }
+    }
+    quote.is_none().then_some(text.len())
+}
+
 /// Detects transient git lock contention (a background agent or terminal
 /// holding `index.lock`) from git's OWN diagnosis: the first line of the
 /// message, which is where git states a lock it could not take.
@@ -4461,6 +4585,111 @@ mod tests {
     /// If it flattened that into `Err` like [`git`] does, the caller could not
     /// tell "git looked and found nothing" from "git could not look" — and a
     /// failure to spawn must never arrive as an ordinary empty answer.
+    #[test]
+    fn an_unattended_ssh_asks_nothing_and_stays_the_persons_own_command() {
+        for (command, variant, expected) in [
+            (None, None, Some("ssh -o BatchMode=yes")),
+            (
+                Some("ssh -i ~/.ssh/work"),
+                None,
+                Some("ssh -o BatchMode=yes -i ~/.ssh/work"),
+            ),
+            // Ssh keeps the first of two, so the person's own must not come before it.
+            (
+                Some("ssh -o BatchMode=no"),
+                None,
+                Some("ssh -o BatchMode=yes -o BatchMode=no"),
+            ),
+            (
+                Some("/usr/bin/ssh -o BatchMode=no"),
+                Some("ssh"),
+                Some("/usr/bin/ssh -o BatchMode=yes -o BatchMode=no"),
+            ),
+            (
+                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -v"),
+                Some("auto"),
+                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -o BatchMode=yes -v"),
+            ),
+            (
+                Some("my-wrapper"),
+                Some("ssh"),
+                Some("my-wrapper -o BatchMode=yes"),
+            ),
+            (
+                Some("env LANG=C ssh -v"),
+                Some("ssh"),
+                Some("env LANG=C ssh -v -o BatchMode=yes"),
+            ),
+            // Variables set for ssh come before it, and their values are not options.
+            (
+                Some("SSH_AUTH_SOCK=/run/agent.sock ssh -i ~/.ssh/work"),
+                None,
+                Some("SSH_AUTH_SOCK=/run/agent.sock ssh -o BatchMode=yes -i ~/.ssh/work"),
+            ),
+            (
+                Some("A='x y' B=\"$HOME/a b/c\" C=d\\ e /usr/bin/ssh -v"),
+                None,
+                Some("A='x y' B=\"$HOME/a b/c\" C=d\\ e /usr/bin/ssh -o BatchMode=yes -v"),
+            ),
+            (
+                Some("SSH_AUTH_SOCK=/a '/opt/open ssh/ssh' -v"),
+                Some("ssh"),
+                Some("SSH_AUTH_SOCK=/a '/opt/open ssh/ssh' -o BatchMode=yes -v"),
+            ),
+            (
+                Some("/opt/open\\ ssh/ssh"),
+                None,
+                Some("/opt/open\\ ssh/ssh -o BatchMode=yes"),
+            ),
+            (
+                Some("\"$HOME\"/bin/ssh -v"),
+                None,
+                Some("\"$HOME\"/bin/ssh -o BatchMode=yes -v"),
+            ),
+            // The value of a variable is part of the word, in either spelling.
+            (
+                Some("${HOME}/bin/ssh -i k"),
+                None,
+                Some("${HOME}/bin/ssh -o BatchMode=yes -i k"),
+            ),
+            (
+                Some("SSH_AUTH_SOCK=\"${XDG_RUNTIME_DIR}/s\" \"${HOME}/my bin/ssh\" -v"),
+                None,
+                Some("SSH_AUTH_SOCK=\"${XDG_RUNTIME_DIR}/s\" \"${HOME}/my bin/ssh\" -o BatchMode=yes -v"),
+            ),
+            // The variant is the person's word that it is OpenSSH, whatever starts it.
+            (
+                Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"),
+                Some("ssh"),
+                Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v -o BatchMode=yes"),
+            ),
+            // Which program runs takes a shell to tell.
+            (Some("SSH_AUTH_SOCK=$(find-agent ssh ) ssh -v"), None, None),
+            (Some("A=`find ssh ` ssh"), None, None),
+            (Some("A=\"${B:-c d}\" ssh"), None, None),
+            (Some("${B:-/a b}/ssh -v"), None, None),
+            (Some("${B/ssh -v"), None, None),
+            (Some("cd /a; ssh -v"), None, None),
+            (Some("A=b; ssh -v"), None, None),
+            (Some("A='b ssh"), None, None),
+            (Some("A=b"), None, None),
+            (Some("exec ssh -v"), None, None),
+            (Some("env A=b ssh -v"), None, None),
+            (Some("A=/usr/bin/ssh plink -v"), None, None),
+            (Some("A=b ssh"), Some("plink"), None),
+            // Not OpenSSH, or nobody can say: an option it does not know would break the fetch.
+            (Some("my-wrapper"), None, None),
+            (Some("plink.exe"), None, None),
+            (Some("ssh"), Some("simple"), None),
+        ] {
+            assert_eq!(
+                batch_mode_ssh(command, variant).as_deref(),
+                expected,
+                "{command:?} {variant:?}"
+            );
+        }
+    }
+
     #[test]
     fn git_captured_reports_a_non_zero_exit_as_data_and_a_spawn_failure_as_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");

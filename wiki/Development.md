@@ -17,7 +17,7 @@ Canonical guide: [CONTRIBUTING.md](https://github.com/bharathvbcr/GitPulse/blob/
 
 Platform:
 
-- **macOS:** Xcode Command Line Tools. Universal release builds need both Darwin targets.
+- **macOS:** Xcode Command Line Tools. Releases are built for Apple silicon only.
 - **Windows:** MSVC build tools + WebView2.
 - **Linux (Debian/Ubuntu):** `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, and friends — see CONTRIBUTING.md.
 

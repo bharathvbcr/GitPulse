@@ -530,20 +530,13 @@ pub fn resolve_split_targets(
         }
         SplitLookup::Unknown(why) => return Err(format!("split_unknown: {why}")),
     };
-    let from = from_peer.trim();
-    let chosen: Vec<ReconciledPeer> = peers
-        .iter()
-        .filter(|p| {
-            p.liveness == "live"
-                && p.record.peer_id != from
-                && p.record.role.as_deref() != Some(from)
-                && p.record
-                    .terminal_session_id
-                    .as_deref()
-                    .is_some_and(|t| t != caller_tid && members.iter().any(|m| m == t))
-        })
-        .cloned()
-        .collect();
+    let mut chosen = super::identity::live_peers_except(peers, from_peer);
+    chosen.retain(|p| {
+        p.record
+            .terminal_session_id
+            .as_deref()
+            .is_some_and(|t| t != caller_tid && members.iter().any(|m| m == t))
+    });
     if chosen.is_empty() {
         return Err(format!(
             "no_live_split_peers: none of the {} other pane(s) in this split runs a registered, live agent",

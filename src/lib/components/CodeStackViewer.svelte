@@ -32,6 +32,7 @@
     describeStaying,
     parseProposal,
     type AgreedRestack,
+    type MovedBranch,
     type RestackProposal,
     type StackRestack,
     type StackRestackPlan,
@@ -52,21 +53,21 @@
   import Check from "@lucide/svelte/icons/check";
   import X from "@lucide/svelte/icons/x";
   import {
-    buildStackNavigationTable,
     createdPullRequest,
     fillStackTables,
     planStackPrChain,
     describeStackForcePush,
+    stackCreateAction,
+    stackPushRemotes,
     stackSyncRefusal,
     stackReadNote,
-    upsertStackNavigationBody,
     type StackPrPlan,
     type StackPrPlanItem,
   } from "../stack/submitStack";
   import { changePage, compareRef, explainRefusal } from "../github/manviRefusal";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
-  import { checkPullRequestCreate, elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
+  import { checkPullRequestCreate, elsewhereNotice, readPushDestination, readWriteTarget, repositoryRef } from "../github/prActions";
   import { localBranchPullRequests } from "../github/branchPullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import PullRequestChip from "./github/PullRequestChip.svelte";
@@ -78,6 +79,7 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import PageBody from "./PageBody.svelte";
+  import SettledFiles from "./SettledFiles.svelte";
 
   /**
    * The stacked-branch page.
@@ -104,6 +106,8 @@
   let restackError = $state<string | null>(null);
   /** Branches the last restack left where they were, with the reason. */
   let restackLeftOut = $state<string | null>(null);
+  /** The branches the last restack moved, each with the files settled by rule on it. */
+  let restackMoved = $state<MovedBranch[]>([]);
   /** Why nothing can be restacked here, or null. */
   let restackUnavailable = $state<string | null>(null);
   /** Progress line for the cascade in flight; null when idle. */
@@ -232,18 +236,6 @@
     }
   }
 
-  /** The pull request a "create" item of the plan opens. */
-  function createActionFor(plan: StackPrPlan, item: StackPrPlanItem, created: typeof stackPrCreated): Extract<PrAction, { kind: "create" }> {
-    return {
-      kind: "create",
-      title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
-      body: upsertStackNavigationBody("", buildStackNavigationTable(plan, item.branch, created)),
-      base: item.baseBranch,
-      head: item.branch,
-      draft: stackPrDraft,
-    };
-  }
-
   async function executeSubmitStack() {
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
@@ -272,15 +264,24 @@
     const created = stackPrCreated;
 
     try {
+      // One branch that would be refused refuses the sync, before any is pushed.
+      const pushedTo = push
+        ? await stackPushRemotes(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))
+        : new Map<string, string>();
+      const createAction = (item: StackPrPlanItem) =>
+        stackCreateAction(plan, item, created, {
+          title: stackPrTitles[item.branch],
+          draft: stackPrDraft,
+          pushedTo: pushedTo.get(item.branch),
+        });
       const forcePush = push ? describeStackForcePush(plan) : null;
       if (forcePush && !(await askConfirm(forcePush))) return;
       // Every pull request is checked before the first push, so a refusal
       // leaves none of the stack published.
-      const pushedHere = new Set(plan.items.filter((item) => push && item.needsPush).map((item) => item.branch));
       for (const item of plan.items) {
         if (item.action !== "create" || created.has(item.branch)) continue;
         submitProgress = `Checking ${item.branch} → ${item.baseBranch}…`;
-        await checkPullRequestCreate(repoPath, repository, createActionFor(plan, item, created), pushedHere.has(item.baseBranch));
+        await checkPullRequestCreate(repoPath, repository, createAction(item), pushedTo.has(item.baseBranch));
       }
       for (const item of plan.items) {
         if (push && item.needsPush) {
@@ -296,8 +297,8 @@
         }
         if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          const action = createActionFor(plan, item, created);
-          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes));
+          const action = createAction(item);
+          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes, action.head_remote));
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;
@@ -406,6 +407,7 @@
     // already failed; clear before the await, not only on success.
     restackError = null;
     restackLeftOut = null;
+    restackMoved = [];
     let plans: StackRestackPlan[] = [];
     const done: StackRestack[] = [];
     try {
@@ -443,6 +445,7 @@
       else toastStore.warning(shown);
       if (!isHere()) return;
       restackLeftOut = describeStaying(plans);
+      restackMoved = done.flatMap((one) => one.moved);
       await repoStore.refresh();
       if (!isHere()) return;
       await loadStack(repoPath);
@@ -457,6 +460,7 @@
         return;
       }
       restackError = told;
+      restackMoved = done.flatMap((one) => one.moved);
       // Even the step that failed can have moved branches, and a stale tree is what
       // a second click would plan from.
       await repoStore.refresh();
@@ -543,6 +547,7 @@
   $effect(() => {
     const repo = $currentRepoPath;
     untrack(() => {
+      restackMoved = [];
       if (repo) void checkRestack(repo);
       else restackUnavailable = null;
     });
@@ -632,6 +637,10 @@
   {#if restackError}
     <div role="alert" class="gp-notice" data-tone="danger">{restackError}</div>
   {/if}
+
+  {#each restackMoved as move, at (at)}
+    <SettledFiles files={move.settled} branch={move.branch} />
+  {/each}
 
   {#if loadError}
     <div role="alert" class="gp-notice items-center justify-between gap-3" data-tone="danger">
@@ -918,7 +927,7 @@
           <div class="gp-notice" data-tone="info" role="status">{submitNotice}</div>
         {/if}
         {#if submitError}
-          <div class="gp-notice" data-tone="danger" role="alert">{submitError}</div>
+          <div class="gp-notice whitespace-pre-line" data-tone="danger" role="alert">{submitError}</div>
         {/if}
 
         {#if elsewhereNotice(stackPrTarget)}

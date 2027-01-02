@@ -894,9 +894,19 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_change_brief": {
+        "description": "On 'offer', store a bounded summary of the checkout beside the offer, as change_brief, exactly as waylode_agent_send does; the checkout is worktree_path when given (default false)",
+        "type": "boolean"
+      },
       "include_uncommitted": {
         "description": "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Job this handoff belongs to (letters, digits, '.', '_', '-'); on 'offer' it is derived from task_id when omitted, and on 'list' it filters by job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "notes": {
         "description": "Free-form context for the receiver (at most 4096 bytes, UTF-8)",
@@ -1012,6 +1022,12 @@
         "description": "Include broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "limit": {
         "description": "Maximum messages to return (default 50)",
         "maximum": 256,
@@ -1068,6 +1084,12 @@
         "description": "Include broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "limit": {
         "description": "Maximum messages to return (default 50)",
         "maximum": 256,
@@ -1118,6 +1140,12 @@
         "description": "Also list what the default listing hides: exited non-resumable peers, dormant Antigravity IDE conversations (nobody is in them right now), and resumable sessions idle for over 24 hours. The default listing counts what it hid under discovery (exited_hidden, dormant_hidden, stale_resumable_hidden) (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only peers on this job, by job_id or by the task they registered (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "provider": {
         "description": "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', or 'cursor')",
         "enum": [
@@ -1125,7 +1153,8 @@
           "agy",
           "antigravity",
           "codex",
-          "cursor"
+          "cursor",
+          "grok"
         ],
         "maxLength": 32,
         "type": "string"
@@ -1133,6 +1162,12 @@
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "role": {
+        "description": "Optional role filter: only peers registered with this role, in any case (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
@@ -1171,6 +1206,11 @@
         "minLength": 1,
         "type": "string"
       },
+      "callsign": {
+        "description": "Unique short name for this peer (2-32 characters: a letter, then letters, digits or '-'). A name another peer holds is refused with name_taken. One is derived from the peer id when none was chosen, and an empty string goes back to that (at most 32 bytes, UTF-8)",
+        "maxLength": 32,
+        "type": "string"
+      },
       "capabilities": {
         "description": "Optional capability tags ('idle_wake', 'ungated', 'gating:<label>', 'idle_wake_label:<label>', 'max_continuations:<n>') (each item at most 128 bytes, UTF-8)",
         "items": {
@@ -1199,15 +1239,18 @@
         "type": "array"
       },
       "current_task_id": {
-        "description": "Optional task identifier currently owned by this peer (at most 128 bytes, UTF-8)",
+        "description": "Optional task identifier currently owned by this peer; an empty string clears it (at most 128 bytes, UTF-8)",
         "maxLength": 128,
-        "minLength": 1,
         "type": "string"
       },
       "current_task_summary": {
-        "description": "Optional short summary of current task work (at most 512 bytes, UTF-8)",
+        "description": "Optional short summary of current task work; an empty string clears it (at most 512 bytes, UTF-8)",
         "maxLength": 512,
-        "minLength": 1,
+        "type": "string"
+      },
+      "job_id": {
+        "description": "Job this peer is on (letters, digits, '.', '_', '-'), so 'job:<id>' reaches everyone working on it; an empty string clears it (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "type": "string"
       },
       "model": {
@@ -1234,7 +1277,8 @@
           "agy",
           "antigravity",
           "codex",
-          "cursor"
+          "cursor",
+          "grok"
         ],
         "maxLength": 32,
         "type": "string"
@@ -1252,9 +1296,8 @@
         "type": "string"
       },
       "role": {
-        "description": "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner') (at most 64 bytes, UTF-8)",
+        "description": "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner'). Several peers may hold one role, and 'role:<name>' reaches them all; an empty string clears it (at most 64 bytes, UTF-8)",
         "maxLength": 64,
-        "minLength": 1,
         "type": "string"
       },
       "run_id": {
@@ -1420,6 +1463,16 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_change_brief": {
+        "description": "Read the checkout the sender is registered in (else repo_path) and store a bounded summary beside the body, as change_brief: head, branch, uncommitted files, DevMap impact and freshness, files other checkouts also changed (default false). It shares the 16 KiB of the body; credential-like names are left out and counted. The answer's message carries it",
+        "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job this message is about (letters, digits, '.', '_', '-'). When omitted it is the job of the in_reply_to message, else of the handoff, else the sender's own (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "kind": {
         "description": "Message kind ('note', 'ask', 'reply', or 'handoff'; default 'note') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
@@ -1528,6 +1581,12 @@
       "include_broadcasts": {
         "description": "Wake on broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "kinds": {
         "description": "Optional message kind filter (e.g. ['ask', 'handoff', 'reply']) (each item at most 64 bytes, UTF-8)",
@@ -2010,7 +2069,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2291,6 +2350,12 @@
         "minLength": 1,
         "type": "string"
       },
+      "job_id": {
+        "description": "Optional job this message is about (letters, digits, '.', '_', '-'); the sender's own job when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "kind": {
         "description": "Message kind: ask, note, or reply (default 'ask') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
@@ -2342,6 +2407,12 @@
       "include_messages": {
         "description": "Include full message timeline in each thread (default true)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job filter: only threads with a message on this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "kind": {
         "description": "Optional message kind filter (e.g. 'ask', 'reply', 'handoff') (at most 64 bytes, UTF-8)",
@@ -2499,6 +2570,12 @@
         "description": "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Job this work belongs to (letters, digits, '.', '_', '-'); derived from task_id when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "permission_mode": {
         "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
         "enum": [
@@ -2524,6 +2601,12 @@
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "role": {
+        "description": "Role the worker is told to register with (e.g. 'reviewer') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
@@ -2643,18 +2726,57 @@
         "type": "string"
       },
       "resolutions": {
-        "description": "Optional per-file resolution choices for action 'land' when building the resolved tree",
+        "description": "Per-file resolution choices the landed tree is built from; required for action 'land', one per conflicted file",
         "items": {
           "additionalProperties": false,
           "properties": {
             "choice": {
-              "description": "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+              "description": "Resolution choice: 'accept_proposal', 'ours', 'theirs', 'content', or 'chunks'",
               "enum": [
                 "accept_proposal",
                 "ours",
-                "theirs"
+                "theirs",
+                "content",
+                "chunks"
               ],
               "maxLength": 32,
+              "type": "string"
+            },
+            "chunks": {
+              "description": "Ordered per-chunk resolution choices when choice is 'chunks'",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "choice": {
+                    "description": "Per-chunk resolution choice: 'accept_ours', 'accept_theirs', 'accept_both_ours_first', 'accept_both_theirs_first', or 'custom'",
+                    "enum": [
+                      "accept_ours",
+                      "accept_theirs",
+                      "accept_both_ours_first",
+                      "accept_both_theirs_first",
+                      "custom"
+                    ],
+                    "maxLength": 32,
+                    "type": "string"
+                  },
+                  "custom": {
+                    "description": "Custom replacement text when choice is 'custom' (at most 16777216 bytes, UTF-8)",
+                    "maxLength": 16777216,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "choice"
+                ],
+                "type": "object"
+              },
+              "maxItems": 4096,
+              "minItems": 1,
+              "type": "array"
+            },
+            "content": {
+              "description": "Full merged UTF-8 file content when choice is 'content' (bounded by MAX_PROPOSAL_FILE_BYTES) (at most 16777216 bytes, UTF-8)",
+              "maxLength": 16777216,
               "type": "string"
             },
             "file_path": {
@@ -2692,6 +2814,74 @@
         "minLength": 1,
         "type": "string"
       },
+      "resolver_session": {
+        "additionalProperties": false,
+        "description": "Optional conflict-resolver session provenance recorded as commit trailers/notes on action 'land'",
+        "properties": {
+          "actor_kind": {
+            "description": "Actor kind (e.g. 'claude', 'codex', 'cursor', 'user', 'mcp') (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "description": "Agent or user session identifier (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Optional short summary of the session episode (at most 1024 characters)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transcript_path": {
+            "description": "Optional local transcript file path for provenance notes (at most 1024 bytes, UTF-8)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "session": {
+        "additionalProperties": false,
+        "description": "Optional originating session provenance recorded as commit trailers/notes on action 'land'",
+        "properties": {
+          "actor_kind": {
+            "description": "Actor kind (e.g. 'claude', 'codex', 'cursor', 'user', 'mcp') (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "description": "Agent or user session identifier (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Optional short summary of the session episode (at most 1024 characters)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transcript_path": {
+            "description": "Optional local transcript file path for provenance notes (at most 1024 bytes, UTF-8)",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
       "source_oid": {
         "description": "40-character commit OID for read/drop/land when ref_name is omitted (at most 64 bytes, UTF-8)",
         "maxLength": 64,
@@ -2705,7 +2895,7 @@
         "type": "string"
       },
       "tree_oid": {
-        "description": "Pre-built resolved Git tree OID (40/64-char lowercase hex) for action 'land' (at most 64 bytes, UTF-8)",
+        "description": "Optional tree OID (40/64-char lowercase hex) that 'resolutions' are expected to build for action 'land'; the tree is always rebuilt and a mismatch is refused (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -3245,6 +3435,144 @@
   "waylode_pr_create": {
     "additionalProperties": false,
     "properties": {
+      "approval_ticket": {
+        "additionalProperties": false,
+        "description": "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)",
+        "properties": {
+          "expires_at": {
+            "description": "RFC3339 UTC expiry timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_at": {
+            "description": "RFC3339 UTC issue timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_by": {
+            "description": "Approver identity (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "description": "Ordered list of PR mutations authorized by this ticket",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
+                  "enum": [
+                    "create",
+                    "review",
+                    "api_mutation",
+                    "merge",
+                    "close"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "comment": {
+                  "description": "Optional comment bound to the item (at most 1024 characters)",
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "delete_branch": {
+                  "description": "Whether head branch deletion is authorized",
+                  "type": "boolean"
+                },
+                "head_oid": {
+                  "description": "Pinned 40- or 64-character hex head commit SHA (required for merge/close) (at most 64 bytes, UTF-8)",
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "method": {
+                  "description": "Merge strategy when action is 'merge'",
+                  "enum": [
+                    "merge",
+                    "squash",
+                    "rebase"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "number": {
+                  "description": "Pull request number (0 for create, >0 otherwise)",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "number",
+                "action"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "key_id": {
+            "description": "16-char hex Ed25519 public key fingerprint (at most 16 bytes, UTF-8)",
+            "maxLength": 16,
+            "minLength": 16,
+            "type": "string"
+          },
+          "nonce": {
+            "description": "Single-use cryptographic nonce (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "plan_digest": {
+            "description": "Canonical SHA-256 hex digest over repo and items (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "repo": {
+            "description": "Target GitHub repository slug (owner/name) (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "signature": {
+            "description": "Base64 Ed25519 signature over canonical ticket message (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "Unique ticket identifier (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "description": "Approval ticket schema version (1)",
+            "maximum": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "ticket_id",
+          "nonce",
+          "repo",
+          "plan_digest",
+          "items",
+          "issued_at",
+          "expires_at",
+          "issued_by",
+          "key_id",
+          "signature"
+        ],
+        "type": "object"
+      },
       "base": {
         "description": "Target base branch on GitHub (at most 4096 characters)",
         "maxLength": 4096,
@@ -3306,6 +3634,144 @@
         "description": "Explicit human approval receipt naming the plan it approves: it must contain the whole plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt) (at most 256 characters)",
         "maxLength": 256,
         "type": "string"
+      },
+      "approval_ticket": {
+        "additionalProperties": false,
+        "description": "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)",
+        "properties": {
+          "expires_at": {
+            "description": "RFC3339 UTC expiry timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_at": {
+            "description": "RFC3339 UTC issue timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_by": {
+            "description": "Approver identity (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "description": "Ordered list of PR mutations authorized by this ticket",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
+                  "enum": [
+                    "create",
+                    "review",
+                    "api_mutation",
+                    "merge",
+                    "close"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "comment": {
+                  "description": "Optional comment bound to the item (at most 1024 characters)",
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "delete_branch": {
+                  "description": "Whether head branch deletion is authorized",
+                  "type": "boolean"
+                },
+                "head_oid": {
+                  "description": "Pinned 40- or 64-character hex head commit SHA (required for merge/close) (at most 64 bytes, UTF-8)",
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "method": {
+                  "description": "Merge strategy when action is 'merge'",
+                  "enum": [
+                    "merge",
+                    "squash",
+                    "rebase"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "number": {
+                  "description": "Pull request number (0 for create, >0 otherwise)",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "number",
+                "action"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "key_id": {
+            "description": "16-char hex Ed25519 public key fingerprint (at most 16 bytes, UTF-8)",
+            "maxLength": 16,
+            "minLength": 16,
+            "type": "string"
+          },
+          "nonce": {
+            "description": "Single-use cryptographic nonce (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "plan_digest": {
+            "description": "Canonical SHA-256 hex digest over repo and items (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "repo": {
+            "description": "Target GitHub repository slug (owner/name) (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "signature": {
+            "description": "Base64 Ed25519 signature over canonical ticket message (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "Unique ticket identifier (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "description": "Approval ticket schema version (1)",
+            "maximum": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "ticket_id",
+          "nonce",
+          "repo",
+          "plan_digest",
+          "items",
+          "issued_at",
+          "expires_at",
+          "issued_by",
+          "key_id",
+          "signature"
+        ],
+        "type": "object"
       },
       "approved_by": {
         "description": "Optional reviewer or operator name recorded with the approval receipt (at most 128 characters)",
@@ -3463,6 +3929,144 @@
   "waylode_pr_merge": {
     "additionalProperties": false,
     "properties": {
+      "approval_ticket": {
+        "additionalProperties": false,
+        "description": "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)",
+        "properties": {
+          "expires_at": {
+            "description": "RFC3339 UTC expiry timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_at": {
+            "description": "RFC3339 UTC issue timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_by": {
+            "description": "Approver identity (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "description": "Ordered list of PR mutations authorized by this ticket",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
+                  "enum": [
+                    "create",
+                    "review",
+                    "api_mutation",
+                    "merge",
+                    "close"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "comment": {
+                  "description": "Optional comment bound to the item (at most 1024 characters)",
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "delete_branch": {
+                  "description": "Whether head branch deletion is authorized",
+                  "type": "boolean"
+                },
+                "head_oid": {
+                  "description": "Pinned 40- or 64-character hex head commit SHA (required for merge/close) (at most 64 bytes, UTF-8)",
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "method": {
+                  "description": "Merge strategy when action is 'merge'",
+                  "enum": [
+                    "merge",
+                    "squash",
+                    "rebase"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "number": {
+                  "description": "Pull request number (0 for create, >0 otherwise)",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "number",
+                "action"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "key_id": {
+            "description": "16-char hex Ed25519 public key fingerprint (at most 16 bytes, UTF-8)",
+            "maxLength": 16,
+            "minLength": 16,
+            "type": "string"
+          },
+          "nonce": {
+            "description": "Single-use cryptographic nonce (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "plan_digest": {
+            "description": "Canonical SHA-256 hex digest over repo and items (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "repo": {
+            "description": "Target GitHub repository slug (owner/name) (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "signature": {
+            "description": "Base64 Ed25519 signature over canonical ticket message (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "Unique ticket identifier (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "description": "Approval ticket schema version (1)",
+            "maximum": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "ticket_id",
+          "nonce",
+          "repo",
+          "plan_digest",
+          "items",
+          "issued_at",
+          "expires_at",
+          "issued_by",
+          "key_id",
+          "signature"
+        ],
+        "type": "object"
+      },
       "delete_branch": {
         "description": "Delete the head branch after merging (default false)",
         "type": "boolean"
@@ -3545,6 +4149,10 @@
   "waylode_pr_plan_dry_run": {
     "additionalProperties": false,
     "properties": {
+      "auto_resolve": {
+        "description": "Also report, as auto_resolvable, which conflicting pull requests the conflict rules would settle (default false). Read-only: such a pull request is skipped all the same, and the plan_hash does not change",
+        "type": "boolean"
+      },
       "base_ref": {
         "description": "Optional base branch ref override (defaults to repository default branch) (at most 4096 characters)",
         "maxLength": 4096,
@@ -3616,6 +4224,144 @@
   "waylode_pr_review": {
     "additionalProperties": false,
     "properties": {
+      "approval_ticket": {
+        "additionalProperties": false,
+        "description": "Optional signed, single-use Ed25519 human approval ticket authorizing this remote PR write (omitting leaves autonomous MCP PR writes hard-blocked)",
+        "properties": {
+          "expires_at": {
+            "description": "RFC3339 UTC expiry timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_at": {
+            "description": "RFC3339 UTC issue timestamp (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issued_by": {
+            "description": "Approver identity (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "description": "Ordered list of PR mutations authorized by this ticket",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "PR mutation action: 'create', 'review', 'api_mutation', 'merge', or 'close'",
+                  "enum": [
+                    "create",
+                    "review",
+                    "api_mutation",
+                    "merge",
+                    "close"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "comment": {
+                  "description": "Optional comment bound to the item (at most 1024 characters)",
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "delete_branch": {
+                  "description": "Whether head branch deletion is authorized",
+                  "type": "boolean"
+                },
+                "head_oid": {
+                  "description": "Pinned 40- or 64-character hex head commit SHA (required for merge/close) (at most 64 bytes, UTF-8)",
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "method": {
+                  "description": "Merge strategy when action is 'merge'",
+                  "enum": [
+                    "merge",
+                    "squash",
+                    "rebase"
+                  ],
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "number": {
+                  "description": "Pull request number (0 for create, >0 otherwise)",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "number",
+                "action"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "key_id": {
+            "description": "16-char hex Ed25519 public key fingerprint (at most 16 bytes, UTF-8)",
+            "maxLength": 16,
+            "minLength": 16,
+            "type": "string"
+          },
+          "nonce": {
+            "description": "Single-use cryptographic nonce (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "plan_digest": {
+            "description": "Canonical SHA-256 hex digest over repo and items (at most 64 bytes, UTF-8)",
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "repo": {
+            "description": "Target GitHub repository slug (owner/name) (at most 256 characters)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "signature": {
+            "description": "Base64 Ed25519 signature over canonical ticket message (at most 256 bytes, UTF-8)",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "Unique ticket identifier (at most 128 bytes, UTF-8)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "description": "Approval ticket schema version (1)",
+            "maximum": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "ticket_id",
+          "nonce",
+          "repo",
+          "plan_digest",
+          "items",
+          "issued_at",
+          "expires_at",
+          "issued_by",
+          "key_id",
+          "signature"
+        ],
+        "type": "object"
+      },
       "body": {
         "description": "Review comment body (required for 'comment' and 'request_changes') (at most 65536 characters)",
         "maxLength": 65536,
@@ -3805,6 +4551,58 @@
     "required": [
       "repo_path",
       "commit_sha"
+    ],
+    "type": "object"
+  },
+  "waylode_resolve_conflicts": {
+    "additionalProperties": false,
+    "properties": {
+      "apply": {
+        "description": "When false (default), previews deterministic Tier 1 / Tier 2 resolution and returns revision tokens without modifying the working tree or index. When true, writes and stages verified marker-free resolutions only if expected_revisions match and harness policy allows every write.",
+        "type": "boolean"
+      },
+      "expected_revisions": {
+        "description": "Optimistic-concurrency revision tokens from preview mode; required for every auto-resolvable file when apply is true",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "file_path": {
+              "description": "Repo-relative conflicted file path (at most 1024 bytes, UTF-8)",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision": {
+              "description": "Revision token returned by waylode_resolve_conflicts preview mode (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "revision"
+          ],
+          "type": "object"
+        },
+        "maxItems": 512,
+        "type": "array"
+      },
+      "file_path": {
+        "description": "Optional repo-relative conflicted file path to target; when omitted, evaluates all conflicted files in the worktree (at most 1024 bytes, UTF-8)",
+        "maxLength": 1024,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },

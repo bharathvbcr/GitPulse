@@ -636,6 +636,8 @@ fn cmd_auto_resolve_all_conflicts_resolves_tier1_and_tier2_leaves_ambiguous_unto
         degraded: Vec::new(),
         detail: String::new(),
         detail_code: String::new(),
+        ticket_id: String::new(),
+        key_id: String::new(),
     };
 
     // Batch apply with stale revision must fail closed without writing any file.

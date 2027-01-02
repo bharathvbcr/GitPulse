@@ -14,6 +14,7 @@ use crate::engine::handoff::{
     self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
 };
 use crate::harness::{HostRoute, McpTool};
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use crate::workbench::intake;
 use serde_json::{json, Value};
@@ -79,11 +80,14 @@ pub(crate) struct OfferParams {
     pub include_uncommitted: bool,
     pub force_ignored: bool,
     pub task_id: Option<String>,
+    /// The job the work belongs to; the task's own when none is given.
+    pub job_id: Option<String>,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub base_commit: Option<String>,
     pub handoff_id: Option<String>,
     pub transfer_claims: bool,
+    pub include_change_brief: bool,
     /// How the command that keeps the uncommitted work is judged.
     pub route: HostRoute,
 }
@@ -93,6 +97,8 @@ pub(crate) struct Offered {
     pub record: agent_bus::AgentWorkHandoff,
     pub message: agent_bus::AgentBusMessage,
     pub envelope: HandoffEnvelope,
+    /// Whether another clone can fetch the base, or why that is not known.
+    on_remote: (Option<bool>, Option<String>),
     target: a2a::SendTarget,
 }
 
@@ -106,15 +112,22 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     crate::repository_trust::require(Path::new(&p.repo_path))
         .map_err(CommandError::into_message)?;
     let agent = p.origin == MessageOrigin::Agent;
-    if agent {
+    // The checkout the offerer works in, for a change brief that names no other.
+    let mut registered_in: Option<String> = None;
+    // The record, the envelope and the row all name the offerer by its peer id, so the peer that
+    // offered as "reviewer" is found, and answers, at every later step.
+    let from_peer = if agent {
         gate(&p.repo_path, &p.from_peer)?;
-        if p.files.is_empty() && p.symbols.is_empty() {
-            a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
-        } else {
+        if !p.files.is_empty() || !p.symbols.is_empty() {
             // Accepting the offer can move these claims, on this offer's authority.
             a2a::require_claims_owner(&p.repo_path, &p.from_peer)?;
         }
-    }
+        let actor = a2a::require_actor(&p.repo_path, &p.from_peer)?;
+        registered_in = actor.worktree_path;
+        actor.peer_id
+    } else {
+        p.from_peer.clone()
+    };
     let acceptance: Vec<String> = p
         .acceptance
         .iter()
@@ -127,15 +140,15 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         );
     }
     let selector = p.to_peer.trim();
-    if selector.eq_ignore_ascii_case("all")
-        || agent_bus::provider_class_of(selector).is_some()
+    if agent_bus::is_group_selector(selector)
         || agent_bus::split_groups::is_split_selector(selector)
     {
         return Err(
-            "a handoff goes to one peer: name a peer_id, session id, role or branch (waylode_agent_send reaches several)"
+            "a handoff goes to one peer: name a peer_id, callsign, session id, role or branch (waylode_agent_send reaches several)"
                 .into(),
         );
     }
+    a2a::refuse_other_host(&p.repo_path, selector, "a handoff")?;
     let target = a2a::resolve_send_target(&p.repo_path, selector)?;
     let repo = Path::new(&p.repo_path);
     let handoff_id = p.handoff_id.clone().unwrap_or_else(handoff::new_handoff_id);
@@ -155,11 +168,10 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     }
     // Snapshots of handoffs no longer open and untouched for two weeks are abandoned; sweeping
     // here needs no thread. An unreadable record sweeps nothing.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    if let Ok(open) = agent_bus::open_handoff_ids(&p.repo_path) {
-        let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS, &open);
+    let now_ms = agent_bus::now_epoch_ms();
+    if let Ok(keep) = agent_bus::handoff_ids_keeping_refs(&p.repo_path, now_ms) {
+        let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+        let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS, &keep);
     }
     let work_ref = handoff::work_ref_name(&handoff_id);
 
@@ -168,7 +180,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         handoff_id: handoff_id.clone(),
         task_id: p.task_id.clone(),
         title: p.title.clone(),
-        from_peer: p.from_peer.clone(),
+        from_peer: from_peer.clone(),
         to_peer: Some(target.peer_id.clone()),
         repo_root: repo_root_of(&p.repo_path),
         branch: p.branch.clone(),
@@ -181,7 +193,19 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         notes: p.notes.clone(),
     };
     // Validated and sized with a stand-in work_oid, before any snapshot or ref exists.
-    envelope.to_body()?;
+    let body = envelope.to_body()?;
+    let change_brief = if p.include_change_brief {
+        let checkout = p.worktree_path.as_deref().map(str::trim);
+        Some(ChangeBrief::read(
+            &p.repo_path,
+            checkout
+                .filter(|w| !w.is_empty())
+                .or(registered_in.as_deref()),
+            &body,
+        )?)
+    } else {
+        None
+    };
 
     let snapshot = if p.include_uncommitted {
         let snap = handoff::snapshot_work(
@@ -198,6 +222,8 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     } else {
         None
     };
+    // Before the offer is out: the receiver must not wait on it, nor the caller believe it failed.
+    let on_remote = handoff::base_on_remote(repo, &envelope.base_oid);
     let (record, message) = agent_bus::create_work_handoff(
         &p.repo_path,
         p.origin,
@@ -205,8 +231,9 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             handoff_id: Some(handoff_id.clone()),
             title: p.title.clone(),
             summary: p.summary.clone().unwrap_or_else(|| p.title.clone()),
-            from_peer: p.from_peer.clone(),
+            from_peer,
             to_peer: target.peer_id.clone(),
+            job_id: p.job_id.clone(),
             worktree_path: p.worktree_path.clone(),
             branch: p.branch.clone(),
             base_commit: None,
@@ -224,6 +251,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             task_id: p.task_id.clone(),
             transfer_claims: p.transfer_claims,
             expires_at_ms: None,
+            change_brief,
         },
     )
     .map_err(CommandError::into_message)
@@ -237,6 +265,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         record,
         message,
         envelope,
+        on_remote,
         target,
     })
 }
@@ -264,6 +293,16 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
     out["handoff_id"] = json!(envelope.handoff_id);
     out["thread_key"] = json!(handoff::thread_key(&envelope.handoff_id));
     out["base_oid"] = json!(envelope.base_oid);
+    let (on_remote, unknown) = offered.on_remote.clone();
+    out["base_on_remote"] = json!(on_remote);
+    out["base_on_remote_note"] = json!(match on_remote {
+        Some(true) => None,
+        Some(false) => Some(
+            "no remote branch held base_oid when this clone last fetched: push the branch before anyone in another clone starts from it"
+                .to_string(),
+        ),
+        None => unknown,
+    });
     out["work_ref"] = json!(envelope.work_ref);
     out["work_oid"] = json!(envelope.work_oid);
     out["envelope"] = serde_json::to_value(envelope).map_err(|e| e.to_string())?;
@@ -313,11 +352,13 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
                 include_uncommitted: a.include_uncommitted.unwrap_or(false),
                 force_ignored: a.force_ignored.unwrap_or(false),
                 task_id: a.task_id.clone(),
+                job_id: a.job_id.clone(),
                 branch: a.branch.clone(),
                 worktree_path: a.worktree_path.clone(),
                 base_commit: a.base_commit.clone(),
                 handoff_id: a.handoff_id.clone(),
                 transfer_claims: a.transfer_claims.unwrap_or(false),
+                include_change_brief: a.include_change_brief.unwrap_or(false),
                 route: HostRoute::tool(McpTool::AgentHandoff, a.force_ignored.unwrap_or(false)),
                 repo_path: a.repo_path.clone(),
             })
@@ -348,8 +389,15 @@ fn list_handoffs(a: &AgentHandoffArgs) -> Result<Value, String> {
         .map(HandoffStatus::parse)
         .transpose()
         .map_err(CommandError::into_message)?;
-    let handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
-        .map_err(CommandError::into_message)?;
+    let handoffs = agent_bus::list_work_handoffs_filtered(
+        &a.repo_path,
+        agent_bus::WorkHandoffFilter {
+            peer: a.peer.clone(),
+            status,
+            job_id: a.job_id.clone(),
+        },
+    )
+    .map_err(CommandError::into_message)?;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -375,7 +423,7 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
     let id = required_text(&a.handoff_id, "handoff_id", action)?;
     let actor = actor_of(a, action)?;
     agent_bus::require_agent_sender(&actor).map_err(CommandError::into_message)?;
-    a2a::require_caller_is(&a.repo_path, &actor)?;
+    let actor = a2a::require_actor(&a.repo_path, &actor)?.peer_id;
     let next = match action {
         "accept" => HandoffStatus::Accepted,
         "decline" => HandoffStatus::Declined,
@@ -391,7 +439,7 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         a.head_commit.as_deref(),
     )
     .map_err(CommandError::into_message)?;
-    a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
+    let delivery = a2a::deliver_posted_message(&a.repo_path, &message);
     let claim_transfer = if next == HandoffStatus::Accepted
         && (!record.files.is_empty() || !record.symbols.is_empty())
     {
@@ -432,6 +480,9 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         "total": 1,
         "handoff": record,
         "message": message,
+        "to_peer": delivery["to_peer"],
+        "delivery_outcome": delivery["delivery_outcome"],
+        "mailbox": delivery["mailbox"],
         "claim_transfer": claim_transfer,
     }))
 }
@@ -507,7 +558,7 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
 /// `record_note` says so); a verified done or a cancellation drops the snapshot ref.
 pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     gate(&p.repo_path, &p.from_peer)?;
-    a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+    let from_peer = a2a::require_actor(&p.repo_path, &p.from_peer)?.peer_id;
     handoff::validate_handoff_id(&p.handoff_id)?;
     let status = p.status;
     let envelope = ResultEnvelope {
@@ -528,14 +579,19 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         )
     })?;
     // Who may answer comes from the stored row (from_peer is self-asserted on this bus).
-    let recipient = handoff::authorize_result(&ask, &p.from_peer, status)?;
-    if status == ResultStatus::Cancelled && ask.to_agent.as_deref() != Some(p.from_peer.trim()) {
+    let peers = agent_bus::list_stored_peers(&p.repo_path).map_err(CommandError::into_message)?;
+    let recipient = handoff::authorize_result(&ask, &peers, &from_peer, status)?;
+    let is_addressee = ask
+        .to_agent
+        .as_deref()
+        .is_some_and(|to| agent_bus::identity::acts_for(&peers, to, &from_peer));
+    if status == ResultStatus::Cancelled && !is_addressee {
         // The offerer is cancelling: it may only while the handoff is open.
-        if let Ok(Some(record)) = agent_bus::get_work_handoff(&p.repo_path, &p.handoff_id) {
-            if !record.status.is_open() {
+        if let Ok(Some(standing)) = agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
+            if !standing.is_open() {
                 return Err(format!(
                     "the offerer may cancel a handoff only while it is open; this one is {}",
-                    record.status.as_str()
+                    standing.as_str()
                 ));
             }
         }
@@ -587,7 +643,7 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     };
     let sent = send(
         &p.repo_path,
-        &p.from_peer,
+        &from_peer,
         &recipient,
         &envelope.to_body()?,
         RESULT_KIND,
@@ -624,7 +680,18 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         }
         Ok(None) => {
             out["handoff"] = Value::Null;
-            out["record_note"] = json!("no handoff record exists for this id (a kickoff row)");
+            out["record_note"] = match agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
+                Ok(Some(ended)) if ended == handoff_status_of(status) => json!(format!(
+                    "the record made room for a newer handoff; the handoff counts as {}",
+                    ended.as_str()
+                )),
+                Ok(Some(ended)) => json!(format!(
+                    "the record made room for a newer handoff and its end stays {}; the reported {} was posted as a result row only",
+                    ended.as_str(),
+                    handoff_status_of(status).as_str()
+                )),
+                _ => json!("no handoff record exists for this id (a kickoff row)"),
+            };
         }
         Err(error) => {
             out["handoff"] = Value::Null;
@@ -670,6 +737,67 @@ pub(super) struct KickoffParts<'a> {
     pub claimed_files: &'a [String],
     pub claimed_symbols: &'a [String],
     pub handoff_id: &'a str,
+}
+
+/// The handoff id of a kickoff, which also names its thread and default branch: the slug of the
+/// task's key, with a short hash of the key when the slug lost more than its case. `SEC_12` and
+/// `SEC-12` are two tasks, and with one id the answer to the first would be checked against the
+/// second, on a branch and in a worktree both share. Fits the 64 characters of a handoff id.
+pub(super) fn kickoff_slug(task_id: &str) -> String {
+    let key = task_id.trim();
+    let slug = crate::tasks::file_tasks::slugify(key);
+    if slug == key.to_ascii_lowercase() {
+        return slug;
+    }
+    let kept: String = slug.chars().take(51).collect();
+    format!(
+        "{}-{}",
+        kept.trim_end_matches('-'),
+        agent_bus::identity::short_hash(key)
+    )
+}
+
+/// What a spawned worker is told. Its session starts with an id of its own and knows none of the
+/// names it was launched under, so the prompt carries them: with them it registers under the name
+/// its delegator uses, finds the ask, and answers the right handoff.
+///
+/// A managed run takes the prompt as one follow-up of at most [`MAX_MESSAGE_BYTES`], so long
+/// instructions are cut here: the ask has them whole.
+///
+/// [`MAX_MESSAGE_BYTES`]: crate::agent_mailbox::MAX_MESSAGE_BYTES
+pub(super) fn kickoff_prompt(p: &KickoffParts<'_>, role: Option<&str>, job_id: &str) -> String {
+    let named = [
+        // A name that cannot be a callsign ("claude:worker", "Worker_1") can still be the id.
+        Some(match agent_bus::identity::as_callsign(p.to_agent) {
+            Some(callsign) => format!("callsign=\"{callsign}\""),
+            None => format!("peer_id=\"{}\"", p.to_agent),
+        }),
+        role.map(|r| format!("role=\"{r}\"")),
+        Some(format!("job_id=\"{job_id}\"")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
+    let part = format!(
+        "\n\nYour part in this work, as {from} set it up:\n\
+         - You were kicked off as \"{name}\", job {job_id}. Before anything else call waylode_agent_register with {named}, so that messages to that name reach you. If the name is taken, register without it and say so in your result.\n\
+         - The handoff id is {id} and its thread is {thread}. Read the ask with waylode_agent_inbox.\n\
+         - Report the outcome with waylode_agent_result and handoff_id=\"{id}\"; for a question, use waylode_agent_send with to_peer=\"{from}\" and thread_key=\"{thread}\".",
+        from = p.from_agent,
+        name = p.to_agent,
+        id = p.handoff_id,
+        thread = handoff::thread_key(p.handoff_id),
+    );
+    let lead = format!("Delegated task {} on branch {}: ", p.task_id, p.branch);
+    const CUT: &str = " [cut here; the ask has the instructions in full]";
+    let room = crate::agent_mailbox::MAX_MESSAGE_BYTES.saturating_sub(lead.len() + part.len());
+    let instructions = if p.instructions.len() <= room {
+        p.instructions.to_string()
+    } else {
+        truncate_bytes(p.instructions, room.saturating_sub(CUT.len())) + CUT
+    };
+    lead + &instructions + &part
 }
 
 fn truncate_bytes(text: &str, max: usize) -> String {

@@ -66,11 +66,22 @@ export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
 
 /** Shown under a remote thread's mode list, saying why it is shorter. */
 export const MAVI_SSH_MODE_NOTE =
-  "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
+  "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files. Codex asks before each edit there, also in Edit files.";
 
 /** The modes a thread may choose from: all of them on this Mac, three over ssh. */
 export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
   return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
+}
+
+/** What Codex does over ssh where that differs from the mode's own hint (`codex_policy_over_ssh`). */
+const CODEX_SSH_HINTS: Partial<Record<MaviModeId, string>> = {
+  inspect: "Reads and plans. Asks nothing and changes no files.",
+  edit: "Asks before each edit and each command Codex does not already trust.",
+};
+
+/** What a mode means for this thread's agent, where it runs. */
+export function maviModeHint(mode: (typeof MAVI_MODES)[number], backend: MaviBackend | "agy", onHost: boolean): string {
+  return (onHost && backend === "codex" && CODEX_SSH_HINTS[mode.id]) || mode.hint;
 }
 
 export interface StartRequest {

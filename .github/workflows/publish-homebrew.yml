@@ -49,7 +49,7 @@ jobs:
             exit 1
           fi
           version="${TAG#v}"
-          dmg="Waylode_${version}_universal.dmg"
+          dmg="Waylode_${version}_aarch64.dmg"
           sums="Waylode_${version}_SHA256SUMS.txt"
           mkdir "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"

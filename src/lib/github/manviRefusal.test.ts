@@ -51,9 +51,14 @@ describe("a change Manvi refuses", () => {
     expect(compareRef("feat", undefined)).toBe("feat");
     const unnamed = [remote("mine", "me", false), remote("upstream", "o", true)];
     expect(changePage("o/r", { kind: "create", base: "main", head: compareRef("feat", unnamed) })).toBeNull();
+    // Pushed to another remote than origin: that one's owner, or no link when it is not known.
+    const three = [...fork, remote("team", "crew", false)];
+    expect(compareRef("feat", three, "team")).toBe("crew:feat");
+    expect(compareRef("feat", three, "upstream")).toBe("feat");
+    expect(compareRef("feat", three, "mirror")).toBeNull();
     const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
-    expect(read("../components/github/PullRequestCreate.svelte")).toContain("compareHead: compareRef(branch, remotes)");
-    expect(read("../components/CodeStackViewer.svelte")).toContain("compareRef(item.branch, stackPrRemotes)");
+    expect(read("../components/github/PullRequestCreate.svelte")).toContain("compareHead: compareRef(branch, remotes, to?.remote)");
+    expect(read("../components/CodeStackViewer.svelte")).toContain("compareRef(item.branch, stackPrRemotes, action.head_remote)");
     expect(read("../components/GitHubPanel.svelte")).toContain("remotes={ctx.remotes}");
   });
 

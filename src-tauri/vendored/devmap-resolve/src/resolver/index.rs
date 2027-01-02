@@ -118,6 +118,7 @@ impl Resolver {
         self.go_package_methods.clear();
         self.go_package_member_vetoes.clear();
         self.go_package_dirs_unvouched.clear();
+        self.go_dirs_incomplete_on_disk.clear();
         self.declaration_loss_scopes.clear();
         self.go_constrained_files.clear();
         self.go_model = GoModel::default();

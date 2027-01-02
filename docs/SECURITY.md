@@ -17,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(656 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(658 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -235,8 +235,23 @@ flowchart TD
     read-only too, since it only proposes a restack, but still needs the approval, so
     it is refused. No tool rewrites a stack or saves the person's choice about it
     (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
-    asks in a system dialog. A program that runs as the person can still write that
-    file, as it can any other. Refused with
+    asks in a system dialog. The same holds for the switch that settles conflicts by
+    rule in single merges and restacks (`land_queue.auto_resolve_conflicts`, off by
+    default): no tool or repository turns it on, and once it is on,
+    `waylode_worktree_merge` follows it and names the files it settled, in its answer and
+    in the merge commit. Such a merge first has to pass the CI steps the merged tree itself
+    defines, as in the Land Queue; a lane merged for a task has to pass the task's own
+    verification instead. A check that leaves a tracked file changed or `HEAD` moved does
+    not pass; the checkout is compared after the last step, so a change that a step takes
+    back is not noticed. What agents can
+    do without it is under [Settling conflicts](#settling-conflicts). It counts as off
+    while an environment variable names the settings or state folder
+    (`WAYLODE_CONFIG_DIR`, `WAYLODE_HOME` and the others, or on Linux an
+    `XDG_CONFIG_HOME` or `XDG_STATE_HOME` that is not the usual one), because whoever
+    starts a command chooses its environment. `HOME` (`APPDATA` on Windows) is not
+    counted, because it moves the approved repositories together with the settings. A
+    program that runs as the person can still write that file, as it can any other.
+    Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
     read-only. On a machine with no task board at all, those two answer "no
@@ -631,13 +646,13 @@ opening it, so a preview cannot reach outside the repository or the opened folde
     - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config, shell and REPL histories (`~/.zsh_history`, `~/.zsh_sessions`, `~/.bash_history`, fish, Python, Node, psql and MySQL histories, which routinely hold pasted secrets — so a contained shell starts without history recall), the `pass` store `~/.password-store`, and on Linux the keyring stores `~/.local/share/keyrings` and `~/.local/share/kwalletd`), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On Linux the root is bind-mounted read-only, which does not stop `connect(2)` to a socket, so the profile also overlays an empty tmpfs on `/run/user/<uid>` (the D-Bus session bus that fronts Secret Service, gnome-keyring and KWallet, `gcr/ssh`, the gpg and keyring sockets), on `/run/dbus`, and on the folders that hold Waylode's own sockets (its runtime directory, which is under the state directory without `XDG_RUNTIME_DIR` and wherever `WAYLODE_RUNTIME_DIR` or `WAYLODE_HOME` says, and those of the terminal hosts of earlier versions), and masks `/run/docker.sock` (also reached as `/var/run/docker.sock`) with `/dev/null`. The wrapped shell's environment loses the variables that name those channels (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `GNOME_KEYRING_CONTROL`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `SESSION_MANAGER`) and, on macOS and Linux alike, every inherited variable whose name says it is a credential (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, ...), classified by `is_credential_env_name`. A variable the launcher passes explicitly (a provider key for the CLI being run) is kept, and a key bound to the egress proxy arrives as its placeholder. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes. The macOS profile also denies opening through LaunchServices, creating launchd jobs and sending Apple events in every egress mode, because a program started that way would not carry the profile. `open`, and AppleScript that controls another app, therefore fail there. A tool that signs in through the browser cannot open it: copy the address it prints, or sign in outside the contained session. On Linux a session that Waylode wraps in bwrap (Grok, a raw shell or a custom launcher) holds no capabilities, also when Waylode itself runs as root. This does not apply to Claude Code, Codex and Antigravity, which use their own sandboxes. A session without capabilities cannot write files that belong to another user unless their permissions allow it, so run Waylode as the owner of the checkout.
     - **The repository's `.env` files are readable, and Waylode's tokens are inherited, until you say otherwise.** Two switches appear below the level when it is `Contained`. Both are off, and turning one off again, or excepting a repository, asks in a system dialog.
       - **Hide .env files from Contained sessions** (`protect_repo_env` in `isolation-policy.json`) adds each `.env` and `.env.*` file in the checkout, except names ending in `.example`, `.sample` or `.template`, to the paths a session may not read. For a linked worktree the main checkout is searched as well, and for a link the file it leads to is hidden too. It works for Claude Code, Grok and shells. Codex and Antigravity cannot hide a file, and a container has its own copy of the repository, so those sessions say that the switch does not cover them. One repository can be excepted (`repo_env_readable`, by its shared Git directory).
-      - It is not complete. `node_modules`, `target`, `dist`, `build`, `.next`, `vendor`, `.venv` and `__pycache__` are not searched, nor `.envrc` or other secret files (name those in `deny_read`). At most 4,096 folders and 64 files per checkout are covered, and the session says when that cut the list. A hard link to the file stays readable, and so does its content in Git's history if it was ever committed. In a Grok or shell session on macOS, the folder a hidden file is in, and the folders above it, cannot be renamed, removed or cloned as a whole. On Linux, in such a session, a file that you or a program outside replace while it runs, as many editors do when they save, becomes readable, a file created after it starts stays readable and so does a `.env` that is a named pipe (as some password managers make), and where only Landlock is available the session is refused.
+      - It is not complete. `node_modules`, `target`, `dist`, `build`, `.next`, `vendor`, `.venv` and `__pycache__` are not searched, nor `.envrc` or other secret files (name those in `deny_read`). At most 4,096 folders and 64 files per checkout are covered, and the session says when that cut the list. A hard link to the file stays readable, and so does its content in Git's history if it was ever committed. In a Grok or shell session on macOS, the folder a hidden file is in, and the folders above it, cannot be renamed, removed or cloned as a whole. On Linux, in such a session, a hidden file that you or a program outside replaces while it runs, as many editors do when they save, becomes readable, a file created after it starts stays readable and so does a `.env` that is a named pipe (as some password managers make), and where only Landlock is available the session is refused.
       - **Do not pass my tokens to Claude, Codex and Antigravity** (`scrub_agent_credentials`) removes inherited variables whose names look like credentials, as Waylode's own sandbox already does. What Waylode sets for the launch stays, and so do `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` for Claude, `OPENAI_API_KEY` and `CODEX_API_KEY` for Codex, and `GEMINI_API_KEY` and `GOOGLE_API_KEY` for Antigravity. Claude on Bedrock or Vertex loses its cloud credentials. A terminal host left over from an earlier version does not know this switch.
     - **What the macOS sandbox of Waylode is not:** the profile for Grok, raw shells and custom launchers allows everything that it does not name. What this document lists as refused, read-only or hidden is what it holds. That keeps ordinary tools and honest mistakes away from these files. It is not a complete barrier against a program that sets out to get around it, so run code you do not trust in a container, a virtual machine or another account.
     - **What is protected in `.git`, for Grok and raw shells:** the settings (`config`, `config.worktree`, `commondir`), files those settings include, the hooks folder they name, the folders above all of these, and nested repositories that the index lists. A session can read them and not change them, and it cannot replace or move the checkout folder that holds them. Commits, branches and stashes work.
-      - **macOS (Seatbelt):** a protected name is denied even when it does not exist yet. Making a repository or a worktree inside the checkout is denied too, so `git init`, `git clone`, `git submodule add` and `git worktree add` there fail with "Operation not permitted". Clones in temporary folders work. No volume, disk image or snapshot can be mounted from a session, so building a DMG in one fails. This stops the usual ways and not all of them: a folder made elsewhere and moved in can bring a repository along, which the check below looks for.
+      - **macOS (Seatbelt):** a protected name is denied even when it does not exist yet. Making a repository or a worktree inside the checkout is denied too, so `git init`, `git clone`, `git submodule add` and `git worktree add` there fail with "Operation not permitted". Clones in temporary folders work. This stops the usual ways and not all of them: a folder made elsewhere and moved in can bring a repository along, which the check below looks for. No volume, disk image or snapshot can be mounted from a session, so the usual ways of building a DMG fail in one.
       - **What campaigns, races and restacks are recorded in:** `gitpulse/campaigns`, `gitpulse/races` and `gitpulse/restacks` in the shared Git directory, and `campaigns` and `restacks` in Waylode's state folder, wherever `WAYLODE_STATE_DIR`, `WAYLODE_HOME` or `XDG_STATE_HOME` puts it, cannot be written from Grok, a raw shell or Claude Code in a Contained session, because Waylode lands and undoes by what they say. The rest of `gitpulse` can be: the file claims, the agents' messages and the locks there are written from inside a session. Waylode makes these folders, empty, when a Grok or shell session starts and they are missing (on macOS only `gitpulse`). This rule does not stop them from being read.
-      - **Records from earlier versions:** up to 0.2.0-beta.2 a campaign was recorded in `gitpulse/campaigns`, which an agent could write. Such a campaign is listed as `imported`. It can be cancelled, and it is never started, continued or landed, whatever its record says. A restack that a crash cut short and that is recorded in `gitpulse/restacks` is shown and can be put aside, not undone. Waylode deletes neither kind of file. The state folder keeps the records by the path of the shared Git directory, so a repository that you move to another folder shows none of its earlier ones there.
+      - **Records from earlier versions:** early builds of 0.2.0-beta.2 recorded a campaign in `gitpulse/campaigns`, which an agent could write. Such a campaign is listed as `imported`. It can be cancelled, and it is never started, continued or landed, whatever its record says. A restack that a crash cut short and that is recorded in `gitpulse/restacks` is shown and can be put aside, not undone. Waylode deletes neither kind of file. The state folder keeps the records by the path of the shared Git directory, so a repository that you move to another folder shows none of its earlier ones there.
       - **Linux (bwrap):** only what exists can be protected, so Waylode adds what is missing just before a contained session starts: in the shared Git directory, `commondir` containing `.`, an empty `config.worktree`, and empty `hooks`, `modules` and `worktrees` folders; in each linked worktree's own directory, an empty `config.worktree`; and the folder `core.hooksPath` names. Git reads these as it reads their absence. Nothing already there is replaced. They stay afterwards, because another session may depend on them, and can be deleted when no contained session is running. While `commondir` is there, git ignores `core.bare` and `core.worktree`: delete it if you set either one later. `git worktree add` fails with "Read-only file system". A new nested repository can be made, and is noticed afterwards.
       - **When a session does not start:** the folder is a bare repository opened directly (for every provider; open one of its worktrees instead, where a session does start unless, on Linux, an extra writable folder contains the bare repository), `core.bare` or `core.worktree` is set, `commondir` holds something neither git nor Waylode writes, an included settings file is missing (Linux) or cannot be read, `.git` is a symbolic link (Linux), a protected path of your own does not exist (Linux), or the index is split or leaves out folders.
       - **bwrap is required for a repository on Linux:** Landlock alone cannot keep part of a writable folder read-only, so the session is refused and the message says how to allow bwrap. On Ubuntu 23.10 and later that is usually an AppArmor profile allowing `userns` for `/usr/bin/bwrap`.
@@ -818,9 +833,22 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   itself. A session capability token (`WAYLODE_SESSION_TOKEN`) is verified
   inside the desktop app and is not consulted by this check. Not covered: a
   same-uid process can still spawn under, or ptrace, an agent process and so
-  acquire that agent's ancestry, and an agent registered without a pid has no
+  acquire that agent's ancestry; Claude Code sessions that one `claude`
+  process starts as its own children are all recorded with that process, so
+  while they run one can pass for another. For one that `/clear` or `/resume`
+  ended there, one of them can pass when it is the only one listed, or when
+  Claude Code's own session list shows that process running a session itself;
+  and an agent registered without a pid has no
   process to prove (it is treated as having no evidence, so it can be peeked
   but not acknowledged as itself until it registers with its pid).
+  A `SessionEnd` that no hook could record leaves the session listed as if it
+  still ran. Where Claude Code's session list shows which session the process
+  runs, that record does not count as a second one. Where it does not show the
+  process, or cannot be read, the process is taken to hold several sessions: an
+  agent cleared there is refused its earlier name, and a kickoff may take that
+  name and its claims. A claim is written without looking at the session list,
+  so one that such an agent makes before it registers again is bound to neither
+  its session nor its process, and lasts until it is released or expires.
   Two limits: an agent that reaches a remote or shared MCP server has no agent process above
   the call, so it cannot show who it is and can only refresh its record. Sessions that share
   one app process cannot be told apart by it, so one of them can change another's record.
@@ -1029,11 +1057,35 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - **Cross-repository lease & legacy pointer validation**: Canonical `StackedStore` leases (`stack_lease.json` referencing a sealed `0444` `base.sqlite` snapshot and lazy `delta.sqlite`) are accepted only when `resolve_git_common_dir` and `same_registered_repo` prove the linked worktree and `source_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Retired `base_store_ref.json` pointers are actively refused fail-closed by `refuse_legacy_base_store_ref` without auto-upgrading, and crafted leases targeting unrelated repositories or arbitrary SQLite databases fail closed.
 - **Managed lane directory reservation**: `.gitpulse/worktrees/` is reserved for Waylode-managed task-attempt lanes; manual UI, CLI, and MCP worktree creation inside that directory is refused (`refuse_gitpulse_lane_target`).
 - **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute and drive-qualified paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
+- **Messages between clones**: `wl a2a export` writes a packet for one other clone and `wl a2a import` reads one. Neither opens a connection. A packet is **not signed and not encrypted**: whoever can write to the channel can write a packet, so use one that only you can write to, such as `ssh`. That is why everything imported is shown as an untrusted agent's. It holds the live agents' public fields, the messages for that host (with the change brief a sender asked for: its branch, head commit and uncommitted files, the symbols, files and tests DevMap says they reach, the commit DevMap's index was built from, and the files other checkouts of this clone also changed, with the branch names of those checkouts; names that look like credentials are left out), receipts, a random host id with the label you set, and digests of the repository's remotes and root commits. Text that matches a known credential pattern is masked, so a secret in a form Waylode does not know is sent as written: look at a packet before you share it. Message ids are not masked, because both hosts match on them: a message whose id looks like a credential is not sent to another host, and such an id is left out of the receipts and out of what a message says it answers. The paths of this machine's checkouts and home folder are written as `.` and `~`, on macOS and Windows in any letter case (in a web address only as the folder itself is spelled), and process ids, the machine's name, transcripts and claims are left out. An agent's id is sent, and unless it chose another one that is `<provider>:<session id>`, so the other host learns the session ids of the agents listed. What an agent writes in a message's text beyond that is sent as written, a path outside those folders included. Import refuses a packet over 4 MiB, of a newer version, from this clone, for another host, of another repository, or stamped more than 5 minutes after this machine's clock. It refuses a message from a name reserved for you, the steward or Waylode, or with hidden characters. It records every message in a replay ledger before it posts it, gives it an id of its own, stores it under `remote_<kind>` (a `note` stays `note`) on a thread of its own, with a `remote` field that says where it is from, and never wakes an idle agent with it. At most 64 unread messages from other hosts are on the bus and 4 in one mailbox. The state is in `<git-common-dir>/gitpulse/lanes/` (`a2a_host.json`, `remote_peers.json` with at most 2 MiB of other hosts' agents, the longest unheard-of host going first, `remote_ledger.json`, `remote_outbox.json`, mode `0600`), and a link in place of one of these files is refused.
+- **Refs only Waylode writes**: a guarded agent's shell, and the app's own branch and tag actions, refuse to create, move, push to or delete `refs/gitpulse/*`, `refs/waylode/retired/*` and `refs/waylode/handoffs/*`, because the last two hold the only copy of someone's work. Reading them, and making a branch from one, stay allowed. A handoff snapshot from another clone goes to `refs/waylode/imported/<name>`: `git fetch <remote> refs/waylode/handoffs/<id>:refs/waylode/imported/<id>`. **`git push --mirror` sends all of these to the remote**, the uncommitted work shared with a handoff included; a push of branches, or `--all`, does not.
+- **Fetches nobody clicked ask nothing**: the automatic fetch runs with the terminal question off, no askpass program (`core.askPass`, `SSH_ASKPASS`) and OpenSSH in `BatchMode`, so it never opens a credential window. Credential helpers and the ssh agent still answer. With an ssh command that is not OpenSSH, or whose program Waylode cannot tell (`env ... ssh`, a `$(...)`, a `${...}` that holds more than a name), `BatchMode` is left out unless `ssh.variant` is `ssh`; the askpass settings still hold. A fetch you click can still ask.
 - **MCP write & Git mutation gates**: Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state. Mutating `waylode_worktree_*` tools (and legacy `gitpulse_worktree_*` aliases) require explicit repository trust (`repository_trust::require`), canonical path containment within the repository's worktree family, and Manvi policy-harness checks (`harness::guard_command`) on Git mutations.
 - **Files an agent's command may not write**: where Waylode judges an agent's command, it refuses one that writes `.git/hooks`, `.claude/settings*.json`, the repository's `.mcp.json` and `.codex` folder (outside a repository, `.codex/config.toml` and `.codex/hooks.json`), `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`, `.gitpulse/ci.toml`, `.gitpulse/hooks.*` or `.devcouncil/harness-grants.json`, by redirection or by one of the file commands it reads, including a copy or move into the folder that would create one and a move that takes one away. In `.waylode`, `.gitpulse`, `.devcouncil`, `.claude` and `.codex`, in Git's hooks folder, and for `.mcp.json`, a target with `*`, `?` or `[` that could name one is refused too; for patterns, the hook files are `hooks.toml` and `hooks.json` and the Claude settings `settings.json` and `settings.local.json`, the files that are read, and a pattern longer than 256 bytes is taken to name one. A command that copies or moves more than 1024 files into folders, or into a folder path longer than 1024 bytes, is refused. The guard reads the command line. It does not judge what a program the command runs writes.
 - **Waylode's own settings**: a guarded agent may read, and may not write by a file tool or by the command forms above, the files in Waylode's data folders that say what agents may do: `tools.json`, `isolation-policy.json`, `spend-breakers.json`, `external-sources.json`, `runners.json`, `cloud-vms.json`, `managed/policy.json`, and the `repository-trust-v1`, `worktree-hook-approvals-v1`, `runner-approvals-v1`, `runner-ssh-configs` and `runner-known-hosts` folders. The folders are known by their usual names, including those of the earlier product name, by `WAYLODE_HOME`, the folder variables and `WAYLODE_TOOL_CONFIG`, and through links. It holds outside a repository too. As with the files above, in Claude Code's bypass mode the guard only says what it would have refused, and a session without the guard is not held. This stops the file tools and those command forms from writing these files. It is not a sandbox: deleting or moving the whole data folder is not covered. The guard judges the command, not the programs it starts; isolation, where it is on, is what limits those.
 - **Undoing a whole operation is a person's**: `waylode_checkpoint_restore` refuses an operation snapshot (`op_snapshot_ref`), with or without `force`, before it reads or changes anything and whether or not Manvi is installed, because that moves every branch and tag back and deletes the ones made since. A person does it in the app under Graph › HEAD moves. Agents can still list the snapshots and restore a turn checkpoint.
 - **What `waylode-rustc` will and will not reuse**: it hands rustc, untouched, build scripts, tests, incremental units, `dylib`/`cdylib`/`staticlib` crates, `--sysroot`, `-Z` and custom target files, nested wrappers and any proc-macro not on its list, which names registry crates at the versions whose source was read. Debug information in a reused artifact can carry the paths of the worktree that first built it. A compiler wrapper from the environment (`CARGO_BUILD_RUSTC_WRAPPER`) or from cargo's configuration for the folder you build in (`build.rustc-wrapper`) is run in its place; one set with `cargo --config`, or configured only for a folder cargo was started in without the shell changing into it, is not seen. A hit re-verifies every `.d` file dependency and `# env-dep:` variable and every blob digest. The cache is a per-user folder (`build-cache` in Waylode's state folder, mode 0700, refused if others may write it). The cache is not a boundary against programs running as you. A proc-macro reached only through another crate's re-export may not be checked. **If the app is moved or removed** while a terminal is open, Rust builds there fail on the missing wrapper (and may for a moment while an update replaces it): open a new terminal, or `unset RUSTC_WRAPPER` in that one.
+
+### Settling conflicts
+The switch `land_queue.auto_resolve_conflicts` covers **single merges and restacks** only.
+In a repository a person has approved, these work whether it is on or off. An organization's
+lock on it stops the first of them as well, not the other two:
+
+- **In a checkout**: `waylode_resolve_conflicts` with `apply: true` and `waylode conflict apply`
+  write the files the rules settle and stage them. They commit nothing, take only the revisions
+  a preview showed, and ask the file check and the command check for each file. Where Manvi is
+  installed it refuses the write, so both only preview. The same holds under an organization's
+  lock, and while its policy cannot be applied.
+- **Landing a batch, and landing the winner of a race**: conflicts are settled by the same rules,
+  the repository's checks run on the result, and the files are named. An agent can land a batch
+  with `waylode_worktree_merge_batch`; only a person decides a race.
+- **Landing a parked proposal**: `waylode_land_proposals` lands a side, the proposal or the
+  caller's own text for each conflicting file, after the repository's checks pass on the result.
+  Each file that gets the caller's own text is put to the file check first, as a write of that
+  file, and one refusal refuses the whole landing.
+
+On a command line, `waylode proposals` and `waylode-worktree proposals` put every ref they move or
+delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installed it refuses them.
 
 ### Spend Caps That Stop Agents
 - Off until the person turns on **Settings → Agents → Stop agents at these caps** (`enforce` in `spend-breakers.json`); a file saved before that switch existed, or one that cannot be parsed, never turns it on.
@@ -1066,7 +1118,7 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - When Unix domain sockets are unavailable (such as on Windows), `notify` reports `unsupported` once per invocation and exits 0 cleanly.
 
 ### CI & Release Pipeline Integrity
-- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (fat arm64 + x86_64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
+- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (arm64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
 - **Workflow Pipeline Safety**: `check-workflows.mjs` enforces the `no-pipe-to-shell` rule, rejecting any workflow that pipes downloaded scripts directly into a shell. Actionlint installation is pinned by SHA-256 release tarball checksums.
 
 ### Fuzzing
@@ -1083,7 +1135,7 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   automatically install application updates.
 - When explicitly enabled under **Settings → Updates**, and on **Check now**, Waylode
   makes one HTTPS `GET` for the signed manifest of its update channel:
-  `https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`,
+  `https://github.com/bharathvbcr/WayLode/releases/download/update-channels/<channel>.json`,
   at most once a day for the automatic check. Its signature is verified against
   the public keys built into the app. An enterprise `policy.json` can move this to
   its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).
@@ -1508,8 +1560,9 @@ that carries it; the exception then covered only `snow`'s 4.1.3, for which no
 fixed 4.x release exists. On 2026-12-04 `snow` moved to 0.10.3, which depends on
 curve25519-dalek 5.1, so 4.1.3 left every lockfile and the exception was removed.
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
-`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
-`cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and
+`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.25`
+(GHSA-p9q2-3w37-w9wr, first release with all fixes),
+`cross-spawn@^7` to `7.1.1` (GHSA-ghv9-86vm-4v8m, patched since 7.1.0) and
 `glob@^13` to `14.0.6` (GHSA-qxr8-q827-836c; no 13.x release is patched, and the
 Expo tooling only calls `glob`, `globSync` and `glob.sync`, which 14.x keeps;
 `glob@7` stays below the affected range);
@@ -1555,20 +1608,13 @@ fails if either returns to `heapless` 0.8. The same change moves `crates/waylode
 `rustix` to 1.1.6 (RUSTSEC-2026-0486). `chrono` (RUSTSEC-2026-0543, unmaintained)
 has no replacement release and stays.
 
-On 2026-12-27, RUSTSEC-2026-0724 (zbus stops reading from its connection at a
-message with a header field or flag it does not know) is excepted for the app.
-It is a real flaw: on Linux, another program of the same user can cut Waylode
-off from the session bus. Until Waylode is restarted, a second launch does not
-reach the running window and, read from the single-instance plugin's code (not
-run), stays running without a window: it waits, with no time limit of its own,
-for an answer that does not come. Links and files still open, and no data is
-read or changed. No zbus 5 release has the fix (6.9.0 has it), and
-`tauri-plugin-opener` and `tauri-plugin-single-instance` still require zbus 5.
-The exception is removed when both accept zbus 6.9; look again by 2027-03-27.
-`scripts/advisory-lockfile-contract.test.ts` fails after that date, and fails if
-any other crate in that lockfile starts to need zbus 5. The three
-`crates/waylode-gpui-*` prototype lockfiles also hold a zbus 6 that an update
-fixes, so they carry no OSV ignore for it and stay reported.
+On 2026-12-30, `src-tauri/Cargo.lock` moved to zbus 5.19.2 and zvariant 5.15.2,
+which fix RUSTSEC-2026-0724, -0740 and -0741: on Linux, a message on D-Bus could
+cut Waylode off from the bus or use up its memory. The exception for
+RUSTSEC-2026-0724, made on 2026-12-27 while zbus 5 had no fixed release, is gone,
+and `scripts/advisory-lockfile-contract.test.ts` fails if either crate goes below
+those versions. The three `crates/waylode-gpui-*` prototype lockfiles still hold
+older versions, so they carry no OSV ignore for these advisories and stay reported.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no

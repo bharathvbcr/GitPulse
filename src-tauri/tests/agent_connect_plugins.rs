@@ -79,7 +79,7 @@ fn windows_setup_prompt_uses_powershell_and_offline_plugins() {
 
     let offline_idx = prompt.find("plugin install").unwrap();
     let online_idx = prompt
-        .find("claude plugin marketplace add bharathvbcr/GitPulse")
+        .find("claude plugin marketplace add bharathvbcr/WayLode")
         .unwrap();
     assert!(offline_idx < online_idx, "{prompt}");
 }
@@ -114,7 +114,7 @@ fn posix_setup_prompt_uses_shell_quote_and_offline_plugins_first() {
         .find("'/My Apps/it'\\''s/waylode-hook' plugin install")
         .unwrap();
     let online_idx = prompt
-        .find("claude plugin marketplace add bharathvbcr/GitPulse")
+        .find("claude plugin marketplace add bharathvbcr/WayLode")
         .unwrap();
     assert!(offline_idx < online_idx, "{prompt}");
 }

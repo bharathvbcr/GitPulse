@@ -25,7 +25,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bharathvbcr/GitPulse.git"
+    "url": "git+https://github.com/bharathvbcr/WayLode.git"
   },
   "type": "module",
   "packageManager": "bun@1.4.2",

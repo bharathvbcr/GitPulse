@@ -36,7 +36,7 @@ use std::time::Duration;
 
 /// The one repository a crash report may be posted to: the project's own
 /// tracker. Nothing the user types or the webview sends can change it.
-const UPSTREAM_SLUG: &str = "bharathvbcr/GitPulse";
+const UPSTREAM_SLUG: &str = "bharathvbcr/WayLode";
 
 const POST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Searches and the identity lookup are previews the person is waiting on.
@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn url_reply() -> Result<Vec<u8>, CommandError> {
-        Ok(b"https://github.com/bharathvbcr/GitPulse/issues/9
+        Ok(b"https://github.com/bharathvbcr/WayLode/issues/9
 "
         .to_vec())
     }
@@ -323,7 +323,7 @@ mod tests {
         let rec = Recorder::new(url_reply);
         let big = "x".repeat(60 * 1024);
         let url = create_issue_with(&|a, t| rec.run(a, t), dir.path(), "Crash", &big).unwrap();
-        assert_eq!(url, "https://github.com/bharathvbcr/GitPulse/issues/9");
+        assert_eq!(url, "https://github.com/bharathvbcr/WayLode/issues/9");
         let calls = rec.calls.borrow();
         let (argv, held) = &calls[0];
         assert_eq!(&argv[..3], ["issue", "create", "--title"]);
@@ -336,7 +336,7 @@ mod tests {
             "no argv entry carries the body"
         );
         assert_eq!(held.as_deref(), Some(big.as_str()));
-        assert_eq!(&argv[argv.len() - 2..], ["--repo", "bharathvbcr/GitPulse"]);
+        assert_eq!(&argv[argv.len() - 2..], ["--repo", "bharathvbcr/WayLode"]);
         assert!(!argv.iter().any(|a| a == "--label"));
         assert!(!rec.files.borrow()[0].exists(), "removed after success");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -377,7 +377,7 @@ mod tests {
         let calls = rec.calls.borrow();
         let (argv, held) = &calls[0];
         assert_eq!(&argv[..3], ["issue", "comment", "42"]);
-        assert_eq!(&argv[argv.len() - 2..], ["--repo", "bharathvbcr/GitPulse"]);
+        assert_eq!(&argv[argv.len() - 2..], ["--repo", "bharathvbcr/WayLode"]);
         assert_eq!(held.as_deref(), Some("+1 from 1.2.3"));
     }
 
@@ -385,7 +385,7 @@ mod tests {
     fn a_search_asks_for_the_token_in_bodies_of_the_fixed_repo_only() {
         let rec = Recorder::new(|| {
             Ok(br#"[
-              {"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}
+              {"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/WayLode/issues/7","state":"OPEN"}
             ]"#
             .to_vec())
         });
@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(&argv[..2], ["search", "issues"]);
         assert!(argv
             .windows(2)
-            .any(|w| w == ["--repo", "bharathvbcr/GitPulse"]));
+            .any(|w| w == ["--repo", "bharathvbcr/WayLode"]));
         assert!(argv.windows(2).any(|w| w == ["--match", "body"]));
         assert_eq!(argv.last().map(String::as_str), Some("0123456789abcdef"));
     }
@@ -406,10 +406,10 @@ mod tests {
     fn a_hit_outside_the_project_tracker_fails_the_check_instead_of_shrinking_it() {
         for stray in [
             r#"{"number":8,"title":"Elsewhere","url":"https://github.com/someone/else/issues/8","state":"OPEN"}"#,
-            r#"{"number":0,"title":"Zero","url":"https://github.com/bharathvbcr/GitPulse/issues/0","state":"OPEN"}"#,
+            r#"{"number":0,"title":"Zero","url":"https://github.com/bharathvbcr/WayLode/issues/0","state":"OPEN"}"#,
         ] {
             let body = format!(
-                r#"[{{"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}},{stray}]"#
+                r#"[{{"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/WayLode/issues/7","state":"OPEN"}},{stray}]"#
             );
             let rec = Recorder::new(move || Ok(body.clone().into_bytes()));
             let error = search_with(&|a, t| rec.run(a, t), "0123456789abcdef").unwrap_err();

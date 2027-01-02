@@ -1500,7 +1500,7 @@ pub fn generate_pr_draft_routed(
     head: &str,
     route: Result<Route, CommandError>,
 ) -> Result<crate::github::PrDraftSuggestion, CommandError> {
-    let mut fallback = crate::github::fill_pr_draft_from_commits(repo_path, base, head)?;
+    let (mut fallback, base_oid) = crate::github::pr_draft_and_base(repo_path, base, head)?;
     let chosen_route = match route {
         Ok(r) => r,
         Err(why) => {
@@ -1517,18 +1517,23 @@ pub fn generate_pr_draft_routed(
         .and_then(|repo| {
             crate::engine::git_cli::git_text(
                 &repo,
-                &["diff", "--stat", &format!("{base}...{head}")],
+                &["diff", "--stat", &format!("{base_oid}...{head}")],
             )
         })
         .unwrap_or_default();
 
     let commits_summary = fallback.body.clone();
+    let commits_label = if fallback.truncated {
+        format!("Commits (the newest {})", fallback.commit_count)
+    } else {
+        "Commits".to_string()
+    };
     let outcome = run(Feature::CommitMessage, repo_path, chosen_route, |budget| {
         let budgeted = prompt::budget_diff(&diff, budget);
         Ok(Turn {
             system: "You draft concise, accurate GitHub pull request titles and Markdown descriptions. Return the title on the first line (no markdown heading prefix), followed by a blank line, followed by the Markdown body with a ## Summary section.".to_string(),
             user: format!(
-                "Draft a pull request from branch `{head}` into `{base}`.\n\nCommits:\n{commits_summary}\n\nDiff stat:\n{}",
+                "Draft a pull request from branch `{head}` into `{base}`.\n\n{commits_label}:\n{commits_summary}\n\nDiff stat:\n{}",
                 budgeted.text
             ),
             diff: budgeted,
@@ -1573,6 +1578,7 @@ pub fn generate_pr_draft_routed(
                 title,
                 body,
                 commit_count: fallback.commit_count,
+                truncated: fallback.truncated,
                 provider: if generation.model.is_empty() {
                     "ai".into()
                 } else {
@@ -2769,6 +2775,49 @@ mod tests {
         let explained = explain_commit(&root, &head, Some(selection)).expect("explain succeeds");
         assert!(explained.text.contains("seeds the repository"));
         assert!(requests.recv_timeout(TEST_WAIT).is_ok(), "no request sent");
+    }
+
+    /// The commits and the diff stat are both read from the fetched base, not
+    /// from a local `main` that is behind it.
+    #[test]
+    fn a_pull_request_draft_reads_the_fetched_base() {
+        let _serial = PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearFakeProbe;
+        let _no_harness = NoHarness::install();
+
+        let repo = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        let commit = |file: &str, subject: &str| {
+            std::fs::write(repo.path().join(file), subject).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", subject]);
+        };
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        commit("seed.txt", "seed");
+        git(&["checkout", "-q", "-b", "feat"]);
+        commit("theirs.txt", "merged by someone else");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        commit("mine.txt", "my change");
+
+        let (base_url, requests) = fake_model_server("Title\n\n## Summary\n\n- my change");
+        let (selection, _hits) = probing_selection(base_url);
+        let draft = with_isolated_tools_config(|| {
+            generate_pr_draft_routed(
+                &repo.path().to_string_lossy(),
+                "main",
+                "feat",
+                Ok(Some(selection).into()),
+            )
+        })
+        .expect("a draft");
+        assert_eq!((draft.commit_count, draft.fallback), (1, false));
+        let sent = requests.recv_timeout(TEST_WAIT).expect("request captured");
+        assert!(sent.contains("my change"), "{sent}");
+        assert!(sent.contains("mine.txt"), "{sent}");
+        assert!(!sent.contains("merged by someone else"), "{sent}");
+        assert!(!sent.contains("theirs.txt"), "{sent}");
     }
 
     #[test]

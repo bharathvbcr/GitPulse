@@ -3,10 +3,10 @@
   "packages": {
     "@bharathvbcr/manvi-contracts": {
       "owner": "Manvi",
-      "version": "0.0.8",
-      "commit": "3b258553b7418f476a5b101ba44fd6703ff4956c",
-      "tarball": "manvi-contracts-0.0.8.tgz",
-      "tarball_sha256": "171743d179a18375a9dc3a2727839396af4232b70198b8986643e4caf5d3ee27",
+      "version": "0.0.9",
+      "commit": "4bb9a22f394896790346d375c7cb05898b43005b",
+      "tarball": "manvi-contracts-0.0.9.tgz",
+      "tarball_sha256": "1a855c5cce01d3e2444eb889b6df9d922168b30d6cdf2cbf13a891f6ab9e6cee",
       "checksums_sha256": "0a818f096d496997612a5478066ceb4c8a9bcfc47193f5f828f4010ab6a87fe4",
       "files": {
         "serve.ops.schema.json": {
@@ -17,10 +17,10 @@
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "0f40db7d9290ddb566f9099502103e0ebc7ca231",
+      "commit": "27c90537784459162d8a12a1540f0f12253b1ba6",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "846540f2a525429b39e6e1a29fba74858c8435576c0825e76b2e1f98ed3e2af0",
-      "checksums_sha256": "180d8b261e4992c97bf3d02881154074b756af2d6dcc7d57d2d1c3a93f7bf7a4",
+      "tarball_sha256": "1664342e59c7103afe6fe80ae52825290c23b793ba6c2d176afc7af003b3c653",
+      "checksums_sha256": "5c0157560bef12b52cca4b453c75311fe3753af4096f14b8286e4e7f2c936a94",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -35,7 +35,7 @@
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
-          "sha256": "376f5c93fa0523884c64b71ed726212541bcd2a4e1a525318abd6987ddc38446"
+          "sha256": "1bb83d080ac800b7bf0c338381d48f12efd45e0f7320449628d7ea166cffba2f"
         },
         "contracts/verdict.cases.json": {
           "sha256": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",

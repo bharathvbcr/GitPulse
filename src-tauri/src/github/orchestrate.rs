@@ -13,6 +13,7 @@
 //! single-PR merge uses. They never pass `--admin`, never force-push PR heads,
 //! preserve locked-in branches, and respect forge rate limits.
 
+use crate::engine::conflict_service::{merge_in_quarantine, AutoResolveBudget, OdbMerge};
 use crate::engine::git_cli::{
     git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
     without_lazy_fetch,
@@ -40,6 +41,8 @@ use std::time::{Duration, Instant};
 
 /// Wall-clock budget for a full local dry-run simulation batch.
 const DRY_RUN_BUDGET: Duration = Duration::from_secs(60);
+/// What looking for conflicts that rules would settle may take after that.
+const RULES_BUDGET: Duration = Duration::from_secs(30);
 
 /// Canonical ref namespace for locally fetched PR heads.
 pub const PR_REF_PREFIX: &str = "refs/waylode/pr/";
@@ -352,6 +355,11 @@ pub struct PrPlanAction {
     pub patch_id: String,
     pub has_conflicts: bool,
     pub conflict_files: Vec<String>,
+    /// The conflicted files, when rules would settle every one of them. The pull
+    /// request is skipped all the same: its host still sees the conflict, and
+    /// nothing that waits for it may count on it. Not part of the plan's hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolvable: Vec<crate::engine::conflict_service::AutoResolvedFile>,
     pub is_locked_in: bool,
     pub delete_branch: bool,
     pub reason: String,
@@ -389,6 +397,10 @@ pub struct PrPlanRequest {
     /// Which dependencies hold a pull request back; `strict` when absent.
     #[serde(default)]
     pub dependency_policy: RequestedDependencyPolicy,
+    /// Also try the conflict rules on each pull request that conflicts, and say
+    /// which would be settled. Changes no action. Off when absent.
+    #[serde(default)]
+    pub auto_resolve: bool,
 }
 
 /// Deterministic dry-run plan with SHA-256 `plan_hash`.
@@ -462,6 +474,12 @@ pub struct PrExecuteRequest {
     /// Explicitly rejected if true; never allowed to bypass branch protection.
     #[serde(default)]
     pub admin: bool,
+    /// Optional signed, single-use Ed25519 approval ticket covering the plan's
+    /// remote PR mutations. Desktop callers mint one automatically via
+    /// [`execute_plan_with_desktop_approval`]; MCP/CLI callers remain blocked
+    /// unless they supply a valid signed ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ticket: Option<crate::harness::approval_ticket::ApprovalTicket>,
 }
 
 /// Outcome for a single executed PR action.
@@ -588,6 +606,18 @@ pub trait PrMutationGates {
     /// rule refuses it, or when the gate could not run.
     fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), CommandError>;
 
+    /// Judges the exact command line through the command gate, forwarding an
+    /// optional signed approval ticket. Defaults to [`Self::guard`] so mock
+    /// gates in unit tests need not override it unless inspecting tickets.
+    fn guard_with_ticket(
+        &mut self,
+        repo_path: &str,
+        argv: &[&str],
+        _ticket: Option<&crate::harness::approval_ticket::ApprovalTicket>,
+    ) -> Result<(), CommandError> {
+        self.guard(repo_path, argv)
+    }
+
     /// Runs the fresh fail-closed preflight merge gate for one PR pinned at
     /// `pinned_head_sha`. `Err` when it refuses, or when it could not run.
     fn merge_gate(
@@ -616,6 +646,15 @@ impl PrMutationGates for HarnessPrGates {
 
     fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), CommandError> {
         crate::harness::guard_command_naming_rule(repo_path, argv).map(|_| ())
+    }
+
+    fn guard_with_ticket(
+        &mut self,
+        repo_path: &str,
+        argv: &[&str],
+        ticket: Option<&crate::harness::approval_ticket::ApprovalTicket>,
+    ) -> Result<(), CommandError> {
+        crate::harness::guard_ticketed_command_naming_rule(repo_path, argv, ticket).map(|_| ())
     }
 
     fn merge_gate(
@@ -1012,14 +1051,16 @@ fn plan_dry_run_within(
     req: &PrPlanRequest,
     budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
-    plan_dry_run_within_options(req, budget, MAX_ORCHESTRATION_ORDER_PRS)
+    plan_dry_run_within_options(req, budget, MAX_ORCHESTRATION_ORDER_PRS, RULES_BUDGET)
 }
 
-/// [`plan_dry_run`] with explicit wall-clock budget and PR ordering cap.
+/// [`plan_dry_run`] with explicit wall-clock budgets, for the plan and for the
+/// conflict rules after it, and PR ordering cap.
 fn plan_dry_run_within_options(
     req: &PrPlanRequest,
     budget: Duration,
     max_order_prs: usize,
+    rules_budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
     let dependency_policy = req.dependency_policy.policy();
     let clustered = cluster_prs(&PrClusterRequest {
@@ -1159,6 +1200,8 @@ fn plan_dry_run_within_options(
     let mut cumulative_tip = base_sha.clone();
     let mut speculative_tips: HashMap<u64, String> = HashMap::new();
     let mut pr_outcomes: HashMap<u64, PrPlanActionKind> = HashMap::new();
+    // Each conflicting pull request, by its place in `actions`, and what it was merged into.
+    let mut conflicting: Vec<(usize, String)> = Vec::new();
 
     for (idx, pr_num) in ordered_nums.into_iter().enumerate() {
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
@@ -1251,13 +1294,12 @@ fn plan_dry_run_within_options(
                     has_conflicts = true;
                     conflict_files = paths;
                     skipped += 1;
-                    (
-                        PrPlanActionKind::SkipConflict,
-                        format!(
-                            "local merge-tree conflict in {} file(s)",
-                            conflict_files.len()
-                        ),
-                    )
+                    conflicting.push((actions.len(), sim_base.to_string()));
+                    let reason = format!(
+                        "local merge-tree conflict in {} file(s)",
+                        conflict_files.len()
+                    );
+                    (PrPlanActionKind::SkipConflict, reason)
                 }
                 Err(err) => {
                     skipped += 1;
@@ -1305,6 +1347,7 @@ fn plan_dry_run_within_options(
             patch_id: patch_id.clone(),
             has_conflicts,
             conflict_files,
+            auto_resolvable: Vec::new(),
             is_locked_in: entry.is_locked_in,
             delete_branch,
             reason,
@@ -1329,6 +1372,19 @@ fn plan_dry_run_within_options(
         dependency_policy,
         &actions,
     );
+    // After everything the plan consists of: it is the same plan however long this takes.
+    if req.auto_resolve {
+        let mut budget = AutoResolveBudget::lasting(rules_budget);
+        for (at, merged_into) in &conflicting {
+            say_what_rules_would_settle(
+                &repo,
+                &quarantine,
+                merged_into,
+                &mut actions[*at],
+                &mut budget,
+            );
+        }
+    }
 
     Ok(PrDryRunPlan {
         ok: true,
@@ -1351,6 +1407,43 @@ fn plan_dry_run_within_options(
         warnings,
         order_from_cache: order_report.from_cache,
     })
+}
+
+/// Adds to a skipped pull request whether the conflict rules would settle it. Only what
+/// is said about it changes, and nothing that the plan's hash covers.
+fn say_what_rules_would_settle(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    merged_into: &str,
+    action: &mut PrPlanAction,
+    budget: &mut AutoResolveBudget,
+) {
+    let settled = without_lazy_fetch(|| {
+        merge_in_quarantine(
+            repo,
+            quarantine,
+            merged_into,
+            &action.head_sha,
+            None,
+            budget,
+        )
+    });
+    let left = match settled {
+        Ok(OdbMerge::Settled { files, .. }) => {
+            action.auto_resolvable = files;
+            action
+                .reason
+                .push_str("; rules would settle all of them in a merge done here");
+            return;
+        }
+        Ok(OdbMerge::Clean { .. }) => return,
+        Ok(OdbMerge::Left { why }) => format!("; no rule settles it: {why}"),
+        Err(error) => format!(
+            "; whether rules would settle it was not found out: {}",
+            error.message()
+        ),
+    };
+    action.reason.push_str(&left);
 }
 
 fn format_pr_list(prs: &[u64]) -> String {
@@ -1547,10 +1640,29 @@ fn validate_plan_dependency_order(
 }
 
 /// Executes an approved PR plan using the default `gh` CLI executor and the
-/// production gates. The one entry the MCP tool, the desktop command and
-/// `wl pr execute` all call.
+/// production gates. The one entry the MCP tool and `wl pr execute` call; no
+/// approval ticket is minted here.
 pub fn execute_plan(req: &PrExecuteRequest) -> Result<PrExecuteResult, CommandError> {
     execute_plan_with(req, &mut GhRemotePrExecutor, &mut HarnessPrGates)
+}
+
+/// Executes an approved PR plan confirmed in the Waylode desktop UI, minting a
+/// single-use Ed25519 bulk approval ticket covering the exact verified plan
+/// items before judging each command line through Manvi.
+#[cfg(feature = "gui")]
+pub fn execute_plan_with_desktop_approval(
+    req: &PrExecuteRequest,
+    app: crate::commands::AppAction,
+) -> Result<PrExecuteResult, CommandError> {
+    execute_plan_inner(
+        req,
+        &mut GhRemotePrExecutor,
+        &mut HarnessPrGates,
+        &mut |repo_path, observed| {
+            crate::lappi::pr_triage::record_pr_triage_observed_action(repo_path, observed);
+        },
+        Some(app),
+    )
 }
 
 /// Executes an approved PR plan with an injected [`RemotePrExecutor`] and
@@ -1588,6 +1700,28 @@ pub(crate) fn execute_plan_with_observer<E, G, F>(
     executor: &mut E,
     gates: &mut G,
     observe_outcome: &mut F,
+) -> Result<PrExecuteResult, CommandError>
+where
+    E: RemotePrExecutor,
+    G: PrMutationGates,
+    F: FnMut(&str, &crate::lappi::record::PrTriageObservedAction),
+{
+    #[cfg(feature = "gui")]
+    {
+        execute_plan_inner(req, executor, gates, observe_outcome, None)
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        execute_plan_inner(req, executor, gates, observe_outcome)
+    }
+}
+
+fn execute_plan_inner<E, G, F>(
+    req: &PrExecuteRequest,
+    executor: &mut E,
+    gates: &mut G,
+    observe_outcome: &mut F,
+    #[cfg(feature = "gui")] desktop_app: Option<crate::commands::AppAction>,
 ) -> Result<PrExecuteResult, CommandError>
 where
     E: RemotePrExecutor,
@@ -1674,6 +1808,8 @@ where
         delete_branch: req.delete_branch,
         locked_branches: req.locked_branches.clone(),
         dependency_policy: req.dependency_policy,
+        // What rules would settle is not in the hash, so it is not asked again.
+        auto_resolve: false,
     })?;
 
     // Check explicit pinned head SHAs first so stale-SHA errors are reported specifically.
@@ -1776,8 +1912,8 @@ where
         return Ok(refused_result(repo_str, req, refusal));
     }
 
-    let repo_flags =
-        crate::github::gh_repo_flags(&gates.target(&repo_str, req.repository.as_deref())?);
+    let target_repo = gates.target(&repo_str, req.repository.as_deref())?;
+    let repo_flags = crate::github::gh_repo_flags(&target_repo);
 
     // Every remote mutation, rendered once. The command gate judges each of
     // these, and the executor later runs exactly these.
@@ -1814,11 +1950,68 @@ where
         })
         .collect();
 
+    // When confirmed in the Waylode desktop UI (and no explicit ticket was
+    // supplied), mint one Ed25519 bulk approval ticket bound to the exact
+    // verified plan items so each merge/close command passes `manvi serve`.
+    #[cfg(feature = "gui")]
+    let minted_desktop_ticket = if req.approval_ticket.is_none() {
+        if let Some(app) = desktop_app {
+            let items: Vec<crate::harness::approval_ticket::BulkPlanItem> = mutations
+                .iter()
+                .map(|(action, _)| match action.action {
+                    PrPlanActionKind::Merge => {
+                        let method = match action.merge_method {
+                            PrMergeMethod::Merge => "merge",
+                            PrMergeMethod::Squash => "squash",
+                            PrMergeMethod::Rebase => "rebase",
+                        };
+                        crate::harness::approval_ticket::BulkPlanItem {
+                            number: action.pr_number,
+                            action: "merge".to_string(),
+                            head_oid: action.head_sha.clone(),
+                            method: method.to_string(),
+                            delete_branch: action.delete_branch && !action.is_locked_in,
+                            comment: String::new(),
+                        }
+                    }
+                    PrPlanActionKind::CloseDuplicate => {
+                        crate::harness::approval_ticket::BulkPlanItem {
+                            number: action.pr_number,
+                            action: "close".to_string(),
+                            head_oid: action.head_sha.clone(),
+                            method: String::new(),
+                            delete_branch: false,
+                            comment: String::new(),
+                        }
+                    }
+                    _ => unreachable!("mutations contains only Merge and CloseDuplicate"),
+                })
+                .collect();
+            crate::harness::approval_ticket::mint_desktop_ticket(
+                app,
+                &target_repo.slug(),
+                items,
+                req.approved_by.as_deref(),
+            )
+            .map_err(CommandError::from)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gui"))]
+    let minted_desktop_ticket: Option<crate::harness::approval_ticket::ApprovalTicket> = None;
+    let effective_ticket = req
+        .approval_ticket
+        .as_ref()
+        .or(minted_desktop_ticket.as_ref());
+
     // All judged before any runs, so a refused close cannot follow a merge
     // that already landed.
     for (action, argv) in &mutations {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        if let Err(refused) = gates.guard(&repo_str, &refs) {
+        if let Err(refused) = gates.guard_with_ticket(&repo_str, &refs, effective_ticket) {
             return Ok(refused_result(
                 repo_str,
                 req,
@@ -3812,6 +4005,57 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         );
     }
 
+    /// #1 merges, #2 conflicts with it over an import, and #3 merges after that. What the
+    /// rules make of #2 is looked at when #3 has its place already: it used to take from
+    /// the time that #3 needs, which was then skipped, and the plan had another hash.
+    #[test]
+    fn the_rules_take_no_time_from_the_plan_and_cannot_change_it() {
+        let dir = init_repo();
+        let root = dir.path();
+        let source = |import: &str| format!("use std::fmt;\n{import}\nfn main() {{}}\n");
+        fs::write(root.join("src.rs"), source("")).unwrap();
+        run_git(root, &["add", "src.rs"]);
+        run_git(root, &["commit", "-m", "source"]);
+        let io = source("use std::io;\n");
+        create_pr_ref(root, "main", 1, "src.rs", &source("use std::fs;\n"), "PR 1");
+        create_pr_ref(root, "main", 2, "src.rs", &io, "PR 2");
+        create_pr_ref(root, "main", 3, "three.txt", "three\n", "PR 3");
+        let plan = |auto_resolve: bool, rules_budget: Duration| {
+            let request = PrPlanRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                base_ref: Some("main".to_string()),
+                auto_resolve,
+                ..Default::default()
+            };
+            crate::engine::process::spawn_labels_during(|| {
+                plan_dry_run_within_options(&request, DRY_RUN_BUDGET, 10, rules_budget).unwrap()
+            })
+        };
+        let (off, _) = plan(false, RULES_BUDGET);
+        let kinds = |plan: &PrDryRunPlan| -> Vec<(u64, PrPlanActionKind)> {
+            let actions = plan.actions.iter();
+            actions.map(|a| (a.pr_number, a.action)).collect()
+        };
+        use PrPlanActionKind::{Merge, SkipConflict};
+        assert_eq!(kinds(&off), [(1, Merge), (2, SkipConflict), (3, Merge)]);
+
+        let (on, ran) = plan(true, RULES_BUDGET);
+        assert_eq!((kinds(&on), &on.plan_hash), (kinds(&off), &off.plan_hash));
+        assert_eq!(on.actions[1].auto_resolvable.len(), 1, "{on:?}");
+        let rules = ran.iter().position(|label| label == "git check-attr");
+        let planned = ran.iter().rposition(|label| label == "git commit-tree");
+        assert!(planned.unwrap() < rules.unwrap(), "{ran:?}");
+
+        let (late, _) = plan(true, Duration::ZERO);
+        assert_eq!(
+            (kinds(&late), &late.plan_hash),
+            (kinds(&off), &off.plan_hash)
+        );
+        let said = &late.actions[1].reason;
+        assert!(said.contains("not found out: the time allowed"), "{said}");
+        assert!(late.actions[1].auto_resolvable.is_empty());
+    }
+
     #[test]
     fn plan_dry_run_reports_truncation_warning_when_prs_exceed_cap() {
         let dir = init_repo();
@@ -3838,6 +4082,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             },
             DRY_RUN_BUDGET,
             2,
+            RULES_BUDGET,
         )
         .expect("plan_dry_run_within_options");
 
@@ -3923,6 +4168,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: RequestedDependencyPolicy::default(),
+            auto_resolve: false,
         })
         .expect("strict plan");
 
@@ -3965,6 +4211,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: IGNORING_GUESSES,
+            auto_resolve: false,
         })
         .expect("stacked_only plan");
 
@@ -4218,6 +4465,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: RequestedDependencyPolicy::default(),
+            auto_resolve: false,
         })
         .expect("strict cycle plan");
 
@@ -4247,6 +4495,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: IGNORING_GUESSES,
+            auto_resolve: false,
         })
         .expect("stacked_only cycle plan");
 
@@ -4416,6 +4665,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
                 delete_branch: false,
                 locked_branches: vec![],
                 dependency_policy: RequestedDependencyPolicy::default(),
+                auto_resolve: false,
             },
             Duration::ZERO,
         )
@@ -4447,6 +4697,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             patch_id: "pid".to_string(),
             has_conflicts: false,
             conflict_files: vec![],
+            auto_resolvable: vec![],
             is_locked_in: false,
             delete_branch: false,
             reason: String::new(),

@@ -160,7 +160,9 @@ pub fn check_readonly_fallback_from_manifest(
                 None
             } else {
                 match (os, arch, install_method) {
-                    ("macos", _, _) => Some(format!("Waylode_{}_universal.dmg", target.version)),
+                    ("macos", "aarch64", _) => {
+                        Some(format!("Waylode_{}_aarch64.dmg", target.version))
+                    }
                     ("linux", "x86_64", "linux_headless_suite") => {
                         if target.file_name == "suite-lock.json"
                             || target.file_name.starts_with("waylode-headless-")
@@ -543,14 +545,14 @@ mod tests {
         platforms.insert(
             "linux-x86_64-appimage".to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
+                url: format!("https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{appimage_file}"),
                 signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
             },
         );
         platforms.insert(
             "linux-x86_64-headless-suite".to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{suite_file}"),
+                url: format!("https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{suite_file}"),
                 signature: sign_box(&sk, &key_id, suite_file, version, suite_payload),
             },
         );
@@ -566,7 +568,7 @@ mod tests {
                 halt_reason: String::new(),
                 rollout: RolloutConfig { percent: 100 },
                 notes_url: format!(
-                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                    "https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"
                 ),
                 meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
                 meta_sig,
@@ -607,20 +609,19 @@ mod tests {
             .ends_with(".AppImage"));
     }
 
-    #[test]
-    fn check_readonly_fallback_recommends_musl_suite_archive_for_desktop_only_manifest() {
+    /// A signed stable 0.9.0 manifest that offers one file, and the public key for it.
+    fn manifest_offering(platform_key: &str, file: &str) -> (ChannelManifest, String) {
         let (sk, key_id, pub_b64) = test_keypair();
         let version = "0.9.0";
-        let notes = "Desktop-only signed release manifest";
-        let appimage_file = "Waylode_0.9.0_amd64.AppImage";
-        let appimage_payload = b"appimage-bytes";
+        let notes = "Signed release manifest";
+        let payload = b"installer-bytes";
 
         let mut meta_platforms = BTreeMap::new();
         meta_platforms.insert(
-            "linux-x86_64-appimage".to_string(),
+            platform_key.to_string(),
             SignedPlatformHash {
-                file: appimage_file.to_string(),
-                sha256: sha256_hex(appimage_payload),
+                file: file.to_string(),
+                sha256: sha256_hex(payload),
             },
         );
         let meta = SignedUpdateMeta {
@@ -643,10 +644,12 @@ mod tests {
 
         let mut platforms = BTreeMap::new();
         platforms.insert(
-            "linux-x86_64-appimage".to_string(),
+            platform_key.to_string(),
             PlatformTarget {
-                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
-                signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
+                url: format!(
+                    "https://github.com/bharathvbcr/WayLode/releases/download/v{version}/{file}"
+                ),
+                signature: sign_box(&sk, &key_id, file, version, payload),
             },
         );
         let manifest = ChannelManifest {
@@ -661,12 +664,48 @@ mod tests {
                 halt_reason: String::new(),
                 rollout: RolloutConfig { percent: 100 },
                 notes_url: format!(
-                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                    "https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"
                 ),
                 meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
                 meta_sig,
             },
         };
+        (manifest, pub_b64)
+    }
+
+    #[test]
+    fn check_readonly_fallback_names_a_mac_file_for_apple_silicon_only() {
+        let (manifest, pub_b64) =
+            manifest_offering("darwin-aarch64-app", "Waylode_0.9.0_aarch64.app.tar.gz");
+        let check = |arch: &str| {
+            check_readonly_fallback_from_manifest(
+                &manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                "macos",
+                arch,
+                "macos_dmg",
+                "install-1",
+                true,
+                &pub_b64,
+                &PolicyLoadOutcome::Absent,
+            )
+        };
+        let apple_silicon = check("aarch64");
+        assert!(apple_silicon.checked, "{:?}", apple_silicon.error);
+        assert!(apple_silicon.update_available);
+        assert_eq!(
+            apple_silicon.recommended_asset.as_deref(),
+            Some("Waylode_0.9.0_aarch64.dmg")
+        );
+        // No release has a file an Intel Mac can run, so none may be named.
+        assert_eq!(check("x86_64").recommended_asset, None);
+    }
+
+    #[test]
+    fn check_readonly_fallback_recommends_musl_suite_archive_for_desktop_only_manifest() {
+        let (manifest, pub_b64) =
+            manifest_offering("linux-x86_64-appimage", "Waylode_0.9.0_amd64.AppImage");
 
         let check_x64 = check_readonly_fallback_from_manifest(
             &manifest,

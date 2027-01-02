@@ -136,6 +136,18 @@ pub enum ResolutionTier {
     Tier2DevMapSymbolDisjoint,
 }
 
+impl ResolutionTier {
+    /// What the rule goes by, for a person.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Tier1Imports => "added imports",
+            Self::Tier1ManifestJson | Self::Tier1ManifestToml => "separate manifest keys",
+            Self::Tier1Lockfile => "added lockfile packages",
+            Self::Tier2DevMapSymbolDisjoint => "separate functions",
+        }
+    }
+}
+
 /// Result of attempting deterministic conflict resolution on a single file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeterministicResolution {
@@ -192,7 +204,8 @@ pub fn resolve_conflict_file_with_reason(
     )
 }
 
-fn resolve_with_budget(
+/// [`resolve_conflict_file_within`], with the reason when it is left unresolved.
+pub(crate) fn resolve_with_budget(
     repo: &Path,
     key: &ConflictFileKey,
     base_bytes: Option<&[u8]>,
@@ -845,10 +858,10 @@ fn looks_like_import_start(lang: ImportLanguage, trimmed: &str) -> bool {
 /// Merges files in which both sides did nothing but add plain imports to the
 /// same group, a run of imports with no blank line or anything else in it.
 ///
-/// The imports already there keep their order and nothing leaves its group. New
-/// lines are sorted into a group that is already sorted, unless their order means
-/// something, and otherwise stay after the import they were written behind. Every
-/// other shape is `None`.
+/// The imports already there keep their order and nothing leaves its group. The
+/// result is sorted when the whole group is sorted on both sides. Otherwise new
+/// lines stay after the import they were written behind, in the order their side
+/// wrote them. Every other shape is `None`.
 fn merge_added_imports<'a>(
     lang: ImportLanguage,
     base: &[&'a str],
@@ -915,20 +928,9 @@ fn merge_added_imports<'a>(
     }
     new_import_names(lang, &was, &ours, &theirs)?;
 
-    // In Python the last import of a name wins, and `import *` may hold any name.
-    let order_matters = |group: &Vec<&str>| {
-        let mut bound = HashSet::new();
-        group.iter().any(|line| {
-            import_names(lang, line)
-                .is_none_or(|names| names.binds.into_iter().any(|name| !bound.insert(name)))
-        })
-    };
-    let merged = if was.is_sorted() && !order_matters(&ours) && !order_matters(&theirs) {
-        let all: BTreeSet<&str> = ours.iter().chain(&theirs).copied().collect();
-        all.into_iter().collect()
-    } else {
-        merged_order(&was, &ours, &theirs, false)?
-    };
+    // Sorted only where both sides are: importing a module can run it, and in
+    // Python the last import of a name wins.
+    let merged = merged_order(&was, &ours, &theirs, false)?;
 
     // A comment, attribute or directive right above the group belongs to the
     // line under it, so that line must stay first.
@@ -3202,6 +3204,66 @@ mod tests {
         assert_eq!(
             merge("a.py", [base, ours, theirs]).as_deref(),
             Some("import sys\nimport os\nimport re\nimport abc\n\nmain()\n")
+        );
+    }
+
+    #[test]
+    fn imports_a_side_wrote_out_of_order_stay_in_that_order() {
+        // One import is in order whatever it is, and says nothing about the group.
+        for (path, was, unsorted, sorted) in [
+            (
+                "a.py",
+                "import os",
+                "import gevent_setup\nimport app",
+                "import sys",
+            ),
+            // In order before both sides, and not in ours.
+            (
+                "a.py",
+                "import abc\nimport os",
+                "import setup\nimport app",
+                "import sys",
+            ),
+            (
+                "a.ts",
+                "import base from './base';",
+                "import setup from './setup';\nimport app from './app';",
+                "import view from './view';",
+            ),
+        ] {
+            assert_eq!(
+                add_to_group(path, was, unsorted, sorted),
+                Some(format!("{was}\n{unsorted}\n{sorted}\n\nbody\n")),
+                "{path}"
+            );
+            assert_eq!(
+                add_to_group(path, was, sorted, unsorted),
+                Some(format!("{was}\n{sorted}\n{unsorted}\n\nbody\n")),
+                "{path}, the other way round"
+            );
+        }
+        // A group that is new on both sides.
+        assert_eq!(
+            merge(
+                "a.py",
+                [
+                    "# app\n\n\nbody\n",
+                    "# app\n\nimport setup\nimport app\n\nbody\n",
+                    "# app\n\nimport sys\n\nbody\n",
+                ]
+            )
+            .as_deref(),
+            Some("# app\n\nimport setup\nimport app\nimport sys\n\nbody\n")
+        );
+        // Both wrote the same two, each in its own order.
+        assert_eq!(
+            add_to_group(
+                "a.py",
+                "import abc",
+                "import setup\nimport app",
+                "import app\nimport setup"
+            ),
+            None
         );
     }
 

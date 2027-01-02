@@ -67,9 +67,9 @@ on:
         required: false
         type: string
       repo:
-        description: 'Target release repository (defaults to bharathvbcr/GitPulse; pass bharathvbcr/waylode-releases or bharathvbcr/GitPulse-labs for external targets)'
+        description: 'Target release repository (defaults to bharathvbcr/WayLode; pass bharathvbcr/waylode-releases or bharathvbcr/WayLode-labs for external targets)'
         required: false
-        default: bharathvbcr/GitPulse
+        default: bharathvbcr/WayLode
         type: string
 
 # One literal group for every manifest write, from every caller: the writes are
@@ -95,7 +95,7 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ inputs.repo || 'bharathvbcr/GitPulse' }}
+      GH_REPO: ${{ inputs.repo || 'bharathvbcr/WayLode' }}
       MANIFEST_ACTION: ${{ inputs.action || 'publish' }}
       MANIFEST_TAG: ${{ inputs.tag || github.event.release.tag_name }}
       MANIFEST_VERSION: ${{ inputs.version }}

@@ -82,7 +82,7 @@
   } from "../github/types";
   import { mergeContext } from "../github/contextMerge";
   import { createMergeOrderLoader, NO_MERGE_ORDER, type MergeOrderState } from "../github/mergeOrderLoader";
-  import { authorName, ciFact, reviewFact, stateFact } from "../github/prPresentation";
+  import { authorName, checksFact, reviewFact, stateFact } from "../github/prPresentation";
   import {
     pullRequestFocusRequest,
     requestPullRequestFocus,
@@ -470,22 +470,6 @@
       ? parts.filter((part) => part.toLowerCase() !== lower).join(" ")
       : [...parts, token].join(" ");
     if (prQueryNeedsGitHub(prQuery)) void searchPrs();
-  }
-
-  function formatChecksChip(
-    pr: PullRequestInfo,
-    fallback: { readonly label: string; readonly tone: string },
-  ): { label: string; tone: string } {
-    const total = pr.checks_total ?? 0;
-    if (total <= 0) return { label: fallback.label, tone: fallback.tone };
-    const passed = pr.checks_passed ?? 0;
-    const failed = pr.checks_failed ?? 0;
-    const pending = pr.checks_pending ?? 0;
-    const tone =
-      failed > 0 ? "danger" : pending > 0 ? "warn" : passed === total ? "ok" : fallback.tone;
-    const label =
-      failed > 0 ? `${passed}/${total} checks (${failed} failed)` : `${passed}/${total} checks`;
-    return { label, tone };
   }
 
   function focusPrRowElement(number: number) {
@@ -2493,8 +2477,7 @@
                   {@const rowTriage = cachedTriageFor($currentRepoPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
                   {@const rowReview = reviewFact(pr)}
-                  {@const rowCi = ciFact(pr.ci_status)}
-                  {@const checksBadge = formatChecksChip(pr, rowCi)}
+                  {@const checksBadge = checksFact(pr)}
                   {@const rowOpen = placement.row?.number === pr.number && placement.pin?.number !== pr.number}
                   {@const rowFocused = focusedPrNumber === pr.number}
                   <div

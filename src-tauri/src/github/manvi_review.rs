@@ -70,7 +70,8 @@ pub struct ManviReviewFinding {
     /// A file the pull request changes, or empty when Manvi named none.
     pub path: String,
     pub line: Option<u32>,
-    /// `line` counts lines of the file as it is at the commit shown here.
+    /// `line` counts lines of the file as it is at the commit shown here, and
+    /// Manvi could confirm it there.
     pub line_at_head: bool,
 }
 
@@ -297,10 +298,23 @@ fn read_answer(
         _ => return Err("Couldn't read Manvi's answer.".into()),
     };
     let reviewed_here = answer["reviewed_head_sha"].as_str() == Some(detail.head_oid.as_str());
+    // The IDs of the findings Manvi couldn't place. They stay in the record,
+    // and a line given with one is only the reviewer's guess.
+    let unplaced: HashSet<&str> = rows(&answer["unanchored_findings"])
+        .filter_map(finding_id)
+        .collect();
     let mut warnings = Vec::new();
     let mut findings: Vec<ManviReviewFinding> = raw
         .iter()
-        .map(|item| read_finding(item, changed, &answer["comments"], reviewed_here))
+        .map(|item| {
+            let guessed = finding_id(&item["id"]).is_some_and(|id| unplaced.contains(id));
+            read_finding(
+                item,
+                changed,
+                &answer["comments"],
+                reviewed_here && !guessed,
+            )
+        })
         .filter(|finding| !finding.summary.is_empty())
         .collect();
     if findings.len() < raw.len() {
@@ -338,7 +352,12 @@ fn read_answer(
             "{n} reviewers reached Manvi's limit and may have missed problems."
         )),
     }
-    match unlisted(&answer["unanchored_findings"], &findings) {
+    // One in the record is shown, or was counted above as unreadable or cut.
+    let recorded: HashSet<&str> = raw
+        .iter()
+        .filter_map(|item| finding_id(&item["id"]))
+        .collect();
+    match unplaced.difference(&recorded).count() {
         0 => {}
         1 => warnings.push("1 finding that Manvi couldn't place on a line is not shown.".into()),
         n => warnings.push(format!(
@@ -451,36 +470,16 @@ fn degraded_warnings(degraded: &Value) -> Vec<String> {
     warnings
 }
 
-/// How many of the texts Manvi couldn't place on a line are not among the
-/// findings shown. Each shown finding accounts for one text, and the longest
-/// summaries match first, so one inside another does not take its text.
-fn unlisted(unanchored: &Value, shown: &[ManviReviewFinding]) -> usize {
-    let mut summaries: Vec<&str> = shown
-        .iter()
-        .map(|finding| finding.summary.trim_end_matches('…'))
-        .filter(|summary| !summary.is_empty())
-        .collect();
-    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.len()));
-    rows(unanchored)
-        .map(|text| line(Some(text), 4_000))
-        .filter(|text| !text.is_empty())
-        .filter(
-            |text| match summaries.iter().position(|summary| text.contains(summary)) {
-                Some(at) => {
-                    summaries.remove(at);
-                    false
-                }
-                None => true,
-            },
-        )
-        .count()
+/// The ID Manvi gives a finding, such as `f-1`.
+fn finding_id(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|id| !id.is_empty())
 }
 
 fn read_finding(
     item: &Value,
     changed: &HashSet<&str>,
     comments: &Value,
-    reviewed_here: bool,
+    line_confirmed: bool,
 ) -> ManviReviewFinding {
     let location = item["location"].as_str().unwrap_or("").trim();
     // `src/a.rs:12` or `src/a.rs:12-14`; a path the change does not hold is
@@ -501,7 +500,7 @@ fn read_finding(
         persona: line(item.get("persona"), 60),
         path: path.to_string(),
         line: at,
-        line_at_head: reviewed_here && at.is_some_and(|line| !on_old_side(comments, path, line)),
+        line_at_head: line_confirmed && at.is_some_and(|line| !on_old_side(comments, path, line)),
     }
 }
 
@@ -581,8 +580,8 @@ mod tests {
             "verdict": { "recommendation": "changes_required", "decided_by": null },
             "review_record": {
                 "findings": [
-                    {"id": "1", "severity": "low", "summary": "Elsewhere", "location": "other.rs:3", "resolution": "open"},
-                    {"id": "2", "severity": "high", "summary": "Bad\u{202e} call", "note": "why", "quote": "x()", "location": "src.rs:1", "persona": "security", "resolution": "open"}
+                    {"id": "f-1", "severity": "low", "summary": "Elsewhere", "location": "other.rs:3", "resolution": "open"},
+                    {"id": "f-2", "severity": "high", "summary": "Bad\u{202e} call", "note": "why", "quote": "x()", "location": "src.rs:1", "persona": "security", "resolution": "open"}
                 ],
                 "reviewers": [{"id": "a", "model": "m", "persona": "p", "status": "failed", "error": "timed out"}]
             },
@@ -671,7 +670,7 @@ mod tests {
                 ],
                 "findings_over_cap": 3,
                 "reviewers_at_cap": 1,
-                "unanchored_findings": ["security: Bad call", "A race in the cache", " "],
+                "unanchored_findings": ["f-2", "f-9", " "],
             })),
             [
                 "Manvi dropped the answer format it asks its model for, so findings may be missing or incomplete.",
@@ -686,25 +685,17 @@ mod tests {
         for nothing in [
             json!({}),
             json!({"degraded": null, "findings_over_cap": 0, "reviewers_at_cap": -1, "unanchored_findings": null}),
-            json!({"unanchored_findings": ["Bad call", "Elsewhere"]}),
+            json!({"unanchored_findings": ["f-1", "f-2"]}),
+            json!({"unanchored_findings": "f-9"}),
+            json!({"unanchored_findings": [7, null, {"id": "f-9"}]}),
         ] {
             assert_eq!(warnings(nothing), Vec::<String>::new());
         }
-        // One shown finding accounts for one text only.
+        // An ID given twice is one finding.
         assert_eq!(
-            warnings(json!({"unanchored_findings": ["Bad call here", "Bad call there"]})).len(),
-            1
+            warnings(json!({"unanchored_findings": ["f-9", "f-9"]})),
+            ["1 finding that Manvi couldn't place on a line is not shown."]
         );
-        // A summary inside a longer one does not take the longer one's text.
-        let mut record = answer(&pull, "anthropic_api")["review_record"].take();
-        record["reviewers"] = json!(null);
-        record["findings"][1]["summary"] = json!("Race");
-        record["findings"][0]["summary"] = json!("Race in the cache");
-        let nested = json!({
-            "review_record": record,
-            "unanchored_findings": ["Race in the cache", "Race"],
-        });
-        assert_eq!(warnings(nested), Vec::<String>::new());
 
         let many: Vec<Value> = (0..50)
             .map(|n| json!({"code": format!("{n}{}", "x".repeat(5_000)), "detail": "y".repeat(5_000)}))
@@ -716,6 +707,55 @@ mod tests {
             "Manvi gave 40 more warnings like these."
         );
         assert!(bounded.iter().all(|text| text.chars().count() < 400));
+    }
+
+    /// Manvi keeps a finding it couldn't place in the record, with the line the
+    /// reviewer gave, and lists its ID in `unanchored_findings`.
+    #[test]
+    fn an_unplaced_finding_is_shown_without_a_line_to_follow() {
+        let pull = pull("last", "changed");
+        let mut reply = answer(&pull, "anthropic_api");
+        reply["review_record"] = json!({"findings": [
+            {"id": "f-1", "severity": "high", "summary": "Guessed", "location": "src.rs:1"},
+            {"id": "f-2", "severity": "low", "summary": "Placed", "location": "src.rs:1"},
+        ]});
+        reply["unanchored_findings"] = json!(["f-1"]);
+        let review = run(&pull, &claude(), reply).0.expect("review");
+        assert_eq!(review.warnings, Vec::<String>::new());
+        let shown: Vec<_> = review
+            .findings
+            .iter()
+            .map(|finding| (finding.summary.as_str(), finding.line, finding.line_at_head))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Guessed", Some(1), false), ("Placed", Some(1), true)]
+        );
+    }
+
+    #[test]
+    fn an_unplaced_finding_that_was_unreadable_or_cut_is_counted_once() {
+        let pull = pull("last", "changed");
+        let warnings = |findings: Vec<Value>| {
+            let mut reply = answer(&pull, "anthropic_api");
+            reply["unanchored_findings"] = findings.iter().map(|f| f["id"].clone()).collect();
+            reply["review_record"] = json!({ "findings": findings });
+            run(&pull, &claude(), reply).0.expect("review").warnings
+        };
+        assert_eq!(
+            warnings(vec![
+                json!({"id": "f-1", "severity": "low", "summary": "Fine"}),
+                json!({"id": "f-2", "severity": "low", "summary": " "}),
+            ]),
+            ["1 findings couldn't be read and are not shown."]
+        );
+        let many = (1..=MAX_FINDINGS + 1)
+            .map(|n| json!({"id": format!("f-{n}"), "severity": "low", "summary": "Same"}))
+            .collect();
+        assert_eq!(
+            warnings(many),
+            ["Manvi reported 101 findings; the 100 most severe are shown."]
+        );
     }
 
     #[test]

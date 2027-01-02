@@ -3,6 +3,7 @@
 
 //! `waylode pr <sync|list|cluster|plan|execute>` headless CLI subcommands.
 
+use crate::engine::conflict_service::AutoResolvedFile;
 use crate::github::orchestrate::{
     cluster_prs, execute_plan, list_prs, plan_dry_run, sync_pr_refs, PrClusterMatchKind,
     PrClusterRequest, PrExecuteRequest, PrListRequest, PrMergeMethod, PrPlanActionKind,
@@ -20,7 +21,7 @@ USAGE:
     wl pr sync    [--repo <path>] [--remote <name>] [--pr <n>...] [--offline] [--json]
     wl pr list    [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
     wl pr cluster [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
-    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--json]
+    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--auto-resolve] [--json]
     wl pr execute [--repo <path>] --plan-hash <sha256> --approval-receipt <id> [--approved-by <name>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--expect-head <n=sha>...] [--rate-limit-ms <ms>] [--admin] [--json]
 
 SUBCOMMANDS:
@@ -44,6 +45,7 @@ OPTIONS:
     --method <strategy>        Merge method: squash (default), merge, or rebase
     --delete-branch            Delete non-locked head branches after merge
     --lock <branch>            Extra branch name to treat as locked-in (repeatable)
+    --auto-resolve             Also say in `plan` which conflicts the conflict rules would settle; changes no action
     --plan-hash <sha256>       Expected SHA-256 plan_hash from `wl pr plan`
     --approval-receipt <id>    Human approval receipt for `execute`; must contain the whole plan_hash `wl pr plan` printed
     --approved-by <name>       Optional approver identity recorded with the receipt
@@ -81,6 +83,7 @@ pub enum PrCommand {
         merge_method: PrMergeMethod,
         delete_branch: bool,
         locked_branches: Vec<String>,
+        auto_resolve: bool,
         json: bool,
     },
     Execute {
@@ -284,6 +287,7 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
     let mut merge_method = PrMergeMethod::default();
     let mut delete_branch = false;
     let mut locked_branches = Vec::new();
+    let mut auto_resolve = false;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -296,6 +300,8 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
             json = true;
         } else if arg == "--delete-branch" {
             delete_branch = true;
+        } else if arg == "--auto-resolve" {
+            auto_resolve = true;
         } else if arg == "--repo" {
             repo = Some(take_value(args, &mut i, "--repo")?);
         } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
@@ -326,6 +332,7 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
         merge_method,
         delete_branch,
         locked_branches,
+        auto_resolve,
         json,
     })
 }
@@ -623,6 +630,7 @@ pub fn run(cmd: PrCommand) -> i32 {
             merge_method,
             delete_branch,
             locked_branches,
+            auto_resolve,
             json,
         } => {
             let repo_path = match resolve_repo_path(repo.as_deref()) {
@@ -636,6 +644,7 @@ pub fn run(cmd: PrCommand) -> i32 {
                 delete_branch,
                 locked_branches,
                 dependency_policy: RequestedDependencyPolicy::default(),
+                auto_resolve,
             };
             match plan_dry_run(&req) {
                 Ok(plan) => {
@@ -721,6 +730,9 @@ pub fn run(cmd: PrCommand) -> i32 {
                                 "  {}. #{} [{}] {}{}",
                                 step.order, step.pr_number, label, step.reason, suffix
                             );
+                            for line in settled_lines(&step.auto_resolvable) {
+                                let _ = writeln!(out, "     {line}");
+                            }
                         }
                         0
                     }
@@ -761,6 +773,7 @@ pub fn run(cmd: PrCommand) -> i32 {
                 expected_head_shas,
                 rate_limit_delay_ms,
                 admin,
+                approval_ticket: None,
             };
             match execute_plan(&req) {
                 Ok(res) => {
@@ -793,6 +806,13 @@ pub fn run(cmd: PrCommand) -> i32 {
             }
         }
     }
+}
+
+/// One line for each file the rules would settle.
+fn settled_lines(files: &[AutoResolvedFile]) -> impl Iterator<Item = String> + '_ {
+    files
+        .iter()
+        .map(|file| format!("{} ({})", file.path.escape_debug(), file.tier.label()))
 }
 
 #[cfg(test)]
@@ -859,6 +879,7 @@ mod tests {
                 "--method",
                 "rebase",
                 "--delete-branch",
+                "--auto-resolve",
                 "--json"
             ])),
             Ok(PrCommand::Plan {
@@ -867,6 +888,7 @@ mod tests {
                 merge_method: PrMergeMethod::Rebase,
                 delete_branch: true,
                 locked_branches: Vec::new(),
+                auto_resolve: true,
                 json: true,
             })
         );
@@ -958,5 +980,15 @@ mod tests {
         for offered in ["dependency-policy", "stacked_only"] {
             assert!(!PR_USAGE.contains(offered), "{offered} is offered");
         }
+    }
+
+    #[test]
+    fn the_plan_names_each_file_the_rules_would_settle() {
+        let files = [AutoResolvedFile {
+            path: "src/a\u{1b}.rs".into(),
+            tier: crate::engine::conflict_resolver::ResolutionTier::Tier1Imports,
+        }];
+        let lines: Vec<String> = settled_lines(&files).collect();
+        assert_eq!(lines, ["src/a\\u{1b}.rs (added imports)"]);
     }
 }

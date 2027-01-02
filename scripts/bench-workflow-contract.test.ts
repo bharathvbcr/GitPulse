@@ -185,7 +185,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     const tier2If = tier2.slice(tier2.indexOf("if: >-"), tier2.indexOf("runs-on:"));
     expect(tier2If).toMatch(/github\.event_name == 'workflow_dispatch' &&\s+inputs\.run_dedicated_macos == true/);
     expect(tier2If).not.toMatch(/schedule/);
-    expect(tier2).toMatch(/github\.repository == 'bharathvbcr\/GitPulse'/);
+    expect(tier2).toMatch(/github\.repository == 'bharathvbcr\/WayLode'/);
     expect(tier2).toMatch(/github\.ref == 'refs\/heads\/main'/);
     expect(tier2).toMatch(/runs-on:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*dedicated-macos-aarch64\]/);
     expect(tier2).toMatch(/GITPULSE_BENCH_RUNNER_CLASS:\s*dedicated-macos-aarch64/);
@@ -223,6 +223,16 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
       Object.values<any>(b.rows).filter((r) => r.time_gated === true),
     );
     expect(timeGatedRows.length).toBeGreaterThan(0);
+  });
+
+  it("does not say in the docs that the hand-started Tier 2 job runs by itself", () => {
+    const text = readFileSync(path.join(REPO_ROOT, "docs", "WHY_WAYLODE.md"), "utf8");
+    const about = text.split("\n").filter((line) => line.includes("bench-idle-soak.mjs"));
+    expect(about.length, "docs/WHY_WAYLODE.md no longer names the Tier 2 harnesses").toBeGreaterThan(0);
+    for (const line of about) {
+      expect(line).not.toMatch(/\b(automatic(ally)?|nightly|scheduled|every night)\b/i);
+      expect(line).toMatch(/\b(by hand|manually started)\b/);
+    }
   });
 
   it("exercises active watchers, host-load sampler ticks, and Keep-Awake polling during pre_hibernation in idle_trim_soak.rs", () => {

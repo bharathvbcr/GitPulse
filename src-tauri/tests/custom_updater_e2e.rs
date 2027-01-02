@@ -205,7 +205,7 @@ fn production_pubkey_and_rustls_client_initialize_cleanly() {
 fn four_channel_entitlement_and_track_aware_downgrade_matrix() {
     common::unmetered_spawns();
     let (signing, key_id, pubkey) = test_minisign_keypair();
-    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let base_url = "https://github.com/bharathvbcr/WayLode";
     let payload = b"verified-appimage-payload";
 
     let entitled = LabsEntitlementState::Entitled {
@@ -395,7 +395,7 @@ fn four_channel_entitlement_and_track_aware_downgrade_matrix() {
 fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     common::unmetered_spawns();
     let (signing, key_id, pubkey) = test_minisign_keypair();
-    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let base_url = "https://github.com/bharathvbcr/WayLode";
     let new_wl = b"#!/bin/sh\necho waylode-0.3.0\n";
     let archive = suite_archive(new_wl);
     let new_bytes = archive.as_slice();
@@ -673,7 +673,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub.clone()))
         .expect("rotated keyring with active + next must construct");
 
-    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let base_url = "https://github.com/bharathvbcr/WayLode";
     let program = b"rotated-key-wl";
     let archive = suite_archive(program);
     let payload = archive.as_slice();
@@ -969,7 +969,7 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
         "linux-x86_64-appimage",
         "Waylode_0.6.0-labs.1_amd64.AppImage",
         labs_payload,
-        "https://github.com/bharathvbcr/GitPulse",
+        "https://github.com/bharathvbcr/WayLode",
     );
     let decision = evaluate_channel_manifest_with_keyring(
         &serde_json::to_string(&manifest).unwrap(),

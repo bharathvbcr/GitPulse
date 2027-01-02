@@ -12,6 +12,9 @@ import { checkoutsPersistingCredentials, unpinnedActions } from "./check-workflo
 
 const tempDirs: string[] = [];
 
+/** Each of these runs up to sixteen git commands in turn; on Windows that alone took six seconds. */
+const GIT_TEST_LIMIT_MS = 30_000;
+
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -69,7 +72,7 @@ describe("check-dco", () => {
     expect(result.exitCode).toBe(0);
     expect(result.checkedCount).toBe(2);
     expect(result.unsigned).toEqual([]);
-  });
+  }, GIT_TEST_LIMIT_MS);
 
   it("ignores merge commits without signoff when non-merge commits are signed", () => {
     const { dir, baseSha } = makeTempRepo();
@@ -90,7 +93,7 @@ describe("check-dco", () => {
     expect(result.ok).toBe(true);
     expect(result.exitCode).toBe(0);
     expect(result.checkedCount).toBe(2);
-  });
+  }, GIT_TEST_LIMIT_MS);
 
   it("fails with remediation commands when an unsigned commit is present", () => {
     const { dir, baseSha } = makeTempRepo();
@@ -112,7 +115,7 @@ describe("check-dco", () => {
     expect(stderrText).toContain("fix: forgot signoff");
     expect(stderrText).toContain("git commit --amend -s --no-edit");
     expect(stderrText).toContain("git rebase --signoff main");
-  });
+  }, GIT_TEST_LIMIT_MS);
 
   it("wires dco-check into GitPulse .github/workflows/ci.yml with pinned actions and persist-credentials: false", () => {
     const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");

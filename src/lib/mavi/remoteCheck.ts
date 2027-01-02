@@ -8,6 +8,15 @@ export interface RemotePlace {
 }
 
 /**
+ * Whether the form offers to save `host` as a runner. Never where that is always
+ * refused: one that is `saved` already, an OS without runners (`supported`), and
+ * `user@host`, since a runner is named by an ssh config alias.
+ */
+export function offersSaveHost(host: string, saved: boolean, supported: boolean): boolean {
+  return host.trim() !== "" && !host.includes("@") && !saved && supported;
+}
+
+/**
  * Checks the place the form shows now. The fields stay editable while the host
  * is asked (up to 20 s), and an answer about another place says nothing about
  * the one shown by then: it is dropped (`null`), so it can neither approve nor

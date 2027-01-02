@@ -280,6 +280,41 @@ pub(crate) enum FtsVouch {
     Unknown,
 }
 
+/// What a stamp does with the generation's `generation_analysis_meta` row.
+///
+/// A stamp also tells readers that no one has touched the store since that
+/// summary was written, so whoever stamps answers for the row as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredSummary {
+    /// The stamping handle wrote it, or knows no one has changed it.
+    Keep,
+    /// The stamping handle only looked at the index: it cannot know.
+    Drop,
+}
+
+/// Where a test can commit from another connection while a stamp is made.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StampStep {
+    /// The index is known to be whole, and nothing has been stamped.
+    Checked,
+    /// The row is committed, and not yet confirmed.
+    RowWritten,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STAMP_INTERLEAVE: std::cell::Cell<Option<fn(StampStep)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn fire_stamp_interleave(step: StampStep) {
+    if let Some(hook) = STAMP_INTERLEAVE.with(std::cell::Cell::get) {
+        hook(step);
+    }
+}
+
 impl Store {
     fn set_fts_vouch(&self, vouch: FtsVouch) {
         *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner()) = vouch;
@@ -289,62 +324,85 @@ impl Store {
         *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn holds_fts_vouch(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
-        let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        Ok(self.fts_vouch()
+    fn holds_fts_vouch(&self, generation: u32, data_version: i64) -> bool {
+        self.fts_vouch()
             == FtsVouch::Whole {
                 generation,
                 data_version,
-            })
+            }
     }
 
-    /// Whether the index a write is about to add to is known to be whole.
+    /// The `PRAGMA data_version` at which the index a write is about to add to
+    /// was known to be whole, or `None` if it is not.
     ///
     /// The handle's own knowledge, else the stamp on disk, else, once per
     /// handle, the deep check itself. After that a commit by another
     /// connection leaves it unknown rather than paying for the check on every
     /// drain of a long-lived writer.
-    pub(super) fn fts_whole_before_write(&self, conn: &rusqlite::Connection) -> Result<bool> {
+    pub(super) fn fts_whole_before_write(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<Option<i64>> {
         if self.db_path.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
+        // Before anything is read, so that a commit from here on counts as later.
+        let stamp = Self::connection_stamp(conn)?;
+        let whole = Some(stamp.data_version);
         let Some(generation) = Self::latest_generation_id_locked(conn)? else {
             let empty: bool = conn.query_row(
                 "SELECT NOT EXISTS (SELECT 1 FROM file_payloads)",
                 [],
                 |row| row.get(0),
             )?;
-            return Ok(empty);
+            return Ok(whole.filter(|_| empty));
         };
-        if self.holds_fts_vouch(conn, generation)?
+        if self.holds_fts_vouch(generation, stamp.data_version)
             || Self::fts_watermark_matches(conn, self.db_path.as_deref(), generation, true)?
         {
-            return Ok(true);
+            return Ok(whole);
         }
         if self.fts_vouch() != FtsVouch::Unasked {
-            return Ok(false);
+            return Ok(None);
         }
         let snapshot = conn.unchecked_transaction()?;
         let symbols = self.generation_counts_locked(&snapshot, generation)?.0;
-        let (damage, whole) = self.fts_health_locked(
+        let (damage, verified) = self.fts_health_locked(
             &snapshot,
             generation,
+            stamp,
             symbols,
             FtsProbeTier::Deep {
                 whole: true,
                 bypass_watermark: false,
             },
         )?;
-        Ok(damage.is_none() && whole)
+        Ok(whole.filter(|_| damage.is_none() && verified))
     }
 
     /// Stamp the index verified at `generation`, and remember that it is.
-    pub(super) fn vouch_for_fts(&self, conn: &rusqlite::Connection, generation: u32) -> Result<()> {
-        Self::record_fts_watermark(conn, self.db_path.as_deref(), generation, true)?;
-        let data_version = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    ///
+    /// `seen` is the `PRAGMA data_version` it was known to be whole at. If
+    /// another connection has committed since, nothing is stamped, and what is
+    /// remembered no longer holds.
+    pub(super) fn vouch_for_fts(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+        seen: i64,
+        summary: StoredSummary,
+    ) -> Result<()> {
+        Self::record_fts_watermark(
+            conn,
+            self.db_path.as_deref(),
+            generation,
+            true,
+            seen,
+            summary,
+        )?;
         self.set_fts_vouch(FtsVouch::Whole {
             generation,
-            data_version,
+            data_version: seen,
         });
         Ok(())
     }
@@ -360,17 +418,13 @@ impl Store {
         let Some(generation) = Self::latest_generation_id_locked(&conn)? else {
             return Ok(());
         };
-        if !self.fts_whole_before_write(&conn)? {
+        let Some(seen) = self.fts_whole_before_write(&conn)? else {
             self.withhold_fts_vouch();
             return Ok(());
-        }
-        // A stamp also tells readers that no one has touched the store since
-        // its analysis summary was written. This one cannot know that.
-        conn.execute(
-            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
-            [generation],
-        )?;
-        self.vouch_for_fts(&conn, generation)
+        };
+        #[cfg(test)]
+        fire_stamp_interleave(StampStep::Checked);
+        self.vouch_for_fts(&conn, generation, seen, StoredSummary::Drop)
     }
 
     /// Record that a write went into an index nothing vouches for.
@@ -389,8 +443,9 @@ impl Store {
     pub fn renew_fts_watermark(&self) -> Result<()> {
         let conn = super::lock_conn(&self.conn)?;
         if let Some(latest) = Self::latest_generation_id_locked(&conn)? {
-            if self.holds_fts_vouch(&conn, latest)? {
-                self.vouch_for_fts(&conn, latest)?;
+            let seen = Self::connection_stamp(&conn)?.data_version;
+            if self.holds_fts_vouch(latest, seen) {
+                self.vouch_for_fts(&conn, latest, seen, StoredSummary::Keep)?;
             }
         }
         Ok(())
@@ -518,11 +573,19 @@ impl Store {
     /// Persist a verified FTS5 integrity watermark for `generation_id` on
     /// writable connections. Strictly a no-op for in-memory, read-only, or
     /// immutable connections.
+    ///
+    /// The stamp names the file as it is now, and `seen` is the `PRAGMA
+    /// data_version` the index was read at. If another connection has committed
+    /// in between, what it did was not looked at, and this handle stamps nothing.
+    /// It writes nothing either: that commit may have been another handle's stamp
+    /// of the same index, and a write here would end it.
     pub(super) fn record_fts_watermark(
         conn: &rusqlite::Connection,
         db_path: Option<&Path>,
         generation_id: u32,
         whole_verified: bool,
+        seen: i64,
+        summary: StoredSummary,
     ) -> rusqlite::Result<()> {
         let Some(db_path) = db_path else {
             return Ok(());
@@ -530,15 +593,28 @@ impl Store {
         if conn.is_readonly(rusqlite::MAIN_DB)? {
             return Ok(());
         }
-        let confirmed = Self::write_fts_watermark(conn, db_path, generation_id, whole_verified);
+        let token = next_watermark_token();
+        let confirmed = Self::write_fts_watermark(
+            conn,
+            db_path,
+            (generation_id, whole_verified, token),
+            seen,
+            summary,
+        );
         if !matches!(confirmed, Ok(true)) {
-            // The row holds a prediction that did not come true, and a later
-            // write could reach it. If this fails too, or the process dies
-            // first, a WAL store's row stays but is refused: nothing wrote its
-            // token to the sidecar. A rollback-journal store may lack the
-            // sidecar, but there the prediction is only ever too low, and the
-            // counter it names only rises.
-            let _ = conn.execute("DELETE FROM fts_integrity_watermark", []);
+            // A row of this call's holds a prediction that did not come true, and
+            // a later write could reach it, or it covers a commit nobody read. If
+            // this fails too, or the process dies first, a WAL store's row stays
+            // but is refused: nothing wrote its token to the sidecar. A
+            // rollback-journal store may lack the sidecar, but there the row is
+            // written only for a store nobody else had changed, the prediction
+            // is only ever too low, and the counter it names only rises.
+            //
+            // Any other row is another handle's, and not this one's to judge.
+            let _ = conn.execute(
+                "DELETE FROM fts_integrity_watermark WHERE watermark_token = ?1",
+                [token],
+            );
         }
         confirmed.map(|_| ())
     }
@@ -552,16 +628,29 @@ impl Store {
     fn write_fts_watermark(
         conn: &rusqlite::Connection,
         db_path: &Path,
-        generation_id: u32,
-        whole_verified: bool,
+        (generation_id, whole_verified, token): (u32, bool, i64),
+        seen: i64,
+        summary: StoredSummary,
     ) -> rusqlite::Result<bool> {
         if !Self::relation_is_table(conn, "fts_integrity_watermark")? {
             conn.execute_batch(crate::schema::FTS_INTEGRITY_WATERMARK_TABLE)?;
         }
         let whole_int = i64::from(whole_verified);
-        let token = next_watermark_token();
         let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let unmoved =
+            || -> rusqlite::Result<bool> { Ok(Self::connection_stamp(conn)?.data_version == seen) };
+        // Asked after `after` was read: a foreign commit before that read has
+        // moved `data_version`, and one after it leaves the file unlike `after`.
+        let confirm = |after: &StoreFileWalSnapshot| -> rusqlite::Result<bool> {
+            if !unmoved()? {
+                return Ok(false);
+            }
+            write_watermark_sidecar(db_path, token, after);
+            Ok(true)
+        };
 
+        // One transaction, so that no other connection commits between the question
+        // and the row. `false`, with nothing written, if one already had.
         let upsert = |cc: u32,
                       pages: u32,
                       ckpt_seq: u32,
@@ -569,8 +658,23 @@ impl Store {
                       salt2: u32,
                       mx_frame: u32,
                       wal_len: u64|
-         -> rusqlite::Result<()> {
-            conn.execute(
+         -> rusqlite::Result<bool> {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if !unmoved()? {
+                return Ok(false);
+            }
+            if summary == StoredSummary::Drop
+                && Self::relation_is_table(&tx, "generation_analysis_meta")?
+            {
+                tx.execute(
+                    "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                    [generation_id],
+                )?;
+            }
+            tx.execute(
                 "INSERT INTO fts_integrity_watermark
                     (singleton, generation_id, file_change_counter, db_page_count,
                      wal_checkpoint_seq, wal_salt1, wal_salt2, wal_mx_frame,
@@ -600,7 +704,10 @@ impl Store {
                     token,
                 ],
             )?;
-            Ok(())
+            tx.commit()?;
+            #[cfg(test)]
+            fire_stamp_interleave(StampStep::RowWritten);
+            Ok(true)
         };
 
         if journal_mode.eq_ignore_ascii_case("wal") {
@@ -609,7 +716,7 @@ impl Store {
                 let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                     return Ok(false);
                 };
-                upsert(
+                if !upsert(
                     before.file_change_counter,
                     before.db_page_count,
                     0,
@@ -617,7 +724,9 @@ impl Store {
                     0,
                     0,
                     0,
-                )?;
+                )? {
+                    return Ok(false);
+                }
                 // No wait: a reader holds the WAL for as long as it reads, and
                 // that case is handled below.
                 let (busy, _, _) = Self::truncate_wal(conn, std::time::Duration::ZERO)?;
@@ -632,8 +741,7 @@ impl Store {
                     && after.file_change_counter == before.file_change_counter
                     && after.db_page_count == before.db_page_count
                 {
-                    write_watermark_sidecar(db_path, token, &after);
-                    return Ok(true);
+                    return confirm(&after);
                 }
             }
             if checkpoint_busy {
@@ -666,7 +774,7 @@ impl Store {
                     let pred_len = before
                         .wal_len
                         .max(32 + u64::from(pred_mx) * (24 + page_size));
-                    upsert(
+                    if !upsert(
                         before.file_change_counter,
                         before.db_page_count,
                         before.wal_checkpoint_seq,
@@ -674,7 +782,9 @@ impl Store {
                         before.wal_salt2,
                         pred_mx,
                         pred_len,
-                    )?;
+                    )? {
+                        return Ok(false);
+                    }
                     let Some(after) = StoreFileWalSnapshot::read(conn, db_path, Some(pred_mx))
                     else {
                         break;
@@ -687,8 +797,7 @@ impl Store {
                         && after.wal_mx_frame == pred_mx
                         && after.wal_len == pred_len
                     {
-                        write_watermark_sidecar(db_path, token, &after);
-                        return Ok(true);
+                        return confirm(&after);
                     }
                 }
             }
@@ -700,14 +809,17 @@ impl Store {
             let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                 return Ok(false);
             };
+            // The row can pass here without a sidecar. A commit that follows it
+            // takes the counter past the prediction.
             let pred_cc = before.file_change_counter.wrapping_add(1);
-            upsert(pred_cc, before.db_page_count, 0, 0, 0, 0, 0)?;
+            if !upsert(pred_cc, before.db_page_count, 0, 0, 0, 0, 0)? {
+                return Ok(false);
+            }
             let Some(after) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                 return Ok(false);
             };
             if after.file_change_counter == pred_cc && after.db_page_count == before.db_page_count {
-                write_watermark_sidecar(db_path, token, &after);
-                return Ok(true);
+                return confirm(&after);
             }
         }
         Ok(false)

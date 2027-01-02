@@ -104,9 +104,14 @@ describe("describePrAction", () => {
     const published = describePrAction(
       { kind: "create", title: "Add search", body: "", base: "main", draft: false },
       "acme/gitpulse",
-      { headBranch: "feat/search", publish: async () => true },
+      {
+        headBranch: "feat/search",
+        publish: { to: { remote: "company", url: "git@github.com:acme/app.git" }, push: async () => true },
+      },
     );
-    expect(published.message).toContain("feat/search does not track an existing remote branch, so Waylode pushes it first.");
+    expect(published.message).toContain(
+      "feat/search does not track an existing remote branch, so Waylode first pushes it to company (git@github.com:acme/app.git).",
+    );
     expect(published.message).not.toContain("does not push");
     expect(published.confirmLabel).toBe("Push and Open Pull Request");
     const explicitHead = describePrAction(
@@ -139,10 +144,13 @@ describe("describePrAction", () => {
         draft: false,
       },
       "acme/gitpulse",
-      { headBranch: "feat/pr-composer", publish: async () => true },
+      {
+        headBranch: "feat/pr-composer",
+        publish: { to: { remote: "fork", url: "https://github.com/me/app.git" }, push: async () => true },
+      },
     );
     expect(confirmation.message).toContain("Open a pull request from feat/pr-composer into main?");
-    expect(confirmation.message).toContain("so Waylode pushes it first.");
+    expect(confirmation.message).toContain("so Waylode first pushes it to fork (https://github.com/me/app.git).");
     // The push goes where the branch is configured to, which need not be origin.
     expect(confirmation.message).not.toContain("origin");
     expect(confirmation.message).toContain("Reviewers: alice");

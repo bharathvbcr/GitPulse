@@ -64,7 +64,7 @@ The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/
 
 | Platform | Status |
 | --- | --- |
-| macOS | Developed and tested here. Signed and notarized from beta.2 |
+| macOS | Developed and tested here. Signed and notarized from beta.2, which needs a Mac with Apple silicon |
 | Windows | From beta.2. Built and tested in CI, with one scripted run on Windows 11 x64. Not code-signed |
 | Linux | From beta.2. Built and tested in CI, never tested by hand |
 
@@ -115,7 +115,7 @@ teams and device sync, is in development.
 
 ## Contribute
 
-You need Bun 1.4.2, Node.js 22.12 or newer (22.x), Rust 1.100+, Go 1.27.4 and your platform's native build tools.
+You need Bun 1.4.2, Node.js 22.12 or newer (22.x), Rust 1.100+, Go 1.27 (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`) and your platform's native build tools.
 
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { ResolutionTier } from "../diff/conflictSession";
 import type { LowDisk } from "../stores/hostLoadStore";
 
 export interface BranchInfo {
@@ -320,6 +321,14 @@ export interface MergeTeardownResult {
   checkout_note?: string | null;
   /** Set when the secret scan did not read everything the merge added. */
   scan_note?: string;
+  /** Every conflicted file settled by rule; `checkout_note` names the first ones. */
+  auto_resolved?: AutoResolvedFile[];
+}
+
+/** `engine::conflict_service::AutoResolvedFile`. */
+export interface AutoResolvedFile {
+  path: string;
+  tier: ResolutionTier;
 }
 
 /**

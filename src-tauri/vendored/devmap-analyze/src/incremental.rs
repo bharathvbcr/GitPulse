@@ -2623,6 +2623,75 @@ mod tests {
         }
     }
 
+    /// The names an edit leaves unbound are the same, so no verdict moves. How
+    /// many calls may reach `gone`, and which is the first, does, and the row
+    /// that says so belongs to a file no edge joins to the edited one.
+    #[test]
+    fn an_edit_moves_the_sites_a_dead_row_of_another_file_counts() {
+        use devmap_resolve::model::{UnresolvedClass, UnresolvedKind};
+        let files = vec![
+            extract_file(
+                "web/app.ts",
+                "export function ahead(thing) {\n  return thing;\n}\nexport function run(thing) {\n  thing.gone();\n}\n",
+            ),
+            extract_file(
+                "web/lib.ts",
+                "export const kept = 1;\n\nfunction gone() {\n  return kept;\n}\n",
+            ),
+        ];
+        let ledger = |callers: &[&str]| {
+            let mut rows = resolve(&files);
+            rows.unresolved = callers
+                .iter()
+                .map(|caller| UnresolvedReference {
+                    source_file: "web/app.ts".to_string(),
+                    source_symbol: format!("web/app.ts::{caller}"),
+                    callee_name: "gone".to_string(),
+                    kind: UnresolvedKind::Call,
+                    resolution: std::sync::Arc::new(Resolution::Unresolved {
+                        reason: "test fixture".to_string(),
+                    }),
+                    class: UnresolvedClass::Unresolved,
+                    receiver: None,
+                    site: None,
+                })
+                .collect();
+            rows
+        };
+        let (one, two, earlier) = (
+            ledger(&["run"]),
+            ledger(&["run", "run"]),
+            ledger(&["ahead"]),
+        );
+        for (name, before, after) in [
+            ("a second call", &one, &two),
+            ("one call fewer", &two, &one),
+            ("another first caller", &one, &earlier),
+        ] {
+            let analyze = |rows: &ResolutionResult| {
+                crate::analyze_with_packages(&files, rows, DiscoveryCoverage::none(), None)
+            };
+            let (prev, full) = (analyze(before), analyze(after));
+            let dead =
+                |summary: &AnalysisSummary| serde_json::to_string(&summary.dead_symbols).unwrap();
+            assert_ne!(dead(&prev), dead(&full), "{name}: the fixture must move it");
+            let outcome = analyze_incremental(IncrementalAnalysisInput {
+                prev_extractions: &files,
+                prev_resolution: before,
+                prev_analysis: &prev,
+                new_extractions: &files,
+                new_resolution: after,
+                discovery: DiscoveryCoverage::none(),
+                packages: None,
+                affected_files: &BTreeSet::from(["web/app.ts".to_string()]),
+                deleted_files: &BTreeSet::new(),
+                full: false,
+                manifest_changed: false,
+            });
+            assert_eq!(dead(&outcome.summary), dead(&full), "{name}");
+        }
+    }
+
     #[test]
     fn incremental_analysis_falls_back_on_full_and_manifest_change() {
         let e1 = vec![extract_file("src/a.py", "def f():\n    return 1\n")];

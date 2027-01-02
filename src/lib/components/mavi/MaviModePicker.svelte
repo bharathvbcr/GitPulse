@@ -20,7 +20,8 @@
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import ShieldQuestion from "@lucide/svelte/icons/shield-question";
   import Sparkles from "@lucide/svelte/icons/sparkles";
-  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModeHint, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import type { MaviBackend } from "../../mavi/types";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -43,6 +44,7 @@
     place = "below",
     requireBypassAck = false,
     remote: onHost = false,
+    backend = "claude",
     limitNote,
     testId,
     onSelect,
@@ -54,6 +56,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** The thread's agent: over ssh, Codex keeps the modes in its own way. */
+    backend?: MaviBackend | "agy";
     /** Offers those same modes for another reason, which this says. */
     limitNote?: string;
     testId?: string;
@@ -180,7 +184,7 @@
     disabled={disabled || isBusy}
     aria-expanded={open}
     aria-haspopup="dialog"
-    title={modeInfo.hint}
+    title={maviModeHint(modeInfo, backend, onHost)}
     data-testid={testId}
     onclick={toggle}
   >
@@ -271,7 +275,7 @@
               />
               <span class="min-w-0 flex-1 flex flex-col gap-0.5">
                 <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">{m.label}</span>
-                <span class="text-micro text-textMuted leading-snug">{m.hint}</span>
+                <span class="text-micro text-textMuted leading-snug">{maviModeHint(m, backend, onHost)}</span>
               </span>
               {#if modeInfo.id === m.id}
                 <Check size={12} class="mt-0.5 text-accent shrink-0" aria-hidden="true" />

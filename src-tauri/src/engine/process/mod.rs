@@ -148,8 +148,8 @@ pub(crate) use runner::{
     capture_project_step, classify_tool_probe, is_run_timeout, is_timed_out, last_process_failure,
     note_process_failure, process_failures, run_bounded, run_bounded_capped,
     run_captured_cancellable, run_captured_with_project, run_observed, spawn_streaming,
-    text_from_bytes, time_exec_probe, BoundedRun, ExecProbeRun, ExitFacts, KeepDeadlinePrefix,
-    OutputStream, ProcessObserver, RunError, StreamingChild, ToolProbe,
+    text_from_bytes, time_exec_probe, within_deadline, BoundedRun, ExecProbeRun, ExitFacts,
+    KeepDeadlinePrefix, OutputStream, ProcessObserver, RunError, StreamingChild, ToolProbe,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]
