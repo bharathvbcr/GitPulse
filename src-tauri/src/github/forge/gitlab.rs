@@ -653,6 +653,36 @@ fn map_gitlab_mr_summary(mr: GitLabMrRaw) -> ForgePullRequest {
     }
 }
 
+/// What GitLab says about merging, in the words the merge gate and the app read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GitLabMergeFacts {
+    pub mergeable: &'static str,
+    pub merge_state: &'static str,
+    pub review_decision: &'static str,
+}
+
+/// Translates `detailed_merge_status` into GitHub's terms, the only ones the
+/// gates know. Just `mergeable` may merge: every other status is a reason
+/// GitLab gives against it, or says that it has not looked yet, and one this
+/// build does not know, or none at all, has to block as well.
+pub(crate) fn gitlab_merge_facts(has_conflicts: bool, status: &str) -> GitLabMergeFacts {
+    let status = status.trim().to_ascii_lowercase();
+    let (mergeable, merge_state, review_decision) = match status.as_str() {
+        _ if has_conflicts => ("CONFLICTING", "DIRTY", ""),
+        "conflict" => ("CONFLICTING", "DIRTY", ""),
+        "mergeable" => ("MERGEABLE", "CLEAN", ""),
+        "need_rebase" => ("UNKNOWN", "BEHIND", ""),
+        "not_approved" => ("UNKNOWN", "BLOCKED", "REVIEW_REQUIRED"),
+        "requested_changes" => ("UNKNOWN", "BLOCKED", "CHANGES_REQUESTED"),
+        _ => ("UNKNOWN", "BLOCKED", ""),
+    };
+    GitLabMergeFacts {
+        mergeable,
+        merge_state,
+        review_decision,
+    }
+}
+
 fn map_gitlab_mr_detail(repo: &ForgeRepoRef, mr: GitLabMrRaw) -> PullRequestDetail {
     let head_oid = mr.resolved_head_sha();
     let raw_body = mr.description.unwrap_or_default();
@@ -662,24 +692,7 @@ fn map_gitlab_mr_detail(repo: &ForgeRepoRef, mr: GitLabMrRaw) -> PullRequestDeta
         .as_deref()
         .and_then(|s| s.trim().trim_end_matches('+').parse::<u64>().ok())
         .unwrap_or(0);
-    let mergeable = if mr.has_conflicts {
-        "CONFLICTING".to_string()
-    } else if mr.detailed_merge_status.eq_ignore_ascii_case("mergeable")
-        || mr.state.eq_ignore_ascii_case("opened")
-    {
-        "MERGEABLE".to_string()
-    } else {
-        "UNKNOWN".to_string()
-    };
-    let merge_state = if mr.has_conflicts {
-        "DIRTY".to_string()
-    } else if mr.detailed_merge_status.eq_ignore_ascii_case("mergeable") {
-        "CLEAN".to_string()
-    } else if mr.detailed_merge_status.is_empty() {
-        String::new()
-    } else {
-        mr.detailed_merge_status.to_ascii_uppercase()
-    };
+    let facts = gitlab_merge_facts(mr.has_conflicts, &mr.detailed_merge_status);
     let is_cross_repository = matches!(
         (mr.source_project_id, mr.target_project_id),
         (Some(src), Some(dst)) if src != dst
@@ -725,9 +738,9 @@ fn map_gitlab_mr_detail(repo: &ForgeRepoRef, mr: GitLabMrRaw) -> PullRequestDeta
         additions: 0,
         deletions: 0,
         changed_files,
-        mergeable,
-        merge_state,
-        review_decision: String::new(),
+        mergeable: facts.mergeable.to_string(),
+        merge_state: facts.merge_state.to_string(),
+        review_decision: facts.review_decision.to_string(),
         ci_status,
         is_cross_repository,
         head_owner: String::new(),
@@ -1212,6 +1225,52 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].method, Method::GET);
         assert_eq!(reqs[0].suffix, "merge_requests/42");
+    }
+
+    /// The gate knows GitHub's states only; a raw GitLab status would pass it.
+    #[test]
+    fn gitlab_view_pull_request_gives_the_merge_state_in_the_terms_of_the_gate() {
+        let head_sha = "abcdef1234567890abcdef1234567890abcdef12";
+        for (status, has_conflicts, mergeable, merge_state, review_decision) in [
+            ("mergeable", false, "MERGEABLE", "CLEAN", ""),
+            ("mergeable", true, "CONFLICTING", "DIRTY", ""),
+            ("conflict", false, "CONFLICTING", "DIRTY", ""),
+            ("need_rebase", false, "UNKNOWN", "BEHIND", ""),
+            (
+                "not_approved",
+                false,
+                "UNKNOWN",
+                "BLOCKED",
+                "REVIEW_REQUIRED",
+            ),
+            (
+                "requested_changes",
+                false,
+                "UNKNOWN",
+                "BLOCKED",
+                "CHANGES_REQUESTED",
+            ),
+            ("checking", false, "UNKNOWN", "BLOCKED", ""),
+            ("", false, "UNKNOWN", "BLOCKED", ""),
+        ] {
+            let mut mr: serde_json::Value =
+                serde_json::from_slice(&recorded_mr_json(head_sha)).unwrap();
+            mr["detailed_merge_status"] = status.into();
+            mr["has_conflicts"] = has_conflicts.into();
+            let mock = MockGitLabTransport::new(vec![ok_response(mr.to_string().into_bytes())]);
+            let detail = GitLabProvider::with_transport(mock)
+                .view_pull_request(&sample_gitlab_repo(), 42)
+                .unwrap();
+            assert_eq!(
+                (
+                    detail.mergeable.as_str(),
+                    detail.merge_state.as_str(),
+                    detail.review_decision.as_str()
+                ),
+                (mergeable, merge_state, review_decision),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

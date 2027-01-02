@@ -779,7 +779,7 @@ fn report_checks(
     (failing, pending)
 }
 
-/// Evaluates GitHub branch-protection, merge-state, review-decision, CODEOWNERS,
+/// Evaluates branch-protection, merge-state, review-decision, CODEOWNERS,
 /// required-check, and unresolved-thread requirements into `blockers` and `warnings`.
 pub(crate) fn report_branch_protection(
     merge_state: &str,
@@ -791,7 +791,7 @@ pub(crate) fn report_branch_protection(
 ) {
     match merge_state.trim().to_ascii_uppercase().as_str() {
         "BLOCKED" => {
-            blockers.push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+            blockers.push("Merge requirements are not met (merge state: BLOCKED)".into());
         }
         "BEHIND" => {
             blockers

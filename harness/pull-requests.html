@@ -351,7 +351,7 @@
               // #16's repository makes branch protection advisory, #17's does not.
               ...(args.number === 16 || args.number === 17 ? {
                 verdict: "blocked", merge_state: "BLOCKED", review_decision: "APPROVED",
-                blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+                blockers: ["Merge requirements are not met (merge state: BLOCKED)"],
                 merge_gate_passes: args.number === 16,
               } : {}),
               // #18's makes conflicts advisory, which the page does not follow.

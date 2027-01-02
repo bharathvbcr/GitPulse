@@ -458,8 +458,7 @@ pub fn evaluate_preflight_gate(
         let mut waiting_issues: Vec<String> = Vec::new();
         match report.merge_state.trim().to_ascii_uppercase().as_str() {
             "BLOCKED" => {
-                waiting_issues
-                    .push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+                waiting_issues.push("merge requirements are not met (merge state: BLOCKED)".into());
             }
             "BEHIND" => {
                 waiting_issues.push(
@@ -1927,6 +1926,53 @@ mod tests {
         );
     }
 
+    /// A GitLab merge request passes the merge gate only when GitLab says that it
+    /// can be merged; a status this build does not know blocks too.
+    #[test]
+    fn merge_gate_refuses_every_gitlab_status_but_mergeable() {
+        let judge = |status: &str| {
+            let facts = crate::github::forge::gitlab::gitlab_merge_facts(false, status);
+            let mut report = sample_preflight();
+            report.merge_state = facts.merge_state.into();
+            report.review_decision = facts.review_decision.into();
+            crate::github::pr_preflight::report_branch_protection(
+                facts.merge_state,
+                facts.review_decision,
+                &[],
+                None,
+                &mut report.blockers,
+                &mut report.warnings,
+            );
+            if !report.blockers.is_empty() {
+                report.verdict = "blocked".into();
+            }
+            let action = PrGateAction::Merge {
+                number: 42,
+                expected_head_oid: report.head_oid.clone(),
+            };
+            evaluate_preflight_gate(&report, &PrGatePolicy::default(), &action, false, None)
+                .map_err(CommandError::into_message)
+        };
+        assert!(judge("mergeable").expect("mergeable").allowed);
+        for (status, says) in [
+            ("not_approved", "REVIEW_REQUIRED"),
+            ("requested_changes", "CHANGES_REQUESTED"),
+            ("need_rebase", "BEHIND"),
+            ("conflict", "merge conflicts"),
+            ("discussions_not_resolved", "BLOCKED"),
+            ("ci_must_pass", "BLOCKED"),
+            ("ci_still_running", "BLOCKED"),
+            ("checking", "BLOCKED"),
+            ("unchecked", "BLOCKED"),
+            ("preparing", "BLOCKED"),
+            ("a_status_added_later", "BLOCKED"),
+            ("", "BLOCKED"),
+        ] {
+            let refused = judge(status).expect_err(status);
+            assert!(refused.contains(says), "{status:?}: {refused}");
+        }
+    }
+
     #[test]
     fn auto_merge_gate_downgrades_waiting_states_and_keeps_hard_blockers() {
         let policy = PrGatePolicy::default();
@@ -1947,7 +1993,7 @@ mod tests {
             fallback_notice: None,
         });
         waiting.blockers = vec![
-            "GitHub branch protection blocks merge (merge state: BLOCKED)".into(),
+            "Merge requirements are not met (merge state: BLOCKED)".into(),
             "Required approving review is missing (review decision: REVIEW_REQUIRED)".into(),
             "Branch protection requires 2 approving review(s) (1 approved)".into(),
             "CODEOWNERS review approval is required before merging".into(),
