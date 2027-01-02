@@ -275,6 +275,7 @@ waits for you.
 | Escape in Find | Close Find and focus the terminal |
 | Command+C / Ctrl+Shift+C (with selection) | Copy normalized terminal selection |
 | Command+Shift+C / Ctrl+Alt+C | Copy last completed OSC 133 command output |
+| Command+Option+V / Ctrl+Alt+V | Keyboard copy mode: hjkl or arrows move, v / V select, y copies, q or Escape leaves |
 | Command + / − / 0 (Ctrl+Shift on Windows/Linux) | Increase / decrease / reset text size |
 | Up / Down on the dock separator | Resize the dock |
 

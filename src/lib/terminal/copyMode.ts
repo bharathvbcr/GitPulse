@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Keyboard copy mode: a cursor and selection moved over the terminal's own buffer.
  *
@@ -65,6 +68,21 @@ function clampPos(pos: CopyModePos, viewport: CopyModeViewport): CopyModePos {
 
 export function enterCopyMode(cursor: CopyModePos, viewport: CopyModeViewport): CopyModeState {
   return { active: true, cursor: clampPos(cursor, viewport), anchor: null, selectionKind: "none" };
+}
+
+/**
+ * The state after a full scrollback dropped its oldest `rows`: every row number
+ * moves up with its text. Inactive when the cursor's or the anchor's row is gone.
+ */
+export function dropCopyModeRows(state: CopyModeState, rows: number): CopyModeState {
+  if (!state.active || rows === 0) return state;
+  const { cursor, anchor } = state;
+  if (rows < 0 || cursor.row < rows || (anchor !== null && anchor.row < rows)) return INACTIVE_COPY_MODE;
+  return {
+    ...state,
+    cursor: { ...cursor, row: cursor.row - rows },
+    anchor: anchor && { ...anchor, row: anchor.row - rows },
+  };
 }
 
 export function computeCopyModeRange(state: CopyModeState, cols: number): CopyModeRange | null {

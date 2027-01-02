@@ -408,6 +408,7 @@
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
   import {
     copyModeMarks,
+    dropCopyModeRows,
     enterCopyMode,
     extractCopyModeText,
     handleCopyModeKey,
@@ -1825,9 +1826,12 @@
       },
     };
     linkProvider = created.registerLinkProvider(links);
+    // Every frame drawn, not only a scroll: a full scrollback moves rows, and a new font size cells, without one.
+    created.onRender(() => {
+      if (copyMode.active && term === created) drawCopyMode();
+    });
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
-      if (copyMode.active) drawCopyMode();
       // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
       // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
       // The Rust engine has no viewport of its own to settle.
@@ -2986,6 +2990,10 @@
   // range of cells, and one drawing serves both engines.
   let copyMode = $state<CopyModeState>(INACTIVE_COPY_MODE);
   let copyModeScreen: "normal" | "alternate" = "normal";
+  // xterm has no count of dropped rows; a marker on a kept row moves by as many.
+  let copyModeMarker: ReturnType<XTerm["registerMarker"]> | undefined;
+  let copyModeMarkerRow = 0;
+  let copyModeDropped = 0;
   let copyModeOverlay = $state<{ left: number; top: number; cellW: number; cellH: number; marks: CopyModeMark[] } | null>(null);
 
   function copyModeViewport(): CopyModeViewport | null {
@@ -2997,7 +3005,28 @@
     };
   }
 
+  /** Rows dropped from a full scrollback so far; null when that can no longer be told. */
+  function copyModeDroppedRows(): number | null {
+    if (term instanceof RustTerminal) return term.evictedRows;
+    if (!copyModeMarker) return 0;
+    return copyModeMarker.isDisposed ? null : copyModeMarkerRow - copyModeMarker.line;
+  }
+
+  /** Keeps the marks on the text they were put on. Ends the mode when that text is gone. */
+  function followCopyModeRows() {
+    const dropped = copyModeDroppedRows();
+    // A program that switched screens put other text under the marks.
+    if (dropped === null || term?.buffer.active.type !== copyModeScreen) {
+      exitCopyMode();
+      return;
+    }
+    copyMode = dropCopyModeRows(copyMode, dropped - copyModeDropped);
+    copyModeDropped = dropped;
+    if (!copyMode.active) exitCopyMode();
+  }
+
   function drawCopyMode() {
+    if (copyMode.active) followCopyModeRows();
     const screen = container?.querySelector(".xterm-screen");
     const cell = term?.dimensions?.css.cell;
     const frame = container?.parentElement;
@@ -3038,6 +3067,9 @@
     if (!term || !viewport) return false;
     const buffer = term.buffer.active;
     copyModeScreen = buffer.type;
+    copyModeMarker = term instanceof RustTerminal ? undefined : term.registerMarker(-buffer.cursorY);
+    copyModeMarkerRow = copyModeMarker?.line ?? 0;
+    copyModeDropped = copyModeDroppedRows() ?? 0;
     copyMode = enterCopyMode({ row: buffer.baseY + buffer.cursorY, col: buffer.cursorX }, viewport);
     showCopyCursor();
     term.focus();
@@ -3047,15 +3079,21 @@
   function exitCopyMode() {
     copyMode = INACTIVE_COPY_MODE;
     copyModeOverlay = null;
+    copyModeMarker?.dispose();
+    copyModeMarker = undefined;
   }
 
   async function yankCopyMode(range: CopyModeRange) {
     const from = term;
     if (!from) return;
+    const evicted = () => (from instanceof RustTerminal ? from.evictedRows : 0);
+    const before = evicted();
     await rowsReady(range.startRow, range.endRow + 1, "active");
     if (disposed || term !== from) return;
+    // Rows that dropped out while these were read.
+    const moved = evicted() - before;
     const rows = linkBuffer(from);
-    const text = extractCopyModeText(range, (row) => rows.row(row + 1));
+    const text = extractCopyModeText(range, (row) => (row < moved ? null : rows.row(row - moved + 1)));
     if (text === null) {
       warning = "Couldn't copy: some of the selected rows are no longer available.";
       return;
@@ -3067,16 +3105,13 @@
   function copyModeKey(event: KeyboardEvent): boolean {
     const viewport = copyModeViewport();
     if (!viewport) return false;
-    // A program that switched screens put other text under the marks.
-    if (term?.buffer.active.type !== copyModeScreen) {
-      exitCopyMode();
-      return true;
-    }
+    followCopyModeRows();
+    if (!copyMode.active) return true;
     const action = handleCopyModeKey(copyMode, event, viewport);
     if (action.type === "noop") return false;
     copyMode = action.state;
     if (action.type === "update") showCopyCursor();
-    else copyModeOverlay = null;
+    else exitCopyMode();
     if (action.type === "yank") void yankCopyMode(action.range);
     return true;
   }

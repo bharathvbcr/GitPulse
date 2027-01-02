@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import {
   computeCopyModeRange,
   copyModeMarks,
+  dropCopyModeRows,
   enterCopyMode,
   extractCopyModeText,
   handleCopyModeKey,
@@ -104,6 +108,17 @@ describe("copy mode", () => {
   it("copies nothing rather than part of a selection when a row cannot be read", () => {
     const range = { startRow: 0, startCol: 0, endRow: 1, endCol: 79, lineWise: true };
     expect(extractCopyModeText(range, (r) => (r === 0 ? row("kept") : null))).toBeNull();
+  });
+
+  it("keeps the selection on its text when old rows drop out, and ends when its own row does", () => {
+    const state = press(enterCopyMode({ row: 9, col: 2 }, viewport), "v", "j");
+    const moved = dropCopyModeRows(state, 4);
+    expect([moved.anchor, moved.cursor]).toEqual([{ row: 5, col: 2 }, { row: 6, col: 2 }]);
+    expect(dropCopyModeRows(state, 9).active).toBe(true);
+    // The anchor's row is gone: part of a selection is not all of it.
+    expect(dropCopyModeRows(state, 10).active).toBe(false);
+    // The buffer was replaced, so no row number means anything.
+    expect(dropCopyModeRows(state, -1).active).toBe(false);
   });
 
   it("marks only the selected cells that are on screen", () => {
