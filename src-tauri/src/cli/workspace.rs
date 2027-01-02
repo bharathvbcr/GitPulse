@@ -20,7 +20,7 @@ USAGE:
     waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
     waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--no-index] [--json]
     waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--no-replace] [--json]
-    waylode workspace rebind --old-root <path> --new-root <path> [--config-dir <dir>] [--json]
+    waylode workspace rebind --old-root <path> --new-root <path> [--old-common-git-dir <path>] [--config-dir <dir>] [--json]
 
 SUBCOMMANDS:
     pack      Pack a portable offline workspace archive keyed by portable repository ID
@@ -45,6 +45,8 @@ OPTIONS:
                          or a store it would write already exists
     --old-root <path>    Previous absolute repository root path for `rebind`
     --new-root <path>    Destination absolute repository root path for `rebind`
+    --old-common-git-dir <path>
+                         Previous absolute common Git directory path for `rebind`
     --config-dir <dir>   Override Waylode profile directory (defaults to host profile dir)
     --json               Emit machine-readable JSON output
     -h, --help           Print this help message
@@ -83,6 +85,7 @@ pub enum WorkspaceCommand {
     Rebind {
         old_root: String,
         new_root: String,
+        old_common_git_dir: Option<String>,
         config_dir: Option<String>,
         json: bool,
     },
@@ -325,6 +328,7 @@ fn parse_import(args: &[OsString]) -> Result<WorkspaceCommand, String> {
 fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     let mut old_root = None;
     let mut new_root = None;
+    let mut old_common_git_dir = None;
     let mut config_dir = None;
     let mut json = false;
     let mut i = 0usize;
@@ -344,6 +348,10 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
             new_root = Some(take_value(args, &mut i, "--new-root")?);
         } else if let Some(val) = strip_eq_value(arg, "--new-root=")? {
             new_root = Some(val);
+        } else if arg == "--old-common-git-dir" {
+            old_common_git_dir = Some(take_value(args, &mut i, "--old-common-git-dir")?);
+        } else if let Some(val) = strip_eq_value(arg, "--old-common-git-dir=")? {
+            old_common_git_dir = Some(val);
         } else if arg == "--config-dir" {
             config_dir = Some(take_value(args, &mut i, "--config-dir")?);
         } else if let Some(val) = strip_eq_value(arg, "--config-dir=")? {
@@ -362,6 +370,7 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     Ok(WorkspaceCommand::Rebind {
         old_root,
         new_root,
+        old_common_git_dir,
         config_dir,
         json,
     })
@@ -590,6 +599,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
         WorkspaceCommand::Rebind {
             old_root,
             new_root,
+            old_common_git_dir,
             config_dir,
             json,
         } => {
@@ -601,6 +611,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 old_root: PathBuf::from(old_root),
                 new_root: PathBuf::from(new_root),
                 config_dir,
+                old_common_git_dir: old_common_git_dir.map(PathBuf::from),
             };
             match rebind_workspace(&options) {
                 Ok(report) => {
