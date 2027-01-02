@@ -158,6 +158,7 @@ fn round_trip_handshake_capabilities_and_all_rpc_methods() {
         default_repo: Some(PathBuf::from(&repo)),
         ptyd_dir: Some(ptyd_dir),
         max_frame_bytes: MAX_FRAME_BYTES,
+        ..Default::default()
     };
 
     let reqs = vec![
@@ -243,6 +244,7 @@ fn rejects_malformed_oversized_unknown_method_and_protocol_mismatch_without_cras
         default_repo: None,
         ptyd_dir: None,
         max_frame_bytes: 256,
+        ..Default::default()
     };
 
     let oversized = "x".repeat(300);
@@ -329,5 +331,438 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
     assert_eq!(
         responses[3].error.as_ref().unwrap().kind,
         "path_traversal_refused"
+    );
+}
+
+#[test]
+fn campaign_rpc_lifecycle_enforces_consent_and_runs_diamond_dag() {
+    use crate::campaigns::{
+        AgreedCampaign, CampaignAgentRun, CampaignDagView, CampaignNodeLaunchRequest,
+        CampaignNodeLauncher, CampaignRunner, NodeRole,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct MockLauncher;
+    impl CampaignNodeLauncher for MockLauncher {
+        fn run(
+            &self,
+            req: CampaignNodeLaunchRequest,
+            _limit: Duration,
+            _cancel: &AtomicBool,
+        ) -> CampaignAgentRun {
+            let wt = std::path::Path::new(&req.worktree_path);
+            let reply = match req.role {
+                NodeRole::Author => {
+                    std::fs::write(wt.join(format!("{}.txt", req.node_id)), "ok\n").unwrap();
+                    "Implemented.".to_string()
+                }
+                NodeRole::Verifier => {
+                    let head = crate::engine::git_cli::git_text(wt, &["rev-parse", "HEAD"])
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    format!("Verified.\nVERDICT: PASS {head}")
+                }
+            };
+            CampaignAgentRun {
+                reply: Ok(reply),
+                still_running: None,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    std::fs::create_dir_all(repo_dir.join(".waylode")).unwrap();
+    std::fs::write(
+        repo_dir.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+    )
+    .unwrap();
+    let repo = trust_repo(&repo_dir);
+
+    let runner = Arc::new(CampaignRunner::new());
+    let cfg = DaemonConfig {
+        default_repo: Some(std::path::PathBuf::from(&repo)),
+        campaign_runner: Some(Arc::clone(&runner)),
+        campaign_launcher: Some(Arc::new(MockLauncher)),
+        ..DaemonConfig::default()
+    };
+
+    // 1. Create a diamond campaign via daemon RPC.
+    let create_req = serde_json::json!({
+        "id": 1,
+        "method": "campaign.create",
+        "params": {
+            "repo_path": repo,
+            "title": "Daemon Diamond",
+            "max_parallel": 2,
+            "nodes": [
+                { "id": "a1", "title": "Author 1", "depends_on": [], "launcher": "claude", "role": "author" },
+                { "id": "a2", "title": "Author 2", "depends_on": [], "launcher": "claude", "role": "author" },
+                { "id": "verify", "title": "Verify", "depends_on": ["a1", "a2"], "launcher": "codex", "role": "verifier" }
+            ]
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[create_req], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    let created: CampaignDagView =
+        serde_json::from_value(resps[0].result.clone().unwrap()).unwrap();
+    assert_eq!(created.status, "pending");
+
+    // 2. List & status.
+    let list_status = round_trip_lines(
+        &[
+            serde_json::json!({ "id": 2, "method": "campaign.list", "params": { "repo_path": repo } }).to_string(),
+            serde_json::json!({ "id": 3, "method": "campaign.status", "params": { "repo_path": repo, "campaign_id": created.id } }).to_string(),
+        ],
+        &cfg,
+    );
+    assert_eq!(
+        list_status[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(list_status[1].result.as_ref().unwrap()["id"], created.id);
+
+    // 3. Start without consent is refused.
+    let agreed = AgreedCampaign::of(&created);
+    let unconsented_start = serde_json::json!({
+        "id": 4,
+        "method": "campaign.start",
+        "params": {
+            "repo_path": repo,
+            "campaign_id": created.id,
+            "agreed": agreed,
+            "acknowledged": false
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[unconsented_start], &cfg);
+    assert!(resps[0].error.is_some(), "start without consent must fail");
+
+    // 4. Start with consent runs to verified.
+    let consented_start = serde_json::json!({
+        "id": 5,
+        "method": "campaign.start",
+        "params": {
+            "repo_path": repo,
+            "campaign_id": created.id,
+            "agreed": agreed,
+            "acknowledged": true
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[consented_start], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+
+    crate::test_support::env::wait_until(Duration::from_secs(30), || {
+        !runner.is_live(&repo, &created.id)
+    });
+
+    let status_after = round_trip_lines(
+        &[serde_json::json!({ "id": 6, "method": "campaign.status", "params": { "repo_path": repo, "campaign_id": created.id } }).to_string()],
+        &cfg,
+    );
+    assert_eq!(
+        status_after[0].result.as_ref().unwrap()["status"],
+        "verified"
+    );
+
+    // 5. Land without consent is refused; land with consent succeeds.
+    let unconsented_land = serde_json::json!({
+        "id": 7,
+        "method": "campaign.land",
+        "params": { "repo_path": repo, "campaign_id": created.id, "acknowledged": false }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[unconsented_land], &cfg);
+    assert!(resps[0].error.is_some(), "land without consent must fail");
+
+    let consented_land = serde_json::json!({
+        "id": 8,
+        "method": "campaign.land",
+        "params": { "repo_path": repo, "campaign_id": created.id, "acknowledged": true }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[consented_land], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    assert_eq!(resps[0].result.as_ref().unwrap()["status"], "landed");
+    assert!(std::path::Path::new(&repo).join("a1.txt").exists());
+    assert!(std::path::Path::new(&repo).join("a2.txt").exists());
+}
+
+#[test]
+fn daemon_workload_status_and_stdio_refusal_of_apply_staged() {
+    let cfg = DaemonConfig::default();
+    let lines = vec![
+        serde_json::json!({ "id": 1, "method": "daemon.workload_status", "params": {} })
+            .to_string(),
+        serde_json::json!({
+            "id": 2,
+            "method": "updater.apply_staged",
+            "params": {
+                "staged": {
+                    "version": "9.9.9",
+                    "channel": "oss-stable",
+                    "platform": "linux-x86_64-headless-suite",
+                    "file_name": "suite.tar.gz",
+                    "sha256": "0000",
+                    "signature": "sig",
+                    "staged_path": "/tmp/suite.tar.gz",
+                    "size_bytes": 10,
+                    "staged_at_unix": 0,
+                    "is_downgrade": false
+                },
+                "install_target": "/tmp/bin",
+                "force": false
+            }
+        })
+        .to_string(),
+    ];
+
+    let responses = round_trip_lines(&lines, &cfg);
+    assert_eq!(responses.len(), 2, "{responses:?}");
+
+    let status: DaemonWorkloadStatusResult =
+        serde_json::from_value(responses[0].result.clone().unwrap()).unwrap();
+    assert_eq!(status.phase, DaemonLifecyclePhase::Running);
+    assert_eq!(status.active_rpcs, 0);
+    assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.pid, std::process::id());
+
+    let err = responses[1]
+        .error
+        .as_ref()
+        .expect("stdio must refuse apply_staged");
+    assert_eq!(err.kind, "unsupported_transport");
+}
+
+#[test]
+fn daemon_lifecycle_blocks_mutating_work_while_draining_and_restores_running_on_abort() {
+    let lc = Arc::new(DaemonLifecycle::new());
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+
+    let active = lc
+        .try_enter_rpc("workspace.worktrees")
+        .expect("enter while Running")
+        .expect("tracked RPC guard");
+    assert_eq!(lc.active_rpcs(), 1);
+
+    let drain = lc.begin_drain().expect("begin drain");
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Draining);
+
+    // Non-status RPCs are refused while draining.
+    let refused = lc.try_enter_rpc("workspace.worktrees");
+    assert!(refused.is_err());
+    assert_eq!(refused.err().unwrap().kind, "daemon_draining");
+
+    // Status probes remain allowed while draining.
+    assert!(lc.try_enter_rpc("daemon.ping").unwrap().is_none());
+    assert!(lc
+        .try_enter_rpc("daemon.workload_status")
+        .unwrap()
+        .is_none());
+
+    // Wait times out while active RPC is still held.
+    assert_eq!(lc.wait_for_idle(Duration::from_millis(30)), Err(1));
+
+    // Dropping the active RPC lets wait_for_idle succeed immediately.
+    drop(active);
+    assert_eq!(lc.wait_for_idle(Duration::from_millis(200)), Ok(()));
+
+    // Transition to ApplyingUpdate, then drop DrainGuard without commit -> restores Running.
+    drain.enter_applying_update();
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::ApplyingUpdate);
+    drop(drain);
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+}
+
+#[test]
+fn updater_apply_staged_enforces_disabled_enterprise_policy_even_with_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_dir = tmp.path().join("managed-policy");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("policy.json"),
+        r#"{"updates_disabled": true}"#,
+    )
+    .unwrap();
+    let _policy_guard = crate::enterprise_policy::test_managed::override_dir(&policy_dir);
+
+    let lc = Arc::new(DaemonLifecycle::new());
+    let cfg = DaemonConfig::default();
+    let req = RpcRequest {
+        protocol: Some(PROTOCOL_VERSION.to_string()),
+        id: serde_json::json!(1),
+        method: "updater.apply_staged".to_string(),
+        params: serde_json::json!({
+            "staged": {
+                "version": "9.9.9",
+                "channel": "oss-stable",
+                "platform": "linux-x86_64-headless-suite",
+                "file_name": "suite.tar.gz",
+                "sha256": "0000",
+                "signature": "sig",
+                "staged_path": "/tmp/suite.tar.gz",
+                "size_bytes": 10,
+                "staged_at_unix": 0,
+                "is_downgrade": false
+            },
+            "install_target": tmp.path().join("bin").to_string_lossy(),
+            "force": true
+        }),
+        timeout_ms: None,
+    };
+
+    let outcome =
+        handlers::dispatch_request(req, &cfg, Instant::now(), &lc, DaemonTransport::UnixSocket);
+    assert!(!outcome.should_exit);
+    let err = outcome
+        .response
+        .error
+        .expect("disabled enterprise policy must fail closed even with force=true");
+    assert_eq!(err.kind, "disabled_by_policy");
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+}
+
+#[test]
+fn drain_and_shutdown_waits_for_running_requests_and_takes_no_new_ones() {
+    let cfg = DaemonConfig::default();
+    let call = |lc: &Arc<DaemonLifecycle>, method: &str, params: serde_json::Value| {
+        handlers::dispatch_request(
+            RpcRequest {
+                protocol: Some(PROTOCOL_VERSION.to_string()),
+                id: serde_json::json!(1),
+                method: method.to_string(),
+                params,
+                timeout_ms: None,
+            },
+            &cfg,
+            Instant::now(),
+            lc,
+            DaemonTransport::UnixSocket,
+        )
+    };
+
+    // A request that outlasts the limit is reported, and the daemon stops.
+    let lc = Arc::new(DaemonLifecycle::new());
+    let running = lc.try_enter_rpc("workspace.worktrees").unwrap();
+    let stopped = call(
+        &lc,
+        "daemon.drain_and_shutdown",
+        serde_json::json!({ "timeout_ms": 50 }),
+    );
+    assert!(stopped.should_exit);
+    let drain: DrainAndShutdownResult =
+        serde_json::from_value(stopped.response.result.clone().unwrap()).unwrap();
+    assert!(drain.ok && drain.shutting_down);
+    assert!(!drain.drained);
+    assert_eq!(drain.remaining_active_rpcs, 1);
+    drop(running);
+
+    // Nothing new starts on the way out, while status probes still answer.
+    let refused = call(&lc, "workspace.worktrees", serde_json::json!({}));
+    assert_eq!(refused.response.error.unwrap().kind, "daemon_draining");
+    let probed = call(&lc, "daemon.workload_status", serde_json::json!({}));
+    let status: DaemonWorkloadStatusResult =
+        serde_json::from_value(probed.response.result.unwrap()).unwrap();
+    assert_eq!(status.phase, DaemonLifecyclePhase::Draining);
+    assert!(!status.ready_for_update);
+
+    // With nothing running, all of it drained.
+    let idle = call(
+        &Arc::new(DaemonLifecycle::new()),
+        "daemon.drain_and_shutdown",
+        serde_json::json!({}),
+    );
+    let drain: DrainAndShutdownResult =
+        serde_json::from_value(idle.response.result.unwrap()).unwrap();
+    assert_eq!(drain.remaining_active_rpcs, 0);
+    assert_eq!(drain.remaining_campaigns, 0);
+}
+
+#[test]
+fn a_request_counts_as_running_until_its_reply_is_written() {
+    let lc = Arc::new(DaemonLifecycle::new());
+    let outcome = handlers::dispatch_request(
+        RpcRequest {
+            protocol: None,
+            id: serde_json::json!(1),
+            method: "no.such_method".to_string(),
+            params: serde_json::json!({}),
+            timeout_ms: None,
+        },
+        &DaemonConfig::default(),
+        Instant::now(),
+        &lc,
+        DaemonTransport::UnixSocket,
+    );
+    assert_eq!(
+        outcome.response.error.as_ref().unwrap().kind,
+        "method_not_found"
+    );
+    assert_eq!(lc.active_rpcs(), 1);
+    drop(outcome);
+    assert_eq!(lc.active_rpcs(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_unix_socket_drains_and_removes_socket_on_drain_and_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("wayloded-drain.sock");
+    let sock_for_server = sock_path.clone();
+
+    let server =
+        std::thread::spawn(move || serve_unix_socket(&sock_for_server, DaemonConfig::default()));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for test unix socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let status_val = call_daemon_rpc_with_timeout(
+        "daemon.workload_status",
+        serde_json::json!({}),
+        Some(&sock_path),
+        Duration::from_secs(3),
+    )
+    .expect("daemon.workload_status over unix socket");
+    let status: DaemonWorkloadStatusResult = serde_json::from_value(status_val).unwrap();
+    assert_eq!(status.pid, std::process::id());
+    assert_eq!(status.active_rpcs, 0);
+
+    let drain_val = call_daemon_rpc_with_timeout(
+        "daemon.drain_and_shutdown",
+        serde_json::json!({ "timeout_ms": 1000 }),
+        Some(&sock_path),
+        Duration::from_secs(3),
+    )
+    .expect("daemon.drain_and_shutdown over unix socket");
+    let drain: DrainAndShutdownResult = serde_json::from_value(drain_val).unwrap();
+    assert!(drain.ok && drain.shutting_down);
+
+    server
+        .join()
+        .expect("server thread panicked")
+        .expect("server exit ok");
+    assert!(
+        !sock_path.exists(),
+        "serve_unix_socket must remove socket file on clean exit"
     );
 }

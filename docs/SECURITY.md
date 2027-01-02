@@ -1151,6 +1151,12 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
   or, on a Labs channel, the entitlement broker. Only the headless Linux suite is
   updated in place; every other install is refused before a download. That request carries no token
   either. The payload's SHA-256 and signature are verified before it is staged.
+- **When `wayloded --listen` is running, it makes the swap.** `wl update apply` hands it
+  the staged update over its private socket (never over `--serve-stdio`). It checks the
+  policy, paths, digest and signature again, waits for running requests, and refuses while
+  builds, agents, campaigns or Git writes run. `--force` skips only that last refusal. It
+  then restarts as the new version; if it does not answer as that version, the previous
+  binaries are put back. A daemon too old for this is replaced only with `--force`.
 - **The one case where a token is sent: a Labs channel.** It needs both
   `WAYLODE_UPDATER_BROKER_URL` (an HTTPS address) and `WAYLODE_ACCOUNT_SESSION_TOKEN`
   set in the app's environment; with either missing, no token is sent. The account

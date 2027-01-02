@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod dag;
+pub mod lock;
 pub(crate) mod naming;
 pub mod replay_bundle;
 pub mod runner;
@@ -14,8 +15,8 @@ pub use commands::{
     cmd_campaign_cancel, cmd_campaign_create, cmd_campaign_export_replay, cmd_campaign_list,
 };
 pub use commands::{
-    export_campaign_replay_bundle_for_node, to_dag_view, CampaignDagView, CampaignNodeSpec,
-    CampaignNodeView, ReplayBundleExport,
+    create_campaign, export_campaign_replay_bundle_for_node, to_dag_view, CampaignDagView,
+    CampaignNodeSpec, CampaignNodeView, ReplayBundleExport,
 };
 pub use dag::{
     list_supervisor_records, list_supervisors, load_supervisor, resolve_campaign_dag_path,
@@ -31,7 +32,8 @@ pub use replay_bundle::{
 pub use runner::{
     shared_campaign_runner, AgreedCampaign, AgreedNode, CampaignAgentRun, CampaignConsent,
     CampaignNodeConsent, CampaignNodeLaunchRequest, CampaignNodeLauncher, CampaignRunner,
-    CampaignUpdateEmitter, CampaignUpdatedEvent, CAMPAIGN_UPDATED_EVENT, DEFAULT_NODE_TIMEOUT,
+    CampaignUpdateEmitter, CampaignUpdatedEvent, HeadlessCampaignLauncher, CAMPAIGN_UPDATED_EVENT,
+    DEFAULT_NODE_TIMEOUT,
 };
 
 #[cfg(test)]

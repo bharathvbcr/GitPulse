@@ -70,11 +70,33 @@ pub fn run(
                 return 1;
             }
         };
-        if let Err(err) = crate::daemon::serve_unix_socket(&socket_path, config) {
-            let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
-            return 1;
+        match crate::daemon::serve_unix_socket_with_outcome(&socket_path, config) {
+            Ok(crate::daemon::DaemonServeOutcome::Shutdown) => 0,
+            Ok(crate::daemon::DaemonServeOutcome::Restart(pending)) => {
+                if crate::daemon::is_systemd_supervised() {
+                    return crate::daemon::SYSTEMD_UPDATE_RESTART_EXIT_CODE;
+                }
+                use std::os::unix::process::CommandExt;
+                let original_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                // The `wl` the update put beside the new daemon. `current_exe`
+                // would name the backup the old one was moved to.
+                let exec_bin = pending.binary_path.with_file_name("wl");
+                crate::procguard::reap_all(std::time::Duration::from_secs(2));
+                let err = std::process::Command::new(&exec_bin)
+                    .args(&original_args)
+                    .exec();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "waylode daemon: failed to exec '{}': {err}",
+                    exec_bin.display()
+                );
+                1
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
+                1
+            }
         }
-        0
     }
     #[cfg(not(unix))]
     {

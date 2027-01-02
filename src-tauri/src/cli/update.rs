@@ -8,17 +8,23 @@
 //! HTTPS (or local test fixtures), then atomically swaps all suite binaries with
 //! automatic rollback if the post-swap `wl --version` health check fails.
 
+use crate::daemon::{
+    call_daemon_rpc_structured, call_daemon_rpc_with_timeout, resolve_socket_path, DaemonRpcError,
+    PingResult, UpdaterApplyStagedParams, UpdaterApplyStagedResult,
+};
 use crate::desktop::updater::{
-    apply_staged_update_with_health_check, check_for_update_with_options, compiled_updater_keyring,
-    configured_broker_origin, current_updater_target, default_staging_dir, detect_install_method,
+    apply_staged_update_with_health_check, check_for_update_with_options,
+    collect_host_busy_workload_snapshot, compiled_updater_keyring, configured_broker_origin,
+    current_updater_target, default_staging_dir, detect_install_method,
     download_and_extract_verified_suite_asset_async, download_and_stage_update_with_keyring,
-    evaluate_channel_manifest_with_keyring, extract_suite_tar_gz_safe,
-    fetch_and_verify_headless_suite_asset_async, headless_suite_archive_name, load_channel,
-    local_install_id, parse_and_validate_suite_lockfile, resolve_headless_suite_target_key,
-    stage_verified_payload, updater_http_client, updates_disabled_by_policy, validate_updater_url,
-    verify_minisign_signature, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
-    DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError,
-    UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
+    evaluate_channel_manifest_with_keyring, fetch_and_verify_headless_suite_asset_async,
+    headless_suite_archive_name, load_channel, local_install_id, parse_and_validate_suite_lockfile,
+    resolve_headless_suite_target_key, rollback_last_swap, stage_verified_payload,
+    updater_http_client, updates_disabled_by_policy, validate_updater_url,
+    verify_minisign_signature, ApplySwapOutcome, BusyWorkloadSnapshot, ChannelCheckMode,
+    ChannelManifest, DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel,
+    StagedUpdate, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION,
+    MAX_PAYLOAD_BYTES,
 };
 use crate::engine::process::capture_command;
 use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
@@ -27,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCommand {
@@ -39,6 +45,7 @@ pub enum UpdateCommand {
     },
     Apply {
         yes: bool,
+        force: bool,
         json: bool,
         channel: Option<String>,
         manifest: Option<String>,
@@ -54,7 +61,7 @@ wl update — Check for and apply signed Waylode headless Linux suite updates
 
 USAGE:
     wl update check [--json] [--channel <channel>]
-    wl update apply [--yes] [--json] [--channel <channel>]
+    wl update apply [--yes] [--force] [--json] [--channel <channel>]
 
 SUBCOMMANDS:
     check    Verify the signed release channel manifest and report suite update metadata
@@ -62,6 +69,7 @@ SUBCOMMANDS:
 
 OPTIONS:
     --yes                Skip interactive confirmation prompt during `apply`
+    --force              Override busy-workload deferral during `apply` (policy and signature checks still apply)
     --json               Emit machine-readable JSON output
     --channel <channel>  Release channel (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`)
     --bin-dir <path>     Override target suite binary directory for `apply`
@@ -100,7 +108,48 @@ pub struct UpdateApplyReport {
     pub target_version: String,
     pub bin_dir: String,
     pub backup_path: Option<String>,
+    /// Nothing was changed because something is running, or because a running
+    /// `wayloded` could not say whether something is.
+    pub deferred_busy: bool,
+    pub defer_reasons: Vec<String>,
+    /// The `wayloded` that was running now runs, and answers as, the new version.
+    pub daemon_restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_to_daemon: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
     pub error: Option<String>,
+}
+
+impl UpdateApplyReport {
+    fn failure(
+        install_method: String,
+        install_kind: InstallKind,
+        channel: String,
+        target_version: String,
+        bin_dir: String,
+        error: String,
+    ) -> Self {
+        Self {
+            ok: false,
+            applied: false,
+            rolled_back: false,
+            up_to_date: false,
+            install_method,
+            install_kind,
+            channel,
+            current_version: CURRENT_VERSION.to_string(),
+            target_version,
+            bin_dir,
+            backup_path: None,
+            deferred_busy: false,
+            defer_reasons: Vec::new(),
+            daemon_restarted: false,
+            delegated_to_daemon: None,
+            daemon_version: None,
+            error: Some(error),
+        }
+    }
 }
 
 /// Whether `--manifest`, `--pubkey` and `--payload` may be honoured. Together
@@ -266,6 +315,7 @@ fn parse_check(args: &[OsString]) -> Result<UpdateCommand, String> {
 
 fn parse_apply(args: &[OsString]) -> Result<UpdateCommand, String> {
     let mut yes = false;
+    let mut force = false;
     let mut json = false;
     let mut channel: Option<String> = None;
     let mut manifest: Option<String> = None;
@@ -280,6 +330,7 @@ fn parse_apply(args: &[OsString]) -> Result<UpdateCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(UpdateCommand::Help(UPDATE_USAGE)),
             "-y" | "--yes" => yes = true,
+            "--force" => force = true,
             "--json" => json = true,
             "--channel" => {
                 let val = args
@@ -371,6 +422,7 @@ fn parse_apply(args: &[OsString]) -> Result<UpdateCommand, String> {
     }
     Ok(UpdateCommand::Apply {
         yes,
+        force,
         json,
         channel,
         manifest,
@@ -673,6 +725,13 @@ fn emit_apply_report(report: &UpdateApplyReport, json: bool) -> i32 {
         let _ = writeln!(std::io::stdout().lock(), "{rendered}");
     } else if let Some(err) = &report.error {
         let _ = writeln!(std::io::stderr().lock(), "wl update apply: {err}");
+        if report.deferred_busy {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "wl update apply: the binaries in {} were left untouched (--force updates anyway).",
+                report.bin_dir
+            );
+        }
         if report.rolled_back {
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -695,6 +754,13 @@ fn emit_apply_report(report: &UpdateApplyReport, json: bool) -> i32 {
             report.current_version,
             report.target_version
         );
+        if report.daemon_restarted {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "Restarted wayloded on v{} (waylode-ptyd terminals kept).",
+                report.target_version
+            );
+        }
     }
     if report.ok {
         0
@@ -824,7 +890,11 @@ fn resolve_lockfile_staged_dir(
             });
         }
         if asset.format == "tar.gz" {
-            extract_suite_tar_gz_safe(&bytes, &extracted_dir)?;
+            crate::desktop::updater::stage_and_extract_verified_suite_archive(
+                staging_dir,
+                asset,
+                &bytes,
+            )?;
         } else if asset.format == "binary" {
             let bin_name = asset.binaries.first().ok_or_else(|| {
                 UpdaterError::InvalidManifestJson(format!(
@@ -846,7 +916,8 @@ fn resolve_lockfile_staged_dir(
     Ok(extracted_dir)
 }
 
-/// Runs the new `wl` in `bin_dir`: what a swap must pass before it is kept.
+/// Runs the new `wl` (and `wayloded` if present) in `bin_dir`: what a swap must
+/// pass before it is kept.
 pub(crate) fn verify_swapped_suite_health(bin_dir: &Path) -> Result<(), String> {
     let wl_path = bin_dir.join("wl");
     if !wl_path.exists() {
@@ -871,7 +942,204 @@ pub(crate) fn verify_swapped_suite_health(bin_dir: &Path) -> Result<(), String> 
             out.stderr_text().trim()
         ));
     }
+
+    let wayloded_path = bin_dir.join("wayloded");
+    if wayloded_path.exists() {
+        let daemon_str = wayloded_path.to_string_lossy().into_owned();
+        let daemon_out = capture_command(
+            &daemon_str,
+            &["--version"],
+            None,
+            Duration::from_secs(5),
+            &[],
+        )
+        .map_err(|e| {
+            format!(
+                "failed to execute `{daemon_str} --version`: {}",
+                e.into_message()
+            )
+        })?;
+        if !daemon_out.success {
+            return Err(format!(
+                "`{daemon_str} --version` exited with status {}: {}",
+                daemon_out.status_code,
+                daemon_out.stderr_text().trim()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// How long a daemon may take to answer as the version it was started for.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for one systemd restarts: a unit may set its own pause first.
+const SUPERVISED_RESTART_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Polls `daemon.ping` on `socket` until the restarted `wayloded` answers with
+/// `target_version` or `timeout` elapses.
+fn wait_for_restarted_daemon(
+    socket: &Path,
+    target_version: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_status = "no response yet".to_string();
+    while Instant::now() < deadline {
+        match call_daemon_rpc_with_timeout(
+            "daemon.ping",
+            serde_json::json!({}),
+            Some(socket),
+            Duration::from_secs(2),
+        ) {
+            Ok(val) => match serde_json::from_value::<PingResult>(val) {
+                Ok(ping) if ping.ok && ping.version == target_version => {
+                    return Ok(ping.version);
+                }
+                Ok(ping) => {
+                    last_status = format!(
+                        "daemon.ping reported version '{}' (expected '{target_version}')",
+                        ping.version
+                    );
+                }
+                Err(err) => {
+                    last_status = format!("invalid daemon.ping response: {err}");
+                }
+            },
+            Err(err) => {
+                last_status = err.to_string();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "wayloded did not report version '{target_version}' via daemon.ping within {}s (last status: {last_status})",
+        timeout.as_secs()
+    ))
+}
+
+#[cfg(unix)]
+fn socket_accepts_connections(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_accepts_connections(_socket: &Path) -> bool {
+    false
+}
+
+/// Asks the `wayloded` on `socket` to finish what it is doing and stop, and
+/// waits until it no longer listens. One too old to drain is only told to stop.
+fn stop_daemon(socket: &Path) -> Result<(), String> {
+    let call = |method, params| {
+        call_daemon_rpc_with_timeout(method, params, Some(socket), Duration::from_secs(10))
+    };
+    let mut asked = call(
+        "daemon.drain_and_shutdown",
+        serde_json::json!({ "timeout_ms": 5_000 }),
+    );
+    if matches!(&asked, Err(DaemonRpcError::Rpc(err)) if err.kind == "method_not_found") {
+        asked = call("daemon.shutdown", serde_json::json!({}));
+    }
+    match asked {
+        Ok(_) | Err(DaemonRpcError::Unavailable(_)) => {}
+        Err(err) => return Err(format!("failed to stop the running wayloded: {err}")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while socket_accepts_connections(socket) {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for the running wayloded to close '{}'",
+                socket.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+/// Starts the `wayloded` in `bin_dir` on `socket`, detached from this process,
+/// and waits until it answers as `version`.
+fn start_daemon(bin_dir: &Path, socket: &Path, version: &str) -> Result<(), String> {
+    let program = bin_dir.join("wayloded");
+    if !program.exists() {
+        return Err(format!("'{}' is missing", program.display()));
+    }
+    let args = [
+        OsString::from("--listen"),
+        OsString::from("--socket"),
+        socket.as_os_str().to_os_string(),
+    ];
+    let mut last = Ok(String::new());
+    let mut started = Vec::new();
+    // Twice: the daemon before it closes its socket a moment before it lets go
+    // of the profile, and one started in between exits.
+    for _ in 0..2 {
+        if !socket_accepts_connections(socket) {
+            let pid = crate::procguard::spawn_detached(&program, &args)
+                .map_err(|e| format!("failed to start '{}': {e}", program.display()))?;
+            started.push(pid);
+        }
+        last = wait_for_restarted_daemon(socket, version, DAEMON_START_TIMEOUT / 2);
+        if last.is_ok() {
+            return Ok(());
+        }
+    }
+    for pid in started {
+        // One that hangs without answering would hold the profile.
+        let _ = crate::procguard::terminate_process(pid, "wayloded that did not come up");
+    }
+    last.map(|_| ())
+}
+
+/// The check for a swap made while a `wayloded` too old to apply it runs on
+/// `socket`: the binaries must run, and the daemon must come back as the new
+/// version. An error makes the swap roll back.
+fn verify_swapped_suite_health_with_daemon(
+    bin_dir: &Path,
+    version: &str,
+    socket: &Path,
+) -> Result<(), String> {
+    verify_swapped_suite_health(bin_dir)?;
+    stop_daemon(socket)?;
+    start_daemon(bin_dir, socket, version).inspect_err(|_| {
+        // Whatever answers there must not keep running deleted binaries.
+        let _ = stop_daemon(socket);
+    })
+}
+
+/// Undoes a swap whose daemon did not come back as the new version, and says
+/// what became of it: whether the old binaries are back, and the story.
+fn undo_swap_without_daemon(
+    staging_dir: &Path,
+    outcome: &ApplySwapOutcome,
+    socket: &Path,
+    daemon_pid: u32,
+    supervised: bool,
+) -> (bool, String) {
+    if !supervised {
+        let _ = stop_daemon(socket);
+        // It restarted in place, so one that never listened is still that pid.
+        let _ = crate::procguard::terminate_process(daemon_pid, "wayloded update rollback");
+    }
+    if let Err(err) = rollback_last_swap(staging_dir) {
+        return (
+            false,
+            format!("the previous binaries could not be restored: {err}"),
+        );
+    }
+    let restored = if supervised {
+        "restart its systemd unit to run the previous version".to_string()
+    } else {
+        match start_daemon(
+            Path::new(&outcome.install_target),
+            socket,
+            &outcome.previous_version,
+        ) {
+            Ok(()) => "the previous wayloded is running again".to_string(),
+            Err(err) => format!("the previous wayloded is not running: {err}"),
+        }
+    };
+    (true, restored)
 }
 
 /// Whether `wl update apply` may go on: only from a headless Linux suite. The
@@ -934,6 +1202,7 @@ fn apply_manifest(
 #[allow(clippy::too_many_arguments)]
 fn run_apply(
     yes: bool,
+    force: bool,
     json: bool,
     channel_arg: Option<&str>,
     manifest_arg: Option<&str>,
@@ -952,22 +1221,14 @@ fn run_apply(
             Some(dir) => dir,
             None => {
                 return emit_apply_report(
-                    &UpdateApplyReport {
-                        ok: false,
-                        applied: false,
-                        rolled_back: false,
-                        up_to_date: false,
+                    &UpdateApplyReport::failure(
                         install_method,
                         install_kind,
-                        channel: channel_arg.unwrap_or("oss-stable").to_string(),
-                        current_version: CURRENT_VERSION.to_string(),
-                        target_version: String::new(),
-                        bin_dir: String::new(),
-                        backup_path: None,
-                        error: Some(
-                            "cannot determine current binary directory; pass --bin-dir".to_string(),
-                        ),
-                    },
+                        channel_arg.unwrap_or("oss-stable").to_string(),
+                        String::new(),
+                        String::new(),
+                        "cannot determine current binary directory; pass --bin-dir".to_string(),
+                    ),
                     json,
                 );
             }
@@ -981,20 +1242,14 @@ fn run_apply(
         require_suite_install(install_kind, payload_arg.is_some(), TEST_OVERRIDES_ENABLED)
     {
         return emit_apply_report(
-            &UpdateApplyReport {
-                ok: false,
-                applied: false,
-                rolled_back: false,
-                up_to_date: false,
+            &UpdateApplyReport::failure(
                 install_method,
                 install_kind,
-                channel: channel_arg.unwrap_or("oss-stable").to_string(),
-                current_version: CURRENT_VERSION.to_string(),
-                target_version: String::new(),
-                bin_dir: bin_dir_str,
-                backup_path: None,
-                error: Some(err.to_string()),
-            },
+                channel_arg.unwrap_or("oss-stable").to_string(),
+                String::new(),
+                bin_dir_str,
+                err.to_string(),
+            ),
             json,
         );
     }
@@ -1003,20 +1258,14 @@ fn run_apply(
         Ok(c) => c,
         Err(err) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel_arg.unwrap_or("oss-stable").to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: String::new(),
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err),
-                },
+                    channel_arg.unwrap_or("oss-stable").to_string(),
+                    String::new(),
+                    bin_dir_str,
+                    err,
+                ),
                 json,
             );
         }
@@ -1026,20 +1275,14 @@ fn run_apply(
         Ok(k) => k,
         Err(err) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: String::new(),
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err),
-                },
+                    channel.as_str().to_string(),
+                    String::new(),
+                    bin_dir_str,
+                    err,
+                ),
                 json,
             );
         }
@@ -1052,20 +1295,14 @@ fn run_apply(
         Ok(s) => s,
         Err(err) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: String::new(),
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err),
-                },
+                    channel.as_str().to_string(),
+                    String::new(),
+                    bin_dir_str,
+                    err,
+                ),
                 json,
             );
         }
@@ -1089,20 +1326,14 @@ fn run_apply(
         Ok(d) => d,
         Err(err) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: String::new(),
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err.to_string()),
-                },
+                    channel.as_str().to_string(),
+                    String::new(),
+                    bin_dir_str,
+                    err.to_string(),
+                ),
                 json,
             );
         }
@@ -1122,6 +1353,11 @@ fn run_apply(
                 target_version: decision.validated.version,
                 bin_dir: bin_dir_str,
                 backup_path: None,
+                deferred_busy: false,
+                defer_reasons: Vec::new(),
+                daemon_restarted: false,
+                delegated_to_daemon: None,
+                daemon_version: None,
                 error: None,
             },
             json,
@@ -1133,39 +1369,27 @@ fn run_apply(
             Ok(true) => {}
             Ok(false) => {
                 return emit_apply_report(
-                    &UpdateApplyReport {
-                        ok: false,
-                        applied: false,
-                        rolled_back: false,
-                        up_to_date: false,
+                    &UpdateApplyReport::failure(
                         install_method,
                         install_kind,
-                        channel: channel.as_str().to_string(),
-                        current_version: CURRENT_VERSION.to_string(),
-                        target_version: decision.validated.version,
-                        bin_dir: bin_dir_str,
-                        backup_path: None,
-                        error: Some("update cancelled by user".to_string()),
-                    },
+                        channel.as_str().to_string(),
+                        decision.validated.version,
+                        bin_dir_str,
+                        "update cancelled by user".to_string(),
+                    ),
                     json,
                 );
             }
             Err(err) => {
                 return emit_apply_report(
-                    &UpdateApplyReport {
-                        ok: false,
-                        applied: false,
-                        rolled_back: false,
-                        up_to_date: false,
+                    &UpdateApplyReport::failure(
                         install_method,
                         install_kind,
-                        channel: channel.as_str().to_string(),
-                        current_version: CURRENT_VERSION.to_string(),
-                        target_version: decision.validated.version,
-                        bin_dir: bin_dir_str,
-                        backup_path: None,
-                        error: Some(err),
-                    },
+                        channel.as_str().to_string(),
+                        decision.validated.version,
+                        bin_dir_str,
+                        err,
+                    ),
                     json,
                 );
             }
@@ -1183,20 +1407,14 @@ fn run_apply(
         Ok(d) => d,
         Err(err) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: decision.validated.version,
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err.to_string()),
-                },
+                    channel.as_str().to_string(),
+                    decision.validated.version,
+                    bin_dir_str,
+                    err.to_string(),
+                ),
                 json,
             );
         }
@@ -1206,20 +1424,14 @@ fn run_apply(
         Ok(m) => m,
         Err(e) => {
             return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
+                &UpdateApplyReport::failure(
                     install_method,
                     install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: decision.validated.version,
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(format!("malformed manifest: {e}")),
-                },
+                    channel.as_str().to_string(),
+                    decision.validated.version,
+                    bin_dir_str,
+                    format!("malformed manifest: {e}"),
+                ),
                 json,
             );
         }
@@ -1244,20 +1456,14 @@ fn run_apply(
                         Ok(b) => b,
                         Err(err) => {
                             return emit_apply_report(
-                                &UpdateApplyReport {
-                                    ok: false,
-                                    applied: false,
-                                    rolled_back: false,
-                                    up_to_date: false,
+                                &UpdateApplyReport::failure(
                                     install_method,
                                     install_kind,
-                                    channel: channel.as_str().to_string(),
-                                    current_version: CURRENT_VERSION.to_string(),
-                                    target_version: target.version,
-                                    bin_dir: bin_dir_str,
-                                    backup_path: None,
-                                    error: Some(err),
-                                },
+                                    channel.as_str().to_string(),
+                                    target.version,
+                                    bin_dir_str,
+                                    err,
+                                ),
                                 json,
                             );
                         }
@@ -1287,20 +1493,14 @@ fn run_apply(
                         Ok(s) => s,
                         Err(err) => {
                             return emit_apply_report(
-                                &UpdateApplyReport {
-                                    ok: false,
-                                    applied: false,
-                                    rolled_back: false,
-                                    up_to_date: false,
+                                &UpdateApplyReport::failure(
                                     install_method,
                                     install_kind,
-                                    channel: channel.as_str().to_string(),
-                                    current_version: CURRENT_VERSION.to_string(),
-                                    target_version: target.version,
-                                    bin_dir: bin_dir_str,
-                                    backup_path: None,
-                                    error: Some(err.to_string()),
-                                },
+                                    channel.as_str().to_string(),
+                                    target.version,
+                                    bin_dir_str,
+                                    err.to_string(),
+                                ),
                                 json,
                             );
                         }
@@ -1327,20 +1527,14 @@ fn run_apply(
                         Ok(s) => s,
                         Err(err) => {
                             return emit_apply_report(
-                                &UpdateApplyReport {
-                                    ok: false,
-                                    applied: false,
-                                    rolled_back: false,
-                                    up_to_date: false,
+                                &UpdateApplyReport::failure(
                                     install_method,
                                     install_kind,
-                                    channel: channel.as_str().to_string(),
-                                    current_version: CURRENT_VERSION.to_string(),
-                                    target_version: target.version,
-                                    bin_dir: bin_dir_str,
-                                    backup_path: None,
-                                    error: Some(err.to_string()),
-                                },
+                                    channel.as_str().to_string(),
+                                    target.version,
+                                    bin_dir_str,
+                                    err.to_string(),
+                                ),
                                 json,
                             );
                         }
@@ -1397,23 +1591,17 @@ fn run_apply(
                 },
                 Err(err) => {
                     return emit_apply_report(
-                        &UpdateApplyReport {
-                            ok: false,
-                            applied: false,
-                            rolled_back: false,
-                            up_to_date: false,
+                        &UpdateApplyReport::failure(
                             install_method,
                             install_kind,
-                            channel: channel.as_str().to_string(),
-                            current_version: CURRENT_VERSION.to_string(),
-                            target_version: decision.validated.version,
-                            bin_dir: bin_dir_str,
-                            backup_path: None,
-                            error: Some(format!(
+                            channel.as_str().to_string(),
+                            decision.validated.version,
+                            bin_dir_str,
+                            format!(
                                 "{err}; download {expected_asset} manually from {}",
                                 decision.notes_url
-                            )),
-                        },
+                            ),
+                        ),
                         json,
                     );
                 }
@@ -1431,94 +1619,241 @@ fn run_apply(
             }
             Err(err) => {
                 return emit_apply_report(
-                    &UpdateApplyReport {
-                        ok: false,
-                        applied: false,
-                        rolled_back: false,
-                        up_to_date: false,
+                    &UpdateApplyReport::failure(
                         install_method,
                         install_kind,
-                        channel: channel.as_str().to_string(),
-                        current_version: CURRENT_VERSION.to_string(),
-                        target_version: staged.version,
-                        bin_dir: bin_dir_str,
-                        backup_path: None,
-                        error: Some(err.to_string()),
-                    },
+                        channel.as_str().to_string(),
+                        staged.version,
+                        bin_dir_str,
+                        err.to_string(),
+                    ),
                     json,
                 );
             }
         }
     }
 
-    match apply_staged_update_with_health_check(
+    // Delegate staged swap and self-restart to `wayloded` whenever its Unix
+    // socket is reachable so active daemon RPCs, in-process Git mutations, and
+    // binary replacement are serialized inside one coordinator.
+    let rpc_params = UpdaterApplyStagedParams {
+        staged: staged.clone(),
+        install_target: bin_dir_str.clone(),
+        force,
+        pubkey_override: pubkey_arg.map(str::to_string),
+        drain_timeout_ms: None,
+    };
+    let rpc_value = match serde_json::to_value(&rpc_params) {
+        Ok(v) => v,
+        Err(err) => {
+            return emit_apply_report(
+                &UpdateApplyReport::failure(
+                    install_method,
+                    install_kind,
+                    channel.as_str().to_string(),
+                    staged.version,
+                    bin_dir_str,
+                    format!("failed to serialize updater.apply_staged params: {err}"),
+                ),
+                json,
+            );
+        }
+    };
+
+    let failed = |error: String| {
+        UpdateApplyReport::failure(
+            install_method.clone(),
+            InstallKind::LinuxHeadlessSuite,
+            channel.as_str().to_string(),
+            staged.version.clone(),
+            bin_dir_str.clone(),
+            error,
+        )
+    };
+    let swapped = |outcome: ApplySwapOutcome| UpdateApplyReport {
+        ok: true,
+        applied: outcome.applied,
+        rolled_back: outcome.rolled_back,
+        target_version: outcome.version,
+        bin_dir: outcome.install_target,
+        backup_path: Some(outcome.backup_path),
+        error: None,
+        ..failed(String::new())
+    };
+
+    // One socket for the whole update: the daemon asked is the one restarted.
+    let socket = resolve_socket_path(None).ok();
+    let answer = match socket.as_deref() {
+        Some(path) => call_daemon_rpc_structured("updater.apply_staged", rpc_value, Some(path)),
+        None => Err(DaemonRpcError::Unavailable(String::new())),
+    };
+    // Set when a `wayloded` runs that cannot apply an update itself.
+    let mut old_daemon: Option<&Path> = None;
+    match answer {
+        Ok(val) => {
+            let applied = match serde_json::from_value::<UpdaterApplyStagedResult>(val) {
+                Ok(applied) => applied,
+                Err(err) => {
+                    return emit_apply_report(
+                        &UpdateApplyReport {
+                            delegated_to_daemon: Some(true),
+                            ..failed(format!(
+                                "invalid updater.apply_staged response from wayloded: {err}"
+                            ))
+                        },
+                        json,
+                    );
+                }
+            };
+            let daemon_pid = applied.pid;
+            let outcome = applied.outcome;
+            let supervised = applied.restart_mode == "supervised_exit";
+            let socket = socket.as_deref().unwrap_or(Path::new(""));
+            let limit = if supervised {
+                SUPERVISED_RESTART_TIMEOUT
+            } else {
+                DAEMON_START_TIMEOUT
+            };
+            let report = match wait_for_restarted_daemon(socket, &outcome.version, limit) {
+                Ok(daemon_version) => UpdateApplyReport {
+                    daemon_restarted: true,
+                    delegated_to_daemon: Some(true),
+                    daemon_version: Some(daemon_version),
+                    ..swapped(outcome)
+                },
+                Err(wait_err) => {
+                    let (rolled_back, story) = undo_swap_without_daemon(
+                        &staging_dir,
+                        &outcome,
+                        socket,
+                        daemon_pid,
+                        supervised,
+                    );
+                    UpdateApplyReport {
+                        ok: false,
+                        applied: !rolled_back,
+                        rolled_back,
+                        delegated_to_daemon: Some(true),
+                        error: Some(format!("the suite was swapped, but {wait_err}; {story}")),
+                        ..swapped(outcome)
+                    }
+                }
+            };
+            return emit_apply_report(&report, json);
+        }
+        Err(DaemonRpcError::Rpc(err)) if err.kind == "method_not_found" => {
+            if !force {
+                let reason = format!(
+                    "the running wayloded is too old to say what it is doing ({})",
+                    err.message
+                );
+                return emit_apply_report(
+                    &UpdateApplyReport {
+                        deferred_busy: true,
+                        defer_reasons: vec![reason.clone()],
+                        delegated_to_daemon: Some(false),
+                        ..failed(format!("update deferred: {reason}"))
+                    },
+                    json,
+                );
+            }
+            old_daemon = socket.as_deref();
+        }
+        Err(DaemonRpcError::Rpc(err)) => {
+            let data = |key: &str| err.data.as_ref().and_then(|d| d.get(key)).cloned();
+            let rolled_back = err.kind == "swap_rolled_back"
+                && data("rollback_succeeded") == Some(serde_json::Value::Bool(true));
+            let deferred_busy = matches!(err.kind.as_str(), "deferred_busy" | "daemon_draining");
+            let mut defer_reasons: Vec<String> = data("defer_reasons")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if deferred_busy && defer_reasons.is_empty() {
+                defer_reasons.push(err.message.clone());
+            }
+            return emit_apply_report(
+                &UpdateApplyReport {
+                    rolled_back,
+                    deferred_busy,
+                    defer_reasons,
+                    delegated_to_daemon: Some(true),
+                    ..failed(err.message)
+                },
+                json,
+            );
+        }
+        Err(DaemonRpcError::Transport(msg)) => {
+            return emit_apply_report(
+                &UpdateApplyReport {
+                    delegated_to_daemon: Some(true),
+                    ..failed(msg)
+                },
+                json,
+            );
+        }
+        // No `wayloded` listens: what runs is read from disk, and this process
+        // makes the swap.
+        Err(DaemonRpcError::Unavailable(_)) => {}
+    }
+
+    // `--force` skips the busy check alone: policy, downgrade, symlink, digest
+    // and signature checks are made either way.
+    let workload = if force {
+        BusyWorkloadSnapshot::default()
+    } else {
+        collect_host_busy_workload_snapshot(0)
+    };
+
+    let result = apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
         InstallKind::LinuxHeadlessSuite,
         &bin_dir,
         CURRENT_VERSION,
         &keyring,
-        &BusyWorkloadSnapshot::default(),
+        &workload,
         &policy,
-        verify_swapped_suite_health,
-    ) {
-        Ok(outcome) => emit_apply_report(
-            &UpdateApplyReport {
-                ok: true,
-                applied: outcome.applied,
-                rolled_back: outcome.rolled_back,
-                up_to_date: false,
-                install_method,
-                install_kind: outcome.install_kind,
-                channel: channel.as_str().to_string(),
-                current_version: CURRENT_VERSION.to_string(),
-                target_version: outcome.version,
-                bin_dir: outcome.install_target,
-                backup_path: Some(outcome.backup_path),
-                error: None,
-            },
-            json,
-        ),
+        |dir| match old_daemon {
+            Some(socket) => verify_swapped_suite_health_with_daemon(dir, &staged.version, socket),
+            None => verify_swapped_suite_health(dir),
+        },
+    );
+    let report = match result {
+        Ok(outcome) => UpdateApplyReport {
+            daemon_restarted: old_daemon.is_some(),
+            daemon_version: old_daemon.map(|_| outcome.version.clone()),
+            ..swapped(outcome)
+        },
+        Err(UpdaterError::DeferredBusy(reasons)) => UpdateApplyReport {
+            deferred_busy: true,
+            defer_reasons: reasons.clone(),
+            ..failed(format!("update deferred: {}", reasons.join(", ")))
+        },
         Err(UpdaterError::SwapRolledBack {
             reason,
             rollback_succeeded,
-        }) => emit_apply_report(
-            &UpdateApplyReport {
-                ok: false,
-                applied: false,
+        }) => {
+            let mut error = format!(
+                "post-swap health check failed ({reason}); rollback_succeeded={rollback_succeeded}"
+            );
+            if let Some(socket) = old_daemon.filter(|s| !socket_accepts_connections(s)) {
+                if let Err(err) = start_daemon(&bin_dir, socket, CURRENT_VERSION) {
+                    error.push_str(&format!("; the previous wayloded is not running: {err}"));
+                }
+            }
+            UpdateApplyReport {
                 rolled_back: rollback_succeeded,
-                up_to_date: false,
-                install_method,
-                install_kind: InstallKind::LinuxHeadlessSuite,
-                channel: channel.as_str().to_string(),
-                current_version: CURRENT_VERSION.to_string(),
-                target_version: staged.version,
-                bin_dir: bin_dir_str,
-                backup_path: None,
-                error: Some(format!(
-                    "post-swap health check failed ({reason}); rollback_succeeded={rollback_succeeded}"
-                )),
-            },
-            json,
-        ),
-        Err(err) => emit_apply_report(
-            &UpdateApplyReport {
-                ok: false,
-                applied: false,
-                rolled_back: false,
-                up_to_date: false,
-                install_method,
-                install_kind: InstallKind::LinuxHeadlessSuite,
-                channel: channel.as_str().to_string(),
-                current_version: CURRENT_VERSION.to_string(),
-                target_version: staged.version,
-                bin_dir: bin_dir_str,
-                backup_path: None,
-                error: Some(err.to_string()),
-            },
-            json,
-        ),
-    }
+                ..failed(error)
+            }
+        }
+        Err(err) => failed(err.to_string()),
+    };
+    emit_apply_report(
+        &UpdateApplyReport {
+            delegated_to_daemon: Some(false),
+            ..report
+        },
+        json,
+    )
 }
 
 pub fn run(cmd: UpdateCommand) -> i32 {
@@ -1546,6 +1881,7 @@ pub fn run(cmd: UpdateCommand) -> i32 {
         ),
         UpdateCommand::Apply {
             yes,
+            force,
             json,
             channel,
             manifest,
@@ -1554,6 +1890,7 @@ pub fn run(cmd: UpdateCommand) -> i32 {
             payload,
         } => run_apply(
             yes,
+            force,
             json,
             channel.as_deref(),
             manifest.as_deref(),
@@ -1587,11 +1924,13 @@ mod tests {
             parse(&os(&[
                 "apply",
                 "--yes",
+                "--force",
                 "--json",
                 "--bin-dir=/opt/waylode/bin"
             ])),
             Ok(UpdateCommand::Apply {
                 yes: true,
+                force: true,
                 json: true,
                 channel: None,
                 manifest: None,

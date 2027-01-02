@@ -20,7 +20,7 @@ SUBCOMMANDS:\n\
     status [--repo <path>] [--json]          Show Waylode, sandbox, harness, and repo status\n\
     doctor [--fix] [--json]                  Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
     update check [--json]                    Verify signed release manifest for suite updates\n\
-    update apply [--yes] [--json]            Atomically apply verified headless suite updates\n\
+    update apply [--yes] [--force] [--json]  Atomically apply verified headless suite updates\n\
     policy status [--json]                   Show the organization policy and what it locks\n\
     policy check <file> [--json]             Validate a policy file before installing it\n\
     policy install <file>                    Check a policy file and install it (administrator or sudo)\n\
@@ -33,6 +33,7 @@ SUBCOMMANDS:\n\
     workspace <export|import|rebind|...>     Move task, ledger, terminal and index state offline\n\
     a2a <host|export|import|peers>           Carry agent messages between two clones as packets\n\
     best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
+    campaign <create|list|status|start|resume|cancel|land>  Run Campaign DAGs via daemon or --direct\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
     manvi-fault-suite --candidate <bin> [opts]     Run the Manvi host-plane fault and soak suite\n\
 \n\

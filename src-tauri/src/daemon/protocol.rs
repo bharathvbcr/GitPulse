@@ -4,6 +4,7 @@
 //! Versioned NDJSON JSON-RPC protocol (`waylode-daemon/v1`) for headless
 //! remote workspace serving over stdin/stdout.
 
+use crate::desktop::updater::{ApplySwapOutcome, BusyWorkloadSnapshot, StagedUpdate};
 use crate::procguard::sandbox::SandboxSupport;
 use crate::terminal::TerminalListing;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,10 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.handshake",
     "daemon.ping",
     "daemon.capabilities",
+    "daemon.workload_status",
+    "daemon.drain_and_shutdown",
     "daemon.shutdown",
+    "updater.apply_staged",
     "workspace.insights",
     "workspace.worktrees",
     "codeintel.search",
@@ -37,6 +41,13 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "ptyd.list_sessions",
     "best_of_n.list",
     "best_of_n.compare",
+    "campaign.create",
+    "campaign.list",
+    "campaign.status",
+    "campaign.start",
+    "campaign.resume",
+    "campaign.cancel",
+    "campaign.land",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -175,6 +186,68 @@ impl RpcError {
         Self {
             code: -32002,
             kind: "person_only".to_string(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Daemon is draining in-flight work or applying a staged suite update.
+    pub fn daemon_draining(message: impl Into<String>) -> Self {
+        Self {
+            code: -32003,
+            kind: "daemon_draining".to_string(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Update was deferred because active host or daemon workloads are present.
+    pub fn deferred_busy(
+        message: impl Into<String>,
+        defer_reasons: Vec<String>,
+        workload: BusyWorkloadSnapshot,
+    ) -> Self {
+        Self {
+            code: -32004,
+            kind: "deferred_busy".to_string(),
+            message: message.into(),
+            data: Some(serde_json::json!({
+                "defer_reasons": defer_reasons,
+                "workload": workload,
+            })),
+        }
+    }
+
+    /// Enterprise policy forbids applying updates (or failed validation).
+    pub fn disabled_by_policy(message: impl Into<String>) -> Self {
+        Self {
+            code: -32005,
+            kind: "disabled_by_policy".to_string(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Post-swap health verification failed and backups were restored.
+    pub fn swap_rolled_back(reason: String, rollback_succeeded: bool) -> Self {
+        Self {
+            code: -32006,
+            kind: "swap_rolled_back".to_string(),
+            message: format!(
+                "post-swap health check failed ({reason}); rollback_succeeded={rollback_succeeded}"
+            ),
+            data: Some(serde_json::json!({
+                "reason": reason,
+                "rollback_succeeded": rollback_succeeded,
+            })),
+        }
+    }
+
+    /// Method is not supported over the active transport (e.g. `--serve-stdio`).
+    pub fn unsupported_transport(message: impl Into<String>) -> Self {
+        Self {
+            code: -32007,
+            kind: "unsupported_transport".to_string(),
             message: message.into(),
             data: None,
         }
@@ -359,6 +432,122 @@ pub struct BestOfNRaceParams {
     #[serde(default)]
     pub repo_path: Option<String>,
     pub race_id: String,
+}
+
+/// Parameters for `campaign.create`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignCreateParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub title: String,
+    pub max_parallel: usize,
+    pub nodes: Vec<crate::campaigns::CampaignNodeSpec>,
+}
+
+/// Parameters for `campaign.status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignStatusParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+}
+
+/// Parameters for `campaign.start` and `campaign.resume`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignStartParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    pub agreed: crate::campaigns::AgreedCampaign,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
+}
+
+/// Parameters for `campaign.cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignCancelParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Parameters for `campaign.land`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignLandParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
+}
+
+/// Internal lifecycle phase of a running `wayloded` RPC server.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonLifecyclePhase {
+    Running,
+    Draining,
+    ApplyingUpdate,
+}
+
+/// Reply returned by `daemon.workload_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonWorkloadStatusResult {
+    pub version: String,
+    pub pid: u32,
+    pub phase: DaemonLifecyclePhase,
+    pub active_rpcs: usize,
+    pub workload: BusyWorkloadSnapshot,
+    pub ready_for_update: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defer_reasons: Vec<String>,
+}
+
+/// Optional parameters for `daemon.drain_and_shutdown`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownParams {
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Reply returned by `daemon.drain_and_shutdown`. `drained` is false when the
+/// time ran out first; the daemon stops either way.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownResult {
+    pub ok: bool,
+    pub drained: bool,
+    pub shutting_down: bool,
+    pub remaining_active_rpcs: usize,
+    pub remaining_git_mutations: usize,
+    pub remaining_campaigns: usize,
+}
+
+/// Parameters for `updater.apply_staged`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterApplyStagedParams {
+    pub staged: StagedUpdate,
+    pub install_target: String,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout_ms: Option<u64>,
+}
+
+/// Reply returned by `updater.apply_staged` before `wayloded` releases its
+/// listening socket and re-execs onto the newly swapped binary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdaterApplyStagedResult {
+    /// The daemon's process, which an in-place restart keeps.
+    pub pid: u32,
+    pub outcome: ApplySwapOutcome,
+    pub restarting: bool,
+    pub restart_mode: String,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

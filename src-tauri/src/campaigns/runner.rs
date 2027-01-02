@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Runs a campaign a person started: a chain of steps, one agent at a time,
-//! each in its own worktree, ending in a verifier whose pass verdict names the
-//! commit that may land.
+//! Runs a campaign a person started: an acyclic graph of steps, in waves of at
+//! most `max_concurrency` agents, each in its own worktree. Parallel branches
+//! converge on one verifier or each end in their own; the pass verdicts name the
+//! commits that may land, and one commit lands or none does.
 //!
 //! The states of a step and who moves it:
 //!
@@ -22,16 +23,22 @@
 //! and never started or landed. A person who cancels one whose steps all passed
 //! ends it by its last step.
 //!
-//! Nothing else leaves `passed`, `failed`, `blocked` or `cancelled`, and a started
-//! campaign is never run again. A person lands a campaign whose steps all
-//! passed; the branch it was created on then fast-forwards from its base to
-//! the verified commit or nothing happens. A step still `running` in a campaign this process does not drive
-//! is shown as interrupted.
+//! Nothing else leaves `passed`, `failed`, `blocked` or `cancelled`, with one
+//! exception: a person may resume a campaign that was cut off or failed. Steps
+//! that passed keep their commits and do not run again. An author that had
+//! already committed its work when the run was cut off is taken at that commit;
+//! every other unfinished step starts over in a new worktree, and what its old
+//! one held is saved first. A plain start never does this. A person lands a
+//! campaign whose steps all passed; the branch it was created on then
+//! fast-forwards from its base to the verified commit or nothing happens. A step
+//! still `running` in a campaign this process does not drive is shown as
+//! interrupted.
 
 #![cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
 
 use super::commands::{to_dag_view, CampaignDagView};
 use super::dag::{load_supervisor, save_supervisor, CampaignDagSupervisor, NodeRole, NodeStatus};
+use super::lock::CampaignFileLock;
 use crate::ci_local::redefined_checks;
 use crate::engine::best_of_n::commit_lane_leftovers;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
@@ -40,8 +47,9 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandRequest};
 use crate::engine::lane_hooks::{
-    edit_refusal, hook_files_changed, program_refusal, unattended_hooks,
+    edit_refusal, hook_files_changed, program_refusal, unattended_hooks, WORKTREE_EDIT_ARGS,
 };
+use crate::engine::object_quarantine::{parse_merge_tree_output, MergeOutcome, ObjectQuarantine};
 use crate::engine::retired_lane::{retire_lane, LaneToSave};
 use crate::engine::worktree::{
     add_worktree_argv, add_worktree_extended, user_changed_paths_before_removal,
@@ -63,6 +71,8 @@ pub const CAMPAIGN_UPDATED_EVENT: &str = "campaign-updated";
 pub const DEFAULT_NODE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a landed campaign waits for programs still in its worktrees.
 const CLEANUP_WAIT: Duration = Duration::from_secs(10);
+/// Why a step failed that an app or daemon exit cut off. Read back on resume.
+const QUIT_WHILE_RUNNING: &str = "Waylode quit while this agent was running.";
 /// How often a running step looks for a cancel.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -170,6 +180,12 @@ pub trait CampaignNodeLauncher: Send + Sync {
         limit: Duration,
         cancel: &AtomicBool,
     ) -> CampaignAgentRun;
+
+    /// How many concurrent agent slots are currently available to this launcher.
+    /// Defaults to unbounded so mock launchers defer solely to `max_concurrency`.
+    fn available_slots(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// What a start needs: how agents run, the person's consent, and who asked.
@@ -224,6 +240,16 @@ impl ReplyCollector {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            // `codex exec --json`.
+            Some("item.completed")
+                if value.pointer("/item/type").and_then(Value::as_str) == Some("agent_message") =>
+            {
+                value
+                    .pointer("/item/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            }
             _ => return,
         };
         if !text.trim().is_empty() {
@@ -340,6 +366,7 @@ struct Claim {
     runner: Arc<CampaignRunner>,
     key: (String, String),
     cancel: Arc<AtomicBool>,
+    _file_lock: CampaignFileLock,
 }
 
 impl Drop for Claim {
@@ -419,6 +446,103 @@ fn follows_input(root: &Path, input: &str, head: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves the single input commit OID that `index` started from (for waiting
+/// steps or provenance checks). Multi-parent nodes use the host-recorded
+/// `merged_inputs` entry.
+fn recorded_node_input(sup: &CampaignDagSupervisor, index: usize) -> Result<String, String> {
+    let node = &sup.dag.nodes[index];
+    if let Some(merged) = sup.run.merged_inputs.get(&node.id) {
+        return Ok(merged.clone());
+    }
+    if node.depends_on.is_empty() {
+        return Ok(sup.dag.base_oid.clone());
+    }
+    if node.depends_on.len() == 1 {
+        return sup
+            .run
+            .commits
+            .get(&node.depends_on[0])
+            .cloned()
+            .ok_or_else(|| format!("Parent step '{}' left no commit.", node.depends_on[0]));
+    }
+    Err(format!(
+        "Multi-parent step '{}' has no recorded merged input commit.",
+        node.id
+    ))
+}
+
+/// Every step that waits for a person's commit. A wave is recorded as a whole,
+/// so while one step waits, whatever is still `Running` waits as well.
+fn waiting_steps(sup: &CampaignDagSupervisor) -> Vec<usize> {
+    if sup.run.awaiting_commit.is_none() {
+        return Vec::new();
+    }
+    let running = |n: &super::dag::CampaignNode| n.status == NodeStatus::Running;
+    (0..sup.dag.nodes.len())
+        .filter(|i| running(&sup.dag.nodes[*i]))
+        .collect()
+}
+
+/// The commit of an author step that was cut off after its work was committed:
+/// its worktree is on its branch, clean, and ahead of what the step started
+/// from. `None` means that the step has to run again. A step that failed for a
+/// reason of its own was not cut off.
+fn settled_before_the_cut(
+    root: &Path,
+    sup: &CampaignDagSupervisor,
+    index: usize,
+) -> Option<String> {
+    let node = &sup.dag.nodes[index];
+    let cut_off = match node.status {
+        NodeStatus::Running => true,
+        NodeStatus::Failed => node.error.as_deref() == Some(QUIT_WHILE_RUNNING),
+        _ => false,
+    };
+    if node.role != NodeRole::Author || !cut_off {
+        return None;
+    }
+    let (branch, lane) = (node.branch.as_deref()?, node.worktree_path.as_deref()?);
+    // Before anything is read from it; see lane_hooks.
+    if !Path::new(lane).is_dir() || program_refusal(Path::new(lane)).is_some() {
+        return None;
+    }
+    // Where such hooks run, a person commits or reads what the agent committed.
+    if sup.run.awaiting_commit.is_none() && !unattended_hooks(Path::new(lane)).is_empty() {
+        return None;
+    }
+    let input = recorded_node_input(sup, index).ok()?;
+    let head = settled_lane(lane, branch, None).ok()?;
+    (head != input && follows_input(root, &input, &head).is_ok()).then_some(head)
+}
+
+/// The one commit that lands: what the only terminal verifier passed, or a merge
+/// of what each of them passed, made once. A conflict between independent
+/// branches is an error here, before anything has moved.
+fn commit_to_land(root: &Path, sup: &CampaignDagSupervisor) -> Result<String, String> {
+    let mut passed = Vec::new();
+    for verifier in sup.dag.terminal_verifiers() {
+        let commit = sup
+            .run
+            .commits
+            .get(&verifier.id)
+            .ok_or_else(|| format!("Step '{}' has no recorded commit.", verifier.id))?;
+        passed.push((verifier.id.clone(), commit.clone()));
+    }
+    match passed.as_slice() {
+        [] => Err("The campaign has no terminal verifier step.".to_string()),
+        [(_, only)] => Ok(only.clone()),
+        _ => match &sup.run.joined_commit {
+            Some(joined) => {
+                for (_, commit) in &passed {
+                    follows_input(root, commit, joined)?;
+                }
+                Ok(joined.clone())
+            }
+            None => merge_parent_commits_quarantined(root, &sup.dag.id, "landing", &passed),
+        },
+    }
+}
+
 /// The commit a person made of the waiting step's work.
 fn committed_by_person(
     root: &Path,
@@ -429,21 +553,168 @@ fn committed_by_person(
     let (Some(branch), Some(lane)) = (&node.branch, &node.worktree_path) else {
         return Err("The waiting step has no worktree.".to_string());
     };
-    let input = match index.checked_sub(1) {
-        None => &sup.dag.base_oid,
-        Some(before) => sup
-            .run
-            .commits
-            .get(&sup.dag.nodes[before].id)
-            .ok_or("The step before it left no commit.")?,
-    };
+    let input = recorded_node_input(sup, index)?;
     let head = settled_lane(lane, branch, None)
         .map_err(|why| format!("Not yet: {why}. Commit them in {lane} first."))?;
-    if head == *input {
+    if head == input {
         return Err(format!("Not yet: nothing has been committed in {lane}."));
     }
-    follows_input(root, input, &head)?;
+    follows_input(root, &input, &head)?;
     Ok(head)
+}
+
+/// Builds a clean fan-in merge commit from 2+ parent commits:
+/// 1. Validates and folds all parent commits inside an [`ObjectQuarantine`] via
+///    `git merge-tree --write-tree` (zero main-ODB writes on conflict).
+/// 2. Materializes the verified clean tree and a single multi-parent commit into
+///    the repository ODB so the downstream worktree can check it out and
+///    `LandQueue` can fast-forward to it.
+fn merge_parent_commits_quarantined(
+    root: &Path,
+    campaign_id: &str,
+    node_id: &str,
+    parents: &[(String, String)],
+) -> Result<String, String> {
+    if parents.len() < 2 {
+        return Err("fan-in merge requires at least two parent commits".to_string());
+    }
+    for (dep_id, oid) in parents {
+        if !is_full_oid(oid) {
+            return Err(format!(
+                "parent step '{dep_id}' recorded invalid commit id {oid:?}"
+            ));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let quarantine = ObjectQuarantine::new(root)
+        .map_err(|e| format!("fan-in object quarantine setup failed: {e}"))?;
+
+    // Phase 1: prove every pairwise fold is conflict-free inside ObjectQuarantine.
+    let mut acc = parents[0].1.clone();
+    for (i, (dep_id, next_oid)) in parents.iter().enumerate().skip(1) {
+        match quarantine.merge_tree(root, &acc, next_oid, deadline) {
+            Ok(MergeOutcome::Clean { tree }) => {
+                if i + 1 < parents.len() {
+                    let msg = format!("Campaign {campaign_id}: quarantine fold for {node_id}");
+                    let commit_run = quarantine
+                        .run(
+                            root,
+                            &["commit-tree", &tree, "-p", &acc, "-p", next_oid, "-m", &msg],
+                            deadline,
+                        )
+                        .map_err(|e| format!("quarantined intermediate commit failed: {e}"))?;
+                    if !commit_run.success {
+                        return Err(format!(
+                            "quarantined intermediate commit failed: {}",
+                            String::from_utf8_lossy(&commit_run.stderr).trim()
+                        ));
+                    }
+                    let next_acc = String::from_utf8_lossy(&commit_run.stdout)
+                        .trim()
+                        .to_string();
+                    if !is_full_oid(&next_acc) {
+                        return Err(format!(
+                            "quarantined commit-tree returned invalid oid {next_acc:?}"
+                        ));
+                    }
+                    acc = next_acc;
+                }
+            }
+            Ok(MergeOutcome::Conflicted {
+                paths, paths_total, ..
+            }) => {
+                let sample: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+                return Err(format!(
+                    "Fan-in merge conflict for step '{node_id}' while merging parent '{dep_id}' ({paths_total} conflicted path(s): {}).",
+                    sample.join(", ")
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Fan-in merge failed in ObjectQuarantine for step '{node_id}' with parent '{dep_id}': {e}"
+                ));
+            }
+        }
+    }
+    drop(quarantine);
+
+    // Phase 2: materialize the clean merged tree and single multi-parent merge commit in the repo ODB.
+    let mut main_acc = parents[0].1.clone();
+    let mut final_tree = String::new();
+    for (i, (dep_id, next_oid)) in parents.iter().enumerate().skip(1) {
+        let run = git_captured(
+            root,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                &main_acc,
+                next_oid,
+            ],
+        )
+        .map_err(CommandError::into_message)?;
+        let stderr_text = String::from_utf8_lossy(&run.stderr);
+        let outcome = parse_merge_tree_output(&run.stdout, run.status_code, &stderr_text)
+            .map_err(|e| format!("merge-tree materialization failed for '{dep_id}': {e}"))?;
+        let tree = match outcome {
+            MergeOutcome::Clean { tree } => tree,
+            MergeOutcome::Conflicted { paths, .. } => {
+                return Err(format!(
+                    "Fan-in merge conflict during materialization for '{node_id}': {}",
+                    paths.join(", ")
+                ));
+            }
+        };
+        if i + 1 < parents.len() {
+            let msg = format!("Campaign {campaign_id}: intermediate merge for {node_id}");
+            let commit = git_text(
+                root,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &main_acc,
+                    "-p",
+                    next_oid,
+                    "-m",
+                    &msg,
+                ],
+            )
+            .map_err(CommandError::into_message)?;
+            main_acc = commit.trim().to_string();
+        } else {
+            final_tree = tree;
+        }
+    }
+
+    let parent_names: Vec<&str> = parents.iter().map(|(id, _)| id.as_str()).collect();
+    let merge_msg = format!(
+        "Campaign {campaign_id}: merge {} for {node_id}",
+        parent_names.join(", ")
+    );
+    let mut args: Vec<&str> = Vec::with_capacity(4 + parents.len() * 2);
+    args.push("commit-tree");
+    args.push(&final_tree);
+    for (_, oid) in parents {
+        args.push("-p");
+        args.push(oid.as_str());
+    }
+    args.push("-m");
+    args.push(&merge_msg);
+
+    let merged_oid = git_text(root, &args)
+        .map_err(CommandError::into_message)?
+        .trim()
+        .to_string();
+    if !is_full_oid(&merged_oid) {
+        return Err(format!(
+            "commit-tree produced invalid merge commit id {merged_oid:?}"
+        ));
+    }
+    Ok(merged_oid)
 }
 
 /// The step's task, with what the runner needs of its agent.
@@ -520,6 +791,21 @@ impl CampaignRunner {
         lock(&self.live).contains_key(&(repo_path.to_string(), campaign_id.to_string()))
     }
 
+    /// How many campaigns this process is running or landing now.
+    pub fn live_count(&self) -> usize {
+        lock(&self.live).len()
+    }
+
+    /// [`Self::shut_down`], then waits up to `limit` for every campaign to have
+    /// stopped its agents and saved where it was.
+    pub fn shut_down_and_wait(&self, limit: Duration) {
+        self.shut_down();
+        let deadline = Instant::now() + limit;
+        while self.live_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// For the app's exit: starts no further step and tells running ones to stop.
     pub fn shut_down(&self) {
         self.closing.store(true, Ordering::Release);
@@ -537,11 +823,13 @@ impl CampaignRunner {
                 "Campaign '{campaign_id}' is already running or landing."
             )));
         }
+        let file_lock = CampaignFileLock::run(Path::new(repo), campaign_id)?;
         live.insert(key.clone(), Arc::clone(&cancel));
         Ok(Claim {
             runner: Arc::clone(self),
             key,
             cancel,
+            _file_lock: file_lock,
         })
     }
 
@@ -566,6 +854,7 @@ impl CampaignRunner {
     ) -> Result<(CampaignDagSupervisor, T), CommandError> {
         let (sup, out) = {
             let _store = lock(&self.store);
+            let _file_lock = CampaignFileLock::state(Path::new(repo))?;
             let mut sup = self.load(repo, campaign_id)?;
             let out = change(&mut sup)?;
             save_supervisor(&sup).map_err(|e| CommandError::plain(e.to_string()))?;
@@ -595,6 +884,31 @@ impl CampaignRunner {
         agreed: &AgreedCampaign,
         launch: CampaignLaunch,
     ) -> Result<CampaignDagSupervisor, CommandError> {
+        self.start_or_resume_campaign(repo_path, campaign_id, agreed, launch, false)
+    }
+
+    /// Resumes an interrupted or failed campaign from its last passed checkpoint:
+    /// verifies passed commits, releases stale leases, cleans up interrupted
+    /// lanes, resets interrupted/failed/blocked nodes to `Pending`, and resumes
+    /// wave scheduling without rerunning `Passed` nodes.
+    pub(crate) fn resume_campaign(
+        self: &Arc<Self>,
+        repo_path: &str,
+        campaign_id: &str,
+        agreed: &AgreedCampaign,
+        launch: CampaignLaunch,
+    ) -> Result<CampaignDagSupervisor, CommandError> {
+        self.start_or_resume_campaign(repo_path, campaign_id, agreed, launch, true)
+    }
+
+    fn start_or_resume_campaign(
+        self: &Arc<Self>,
+        repo_path: &str,
+        campaign_id: &str,
+        agreed: &AgreedCampaign,
+        launch: CampaignLaunch,
+        allow_checkpoint_resume: bool,
+    ) -> Result<CampaignDagSupervisor, CommandError> {
         // The consent is spent here; every step carries proof of it.
         let CampaignLaunch {
             launcher,
@@ -609,22 +923,36 @@ impl CampaignRunner {
             )));
         }
         let claim = self.claim(&repo, campaign_id)?;
-        let (sup, ()) = self.update(&repo, campaign_id, |sup| {
+        let (sup, stale_lanes) = self.update(&repo, campaign_id, |sup| {
             if sup.run.imported {
                 return Err(not_on_an_imported_record("started"));
             }
             // A campaign waiting for the person's commit goes on where it was.
             let waiting = sup.run.awaiting_commit.clone();
-            let resumes = waiting.as_ref().is_some_and(|id| {
+            let resumes_waiting = waiting.as_ref().is_some_and(|id| {
                 sup.dag.nodes.iter().all(|n| match n.status {
                     NodeStatus::Passed | NodeStatus::Pending => true,
-                    NodeStatus::Running => n.id == *id,
+                    NodeStatus::Running => n.role == NodeRole::Author,
                     _ => false,
-                })
+                }) && sup
+                    .dag
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == *id && n.status == NodeStatus::Running)
             });
             let fresh = sup.run.started_at_ms.is_none()
                 && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Pending);
-            if sup.landed || !(fresh || resumes) {
+            let resumable_checkpoint = allow_checkpoint_resume
+                && !sup.landed
+                && sup.run.started_at_ms.is_some()
+                && !sup
+                    .dag
+                    .nodes
+                    .iter()
+                    .any(|n| n.status == NodeStatus::Cancelled)
+                && !sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed);
+
+            if sup.landed || !(fresh || resumes_waiting || resumable_checkpoint) {
                 return Err(CommandError::plain(format!(
                     "Campaign '{campaign_id}' was already started or cancelled. It does not run again; create a new one."
                 )));
@@ -652,15 +980,105 @@ impl CampaignRunner {
                     short(&sup.dag.base_oid)
                 )));
             }
-            if let Some(id) = &waiting {
-                let index = sup.dag.nodes.iter().position(|n| n.id == *id);
-                let index = index.ok_or_else(|| CommandError::plain("That step is gone."))?;
-                committed_by_person(&root, sup, index).map_err(CommandError::plain)?;
+            if resumes_waiting {
+                for index in waiting_steps(sup) {
+                    committed_by_person(&root, sup, index).map_err(CommandError::plain)?;
+                }
+            }
+            let mut stale_lanes = Vec::new();
+            let mut recovered = Vec::new();
+            if resumable_checkpoint && !resumes_waiting {
+                // Verify every previously passed step's commit still exists in Git.
+                for node in sup
+                    .dag
+                    .nodes
+                    .iter()
+                    .filter(|n| n.status == NodeStatus::Passed)
+                {
+                    let Some(oid) = sup.run.commits.get(&node.id) else {
+                        return Err(CommandError::plain(format!(
+                            "Cannot resume campaign '{campaign_id}': passed step '{}' has no recorded commit.",
+                            node.id
+                        )));
+                    };
+                    if !is_full_oid(oid) {
+                        return Err(CommandError::plain(format!(
+                            "Cannot resume campaign '{campaign_id}': passed step '{}' has invalid commit {oid:?}.",
+                            node.id
+                        )));
+                    }
+                    oid_of(&root, &format!("{oid}^{{commit}}")).map_err(|why| {
+                        CommandError::plain(format!(
+                            "Cannot resume campaign '{campaign_id}': passed step '{}' commit {} is missing: {why}",
+                            node.id,
+                            short(oid)
+                        ))
+                    })?;
+                }
+                for index in 0..sup.dag.nodes.len() {
+                    let Some(head) = settled_before_the_cut(&root, sup, index) else {
+                        continue;
+                    };
+                    let id = sup.dag.nodes[index].id.clone();
+                    sup.adopt_recovered_author(&id, &head, ids::now_millis())
+                        .map_err(|e| CommandError::plain(e.to_string()))?;
+                    recovered.push(format!(
+                        "Step '{id}' had committed its work when it was cut off. It was not run again: {} goes on to the verifier.",
+                        short(&head)
+                    ));
+                }
+                let (_reset_ids, lanes) = sup
+                    .prepare_resume(ids::now_millis())
+                    .map_err(|e| CommandError::plain(e.to_string()))?;
+                stale_lanes = lanes;
             }
             sup.run.started_at_ms.get_or_insert_with(ids::now_millis);
-            sup.run.notes.clear();
-            Ok(())
+            sup.run.notes = recovered;
+            Ok(stale_lanes)
         })?;
+
+        if !stale_lanes.is_empty() {
+            let mut wait = CLEANUP_WAIT;
+            let lane_group = format!("campaign-{campaign_id}");
+            let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(route, &root, argv);
+            let mut notes = Vec::new();
+            for (node_id, branch, worktree_path) in stale_lanes {
+                let (Some(branch), Some(lane)) = (branch, worktree_path) else {
+                    continue;
+                };
+                let retired = retire_lane(
+                    &repo,
+                    &LaneToSave {
+                        race_id: &lane_group,
+                        candidate_id: &node_id,
+                        branch: &branch,
+                        worktree_path: &lane,
+                        base_oid: &sup.dag.base_oid,
+                        unsaved: &[],
+                    },
+                    &mut wait,
+                    &mut gate,
+                );
+                if !retired.saved.refs.is_empty() {
+                    notes.push(format!(
+                        "What step '{node_id}' had left before it ran again is saved under {}.",
+                        retired.saved.refs.join(", ")
+                    ));
+                }
+                if let Some(oid) = retired.unsaved {
+                    notes.push(format!(
+                        "Commit {oid} lost its branch and couldn't be saved."
+                    ));
+                }
+                notes.extend(retired.errors);
+            }
+            if !notes.is_empty() {
+                self.update(&repo, campaign_id, |sup| {
+                    sup.run.notes.extend(notes);
+                    Ok(())
+                })?;
+            }
+        }
 
         let runner = Arc::clone(self);
         let id = campaign_id.to_string();
@@ -679,7 +1097,9 @@ impl CampaignRunner {
         Ok(sup)
     }
 
-    /// Runs the steps in order until one does not pass.
+    /// Runs ready DAG waves concurrently up to `max_concurrency` and available
+    /// launcher slots until all nodes pass, a step pauses for a person's commit,
+    /// or no more ready nodes can run.
     fn drive(
         &self,
         claim: &Claim,
@@ -689,79 +1109,204 @@ impl CampaignRunner {
         consent: &CampaignNodeConsent,
         route: HostRoute,
     ) {
-        let Ok(sup) = self.load(repo, campaign_id) else {
-            return;
-        };
-        for (index, node) in sup.dag.nodes.iter().enumerate() {
+        loop {
             if claim.cancel.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
                 return;
             }
-            let node_id = node.id.as_str();
             let Ok(now) = self.load(repo, campaign_id) else {
                 return;
             };
-            if now.dag.nodes[index].status == NodeStatus::Passed {
-                continue;
-            }
-            let outcome = if now.run.awaiting_commit.as_deref() == Some(node_id) {
-                committed_by_person(Path::new(repo), &now, index).map(Some)
-            } else {
-                let started = self.update(repo, campaign_id, |sup| {
-                    // Asked for the research hooks that watch scheduling.
-                    let _ = sup.ready_nodes();
-                    sup.start_node(node_id, ids::now_millis())
-                        .map(|_| ())
-                        .map_err(|e| CommandError::plain(e.to_string()))
+
+            // 1. If a step was waiting for the person's commit, settle it first.
+            if let Some(waiting_id) = now.run.awaiting_commit.clone() {
+                let Some(index) = now.dag.nodes.iter().position(|n| n.id == waiting_id) else {
+                    return;
+                };
+                let outcome = committed_by_person(Path::new(repo), &now, index).map(Some);
+                let completed = self.update(repo, campaign_id, |sup| {
+                    let running = sup
+                        .dag
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == waiting_id && n.status == NodeStatus::Running);
+                    if !running {
+                        return Ok(false);
+                    }
+                    let (passed, why) = match outcome {
+                        Ok(Some(commit)) => {
+                            sup.run.commits.insert(waiting_id.clone(), commit);
+                            (true, None)
+                        }
+                        Ok(None) => return Ok(false),
+                        Err(why) => (false, Some(why)),
+                    };
+                    sup.complete_node(&waiting_id, passed, None, why, ids::now_millis())
+                        .map_err(|e| CommandError::plain(e.to_string()))?;
+                    // Another step of the same wave may wait too: it is next.
+                    sup.run.awaiting_commit = waiting_steps(sup)
+                        .first()
+                        .map(|i| sup.dag.nodes[*i].id.clone());
+                    Ok(passed)
                 });
-                if started.is_err() {
+                match completed {
+                    Ok((sup, true)) => {
+                        if sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed) {
+                            self.name_what_landing_touches(repo, &sup);
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok((_, false)) => return,
+                    Err(why) => {
+                        let why = why.into_message();
+                        log::warn!(target: "campaigns", "campaign {campaign_id} stopped at {waiting_id}: {why}");
+                        return;
+                    }
+                }
+            }
+
+            // 2. Poll ready_nodes() (which invokes Study 010 select_campaign_ready_nodes)
+            //    and start a wave bounded by max_concurrency and available launcher slots.
+            let slot_cap = launcher.available_slots();
+            if slot_cap == 0 {
+                log::warn!(target: "campaigns", "campaign {campaign_id} stopped: no available agent slots");
+                return;
+            }
+            let wave_result = self.update(repo, campaign_id, |sup| {
+                let ready = sup.ready_nodes();
+                let mut wave: Vec<(String, usize)> = Vec::new();
+                for node_id in ready.into_iter().take(slot_cap) {
+                    let Some(idx) = sup.dag.nodes.iter().position(|n| n.id == node_id) else {
+                        continue;
+                    };
+                    match sup.start_node(&node_id, ids::now_millis()) {
+                        Ok(_) => wave.push((node_id, idx)),
+                        Err(_) if !wave.is_empty() => {
+                            // Formal lease conflict or concurrency cap hit after starting
+                            // at least one node: defer remaining nodes to the next wave.
+                            break;
+                        }
+                        Err(e) => return Err(CommandError::plain(e.to_string())),
+                    }
+                }
+                Ok(wave)
+            });
+
+            let (sup_after_start, wave) = match wave_result {
+                Ok(v) => v,
+                Err(why) => {
+                    log::warn!(target: "campaigns", "campaign {campaign_id} failed to schedule wave: {}", why.into_message());
                     return;
                 }
-                self.run_node(claim, repo, campaign_id, index, launcher, consent, route)
             };
-            let passed = self.update(repo, campaign_id, |sup| {
-                // A cancel that came meanwhile stands.
-                let running = sup
+
+            if wave.is_empty() {
+                if sup_after_start
                     .dag
                     .nodes
                     .iter()
-                    .any(|n| n.id == node_id && n.status == NodeStatus::Running);
-                if !running {
-                    return Ok(false);
+                    .all(|n| n.status == NodeStatus::Passed)
+                {
+                    self.name_what_landing_touches(repo, &sup_after_start);
                 }
-                let (passed, why) = match outcome {
-                    Ok(Some(commit)) => {
-                        sup.run.commits.insert(node_id.to_string(), commit);
-                        (true, None)
+                return;
+            }
+
+            // 3. Execute all nodes in this wave concurrently.
+            let outcomes: Vec<(String, usize, Result<Option<String>, String>)> = if wave.len() == 1
+            {
+                let (node_id, index) = &wave[0];
+                let res = self.run_node(claim, repo, campaign_id, *index, launcher, consent, route);
+                vec![(node_id.clone(), *index, res)]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = wave
+                        .iter()
+                        .map(|(node_id, index)| {
+                            let node_id = node_id.clone();
+                            let index = *index;
+                            scope.spawn(move || {
+                                let res = self.run_node(
+                                    claim,
+                                    repo,
+                                    campaign_id,
+                                    index,
+                                    launcher,
+                                    consent,
+                                    route,
+                                );
+                                (node_id, index, res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .zip(&wave)
+                        .map(|(handle, (node_id, index))| {
+                            handle.join().unwrap_or_else(|_| {
+                                (
+                                    node_id.clone(),
+                                    *index,
+                                    Err("campaign worker thread panicked".to_string()),
+                                )
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+            // 4. Persist all wave outcomes atomically.
+            let applied = self.update(repo, campaign_id, |sup| {
+                let mut paused_for_commit = false;
+                for (node_id, index, outcome) in outcomes {
+                    let running = sup
+                        .dag
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == node_id && n.status == NodeStatus::Running);
+                    if !running {
+                        continue;
                     }
-                    Ok(None) => {
-                        sup.run.awaiting_commit = Some(node_id.to_string());
-                        let lane = sup.dag.nodes[index]
-                            .worktree_path
-                            .clone()
-                            .unwrap_or_default();
-                        sup.run.notes.push(format!(
-                            "Waiting for you: this repository runs its own Git hooks ({}). Look at the changes in {lane}, commit them yourself there, then press Continue.",
-                            unattended_hooks(Path::new(&lane)).join(", ")
-                        ));
-                        return Ok(false);
-                    }
-                    Err(why) => (false, Some(why)),
-                };
-                sup.run.awaiting_commit = None;
-                sup.complete_node(node_id, passed, None, why, ids::now_millis())
-                    .map_err(|e| CommandError::plain(e.to_string()))?;
-                Ok(passed)
+                    let (passed, why) = match outcome {
+                        Ok(Some(commit)) => {
+                            sup.run.commits.insert(node_id.clone(), commit);
+                            (true, None)
+                        }
+                        Ok(None) => {
+                            // The first one is named; the others wait with it.
+                            sup.run.awaiting_commit.get_or_insert(node_id.clone());
+                            let lane = sup.dag.nodes[index]
+                                .worktree_path
+                                .clone()
+                                .unwrap_or_default();
+                            sup.run.notes.push(format!(
+                                "Waiting for you: this repository runs its own Git hooks ({}). Look at the changes in {lane}, commit them yourself there, then press Continue.",
+                                unattended_hooks(Path::new(&lane)).join(", ")
+                            ));
+                            paused_for_commit = true;
+                            continue;
+                        }
+                        Err(why) => (false, Some(why)),
+                    };
+                    sup.complete_node(&node_id, passed, None, why, ids::now_millis())
+                        .map_err(|e| CommandError::plain(e.to_string()))?;
+                }
+                Ok(paused_for_commit)
             });
-            match passed {
-                Ok((sup, true)) => {
-                    if index + 1 == sup.dag.nodes.len() {
+
+            match applied {
+                Ok((sup, paused_for_commit)) => {
+                    if paused_for_commit {
+                        return;
+                    }
+                    if sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed) {
                         self.name_what_landing_touches(repo, &sup);
+                        return;
                     }
                 }
-                Ok((_, false)) => return,
                 Err(why) => {
                     let why = why.into_message();
-                    log::warn!(target: "campaigns", "campaign {campaign_id} stopped at {node_id}: {why}");
+                    log::warn!(target: "campaigns", "campaign {campaign_id} wave update failed: {why}");
                     return;
                 }
             }
@@ -771,14 +1316,21 @@ impl CampaignRunner {
     /// Says before Land what the verified change does to the checks and hooks.
     fn name_what_landing_touches(&self, repo: &str, sup: &CampaignDagSupervisor) {
         let root = Path::new(repo);
-        let Some(commit) = sup
-            .dag
-            .nodes
-            .last()
-            .and_then(|n| sup.run.commits.get(&n.id))
-        else {
-            return;
+        let commit = match commit_to_land(root, sup) {
+            Ok(commit) => commit,
+            Err(why) => {
+                let note = format!("Land will refuse: {why}");
+                if let Err(why) = self.update(repo, &sup.dag.id, |sup| {
+                    sup.run.notes.push(note);
+                    Ok(())
+                }) {
+                    log::warn!(target: "campaigns", "{}", why.into_message());
+                }
+                return;
+            }
         };
+        let commit = commit.as_str();
+        let joined = (sup.dag.terminal_verifiers().len() > 1).then(|| commit.to_string());
         let base = &sup.dag.base_oid;
         let mut notes = Vec::new();
         match redefined_checks(root, base, Some(commit)) {
@@ -819,10 +1371,11 @@ impl CampaignRunner {
                 why.into_message()
             )),
         }
-        if notes.is_empty() {
+        if notes.is_empty() && joined.is_none() {
             return;
         }
         if let Err(why) = self.update(repo, &sup.dag.id, |sup| {
+            sup.run.joined_commit = joined;
             sup.run.notes.extend(notes);
             Ok(())
         }) {
@@ -846,16 +1399,32 @@ impl CampaignRunner {
         let plain = CommandError::into_message;
         let sup = self.load(repo, campaign_id).map_err(plain)?;
         let node = sup.dag.nodes[index].clone();
-        let input = match index.checked_sub(1) {
-            None => sup.dag.base_oid.clone(),
-            Some(before) => sup
+        let root = Path::new(repo);
+        let (input, merged_input) = if node.depends_on.is_empty() {
+            (sup.dag.base_oid.clone(), None)
+        } else if node.depends_on.len() == 1 {
+            let dep_id = &node.depends_on[0];
+            let commit = sup
                 .run
                 .commits
-                .get(&sup.dag.nodes[before].id)
+                .get(dep_id)
                 .cloned()
-                .ok_or("the step before it left no commit")?,
+                .ok_or_else(|| format!("parent step '{dep_id}' left no commit"))?;
+            (commit, None)
+        } else {
+            let mut parents = Vec::with_capacity(node.depends_on.len());
+            for dep_id in &node.depends_on {
+                let commit = sup
+                    .run
+                    .commits
+                    .get(dep_id)
+                    .cloned()
+                    .ok_or_else(|| format!("parent step '{dep_id}' left no commit"))?;
+                parents.push((dep_id.clone(), commit));
+            }
+            let merged = merge_parent_commits_quarantined(root, campaign_id, &node.id, &parents)?;
+            (merged.clone(), Some(merged))
         };
-        let root = Path::new(repo);
         let branch = format!("campaign/{campaign_id}/{}", node.id);
         validate_ref_name(&branch).map_err(plain)?;
         let parent = root.join(".gitpulse").join("campaigns").join(campaign_id);
@@ -870,9 +1439,14 @@ impl CampaignRunner {
                 .path;
         // On disk before the agent starts, so that it can be found whatever happens.
         self.update(repo, campaign_id, |sup| {
-            let node = &mut sup.dag.nodes[index];
-            node.branch = Some(branch.clone());
-            node.worktree_path = Some(lane.clone());
+            let node_mut = &mut sup.dag.nodes[index];
+            node_mut.branch = Some(branch.clone());
+            node_mut.worktree_path = Some(lane.clone());
+            if let Some(merged) = &merged_input {
+                sup.run
+                    .merged_inputs
+                    .insert(node.id.clone(), merged.clone());
+            }
             Ok(())
         })
         .map_err(plain)?;
@@ -916,7 +1490,7 @@ impl CampaignRunner {
             ));
         }
         if self.closing.load(Ordering::Acquire) {
-            return Err("Waylode quit while this agent was running.".to_string());
+            return Err(QUIT_WHILE_RUNNING.to_string());
         }
         let reply = run.reply?;
         // Refused by the repository's hooks or settings; see lane_hooks.
@@ -966,8 +1540,10 @@ impl CampaignRunner {
     }
 
     /// Cancels every step that has not finished and stops the running agent.
-    /// A campaign is one chain, so cancelling a step cancels what needs it;
+    /// What lands needs every step, so cancelling one cancels the campaign;
     /// `node_id` names the step the person pressed, which must not be finished.
+    /// Refused while another process runs or lands the campaign: its agents
+    /// could not be stopped from here.
     pub fn cancel_node(
         &self,
         repo_path: &str,
@@ -976,6 +1552,11 @@ impl CampaignRunner {
         reason: Option<String>,
     ) -> Result<CampaignDagSupervisor, CommandError> {
         let (_, repo) = open(repo_path)?;
+        let _held = if self.is_live(&repo, campaign_id) {
+            None
+        } else {
+            Some(CampaignFileLock::run(Path::new(&repo), campaign_id)?)
+        };
         let open_step =
             |status: NodeStatus| matches!(status, NodeStatus::Running | NodeStatus::Pending);
         let (sup, ()) = self.update(&repo, campaign_id, |sup| {
@@ -1027,8 +1608,10 @@ impl CampaignRunner {
     }
 
     /// Lands a verified campaign on the branch it was created on, by
-    /// fast-forwarding it to the commit the verifier passed, after the
-    /// repository's CI steps passed on that commit. Then retires the lanes.
+    /// fast-forwarding it to one commit, after the repository's CI steps passed
+    /// on that commit: the one the verifier passed, or a merge of what each
+    /// independent branch's verifier passed. Every branch lands or none does.
+    /// Then retires the lanes.
     pub(crate) fn land_campaign(
         self: &Arc<Self>,
         repo_path: &str,
@@ -1058,10 +1641,13 @@ impl CampaignRunner {
                 .cloned()
                 .ok_or_else(|| refused(format!("Step '{id}' has no recorded commit.")))
         };
-        let commit = match sup.dag.nodes.last() {
-            Some(last) => commit_of(&last.id)?,
-            None => return Err(refused("The campaign has no steps.".to_string())),
-        };
+        // In the order of the campaign; `check_runnable` has seen at least one.
+        let verified: Vec<String> = sup
+            .dag
+            .terminal_verifiers()
+            .iter()
+            .map(|n| n.branch.clone().unwrap_or_default())
+            .collect();
 
         if sup.run.started_at_ms.is_none() {
             return Err(refused(
@@ -1070,9 +1656,18 @@ impl CampaignRunner {
         }
 
         // Each lane still holds what was checked, nothing newer, and the
-        // host-recorded commit provenance chain from base -> author -> verifier is intact.
-        let mut expected_input = sup.dag.base_oid.clone();
-        for node in &sup.dag.nodes {
+        // host-recorded commit provenance DAG from base -> authors -> verifiers is intact.
+        let topo = sup
+            .dag
+            .validate()
+            .map_err(|e| refused(format!("Invalid campaign DAG: {e}")))?;
+        for node_id in &topo {
+            let node = sup
+                .dag
+                .nodes
+                .iter()
+                .find(|n| n.id == *node_id)
+                .ok_or_else(|| refused(format!("Step '{node_id}' is missing from DAG.")))?;
             if node.started_at_ms.is_none() || node.finished_at_ms.is_none() {
                 return Err(refused(format!(
                     "Step '{}' is missing host-recorded execution timestamps.",
@@ -1080,8 +1675,31 @@ impl CampaignRunner {
                 )));
             }
             let checked = commit_of(&node.id)?;
+            let parent_commits: Vec<String> = if node.depends_on.is_empty() {
+                vec![sup.dag.base_oid.clone()]
+            } else {
+                let mut ps = Vec::with_capacity(node.depends_on.len());
+                for dep in &node.depends_on {
+                    ps.push(commit_of(dep)?);
+                }
+                ps
+            };
             match node.role {
                 NodeRole::Author => {
+                    let expected_input = if parent_commits.len() == 1 {
+                        parent_commits[0].clone()
+                    } else {
+                        sup.run
+                            .merged_inputs
+                            .get(&node.id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                refused(format!(
+                                    "Multi-parent author step '{}' is missing its merged input record.",
+                                    node.id
+                                ))
+                            })?
+                    };
                     if checked == expected_input {
                         return Err(refused(format!(
                             "Author step '{}' recorded no commit beyond {}.",
@@ -1089,21 +1707,52 @@ impl CampaignRunner {
                             short(&expected_input)
                         )));
                     }
-                    follows_input(&root, &expected_input, &checked).map_err(|why| {
-                        refused(format!(
-                            "Author step '{}' provenance invalid: {why}",
-                            node.id
-                        ))
-                    })?;
+                    for parent_oid in &parent_commits {
+                        follows_input(&root, parent_oid, &checked).map_err(|why| {
+                            refused(format!(
+                                "Author step '{}' provenance invalid: {why}",
+                                node.id
+                            ))
+                        })?;
+                    }
                 }
                 NodeRole::Verifier => {
-                    if checked != expected_input {
-                        return Err(refused(format!(
-                            "Verifier step '{}' recorded commit {}, which does not match upstream {}.",
-                            node.id,
-                            short(&checked),
-                            short(&expected_input)
-                        )));
+                    if parent_commits.len() == 1 {
+                        if checked != parent_commits[0] {
+                            return Err(refused(format!(
+                                "Verifier step '{}' recorded commit {}, which does not match upstream {}.",
+                                node.id,
+                                short(&checked),
+                                short(&parent_commits[0])
+                            )));
+                        }
+                    } else {
+                        let expected_merged = sup
+                            .run
+                            .merged_inputs
+                            .get(&node.id)
+                            .ok_or_else(|| {
+                                refused(format!(
+                                    "Multi-parent verifier step '{}' is missing its merged input record.",
+                                    node.id
+                                ))
+                            })?;
+                        if checked != *expected_merged {
+                            return Err(refused(format!(
+                                "Verifier step '{}' recorded commit {}, which does not match merged upstream {}.",
+                                node.id,
+                                short(&checked),
+                                short(expected_merged)
+                            )));
+                        }
+                        for parent_oid in &parent_commits {
+                            follows_input(&root, parent_oid, &checked).map_err(|why| {
+                                refused(format!(
+                                    "Verifier step '{}' provenance invalid: {why}",
+                                    node.id
+                                ))
+                            })?;
+                        }
                     }
                 }
             }
@@ -1131,7 +1780,6 @@ impl CampaignRunner {
             if !removed {
                 settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
             }
-            expected_input = checked;
         }
 
         let author = sup
@@ -1141,7 +1789,26 @@ impl CampaignRunner {
             .rev()
             .find(|n| n.role == NodeRole::Author)
             .ok_or_else(|| refused("The campaign has no author step.".to_string()))?;
-        let branch = author.branch.clone().unwrap_or_default();
+        let Some(first) = verified.first() else {
+            return Err(refused(
+                "The campaign has no terminal verifier step.".to_string(),
+            ));
+        };
+        // With several, a label: no branch of that name can exist beside
+        // `campaign/<id>/<step>`.
+        let branch = if verified.len() == 1 {
+            first.clone()
+        } else {
+            format!("campaign/{campaign_id}")
+        };
+        let commit = commit_to_land(&root, &sup).map_err(refused)?;
+        if verified.len() > 1 && sup.run.joined_commit.is_none() {
+            // Kept, so that a second try lands the same commit.
+            self.update(&repo, campaign_id, |sup| {
+                sup.run.joined_commit = Some(commit.clone());
+                Ok(())
+            })?;
+        }
         let target =
             sup.run.target_branch.clone().ok_or_else(|| {
                 refused("This campaign records no branch to land on.".to_string())
@@ -1172,15 +1839,18 @@ impl CampaignRunner {
         };
         if !redefined.is_empty() {
             return Err(refused(format!(
-                "This campaign changes what the check before landing runs: {}. A campaign does not choose its own checks. Read the change with git diff {} {}, and if you want it, merge {branch} yourself.",
+                "This campaign changes what the check before landing runs: {}. A campaign does not choose its own checks. Read the change with git diff {} {}, and if you want it, merge {} yourself.",
                 redefined.join(", "),
                 short(&base),
-                short(&commit)
+                short(&commit),
+                verified.join(", ")
             )));
         }
 
         let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(route, &root, argv);
-        gate(&GateArgv::plain_args(&["merge", "--no-edit", &branch]))?;
+        let mut merge = vec!["merge", "--no-edit"];
+        merge.extend(verified.iter().map(String::as_str));
+        gate(&GateArgv::plain_args(&merge))?;
         let session = session_for(campaign_id, &author.id, &author.launcher, &branch);
         let mut request = LandRequest::new(&root, &branch, &target, &commit);
         request.only_from = Some(base);
@@ -1312,6 +1982,162 @@ pub fn shared_campaign_runner() -> &'static Arc<CampaignRunner> {
     RUNNER.get_or_init(|| Arc::new(CampaignRunner::new()))
 }
 
+/// Most of an agent's error output that a failed step's reason quotes.
+const AGENT_STDERR_BYTES: u64 = 4 * 1024;
+/// How long output is read for once the agent and its children are gone.
+const LAST_OUTPUT_WAIT: Duration = Duration::from_secs(2);
+
+/// What a headless agent is started with. The prompt comes before the lists of
+/// tools, which take every argument after them.
+fn headless_args(
+    launcher: &str,
+    role: NodeRole,
+    may_edit: bool,
+    prompt: &str,
+) -> Result<Vec<String>, String> {
+    let mut args: Vec<&str> = Vec::new();
+    match launcher {
+        "claude" => {
+            args.extend(["-p", prompt, "--output-format", "stream-json", "--verbose"]);
+            args.extend(["--permission-mode", "dontAsk"]);
+            if role == NodeRole::Author && may_edit {
+                args.extend(WORKTREE_EDIT_ARGS);
+            }
+        }
+        "codex" => {
+            let sandbox = match role {
+                NodeRole::Author => "workspace-write",
+                NodeRole::Verifier => "read-only",
+            };
+            args.extend(["exec", "--json", "-s", sandbox, "--", prompt]);
+        }
+        other => return Err(format!("'{other}' cannot run campaign steps")),
+    }
+    Ok(args.into_iter().map(str::to_string).collect())
+}
+
+/// Headless [`CampaignNodeLauncher`] adapter used by `waylode daemon` and the
+/// direct CLI to run campaign steps via local `claude` or `codex` CLIs without
+/// the desktop GUI.
+#[derive(Debug, Default)]
+pub struct HeadlessCampaignLauncher;
+
+impl HeadlessCampaignLauncher {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CampaignNodeLauncher for HeadlessCampaignLauncher {
+    fn run(
+        &self,
+        req: CampaignNodeLaunchRequest,
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> CampaignAgentRun {
+        use std::io::{BufRead, BufReader, Read};
+
+        let never_ran = |why: String| CampaignAgentRun {
+            reply: Err(why),
+            still_running: None,
+        };
+        let lane = Path::new(&req.worktree_path);
+        let may_edit = req.role == NodeRole::Author && edit_refusal(lane).is_none();
+        let args = match headless_args(&req.launcher, req.role, may_edit, &req.prompt) {
+            Ok(args) => args,
+            Err(why) => return never_ran(why),
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let path = std::env::var_os("PATH");
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let mut cmd = crate::engine::process::build_capture_command(
+            &req.launcher,
+            &args,
+            Some(lane),
+            &[],
+            path.as_deref(),
+            home.as_deref(),
+        );
+        // In a process group of its own, so that what it starts ends with it.
+        let (mut child, group) = match crate::procguard::spawn(
+            &mut cmd,
+            "campaign agent",
+            crate::procguard::Ownership::Owned,
+        ) {
+            Ok(started) => started,
+            Err(e) => return never_ran(format!("failed to spawn {}: {e}", req.launcher)),
+        };
+
+        // Both pipes are read to their end: an agent blocked on a full one
+        // would sit there until the time limit. Nobody joins the readers, which
+        // a process that left the group with a pipe open could hold up.
+        let (said, reply_text) = mpsc::channel();
+        if let Some(out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut collector = ReplyCollector::default();
+                for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+                    collector.feed(&String::from_utf8_lossy(&line));
+                }
+                let _ = said.send(collector.reply());
+            });
+        }
+        let (complained, complaint) = mpsc::channel();
+        if let Some(mut err) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let _ = err.by_ref().take(AGENT_STDERR_BYTES).read_to_end(&mut head);
+                let _ = complained.send(String::from_utf8_lossy(&head).trim().to_string());
+                let _ = std::io::copy(&mut err, &mut std::io::sink());
+            });
+        }
+
+        let began = Instant::now();
+        let stopped = loop {
+            if group.exited(&mut child) {
+                break None;
+            }
+            if cancel.load(Ordering::Acquire) {
+                break Some("cancelled".to_string());
+            }
+            if began.elapsed() >= limit {
+                break Some(format!(
+                    "ran past the time limit of {} seconds and was stopped",
+                    limit.as_secs()
+                ));
+            }
+            std::thread::sleep(CANCEL_POLL);
+        };
+        // Also after a turn that ended by itself: what it left running in the
+        // background would go on changing the worktree.
+        let status = match group.stop_and_reap(&mut child, Duration::ZERO) {
+            Ok(status) => status,
+            Err(e) => {
+                let why = format!("{} could not be stopped: {e}", req.launcher);
+                return CampaignAgentRun {
+                    reply: Err(stopped.unwrap_or_else(|| why.clone())),
+                    still_running: Some(why),
+                };
+            }
+        };
+        let reply = match stopped {
+            Some(why) => Err(why),
+            None if status.success() => Ok(reply_text
+                .recv_timeout(LAST_OUTPUT_WAIT)
+                .unwrap_or_default()),
+            None => {
+                let why = complaint.recv_timeout(LAST_OUTPUT_WAIT).unwrap_or_default();
+                Err(format!("{} exited with {status}. {why}", req.launcher)
+                    .trim_end()
+                    .to_string())
+            }
+        };
+        CampaignAgentRun {
+            reply,
+            still_running: None,
+        }
+    }
+}
+
 /// Runs each step in a Mavi session.
 #[cfg(feature = "gui")]
 pub struct MaviCampaignLauncher {
@@ -1409,6 +2235,10 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             reply,
             still_running: watch.wait(CLEANUP_WAIT).err(),
         }
+    }
+
+    fn available_slots(&self) -> usize {
+        self.mavi.available_slots()
     }
 }
 

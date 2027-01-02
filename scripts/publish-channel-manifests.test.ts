@@ -693,7 +693,7 @@ describe("dedicated release repository allowlist", () => {
     expect(primaryDry.dryRun).toBe(true);
     expect(primaryDry.plan.some((p) => p.channel === "stable" && p.write)).toBe(true);
 
-    const gLabs = setup({ visibility: "private" });
+    const gLabs = setup({ visibility: "private", repo: "bharathvbcr/WayLode-labs" });
     add(gLabs, { version: "0.2.6-labs.1" });
     const labsDry = run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/WayLode-labs", dryRun: true });
     expect(labsDry.dryRun).toBe(true);
@@ -818,3 +818,31 @@ describe("Labs builds and the repository's visibility", () => {
     expect(g.asset("labs-stable.json")).toBeUndefined();
   });
 });
+
+describe("signed notes_url binding", () => {
+  it("refuses manifests whose waylode.notes_url disagrees with signed meta.notes_url or allowlisted tag URL", () => {
+    const g = setup();
+    add(g, { version: "0.2.6" });
+    publish(g, "v0.2.6");
+    const valid = g.channelFile("stable");
+    expect(valid.waylode.notes_url).toBe("https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.6");
+    expect(JSON.parse(Buffer.from(valid.waylode.meta, "base64").toString("utf8")).notes_url).toBe(valid.waylode.notes_url);
+    expect(() => validateManifest(valid)).not.toThrow();
+
+    const attackerNotes = structuredClone(valid);
+    attackerNotes.waylode.notes_url = "https://evil.example/releases/tag/v0.2.6";
+    expect(() => validateManifest(attackerNotes)).toThrow(/notes_url/);
+
+    const wrongRepoNotes = structuredClone(valid);
+    wrongRepoNotes.waylode.notes_url = "https://github.com/bharathvbcr/waylode-releases/releases/tag/v0.2.6";
+    expect(() => validateManifest(wrongRepoNotes)).toThrow(/notes_url/);
+  });
+
+  it("refuses publishing a release whose signed meta.notes_url targets a different repository", () => {
+    const g = setup({ repo: "bharathvbcr/WayLode" });
+    add(g, { version: "0.2.6", repo: "bharathvbcr/waylode-releases" });
+    expect(() => publish(g, "v0.2.6")).toThrow(/notes_url/);
+    expect(g.releases.has(ROLLING_TAG)).toBe(false);
+  });
+});
+

@@ -968,6 +968,8 @@ mod tests {
                                 req,
                                 &DaemonConfig::default(),
                                 started,
+                                &Arc::new(crate::daemon::DaemonLifecycle::new()),
+                                crate::daemon::DaemonTransport::Stdio,
                             )
                             .response;
                             let line = serde_json::to_string(&resp).unwrap();
@@ -979,7 +981,13 @@ mod tests {
                         continue;
                     }
 
-                    let outcome = crate::daemon::handlers::dispatch_request(req, &cfg, started);
+                    let outcome = crate::daemon::handlers::dispatch_request(
+                        req,
+                        &cfg,
+                        started,
+                        &Arc::new(crate::daemon::DaemonLifecycle::new()),
+                        crate::daemon::DaemonTransport::Stdio,
+                    );
                     let line = serde_json::to_string(&outcome.response).unwrap();
                     let mut guard = writer.lock().unwrap();
                     if guard.write_all(line.as_bytes()).is_err()
