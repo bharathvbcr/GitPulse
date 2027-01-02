@@ -4,6 +4,11 @@
 //! The bar between two panes, the slider and the choice from a list, worked by
 //! pointer and by keyboard.
 
+/// The test home, set up before `main`: the crate can link the app library,
+/// whose stores would otherwise be the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use gpui::{div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable};
 use gpui::{TestAppContext, Window};
 use waylode_gpui_views::kit::drag::{on_split, splitter, Slider};
