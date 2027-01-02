@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod dag;
+pub mod evidence;
 pub(crate) mod naming;
 pub mod replay_bundle;
 pub mod runner;
@@ -23,10 +24,13 @@ pub use dag::{
     CampaignNode, CampaignRunRecord, NodeRole, NodeStatus, MAX_CAMPAIGN_CONCURRENCY,
     MAX_CAMPAIGN_STEPS,
 };
+pub use evidence::{
+    AgentTrace, FailureStage, NodeEvidence, NodeToolCall, StepFailure, ToolCallOutcome,
+};
 pub use replay_bundle::{
-    export_replay_bundle, export_replay_bundle_json, write_replay_bundle, PolicyVerdictEntry,
-    ReplayBundle, ReplayBundleRequest, ToolTraceEntry, MAX_BUNDLE_FIELD_BYTES,
-    REPLAY_BUNDLE_VERSION,
+    export_replay_bundle, export_replay_bundle_json, write_replay_bundle, BundleFailure,
+    CampaignEventEntry, PolicyVerdictEntry, ReplayBundle, ReplayBundleRequest, ToolTraceEntry,
+    MAX_BUNDLE_FIELD_BYTES, REPLAY_BUNDLE_VERSION,
 };
 pub use runner::{
     shared_campaign_runner, AgreedCampaign, AgreedNode, CampaignAgentRun, CampaignConsent,

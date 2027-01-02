@@ -11,6 +11,7 @@
 //! the agent actually sent. A page therefore cannot answer "allow" with input
 //! the agent never asked to run.
 
+use crate::campaigns::evidence::{tool_names_digest, TOOL_NAMES_KEY};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1663,6 +1664,8 @@ fn cut_text(text: &str, max: usize) -> Option<String> {
 /// - `system/init` repeats every turn with the whole tool, skill and plugin
 ///   catalogue (~35 KB). The page needs the model, mode, cwd, version and
 ///   conversation id, and the names of its slash commands and skills.
+///   Of its tools, their number and a digest of their names are kept: a
+///   campaign records whether two steps had the same ones.
 /// - An edit's `tool_use_result` carries `originalFile` (the whole file before
 ///   the edit); the exact hunks are in `structuredPatch`, which is kept.
 /// - A `Read` result carries the file's content twice (in `tool_result` and in
@@ -1680,7 +1683,10 @@ pub(crate) fn slim(value: &mut Value) {
                 "uuid",
             ];
             if let Some(object) = value.as_object_mut() {
-                let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
+                let tools = object
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(|tools| (tools.len(), tool_names_digest(tools)));
                 object.retain(|key, value| match (key.as_str(), value) {
                     (
                         "slash_commands" | "terminal_slash_commands" | "skills",
@@ -1699,8 +1705,9 @@ pub(crate) fn slim(value: &mut Value) {
                     }
                     _ => key == "type" || keep.contains(&key.as_str()),
                 });
-                if let Some(count) = tools {
+                if let Some((count, names)) = tools {
                     object.insert("tool_count".into(), json!(count));
+                    object.insert(TOOL_NAMES_KEY.into(), json!(names));
                 }
             }
         }
@@ -2050,7 +2057,8 @@ mod tests {
         slim(&mut init);
         assert_eq!(
             init,
-            json!({"type":"system","subtype":"init","session_id":"s","model":"m","skills":["x"],"cwd":"/r","tool_count":2})
+            json!({"type":"system","subtype":"init","session_id":"s","model":"m","skills":["x"],"cwd":"/r","tool_count":2,
+                (TOOL_NAMES_KEY): tool_names_digest(&[json!("b"), json!("a")])})
         );
 
         let mut names: Vec<Value> = vec![json!("deploy"), json!(7), json!("n".repeat(500))];

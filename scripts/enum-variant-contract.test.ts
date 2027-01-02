@@ -239,6 +239,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "converted into a CommandError message at the campaign command boundary; the frontend shows the message and never branches on the variant",
   ],
   [
+    "FailureStage",
+    "where a campaign step failed (campaigns/evidence.rs): kept in the campaign's record and the ledger, and exported as text inside ReplayBundleExport's bundle_json, which the frontend shows and copies and never parses",
+  ],
+  [
+    "ToolCallOutcome",
+    "how a campaign step's tool call ended (campaigns/evidence.rs): kept in the campaign's record and exported as text inside ReplayBundleExport's bundle_json, which the frontend shows and copies and never parses",
+  ],
+  [
     "CowBackend",
     "rides in PlatformInfo inside the DiagnosticsBundle that desktop/diagnostics.rs serializes into the receipt's bundle_json string; the frontend copies or downloads that text and never parses it",
   ],

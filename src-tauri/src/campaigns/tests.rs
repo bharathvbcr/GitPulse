@@ -389,17 +389,33 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
                 tool: "cargo_test".into(),
                 args_summary: "test".into(),
                 outcome: "failed".into(),
-                latency_ms: 420,
+                latency_ms: Some(420),
+                ..Default::default()
             },
             ToolTraceEntry {
                 seq: 1,
                 tool: "read_file".into(),
                 args_summary: "src/auth.rs".into(),
                 outcome: "ok".into(),
-                latency_ms: 5,
+                latency_ms: Some(5),
+                ..Default::default()
             },
         ],
+        campaign_events: vec![CampaignEventEntry {
+            seq: 1,
+            kind: "node_failed".into(),
+            body: format!("could not log in with {ghp_secret}"),
+        }],
+        reply: Some(format!("I used {ghp_secret}")),
+        verifier_reply: Some(format!("It uses {aws_secret}")),
+        inputs: serde_json::json!({"seen": {"model": ghp_secret, "prompt": "in the clear"}}),
+        failure: Some(BundleFailure {
+            stage: Some("turn".into()),
+            message: format!("rejected {ghp_secret}"),
+        }),
+        gaps: vec![format!("an untracked file named {ghp_secret}")],
         created_at_utc: "2026-11-28T01:00:00.000Z".into(),
+        ..Default::default()
     };
 
     // Reversed input order of verdicts & trace must produce identical bundle & digest.
@@ -428,4 +444,62 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
         "URL password leaked!"
     );
     assert!(!dc_redact::contains_secret(&serialized));
+    assert!(!serialized.contains("in the clear"), "a text as a digest");
+}
+
+#[test]
+fn every_new_part_of_a_bundle_counts_in_its_digest_and_every_list_is_cut_with_a_count() {
+    let base = ReplayBundleRequest {
+        tool_trace: (0..2000)
+            .rev()
+            .map(|seq| ToolTraceEntry {
+                seq,
+                args_summary: "a".repeat(if seq == 1999 { 100_000 } else { 1 }),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let bundle = export_replay_bundle(base.clone());
+    assert_eq!(bundle.bundle_version, "waylode-replay-bundle/v2");
+    assert_eq!(bundle.tool_trace.last().unwrap().seq, 1999);
+    assert_eq!(
+        bundle.tool_trace.len() as u64 + bundle.tool_trace_dropped,
+        2000
+    );
+    assert!(bundle.tool_trace.last().unwrap().args_summary.len() < 5000);
+    assert_eq!(bundle.truncated_fields, ["tool_trace"]);
+
+    type Change = fn(&mut ReplayBundleRequest);
+    let changes: [Change; 9] = [
+        |r| r.prompt_reconstructed = true,
+        |r| r.input_commit_sha = Some("1".into()),
+        |r| r.reply = Some(String::new()),
+        |r| r.verifier_reply = Some(String::new()),
+        |r| r.inputs = serde_json::json!({"seen": {"model": "m"}}),
+        |r| r.gaps = vec!["g".into()],
+        |r| r.tool_trace_dropped = u64::MAX,
+        |r| r.tool_trace[0].latency_ms = Some(0),
+        |r| {
+            r.failure = Some(BundleFailure {
+                stage: None,
+                message: String::new(),
+            });
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let mut changed = base.clone();
+        change(&mut changed);
+        let changed = export_replay_bundle(changed);
+        assert_ne!(
+            changed.deterministic_digest, bundle.deterministic_digest,
+            "change {at}"
+        );
+    }
+    let counted = export_replay_bundle(ReplayBundleRequest {
+        redacted_before: 3,
+        ..base
+    });
+    assert_eq!(counted.redaction_hits, 3);
+    assert_eq!(counted.deterministic_digest, bundle.deterministic_digest);
 }

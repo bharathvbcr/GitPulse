@@ -3,29 +3,56 @@
 
 //! Deterministic Failed-Run Replay Bundle exporter.
 //!
-//! Captures the prompt/task specification, base commit SHA, diff patch,
-//! verification stdout/stderr, policy verdicts, and tool trace for any failed
-//! campaign node or attempt, scrubbing every text field through `dc_redact`
-//! (and `ledger::redact`) so zero credentials ever escape onto disk or IPC.
+//! Captures the prompt, base commit SHA, diff patch, reply, tool calls, inputs,
+//! verdicts and the stage a campaign step failed at, and names what it does not
+//! have. Scrubs every text field through `dc_redact` (and `ledger::redact`) so
+//! zero credentials ever escape onto disk or IPC.
 
 use crate::engine::campaign_formal::{hex_sha256, sha256_digest};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Schema version tag embedded in every exported replay bundle.
-pub const REPLAY_BUNDLE_VERSION: &str = "waylode-replay-bundle/v1";
+pub const REPLAY_BUNDLE_VERSION: &str = "waylode-replay-bundle/v2";
 
 /// Maximum diff or log payload size retained per bundle field (512 KiB).
 pub const MAX_BUNDLE_FIELD_BYTES: usize = 512 * 1024;
 
-/// One tool invocation captured in a failed run's trace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Most entries of each list, and most bytes of one short text in them.
+const MAX_ENTRIES: usize = 512;
+const MAX_ENTRY_BYTES: usize = 4 * 1024;
+
+/// One tool call the step's agent made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolTraceEntry {
     pub seq: u64,
     pub tool: String,
     pub args_summary: String,
+    /// `ok`, `failed`, `unfinished` or `unknown`.
     pub outcome: String,
-    pub latency_ms: u64,
+    /// Measured by the host. None when no end was seen.
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Made by a subagent of the step's agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
+}
+
+/// One entry of the campaign's own log: what Waylode did, not a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignEventEntry {
+    pub seq: u64,
+    pub kind: String,
+    pub body: String,
+}
+
+/// Why the step did not pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleFailure {
+    /// [`super::evidence::FailureStage`] by its name; none when it was not recorded.
+    pub stage: Option<String>,
+    pub message: String,
 }
 
 /// One policy gate verdict evaluated during the run.
@@ -37,13 +64,22 @@ pub struct PolicyVerdictEntry {
 }
 
 /// Input specification for exporting a deterministic failed-run replay bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayBundleRequest {
     pub campaign_id: String,
     pub node_id: String,
     pub task_id: String,
+    /// The prompt the agent was sent, not the step's title. Empty when it is
+    /// not known, which `gaps` then says.
     pub prompt_spec: String,
+    /// The prompt was built again from the campaign's record.
+    #[serde(default)]
+    pub prompt_reconstructed: bool,
+    /// The commit the campaign started from, which `diff_patch` is against.
     pub base_commit_sha: String,
+    /// The commit this step started from.
+    #[serde(default)]
+    pub input_commit_sha: Option<String>,
     pub diff_patch: String,
     pub verification_stdout: String,
     pub verification_stderr: String,
@@ -51,6 +87,28 @@ pub struct ReplayBundleRequest {
     pub policy_verdicts: Vec<PolicyVerdictEntry>,
     #[serde(default)]
     pub tool_trace: Vec<ToolTraceEntry>,
+    /// Calls that were made and are not in `tool_trace`.
+    #[serde(default)]
+    pub tool_trace_dropped: u64,
+    #[serde(default)]
+    pub campaign_events: Vec<CampaignEventEntry>,
+    /// What this step's agent said last.
+    #[serde(default)]
+    pub reply: Option<String>,
+    /// What the verifier of the campaign said last.
+    #[serde(default)]
+    pub verifier_reply: Option<String>,
+    /// [`crate::trace::inputs::InputSet::to_json`].
+    #[serde(default)]
+    pub inputs: serde_json::Value,
+    #[serde(default)]
+    pub failure: Option<BundleFailure>,
+    /// What the bundle does not have, in words.
+    #[serde(default)]
+    pub gaps: Vec<String>,
+    /// Replacements made before these texts were recorded.
+    #[serde(default)]
+    pub redacted_before: usize,
     #[serde(default)]
     pub created_at_utc: String,
 }
@@ -65,12 +123,30 @@ pub struct ReplayBundle {
     pub task_id: String,
     pub created_at_utc: String,
     pub base_commit_sha: String,
+    #[serde(default)]
+    pub input_commit_sha: Option<String>,
     pub prompt_spec: String,
+    #[serde(default)]
+    pub prompt_reconstructed: bool,
     pub diff_patch: String,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub verifier_reply: Option<String>,
+    #[serde(default)]
+    pub failure: Option<BundleFailure>,
+    #[serde(default)]
+    pub inputs: serde_json::Value,
     pub verification_stdout: String,
     pub verification_stderr: String,
     pub policy_verdicts: Vec<PolicyVerdictEntry>,
     pub tool_trace: Vec<ToolTraceEntry>,
+    #[serde(default)]
+    pub tool_trace_dropped: u64,
+    #[serde(default)]
+    pub campaign_events: Vec<CampaignEventEntry>,
+    #[serde(default)]
+    pub gaps: Vec<String>,
     pub redaction_hits: usize,
     pub truncated_fields: Vec<String>,
 }
@@ -106,14 +182,24 @@ fn scrub_and_bound(
 fn scrub_short(raw: &str, hits: &mut usize) -> String {
     let report = crate::ledger::redact::full_report(raw);
     *hits += report.spans;
-    report.text
+    crate::delegation::bounded(&report.text, MAX_ENTRY_BYTES).0
+}
+
+/// Keeps the last [`MAX_ENTRIES`] of a list in order, and how many that left out.
+fn last_entries<T>(list: &mut Vec<T>, name: &str, truncated_fields: &mut Vec<String>) -> u64 {
+    let over = list.len().saturating_sub(MAX_ENTRIES);
+    if over > 0 {
+        list.drain(..over);
+        truncated_fields.push(name.to_string());
+    }
+    over as u64
 }
 
 /// Builds a deterministic, `dc_redact`-scrubbed [`ReplayBundle`] from `req`.
 ///
 /// Identical inputs always yield bit-for-bit identical output and
-/// `deterministic_digest`, sorting `tool_trace` by `seq` and `policy_verdicts`
-/// by `(gate, status, reason)`.
+/// `deterministic_digest`, sorting `tool_trace` and `campaign_events` by `seq`
+/// and `policy_verdicts` by `(gate, status, reason)`.
 pub fn export_replay_bundle(req: ReplayBundleRequest) -> ReplayBundle {
     let mut hits = 0usize;
     let mut truncated_fields = Vec::new();
@@ -172,9 +258,16 @@ pub fn export_replay_bundle(req: ReplayBundleRequest) -> ReplayBundle {
             .then_with(|| a.status.cmp(&b.status))
             .then_with(|| a.reason.cmp(&b.reason))
     });
+    last_entries(
+        &mut policy_verdicts,
+        "policy_verdicts",
+        &mut truncated_fields,
+    );
 
-    let mut tool_trace: Vec<ToolTraceEntry> = req
-        .tool_trace
+    let mut calls = req.tool_trace;
+    calls.sort_by_key(|t| t.seq);
+    let over = last_entries(&mut calls, "tool_trace", &mut truncated_fields);
+    let tool_trace: Vec<ToolTraceEntry> = calls
         .into_iter()
         .map(|t| ToolTraceEntry {
             seq: t.seq,
@@ -182,9 +275,50 @@ pub fn export_replay_bundle(req: ReplayBundleRequest) -> ReplayBundle {
             args_summary: scrub_short(&t.args_summary, &mut hits),
             outcome: scrub_short(&t.outcome, &mut hits),
             latency_ms: t.latency_ms,
+            error: t.error.map(|error| scrub_short(&error, &mut hits)),
+            subagent: t.subagent,
         })
         .collect();
-    tool_trace.sort_by_key(|t| t.seq);
+    let mut events = req.campaign_events;
+    events.sort_by_key(|e| e.seq);
+    last_entries(&mut events, "campaign_events", &mut truncated_fields);
+    let campaign_events: Vec<CampaignEventEntry> = events
+        .into_iter()
+        .map(|e| CampaignEventEntry {
+            seq: e.seq,
+            kind: scrub_short(&e.kind, &mut hits),
+            body: scrub_short(&e.body, &mut hits),
+        })
+        .collect();
+
+    let mut long = |raw: Option<String>, name: &str, hits: &mut usize| {
+        raw.map(|raw| {
+            let (text, h) =
+                scrub_and_bound(&raw, name, MAX_BUNDLE_FIELD_BYTES, &mut truncated_fields);
+            *hits += h;
+            text
+        })
+    };
+    let reply = long(req.reply, "reply", &mut hits);
+    let verifier_reply = long(req.verifier_reply, "verifier_reply", &mut hits);
+    let failure = req.failure.map(|failure| BundleFailure {
+        stage: failure.stage.map(|stage| scrub_short(&stage, &mut hits)),
+        message: long(Some(failure.message), "failure", &mut hits).unwrap_or_default(),
+    });
+    // Only what an input set may hold: digests, and three short plain values.
+    let inputs = match &req.inputs {
+        serde_json::Value::Null => serde_json::Value::Null,
+        inputs => {
+            let inputs = crate::trace::inputs::InputSet::from_json(inputs).to_json();
+            serde_json::from_str(&scrub_short(&inputs.to_string(), &mut hits)).unwrap_or_default()
+        }
+    };
+    let mut gaps: Vec<String> = req
+        .gaps
+        .iter()
+        .map(|gap| scrub_short(gap, &mut hits))
+        .collect();
+    last_entries(&mut gaps, "gaps", &mut truncated_fields);
 
     let mut bundle = ReplayBundle {
         bundle_version: REPLAY_BUNDLE_VERSION.to_string(),
@@ -194,13 +328,24 @@ pub fn export_replay_bundle(req: ReplayBundleRequest) -> ReplayBundle {
         task_id,
         created_at_utc,
         base_commit_sha,
+        input_commit_sha: req
+            .input_commit_sha
+            .map(|sha| scrub_short(sha.trim(), &mut hits)),
         prompt_spec,
+        prompt_reconstructed: req.prompt_reconstructed,
         diff_patch,
+        reply,
+        verifier_reply,
+        failure,
+        inputs,
         verification_stdout,
         verification_stderr,
         policy_verdicts,
         tool_trace,
-        redaction_hits: hits,
+        tool_trace_dropped: req.tool_trace_dropped.saturating_add(over),
+        campaign_events,
+        gaps,
+        redaction_hits: hits.saturating_add(req.redacted_before),
         truncated_fields,
     };
 
@@ -208,24 +353,16 @@ pub fn export_replay_bundle(req: ReplayBundleRequest) -> ReplayBundle {
     bundle
 }
 
+/// Covers every field but itself and `redaction_hits`, so that a field added
+/// later is covered too.
 fn compute_bundle_digest(bundle: &ReplayBundle) -> String {
-    let canonical = serde_json::json!({
-        "bundle_version": &bundle.bundle_version,
-        "campaign_id": &bundle.campaign_id,
-        "node_id": &bundle.node_id,
-        "task_id": &bundle.task_id,
-        "created_at_utc": &bundle.created_at_utc,
-        "base_commit_sha": &bundle.base_commit_sha,
-        "prompt_spec": &bundle.prompt_spec,
-        "diff_patch": &bundle.diff_patch,
-        "verification_stdout": &bundle.verification_stdout,
-        "verification_stderr": &bundle.verification_stderr,
-        "policy_verdicts": &bundle.policy_verdicts,
-        "tool_trace": &bundle.tool_trace,
-        "truncated_fields": &bundle.truncated_fields,
-    });
+    let mut canonical = serde_json::to_value(bundle).unwrap_or_default();
+    if let Some(fields) = canonical.as_object_mut() {
+        fields.remove("deterministic_digest");
+        fields.remove("redaction_hits");
+    }
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
-    hex_sha256(&sha256_digest(&[b"waylode-replay-bundle-v1\0", &bytes]))
+    hex_sha256(&sha256_digest(&[b"waylode-replay-bundle-v2\0", &bytes]))
 }
 
 /// Serializes `bundle` deterministically as pretty JSON.

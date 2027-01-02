@@ -10,18 +10,25 @@ use super::dag::{
     list_supervisor_records, load_supervisor, save_supervisor, CampaignDag, CampaignDagSupervisor,
     CampaignNode, NodeRole, NodeStatus,
 };
+use super::evidence::{FailureStage, NodeEvidence};
 use super::replay_bundle::{
-    export_replay_bundle, PolicyVerdictEntry, ReplayBundleRequest, ToolTraceEntry,
+    export_replay_bundle, BundleFailure, CampaignEventEntry, PolicyVerdictEntry,
+    ReplayBundleRequest, ToolTraceEntry, MAX_BUNDLE_FIELD_BYTES,
 };
 #[cfg(feature = "gui")]
 use super::runner::{check_launcher, shared_campaign_runner};
+use super::runner::{input_of, prompt_for};
 #[cfg(feature = "gui")]
 use crate::commands::off_thread;
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, git_text_capped, validate_repo};
+use crate::engine::git_writer::is_full_oid;
+use crate::engine::lane_hooks::program_refusal;
+use crate::engine::worktree::is_runtime_state_artifact_path;
 use crate::ipc_error::CommandError;
 #[cfg(feature = "gui")]
 use crate::ipc_error::IpcError;
 use crate::ledger::ids;
+use crate::trace::inputs::{InputKind, InputSet};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -466,9 +473,229 @@ pub async fn cmd_campaign_cancel(
     .await
 }
 
-/// Exports a deterministic, `dc_redact`-scrubbed Replay Bundle for `node_id`,
-/// diffing the selected node's isolated worktree or branch against `base_oid`
-/// rather than the main repository checkout.
+/// Most untracked files a bundle names.
+const MAX_UNTRACKED_NAMED: usize = 20;
+
+/// What `node` changed since the campaign's base, and what that leaves out.
+fn step_diff(
+    repo: &Path,
+    sup: &CampaignDagSupervisor,
+    node: &CampaignNode,
+    gaps: &mut Vec<String>,
+) -> String {
+    let base = &sup.dag.base_oid;
+    let read = |dir: &Path, args: &[&str], gaps: &mut Vec<String>| match git_text_capped(
+        dir,
+        args,
+        2 * MAX_BUNDLE_FIELD_BYTES,
+    ) {
+        Ok((text, cut)) => {
+            if cut.is_some() {
+                gaps.push(
+                    "diff_patch is only the beginning of the change: Git's output was cut off."
+                        .to_string(),
+                );
+            }
+            text
+        }
+        Err(e) => {
+            gaps.push(format!(
+                "diff_patch is missing, not empty: Git couldn't read the change ({}).",
+                e.into_message()
+            ));
+            String::new()
+        }
+    };
+    // Git runs in no folder that only an imported record names, nor in one where
+    // it would run a program that the step's agent could have changed.
+    let lane = node
+        .worktree_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|lane| !sup.run.imported && lane.is_dir());
+    let lane = lane.filter(|lane| {
+        let refused = program_refusal(lane);
+        if let Some(why) = &refused {
+            gaps.push(format!(
+                "Nothing was read from the step's worktree, so what it left uncommitted is missing: {why}."
+            ));
+        }
+        refused.is_none()
+    });
+    if let Some(lane) = lane {
+        name_untracked(lane, gaps);
+        return read(lane, &["diff", base], gaps);
+    }
+    let commit = sup
+        .run
+        .commits
+        .get(&node.id)
+        .filter(|commit| !sup.run.imported && is_full_oid(commit));
+    let change = match (commit, &node.branch) {
+        (Some(commit), _) => format!("{base}..{commit}"),
+        (None, Some(branch)) => format!("{base}..refs/heads/{branch}"),
+        (None, None) => {
+            gaps.push(
+                "There is no diff_patch: the step never had a branch or a worktree.".to_string(),
+            );
+            return String::new();
+        }
+    };
+    read(repo, &["diff", &change], gaps)
+}
+
+/// Files that Git does not track are in no diff. Only their names are told.
+fn name_untracked(lane: &Path, gaps: &mut Vec<String>) {
+    let listed = git_text(lane, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            gaps.push(format!(
+                "Whether diff_patch leaves out untracked files couldn't be determined ({}).",
+                e.into_message()
+            ));
+            return;
+        }
+    };
+    let names: Vec<&str> = listed
+        .split('\0')
+        .filter(|name| !name.is_empty() && !is_runtime_state_artifact_path(name))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let shown = names[..names.len().min(MAX_UNTRACKED_NAMED)].join(", ");
+    let more = names.len().saturating_sub(MAX_UNTRACKED_NAMED);
+    gaps.push(format!(
+        "diff_patch leaves out {} untracked file(s), whose content is not in this bundle: {shown}{}",
+        names.len(),
+        if more > 0 {
+            format!(" and {more} more.")
+        } else {
+            ".".to_string()
+        }
+    ));
+}
+
+/// The prompt, and whether it was built again from the record.
+fn step_prompt(
+    sup: &CampaignDagSupervisor,
+    index: usize,
+    evidence: Option<&NodeEvidence>,
+    gaps: &mut Vec<String>,
+) -> (String, bool) {
+    let node = &sup.dag.nodes[index];
+    if sup.run.imported {
+        gaps.push("The prompt is unknown: an earlier version of Waylode recorded this campaign inside the repository, where an agent could have changed the record.".to_string());
+        return (String::new(), false);
+    }
+    if let Some(prompt) = evidence.and_then(|e| e.prompt.clone()) {
+        if evidence.is_some_and(|e| e.prompt_truncated) {
+            gaps.push(
+                "prompt_spec is cut in the middle. Its digest in inputs is of the whole prompt."
+                    .to_string(),
+            );
+        }
+        return (prompt, false);
+    }
+    let started = node.started_at_ms.is_some();
+    match input_of(sup, index).filter(|_| started) {
+        Some(input) => {
+            gaps.push(if evidence.is_some() {
+                "prompt_spec is built again from the campaign's record (reconstructed): no prompt was kept, or the step failed before its agent was sent one.".to_string()
+            } else {
+                "prompt_spec is built again from the campaign's record (reconstructed): the version of Waylode that ran this step did not keep the prompt.".to_string()
+            });
+            (prompt_for(sup, index, input), true)
+        }
+        None => {
+            gaps.push("There is no prompt: the step has not run.".to_string());
+            (String::new(), false)
+        }
+    }
+}
+
+/// Why the step did not pass, or has not.
+fn step_failure(
+    sup: &CampaignDagSupervisor,
+    node: &CampaignNode,
+    evidence: Option<&NodeEvidence>,
+    gaps: &mut Vec<String>,
+) -> Option<BundleFailure> {
+    if node.status == NodeStatus::Running {
+        gaps.push(if sup.run.awaiting_commit.as_ref() == Some(&node.id) {
+            "The step is not over: it waits for a person's commit.".to_string()
+        } else {
+            "The step is recorded as running: it still is, or Waylode quit or stopped during it."
+                .to_string()
+        });
+    }
+    if matches!(
+        node.status,
+        NodeStatus::Pending | NodeStatus::Running | NodeStatus::Passed
+    ) {
+        return None;
+    }
+    let stage = match evidence.and_then(|e| e.failure_stage) {
+        Some(stage) => Some(stage.as_str()),
+        None if node.status == NodeStatus::Cancelled => Some(FailureStage::Cancelled.as_str()),
+        None if node.status == NodeStatus::Blocked => Some("blocked"),
+        None => {
+            gaps.push("At which stage the step failed was not recorded.".to_string());
+            None
+        }
+    };
+    Some(BundleFailure {
+        stage: stage.map(str::to_string),
+        message: node
+            .error
+            .clone()
+            .unwrap_or_else(|| "no recorded error".to_string()),
+    })
+}
+
+/// Names what was not seen of the step's agent.
+fn name_unseen(node: &CampaignNode, evidence: Option<&NodeEvidence>, gaps: &mut Vec<String>) {
+    let Some(evidence) = evidence else {
+        if node.started_at_ms.is_some() {
+            gaps.push("The reply, the tool calls and the inputs are unknown: the version of Waylode that ran this step did not keep them.".to_string());
+        }
+        return;
+    };
+    gaps.extend(evidence.gaps.iter().cloned());
+    if evidence.prompt.is_some() && !evidence.trace_recorded {
+        gaps.push("The reply and the tool calls are unknown: the step was cut off before they were recorded, or is still running.".to_string());
+    }
+    if evidence.reply_partial {
+        gaps.push(
+            "The agent did not finish its turn: reply is the last thing it said.".to_string(),
+        );
+    }
+    if evidence.reply_truncated {
+        gaps.push("reply is cut in the middle.".to_string());
+    }
+    if evidence.tools_dropped > 0 {
+        gaps.push(format!(
+            "{} tool call(s) are not in tool_trace: only the first and the last ones are kept.",
+            evidence.tools_dropped
+        ));
+    }
+    let missing: Vec<&str> = InputSet::from_json(&evidence.inputs)
+        .missing()
+        .into_iter()
+        .map(InputKind::as_str)
+        .collect();
+    if !missing.is_empty() {
+        gaps.push(format!(
+            "Inputs that were not observed: {}.",
+            missing.join(", ")
+        ));
+    }
+}
+
+/// Exports a deterministic, `dc_redact`-scrubbed Replay Bundle for `node_id`:
+/// the prompt, reply and tool calls recorded when it ran, its change against the
+/// campaign's base, and a list of what is not known.
 pub fn export_campaign_replay_bundle_for_node(
     repo_path: &str,
     campaign_id: &str,
@@ -478,52 +705,79 @@ pub fn export_campaign_replay_bundle_for_node(
     let sup = load_supervisor(repo_path, campaign_id)
         .map_err(|e| CommandError::plain(e.to_string()))?
         .ok_or_else(|| CommandError::plain(format!("campaign not found: {campaign_id}")))?;
-    let node = sup
+    let (index, node) = sup
         .dag
         .nodes
         .iter()
-        .find(|n| n.id == node_id)
+        .enumerate()
+        .find(|(_, n)| n.id == node_id)
         .ok_or_else(|| CommandError::plain(format!("campaign node not found: {node_id}")))?;
+    // What an imported record says an agent did is the record's word.
+    let evidence_of = |id: &str| sup.node_evidence(id).filter(|_| !sup.run.imported);
+    let evidence = evidence_of(node_id);
 
-    // Git runs in no folder that only an imported record names.
-    let lane = node
-        .worktree_path
-        .as_deref()
-        .map(Path::new)
-        .filter(|lane| !sup.run.imported && lane.is_dir());
-    let diff_patch = if let Some(lane) = lane {
-        git_text(lane, &["diff", &sup.dag.base_oid]).unwrap_or_default()
-    } else if let Some(branch) = node.branch.as_deref() {
-        let range = format!("{}..refs/heads/{branch}", sup.dag.base_oid);
-        git_text(&repo, &["diff", &range]).unwrap_or_default()
-    } else {
-        String::new()
+    let mut gaps = Vec::new();
+    let (prompt_spec, prompt_reconstructed) = step_prompt(&sup, index, evidence, &mut gaps);
+    name_unseen(node, evidence, &mut gaps);
+    let failure = step_failure(&sup, node, evidence, &mut gaps);
+    let input = evidence
+        .and_then(|e| e.input_commit.as_deref())
+        .or_else(|| input_of(&sup, index).filter(|_| !sup.run.imported));
+    let diff_patch = step_diff(&repo, &sup, node, &mut gaps);
+    if !diff_patch.is_empty() && input.is_some_and(|input| input != sup.dag.base_oid) {
+        gaps.push(
+            "diff_patch is everything since base_commit_sha, with the steps before this one; this one started from input_commit_sha."
+                .to_string(),
+        );
+    }
+    let land_check = sup.run.land_check.clone().filter(|_| !sup.run.imported);
+    if land_check.is_none() {
+        gaps.push(
+            "There is no check output: a campaign's steps run no checks. They run when it lands, and only a failure is kept."
+                .to_string(),
+        );
+    }
+
+    let verifiers = || {
+        sup.dag
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Verifier)
     };
-
-    let policy_verdicts = vec![PolicyVerdictEntry {
-        gate: "adversarial_verifier".to_string(),
-        status: status_label(node.status).to_string(),
-        reason: node
-            .error
-            .clone()
-            .unwrap_or_else(|| "no recorded error".to_string()),
-    }];
-    let tool_trace: Vec<ToolTraceEntry> = sup
+    let policy_verdicts: Vec<PolicyVerdictEntry> = verifiers()
+        .filter(|n| matches!(n.status, NodeStatus::Passed | NodeStatus::Failed))
+        .map(|n| PolicyVerdictEntry {
+            gate: "adversarial_verifier".to_string(),
+            status: status_label(n.status).to_string(),
+            reason: n
+                .error
+                .clone()
+                .unwrap_or_else(|| "no recorded error".to_string()),
+        })
+        .collect();
+    let tool_trace: Vec<ToolTraceEntry> = evidence
+        .into_iter()
+        .flat_map(|e| &e.tools)
+        .map(|call| ToolTraceEntry {
+            seq: call.seq,
+            tool: call.tool.clone(),
+            args_summary: call.args.clone(),
+            outcome: call.outcome.as_str().to_string(),
+            latency_ms: call.latency_ms,
+            error: call.error.clone(),
+            subagent: call.subagent,
+        })
+        .collect();
+    let campaign_events: Vec<CampaignEventEntry> = sup
         .controller
         .bulletin()
         .entries()
         .iter()
         .filter(|e| e.author_lane == node.id || e.author_lane == sup.integrator_lane)
-        .map(|e| ToolTraceEntry {
+        .map(|e| CampaignEventEntry {
             seq: e.seq,
-            tool: format!("campaign.{}", e.kind),
-            args_summary: e.body.clone(),
-            outcome: if e.kind == "node_failed" {
-                "failed".to_string()
-            } else {
-                "ok".to_string()
-            },
-            latency_ms: 0,
+            kind: e.kind.clone(),
+            body: e.body.clone(),
         })
         .collect();
 
@@ -531,17 +785,26 @@ pub fn export_campaign_replay_bundle_for_node(
         campaign_id: sup.dag.id.clone(),
         node_id: node.id.clone(),
         task_id: node.task_id.clone(),
-        prompt_spec: if node.title.is_empty() {
-            node.task_id.clone()
-        } else {
-            node.title.clone()
-        },
+        prompt_spec,
+        prompt_reconstructed,
         base_commit_sha: sup.dag.base_oid.clone(),
+        input_commit_sha: input.map(str::to_string),
         diff_patch,
         verification_stdout: String::new(),
-        verification_stderr: node.error.clone().unwrap_or_default(),
+        verification_stderr: land_check.unwrap_or_default(),
         policy_verdicts,
         tool_trace,
+        tool_trace_dropped: evidence.map_or(0, |e| e.tools_dropped),
+        campaign_events,
+        reply: evidence.and_then(|e| e.reply.clone()),
+        verifier_reply: verifiers()
+            .filter_map(|n| evidence_of(&n.id)?.reply.clone())
+            .next_back(),
+        inputs: evidence.map_or(serde_json::Value::Null, |e| e.inputs.clone()),
+        failure,
+        gaps,
+        redacted_before: evidence
+            .map_or(0, |e| usize::try_from(e.redactions).unwrap_or(usize::MAX)),
         created_at_utc: ids::iso8601_utc(sup.dag.updated_at_ms),
     });
     let bundle_json = serde_json::to_string_pretty(&bundle)

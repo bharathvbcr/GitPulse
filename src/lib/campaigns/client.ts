@@ -10,12 +10,15 @@ import { withUnseenShown } from "../workbench/postLandRestack";
 /** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
 export type NodeRole = "author" | "verifier";
 
-/**
- * Mirrors Rust campaigns::dag::NodeStatus. The view carries it as a String
- * from status_label (campaigns/commands.rs), spelled like the serde variants,
- * and CampaignsMatrixPanel's statusTone branches on it.
- */
+/** Mirrors Rust campaigns::dag::NodeStatus. */
 export type NodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "cancelled";
+
+/**
+ * A step's status in the view: a String from to_dag_view (campaigns/commands.rs),
+ * spelled like NodeStatus, or "waiting" for a step whose work a person has to
+ * commit. CampaignsMatrixPanel's statusTone branches on it.
+ */
+export type NodeViewStatus = NodeStatus | "waiting";
 
 /** Mirrors Rust engine::best_of_n::CandidateStatus (as_str matches serde snake_case). */
 export type CandidateStatus =
@@ -46,7 +49,7 @@ export interface CampaignNodeView {
   depends_on: string[];
   launcher: string;
   role: NodeRole;
-  status: NodeStatus;
+  status: NodeViewStatus;
   error: string | null;
   branch?: string | null;
   worktree_path?: string | null;

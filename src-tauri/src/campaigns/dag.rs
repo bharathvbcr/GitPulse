@@ -13,6 +13,7 @@
 //! 4. Adversarial `Verifier` gating before any `Author` output can land on the
 //!    target branch via `CampaignController::commit_target_branch`.
 
+use super::evidence::{FailureStage, NodeEvidence};
 use crate::engine::campaign_formal::{
     validate_revision_oid, BulletinEntry, CampaignController, CampaignViolation, LaneRole,
     LeaseMode, LeaseScope, TargetCommitRecord,
@@ -482,6 +483,14 @@ pub struct CampaignRunRecord {
     /// What the clean-up after a landing kept, saved or could not do.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// What each step that was run was asked, ran on and did. Large, so no view
+    /// of a campaign carries it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evidence: BTreeMap<String, NodeEvidence>,
+    /// Why the last try to land failed, with what the failed check printed.
+    /// Redacted and cut; cleared by a landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_check: Option<String>,
     /// Read from the repository's own folder, where an agent could have written
     /// it ([`old_campaign_dir`]). It is shown and can be cancelled; nothing is
     /// run or landed on what it says.
@@ -536,6 +545,21 @@ impl CampaignDagSupervisor {
             #[cfg(feature = "research-watchdog")]
             watchdog_paused_nodes: BTreeMap::new(),
         })
+    }
+
+    /// What was recorded of the step `node_id`. None for a step that never ran,
+    /// or ran in a version that kept nothing. In a campaign that is
+    /// [`CampaignRunRecord::imported`] an agent could have written it.
+    pub fn node_evidence(&self, node_id: &str) -> Option<&NodeEvidence> {
+        self.run.evidence.get(node_id)
+    }
+
+    /// The evidence of a step that this runner runs, begun if there is none yet.
+    pub(super) fn evidence_mut(&mut self, node_id: &str) -> &mut NodeEvidence {
+        self.run
+            .evidence
+            .entry(node_id.to_string())
+            .or_insert_with(NodeEvidence::begun)
     }
 
     /// Returns node IDs eligible to launch now (fail-closed dependency gating,
@@ -918,6 +942,9 @@ impl CampaignDagSupervisor {
             node_mut.error = Some(msg.clone());
             node_mut.finished_at_ms = Some(now_ms);
         }
+        if let Some(evidence) = self.run.evidence.get_mut(node_id) {
+            evidence.failure_stage = Some(FailureStage::Cancelled);
+        }
         self.propagate_blocked(node_id);
         self.dag.updated_at_ms = now_ms;
         let entry = self
@@ -1172,7 +1199,7 @@ pub struct CampaignWatchdogSweep {
     pub paused_nodes: Vec<String>,
 }
 
-/// Largest campaign record that is read.
+/// Largest campaign record that is read, and so the largest that is written.
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// Most records that are read from [`old_campaign_dir`].
 const MAX_OLD_RECORDS: usize = 1000;
@@ -1274,6 +1301,15 @@ pub fn save_supervisor(supervisor: &CampaignDagSupervisor) -> Result<PathBuf, Ca
     }
     let json = serde_json::to_string_pretty(supervisor)
         .map_err(|e| io_error(format!("serialize campaign supervisor: {e}")))?;
+    // One that is never read again would take the campaign with it; the record
+    // that is there stays.
+    if json.len() > MAX_RECORD_BYTES {
+        return Err(io_error(format!(
+            "the record of campaign '{}' would have {} bytes, more than the {MAX_RECORD_BYTES} that are read",
+            supervisor.dag.id,
+            json.len()
+        )));
+    }
     crate::engine::agent_bus::write_durable_atomic_0600(&path, json.as_bytes())
         .map_err(io_error)?;
     Ok(path)

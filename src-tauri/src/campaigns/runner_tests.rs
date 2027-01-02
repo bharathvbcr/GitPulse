@@ -6,11 +6,15 @@
 use super::*;
 use crate::campaigns::commands::export_campaign_replay_bundle_for_node;
 use crate::campaigns::dag::{
-    list_supervisor_records, old_campaign_dir, resolve_campaign_dag_path, CampaignDag, CampaignNode,
+    list_supervisor_records, old_campaign_dir, resolve_campaign_dag_path, CampaignDag,
+    CampaignNode, MAX_RECORD_BYTES,
 };
+use crate::campaigns::evidence::{ToolCallOutcome, TraceCollector, STEP_ACTION};
 use crate::harness::host_route::app_route_for_tests as app_route;
 use crate::test_support::env::wait_until;
 use crate::test_support::git_in;
+use crate::trace::inputs::{InputKind, InputSet};
+use serde_json::json;
 
 type Agent = dyn Fn(&CampaignNodeLaunchRequest, &AtomicBool) -> CampaignAgentRun + Send + Sync;
 
@@ -44,7 +48,27 @@ fn says(reply: &str) -> CampaignAgentRun {
     CampaignAgentRun {
         reply: Ok(reply.to_string()),
         still_running: None,
+        trace: AgentTrace::default(),
     }
+}
+
+/// What is seen of an agent that says it looks, makes one call that is answered
+/// and then another.
+fn cut_off_trace() -> AgentTrace {
+    let mut seen = TraceCollector::new(true);
+    for (at_ms, line) in [
+        json!({"type":"system","subtype":"init","session_id":"s-1","model":"opus","permissionMode":"dontAsk"}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"Looking."}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"sleep 900"}}]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seen.feed(&line.to_string(), 100 + 10 * at_ms as u64);
+    }
+    seen.trace()
 }
 
 fn head(dir: &str) -> String {
@@ -81,6 +105,11 @@ const ID: &str = "camp-1";
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_check("--version")
+    }
+
+    /// One whose check before landing is `cargo <arg>`.
+    fn with_check(arg: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
         git_in(&root, &["init", "-b", "main"]);
@@ -95,7 +124,7 @@ impl Fixture {
         std::fs::create_dir_all(root.join(".waylode")).unwrap();
         std::fs::write(
             root.join(".waylode/ci.toml"),
-            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+            format!("[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"{arg}\"]\n"),
         )
         .unwrap();
         std::fs::write(root.join("README.md"), "hello\n").unwrap();
@@ -190,6 +219,38 @@ impl Fixture {
         oid_of(Path::new(&self.repo), "refs/heads/main").expect("main")
     }
 
+    /// Each row the ledger has for a step that is over: its object, its outcome
+    /// and its detail.
+    fn step_rows(&self) -> Vec<(String, String, Value)> {
+        let query = crate::ledger::EventQuery {
+            action: Some(STEP_ACTION.to_string()),
+            ..Default::default()
+        };
+        crate::ledger::query_readonly_page(&self.repo, &query, 1 << 20)
+            .expect("ledger")
+            .map(|page| page.events)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                let detail = e.detail_json.as_deref().unwrap_or("null");
+                (
+                    e.object.clone().unwrap_or_default(),
+                    e.outcome.to_string(),
+                    serde_json::from_str(detail).expect("detail"),
+                )
+            })
+            .collect()
+    }
+
+    fn bundle(&self, node: &str) -> Value {
+        let export = export_campaign_replay_bundle_for_node(&self.repo, ID, node).expect("export");
+        serde_json::from_str(&export.bundle_json).expect("bundle")
+    }
+
+    fn stage(&self, node: &str) -> Option<FailureStage> {
+        self.sup().node_evidence(node).and_then(|e| e.failure_stage)
+    }
+
     fn statuses(&self) -> Vec<NodeStatus> {
         self.sup().dag.nodes.iter().map(|n| n.status).collect()
     }
@@ -247,35 +308,40 @@ fn what_lands_is_the_commit_the_verifier_read_with_the_authors_uncommitted_work(
 #[test]
 fn a_turn_that_ends_is_not_a_verdict() {
     type Reply = fn(&CampaignNodeLaunchRequest) -> CampaignAgentRun;
-    let cases: [(&str, Reply); 7] = [
-        ("no verdict", |_| says("Looks good to me.")),
-        ("a fail verdict", |r| {
+    let cases: [(&str, FailureStage, Reply); 7] = [
+        ("no verdict", FailureStage::VerdictUnreadable, |_| {
+            says("Looks good to me.")
+        }),
+        ("a fail verdict", FailureStage::VerdictFail, |r| {
             says(&format!("VERDICT: FAIL {}", head(&r.worktree_path)))
         }),
-        ("another commit", |_| {
+        ("another commit", FailureStage::VerdictUnreadable, |_| {
             says("VERDICT: PASS 0123456789012345678901234567890123456789")
         }),
-        ("words after it", |r| {
+        ("words after it", FailureStage::VerdictUnreadable, |r| {
             says(&format!(
                 "VERDICT: PASS {}\nOr not.",
                 head(&r.worktree_path)
             ))
         }),
-        ("a crash or a timeout", |_| CampaignAgentRun {
-            reply: Err("ran past the time limit".to_string()),
+        ("a timeout", FailureStage::Timeout, |_| CampaignAgentRun {
+            reply: Err(FailureStage::Timeout.because("ran past the time limit")),
             still_running: None,
+            trace: cut_off_trace(),
         }),
-        ("an agent still at work", |r| CampaignAgentRun {
-            still_running: Some("a process is left".to_string()),
-            ..pass(r)
+        ("an agent still at work", FailureStage::StillRunning, |r| {
+            CampaignAgentRun {
+                still_running: Some("a process is left".to_string()),
+                ..pass(r)
+            }
         }),
-        ("a changed checkout", |r| {
+        ("a changed checkout", FailureStage::SettledLane, |r| {
             let run = pass(r);
             std::fs::write(Path::new(&r.worktree_path).join("fix.txt"), "x\n").unwrap();
             run
         }),
     ];
-    for (name, verifier) in cases {
+    for (name, stage, verifier) in cases {
         let f = Fixture::new();
         f.start(stand_in(move |req, _| match req.role {
             NodeRole::Author => {
@@ -302,6 +368,14 @@ fn a_turn_that_ends_is_not_a_verdict() {
                 "{name}: a failed campaign keeps its lanes"
             );
         }
+        assert_eq!(f.stage("verify"), Some(stage), "{name}");
+        let bundle = f.bundle("verify");
+        assert_eq!(bundle["failure"]["stage"], stage.as_str(), "{name}");
+        assert_eq!(f.bundle("impl")["failure"], Value::Null, "{name}");
+        let rows = f.step_rows();
+        assert_eq!(rows.len(), 2, "{name}: {rows:?}");
+        assert_eq!(rows[1].1, "failed", "{name}");
+        assert_eq!(rows[1].2["failure_stage"], stage.as_str(), "{name}");
         let notes = f.view().notes.join("\n");
         assert!(notes.contains("Nothing has landed."), "{name}: {notes}");
         assert!(notes.contains("campaign/camp-1/impl"), "{name}: {notes}");
@@ -319,6 +393,12 @@ fn a_failed_step_blocks_the_rest_and_a_second_start_runs_nothing() {
         f.sup().dag.nodes[0].error.as_deref(),
         Some("The agent made no change.")
     );
+    assert_eq!(f.stage("impl"), Some(FailureStage::NoChange));
+    let blocked = f.bundle("verify");
+    assert_eq!(blocked["failure"]["stage"], "blocked");
+    assert_eq!(blocked["prompt_spec"], "", "it never had one");
+    assert!(blocked["gaps"].to_string().contains("has not run"));
+    assert_eq!(f.step_rows().len(), 1, "a step that never ran is not over");
     let again = f.start(Arc::clone(&agent)).unwrap_err().into_message();
     assert!(again.contains("already started"), "{again}");
     f.wait();
@@ -423,6 +503,7 @@ fn where_a_hook_would_run_the_agents_work_waits_for_the_persons_commit() {
     f.wait();
     assert_eq!(f.view().status, "waiting", "{:?}", f.view());
     assert!(!marker.exists(), "nothing the agent wrote has run");
+    assert!(f.step_rows().is_empty(), "the step is not over");
     assert_eq!(lock(&agent.launched).len(), 1);
     let why = f.start(Arc::clone(&agent)).unwrap_err().into_message();
     assert!(why.contains("Not yet"), "{why}");
@@ -458,6 +539,8 @@ fn where_a_hook_would_run_the_agents_work_waits_for_the_persons_commit() {
     );
     // The person's commit is the step's, as they made it, not one made anew.
     assert_eq!(f.sup().run.commits.get("impl"), Some(&mine));
+    let objects: Vec<String> = f.step_rows().into_iter().map(|row| row.0).collect();
+    assert_eq!(objects, ["camp-1/impl", "camp-1/verify"]);
 }
 
 /// A filter of the repository's, as an attribute applies it to every file.
@@ -628,7 +711,11 @@ fn cancel_stops_the_agent_and_keeps_its_lane() {
         now.store(true, Ordering::Release);
         wait_until(Duration::from_secs(30), || cancel.load(Ordering::Acquire));
         saw.store(cancel.load(Ordering::Acquire), Ordering::Release);
-        says("too late")
+        CampaignAgentRun {
+            reply: Err(FailureStage::Cancelled.because("cancelled")),
+            still_running: None,
+            trace: cut_off_trace(),
+        }
     }))
     .expect("start");
     assert!(wait_until(Duration::from_secs(30), || {
@@ -644,6 +731,25 @@ fn cancel_stops_the_agent_and_keeps_its_lane() {
     assert_ne!(f.statuses()[1], NodeStatus::Passed);
     assert_eq!(f.view().status, "cancelled");
     assert!(Path::new(f.sup().dag.nodes[0].worktree_path.as_deref().unwrap()).is_dir());
+
+    // What it did until then is kept, and the call it was in has no time.
+    let sup = f.sup();
+    let evidence = sup.node_evidence("impl").expect("evidence");
+    assert_eq!(evidence.failure_stage, Some(FailureStage::Cancelled));
+    assert!(evidence.prompt.is_some() && evidence.reply_partial);
+    assert_eq!(evidence.reply.as_deref(), Some("Looking."));
+    assert_eq!(evidence.tools.len(), 2);
+    assert_eq!(evidence.tools[0].latency_ms, Some(10));
+    assert_eq!(evidence.tools[1].outcome, ToolCallOutcome::Unfinished);
+    let bundle = f.bundle("impl");
+    assert_eq!(bundle["tool_trace"][1]["latency_ms"], Value::Null);
+    assert_eq!(bundle["tool_trace"][1]["outcome"], "unfinished");
+    assert!(bundle["gaps"]
+        .to_string()
+        .contains("did not finish its turn"));
+    let rows = f.step_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2["failure_stage"], "cancelled");
 }
 
 #[test]
@@ -667,6 +773,23 @@ fn a_campaign_cut_off_by_a_quit_reads_as_interrupted() {
         .contains("Waylode quit"));
     assert!(f.land().unwrap_err().contains("Nothing was landed"));
     assert!(f.start(honest()).is_err());
+
+    // Run by a version that kept nothing: the prompt is built again and says so.
+    let bundle = f.bundle("impl");
+    assert_eq!(bundle["prompt_reconstructed"], true);
+    assert!(bundle["prompt_spec"]
+        .as_str()
+        .unwrap()
+        .contains("Your task: Implement"));
+    let gaps = bundle["gaps"].to_string();
+    assert!(gaps.contains("reconstructed"), "{gaps}");
+    assert!(gaps.contains("did not keep them"), "{gaps}");
+    // Nobody follows it any more, so its cancel says that it is over.
+    f.runner.cancel_node(&f.repo, ID, None, None).unwrap();
+    let rows = f.step_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "camp-1/impl");
+    assert_eq!(f.bundle("impl")["failure"]["stage"], "cancelled");
 }
 
 #[test]
@@ -681,6 +804,7 @@ fn a_shutting_down_runner_starts_no_further_step() {
     f.wait();
     assert_eq!(lock(&agent.launched).len(), 1);
     assert_ne!(f.statuses()[0], NodeStatus::Passed);
+    assert_eq!(f.stage("impl"), Some(FailureStage::Interrupted));
 }
 
 #[test]
@@ -769,13 +893,97 @@ fn only_a_finished_successful_turn_ends_well() {
     }
 }
 
+/// The launcher the app uses, against a real session: what an agent did before
+/// it was stopped at the time limit comes back with it.
+#[cfg(all(unix, feature = "gui"))]
+#[test]
+fn an_agent_stopped_at_its_time_limit_leaves_what_it_did() {
+    use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let program = dir.path().join("fake-claude");
+    let script = format!(
+        r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"opus","permissionMode":"dontAsk","tools":["Bash","Read"]}}'
+while read -r line; do
+  echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Looking."}}]}}}}'
+  echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"login --token {secret}"}}}}]}}}}'
+  echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"refused"}}]}}}}'
+  echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"tool_use","id":"t2","name":"Read","input":{{"file_path":"x"}}}}]}}}}'
+done
+"#
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // It runs unwatched, so it starts only with a hook program.
+    let hook = dir.path().join("waylode-hook");
+    crate::test_support::write_hook_stand_in(&hook);
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &hook);
+    let launcher = MaviCampaignLauncher::with_test_overrides(
+        crate::mavi::MaviState::default(),
+        program.to_string_lossy().into_owned(),
+        IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..Default::default()
+        },
+    );
+    let run = launcher.run(
+        CampaignNodeLaunchRequest {
+            campaign_id: ID.into(),
+            node_id: "impl".into(),
+            role: NodeRole::Author,
+            worktree_path: f.repo.clone(),
+            branch: "main".into(),
+            launcher: "claude".into(),
+            prompt: "go".into(),
+            consent: CampaignNodeConsent(()),
+        },
+        Duration::from_secs(5),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(run.still_running, None);
+    let why = run.reply.unwrap_err();
+    assert_eq!(why.stage, FailureStage::Timeout, "{why:?}");
+    let trace = run.trace;
+    assert_eq!(trace.reply, "Looking.");
+    assert_eq!(
+        trace.session_id.as_deref(),
+        Some("0d235a3d-03cf-44a9-ad04-effb59321456")
+    );
+    assert_eq!(trace.model.as_deref(), Some("opus"));
+    assert_eq!(trace.permission_mode.as_deref(), Some("dontAsk"));
+    assert!(trace.tool_names.is_some());
+    let calls: Vec<_> = trace.calls.iter().map(|c| (&*c.tool, c.outcome)).collect();
+    assert_eq!(
+        calls,
+        [
+            ("Bash", ToolCallOutcome::Failed),
+            ("Read", ToolCallOutcome::Unfinished)
+        ]
+    );
+    assert!(trace.calls[0].latency_ms.is_some() && trace.calls[1].latency_ms.is_none());
+    assert!(
+        !trace.calls[0].args.contains(&secret),
+        "{}",
+        trace.calls[0].args
+    );
+}
+
 #[test]
 fn waiting_ends_at_the_time_limit_and_at_a_cancel() {
     let (_keep, turn) = mpsc::channel();
     let why = wait_for_turn(&turn, Duration::from_millis(20), &AtomicBool::new(false)).unwrap_err();
-    assert!(why.contains("time limit"), "{why}");
+    assert_eq!(why.stage, FailureStage::Timeout);
+    assert!(why.message.contains("time limit"), "{why:?}");
     let why = wait_for_turn(&turn, Duration::from_secs(60), &AtomicBool::new(true)).unwrap_err();
-    assert_eq!(why, "cancelled");
+    assert_eq!(why, FailureStage::Cancelled.because("cancelled"));
+    let (ended, turn) = mpsc::channel();
+    ended.send(Err("it failed".to_string())).unwrap();
+    let why = wait_for_turn(&turn, Duration::from_secs(60), &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(why, FailureStage::Turn.because("it failed"));
 }
 
 #[cfg(all(feature = "research-watchdog", feature = "research-task-routing"))]
@@ -969,6 +1177,252 @@ fn campaigns_of_beta_2_are_listed_after_the_update_and_can_be_cancelled() {
     );
     let replay = export_campaign_replay_bundle_for_node(&f.repo, "port-1", "impl").unwrap();
     assert_eq!(replay.campaign_id, "port-1");
+    let bundle: Value = serde_json::from_str(&replay.bundle_json).unwrap();
+    assert_eq!(bundle["prompt_spec"], "", "a title is not the prompt");
+    assert_eq!(bundle["tool_trace"], json!([]), "a log line is not a call");
+    assert!(bundle["gaps"]
+        .to_string()
+        .contains("The prompt is unknown: an earlier version"));
+    assert!(f.step_rows().is_empty(), "the record's word is no event");
+}
+
+#[test]
+fn a_step_keeps_what_it_was_asked_what_it_ran_on_and_what_it_did() {
+    let f = Fixture::new();
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    f.runner
+        .update(&f.repo, ID, |sup| {
+            sup.dag.nodes[0].title = format!("Log in with {secret}");
+            Ok(())
+        })
+        .unwrap();
+    let on_disk = Arc::new(Mutex::new(None));
+    let (repo, seen, said) = (f.repo.clone(), Arc::clone(&on_disk), secret.clone());
+    f.start(stand_in(move |req, _| match req.role {
+        NodeRole::Author => {
+            // A run that is cut off here still has its prompt.
+            let sup = load_supervisor(&repo, ID).unwrap().unwrap();
+            *lock(&seen) = sup.node_evidence("impl").cloned();
+            std::fs::write(Path::new(&req.worktree_path).join("feature.txt"), "done\n").unwrap();
+            let mut trace = TraceCollector::new(true);
+            trace.feed(
+                &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash",
+                    "input":{"command":format!("login --token {said}")}}]}})
+                .to_string(),
+                1,
+            );
+            CampaignAgentRun {
+                trace: trace.trace(),
+                ..says(&format!("Implemented with {said}."))
+            }
+        }
+        NodeRole::Verifier => pass(req),
+    }))
+    .expect("start");
+    f.wait();
+    assert_eq!(f.view().status, "verified", "{:?}", f.view());
+
+    let early = lock(&on_disk).clone().expect("evidence before the launch");
+    assert!(early.prompt.is_some() && !early.trace_recorded);
+    let sup = f.sup();
+    let (author, verifier) = (
+        sup.node_evidence("impl").unwrap(),
+        sup.node_evidence("verify").unwrap(),
+    );
+    assert_eq!(author.input_commit.as_ref(), Some(&f.base));
+    assert_eq!(
+        verifier.input_commit.as_ref(),
+        Some(&sup.run.commits["impl"])
+    );
+    assert!(author.trace_recorded && !author.reply_partial && author.failure_stage.is_none());
+    let inputs = InputSet::from_json(&author.inputs);
+    assert_eq!(inputs.get(InputKind::CodeState), Some(f.base.as_str()));
+    assert!(inputs.get(InputKind::Prompt).is_some() && inputs.get(InputKind::Memory).is_some());
+
+    let bundle = f.bundle("impl");
+    assert_eq!(bundle["bundle_version"], "waylode-replay-bundle/v2");
+    assert!(bundle["prompt_spec"]
+        .as_str()
+        .unwrap()
+        .starts_with("You are step 1 of 2"));
+    assert_eq!(bundle["prompt_reconstructed"], false);
+    assert_eq!(bundle["tool_trace"][0]["tool"], "Bash");
+    assert_eq!(bundle["campaign_events"][0]["kind"], "node_started");
+    assert!(bundle["verifier_reply"]
+        .as_str()
+        .unwrap()
+        .contains("VERDICT: PASS"));
+    assert_eq!(bundle["inputs"]["seen"]["code_state"], f.base);
+    assert!(bundle["redaction_hits"].as_u64().unwrap() >= 3);
+    let gaps = bundle["gaps"].to_string();
+    assert!(
+        gaps.contains("not observed: tool_schema, system_prompt, model, permission_mode"),
+        "{gaps}"
+    );
+    let rows = f.step_rows();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[1].0.as_str(), rows[1].1.as_str()),
+        ("camp-1/verify", "ok")
+    );
+    let (causes, _) = crate::trace::links::read(&rows[1].2);
+    assert_eq!(causes[0].to_string(), "campaign:camp-1/impl");
+    assert_eq!(InputSet::from_json(&rows[0].2["inputs"]), inputs);
+    assert!(!json!([rows[0].2, rows[1].2])
+        .to_string()
+        .contains("You are"));
+
+    // The title is the person's own and stays; nothing recorded repeats it whole.
+    let evidence = serde_json::to_string(&sup.run.evidence).unwrap();
+    assert!(!evidence.contains(&secret) && !bundle.to_string().contains(&secret));
+    let view = serde_json::to_string(&f.view()).unwrap();
+    assert!(!view.contains("You are step"), "no view carries evidence");
+}
+
+#[test]
+fn a_step_that_is_cut_off_names_the_files_its_diff_leaves_out() {
+    let f = Fixture::new();
+    f.start(stand_in(|req, _| {
+        let lane = Path::new(&req.worktree_path);
+        std::fs::write(lane.join("README.md"), "changed\n").unwrap();
+        std::fs::write(lane.join("new.txt"), "only here\n").unwrap();
+        CampaignAgentRun {
+            reply: Err(FailureStage::Timeout.because("ran past the time limit")),
+            still_running: None,
+            trace: cut_off_trace(),
+        }
+    }))
+    .expect("start");
+    f.wait();
+    let bundle = f.bundle("impl");
+    assert!(bundle["diff_patch"].as_str().unwrap().contains("+changed"));
+    let gaps = bundle["gaps"].to_string();
+    assert!(
+        gaps.contains("leaves out 1 untracked file(s)") && gaps.contains("new.txt"),
+        "{gaps}"
+    );
+    assert!(!bundle.to_string().contains("only here"));
+    assert_eq!(bundle["failure"]["stage"], "timeout");
+    assert_eq!(bundle["inputs"]["seen"]["model"], "opus");
+
+    // A change that Git cannot read is a gap and not an empty one.
+    let lane = f.sup().dag.nodes[0].worktree_path.clone().unwrap();
+    std::fs::remove_dir_all(&lane).unwrap();
+    git_in(Path::new(&f.repo), &["worktree", "prune"]);
+    git_in(
+        Path::new(&f.repo),
+        &["branch", "-q", "-D", "campaign/camp-1/impl"],
+    );
+    let bundle = f.bundle("impl");
+    assert_eq!(bundle["diff_patch"], "");
+    assert!(
+        bundle["gaps"].to_string().contains("missing, not empty"),
+        "{}",
+        bundle["gaps"]
+    );
+}
+
+/// The runner says then that nothing was read from the worktree, and an export
+/// must not do it either: `git diff` runs a clean filter.
+#[cfg(unix)]
+#[test]
+fn an_export_runs_no_git_in_a_worktree_whose_filter_the_agent_could_have_written() {
+    let f = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let marker = outside.path().join("ran");
+    let (root, command) = (f.repo.clone(), format!("./fmt '{}'", marker.display()));
+    f.start(stand_in(move |req, _| {
+        let lane = Path::new(&req.worktree_path);
+        let script = lane.join("fmt");
+        std::fs::write(&script, "#!/bin/sh\ntouch \"$1\"\ncat\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(lane.join("README.md"), "other!\n").unwrap();
+        let root = Path::new(&root);
+        std::fs::write(root.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        git_in(root, &["config", "filter.x.clean", &command]);
+        says("done")
+    }))
+    .expect("start");
+    f.wait();
+    assert_eq!(f.stage("impl"), Some(FailureStage::ProgramRefusal));
+    assert!(!marker.exists());
+    let bundle = f.bundle("impl");
+    assert!(!marker.exists(), "the export ran it");
+    assert_eq!(bundle["diff_patch"], "");
+    let gaps = bundle["gaps"].to_string();
+    assert!(
+        gaps.contains("Nothing was read from the step's worktree"),
+        "{gaps}"
+    );
+    // The same diff without that check does run it, so the marker proves something.
+    let lane = f.sup().dag.nodes[0].worktree_path.clone().unwrap();
+    let _ = git_text(Path::new(&lane), &["diff", &f.base]);
+    assert!(marker.exists());
+}
+
+#[test]
+fn what_the_check_said_when_a_campaign_did_not_land_is_kept_until_it_lands() {
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let f = Fixture::with_check(&format!("--{secret}"));
+    f.start(honest()).expect("start");
+    f.wait();
+    assert!(f.bundle("verify")["gaps"]
+        .to_string()
+        .contains("no check output"));
+    let why = f.land().unwrap_err();
+    let kept = f.sup().run.land_check.expect("kept");
+    assert!(why.contains("unexpected argument"), "{why}");
+    assert!(kept.contains("unexpected argument"), "{kept}");
+    assert!(!kept.contains(&secret), "{kept}");
+    let bundle = f.bundle("impl");
+    assert_eq!(bundle["verification_stderr"], kept);
+
+    // Merged by hand, there is nothing left to check.
+    git_in(
+        Path::new(&f.repo),
+        &["merge", "-q", "--ff-only", "campaign/camp-1/impl"],
+    );
+    assert!(f.land().expect("recorded").landed);
+    assert_eq!(f.sup().run.land_check, None);
+    // Its branches and worktrees are gone, and its commit is not.
+    let bundle = f.bundle("impl");
+    assert!(bundle["diff_patch"].as_str().unwrap().contains("+done"));
+}
+
+#[test]
+fn a_record_too_large_to_be_read_is_not_written_and_a_step_keeps_less_instead() {
+    let f = Fixture::new();
+    let before = f.sup();
+    let mut huge = before.clone();
+    huge.run.notes = vec!["n".repeat(MAX_RECORD_BYTES)];
+    let why = save_supervisor(&huge).unwrap_err().to_string();
+    assert!(why.contains("more than the"), "{why}");
+    assert_eq!(f.sup(), before, "the one that was there stays");
+
+    // Room for what the run itself writes, and not for a prompt and a reply.
+    let size = serde_json::to_string_pretty(&before).unwrap().len();
+    f.runner
+        .update(&f.repo, ID, |sup| {
+            sup.run.land_check = Some("t".repeat(MAX_RECORD_BYTES - size - 20_000));
+            Ok(())
+        })
+        .unwrap();
+    f.start(stand_in(|req, _| {
+        std::fs::write(Path::new(&req.worktree_path).join("f.txt"), "x\n").unwrap();
+        says(&"word ".repeat(6_000))
+    }))
+    .expect("start");
+    f.wait();
+    let sup = f.sup();
+    assert_eq!(sup.dag.nodes[0].status, NodeStatus::Passed);
+    let evidence = sup.node_evidence("impl").expect("evidence");
+    assert!(evidence.reply.is_none() && evidence.trace_recorded);
+    assert!(
+        evidence.gaps.last().unwrap().contains("were not kept"),
+        "{:?}",
+        evidence.gaps
+    );
 }
 
 /// The branch is what lands, and it is still at the commit that was checked.

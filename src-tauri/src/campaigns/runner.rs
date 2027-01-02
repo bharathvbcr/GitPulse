@@ -32,7 +32,11 @@
 
 use super::commands::{to_dag_view, CampaignDagView};
 use super::dag::{load_supervisor, save_supervisor, CampaignDagSupervisor, NodeRole, NodeStatus};
+use super::evidence::{
+    step_draft, AgentTrace, FailureStage, NodeEvidence, StepFailure, MAX_REPLY_BYTES,
+};
 use crate::ci_local::redefined_checks;
+use crate::delegation::bounded;
 use crate::engine::best_of_n::commit_lane_leftovers;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::{
@@ -49,6 +53,8 @@ use crate::engine::worktree::{
 use crate::harness::{GateArgv, HostRoute};
 use crate::ipc_error::CommandError;
 use crate::ledger::ids;
+use crate::ledger::redact::full_text;
+use crate::trace::digest::TraceKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -155,9 +161,11 @@ pub struct CampaignNodeLaunchRequest {
 #[derive(Debug, Clone)]
 pub struct CampaignAgentRun {
     /// The agent's final reply, or why there is none.
-    pub reply: Result<String, String>,
+    pub reply: Result<String, StepFailure>,
     /// Why the agent, or something it started, may still be at work.
     pub still_running: Option<String>,
+    /// What was seen of it, whether or not it finished.
+    pub trace: AgentTrace,
 }
 
 /// Runs one agent turn. Tests inject their own.
@@ -197,9 +205,13 @@ pub struct ReplyCollector {
 
 impl ReplyCollector {
     pub fn feed(&mut self, line: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            self.read(&value);
+        }
+    }
+
+    /// [`Self::feed`] for a line that is parsed already.
+    pub(super) fn read(&mut self, value: &Value) {
         if value
             .get("parent_tool_use_id")
             .is_some_and(|p| !p.is_null())
@@ -266,24 +278,24 @@ pub fn wait_for_turn(
     turn: &mpsc::Receiver<Result<String, String>>,
     limit: Duration,
     cancel: &AtomicBool,
-) -> Result<String, String> {
+) -> Result<String, StepFailure> {
     let began = Instant::now();
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_string());
+            return Err(FailureStage::Cancelled.because("cancelled"));
         }
         let left = limit.saturating_sub(began.elapsed());
         if left.is_zero() {
-            return Err(format!(
+            return Err(FailureStage::Timeout.because(format!(
                 "ran past the time limit of {} seconds and was stopped",
                 limit.as_secs()
-            ));
+            )));
         }
         match turn.recv_timeout(left.min(CANCEL_POLL)) {
-            Ok(outcome) => return outcome,
+            Ok(outcome) => return outcome.map_err(|why| FailureStage::Turn.because(why)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("the agent ended without saying how".to_string());
+                return Err(FailureStage::Turn.because("the agent ended without saying how"));
             }
         }
     }
@@ -291,7 +303,7 @@ pub fn wait_for_turn(
 
 /// Passes only a reply whose one `VERDICT:` line is its last line and is
 /// `VERDICT: PASS <commit>`.
-pub fn check_verdict(reply: &str, commit: &str) -> Result<(), String> {
+pub fn check_verdict(reply: &str, commit: &str) -> Result<(), StepFailure> {
     let lines: Vec<&str> = reply
         .lines()
         .map(str::trim)
@@ -301,11 +313,13 @@ pub fn check_verdict(reply: &str, commit: &str) -> Result<(), String> {
     match lines.last() {
         Some(last) if verdicts == 1 && *last == format!("VERDICT: PASS {commit}") => Ok(()),
         Some(last) if verdicts == 1 && *last == format!("VERDICT: FAIL {commit}") => {
-            Err(format!("Not verified: the verifier rejected commit {commit}."))
+            Err(FailureStage::VerdictFail.because(format!(
+                "Not verified: the verifier rejected commit {commit}."
+            )))
         }
-        _ => Err(format!(
+        _ => Err(FailureStage::VerdictUnreadable.because(format!(
             "Not verified: the verifier's reply does not end with one readable verdict about commit {commit}."
-        )),
+        ))),
     }
 }
 
@@ -429,25 +443,31 @@ fn committed_by_person(
     let (Some(branch), Some(lane)) = (&node.branch, &node.worktree_path) else {
         return Err("The waiting step has no worktree.".to_string());
     };
-    let input = match index.checked_sub(1) {
-        None => &sup.dag.base_oid,
-        Some(before) => sup
-            .run
-            .commits
-            .get(&sup.dag.nodes[before].id)
-            .ok_or("The step before it left no commit.")?,
-    };
+    let input = input_of(sup, index).ok_or("The step before it left no commit.")?;
     let head = settled_lane(lane, branch, None)
         .map_err(|why| format!("Not yet: {why}. Commit them in {lane} first."))?;
-    if head == *input {
+    if head == input {
         return Err(format!("Not yet: nothing has been committed in {lane}."));
     }
     follows_input(root, input, &head)?;
     Ok(head)
 }
 
+/// The commit the step at `index` starts from. None while the step before it has
+/// not passed.
+pub(super) fn input_of(sup: &CampaignDagSupervisor, index: usize) -> Option<&str> {
+    match index.checked_sub(1) {
+        None => Some(sup.dag.base_oid.as_str()),
+        Some(before) => sup
+            .run
+            .commits
+            .get(&sup.dag.nodes.get(before)?.id)
+            .map(String::as_str),
+    }
+}
+
 /// The step's task, with what the runner needs of its agent.
-fn prompt_for(sup: &CampaignDagSupervisor, index: usize, input: &str) -> String {
+pub(super) fn prompt_for(sup: &CampaignDagSupervisor, index: usize, input: &str) -> String {
     let node = &sup.dag.nodes[index];
     let campaign = &sup.dag.title;
     let task = if node.title.is_empty() {
@@ -573,6 +593,33 @@ impl CampaignRunner {
         };
         self.emit(&sup);
         Ok((sup, out))
+    }
+
+    /// Keeps what is known of a step, whatever its state became meanwhile. A
+    /// record that cannot take it keeps less: a step never fails for its evidence.
+    fn keep_evidence(&self, repo: &str, campaign_id: &str, node_id: &str, seen: &NodeEvidence) {
+        let keep = |seen: NodeEvidence| {
+            self.update(repo, campaign_id, |sup| {
+                // A cancel may have come first.
+                let cancelled = sup
+                    .dag
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == node_id && n.status == NodeStatus::Cancelled);
+                let kept = sup.evidence_mut(node_id);
+                *kept = seen;
+                kept.failure_stage = cancelled.then_some(FailureStage::Cancelled);
+                Ok(())
+            })
+            .map_err(CommandError::into_message)
+        };
+        let Err(why) = keep(seen.clone()) else {
+            return;
+        };
+        log::warn!(target: "campaigns", "the evidence of step {node_id} of {campaign_id} is not kept whole: {why}");
+        if let Err(why) = keep(seen.without_texts(&why)) {
+            log::warn!(target: "campaigns", "the evidence of step {node_id} of {campaign_id} is not kept: {why}");
+        }
     }
 
     fn emit(&self, sup: &CampaignDagSupervisor) {
@@ -704,7 +751,9 @@ impl CampaignRunner {
                 continue;
             }
             let outcome = if now.run.awaiting_commit.as_deref() == Some(node_id) {
-                committed_by_person(Path::new(repo), &now, index).map(Some)
+                committed_by_person(Path::new(repo), &now, index)
+                    .map(Some)
+                    .map_err(|why| FailureStage::Commit.because(why))
             } else {
                 let started = self.update(repo, campaign_id, |sup| {
                     // Asked for the research hooks that watch scheduling.
@@ -745,13 +794,25 @@ impl CampaignRunner {
                         ));
                         return Ok(false);
                     }
-                    Err(why) => (false, Some(why)),
+                    Err(StepFailure { stage, message }) => {
+                        sup.evidence_mut(node_id).failure_stage = Some(stage);
+                        (false, Some(message))
+                    }
                 };
                 sup.run.awaiting_commit = None;
                 sup.complete_node(node_id, passed, None, why, ids::now_millis())
                     .map_err(|e| CommandError::plain(e.to_string()))?;
                 Ok(passed)
             });
+            if let Ok((sup, _)) = &passed {
+                // One that waits for the person's commit is not over; cancelled
+                // while it waited, whoever cancelled it has said so.
+                if sup.dag.nodes[index].status != NodeStatus::Running
+                    && sup.run.awaiting_commit.as_deref() != Some(node_id)
+                {
+                    record_step(sup, index);
+                }
+            }
             match passed {
                 Ok((sup, true)) => {
                     if index + 1 == sup.dag.nodes.len() {
@@ -842,31 +903,26 @@ impl CampaignRunner {
         launcher: &dyn CampaignNodeLauncher,
         consent: &CampaignNodeConsent,
         route: HostRoute,
-    ) -> Result<Option<String>, String> {
-        let plain = CommandError::into_message;
-        let sup = self.load(repo, campaign_id).map_err(plain)?;
+    ) -> Result<Option<String>, StepFailure> {
+        let unmade = |e: CommandError| FailureStage::Worktree.because(e.into_message());
+        let sup = self.load(repo, campaign_id).map_err(unmade)?;
         let node = sup.dag.nodes[index].clone();
-        let input = match index.checked_sub(1) {
-            None => sup.dag.base_oid.clone(),
-            Some(before) => sup
-                .run
-                .commits
-                .get(&sup.dag.nodes[before].id)
-                .cloned()
-                .ok_or("the step before it left no commit")?,
-        };
+        let input = input_of(&sup, index)
+            .ok_or_else(|| FailureStage::Worktree.because("the step before it left no commit"))?
+            .to_string();
         let root = Path::new(repo);
         let branch = format!("campaign/{campaign_id}/{}", node.id);
-        validate_ref_name(&branch).map_err(plain)?;
+        validate_ref_name(&branch).map_err(unmade)?;
         let parent = root.join(".gitpulse").join("campaigns").join(campaign_id);
-        std::fs::create_dir_all(&parent)
-            .map_err(|e| format!("its worktree folder couldn't be made: {e}"))?;
+        std::fs::create_dir_all(&parent).map_err(|e| {
+            FailureStage::Worktree.because(format!("its worktree folder couldn't be made: {e}"))
+        })?;
         let path = parent.join(&node.id).to_string_lossy().into_owned();
         let add = add_worktree_argv(&path, Some(&branch), Some(&input), false);
-        harness_policy_gate(route, root, &add.args()).map_err(plain)?;
+        harness_policy_gate(route, root, &add.args()).map_err(unmade)?;
         let lane =
             add_worktree_extended(repo, &path, Some(&branch), Some(&input), false, false, None)
-                .map_err(plain)?
+                .map_err(unmade)?
                 .path;
         // On disk before the agent starts, so that it can be found whatever happens.
         self.update(repo, campaign_id, |sup| {
@@ -875,7 +931,7 @@ impl CampaignRunner {
             node.worktree_path = Some(lane.clone());
             Ok(())
         })
-        .map_err(plain)?;
+        .map_err(unmade)?;
         if node.role == NodeRole::Author && node.launcher == "claude" {
             if let Some(why) = edit_refusal(Path::new(&lane)) {
                 let note = format!(
@@ -886,16 +942,26 @@ impl CampaignRunner {
                     sup.run.notes.push(note);
                     Ok(())
                 })
-                .map_err(plain)?;
+                .map_err(unmade)?;
             }
         }
         if claim.cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_string());
+            return Err(FailureStage::Cancelled.because("cancelled"));
         }
         if let Some(why) = program_refusal(Path::new(&lane)) {
-            return Err(format!("No agent was started: {why}."));
+            return Err(
+                FailureStage::ProgramRefusal.because(format!("No agent was started: {why}."))
+            );
         }
 
+        let prompt = prompt_for(&sup, index, &input);
+        let key = TraceKey::load_or_create(root)
+            .inspect_err(|why| log::warn!(target: "campaigns", "no digest key: {why}"))
+            .ok();
+        // On disk before the agent starts as well, for a run that is cut off.
+        let mut evidence =
+            NodeEvidence::before_launch(key.as_ref(), Path::new(&lane), &prompt, &input);
+        self.keep_evidence(repo, campaign_id, &node.id, &evidence);
         let run = launcher.run(
             CampaignNodeLaunchRequest {
                 campaign_id: campaign_id.to_string(),
@@ -904,42 +970,50 @@ impl CampaignRunner {
                 worktree_path: lane.clone(),
                 branch: branch.clone(),
                 launcher: node.launcher.clone(),
-                prompt: prompt_for(&sup, index, &input),
+                prompt,
                 consent: consent.clone(),
             },
             self.node_timeout(),
             &claim.cancel,
         );
+        evidence.add_run(key.as_ref(), &run);
+        self.keep_evidence(repo, campaign_id, &node.id, &evidence);
         if let Some(why) = run.still_running {
-            return Err(format!(
+            return Err(FailureStage::StillRunning.because(format!(
                 "Its agent may still be running, so nothing of it was taken: {why}"
-            ));
+            )));
         }
         if self.closing.load(Ordering::Acquire) {
-            return Err("Waylode quit while this agent was running.".to_string());
+            return Err(
+                FailureStage::Interrupted.because("Waylode quit while this agent was running.")
+            );
         }
         let reply = run.reply?;
         // Refused by the repository's hooks or settings; see lane_hooks.
         if let Some(why) = program_refusal(Path::new(&lane)) {
-            return Err(format!(
+            return Err(FailureStage::ProgramRefusal.because(format!(
                 "Nothing of this step was taken, and nothing was read from its worktree: {why}."
-            ));
+            )));
         }
 
         match node.role {
             NodeRole::Verifier => {
-                settled_lane(&lane, &branch, Some(&input))
-                    .map_err(|why| format!("Not verified: {why}."))?;
+                settled_lane(&lane, &branch, Some(&input)).map_err(|why| {
+                    FailureStage::SettledLane.because(format!("Not verified: {why}."))
+                })?;
                 check_verdict(&reply, &input)?;
                 Ok(Some(input))
             }
             NodeRole::Author => {
                 if current_branch(Path::new(&lane)).as_deref() != Some(branch.as_str()) {
-                    return Err(format!("Its worktree is no longer on {branch}."));
+                    return Err(FailureStage::SettledLane
+                        .because(format!("Its worktree is no longer on {branch}.")));
                 }
                 // With such hooks or settings the person commits; see lane_hooks.
                 if !unattended_hooks(Path::new(&lane)).is_empty()
-                    && (oid_of(Path::new(&lane), "HEAD^{commit}")? != input
+                    && (oid_of(Path::new(&lane), "HEAD^{commit}")
+                        .map_err(|why| FailureStage::SettledLane.because(why))?
+                        != input
                         || settled_lane(&lane, &branch, None).is_err())
                 {
                     return Ok(None);
@@ -953,13 +1027,15 @@ impl CampaignRunner {
                     &session,
                     &mut gate,
                 )
-                .map_err(plain)?;
-                let head = settled_lane(&lane, &branch, None)
-                    .map_err(|why| format!("After committing its work, {why}."))?;
+                .map_err(|e| FailureStage::Commit.because(e.into_message()))?;
+                let head = settled_lane(&lane, &branch, None).map_err(|why| {
+                    FailureStage::SettledLane.because(format!("After committing its work, {why}."))
+                })?;
                 if head == input {
-                    return Err("The agent made no change.".to_string());
+                    return Err(FailureStage::NoChange.because("The agent made no change."));
                 }
-                follows_input(root, &input, &head)?;
+                follows_input(root, &input, &head)
+                    .map_err(|why| FailureStage::SettledLane.because(why))?;
                 Ok(Some(head))
             }
         }
@@ -978,7 +1054,11 @@ impl CampaignRunner {
         let (_, repo) = open(repo_path)?;
         let open_step =
             |status: NodeStatus| matches!(status, NodeStatus::Running | NodeStatus::Pending);
-        let (sup, ()) = self.update(&repo, campaign_id, |sup| {
+        // A step that no thread of this process follows any more: nobody else
+        // will say that it is over.
+        let followed = self.is_live(&repo, campaign_id);
+        let (sup, left) = self.update(&repo, campaign_id, |sup| {
+            let mut left = Vec::new();
             if sup.landed {
                 return Err(CommandError::plain(format!(
                     "Campaign '{campaign_id}' has already landed."
@@ -1000,12 +1080,15 @@ impl CampaignRunner {
             let mut targets: Vec<String> = node_id.iter().map(ToString::to_string).collect();
             targets.extend(sup.dag.nodes.iter().map(|n| n.id.clone()));
             for id in &targets {
-                if sup
-                    .dag
-                    .nodes
-                    .iter()
-                    .any(|n| n.id == *id && open_step(n.status))
-                {
+                let at = sup.dag.nodes.iter().position(|n| n.id == *id);
+                if let Some(at) = at.filter(|at| open_step(sup.dag.nodes[*at].status)) {
+                    let waits = sup.run.awaiting_commit.as_ref() == Some(id);
+                    if sup.dag.nodes[at].status == NodeStatus::Running
+                        && !sup.run.imported
+                        && (waits || !followed)
+                    {
+                        left.push(at);
+                    }
                     sup.cancel_node(id, reason.clone(), ids::now_millis())
                         .map_err(|e| CommandError::plain(e.to_string()))?;
                 }
@@ -1018,10 +1101,13 @@ impl CampaignRunner {
                     last.error = Some(reason.clone().unwrap_or_else(|| "cancelled".to_string()));
                 }
             }
-            Ok(())
+            Ok(left)
         })?;
         if let Some(cancel) = lock(&self.live).get(&(repo, campaign_id.to_string())) {
             cancel.store(true, Ordering::Release);
+        }
+        for index in left {
+            record_step(&sup, index);
         }
         Ok(sup)
     }
@@ -1187,9 +1273,11 @@ impl CampaignRunner {
         request.verify_in_scratch = true;
         request.session = Some(session.clone());
         request.route = route;
-        let landed = global_land_queue()
-            .submit_static(request)
-            .map_err(|e| refused(e.to_string()))?;
+        let landed = global_land_queue().submit_static(request).map_err(|e| {
+            let why = e.to_string();
+            self.keep_land_check(&repo, campaign_id, &why);
+            refused(why)
+        })?;
         if let Some(by) = landed.reverted_by.as_deref() {
             return Err(refused(format!(
                 "The change was landed before and reverted by {by}."
@@ -1224,6 +1312,7 @@ impl CampaignRunner {
                 .map_err(|e| CommandError::plain(e.to_string()))?;
             sup.run.landed_commit = Some(commit.clone());
             sup.run.landed_into = Some(target.clone());
+            sup.run.land_check = None;
             Ok(())
         })
         .map_err(|e| {
@@ -1288,6 +1377,24 @@ impl CampaignRunner {
         self.emit(&sup);
         Ok(sup)
     }
+
+    /// Keeps what the check before landing said, which is shown once and then gone.
+    fn keep_land_check(&self, repo: &str, campaign_id: &str, why: &str) {
+        let text = bounded(&full_text(why), MAX_REPLY_BYTES).0;
+        if let Err(e) = self.update(repo, campaign_id, |sup| {
+            sup.run.land_check = Some(text);
+            Ok(())
+        }) {
+            log::warn!(target: "campaigns", "why {campaign_id} didn't land is not kept: {}", e.into_message());
+        }
+    }
+}
+
+/// Puts a step that is over in the ledger. Called with no lock held.
+fn record_step(sup: &CampaignDagSupervisor, index: usize) {
+    if let Some(draft) = step_draft(sup, index) {
+        let _ = crate::ledger::record(draft);
+    }
 }
 
 fn session_for(
@@ -1317,6 +1424,8 @@ pub fn shared_campaign_runner() -> &'static Arc<CampaignRunner> {
 pub struct MaviCampaignLauncher {
     app: Option<tauri::AppHandle>,
     mavi: crate::mavi::MaviState,
+    program_override: Option<String>,
+    policy_override: Option<crate::isolation::policy::IsolationPolicy>,
 }
 
 #[cfg(feature = "gui")]
@@ -1325,6 +1434,22 @@ impl MaviCampaignLauncher {
         Self {
             app: Some(app),
             mavi,
+            program_override: None,
+            policy_override: None,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn with_test_overrides(
+        mavi: crate::mavi::MaviState,
+        program: String,
+        policy: crate::isolation::policy::IsolationPolicy,
+    ) -> Self {
+        Self {
+            app: None,
+            mavi,
+            program_override: Some(program),
+            policy_override: Some(policy),
         }
     }
 }
@@ -1338,8 +1463,9 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
         cancel: &AtomicBool,
     ) -> CampaignAgentRun {
         let never_ran = |why: String| CampaignAgentRun {
-            reply: Err(why),
+            reply: Err(FailureStage::Launch.because(why)),
             still_running: None,
+            trace: AgentTrace::default(),
         };
         let backend = match req.launcher.as_str() {
             "claude" => crate::mavi::MaviBackend::Claude,
@@ -1347,7 +1473,11 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             other => return never_ran(format!("'{other}' cannot run campaign steps")),
         };
         let (ended_tx, ended_rx) = mpsc::channel();
-        let collected = Mutex::new(ReplyCollector::default());
+        // In memory only: the record is written once, when the agent is gone.
+        let collected = Arc::new(Mutex::new(super::evidence::TraceCollector::new(
+            backend == crate::mavi::MaviBackend::Claude,
+        )));
+        let seen = Arc::clone(&collected);
         let app = self.app.clone();
         let emit: crate::mavi::session::Emit = Arc::new(move |name, payload| {
             if let Some(app) = &app {
@@ -1356,17 +1486,17 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             }
             if name == crate::mavi::session::EVENT {
                 let entries = payload.get("entries").and_then(Value::as_array);
-                let mut collected = lock(&collected);
-                for line in entries
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.get("line").and_then(Value::as_str))
-                {
-                    collected.feed(line);
+                let mut seen = lock(&seen);
+                for entry in entries.into_iter().flatten() {
+                    if let Some(line) = entry.get("line").and_then(Value::as_str) {
+                        let at_ms = entry.get("at_ms").and_then(Value::as_u64);
+                        seen.feed(line, at_ms.unwrap_or_else(ids::now_millis));
+                    }
                 }
             } else if name == crate::mavi::session::STATUS_EVENT {
+                lock(&seen).status(&payload);
                 if let Some(end) = turn_end(&payload) {
-                    let reply = lock(&collected).reply();
+                    let reply = lock(&seen).reply();
                     // Only the first end is read; later ones find nobody.
                     let _ = ended_tx.send(end.map(|()| reply));
                 }
@@ -1384,7 +1514,13 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             &req.node_id,
             &req.prompt,
         );
-        let session = match self.mavi.start_with_options(start, emit, None, None) {
+        let started = self.mavi.start_with_options(
+            start,
+            emit,
+            self.program_override.clone(),
+            self.policy_override.as_ref(),
+        );
+        let session = match started {
             Ok(summary) => summary.id,
             Err(e) => return never_ran(e.into_message()),
         };
@@ -1395,19 +1531,24 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
                 self.mavi.stop_session(&session);
                 let why = e.into_message();
                 return CampaignAgentRun {
-                    reply: Err(why.clone()),
+                    reply: Err(FailureStage::Launch.because(why.clone())),
                     still_running: Some(why),
+                    trace: lock(&collected).trace(),
                 };
             }
         };
         let reply = match self.mavi.send_prompt(&session, &req.prompt) {
             Ok(_) => wait_for_turn(&ended_rx, limit, cancel),
-            Err(e) => Err(e.into_message()),
+            Err(e) => Err(FailureStage::Launch.because(e.into_message())),
         };
         self.mavi.stop_session(&session);
+        let still_running = watch.wait(CLEANUP_WAIT).err();
+        // After the stop, so that it has what came until then.
+        let trace = lock(&collected).trace();
         CampaignAgentRun {
             reply,
-            still_running: watch.wait(CLEANUP_WAIT).err(),
+            still_running,
+            trace,
         }
     }
 }
