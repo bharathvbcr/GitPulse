@@ -1939,8 +1939,9 @@ fn scan_tower_plist_file(path: &Path, source: &str, acc: &mut Accumulator) {
     };
     match parse_xml_plist_root(&text) {
         Ok(root) => {
-            let mut folders = TowerFolders {
+            let mut folders = ClientFolders {
                 file: path,
+                client: "Tower",
                 seen: BTreeMap::new(),
             };
             extract_tower_plist_node(&root, &mut folders, source, None, acc);
@@ -2161,43 +2162,55 @@ fn parse_xml_plist_root(text: &str) -> Result<PlistValue, String> {
 }
 
 /// A folder's name is repeated for each repository in it, so a long one is cut.
-const TOWER_FOLDER_CHARS: usize = 200;
+const CLIENT_FOLDER_CHARS: usize = 200;
 
-/// A folder in Tower's list.
-struct TowerFolder {
+/// A folder in another Git client's list.
+struct ClientFolder {
     name: String,
-    /// The bookmarks file, a count, the folder around this one, and its name.
+    /// The client's file, the client's own id of the folder or else a count, the
+    /// folder around this one, and its name.
     /// Folders are told apart by it, and the import window shows the last two
     /// parts of it when two groups have one name.
     id: PathBuf,
 }
 
-struct TowerFolders<'a> {
+struct ClientFolders<'a> {
     file: &'a Path,
+    /// What a folder at the top is said to be in.
+    client: &'a str,
     /// How many folders had each name inside a folder of each name.
-    seen: BTreeMap<(String, String), usize>,
+    seen: BTreeMap<(String, String), i64>,
 }
 
-impl TowerFolders<'_> {
-    fn folder(&mut self, name: &str, around: Option<&TowerFolder>) -> TowerFolder {
-        let name: String = name.chars().take(TOWER_FOLDER_CHARS).collect();
-        let around = around.map_or("Tower", |folder| folder.name.as_str());
+impl ClientFolders<'_> {
+    /// `own_id` is the id that the client gives the folder. It stays the same when
+    /// the client writes its file in another order, which a count does not.
+    fn folder(&mut self, own_id: Option<i64>, name: &str, around: Option<&str>) -> ClientFolder {
+        let name: String = name.chars().take(CLIENT_FOLDER_CHARS).collect();
+        let around: String = around
+            .unwrap_or(self.client)
+            .chars()
+            .take(CLIENT_FOLDER_CHARS)
+            .collect();
         // A separator in a name would add a part.
         let part = |name: &str| name.replace(['/', '\\'], "_");
-        let (around, last) = (part(around), part(&name));
-        let count = self.seen.entry((around.clone(), last.clone())).or_default();
-        *count += 1;
+        let (around, last) = (part(&around), part(&name));
+        let number = own_id.unwrap_or_else(|| {
+            let count = self.seen.entry((around.clone(), last.clone())).or_default();
+            *count += 1;
+            *count
+        });
         let file = self.file.display();
-        let id = PathBuf::from(format!("{file}/{count}/{around}/{last}"));
-        TowerFolder { name, id }
+        let id = PathBuf::from(format!("{file}/{number}/{around}/{last}"));
+        ClientFolder { name, id }
     }
 }
 
 fn extract_tower_plist_node(
     node: &PlistValue,
-    folders: &mut TowerFolders,
+    folders: &mut ClientFolders,
     source: &str,
-    current_group: Option<&TowerFolder>,
+    current_group: Option<&ClientFolder>,
     acc: &mut Accumulator,
 ) {
     match node {
@@ -2230,9 +2243,9 @@ fn extract_tower_plist_node(
                 .or_else(|| node.dict_get("bookmarks"))
                 .and_then(PlistValue::as_array)
             {
-                let inside = name
-                    .filter(|_| raw_path.is_none())
-                    .map(|name| folders.folder(name, current_group));
+                let inside = name.filter(|_| raw_path.is_none()).map(|name| {
+                    folders.folder(None, name, current_group.map(|folder| folder.name.as_str()))
+                });
                 let next_group = inside.as_ref().or(current_group);
                 for child in children {
                     extract_tower_plist_node(child, folders, source, next_group, acc);
@@ -2255,6 +2268,82 @@ fn scan_fork(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
         }
     }
 }
+
+/// Reads Fork's own layout: the folders are in `categories`, and a repository or
+/// a folder names the one it is in by its `parentId`. Public tools that read the
+/// file describe it so. False means that `list` is laid out in another way.
+fn scan_fork_categories(list: &Value, file: &Path, acc: &mut Accumulator) -> bool {
+    let rows = |key: &str| list.get(key).and_then(Value::as_array);
+    let (Some(categories), Some(repositories)) = (rows("categories"), rows("repositories")) else {
+        return false;
+    };
+    // Fork's own list is flat. One with folders in it is another file that has both keys.
+    let is_folder = |row: &Value| {
+        let holds = |key: &&str| row.get(key).is_some_and(|v| v.is_array() || v.is_object());
+        row.get("path").is_none() && GENERIC_FOLDER_KEYS.iter().any(holds)
+    };
+    if repositories.iter().any(is_folder) {
+        return false;
+    }
+    let text = |row: &'_ Value, key: &str| -> Option<String> {
+        let text = row.get(key)?.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let categories: BTreeMap<i64, (Option<String>, Option<i64>)> = categories
+        .iter()
+        .filter_map(|row| {
+            let parent = row.get("parentId").and_then(Value::as_i64);
+            Some((row.get("id")?.as_i64()?, (text(row, "name"), parent)))
+        })
+        .collect();
+    // The nearest folder with a name, from `id` up. A damaged file can hold a loop.
+    let named = |mut id: Option<i64>| {
+        for _ in 0..FORK_FOLDER_DEPTH {
+            let current = id?;
+            let (name, parent) = categories.get(&current)?;
+            if let Some(name) = name {
+                return Some((current, name.as_str(), *parent));
+            }
+            id = *parent;
+        }
+        None
+    };
+    let mut folders = ClientFolders {
+        file,
+        client: "Fork",
+        seen: BTreeMap::new(),
+    };
+    let mut groups: BTreeMap<i64, ClientFolder> = BTreeMap::new();
+    let mut unreadable = 0;
+    for row in repositories {
+        let Some(path) = text(row, "path") else {
+            unreadable += 1;
+            continue;
+        };
+        let parent = row.get("parentId").and_then(Value::as_i64);
+        let group = named(parent).map(|(id, name, around)| {
+            &*groups.entry(id).or_insert_with(|| {
+                folders.folder(Some(id), name, named(around).map(|(_, name, _)| name))
+            })
+        });
+        acc.push_repo(
+            &path,
+            text(row, "name").as_deref(),
+            "fork",
+            group.map(|group| (group.name.as_str(), group.id.as_path())),
+        );
+    }
+    if unreadable > 0 {
+        acc.push_warning_for(
+            "fork",
+            format!("Fork repositories that could not be read: {unreadable}"),
+        );
+    }
+    true
+}
+
+/// How many folders without a name are looked past for one that has it.
+const FORK_FOLDER_DEPTH: usize = 64;
 
 // --- 3. Sublime Merge project files (its session has its own reader) ---
 
@@ -2367,6 +2456,9 @@ fn scan_generic_client_json(path: &Path, source: &str, acc: &mut Accumulator) {
             return;
         }
     };
+    if source == "fork" && scan_fork_categories(&val, path, acc) {
+        return;
+    }
     extract_mcp_servers_map(&val, source, acc);
     extract_mcp_servers_snake_or_array(&val, source, acc);
     extract_generic_repo_tree(&val, path, source, None, acc, 0);
@@ -2389,6 +2481,20 @@ fn extract_mcp_servers_snake_or_array(val: &Value, source: &str, acc: &mut Accum
         _ => {}
     }
 }
+
+/// The fields that can hold more repositories or folders.
+const GENERIC_FOLDER_KEYS: [&str; 10] = [
+    "repositories",
+    "gitHubRepositories",
+    "repos",
+    "projects",
+    "workspaces",
+    "groups",
+    "folders",
+    "bookmarks",
+    "children",
+    "recentRepos",
+];
 
 fn extract_generic_repo_tree(
     val: &Value,
@@ -2448,18 +2554,7 @@ fn extract_generic_repo_tree(
                 explicit_group.or(current_group)
             };
 
-            for key in [
-                "repositories",
-                "gitHubRepositories",
-                "repos",
-                "projects",
-                "workspaces",
-                "groups",
-                "folders",
-                "bookmarks",
-                "children",
-                "recentRepos",
-            ] {
+            for key in GENERIC_FOLDER_KEYS {
                 if let Some(child) = map.get(key) {
                     if let Value::Object(proj_map) = child {
                         for (k, v) in proj_map {
@@ -3097,6 +3192,131 @@ mod tests {
                 web("2/Tower")
             ]
         );
+    }
+
+    #[test]
+    fn fork_repositories_keep_the_folders_they_are_in() {
+        let dir = tempfile::tempdir().unwrap();
+        // In one piece, as the scan has it: Windows keeps a `/` it is given.
+        let data = dir
+            .path()
+            .join("Library/Application Support")
+            .join("com.DanPristupov.Fork");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("repositories.json");
+        let place = |name: &str| dir.path().join(name).display().to_string();
+        let repository = |name: &str, parent: Value| serde_json::json!({ "id": 100, "name": name, "path": place(name), "parentId": parent });
+        let folder = |id: i64, name: &str, parent: Value| serde_json::json!({ "id": id, "name": name, "parentId": parent });
+        let text = serde_json::json!({
+            "categories": [
+                folder(1, "Acme", Value::Null),
+                folder(2, "Web", 1.into()),
+                folder(3, "Beta", Value::Null),
+                folder(4, "Web", 3.into()),
+                folder(5, "Web", 3.into()),
+                folder(6, " ", 4.into()),
+                // A loop, which only a damaged file has.
+                folder(7, "", 8.into()),
+                folder(8, "", 7.into()),
+                folder(9, "Empty", Value::Null),
+            ],
+            "repositories": [
+                repository("a", 2.into()),
+                repository("b", 4.into()),
+                repository("c", 4.into()),
+                repository("d", 5.into()),
+                repository("e", 6.into()),
+                repository("f", 1.into()),
+                repository("loose", Value::Null),
+                repository("lost", 77.into()),
+                repository("loop", 7.into()),
+                { "name": "no path", "parentId": 1 },
+            ],
+        })
+        .to_string();
+        std::fs::write(&file, &text).unwrap();
+        let preview = |custom: Option<&Path>| {
+            preview_workspace_imports_with_roots(
+                Some(dir.path()),
+                None,
+                ImportSourceFilter::parse(Some("fork")).unwrap(),
+                custom,
+            )
+            .unwrap()
+        };
+
+        let found = preview(None);
+        assert_eq!(
+            found.warnings,
+            ["Fork repositories that could not be read: 1"]
+        );
+        let id = |rest: &str| Some(format!("{}/{rest}", file.display()));
+        let mut rows: Vec<_> = found
+            .repositories
+            .iter()
+            .map(|row| {
+                assert_eq!(
+                    (row.source.as_str(), &row.path),
+                    ("fork", &place(&row.name))
+                );
+                (
+                    row.name.as_str(),
+                    row.group.as_deref(),
+                    row.group_id.clone(),
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("a", Some("Web"), id("2/Acme/Web")),
+                ("b", Some("Web"), id("4/Beta/Web")),
+                ("c", Some("Web"), id("4/Beta/Web")),
+                ("d", Some("Web"), id("5/Beta/Web")),
+                ("e", Some("Web"), id("4/Beta/Web")),
+                ("f", Some("Acme"), id("1/Fork/Acme")),
+                ("loop", None, None),
+                ("loose", None, None),
+                ("lost", None, None),
+            ]
+        );
+        assert_eq!(preview(Some(&file)).repositories, found.repositories);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // A folder keeps its id when Fork writes the repositories in another order.
+        let mut reversed: Value = serde_json::from_str(&text).unwrap();
+        reversed["repositories"].as_array_mut().unwrap().reverse();
+        std::fs::write(&file, reversed.to_string()).unwrap();
+        let again = preview(None);
+        let mut again: Vec<_> = again
+            .repositories
+            .iter()
+            .map(|row| {
+                (
+                    row.name.as_str(),
+                    row.group.as_deref(),
+                    row.group_id.clone(),
+                )
+            })
+            .collect();
+        again.sort();
+        assert_eq!(again, rows);
+
+        // Both keys alone do not make it Fork's layout: here the folders hold the repositories.
+        let nested = serde_json::json!({
+            "categories": [],
+            "repositories": [{ "name": "Mobile", "children": [{ "path": place("app") }] }],
+        });
+        std::fs::write(&file, nested.to_string()).unwrap();
+        let nested = preview(None);
+        assert!(nested.warnings.is_empty(), "{:?}", nested.warnings);
+        let nested: Vec<_> = nested
+            .repositories
+            .iter()
+            .map(|row| (row.path.as_str(), row.group.as_deref()))
+            .collect();
+        assert_eq!(nested, [(place("app").as_str(), Some("Mobile"))]);
     }
 
     #[test]
