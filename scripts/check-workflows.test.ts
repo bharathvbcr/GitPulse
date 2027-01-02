@@ -712,12 +712,14 @@ describe("check:workflows", () => {
     // A hosted runner ships a Node of its own, so a leftover `node` would pass
     // there and run on a version nothing in this repository pins.
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
-    const callsNode = /(?<![\w./:-])(?:node|npx|npm)(?= )/;
-    const callsBun = /(?<![\w./:"'-])bunx?(?= )/;
+    const callsNode = /(?<![\w./:-])(?:node|npx|npm)(?:\.exe|\.cmd)?(?=\s)/;
+    const callsBun = /(?<![\w./:-])bunx?(?:\.exe)?(?=\s)/;
     expect("          node scripts/x.mjs").toMatch(callsNode);
     expect('  A="$(node -p 1)"').toMatch(callsNode);
     expect('run: "npm ci"').toMatch(callsNode);
     expect("  npx vitest run").toMatch(callsNode);
+    expect("  node.exe scripts/x.mjs").toMatch(callsNode);
+    expect("run: 'bun scripts/x.mjs'").toMatch(callsBun);
     expect("  gsudo --integrity Medium bun $probe").toMatch(callsBun);
     let jobsOnBun = 0;
     for (const name of workflowFiles(dir)) {

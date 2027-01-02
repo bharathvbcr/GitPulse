@@ -20,12 +20,12 @@ async function answering(body: string): Promise<string> {
 }
 
 it("adds loopback to the exemptions already there, in both spellings, once", () => {
-  const env: Record<string, string | undefined> = { no_proxy: "corp.example, localhost", NO_PROXY: "ignored.example" };
+  const env: Record<string, string | undefined> = { no_proxy: "corp.example, localhost", NO_PROXY: "other.example,corp.example" };
   exemptLoopbackFromProxy(env);
   exemptLoopbackFromProxy(env);
   expect(env).toEqual({
-    no_proxy: "corp.example,localhost,127.0.0.1",
-    NO_PROXY: "corp.example,localhost,127.0.0.1",
+    no_proxy: "corp.example,localhost,other.example,127.0.0.1",
+    NO_PROXY: "corp.example,localhost,other.example,127.0.0.1",
   });
 });
 
