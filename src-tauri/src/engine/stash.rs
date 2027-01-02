@@ -23,8 +23,8 @@
 
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_preflight, git_text, git_text_once_with_config,
-    is_transient_git_lock_error, parse_git_version, resolve_git_dir, validate_repo, GitPreflight,
-    STASH_STAGED,
+    git_with_index, is_transient_git_lock_error, parse_git_version, resolve_git_dir, validate_repo,
+    GitPreflight, STASH_STAGED,
 };
 use crate::engine::git_reader::{
     parse_numstat_files, symbolic_ref_target, CompareFiles, DiffPayload, GitReader, PatchSource,
@@ -36,6 +36,7 @@ use crate::engine::git_writer::{
 use crate::engine::index_notes::index_notes;
 use crate::engine::lane_hooks::known_not_to_take_code;
 use crate::engine::lane_hooks::plain_words;
+use crate::engine::turn_checkpoint::{TempIndex, STAGING_FLAGS};
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
@@ -1507,26 +1508,59 @@ pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
     if !head_check.success {
         return Ok(None);
     }
-    let out = git_text(
-        repo,
-        &[
-            "-c",
-            "user.name=GitPulse",
-            "-c",
-            "user.email=gitpulse@local",
-            "-c",
-            "commit.gpgsign=false",
-            "stash",
-            "create",
-            "gitpulse-op-snapshot",
-        ],
-    )?;
+    let create = [
+        "-c",
+        "user.name=GitPulse",
+        "-c",
+        "user.email=gitpulse@local",
+        "-c",
+        "commit.gpgsign=false",
+        "stash",
+        "create",
+        "gitpulse-op-snapshot",
+    ];
+    let out = match git_text(repo, &create) {
+        Ok(out) => out,
+        Err(why) => create_with_intended_staged(repo, &create)?.ok_or(why)?,
+    };
     let oid = out.trim();
     if oid.is_empty() {
         return Ok(None);
     }
     validate_oid(oid)?;
     Ok(Some(oid.to_string()))
+}
+
+/// Runs `create` again in a copy of the index where each file added with intent
+/// to add is staged. Git makes no stash while the index only names a file, and
+/// taking the name out would leave the file's content out of the stash. `None`
+/// when there is no such file, so that is not what was in the way.
+fn create_with_intended_staged(
+    repo: &Path,
+    create: &[&str],
+) -> Result<Option<String>, CommandError> {
+    let intended = git_captured(
+        repo,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=A",
+        ],
+    )?;
+    if !intended.success || intended.incomplete.is_some() || intended.stdout.is_empty() {
+        return Ok(None);
+    }
+    let index = TempIndex::create(None)?;
+    if !index.seed_from(&resolve_git_dir(repo)?.join("index"))? {
+        return Ok(None);
+    }
+    let mut stage = STAGING_FLAGS.to_vec();
+    stage.extend(["update-index", "--add", "--remove", "-z", "--stdin"]);
+    git_with_index(repo, &index.path, &stage, &intended.stdout)?;
+    let out = git_with_index(repo, &index.path, create, b"")?;
+    Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
 pub(super) fn list_in(repo: &Path) -> Result<StashList, CommandError> {

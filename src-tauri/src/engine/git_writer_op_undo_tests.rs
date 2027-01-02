@@ -1113,3 +1113,56 @@ fn unified_pre_op_snapshot_latency_under_budget() {
         budget_ms
     );
 }
+
+/// Commits what is staged, as the app does.
+fn commit_staged(root: &Path, message: &str) -> Result<String, CommandError> {
+    GitWriter::commit_with_options(
+        root.to_str().unwrap(),
+        message,
+        false,
+        crate::engine::git_writer::SecretPolicy::Enforce,
+        true,
+        None,
+        None,
+        crate::engine::git_writer::FixupMode::Standard,
+        None,
+        crate::engine::git_writer::CommitOptions::default(),
+    )
+}
+
+fn read(root: &Path, name: &str) -> String {
+    std::fs::read_to_string(root.join(name)).unwrap()
+}
+
+/// A file git only knows by name (`git add -N`) stops no operation, and its
+/// content is in the snapshot.
+#[test]
+fn a_file_added_with_intent_to_add_stops_no_operation_and_is_kept() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    git_in(&root, &["branch", "spare"]);
+    std::fs::write(root.join("named.txt"), "only named\n").unwrap();
+    git_in(&root, &["add", "-N", "--", "named.txt"]);
+    std::fs::write(root.join("a.txt"), "staged\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    let status = git_text(&root, &["status", "--porcelain=v1"]).unwrap();
+    assert!(status.contains(" A named.txt"), "{status}");
+
+    GitWriter::delete_branch(path, "spare", true).unwrap();
+    assert_eq!(
+        git_text(&root, &["status", "--porcelain=v1"]).unwrap(),
+        status,
+        "the real index is as it was"
+    );
+    commit_staged(&root, "one file").unwrap();
+    assert_eq!(
+        git_text(&root, &["show", "--name-only", "--format=", "HEAD"])
+            .unwrap()
+            .trim(),
+        "a.txt"
+    );
+
+    undo_latest(&root, true).unwrap();
+    assert_eq!(read(&root, "named.txt"), "only named\n");
+    assert_eq!(read(&root, "a.txt"), "staged\n");
+}
