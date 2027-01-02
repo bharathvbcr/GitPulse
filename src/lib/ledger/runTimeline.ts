@@ -39,6 +39,7 @@ export const SESSION_STATE_EVENTS = [
   "error",
   "permission_request",
   "turn_finished",
+  "turn_interrupted",
   "prompt_submitted",
   "tool_finished",
   "session_ended",
@@ -67,6 +68,7 @@ export function stateFor(event: SessionStateEvent): RunState {
     case "tool_finished":
       return "working";
     case "turn_finished":
+    case "turn_interrupted":
     case "agent_completed":
     case "idle_prompt":
       return "idle";

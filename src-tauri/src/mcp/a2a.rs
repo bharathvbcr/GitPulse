@@ -19,9 +19,9 @@ use crate::engine::agent_bus::identity::{
 };
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
 use crate::engine::agent_bus::{
-    self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
-    PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
-    PeerWriter, ReconciledPeer, SelectorClass,
+    self, AgentBusMessage, ClaimConflict, PeerCapabilities, PeerDeliveryReceipt, PeerPresence,
+    PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert, PeerWriter, ReconciledPeer,
+    SelectorClass,
 };
 use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
@@ -343,14 +343,11 @@ fn refuse_session_of_another_process(
             "session_in_use: session '{sid}' runs in process {pid}, which is not the caller's; register with your own provider_session_id"
         ));
     }
-    let unseen = observation
-        .iter()
-        .find(|kind| kind.kind == "claude" && !kind.ok)
-        .filter(|_| {
-            provider == "claude"
-                || caller.anc_provider == Some("claude")
-                || crate::workbench::conversation::has_saved_transcript("claude", sid)
-        });
+    let unseen = unreadable_claude_scan(observation).filter(|_| {
+        provider == "claude"
+            || caller.anc_provider == Some("claude")
+            || crate::workbench::conversation::has_saved_transcript("claude", sid)
+    });
     match unseen {
         Some(kind) => Err(format!(
             "session_unverified: the running Claude Code sessions could not be read ({}), so whether another process runs session '{sid}' is unknown; try again, or register with a peer_id and no provider_session_id",
@@ -358,6 +355,15 @@ fn refuse_session_of_another_process(
         )),
         None => Ok(()),
     }
+}
+
+/// The scan for Claude Code when it could not look: a session it does not show may still run.
+fn unreadable_claude_scan(
+    observation: &crate::insights::live_sessions::Observation,
+) -> Option<&crate::insights::live_sessions::KindObservation> {
+    observation
+        .iter()
+        .find(|kind| kind.kind == "claude" && !kind.ok)
 }
 
 /// The process other than the caller's that `observation` shows running Claude Code session `sid`.
@@ -916,7 +922,8 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     });
 
     let caller = resolve_caller_identity();
-    let mut peer_id = a.peer_id.clone();
+    // As the upsert reads it, so that every check below sees the name that is written.
+    let mut peer_id = a.peer_id.as_deref().map(|id| id.trim().to_string());
     let mut provider_session_id = a.provider_session_id.clone();
     let mut terminal_session_id = a.terminal_session_id.clone();
     let mut pid = a.pid;
@@ -959,6 +966,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         // another record from before a `/clear`.
         let is_mine = |p: &&ReconciledPeer| {
             p.liveness == "live"
+                && !p.is_leftover()
                 && p.record.provider_session_id.is_some()
                 && caller_is_peer_process(&caller, p)
         };
@@ -981,7 +989,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
                 && (own.record.peer_id == asked
                     || own.record.has_automatic_id()
                     || reconciled.iter().any(|p| {
-                        named(&p) && p.liveness != "live" && caller_is_running_peer(&caller, p)
+                        named(&p)
+                            && (p.liveness != "live" || p.is_leftover())
+                            && caller_is_running_peer(&caller, p)
                     }))
             {
                 provider_session_id.clone_from(&own.record.provider_session_id);
@@ -1105,15 +1115,6 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         );
     };
 
-    let surface = a.surface.clone().unwrap_or_else(|| {
-        if terminal_session_id.is_some() {
-            "terminal".to_string()
-        } else if a.run_id.is_some() {
-            "managed".to_string()
-        } else {
-            "external_cli".to_string()
-        }
-    });
     let auto_wake = a.wake_mode.as_deref().map(|mode| mode == "auto");
     let capabilities = parse_capabilities_tags(a.capabilities.as_deref(), auto_wake);
 
@@ -1127,7 +1128,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         base: PeerUpsert {
             peer_id,
             provider,
-            surface,
+            surface: a.surface.clone().unwrap_or_default(),
             provider_session_id: provider_session_id.clone(),
             terminal_session_id: terminal_session_id.clone(),
             run_id: a.run_id.clone(),
@@ -1154,6 +1155,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         artifact_dir: None,
         // Only the host's own hook says how a session ended.
         end_reason: None,
+        surface_if_new: None,
     };
 
     if let Some(why) = unlisted {
@@ -1175,9 +1177,33 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             || rich.current_task_summary.is_some()
             || rich.workspace_paths.is_some(),
     )?;
+    let target = registered_as(&reconciled, &rich.base);
+    // The surface is worked out for the caller. A record that the caller does not prove to be its
+    // own keeps the one it has when this is written, which can be another than the one listed
+    // above, or gets the one the scan sees, whatever the call says.
+    if let Some(held) = target.filter(|_| matched_another) {
+        rich.base.surface = String::new();
+        rich.surface_if_new = Some(held.record.surface.clone());
+    } else if !matched_another && rich.base.surface.trim().is_empty() {
+        rich.base.surface = if terminal_session_id.is_some() {
+            "terminal"
+        } else if a.run_id.is_some() {
+            "managed"
+        } else {
+            "external_cli"
+        }
+        .to_string();
+    }
+    if !matched_another {
+        refuse_name_of_a_peer_elsewhere(&caller, &reconciled, target, &observed, &rich.base)?;
+    }
     agent_bus::refuse_names_of_listed_peers(&reconciled, &rich.base, &|p| {
         let given = &rich.base;
         given.peer_id.as_deref() == Some(p.record.peer_id.as_str())
+            // An id that an ended peer had before a rename is the registry's to judge.
+            || (matches!(p.liveness.as_str(), "exited" | "resumable")
+                && !p.is_running()
+                && had_id(&p.record, given))
             || holds_session_of(&p.record, given)
             || (given.provider_session_id.is_none()
                 && given.terminal_session_id.is_some()
@@ -1188,7 +1214,6 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     })
     .map_err(CommandError::into_message)?;
 
-    let target = registered_as(&reconciled, &rich.base);
     let stays_ended = target.is_some_and(|held| {
         keeps_ended_session(held, &rich.base)
             && !session_is_seen(&observed, held)
@@ -1334,6 +1359,68 @@ fn holds_session_of(held: &PeerRecord, update: &PeerUpsert) -> bool {
     })
 }
 
+/// Whether `held` had the id `update` asks for before it was renamed.
+fn had_id(held: &PeerRecord, update: &PeerUpsert) -> bool {
+    let id = update.peer_id.as_ref();
+    id.is_some_and(|id| held.former_ids.contains(id))
+}
+
+/// Refuses the name of a peer whose session another Claude Code process runs in another
+/// repository, or may run there while the scan could not look. The listing of this one calls that
+/// peer ended, and its name free. `target` is the record this registration changes: a terminal
+/// finds one, and its name, without naming it.
+fn refuse_name_of_a_peer_elsewhere(
+    caller: &CallerIdentity,
+    reconciled: &[ReconciledPeer],
+    target: Option<&ReconciledPeer>,
+    observation: &crate::insights::live_sessions::Observation,
+    update: &PeerUpsert,
+) -> Result<(), String> {
+    let has_name =
+        |p: &PeerRecord| Some(&p.peer_id) == update.peer_id.as_ref() || had_id(p, update);
+    for peer in reconciled {
+        let held = &peer.record;
+        let is_changed = target.is_some_and(|target| std::ptr::eq(target, peer));
+        if !(has_name(held) || is_changed) || holds_session_of(held, update) {
+            continue;
+        }
+        let Some(sid) = held.provider_session_id.as_deref() else {
+            continue;
+        };
+        // The terminal leads to this record whatever peer_id the caller gives.
+        let by_terminal = !has_name(held);
+        if let Some(pid) = session_runs_elsewhere(caller, observation, sid) {
+            let instead = if by_terminal {
+                "register with your own provider_session_id, or with a peer_id of your own and no terminal_session_id: its record has the one that this call goes by"
+            } else {
+                "register under a peer_id of your own"
+            };
+            return Err(format!(
+                "peer_takeover_refused: '{}' is a running peer in another repository, in process {pid}, and the caller does not prove to be it; {instead}",
+                held.peer_id
+            ));
+        }
+        // One that is running here, or may be, is the caller's own: another's was refused before.
+        let has_ended_here =
+            matches!(peer.liveness.as_str(), "exited" | "resumable") && !peer.is_running();
+        if let Some(kind) = unreadable_claude_scan(observation)
+            .filter(|_| has_ended_here && agent_bus::canonical_provider(&held.provider) == "claude")
+        {
+            // A provider_session_id does not help here: this scan cannot confirm that one either.
+            let instead = if by_terminal {
+                "register with a peer_id of your own and no terminal_session_id: its record has the one that this call goes by"
+            } else {
+                "register under a peer_id of your own"
+            };
+            return Err(format!(
+                "session_unverified: the running Claude Code sessions could not be read ({}), so whether '{}' runs on in another repository is unknown; try again, or {instead}",
+                kind.error, held.peer_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `held` is bound to a session that is over, and `update` gives it no other one.
 fn keeps_ended_session(held: &ReconciledPeer, update: &PeerUpsert) -> bool {
     let (sid, given) = (
@@ -1415,9 +1502,10 @@ fn speaks_for_its_process(
 ///
 /// A record nobody is running in may be replaced, the caller's own may be changed, and sending
 /// the bindings a record already holds changes nobody's identity: that is how an agent whose
-/// process cannot be matched refreshes itself. `unknown` counts as running: only a record
-/// known to be idle or gone is free to take. The records are the ones the upsert would match,
-/// given the `update` the upsert is given: its session id is a canonical one or absent.
+/// process cannot be matched refreshes itself. It may name a surface, which is left out: the hook
+/// of a managed run records another one than the run is told to give. `unknown` counts as running:
+/// only a record known to be idle or gone is free to take. The records are the ones the upsert
+/// would match, given the `update` the upsert is given: its session id is a canonical one or absent.
 fn refuse_peer_takeover(
     caller: &CallerIdentity,
     reconciled: &[agent_bus::ReconciledPeer],
@@ -1506,6 +1594,7 @@ fn refuse_peer_takeover(
         // A session or terminal alone never renames the record it matches (see the upsert).
         let renames = given(&update.peer_id).is_some_and(|id| id != held.peer_id);
         let unchanged = !renames
+            && agent_bus::providers_match(&held.provider, &provider)
             && keeps(&sid, &held.provider_session_id)
             && keeps(&tid, &held.terminal_session_id)
             && keeps(&given(&update.run_id), &held.run_id)
@@ -3112,7 +3201,7 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
         }
         return Ok(());
     };
-    let (state, way_out) = if peer.liveness == "live" {
+    let (state, way_out) = if peer.liveness == "live" && !peer.is_leftover() {
         (
             "is running",
             "send it a message or a handoff, or kick off another agent".to_string(),
@@ -3129,8 +3218,9 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
 }
 
 /// What a kickoff is told when `peer`, which made the claims under `name`, had its session ended by
-/// `/clear` or `/resume`. A message to it would wait in a mailbox no hook reads: the agent is asked
-/// under the session it has now, when that is one listed peer.
+/// `/clear` or `/resume`: a hook recorded that, or its process is seen to run another one. A message
+/// to it would wait in a mailbox no hook reads: the agent is asked under the session it has now,
+/// when that is one listed peer.
 fn claims_of_a_cleared_session(
     name: &str,
     peer: &ReconciledPeer,
@@ -4098,8 +4188,14 @@ fn resolve_inbox_reader(
     let mut canonical_reader = clean_peer.to_string();
     let mut resolved_session_id = explicit_session_id.and_then(|s| provider_session_key(s, None));
 
-    let reconciled = agent_bus::list_reconciled_peers(repo_path)
-        .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
+    let observed = crate::insights::live_sessions::observe();
+    let reconciled = agent_bus::list_reconciled_peers_beside(
+        repo_path,
+        &observed,
+        &agent_bus::list_worktrees_for_peers,
+    )
+    .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?
+    .peers;
     // An id that is no UUID can also be the session of another provider's peer, which is not this
     // reader, nor is what waits for it in the mailbox under that id.
     // A name can be several peers' (a terminal, a run or a session they share), and the given
@@ -4257,12 +4353,28 @@ fn resolve_inbox_reader(
             from_aliases
         });
 
-    let caller_may_acknowledge = caller_may_acknowledge_reader(
-        &resolve_caller_identity(),
-        &reconciled,
-        &canonical_reader,
-        resolved_session_id.as_deref(),
-    );
+    let caller = resolve_caller_identity();
+    // A mailbox goes by the session alone, and this repository's peers do not name one that runs
+    // in another.
+    let runs_elsewhere = resolved_session_id
+        .as_deref()
+        .filter(|sid| {
+            !caller_sessions(&caller, &reconciled)
+                .iter()
+                .any(|own| own == sid)
+        })
+        .and_then(|sid| session_runs_elsewhere(&caller, &observed, sid));
+    let caller_may_acknowledge = match runs_elsewhere {
+        Some(pid) => Err(format!(
+            "reader_spoof_refused: the session of '{canonical_reader}' runs in process {pid}, which is not the caller's; the caller may only peek at its inbox"
+        )),
+        None => caller_may_acknowledge_reader(
+            &caller,
+            &reconciled,
+            &canonical_reader,
+            resolved_session_id.as_deref(),
+        ),
+    };
     let provider = reconciled
         .iter()
         .find(|p| p.record.peer_id == canonical_reader)
@@ -5576,17 +5688,23 @@ fn wait_response(
 pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
+    if let Some(ref wt_path) = a.worktree_path {
+        crate::engine::worktree::resolve_worktree_family(&a.repo_path, wt_path)
+            .map_err(CommandError::into_message)?;
+    }
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
     require_claims_owner(&a.repo_path, &a.from_peer)?;
 
-    let res = agent_bus::execute_claim_transfer(ClaimTransferRequest {
-        repo_path: a.repo_path.clone(),
-        from_peer: a.from_peer,
-        to_peer: a.to_peer,
-        files: a.files.unwrap_or_default(),
-        symbols: a.symbols.unwrap_or_default(),
-        worktree_path: a.worktree_path,
-    })
+    let res = agent_bus::transfer_claims_atomic(
+        &a.repo_path,
+        &a.from_peer,
+        &a.to_peer,
+        &a.files.unwrap_or_default(),
+        &a.symbols.unwrap_or_default(),
+        a.worktree_path.as_deref(),
+        // The caller answers for its own claims only, not for where the other one works.
+        false,
+    )
     .map_err(CommandError::into_message)?;
     notify_in_process_waiters();
 
@@ -7558,20 +7676,23 @@ mod unit_tests {
         let stored = || agent_bus::list_stored_peers(&repo_str).unwrap();
         let before = stored();
         let _ancestor = TestAncestor::bind(me.pid());
+        let register = |peer: &str, n: u8| {
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": peer,
+                    "provider_session_id": sid(n) }),
+            )
+        };
         for (peer, n) in [
             ("claude:me", 2),
             ("claude:me", 3),
             ("claude:new", 2),
             ("claude:new", 3),
             ("claude:running", 9),
-            ("claude:ended", 9),
+            ("claude:ended", 2),
+            ("claude:ended", 3),
         ] {
-            super::super::handle_tool_call(
-                "waylode_agent_register",
-                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": peer,
-                    "provider_session_id": sid(n) }),
-            )
-            .expect_err(&format!("{peer} with session {n} is another agent's"));
+            register(peer, n).expect_err(&format!("{peer} with session {n} is another agent's"));
             assert_eq!(stored(), before, "{peer} {n}");
         }
         super::super::handle_tool_call(
@@ -7580,6 +7701,766 @@ mod unit_tests {
         )
         .expect_err("another agent's record");
         assert_eq!(stored(), before);
+        // The name of an agent that is gone is free, with a session of one's own.
+        let taken = register("claude:ended", 9).expect("nobody has the name");
+        assert_eq!(taken["peer"]["provider_session_id"], json!(sid(9)));
+        assert_eq!(taken["peer"]["pid"], json!(me.pid()));
+    }
+
+    /// The usual way to use a worker again, as it happens: the claims of the kickoff wait for the
+    /// next agent with the name, and the hook of that agent has recorded its session under an
+    /// automatic one before it registers.
+    #[test]
+    fn the_next_worker_takes_the_name_of_one_that_has_ended_and_its_claims() {
+        for kind in ["claude", "codex"] {
+            struct Kind;
+            impl Drop for Kind {
+                fn drop(&mut self) {
+                    TEST_ANCESTOR_KIND.with(|cell| cell.set("claude"));
+                }
+            }
+            let _kind = Kind;
+            let repo = crate::test_support::git_repo();
+            crate::test_support::trust_repo(repo.path());
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let sid = |n: u8| format!("55555555-5555-4555-8555-5555555545{n:02}");
+            let name = format!("{kind}:worker");
+            let [first, lead, next] = [(); 3].map(|()| StandInProcess::spawn());
+            let call = |process: &StandInProcess, tool: &str, mut args: Value| {
+                let _ancestor = TestAncestor::bind(process.pid());
+                TEST_ANCESTOR_KIND.with(|cell| cell.set(kind));
+                args["repo_path"] = json!(repo_str);
+                super::super::handle_tool_call(tool, &args)
+            };
+            let register = |process: &StandInProcess, peer: &str, n: u8, mut args: Value| {
+                args["provider"] = json!(kind);
+                args["peer_id"] = json!(peer);
+                args["provider_session_id"] = json!(sid(n));
+                call(process, "waylode_agent_register", args)
+            };
+            register(&lead, &format!("{kind}:lead"), 9, json!({})).expect("the lead");
+            register(&first, &name, 1, json!({ "role": "first-task" })).expect("the first worker");
+            drop(first);
+            let kickoff = call(
+                &lead,
+                "waylode_kickoff_agent",
+                json!({ "from_agent": format!("{kind}:lead"), "to_agent": name, "task_id": "next",
+                    "branch": "feat/next", "isolate_worktree": false,
+                    "claimed_files": ["src/a.rs"] }),
+            )
+            .expect("the first worker is gone");
+            assert!(kickoff["claim"]["owner_pid"].is_null(), "{kickoff}");
+
+            agent_bus::upsert_peer(
+                &repo_str,
+                PeerUpsert {
+                    provider: kind.into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some(sid(2)),
+                    turn_state: Some("idle".into()),
+                    pid: Some(next.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(next.pid()),
+                    ..Default::default()
+                },
+            )
+            .expect("the hook's write");
+            if kind == "claude" {
+                // Not with the session that has ended, which is the first worker's own.
+                register(&next, &name, 1, json!({})).expect_err("another agent's session");
+            }
+            let peer =
+                register(&next, &name, 2, json!({})).expect("the name is free")["peer"].clone();
+            assert_eq!(peer["provider_session_id"], json!(sid(2)), "{peer}");
+            assert!(peer["role"].is_null(), "nothing of the first one: {peer}");
+            let ids: Vec<_> = agent_bus::list_stored_peers(&repo_str)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.peer_id)
+                .collect();
+            assert_eq!(ids, [format!("{kind}:lead"), name.clone()]);
+
+            let read = call(
+                &next,
+                "waylode_agent_inbox",
+                json!({ "for_peer": name, "ack": true }),
+            )
+            .expect("its own mail");
+            assert!(read["ack_error"].is_null(), "{read}");
+            let claimed = call(
+                &next,
+                "waylode_worktree_claim",
+                json!({ "agent_id": name, "branch": "feat/next",
+                    "claimed_files": ["src/a.rs", "src/b.rs"] }),
+            )
+            .expect("its own claims");
+            assert_eq!(claimed["claim_conflicts"], json!([]), "{claimed}");
+            let release = json!({ "agent_id": name });
+            call(&lead, "waylode_worktree_release", release.clone()).expect_err("the worker's");
+            let released =
+                call(&next, "waylode_worktree_release", release).expect("its own claims");
+            assert_eq!(released["released"], true, "{released}");
+        }
+    }
+
+    /// A repository, and a way to register a Claude Code agent there from its own process.
+    fn with_registrations(
+        check: impl Fn(&dyn Fn(&StandInProcess, &str, &str, Value) -> Result<Value, String>, &str),
+    ) {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let register = |process: &StandInProcess, peer: &str, sid: &str, mut args: Value| {
+            let _ancestor = TestAncestor::bind(process.pid());
+            args["repo_path"] = json!(repo_str);
+            args["provider"] = json!("claude");
+            args["provider_session_id"] = json!(sid);
+            args["peer_id"] = json!(peer);
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        check(&register, &repo_str);
+    }
+
+    /// A kickoff can use any name the ended worker had. An agent that no hook has recorded gets the
+    /// name in the same way, and nothing else of the record.
+    #[test]
+    fn each_name_of_an_ended_agent_is_free_and_only_the_name() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555546{n:02}");
+        for by_hook in [false, true] {
+            with_registrations(|register, repo_str| {
+                let [first, second, third] = [(); 3].map(|()| StandInProcess::spawn());
+                let described = json!({ "role": "first-task", "status_note": "at it",
+                    "terminal_session_id": "term-old", "run_id": "run-old" });
+                register(&first, "claude:worker", &sid(1), described).expect("the first one");
+                register(&first, "claude:reviewer", &sid(1), json!({})).expect("a rename");
+                let taken = register(&second, "claude:worker", &sid(2), json!({}));
+                taken.expect_err("it is running, under both names");
+                drop(first);
+                let joins = |process: &StandInProcess, peer: &str, n: u8| {
+                    if by_hook {
+                        hook_records(repo_str, process.pid(), &sid(n), "idle", None);
+                    }
+                    let now = register(process, peer, &sid(n), json!({}))
+                        .unwrap_or_else(|_| panic!("{peer} is free, by hook: {by_hook}"));
+                    assert_eq!(now["peer"]["provider_session_id"], json!(sid(n)), "{now}");
+                    for of_the_first in ["role", "status_note", "terminal_session_id", "run_id"] {
+                        assert!(now["peer"][of_the_first].is_null(), "{of_the_first}: {now}");
+                    }
+                };
+                joins(&second, "claude:worker", 2);
+                let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+                let left = stored.iter().find(|p| p.peer_id == "claude:reviewer");
+                let left = left.expect("the ended one keeps the name nobody asked for");
+                assert_eq!(left.role.as_deref(), Some("first-task"));
+                assert!(left.former_ids.is_empty(), "{left:?}");
+                joins(&third, "claude:reviewer", 3);
+                assert_eq!(agent_bus::list_stored_peers(repo_str).unwrap().len(), 2);
+            });
+        }
+    }
+
+    /// The listing of a repository calls a session ended that was resumed in another one. Its name
+    /// is not free while it runs there.
+    #[test]
+    fn the_name_of_an_agent_that_runs_in_another_repository_is_not_free() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555547{n:02}");
+        with_registrations(|register, repo_str| {
+            let [first, resumed, taker, newcomer] = [(); 4].map(|()| StandInProcess::spawn());
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            register(&first, "claude:first", &sid(1), json!({})).expect("its first name");
+            let in_a_tab = json!({ "terminal_session_id": "term-old" });
+            register(&first, "claude:worker", &sid(1), in_a_tab).expect("its name");
+            drop(first);
+            register(&taker, "claude:taker", &sid(2), json!({})).expect("another agent");
+            let stored = || agent_bus::list_stored_peers(repo_str).unwrap();
+            let before = stored();
+            {
+                let away = scanned_claude("/elsewhere", &sid(1), resumed.pid());
+                let _scan = ObservationOverride::set(claude_scan(vec![away]));
+                for (process, n) in [(&taker, 2), (&newcomer, 3)] {
+                    for name in ["claude:worker", " claude:worker ", "claude:first"] {
+                        let err = register(process, name, &sid(n), json!({}))
+                            .expect_err("the agent runs in another repository");
+                        assert!(err.contains("peer_takeover_refused"), "{name} {n}");
+                        assert_eq!(stored(), before, "{name} {n}");
+                    }
+                }
+                let by_terminal = register_without_a_name(repo_str, &newcomer);
+                by_terminal.expect_err("the terminal of its record leads to the name");
+                assert_eq!(stored(), before);
+                let back = register(&resumed, "claude:worker", &sid(1), json!({}));
+                assert_eq!(back.expect("itself")["peer"]["pid"], json!(resumed.pid()));
+            }
+            drop(resumed);
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            register(&newcomer, "claude:worker", &sid(3), json!({})).expect("it has ended");
+        });
+    }
+
+    /// Registers `process` by its terminal, which is the one the ended worker was in.
+    fn register_without_a_name(repo_str: &str, process: &StandInProcess) -> Result<Value, String> {
+        let _ancestor = TestAncestor::bind(process.pid());
+        let args = json!({ "repo_path": repo_str, "provider": "claude",
+            "terminal_session_id": "term-old", "pid": process.pid() });
+        super::super::handle_tool_call("waylode_agent_register", &args)
+    }
+
+    /// While the running sessions cannot be read, nobody can tell whether an agent that has ended
+    /// here was resumed in another repository. Its name waits. Agents that run here keep theirs, and
+    /// so does one whose session ended with a `/clear`.
+    #[test]
+    fn the_name_of_an_agent_that_may_run_elsewhere_waits_for_a_scan() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555552{n:02}");
+        with_registrations(|register, repo_str| {
+            let [first, taker, newcomer] = [(); 3].map(|()| StandInProcess::spawn());
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            register(&first, "claude:first", &sid(1), json!({})).expect("its first name");
+            let in_a_tab = json!({ "terminal_session_id": "term-old" });
+            register(&first, "claude:worker", &sid(1), in_a_tab).expect("its name");
+            drop(first);
+            register(&taker, "claude:taker", &sid(2), json!({})).expect("another agent");
+            hook_records(repo_str, newcomer.pid(), &sid(3), "idle", None);
+            let stored = || agent_bus::list_stored_peers(repo_str).unwrap();
+            let before = stored();
+            {
+                let mut blind = claude_scan(Vec::new());
+                blind[0].ok = false;
+                let _scan = ObservationOverride::set(blind);
+                for (process, n) in [(&taker, 2), (&newcomer, 3)] {
+                    for name in ["claude:worker", " claude:worker ", "claude:first"] {
+                        let err = register(process, name, &sid(n), json!({}))
+                            .expect_err("the agent may run in another repository");
+                        assert!(err.contains("session_unverified"), "{name} {n}");
+                        assert_eq!(stored(), before, "{name} {n}");
+                    }
+                }
+                let err = register_without_a_name(repo_str, &newcomer)
+                    .expect_err("the terminal of its record leads to the name");
+                assert!(err.contains("session_unverified"));
+                assert_eq!(stored(), before);
+
+                // Its own name, with and without its session, and after a `/clear`.
+                register(&taker, "claude:taker", &sid(2), json!({})).expect("its own name");
+                let _ancestor = TestAncestor::bind(taker.pid());
+                let by_name = |peer: &str| {
+                    let args =
+                        json!({ "repo_path": repo_str, "provider": "claude", "peer_id": peer });
+                    super::super::handle_tool_call("waylode_agent_register", &args)
+                };
+                by_name("claude:taker").expect("its own name alone");
+                hooks_record_a_clear(repo_str, taker.pid(), &sid(2), &sid(4));
+                let back = by_name("claude:taker").expect("its name from before the `/clear`");
+                assert_eq!(back["peer"]["provider_session_id"], json!(sid(4)), "{back}");
+            }
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            register(&newcomer, "claude:worker", &sid(3), json!({})).expect("it has ended");
+        });
+    }
+
+    /// Where the terminal leads to the record of an agent that runs, or may run, in another
+    /// repository, another `peer_id` does not help. The refusal says what does, and that works.
+    #[test]
+    fn a_refusal_for_a_terminal_says_how_to_register_in_it() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555553{n:02}");
+        for can_look in [true, false] {
+            with_registrations(|register, repo_str| {
+                let [first, resumed, newcomer, another] = [(); 4].map(|()| StandInProcess::spawn());
+                let in_the_tab = json!({ "terminal_session_id": "term-old" });
+                {
+                    let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+                    register(&first, "claude:worker", &sid(1), in_the_tab.clone())
+                        .expect("the first one in the tab");
+                }
+                drop(first);
+                let mut scan = if can_look {
+                    let elsewhere = scanned_claude("/tmp/other-repository", &sid(1), resumed.pid());
+                    claude_scan(vec![elsewhere])
+                } else {
+                    claude_scan(Vec::new())
+                };
+                scan[0].ok = can_look;
+                let _scan = ObservationOverride::set(scan);
+                let call = |process: &StandInProcess, args: Value| {
+                    let _ancestor = TestAncestor::bind(process.pid());
+                    let mut args = args;
+                    args["repo_path"] = json!(repo_str);
+                    args["provider"] = json!("claude");
+                    super::super::handle_tool_call("waylode_agent_register", &args)
+                };
+                let refusal = call(
+                    &newcomer,
+                    json!({ "peer_id": "claude:me", "terminal_session_id": "term-old" }),
+                )
+                .expect_err("the terminal leads to the record of another agent");
+                assert!(refusal.contains("terminal_session_id"), "{can_look}");
+                assert!(refusal.contains("a peer_id of your own and no terminal_session_id"));
+                assert_eq!(
+                    refusal.contains("provider_session_id"),
+                    can_look,
+                    "a session helps only while the sessions can be read"
+                );
+                {
+                    // The tab's own environment names the terminal when the call gives no id at all.
+                    let serial = crate::test_support::env::env_serial();
+                    let _env = crate::test_support::env::bind_env(&serial)
+                        .set("WAYLODE_TERMINAL_SESSION", "term-old")
+                        .remove("WAYLODE_SESSION_ID");
+                    let same = call(&newcomer, json!({})).expect_err("the same record");
+                    assert_eq!(same, refusal);
+                    let _ = call(&newcomer, json!({ "peer_id": "claude:me" }))
+                        .expect("the terminal is not taken from the environment then");
+                    agent_bus::deregister_peer(repo_str, "claude:me").unwrap();
+                }
+                let peer = if can_look {
+                    register(&newcomer, "claude:me", &sid(2), in_the_tab)
+                } else {
+                    call(&newcomer, json!({ "peer_id": "claude:me" }))
+                };
+                assert_eq!(
+                    peer.expect("as the refusal says")["peer"]["peer_id"],
+                    json!("claude:me")
+                );
+                if can_look {
+                    call(&another, json!({ "peer_id": "claude:another" }))
+                        .expect("the other way that the refusal names");
+                }
+                let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+                let worker = stored.iter().find(|p| p.peer_id == "claude:worker");
+                assert_eq!(
+                    worker.and_then(|p| p.provider_session_id.clone()),
+                    Some(sid(1))
+                );
+            });
+        }
+    }
+
+    /// The name of an ended agent is free, also when somebody else runs in its old terminal by now
+    /// and has its old run id: neither comes with the name.
+    #[test]
+    fn a_free_name_is_not_closed_by_who_has_the_old_terminal_now() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555551{n:02}");
+        with_registrations(|register, repo_str| {
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            let [first, tenant, next] = [(); 3].map(|()| StandInProcess::spawn());
+            let there = json!({ "terminal_session_id": "term-old", "run_id": "run-old" });
+            register(&first, "claude:worker", &sid(1), there.clone()).expect("the first one");
+            drop(first);
+            register(&tenant, "claude:tenant", &sid(2), there).expect("the one there now");
+            let given = register(&next, "claude:worker", &sid(3), json!({})).expect("it is free");
+            for of_the_first in ["terminal_session_id", "run_id"] {
+                assert!(given["peer"][of_the_first].is_null(), "{given}");
+            }
+            let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+            let tenant = stored.iter().find(|p| p.peer_id == "claude:tenant");
+            assert_eq!(
+                tenant.and_then(|p| p.terminal_session_id.as_deref()),
+                Some("term-old")
+            );
+        });
+    }
+
+    /// A record without a process cannot show that its agent has ended. An agent that is not recorded
+    /// yet gets the name nevertheless, and nothing else of the record then either.
+    #[test]
+    fn the_name_of_an_agent_without_a_process_comes_alone() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555550{n:02}");
+        with_registrations(|register, repo_str| {
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            agent_bus::upsert_peer(
+                repo_str,
+                PeerUpsert {
+                    peer_id: Some("claude:worker".into()),
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some(sid(1)),
+                    terminal_session_id: Some("term-old".into()),
+                    run_id: Some("run-old".into()),
+                    role: Some("first-task".into()),
+                    auto_wake: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let next = StandInProcess::spawn();
+            register(&next, "claude:worker", &sid(2), json!({}))
+                .expect("nobody runs under the name");
+            let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+            assert_eq!(stored.len(), 1, "{stored:?}");
+            let peer = &stored[0];
+            assert_eq!(peer.provider_session_id, Some(sid(2)));
+            for of_the_first in [&peer.role, &peer.terminal_session_id, &peer.run_id] {
+                assert!(of_the_first.is_none(), "{peer:?}");
+            }
+            assert!(!peer.auto_wake, "{peer:?}");
+        });
+    }
+
+    /// A record without a session is made for an agent that is still to come, by its lead or by the
+    /// app that starts it. The agent that registers under the name is that one, and has the role,
+    /// the run and the terminal that were recorded for it.
+    #[test]
+    fn an_agent_gets_what_was_recorded_for_it_before_it_started() {
+        with_registrations(|register, repo_str| {
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            agent_bus::upsert_peer(
+                repo_str,
+                PeerUpsert {
+                    peer_id: Some("claude:worker".into()),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    terminal_session_id: Some("term-its-own".into()),
+                    run_id: Some("run-its-own".into()),
+                    role: Some("tester".into()),
+                    auto_wake: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let worker = StandInProcess::spawn();
+            let sid = "55555555-5555-4555-8555-555555555401";
+            let given = register(&worker, "claude:worker", sid, json!({})).expect("it has started");
+            let peer = &given["peer"];
+            assert_eq!(peer["provider_session_id"], json!(sid));
+            assert_eq!(peer["terminal_session_id"], json!("term-its-own"));
+            assert_eq!(peer["run_id"], json!("run-its-own"));
+            assert_eq!(peer["role"], json!("tester"));
+            assert_eq!(peer["auto_wake"], json!(true));
+        });
+    }
+
+    /// The peers are listed before the bus lock is taken. A surface that the worker gives itself in
+    /// between is not undone by somebody who only says that it is there.
+    #[test]
+    fn a_surface_given_while_another_call_lists_the_peers_stays() {
+        let sid = "55555555-5555-4555-8555-555555555101";
+        with_registrations(|register, repo_str| {
+            let _scan = ObservationOverride::set(claude_scan(Vec::new()));
+            let [worker, lead] = [(); 2].map(|()| StandInProcess::spawn());
+            register(&worker, "claude:worker", sid, json!({})).expect("the worker");
+            let surface = || {
+                let stored = agent_bus::list_stored_peers(repo_str).unwrap();
+                stored[0].surface.clone()
+            };
+            assert_eq!(surface(), "external_cli");
+            let repo = repo_str.to_string();
+            let in_between = PeerUpsert {
+                peer_id: Some("claude:worker".into()),
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(sid.into()),
+                ..Default::default()
+            };
+            let _lister = agent_bus::override_peer_worktree_listing(Box::new(move |path| {
+                agent_bus::upsert_peer(&repo, in_between.clone())?;
+                crate::engine::worktree::list_worktrees_lite(path)
+            }));
+            register(&lead, "claude:worker", sid, json!({})).expect("the worker is there");
+            assert_eq!(surface(), "terminal");
+        });
+    }
+
+    /// An agent known only from the scan gets its first record from whoever says that it is there.
+    /// Where it runs is what the scan sees, and the terminal it is seen in is no other's name.
+    #[test]
+    fn a_scanned_agent_keeps_its_surface_and_its_terminal_id() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555548{n:02}");
+        with_registrations(|register, repo_str| {
+            let [worker, lead] = [(); 2].map(|()| StandInProcess::spawn());
+            let _scan = ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                terminal_session_id: Some("term-2".into()),
+                ..scanned_claude(repo_str, &sid(1), worker.pid())
+            }]));
+            let err = register(&lead, "term-2", &sid(9), json!({}))
+                .expect_err("mail for the terminal would go to the lead alone");
+            assert!(err.contains("name_taken"));
+            assert!(agent_bus::list_stored_peers(repo_str).unwrap().is_empty());
+            let name = format!("claude:{}", sid(1));
+            let in_it = json!({ "terminal_session_id": "term-2" });
+            let there = register(&lead, &name, &sid(1), in_it).expect("the worker is there");
+            assert_eq!(there["peer"]["surface"], "terminal", "{there}");
+            let itself = register(&worker, "term-2", &sid(1), json!({}));
+            itself.expect("its own terminal");
+        });
+    }
+
+    /// A record need not name the terminal its agent is seen in. Mail for that terminal goes to the
+    /// agent, so its id is no other agent's name.
+    #[test]
+    fn the_terminal_an_agent_is_seen_in_is_no_name_for_another() {
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555549{n:02}");
+        with_registrations(|register, repo_str| {
+            let [worker, other] = [(); 2].map(|()| StandInProcess::spawn());
+            let _scan = ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                terminal_session_id: Some("term-3".into()),
+                ..scanned_claude(repo_str, &sid(1), worker.pid())
+            }]));
+            hook_records(repo_str, worker.pid(), &sid(1), "idle", None);
+            let before = agent_bus::list_stored_peers(repo_str).unwrap();
+            assert!(before[0].terminal_session_id.is_none(), "{before:?}");
+            let err = register(&other, "term-3", &sid(2), json!({}))
+                .expect_err("mail for the terminal would go to this one alone");
+            assert!(err.contains("name_taken"));
+            for (field, name) in [
+                ("role", "term-3"),
+                ("callsign", "term-3"),
+                ("callsign", "TERM-3"),
+            ] {
+                let err = register(&other, "claude:other", &sid(2), json!({ field: name }))
+                    .expect_err("mail for that name would go to the agent in the terminal");
+                assert!(err.contains("name_taken"), "{field} {name}");
+            }
+            assert_eq!(agent_bus::list_stored_peers(repo_str).unwrap(), before);
+            register(&worker, "term-3", &sid(1), json!({})).expect("its own terminal");
+        });
+    }
+
+    /// An agent has two names for as long as it runs under a second one after a `/clear`. What was
+    /// offered to the second, or by it, is still its own once it has the first one back.
+    #[test]
+    fn open_handoffs_follow_an_agent_that_takes_its_first_name_back() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::git_in(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555544{n:02}");
+        let [worker, lead] = [(); 2].map(|()| StandInProcess::spawn());
+        let call = |process: &StandInProcess, tool: &str, mut args: Value| {
+            let _ancestor = TestAncestor::bind(process.pid());
+            args["repo_path"] = json!(repo_str);
+            super::super::handle_tool_call(tool, &args)
+        };
+        let register = |process: &StandInProcess, peer: &str, n: u8| {
+            let args = json!({ "provider": "claude", "peer_id": peer,
+                "provider_session_id": sid(n) });
+            call(process, "waylode_agent_register", args)
+                .unwrap_or_else(|_| panic!("{peer} registers"));
+        };
+        let offer = |process: &StandInProcess, from: &str, to: &str| -> String {
+            let args = json!({ "action": "offer", "from_peer": from, "to_peer": to,
+                "title": "work", "acceptance": ["it works"] });
+            let sent = call(process, "waylode_agent_handoff", args).expect("an offer");
+            sent["handoff_id"].as_str().unwrap().to_string()
+        };
+        register(&lead, "claude:lead", 9);
+        register(&worker, "claude:worker", 1);
+        hooks_record_a_clear(&repo_str, worker.pid(), &sid(1), &sid(2));
+        register(&worker, "claude:two", 2);
+        let to_it = offer(&lead, "claude:lead", "claude:two");
+        let by_it = offer(&worker, "claude:two", "claude:lead");
+        let over = offer(&lead, "claude:lead", "claude:two");
+        let ended = json!({ "action": "decline", "actor_peer": "claude:two", "handoff_id": over });
+        call(&worker, "waylode_agent_handoff", ended).expect("it was offered to it");
+        register(&worker, "claude:worker", 2);
+
+        let record = |id: &str| agent_bus::get_work_handoff(&repo_str, id).unwrap().unwrap();
+        // The records say what they said: the peer keeps both names.
+        for id in [&to_it, &over] {
+            assert_eq!(record(id).to_peer, "claude:two");
+        }
+        assert_eq!(record(&by_it).from_peer, "claude:two");
+        let act = |process: &StandInProcess, actor: &str, action: &str, id: &str| {
+            let args = json!({ "action": action, "actor_peer": actor, "handoff_id": id,
+                "result_summary": "done with it" });
+            call(process, "waylode_agent_handoff", args)
+        };
+        act(&lead, "claude:worker", "accept", &to_it).expect_err("another agent's name");
+        for (action, status) in [("accept", "accepted"), ("fail", "failed")] {
+            let moved = act(&worker, "claude:worker", action, &to_it)
+                .unwrap_or_else(|_| panic!("{action}: it was offered to it"));
+            assert_eq!(moved["handoff"]["status"], status, "{moved}");
+        }
+        let gone = act(&worker, "claude:worker", "cancel", &by_it).expect("it made the offer");
+        assert_eq!(gone["handoff"]["status"], "cancelled", "{gone}");
+    }
+
+    /// On Linux a clock step moves the start of every process, so the one a record holds is not
+    /// what the scan and the caller read now. The process is still the same one.
+    #[test]
+    fn an_agent_is_known_after_a_clock_step() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = "55555555-5555-4555-8555-555555554301";
+        let [agent, stranger, second] = [(); 3].map(|()| StandInProcess::spawn());
+        let stamp = crate::workbench::process_birth::stamp(agent.pid()).expect("it runs");
+        agent_bus::upsert_peer(
+            &repo_str,
+            PeerUpsert {
+                peer_id: Some("claude:me".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid.into()),
+                pid: Some(agent.pid()),
+                proc_start_ns: Some(stamp.start_ns - 3_600_000_000_000),
+                proc_identity: Some(stamp.identity),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Alone, and open in a second tab, which is no reason to take that one for the agent.
+        for tabs in [1, 2] {
+            let mut live = vec![scanned_claude(&repo_str, sid, agent.pid())];
+            if tabs == 2 {
+                live.push(scanned_claude(&repo_str, sid, second.pid()));
+            }
+            let peers = agent_bus::list_reconciled_peers_from_observation(
+                &repo_str,
+                &[],
+                &claude_scan(live),
+                &crate::workbench::process_birth::running_since,
+                &|_, _| false,
+            )
+            .unwrap();
+            assert_eq!(peers.len(), 1, "{peers:?}");
+            assert_eq!(peers[0].liveness, "live", "{peers:?}");
+            let me = claude_caller(agent.pid());
+            assert_eq!(
+                proven_caller_session(&me, &peers).as_deref(),
+                Some(sid),
+                "{tabs}"
+            );
+            refuse_spoofed_sender(&me, &peers, "claude:me").expect("its own name");
+            for other in [&stranger, &second] {
+                refuse_spoofed_sender(&claude_caller(other.pid()), &peers, "claude:me")
+                    .expect_err("another process");
+            }
+        }
+    }
+
+    /// A mailbox goes by the session alone, and a repository lists only the peers in it. So what
+    /// runs elsewhere is asked too, or anyone could empty a mailbox through another repository.
+    #[test]
+    fn a_session_that_runs_in_another_repository_is_only_peeked_at() {
+        let (theirs, other) = (
+            crate::test_support::git_repo(),
+            crate::test_support::git_repo(),
+        );
+        crate::test_support::trust_repo(other.path());
+        let other = other.path().to_string_lossy().into_owned();
+        let sid = "55555555-5555-4555-8555-555555554201";
+        let [victim, stranger] = [(); 2].map(|()| StandInProcess::spawn());
+        let _scan = ObservationOverride::set(claude_scan(vec![scanned_claude(
+            &theirs.path().to_string_lossy(),
+            sid,
+            victim.pid(),
+        )]));
+        let read = |session: &str, ack: bool| {
+            let args = json!({ "repo_path": other, "for_peer": "claude:x",
+                "provider_session_id": session, "ack": ack });
+            super::super::handle_tool_call("waylode_agent_inbox", &args)
+        };
+        for bound in [false, true] {
+            let _ancestor = bound.then(|| TestAncestor::bind(stranger.pid()));
+            let err = read(sid, true).expect_err("another agent's mail");
+            assert!(err.contains("reader_spoof_refused"), "known: {bound}");
+            read(sid, false).expect("a peek");
+        }
+        let _ancestor = TestAncestor::bind(victim.pid());
+        read(sid, true).expect("its own mail");
+        drop(_ancestor);
+        read("55555555-5555-4555-8555-555555554202", true).expect("nobody runs that one");
+    }
+
+    /// Without a hook nothing records that a `/clear` ended the session. The session list shows
+    /// another one in the process, and mail to the old name waits where nobody reads, so whoever
+    /// kicks off is told how the agent gets its name and claims back.
+    #[test]
+    fn a_kickoff_says_how_an_agent_cleared_without_a_hook_goes_on() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555541{n:02}");
+        let [worker, lead] = [(); 2].map(|()| StandInProcess::spawn());
+        let call = |process: &StandInProcess, tool: &str, mut args: Value| {
+            let _ancestor = TestAncestor::bind(process.pid());
+            args["repo_path"] = json!(repo_str);
+            super::super::handle_tool_call(tool, &args)
+        };
+        let kickoff = || {
+            call(
+                &lead,
+                "waylode_kickoff_agent",
+                json!({ "from_agent": "claude:lead", "to_agent": "claude:worker",
+                    "task_id": "next", "branch": "feat/next", "isolate_worktree": false,
+                    "claimed_files": ["src/a.rs"] }),
+            )
+            .expect_err("it is running")
+        };
+        let runs = |n: u8| {
+            let running = scanned_claude(&repo_str, &sid(n), worker.pid());
+            ObservationOverride::set(claude_scan(vec![running]))
+        };
+        let _scan = runs(1);
+        call(
+            &worker,
+            "waylode_agent_register",
+            json!({ "provider": "claude", "peer_id": "claude:worker",
+                "provider_session_id": sid(1), "claimed_files": ["src/a.rs"] }),
+        )
+        .expect("a first registration");
+        assert!(kickoff().contains("send it a message or a handoff"));
+
+        let _scan = runs(2);
+        let err = kickoff();
+        assert!(err.contains("claims_held"));
+        assert!(err.contains(&format!("its process {} goes on", worker.pid())));
+        assert!(err.contains("its current provider_session_id"));
+        assert!(err.contains("waylode_agent_deregister"));
+        assert!(!err.contains("send it a message"));
+        // A hook that records only the start of the new session lists it, and it is named.
+        agent_bus::upsert_peer(
+            &repo_str,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid(2)),
+                pid: Some(worker.pid()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(worker.pid()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(kickoff().contains(&format!("ask 'claude:{}' to register", sid(2))));
+        let named = json!({ "peer_id": "claude:worker" });
+        let now = call(&worker, "waylode_agent_register", named).expect("its own name");
+        assert_eq!(now["peer"]["provider_session_id"], json!(sid(2)), "{now}");
+        let lanes = agent_bus::list_lanes(&repo_str).unwrap();
+        assert_eq!(lanes[0].session_id, Some(sid(2)), "{lanes:?}");
+        assert!(kickoff().contains("send it a message or a handoff"));
+    }
+
+    /// Files may be given to any agent. Where that agent works is not the giver's to say: a lane
+    /// whose worktree is not there is dropped, with every claim in it.
+    #[test]
+    fn a_claim_transfer_does_not_move_the_lane_of_a_running_peer() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let victim = StandInProcess::spawn();
+        {
+            let _ancestor = TestAncestor::bind(victim.pid());
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": "claude:victim",
+                    "provider_session_id": "55555555-5555-4555-8555-555555554001",
+                    "claimed_files": ["src/a.rs"] }),
+            )
+            .expect("a first registration");
+        }
+        let before = agent_bus::list_lanes(&repo_str).unwrap();
+        assert_eq!(before.len(), 1, "{before:?}");
+        let elsewhere = crate::test_support::git_repo();
+        for path in ["/nonexistent", &elsewhere.path().to_string_lossy()] {
+            super::super::handle_tool_call(
+                "waylode_claim_transfer",
+                &json!({ "repo_path": repo_str, "from_peer": "nobody",
+                    "to_peer": "claude:victim", "files": ["x"], "worktree_path": path }),
+            )
+            .expect_err("no worktree of this repository");
+            assert_eq!(agent_bus::list_lanes(&repo_str).unwrap(), before, "{path}");
+        }
     }
 
     fn claude_caller(pid: u32) -> CallerIdentity {
@@ -7750,10 +8631,16 @@ mod unit_tests {
             json!({ "wake_mode": "auto" }),
             json!({ "status_note": "done here" }),
             json!({ "model": "other" }),
+            json!({ "provider": "codex", "provider_session_id": null, "pid": victim.pid() }),
         ] {
             let err = register(change.clone()).expect_err(&change.to_string());
             assert!(err.contains("peer_takeover_refused"), "{change}: {err}");
             assert_eq!(stored(), before, "{change}");
+        }
+        // A surface too, as a managed run is told to give one its hook does not record.
+        for present in [json!({}), json!({ "surface": "managed" })] {
+            register(present.clone()).expect("it may say that the peer is there");
+            assert_eq!(stored(), before, "and the surface it has stays: {present}");
         }
         drop(_ancestor);
         let _ancestor = TestAncestor::bind(victim.pid());

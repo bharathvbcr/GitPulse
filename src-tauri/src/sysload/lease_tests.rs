@@ -210,7 +210,8 @@ fn a_launched_session_is_pointed_at_the_links_only_when_they_exist_and_leases_ar
     );
     let hook = temp.path().join("waylode-hook");
     crate::test_support::fake_lease_hook(&hook);
-    ensure_links(config, &hook).unwrap();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    ensure_links(config, &hook, &tools).unwrap();
     let env = launch_env(Some(config), Some(OsStr::new("/bin")), true);
     assert_eq!(
         names(&env),
@@ -277,10 +278,11 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path();
     let hook = temp.path().join("gitpulse-hook");
-    let missing = ensure_links(config, &hook).unwrap_err();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    let missing = ensure_links(config, &hook, &tools).unwrap_err();
     assert!(missing.contains("does not exist"), "{missing}");
     crate::test_support::fake_lease_hook(&hook);
-    ensure_links(config, &hook).unwrap();
+    ensure_links(config, &hook, &tools).unwrap();
     let cargo = bin_dir(config).join("cargo");
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(
@@ -293,11 +295,14 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     let go = bin_dir(config).join("go");
     std::fs::remove_file(&go).unwrap();
     std::fs::write(&go, "not a link").unwrap();
-    ensure_links(config, &hook).unwrap();
+    ensure_links(config, &hook, &tools).unwrap();
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(std::fs::read_link(&go).unwrap(), hook);
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers, 3,
+        "cargo, go and the link to the hook: no temporary link is left behind"
+    );
 }
 
 #[cfg(unix)]
@@ -620,7 +625,8 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     let other = temp.path().join("other-install-hook");
     crate::test_support::fake_lease_hook(&other);
     // Links an earlier install made to its own, working, wrapper.
-    ensure_links(&config, &other).unwrap();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    ensure_links(&config, &other, &tools).unwrap();
     // This install's hook predates leases.
     let stale = temp.path().join("gitpulse-hook");
     std::fs::write(
@@ -629,7 +635,7 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     )
     .unwrap();
     std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let refused = ensure_links(&config, &stale).unwrap_err();
+    let refused = ensure_links(&config, &stale, &tools).unwrap_err();
     assert!(refused.contains("does not serve lease mode"), "{refused}");
     let cargo = bin_dir(&config).join("cargo");
     assert_eq!(
@@ -642,7 +648,7 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     // now nothing in the folder reaches a wrapper, and it is emptied.
     std::fs::remove_file(&other).unwrap();
     std::fs::copy(&stale, &other).unwrap();
-    let refused = ensure_links(&config, &stale).unwrap_err();
+    let refused = ensure_links(&config, &stale, &tools).unwrap_err();
     assert!(
         refused.contains("removed the cargo and go link(s)"),
         "{refused}"
@@ -659,7 +665,8 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     let config = temp.path().join("config");
     let good = temp.path().join("other-install-hook");
     crate::test_support::fake_lease_hook(&good);
-    ensure_links(&config, &good).unwrap();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    ensure_links(&config, &good, &tools).unwrap();
     let cargo = bin_dir(&config).join("cargo");
     // A hook that never answers --version, as a spawn deferred under load or
     // a wedged binary looks to the probe: unknown, which is not a verdict.
@@ -706,7 +713,7 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
         }
     }
     assert!(!left, "the probe left the silent hook ({pid}) running");
-    let first = ensure_links(&config, &silent).unwrap_err();
+    let first = ensure_links(&config, &silent, &tools).unwrap_err();
     assert_eq!(
         std::fs::read_link(&cargo).unwrap(),
         good,
@@ -718,7 +725,7 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&silent, &link).unwrap();
     }
-    let second = ensure_links(&config, &silent).unwrap_err();
+    let second = ensure_links(&config, &silent, &tools).unwrap_err();
     for name in ["cargo", "go"] {
         assert_eq!(
             std::fs::read_link(bin_dir(&config).join(name)).ok(),
@@ -743,12 +750,13 @@ fn installed(dir: &Path, name: &str) {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// The names in the folder of links, sorted.
+/// The programs that have a link in the folder, sorted.
 #[cfg(unix)]
 fn linked(bin: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(bin)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != HOOK_LINK)
         .collect();
     names.sort();
     names
@@ -829,15 +837,91 @@ fn a_hook_that_is_no_wrapper_takes_the_extra_links_away_too() {
     let config = temp.path();
     let hook = config.join("waylode-hook");
     crate::test_support::fake_lease_hook(&hook);
-    ensure_links(config, &hook).unwrap();
+    let tools = crate::test_support::fake_build_tools(&config.join("tools"));
+    ensure_links(config, &hook, &tools).unwrap();
     let own = config.join("own-bin");
     installed(&own, "npm");
     let bin = bin_dir(config);
     sync_extra_links(&bin, Some(own.as_os_str()), true);
     assert_eq!(linked(&bin), ["cargo", "go", "npm"]);
     std::fs::remove_file(&hook).unwrap();
-    ensure_links(config, &hook).unwrap_err();
+    ensure_links(config, &hook, &tools).unwrap_err();
     assert_eq!(linked(&bin), Vec::<String>::new());
+    assert!(bin.join(HOOK_LINK).symlink_metadata().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_tool_that_is_not_installed_has_no_link_until_it_is() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path();
+    let hook = config.join("waylode-hook");
+    crate::test_support::fake_lease_hook(&hook);
+    let own = config.join("own-bin");
+    let path = own.as_os_str();
+    installed(&own, "npm");
+    let bin = bin_dir(config);
+    let routed = || {
+        launch_env(Some(config), Some(OsStr::new("/bin")), true)
+            .iter()
+            .any(|(name, value)| *name == "PATH" && value.is_some())
+    };
+
+    // Neither: `command -v cargo` finds nothing, and the folder is still fit
+    // for an agent to start with.
+    ensure_links(config, &hook, path).unwrap();
+    assert_eq!(linked(&bin), Vec::<String>::new());
+    assert_eq!(links_problem(&bin, Some(&hook)), None);
+    assert!(routed());
+    link_installed(&bin, path);
+    assert_eq!(linked(&bin), Vec::<String>::new());
+    // A computer with JavaScript alone still has its builds leased.
+    sync_extra_links(&bin, Some(path), true);
+    assert_eq!(linked(&bin), ["npm"]);
+    sync_extra_links(&bin, None, false);
+
+    // Rust only.
+    installed(&own, "cargo");
+    ensure_links(config, &hook, path).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    assert_eq!(links_problem(&bin, None), None);
+
+    // Go is installed while the app runs: the next agent's builds go through
+    // the wrapper, and an agent without it on PATH takes nothing away.
+    installed(&own, "go");
+    link_installed(&bin, path);
+    link_installed(&bin, OsStr::new("/nowhere"));
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+    assert_eq!(std::fs::read_link(bin.join("go")).unwrap(), hook);
+
+    // Uninstalled: gone when the app starts again.
+    std::fs::remove_file(own.join("go")).unwrap();
+    ensure_links(config, &hook, path).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+
+    // A link that is there and does not work is still a problem.
+    std::fs::remove_file(bin.join("cargo")).unwrap();
+    std::os::unix::fs::symlink("/gone/waylode-hook", bin.join("cargo")).unwrap();
+    assert!(links_problem(&bin, None).is_some());
+    assert!(!routed());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_launched_after_a_tool_was_installed_gets_its_link() {
+    let serial = crate::test_support::env::env_serial();
+    let (home, _env, bin) = crate::test_support::lease_links(&serial);
+    let own = home.path().join("own-bin");
+    installed(&own, "cargo");
+    let hook = home.path().join("waylode-hook");
+    ensure_links(&home.path().join("state"), &hook, own.as_os_str()).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    installed(&own, "go");
+    let mut command = std::process::Command::new("agent");
+    command.env("PATH", &own);
+    apply_agent_launch_env(&mut command);
+    assert_eq!(linked(&bin), ["cargo", "go"]);
 }
 
 #[cfg(unix)]
@@ -850,24 +934,103 @@ fn a_headless_server_makes_missing_links_and_leaves_working_ones() {
         std::fs::create_dir_all(dir).unwrap();
         crate::test_support::fake_lease_hook(&dir.join("waylode-hook"));
     }
-    fill_missing_links(&config, &first.join("wayloded")).unwrap();
+    let tools = temp.path().join("tools");
+    installed(&tools, "cargo");
+    let path = tools.as_os_str();
+    fill_missing_links(&config, &first.join("wayloded"), path).unwrap();
     let cargo = bin_dir(&config).join("cargo");
     assert_eq!(
         std::fs::read_link(&cargo).unwrap(),
         first.join("waylode-hook")
     );
-    // Another install's server does not take them over.
-    fill_missing_links(&config, &second.join("wayloded")).unwrap();
+    // Another install's server does not take them over, also when it links a
+    // tool installed since.
+    installed(&tools, "go");
+    fill_missing_links(&config, &second.join("wayloded"), path).unwrap();
+    assert_eq!(
+        std::fs::read_link(bin_dir(&config).join("go")).unwrap(),
+        first.join("waylode-hook")
+    );
     assert_eq!(
         std::fs::read_link(&cargo).unwrap(),
         first.join("waylode-hook")
     );
     std::fs::remove_file(first.join("waylode-hook")).unwrap();
-    fill_missing_links(&config, &second.join("wayloded")).unwrap();
+    fill_missing_links(&config, &second.join("wayloded"), path).unwrap();
     assert_eq!(
         std::fs::read_link(&cargo).unwrap(),
         second.join("waylode-hook")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_that_cannot_be_verified_gets_no_link_for_a_tool_installed_since() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let hook = temp.path().join("waylode-hook");
+    // It fails to say what it is until `ready` is there.
+    let ready = temp.path().join("ready");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] || exit 1\nprintf 'waylode-hook 0.0.0-test\\nsubcommands: lease\\n'\n",
+            ready.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(check_hook(&hook), HookCheck::Unverified(_)));
+
+    let bin = bin_dir(&config);
+    std::fs::create_dir_all(&config).unwrap();
+    crate::hooks::advisory_once::private_dir(&bin).unwrap();
+    for name in [HOOK_LINK, "cargo"] {
+        std::os::unix::fs::symlink(&hook, bin.join(name)).unwrap();
+    }
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    let exe = temp.path().join("wayloded");
+
+    // A session that is running has the folder on PATH, so a `go` link to this
+    // hook would answer its `go test` with a success and no test run.
+    fill_missing_links(&config, &exe, &tools).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    link_installed(&bin, &tools);
+    assert_eq!(linked(&bin), ["cargo"]);
+
+    std::fs::write(&ready, "").unwrap();
+    fill_missing_links(&config, &exe, &tools).unwrap();
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_server_takes_away_what_an_older_version_linked_without_looking() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let bin = bin_dir(&config);
+    let (own, other) = (temp.path().join("own"), temp.path().join("other"));
+    for dir in [&own, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        crate::test_support::fake_lease_hook(&dir.join("waylode-hook"));
+    }
+    std::fs::create_dir_all(&config).unwrap();
+    crate::hooks::advisory_once::private_dir(&bin).unwrap();
+    for name in LINKED_PROGRAMS {
+        std::os::unix::fs::symlink(own.join("waylode-hook"), bin.join(name)).unwrap();
+    }
+    let tools = temp.path().join("tools");
+    installed(&tools, "cargo");
+    // Another install's links are not this one's to take away.
+    fill_missing_links(&config, &other.join("wayloded"), tools.as_os_str()).unwrap();
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+    fill_missing_links(&config, &own.join("wayloded"), tools.as_os_str()).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    // Once: a server that a host started with a short PATH takes nothing.
+    fill_missing_links(&config, &own.join("wayloded"), OsStr::new("/nowhere")).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
 }
 
 #[cfg(unix)]

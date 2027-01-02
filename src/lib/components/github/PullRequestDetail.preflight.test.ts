@@ -199,6 +199,23 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(source).toContain("disabled={mergeDisabled}");
   });
 
+  // Both run in harness/pull-requests.html, which this suite does not load.
+  it("reads the detail again on Re-run and after a thread is resolved, not the preflight alone", () => {
+    const from = source.indexOf("async function readMergeState()");
+    expect(source.slice(from, source.indexOf("\n  }", from))).toContain("if (!newCommits) await load();");
+    expect(source).toContain("onclick={() => void readMergeState()}");
+    expect(source).not.toContain("onclick={() => void loadPreflight()}");
+    expect(source).toContain('action.kind === "resolve_thread" ? readMergeState() : null');
+  });
+
+  it("keeps an unsaved title, base or description while the row is closed, until it is saved", () => {
+    expect(source).toContain("if (composerDraftStore.has(editDraftKey)) editing = true;");
+    expect(source).toContain("draftKey={editDraftKey}");
+    expect(source).toContain("composerDraftStore.delete(editKeyAtSubmit);");
+    // Text typed in a row opened again while the save ran is not what was saved.
+    expect(source).toContain("if (kept && editAtSubmit && samePrEditText(kept, editAtSubmit)) composerDraftStore.delete(editKeyAtSubmit);");
+  });
+
   it("exposes all 7 lifecycle controls including auto-merge in PullRequestDetail.svelte", () => {
     expect(source).toContain('data-testid="pr-lifecycle"');
     expect(source).toContain("PullRequestEditForm");

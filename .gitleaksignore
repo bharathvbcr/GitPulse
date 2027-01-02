@@ -42,3 +42,6 @@ d16b466f72472da1f564c613872eb4f6954af36c:src-tauri/src/mcp/a2a_identity_tests.rs
 
 # A made-up key, one character repeated, in the test for hiding MCP server errors.
 db53e009bf1f68f345017b9ab81386ab2cd808e8:src-tauri/src/mavi/wire.rs:anthropic-api-key:2609
+
+# A made-up thread key (a UUID) in the test for agents on an SSH host, not a key.
+fb5ad0eae3513a63e1862d299ec2d009364b345d:src-tauri/src/mavi/ssh_launch_tests.rs:generic-api-key:548

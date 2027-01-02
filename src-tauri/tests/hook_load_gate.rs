@@ -426,7 +426,12 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
 fn session_brief_writes_lease_path_to_claude_env_file() {
     let world = World::new();
     let config = state_dir(&world.home);
-    waylode_lib::sysload::lease::ensure_links(&config, Path::new(HOOK)).unwrap();
+    waylode_lib::sysload::lease::ensure_links(
+        &config,
+        Path::new(HOOK),
+        &std::env::var_os("PATH").unwrap(),
+    )
+    .unwrap();
     let repo = world.home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     assert!(Command::new("git")
@@ -490,6 +495,12 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
         "toolu_3",
     );
     assert!(out.contains("did NOT lease-gate this build"), "{out}");
+    // A tool that has no link, as one installed after the session started, runs
+    // past the wrapper: that is said, and no queue is.
+    std::fs::remove_file(config.join("lease-bin/cargo")).unwrap();
+    let (_, out) = world.ask("cargo build", "default", "toolu_4");
+    assert!(out.contains("no lease link for cargo"), "{out}");
+    assert!(!out.contains("build slot"), "{out}");
 }
 
 #[test]

@@ -178,6 +178,20 @@ pub(crate) fn fake_lease_hook(path: &Path) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
+/// Puts an executable `cargo` and `go` in `dir` and returns the `PATH` that has
+/// them, for tests of the links, which are made only for what is installed.
+#[cfg(all(test, unix))]
+pub(crate) fn fake_build_tools(dir: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    for name in ["cargo", "go"] {
+        let program = dir.join(name);
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir.as_os_str().to_os_string()
+}
+
 /// A home whose `lease-bin` links reach a working wrapper, with leases on as
 /// they are by default. The folder of links is last.
 #[cfg(all(test, unix))]
@@ -193,7 +207,8 @@ pub(crate) fn lease_links(serial: &env::EnvGuard) -> (TempDir, env::EnvBinding<'
         .invalidating(crate::tool_config::invalidate_cache);
     let hook = home.path().join("waylode-hook");
     fake_lease_hook(&hook);
-    crate::sysload::lease::ensure_links(&state, &hook).unwrap();
+    let tools = fake_build_tools(&home.path().join("tools"));
+    crate::sysload::lease::ensure_links(&state, &hook, &tools).unwrap();
     let bin = crate::sysload::lease::bin_dir(&state);
     (home, binding, bin)
 }

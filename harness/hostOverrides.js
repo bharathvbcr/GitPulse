@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Host values a harness page fakes: a window size, a hidden document, the clipboard.
+// Host values a harness page fakes: a window size, a hidden document, the clipboard, the platform.
 //
 // Loaded as a classic script, before any module on the page runs. A page fakes one of these with
 // `window.__gpStubs.set(key, value)` and gives back the real one with `clear(key)`. It never
@@ -34,6 +34,7 @@
   wrap(window, "innerHeight", "innerHeight");
   wrap(document, "hidden", "hidden");
   wrap(navigator, "clipboard", "clipboard");
+  wrap(navigator, "platform", "platform");
   wrap(window, "ClipboardItem", "ClipboardItem");
   const known = (key) => {
     if (!keys.has(key)) throw new Error(`hostOverrides has no ${JSON.stringify(key)}; it fakes ${[...keys].join(", ")}`);

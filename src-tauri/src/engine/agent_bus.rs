@@ -517,6 +517,8 @@ pub struct PeerRichUpsert {
     /// [`PeerRecord::end_reason`], for the hook that reports an end. Goes with a `turn_state` of
     /// `exited`; anything that is not a short word is left out.
     pub end_reason: Option<String>,
+    /// The surface of a new record when `base` names none. A stored record keeps its own.
+    pub surface_if_new: Option<String>,
 }
 
 /// Lifecycle state of a durable agent work handoff persisted in `lanes/handoffs.json`.
@@ -1208,6 +1210,9 @@ pub struct AgentInboxThread {
     pub from_agent: String,
     pub to_agent: Option<String>,
     pub updated_at_ms: u64,
+    /// The seqs of the asks that still wait on it.
+    #[serde(default)]
+    pub open_asks: Vec<u64>,
 }
 
 /// Pre-edit file or symbol claim collision between two parallel agent lanes.
@@ -3297,17 +3302,42 @@ impl PlannedClaimTransfer {
     }
 }
 
+/// The main checkout when `repo_path` is a linked worktree, which goes when its agent is done, else
+/// `repo_path` itself. `lanes_dir` is in the Git directory that all worktrees share.
+fn lasting_checkout(lanes_dir: &Path, repo_path: &str) -> String {
+    let is_linked = Path::new(repo_path).join(".git").is_file();
+    lanes_dir
+        .ancestors()
+        .nth(LANES_SUBDIR.split('/').count())
+        .filter(|common| is_linked && common.file_name().is_some_and(|name| name == ".git"))
+        .and_then(Path::parent)
+        .filter(|main| main.is_dir())
+        .map_or_else(
+            || repo_path.to_string(),
+            |main| crate::engine::process::plain_path_text(&main.to_string_lossy()),
+        )
+}
+
 /// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
 /// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
+///
+/// `repo_path` is the checkout of the caller: the receiver's, or that of the giver or the person.
+/// `worktree_path` is where the files are to be worked on. With `moves_lane`, the receiver's lane
+/// goes there with the claims it already has. Without, a lane that names a worktree stays there,
+/// and any other lane of a running receiver goes where that one is registered: the path counts only
+/// for a new lane of one that has no running process on record. Such a lane, or one that names no
+/// worktree, can also go where the receiver accepts a handoff.
 #[allow(clippy::too_many_arguments)]
 fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
     repo_path: &str,
+    repo_is_receivers: bool,
     from_peer: &str,
     to_peer: &str,
     files_clean: &[String],
     symbols_clean: &[String],
     worktree_path: Option<&str>,
+    moves_lane: bool,
     now: u64,
 ) -> Result<PlannedClaimTransfer, CommandError> {
     let claims_path = lanes_dir.join(CLAIMS_FILE);
@@ -3363,6 +3393,7 @@ fn plan_lanes_claims_transfer_locked(
     let mut from_wt = from_record
         .map(|r| r.worktree_path.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut from_lane_wts: Vec<String> = Vec::new();
 
     // A renamed peer can have a lane under each of its ids, and any of them may hold the items.
     let mut remaining: Vec<AgentLaneClaim> = Vec::new();
@@ -3375,6 +3406,13 @@ fn plan_lanes_claims_transfer_locked(
         if let Some(ref sid) = lane.session_id {
             from_holders.push(sid.clone());
         }
+        from_lane_wts.extend(
+            lane.worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
         if from_wt.is_none() {
             from_wt = lane
                 .worktree_path
@@ -3417,17 +3455,81 @@ fn plan_lanes_claims_transfer_locked(
     let existing_to_wt = to_idx
         .and_then(|i| state.lanes[i].worktree_path.clone())
         .filter(|s| !s.trim().is_empty());
-    let to_wt = worktree_path
+    // One that is not there would drop the lane with its next reading, and every claim in it.
+    let is_there = |s: &&str| !s.is_empty() && Path::new(s).is_dir();
+    let given_wt = worktree_path
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(existing_to_wt)
+        .filter(is_there)
+        .map(str::to_string);
+    // The next agent under the name of one that has ended may work somewhere else.
+    let registered_wt = |has_it: fn(&PeerRecord) -> bool| {
+        to_record
+            .filter(|r| has_it(r) && !peer_has_ended(&peers_state.peers, r))
+            .map(|r| r.worktree_path.trim())
+            .filter(is_there)
+            .map(str::to_string)
+    };
+    // A record without a process may have been made by another agent, for a worker that is still to
+    // come, and then it names the worktree of that agent. So the path says more than such a record.
+    let process_wt = registered_wt(|r| r.pid.is_some());
+    let recorded_wt = registered_wt(|_| true);
+    // But not when it is one of the giver's own, which is no place that was chosen for the receiver,
+    // and the recorded one is not.
+    let is_givers = |worktree: &String| {
+        let mut givers = from_wt.iter().chain(&from_lane_wts);
+        givers.any(|own| same_worktree_path(own, worktree))
+    };
+    // The receiver of a handoff says where it works when it accepts, unless it repeats the checkout
+    // that the offer came from.
+    let accepted_in = repo_is_receivers.then(|| repo_path.trim().to_string());
+    let best_of = |places: [Option<String>; 3]| {
+        let mut places = places.into_iter().flatten();
+        let first = places.next()?;
+        if is_givers(&first) {
+            places.find(|place| !is_givers(place)).or(Some(first))
+        } else {
+            Some(first)
+        }
+    };
+    let is_moved = given_wt.as_ref().is_some_and(|given| {
+        let is_same = |own: &String| same_worktree_path(own, given);
+        moves_lane && !existing_to_wt.as_ref().is_some_and(is_same)
+    });
+    // A lane that names no worktree does not get this one, but the files go there all the same,
+    // unless its agent is known to work somewhere else.
+    let named_wt = given_wt.clone().filter(|given| !is_givers(given));
+    let has_a_place = existing_to_wt.is_some() || process_wt.is_some();
+    // Once the lease is over, a lane is kept only while its agent is seen in the worktree it names,
+    // and one whose worktree is removed goes with it. So a running receiver's own worktree comes
+    // before the giver's, and before none at all.
+    let lane_wt = if moves_lane {
+        given_wt.or(existing_to_wt)
+    } else {
+        existing_to_wt.or_else(|| process_wt.clone()).or_else(|| {
+            let given_wt = given_wt.filter(|_| to_idx.is_none());
+            best_of([given_wt, recorded_wt.clone(), accepted_in])
+        })
+    }
+    .or(process_wt)
+    .or(recorded_wt);
+    // One that repeats the giver's checkout although the offer names another does not work there, and
+    // its lane with all that it holds is not to go with that worktree.
+    let is_repeated = !has_a_place && named_wt.is_some() && lane_wt.as_ref().is_some_and(is_givers);
+    let to_wt = lane_wt
+        .clone()
+        .filter(|_| !is_repeated)
+        .or(named_wt)
         .or_else(|| {
             to_record
-                .map(|r| r.worktree_path.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .map(|r| r.worktree_path.trim())
+                .filter(is_there)
+                .map(str::to_string)
         })
-        .unwrap_or_else(|| repo_path.trim().to_string());
+        .unwrap_or_else(|| lasting_checkout(lanes_dir, repo_path.trim()));
+    let lane_wt = lane_wt.map(|own| match is_repeated {
+        true => lasting_checkout(lanes_dir, &own),
+        false => own,
+    });
 
     let LaneOwnerFromPeer {
         pid: to_pid,
@@ -3438,12 +3540,23 @@ fn plan_lanes_claims_transfer_locked(
     let to_agent_id = to_record
         .map(|r| r.peer_id.clone())
         .unwrap_or_else(|| to_peer.to_string());
+    // A lane is released with the branch it names, so that is the one of the worktree it is in.
+    let head = |worktree: &String| head_branch_from_metadata(Path::new(worktree));
     let to_branch = to_idx
+        .filter(|_| !is_moved)
         .map(|i| state.lanes[i].branch.clone())
-        .or_else(|| to_record.and_then(|r| r.branch.clone()))
-        .or_else(|| head_branch_from_metadata(Path::new(&to_wt)))
+        // A record can have the branch of another checkout: hooks write it, and not the worktree.
+        .or_else(|| head(&to_wt))
+        .or_else(|| {
+            to_record
+                .filter(|r| same_worktree_path(&r.worktree_path, &to_wt))
+                .and_then(|r| r.branch.clone())
+        })
         .unwrap_or_else(|| "main".to_string());
     restack_hold::refuse_held(lanes_dir, Some(&to_branch), Some(&to_wt))?;
+    if let Some(moved) = to_idx.filter(|_| is_moved) {
+        restack_hold::refuse_held(lanes_dir, Some(&state.lanes[moved].branch), None)?;
+    }
 
     let to_lane = if let Some(idx) = to_idx {
         let lane = &mut state.lanes[idx];
@@ -3471,9 +3584,8 @@ fn plan_lanes_claims_transfer_locked(
             handed.sort();
             handed.dedup();
         }
-        if worktree_path.is_some_and(|w| !w.trim().is_empty()) || lane.worktree_path.is_none() {
-            lane.worktree_path = Some(to_wt.clone());
-        }
+        lane.worktree_path = lane_wt;
+        lane.branch = to_branch;
         lane.updated_at_ms = now;
         lane.expires_at_ms = Some(now.saturating_add(LANE_CLAIM_TTL_MS));
         if lane.owner_pid.is_none() {
@@ -3622,6 +3734,9 @@ fn finish_claim_transfer_unlocked(
 ///    `from_peer.worktree_path != to_peer.worktree_path` to populate `dirty_files_warning`.
 /// 3. Under `file-claims.jsonl` lock (never nested): revoke `from_peer`'s claims and
 ///    record `to_peer`'s `Declared` claims.
+///
+/// Only the person may move the receiver's lane to `worktree_path` (`moves_lane`): a lane whose
+/// worktree is not there is dropped, with every claim in it.
 pub fn transfer_claims_atomic(
     repo_path: &str,
     from_peer: &str,
@@ -3629,6 +3744,7 @@ pub fn transfer_claims_atomic(
     files: &[String],
     symbols: &[String],
     worktree_path: Option<&str>,
+    moves_lane: bool,
 ) -> Result<ClaimTransferResult, CommandError> {
     let from_clean = sanitize_token("from_peer", from_peer, 128)?;
     let to_clean = sanitize_token("to_peer", to_peer, 128)?;
@@ -3654,11 +3770,13 @@ pub fn transfer_claims_atomic(
         plan_lanes_claims_transfer_locked(
             &lanes_dir,
             repo_path,
+            false,
             &from_clean,
             &to_clean,
             &files_clean,
             &symbols_clean,
             worktree_path,
+            moves_lane,
             now,
         )?
         .write()
@@ -3688,7 +3806,8 @@ pub fn transfer_claims_atomic(
     })
 }
 
-/// Struct-input convenience wrapper around [`transfer_claims_atomic`].
+/// Struct-input convenience wrapper around [`transfer_claims_atomic`], for the person: it moves the
+/// receiver's lane.
 pub fn execute_claim_transfer(
     req: ClaimTransferRequest,
 ) -> Result<ClaimTransferResult, CommandError> {
@@ -3699,6 +3818,7 @@ pub fn execute_claim_transfer(
         &req.files,
         &req.symbols,
         req.worktree_path.as_deref(),
+        true,
     )
 }
 
@@ -5667,8 +5787,9 @@ pub(crate) fn addressed_provider(peer: &PeerRecord) -> String {
 /// One agent can have a record under each of two names: its hooks go by the kind of its terminal,
 /// and it may have registered itself as something else. So every record of the session counts,
 /// except that of another agent when both are known to run. Mail for an agent that has ended, or
-/// whose process is not recorded, can so be taken by the one that shares its session id; it stays
-/// unread on the bus for the agent it was addressed to. That is better than mail nobody is shown.
+/// whose process is not recorded, can so be taken by the one that shares its session id, and then
+/// counts as read by the agent it was addressed to as well ([`other_name_of`]): the two cannot be
+/// told from one agent with two names. That is better than mail nobody is shown.
 pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) -> Vec<String> {
     let mut names = vec![canonical_provider(provider)];
     if crate::workbench::terminal_command::is_canonical_uuid(sid) {
@@ -5692,6 +5813,25 @@ pub(crate) fn names_of_agent(peers: &[PeerRecord], provider: &str, sid: &str) ->
         names.retain(|name| name != "claude" || providers_match(provider, "claude"));
     }
     names
+}
+
+/// The peer id that the agent registered as `reader` has as an agent of `provider`, when it has
+/// another record under that name. See [`names_of_agent`]. A UUID names the session by itself.
+pub(crate) fn other_name_of(peers: &[PeerRecord], reader: &str, provider: &str) -> Option<String> {
+    let own = peers.iter().find(|p| p.peer_id == reader)?;
+    let sid = own.provider_session_id.as_deref()?;
+    if providers_match(&own.provider, provider)
+        || crate::workbench::terminal_command::is_canonical_uuid(sid)
+    {
+        return None;
+    }
+    let other = peers.iter().find(|p| {
+        let held = p.provider_session_id.as_deref();
+        held.is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            && providers_match(&p.provider, provider)
+            && !run_apart(own, p)
+    });
+    other.map(|p| p.peer_id.clone())
 }
 
 fn is_one_process(a: &PeerRecord, b: &PeerRecord) -> bool {
@@ -6138,11 +6278,22 @@ pub(crate) fn refuse_names_of_listed_peers(
     update: &PeerUpsert,
     is_own: &dyn Fn(&ReconciledPeer) -> bool,
 ) -> Result<(), CommandError> {
-    let others: Vec<&PeerRecord> = listed
+    let others: Vec<&ReconciledPeer> = listed
         .iter()
         .filter(|p| p.liveness != "exited" && !is_own(p))
-        .map(|p| &p.record)
         .collect();
+    // The terminal a peer is seen in finds it as its ids do (see `resolve_target_from_list`), and
+    // its record need not name one.
+    let clashes = |p: &ReconciledPeer, name: &str, wanted: NameUse| {
+        name_clash(&p.record, name, wanted).or_else(|| {
+            let is_in = |terminal: &str| {
+                // A callsign is stored in lower case.
+                terminal == name
+                    || (wanted == NameUse::Callsign && terminal.eq_ignore_ascii_case(name))
+            };
+            (!p.is_leftover() && p.terminal().is_some_and(is_in)).then_some(HeldAs::Id)
+        })
+    };
     let (id, callsign, role) = (&update.peer_id, &update.callsign, &update.role);
     for (field, asked, wanted, max_len) in [
         ("peer_id", id, NameUse::Id, 128),
@@ -6159,14 +6310,14 @@ pub(crate) fn refuse_names_of_listed_peers(
         };
         let clash = others
             .iter()
-            .find_map(|p| name_clash(p, name, wanted).map(|held| (p, held)));
+            .find_map(|p| clashes(p, name, wanted).map(|held| (p, held)));
         if let Some((holder, held)) = clash {
-            let taken = |n: &str| others.iter().any(|p| name_clash(p, n, wanted).is_some());
+            let taken = |n: &str| others.iter().any(|p| clashes(p, n, wanted).is_some());
             return Err(PeerWriteError::NameTaken {
                 field,
                 name: name.escape_debug().take(128).collect(),
                 held_as: held.as_str(),
-                holder: holder.peer_id.clone(),
+                holder: holder.record.peer_id.clone(),
                 suggestion: first_free(name, max_len, &taken),
             }
             .into_command_error());
@@ -6229,7 +6380,11 @@ fn upsert_peer_checked(
     let is_dead: &dyn Fn(&PeerRecord) -> bool = &peer_provably_dead;
     let update = rich.base;
     let provider = sanitize_token("provider", &canonical_provider(&update.provider), 32)?;
-    let surface = sanitize_token("surface", &canonical_surface(&update.surface), 32)?;
+    let named_surface = match rich.surface_if_new.as_deref() {
+        Some(new) if update.surface.trim().is_empty() => new,
+        _ => &update.surface,
+    };
+    let surface = sanitize_token("surface", &canonical_surface(named_surface), 32)?;
     let explicit_wt = update.worktree_path.trim();
     let worktree_clean = if explicit_wt.is_empty() {
         repo_path.trim().to_string()
@@ -6725,6 +6880,12 @@ fn upsert_peer_checked(
     with_bus_lock(&lanes_dir, true, || {
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
+        if let (Some(id), Some(sid)) = (&asked_id, &asked_sid) {
+            // Without a writer, only a caller that chose the name: a hook or the app gives none.
+            if writer.is_some() || update.names == NamePolicy::Refuse {
+                free_id_of_ended_peers(&mut state.peers, writer, id, sid);
+            }
+        }
         let edit = match decide(&state.peers, now) {
             Err(refusal) => return Ok(Err(refusal)),
             Ok(PeerChange::Unchanged(record)) => return Ok(Ok(*record)),
@@ -6773,6 +6934,61 @@ fn upsert_peer_checked(
         })?;
         Ok(Ok(record))
     })?
+}
+
+/// Frees `peer_id` for an agent that gives `session` as its own, where the peer that had it has
+/// ended: the session it is bound to is over for good. The claims made for the id since then wait
+/// for the next agent under it, and a record that stayed would keep them from it. Nothing else in
+/// the record is about the new agent, so it goes as a whole; one that had the id before a rename
+/// loses that id alone. The ended session is not to be had this way: a record that has `session`
+/// and is not the writer's keeps the id closed. An agent that is not recorded yet has no `writer`.
+///
+/// A record without a process cannot show that its agent has ended. An agent that is not recorded
+/// yet gets its id all the same, once its caller has seen that nobody runs there, and then nothing
+/// else of it either. A record without a session stays as it is: a lead or the app made it for an
+/// agent that is still to come, whose role, run and terminal it names.
+fn free_id_of_ended_peers(
+    peers: &mut Vec<PeerRecord>,
+    writer: Option<&PeerWriter>,
+    peer_id: &str,
+    session: &str,
+) {
+    let mine = match writer {
+        Some(PeerWriter::Session {
+            provider_session_id,
+        }) => std::slice::from_ref(provider_session_id),
+        Some(PeerWriter::Process {
+            provider_session_ids,
+        }) => provider_session_ids.as_slice(),
+        None => &[],
+        Some(PeerWriter::Person | PeerWriter::Unproven) => return,
+    };
+    let is_mine = |held: &str| mine.iter().any(|own| own.trim().eq_ignore_ascii_case(held));
+    let another_has =
+        |p: &PeerRecord| p.provider_session_id.as_deref() == Some(session) && !is_mine(session);
+    if peers.iter().any(another_has) {
+        return;
+    }
+    let had_id = |p: &PeerRecord| p.peer_id == peer_id || p.former_ids.iter().any(|f| f == peer_id);
+    let mut ended = peers
+        .iter()
+        .map(|p| {
+            had_id(p)
+                && p.provider_session_id
+                    .as_deref()
+                    .is_some_and(|held| held != session && !is_mine(held))
+                && (peer_has_ended(peers, p)
+                    || (writer.is_none() && p.peer_id == peer_id && p.proc_start_ns.is_none()))
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    peers.retain_mut(|p| {
+        if ended.next() != Some(true) {
+            return true;
+        }
+        p.former_ids.retain(|former| former != peer_id);
+        p.peer_id != peer_id
+    });
 }
 
 /// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
@@ -7485,10 +7701,12 @@ fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
                 .and_then(|t| t.strip_prefix("session:"))
                 .map(str::to_string)
         }),
+        // Only Claude Code has a registry that says. Of an Antigravity conversation, the scan calls
+        // every one idle whose process is alive, also those the process has left for another.
         turn_state: Some(crate::insights::live_sessions::normalize_registry_status(
             &sess.status,
         ))
-        .filter(|state| *state != "unknown"),
+        .filter(|state| sess.kind == "claude" && *state != "unknown"),
         outlives_session: false,
         leftover: false,
     }
@@ -7879,13 +8097,24 @@ pub(crate) fn list_reconciled_peers_with_tree(
         let runs_in = sid_lower
             .as_deref()
             .filter(|_| peer.provider == "claude")
-            .and_then(|sid| claude_by_sid.get(sid).map(|sess| (sid, *sess)))
-            .filter(|(sid, sess)| {
-                let seen = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
-                related_cover.get(&idx) == Some(&sess.pid)
-                    || !recorded_process_may_run(&peer, sid, seen, alive_probe)
-            })
-            .map(|(_, sess)| sess);
+            .and_then(|sid| {
+                let in_its_pid = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
+                // Seen there itself, with another start than the recorded one: on Linux a clock
+                // step moves the start of every process. A caller reads its own as the scan does.
+                if let Some(sess) = in_its_pid.filter(|sess| {
+                    !same_start(peer.proc_start_ns, sess)
+                        && sess
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|runs| runs.eq_ignore_ascii_case(sid))
+                }) {
+                    return Some(sess);
+                }
+                claude_by_sid.get(sid).copied().filter(|sess| {
+                    related_cover.get(&idx) == Some(&sess.pid)
+                        || !recorded_process_may_run(&peer, sid, in_its_pid, alive_probe)
+                })
+            });
         let mut seen = runs_in
             .or_else(|| {
                 let (sess, _) = live_by_pid.get(&peer.pid?)?;
@@ -8236,8 +8465,11 @@ fn best_named_peer(
         .filter(|p| {
             exact.is_none_or(|one| {
                 p.record.peer_id == target
-                    || (one.record.provider_session_id.is_some()
-                        && p.record.provider_session_id == one.record.provider_session_id)
+                    || one
+                        .record
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|sid| is_session_of(&p.record, &one.record.provider, sid))
             })
         })
         .collect();
@@ -8280,9 +8512,13 @@ pub(crate) fn resolve_target_from_list(
         });
     }
 
+    // The terminal a peer is seen in counts as one it registered: its record need not name one, and
+    // another peer that says it runs there does not make that terminal its own.
     let by_id: Vec<&ReconciledPeer> = peers
         .iter()
-        .filter(|p| answers_to_id(&p.record, clean))
+        .filter(|p| {
+            answers_to_id(&p.record, clean) || (!p.is_leftover() && p.terminal() == Some(clean))
+        })
         .collect();
     if let Some(answer) = best_named_peer(&by_id, clean) {
         return answer;
@@ -9119,11 +9355,15 @@ pub fn transition_work_handoff(
             Some(plan_lanes_claims_transfer_locked(
                 &lanes_dir,
                 repo_path,
+                // Only its addressee can accept a handoff as an agent, and says where it is itself.
+                origin == MessageOrigin::Agent,
                 &updated.from_peer,
                 &updated.to_peer,
                 &updated.files,
                 &updated.symbols,
                 updated.worktree_path.as_deref(),
+                // The path is the offerer's word, and the lane may hold more than what it gives.
+                false,
                 now,
             )?)
         } else {
@@ -9773,7 +10013,8 @@ pub fn list_inbox_threads_reporting(
             }
 
             // It ended one asker's ask, and another's may still wait.
-            if ended && !asks::open_asks(msgs.iter()).is_empty() {
+            let open_asks: Vec<u64> = asks::open_asks(msgs.iter()).iter().map(|m| m.seq).collect();
+            if ended && !open_asks.is_empty() {
                 status = "open".to_string();
             }
 
@@ -9837,6 +10078,7 @@ pub fn list_inbox_threads_reporting(
                 from_agent,
                 to_agent,
                 updated_at_ms: latest.created_at_ms,
+                open_asks,
             });
         }
 
@@ -14865,6 +15107,29 @@ mod tests {
         assert_eq!(by_sid.record.peer_id, format!("claude:{sid_b}"));
     }
 
+    /// An id that is no UUID is only unique under its provider, so an agent of another one with
+    /// the same id does not stand for the peer that is named.
+    #[test]
+    fn a_peer_named_exactly_is_not_the_session_of_another_provider() {
+        let peer = |id: &str, provider: &str, liveness: &str| {
+            let mut peer = reconciled(id, provider, liveness, None);
+            peer.record.provider_session_id = Some("shared".into());
+            peer
+        };
+        let mut seen_there = peer("cursor:shared", "cursor", "live");
+        seen_there.seen = Some(SeenSession {
+            terminal_session_id: Some("term-2".into()),
+            ..Default::default()
+        });
+        let named = peer("term-2", "codex", "resumable");
+        let found = resolve_target_from_list(&[seen_there.clone(), named.clone()], "term-2");
+        assert_eq!(found.unwrap().record.peer_id, "term-2");
+        // Another record of its own session does.
+        seen_there.record.provider = "codex".into();
+        let found = resolve_target_from_list(&[seen_there, named], "term-2");
+        assert_eq!(found.unwrap().record.peer_id, "cursor:shared");
+    }
+
     #[test]
     fn origin_not_sender_name_decides_the_hop_and_who_may_use_a_person_name() {
         let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
@@ -17821,7 +18086,7 @@ mod tests {
                 current_task_summary: Some("Implementing A2A bus".into()),
                 workspace_paths: Some(vec![anchor_str.into(), "/tmp/other".into()]),
                 artifact_dir: Some("/tmp/brain/123".into()),
-                end_reason: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -19503,6 +19768,745 @@ mod tests {
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         fs::write(repo.join(name), "x\n").unwrap();
         repo
+    }
+
+    /// The lane of the receiver goes to another worktree on the word of the receiver or a person
+    /// only, and never to one that is not there: a lane without its worktree is dropped.
+    #[test]
+    fn a_claim_transfer_moves_a_lane_only_when_told_to_and_to_a_worktree_that_is_there() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other = other.path().to_str().unwrap();
+        let claim = |agent: &str, file: &str| {
+            let files = [file.to_string()];
+            register_or_update_lane(anchor, agent, "main", Some(anchor), &[], &files, &[]).unwrap();
+        };
+        claim("claude:to", "src/own.rs");
+        for (n, (given, moves_lane, stays)) in [
+            (other, false, true),
+            ("/nonexistent", false, true),
+            ("/nonexistent", true, true),
+            (other, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = format!("src/{n}.rs");
+            claim("claude:from", &file);
+            transfer_claims_atomic(
+                anchor,
+                "claude:from",
+                "claude:to",
+                std::slice::from_ref(&file),
+                &[],
+                Some(given),
+                moves_lane,
+            )
+            .unwrap();
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == "claude:to").unwrap();
+            assert!(lane.claimed_files.contains(&file), "{given}: {lane:?}");
+            assert!(lane.claimed_files.iter().any(|f| f == "src/own.rs"));
+            let expected = if stays { anchor } else { other };
+            assert_eq!(
+                lane.worktree_path.as_deref(),
+                Some(expected),
+                "{given} {moves_lane}"
+            );
+        }
+    }
+
+    /// The lane of a running receiver is where the receiver is registered, whether it has none yet
+    /// or one that names no worktree. There its session shows that it runs on once the lease is over,
+    /// and the giver's worktree can go. An agent that has ended says nothing of where the next one
+    /// under its name works.
+    #[test]
+    fn a_running_receiver_holds_what_it_is_given_in_its_own_worktree() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        let sid = "55555555-5555-4555-8555-555555554901";
+        for case in 0..16 {
+            let [has_lane, by_handoff, names_a_path, running] = [8, 4, 2, 1].map(|b| case & b != 0);
+            let case = format!(
+                "lane: {has_lane} handoff: {by_handoff} path: {names_a_path} running: {running}"
+            );
+            let repo = crate::test_support::git_repo();
+            let anchor = repo.path().to_str().unwrap();
+            let [own, givers] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+            let [own_wt, givers_wt] = [&own, &givers].map(|d| d.path().to_str().unwrap());
+            let me = std::process::id();
+            let _scan = ObservationOverride::set(claude_scan(if running {
+                vec![scanned_claude(own_wt, sid, me)]
+            } else {
+                Vec::new()
+            }));
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    peer_id: Some("claude:to".into()),
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some(sid.into()),
+                    worktree_path: own_wt.into(),
+                    turn_state: Some(if running { "running" } else { "exited" }.into()),
+                    pid: Some(me),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(me),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let claim = |agent: &str, file: &str| {
+                let files = [file.to_string()];
+                register_or_update_lane(anchor, agent, "main", None, &[], &files, &[]).unwrap();
+            };
+            let mut held = vec!["src/given.rs"];
+            if has_lane {
+                claim("claude:to", "src/own.rs");
+                held.push("src/own.rs");
+            }
+            claim("claude:from", "src/given.rs");
+            let given = ["src/given.rs".to_string()];
+            let path = names_a_path.then_some(givers_wt);
+            if by_handoff {
+                let offer = WorkHandoffOffer {
+                    handoff_id: Some("hoff-own".into()),
+                    title: "title".into(),
+                    summary: "summary".into(),
+                    from_peer: "claude:from".into(),
+                    to_peer: "claude:to".into(),
+                    worktree_path: path.map(str::to_string),
+                    files: given.to_vec(),
+                    transfer_claims: true,
+                    ..Default::default()
+                };
+                create_work_handoff(anchor, MessageOrigin::Agent, offer).unwrap();
+                let accepted = HandoffStatus::Accepted;
+                transition_work_handoff(
+                    anchor,
+                    MessageOrigin::Agent,
+                    "claude:to",
+                    "hoff-own",
+                    accepted,
+                    None,
+                    None,
+                )
+                .unwrap();
+            } else {
+                let (from, to) = ("claude:from", "claude:to");
+                transfer_claims_atomic(anchor, from, to, &given, &[], path, false).unwrap();
+            }
+            let lanes = list_lanes(anchor).unwrap();
+            assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+            assert_eq!(lanes[0].claimed_files, held, "{case}");
+            let expected = match (running, has_lane) {
+                (true, _) => Some(own_wt),
+                (false, _) if by_handoff && (has_lane || !names_a_path) => Some(anchor),
+                (false, true) => None,
+                (false, false) => Some(if names_a_path { givers_wt } else { own_wt }),
+            };
+            assert_eq!(lanes[0].worktree_path.as_deref(), expected, "{case}");
+            drop(givers);
+            if running {
+                let after_the_lease = now_epoch_ms() + LANE_CLAIM_TTL_MS + 60_000;
+                let lanes = list_live_lanes_at(anchor, after_the_lease).unwrap();
+                assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+                assert_eq!(lanes[0].claimed_files, held, "{case}");
+                // Only the person says that it works somewhere else.
+                let (from, to) = ("claude:from", "claude:to");
+                claim(from, "src/more.rs");
+                let more = ["src/more.rs".to_string()];
+                transfer_claims_atomic(anchor, from, to, &more, &[], Some(anchor), true).unwrap();
+                let lanes = list_lanes(anchor).unwrap();
+                assert_eq!(lanes[0].worktree_path.as_deref(), Some(anchor), "{case}");
+            }
+        }
+    }
+
+    /// A lead names its worker before that one starts, and the record then has the lead's worktree
+    /// and no process. The worktree given with the claims is where the worker will be, so the lane
+    /// goes there and is kept while the worker is seen in it. A lane that the name has already, and
+    /// that names no worktree, gets the recorded one: an agent that registers by its name alone has no
+    /// process in its record either, and it is seen there.
+    #[test]
+    fn a_receiver_without_a_process_holds_a_new_lane_in_the_given_worktree() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        let sid = "55555555-5555-4555-8555-555555554902";
+        for case in 0..16 {
+            let [has_lane, by_handoff, names_a_path, has_session] =
+                [8, 4, 2, 1].map(|b| case & b != 0);
+            let case = format!(
+                "lane: {has_lane} handoff: {by_handoff} path: {names_a_path} session: {has_session}"
+            );
+            let repo = crate::test_support::git_repo();
+            let anchor = repo.path().to_str().unwrap();
+            let [leads, workers] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+            let [leads_wt, workers_wt] = [&leads, &workers].map(|d| d.path().to_str().unwrap());
+            let _scan = ObservationOverride::set(claude_scan(vec![scanned_claude(
+                workers_wt,
+                sid,
+                std::process::id(),
+            )]));
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    peer_id: Some("claude:to".into()),
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: has_session.then(|| sid.into()),
+                    worktree_path: leads_wt.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let claim = |agent: &str, file: &str| {
+                let files = [file.to_string()];
+                register_or_update_lane(anchor, agent, "main", None, &[], &files, &[]).unwrap();
+            };
+            let mut held = vec!["src/given.rs"];
+            if has_lane {
+                claim("claude:to", "src/own.rs");
+                held.push("src/own.rs");
+            }
+            claim("claude:from", "src/given.rs");
+            let given = ["src/given.rs".to_string()];
+            let path = names_a_path.then_some(workers_wt);
+            if by_handoff {
+                let offer = WorkHandoffOffer {
+                    handoff_id: Some("hoff-ahead".into()),
+                    title: "title".into(),
+                    summary: "summary".into(),
+                    from_peer: "claude:from".into(),
+                    to_peer: "claude:to".into(),
+                    worktree_path: path.map(str::to_string),
+                    files: given.to_vec(),
+                    transfer_claims: true,
+                    ..Default::default()
+                };
+                let agent = MessageOrigin::Agent;
+                create_work_handoff(anchor, agent, offer).unwrap();
+                let (to, accepted) = ("claude:to", HandoffStatus::Accepted);
+                transition_work_handoff(anchor, agent, to, "hoff-ahead", accepted, None, None)
+                    .unwrap();
+            } else {
+                let (from, to) = ("claude:from", "claude:to");
+                transfer_claims_atomic(anchor, from, to, &given, &[], path, false).unwrap();
+            }
+            let lanes = list_lanes(anchor).unwrap();
+            assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+            assert_eq!(lanes[0].claimed_files, held, "{case}");
+            let expected = match (has_lane, names_a_path) {
+                (false, true) => Some(workers_wt),
+                (false, false) => Some(leads_wt),
+                (true, _) => Some(leads_wt),
+            };
+            assert_eq!(lanes[0].worktree_path.as_deref(), expected, "{case}");
+            if expected == Some(workers_wt) {
+                let after_the_lease = now_epoch_ms() + LANE_CLAIM_TTL_MS + 60_000;
+                let lanes = list_live_lanes_at(anchor, after_the_lease).unwrap();
+                assert_eq!(lanes.len(), 1, "{case}: {lanes:?}");
+                assert_eq!(lanes[0].claimed_files, held, "{case}");
+            }
+        }
+    }
+
+    /// The worktree of a receiver that has ended can be gone, and a lane that names it is dropped with
+    /// its next reading. What it is given is held in the main checkout then, until the next agent under
+    /// its name starts, and not in the giver's worktree, which goes as well.
+    #[test]
+    fn an_ended_receiver_whose_worktree_is_gone_holds_what_it_is_given() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                peer_id: Some("claude:to".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("55555555-5555-4555-8555-555555554903".into()),
+                worktree_path: own.path().to_str().unwrap().into(),
+                turn_state: Some("exited".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let givers = tempfile::tempdir().unwrap();
+        let givers_wt = givers.path().join("wt");
+        let givers_wt = givers_wt.to_str().unwrap();
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "--detach", givers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        crate::test_support::trust_repo(Path::new(givers_wt));
+        drop(own);
+        let (from, to) = ("claude:from", "claude:to");
+        for (n, called_in) in [anchor, givers_wt].into_iter().enumerate() {
+            let given = [format!("src/given{n}.rs")];
+            register_or_update_lane(anchor, from, "main", None, &[], &given, &[]).unwrap();
+            let moved =
+                transfer_claims_atomic(called_in, from, to, &given, &[], None, false).unwrap();
+            let lane = moved.to_lane.worktree_path.expect("a worktree");
+            assert!(same_worktree_path(&lane, anchor), "{lane}");
+            if called_in == givers_wt {
+                std::fs::remove_dir_all(givers_wt).unwrap();
+            }
+            let lanes = list_live_lanes(anchor).unwrap();
+            assert_eq!(lanes.len(), 1, "{lanes:?}");
+            assert_eq!(lanes[0].claimed_files, given);
+            release_lane(anchor, to).unwrap();
+        }
+    }
+
+    /// A lane is released with the branch it names. That is the one of the worktree it is in, not the
+    /// one of whoever recorded the receiver ahead, and a lane that is moved takes the new one.
+    #[test]
+    fn a_lane_names_the_branch_of_the_worktree_it_is_given() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [leads, workers] = ["lead", "worker"].map(|n| dir.path().join(n));
+        let [leads_wt, workers_wt] = [&leads, &workers].map(|p| p.to_str().unwrap());
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "-b", "feat/lead", leads_wt],
+            &["worktree", "add", "-q", "-b", "feat/worker", workers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                peer_id: Some("claude:to".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                worktree_path: leads_wt.into(),
+                branch: Some("feat/lead".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let give = |to: &str, file: &str, path: Option<&str>, moves_lane: bool| {
+            let (from, given) = ("claude:from", [file.to_string()]);
+            register_or_update_lane(anchor, from, "main", None, &[], &given, &[]).unwrap();
+            transfer_claims_atomic(anchor, from, to, &given, &[], path, moves_lane)
+                .unwrap()
+                .to_lane
+        };
+        let to = "claude:to";
+        let lane = give(to, "src/a.rs", Some(workers_wt), false);
+        assert_eq!(lane.worktree_path.as_deref(), Some(workers_wt));
+        assert_eq!(lane.branch, "feat/worker");
+        // As the merge of the lead's branch does when it removes the lead's worktree.
+        release_lanes_matching(anchor, Some(&leads), Some("feat/lead")).unwrap();
+        assert_eq!(list_live_lanes(anchor).unwrap().len(), 1);
+
+        let lane = give(to, "src/b.rs", Some(leads_wt), true);
+        assert_eq!(lane.worktree_path.as_deref(), Some(leads_wt));
+        assert_eq!(lane.branch, "feat/lead");
+        assert_eq!(lane.claimed_files, ["src/a.rs", "src/b.rs"]);
+
+        // A detached one has no branch, and the lane does not keep that of the worktree it left.
+        crate::test_support::git_in(&workers, &["checkout", "-q", "--detach"]);
+        let lane = give(to, "src/d.rs", Some(workers_wt), true);
+        assert_eq!(lane.worktree_path.as_deref(), Some(workers_wt));
+        assert_ne!(lane.branch, "feat/lead");
+        crate::test_support::git_in(&workers, &["checkout", "-q", "feat/worker"]);
+
+        // A hook that runs in another checkout records that one's branch and keeps the worktree.
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                peer_id: Some("claude:other".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                worktree_path: workers_wt.into(),
+                branch: Some("feat/lead".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lane = give("claude:other", "src/c.rs", None, false);
+        assert_eq!(lane.worktree_path.as_deref(), Some(workers_wt));
+        assert_eq!(lane.branch, "feat/worker");
+    }
+
+    /// An agent that registers by its name alone has no process in its record, as a worker that is
+    /// still to come. A giver that names its own worktree does not say where the receiver works.
+    #[test]
+    fn the_givers_own_worktree_does_not_come_before_the_registered_one() {
+        for case in 0..4 {
+            let [by_handoff, by_lane] = [2, 1].map(|b| case & b != 0);
+            let repo = crate::test_support::git_repo();
+            let anchor = repo.path().to_str().unwrap();
+            let [own, givers] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+            let own_wt = own.path().to_str().unwrap();
+            let givers_wt = givers.path().to_string_lossy().into_owned();
+            let givers_wt = givers_wt.as_str();
+            // The giver's record can name another worktree than the one it has its claims in.
+            let recorded = if by_lane { anchor } else { givers_wt };
+            let claimed_in = by_lane.then_some(givers_wt);
+            for (name, worktree) in [("claude:to", own_wt), ("claude:from", recorded)] {
+                upsert_peer(
+                    anchor,
+                    PeerUpsert {
+                        peer_id: Some(name.into()),
+                        provider: "claude".into(),
+                        surface: "external_cli".into(),
+                        worktree_path: worktree.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let given = ["src/given.rs".to_string()];
+            let from = "claude:from";
+            register_or_update_lane(anchor, from, "main", claimed_in, &[], &given, &[]).unwrap();
+            if by_handoff {
+                let offer = WorkHandoffOffer {
+                    handoff_id: Some("hoff-ahead".into()),
+                    title: "title".into(),
+                    summary: "summary".into(),
+                    from_peer: "claude:from".into(),
+                    to_peer: "claude:to".into(),
+                    worktree_path: Some(givers_wt.into()),
+                    files: given.to_vec(),
+                    transfer_claims: true,
+                    ..Default::default()
+                };
+                let agent = MessageOrigin::Agent;
+                create_work_handoff(anchor, agent, offer).unwrap();
+                let (to, accepted) = ("claude:to", HandoffStatus::Accepted);
+                transition_work_handoff(anchor, agent, to, "hoff-ahead", accepted, None, None)
+                    .unwrap();
+            } else {
+                let (from, to) = ("claude:from", "claude:to");
+                transfer_claims_atomic(anchor, from, to, &given, &[], Some(givers_wt), false)
+                    .unwrap();
+            }
+            drop(givers);
+            let lanes = list_live_lanes(anchor).unwrap();
+            assert_eq!(
+                lanes.len(),
+                1,
+                "handoff: {by_handoff} lane: {by_lane} {lanes:?}"
+            );
+            assert_eq!(lanes[0].worktree_path.as_deref(), Some(own_wt));
+        }
+    }
+
+    /// Where a new lane of a receiver without a recorded process goes, over every way in which the
+    /// given worktree, the recorded one, the one it accepts from, and those of the giver's record and
+    /// lane can be the same or missing. The first that is not the giver's is the receiver's. When that
+    /// does not tell, the first counts.
+    #[test]
+    fn a_new_lane_goes_to_whichever_worktree_is_not_the_givers() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let (_, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let dirs = [0, 1, 2].map(|n| dirs[n].path().to_str().unwrap());
+        let files = ["src/given.rs".to_string()];
+        let names = |who: &str, n: usize| format!("claude:{who}{n}");
+        for (who, n) in ["from", "to"]
+            .iter()
+            .flat_map(|who| [0, 1, 2].map(|n| (who, n)))
+        {
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    peer_id: Some(names(who, n)),
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    worktree_path: dirs[n].into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        for case in 0..3 * 4 * 4 * 4 * 4 {
+            let givers = case % 3;
+            let [given, recorded, accepted_in, givers_lane] =
+                [3, 12, 48, 192].map(|n| dirs.get(case / n % 4).copied());
+            // The fourth has no record.
+            let (from, to) = (names("from", givers), names("to", case / 12 % 4));
+            register_or_update_lane(anchor, &from, "main", givers_lane, &[], &files, &[]).unwrap();
+            let moved = with_bus_lock(&lanes_dir, true, || {
+                plan_lanes_claims_transfer_locked(
+                    &lanes_dir,
+                    accepted_in.unwrap_or(anchor),
+                    accepted_in.is_some(),
+                    &from,
+                    &to,
+                    &files,
+                    &[],
+                    given,
+                    false,
+                    now_epoch_ms(),
+                )?
+                .write()
+            })
+            .unwrap();
+            let places = [given, recorded, accepted_in];
+            let mut others = places.into_iter().flatten();
+            let expected = others
+                .find(|place| *place != dirs[givers] && Some(*place) != givers_lane)
+                .or(places.into_iter().flatten().next())
+                .unwrap_or(anchor);
+            let case = format!(
+                "given {given:?}, recorded {recorded:?}, accepted in {accepted_in:?}, giver's {} and {givers_lane:?}",
+                dirs[givers]
+            );
+            let lane = moved.to_lane.worktree_path.as_deref();
+            assert_eq!(lane, Some(expected), "{case}");
+            assert_eq!(moved.to_worktree, expected, "{case}");
+            release_lane(anchor, &to).unwrap();
+        }
+    }
+
+    /// The next agent under the name of one that has ended accepts from where it works itself, and
+    /// not where the one before it worked. That also places a lane that named no worktree yet.
+    #[test]
+    fn what_a_receiver_accepts_is_not_held_where_the_one_before_it_worked() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let earlier = tempfile::tempdir().unwrap();
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                peer_id: Some("claude:to".into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("55555555-5555-4555-8555-555555554904".into()),
+                worktree_path: earlier.path().to_str().unwrap().into(),
+                turn_state: Some("exited".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let given = ["src/given.rs".to_string()];
+        let own = ["src/own.rs".to_string()];
+        for (n, has_a_lane) in [false, true].into_iter().enumerate() {
+            let id = format!("hoff-{n}");
+            if has_a_lane {
+                register_or_update_lane(anchor, "claude:to", "main", None, &[], &own, &[]).unwrap();
+            }
+            register_or_update_lane(anchor, "claude:from", "main", None, &[], &given, &[]).unwrap();
+            give_claims(anchor, &given, None, Some(&id));
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == "claude:to").unwrap();
+            assert_eq!(lane.worktree_path.as_deref(), Some(anchor), "{has_a_lane}");
+            release_lane(anchor, "claude:to").unwrap();
+        }
+    }
+
+    /// A receiver without a record accepts from the checkout it works in, so its lane goes there and
+    /// not to the main one, which stands in for a giver's.
+    #[test]
+    fn an_unregistered_receiver_holds_what_it_accepts_where_it_accepts_it() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workers = dir.path().join("worker");
+        let workers_wt = workers.to_str().unwrap();
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "-b", "feat/worker", workers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        crate::test_support::trust_repo(&workers);
+        let (from, to) = ("claude:from", "claude:to");
+        for (n, accepted_in) in [workers_wt, anchor].into_iter().enumerate() {
+            let files = [format!("src/{n}.rs")];
+            register_or_update_lane(anchor, from, "main", Some(anchor), &[], &files, &[]).unwrap();
+            let id = format!("hoff-{n}");
+            let offer = WorkHandoffOffer {
+                handoff_id: Some(id.clone()),
+                title: "title".into(),
+                summary: "summary".into(),
+                from_peer: from.into(),
+                to_peer: to.into(),
+                files: files.to_vec(),
+                acceptance: vec!["done".into()],
+                transfer_claims: true,
+                ..Default::default()
+            };
+            let agent = MessageOrigin::Agent;
+            create_work_handoff(anchor, agent, offer).unwrap();
+            let accepted = HandoffStatus::Accepted;
+            transition_work_handoff(accepted_in, agent, to, &id, accepted, None, None).unwrap();
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == to).unwrap();
+            let worktree = lane.worktree_path.as_deref().unwrap();
+            assert!(same_worktree_path(worktree, accepted_in), "{worktree}");
+            let branch = if n == 0 { "feat/worker" } else { "main" };
+            assert_eq!(lane.branch, branch);
+            release_lane(anchor, to).unwrap();
+        }
+    }
+
+    /// A receiver that repeats the giver's linked worktree when it accepts, while the offer names
+    /// another, keeps its claims when the giver's is removed.
+    #[test]
+    fn a_receiver_that_repeats_the_givers_worktree_does_not_go_with_it() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [givers, workers] = ["givers", "workers"].map(|name| dir.path().join(name));
+        let [givers_wt, workers_wt] = [&givers, &workers].map(|path| path.to_str().unwrap());
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "init"][..],
+            &["worktree", "add", "-q", "--detach", givers_wt],
+            &["worktree", "add", "-q", "--detach", workers_wt],
+        ] {
+            crate::test_support::git_in(repo.path(), args);
+        }
+        let (from, to, given) = ("claude:from", "claude:to", ["src/given.rs".to_string()]);
+        let own = ["src/own.rs".to_string()];
+        register_or_update_lane(anchor, to, "feat/own", None, &[], &own, &[]).unwrap();
+        register_or_update_lane(anchor, from, "main", Some(givers_wt), &[], &given, &[]).unwrap();
+        let (_, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let path = Some(workers_wt);
+        let moved = with_bus_lock(&lanes_dir, true, || {
+            plan_lanes_claims_transfer_locked(
+                &lanes_dir,
+                givers_wt,
+                true,
+                from,
+                to,
+                &given,
+                &[],
+                path,
+                false,
+                now_epoch_ms(),
+            )?
+            .write()
+        })
+        .unwrap();
+        assert_eq!(moved.to_worktree, workers_wt);
+        // The branch is the one that the receiver named itself.
+        assert_eq!(moved.to_lane.branch, "feat/own");
+        std::fs::remove_dir_all(&givers).unwrap();
+        let lanes = list_live_lanes(anchor).unwrap();
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        assert_eq!(lanes[0].claimed_files, ["src/given.rs", "src/own.rs"]);
+        let lane = lanes[0].worktree_path.as_deref().unwrap();
+        assert!(same_worktree_path(lane, anchor), "{lane}");
+    }
+
+    /// A lane that names no worktree keeps naming none, but the answer says where the files went, and
+    /// that they have uncommitted changes where they were.
+    #[test]
+    fn a_transfer_answers_with_the_worktree_it_was_given() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/given.rs"), "").unwrap();
+        let workers = tempfile::tempdir().unwrap();
+        let workers_wt = workers.path().to_str().unwrap();
+        let (from, to, given) = ("claude:from", "claude:to", ["src/given.rs".to_string()]);
+        let own = ["src/own.rs".to_string()];
+        register_or_update_lane(anchor, to, "main", None, &[], &own, &[]).unwrap();
+        register_or_update_lane(anchor, from, "main", Some(anchor), &[], &given, &[]).unwrap();
+        let moved =
+            transfer_claims_atomic(anchor, from, to, &given, &[], Some(workers_wt), false).unwrap();
+        assert_eq!(moved.to_lane.worktree_path, None);
+        assert_eq!(moved.to_worktree.as_deref(), Some(workers_wt));
+        assert!(!moved.dirty_files_warning.is_empty());
+
+        // Also when it accepts them in a handoff and repeats the checkout that the offer came from.
+        register_or_update_lane(anchor, from, "main", Some(anchor), &[], &given, &[]).unwrap();
+        let (_, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let path = Some(workers_wt);
+        let moved = with_bus_lock(&lanes_dir, true, || {
+            plan_lanes_claims_transfer_locked(
+                &lanes_dir,
+                anchor,
+                true,
+                from,
+                to,
+                &given,
+                &[],
+                path,
+                false,
+                now_epoch_ms(),
+            )?
+            .write()
+        })
+        .unwrap();
+        assert_eq!(moved.to_lane.worktree_path.as_deref(), Some(anchor));
+        assert_eq!(moved.to_worktree, workers_wt);
+    }
+
+    /// The lane of a receiver that is not registered need not name a worktree, and the giver does not
+    /// choose one for it. Nor does the offer of a handoff choose where the receiver's lane goes, which
+    /// holds more than what is handed over.
+    #[test]
+    fn neither_a_transfer_nor_an_offer_says_where_the_receivers_lane_is() {
+        let repo = crate::test_support::git_repo();
+        let anchor = repo.path().to_str().unwrap();
+        let givers = tempfile::tempdir().unwrap();
+        let givers_path = givers.path().to_str().unwrap();
+        let claim = |agent: &str, worktree: Option<&str>, file: &str| {
+            let files = [file.to_string()];
+            register_or_update_lane(anchor, agent, "main", worktree, &[], &files, &[]).unwrap();
+        };
+        let given = ["src/given.rs".to_string()];
+        for (own, by_handoff) in [
+            (None, false),
+            (None, true),
+            (Some(anchor), false),
+            (Some(anchor), true),
+        ] {
+            let case = format!("{own:?} by handoff: {by_handoff}");
+            claim("claude:to", own, "src/own.rs");
+            claim("claude:from", Some(anchor), &given[0]);
+            let id = by_handoff.then(|| format!("hoff-{}", own.is_some()));
+            give_claims(anchor, &given, Some(givers_path), id.as_deref());
+            let lanes = list_lanes(anchor).unwrap();
+            let lane = lanes.iter().find(|l| l.agent_id == "claude:to").unwrap();
+            // One that accepts says where it is itself.
+            let place = own.or(by_handoff.then_some(anchor));
+            assert_eq!(lane.worktree_path.as_deref(), place, "{case}");
+            assert_eq!(
+                lane.claimed_files,
+                [given[0].as_str(), "src/own.rs"],
+                "{case}"
+            );
+        }
+        drop(givers);
+        assert!(list_lanes(anchor)
+            .unwrap()
+            .iter()
+            .any(|l| l.agent_id == "claude:to"));
+    }
+
+    /// `claude:from` gives its claims on `files` to `claude:to`, in a handoff when there is an id for
+    /// one, and says that the work is in `path`.
+    fn give_claims(anchor: &str, files: &[String], path: Option<&str>, handoff: Option<&str>) {
+        let (from, to) = ("claude:from", "claude:to");
+        let Some(id) = handoff else {
+            transfer_claims_atomic(anchor, from, to, files, &[], path, false).unwrap();
+            return;
+        };
+        let offer = WorkHandoffOffer {
+            handoff_id: Some(id.into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: from.into(),
+            to_peer: to.into(),
+            worktree_path: path.map(str::to_string),
+            files: files.to_vec(),
+            acceptance: vec!["done".into()],
+            transfer_claims: true,
+            ..Default::default()
+        };
+        create_work_handoff(anchor, MessageOrigin::Agent, offer).unwrap();
+        let accepted = HandoffStatus::Accepted;
+        transition_work_handoff(anchor, MessageOrigin::Agent, to, id, accepted, None, None)
+            .unwrap();
     }
 
     /// A worktree whose status cannot be read is reported as unchecked.

@@ -33,7 +33,7 @@ pub const ACTION: &str = "session.state";
 /// One event of the bridge's is left out on purpose: `session_start` leaves
 /// nothing in a run's timeline. Codex reports the start only with its first
 /// turn, so an "idle" row for it could be wrong.
-pub const EVENTS: [&str; 12] = [
+pub const EVENTS: [&str; 13] = [
     "permission_prompt",
     "idle_prompt",
     "agent_needs_input",
@@ -43,6 +43,7 @@ pub const EVENTS: [&str; 12] = [
     "error",
     "permission_request",
     "turn_finished",
+    "turn_interrupted",
     "prompt_submitted",
     "tool_finished",
     "session_ended",
@@ -53,7 +54,7 @@ pub const EVENTS: [&str; 12] = [
 ///
 /// * `working`: the agent has the turn (a prompt was submitted; a tool ran).
 /// * `waiting_you`: it is blocked on a person, or stopped on an error.
-/// * `idle`: it finished its turn and is not asking for anything.
+/// * `idle`: its turn is over, finished or interrupted, and it is not asking for anything.
 /// * `ended`: the session is gone.
 pub fn state_of(event: &str) -> Option<&'static str> {
     Some(match event {
@@ -64,7 +65,7 @@ pub fn state_of(event: &str) -> Option<&'static str> {
         | "elicitation_dialog"
         | "elicitation_url_dialog"
         | "error" => "waiting_you",
-        "turn_finished" | "agent_completed" | "idle_prompt" => "idle",
+        "turn_finished" | "turn_interrupted" | "agent_completed" | "idle_prompt" => "idle",
         "session_ended" => "ended",
         _ => return None,
     })
@@ -164,6 +165,7 @@ mod tests {
         assert_eq!(state_of("agent_needs_input"), Some("waiting_you"));
         assert_eq!(state_of("error"), Some("waiting_you"));
         assert_eq!(state_of("turn_finished"), Some("idle"));
+        assert_eq!(state_of("turn_interrupted"), Some("idle"));
         assert_eq!(state_of("agent_completed"), Some("idle"));
         assert_eq!(state_of("idle_prompt"), Some("idle"));
         assert_eq!(state_of("session_ended"), Some("ended"));

@@ -229,9 +229,14 @@ pub(crate) const REMOTE_UP_MARK: &str = "MAVI_UP";
 
 /// Names one agent Mavi starts on a host, so a later connection can find it.
 pub(crate) struct RemoteAgent<'a> {
-    /// The Claude Code conversation it holds (a UUID). A later thread that
-    /// resumes the conversation ends this agent first, whoever started it.
+    /// What its record is filed under (a UUID): the Claude Code conversation it
+    /// holds, or the thread of a Codex or custom agent. A later start under the
+    /// same name ends this agent first, whoever started it.
     pub conversation: &'a str,
+    /// The conversation it continues (a UUID), when that is not what its record is
+    /// filed under. An older Waylode filed the agent holding it under this, and that
+    /// one is ended first too.
+    pub continues: Option<&'a str>,
     /// The Mavi thread that starts it (a UUID). Every agent of the thread
     /// carries it, and a stop ends only those.
     pub owner: &'a str,
@@ -285,16 +290,23 @@ pub(crate) fn remote_agent_command(
     signin_pipe: Option<&str>,
     announce: bool,
 ) -> String {
-    let signin = signin_pipe.map_or_else(String::new, signin_script);
+    let signin = signin_pipe.map_or_else(String::new, |pipe| signin_script(pipe, program));
     let up = if announce {
         format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
     } else {
         String::new()
     };
+    // One sweep a name, its own last: that is what the record is then filed under.
+    let earlier = agent
+        .continues
+        .filter(|id| *id != agent.conversation)
+        .map_or_else(String::new, |id| {
+            format!("mavi_conv={}; mavi_sweep; ", quote(id))
+        });
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
-        quote(agent.conversation),
+        r#"{AGENT_RECORDS}mavi_owner={}; {earlier}mavi_conv={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
         quote(agent.owner),
+        quote(agent.conversation),
     );
     in_sh(&remote_script(dir, &before, program, args))
 }
@@ -672,6 +684,10 @@ pub(crate) fn read_remote_file_in_env(
 /// The exit code of an agent's script that did not get the Mac's sign-in.
 pub(crate) const EXIT_NO_SIGNIN: i32 = 98;
 
+/// How long an agent's script waits for its `claude` to say its version. Shorter
+/// than [`SIGNIN_DEADLINE`], so the sign-in on its way is not given up meanwhile.
+pub(crate) const CLAUDE_VERSION_WAIT_SECS: u32 = 10;
+
 /// The piece of script that waits for the Mac's Claude sign-in on the named
 /// pipe `pipe` and exports it, as a runner session's `start.sh` does
 /// ([`crate::runner::launch`], [`crate::runner::mac_signin`]): the token is in no
@@ -682,13 +698,30 @@ pub(crate) const EXIT_NO_SIGNIN: i32 = 98;
 /// shorter than a token, or anything at all once the Mac gave up
 /// ([`abort_signin`]), ends the script with [`EXIT_NO_SIGNIN`], so a signed-out
 /// agent is never started in its place.
-fn signin_script(pipe: &str) -> String {
-    use crate::runner::launch::{MAC_SIGNIN_WAIT_SECS, SUBPROCESS_ENV_SCRUB};
+///
+/// Before the pipe is opened, `program`, as the script is about to run it, says
+/// its version: the one the runner check recorded may be another `claude`, or an
+/// earlier state of this one. Unless it is
+/// [`MIN_SCRUB_CLAUDE`](crate::runner::launch::MIN_SCRUB_CLAUDE) or newer, the
+/// token is dropped and the script ends with [`EXIT_NO_SIGNIN`]. A number the
+/// shell cannot compare counts as older. The answer goes to a file, not a
+/// substitution, which a program left behind could hold open for good.
+fn signin_script(pipe: &str, program: &str) -> String {
+    use crate::runner::launch::{MAC_SIGNIN_WAIT_SECS, MIN_SCRUB_CLAUDE, SUBPROCESS_ENV_SCRUB};
+    let (major, minor, patch) = MIN_SCRUB_CLAUDE;
+    // `exec` passes over a function of that name, as the start of the agent does.
+    // On the way out one line is read and dropped, or waited for as long as the
+    // version: a write cut off there would be told as a second, wrong reason. The
+    // pipe is deleted while it is open, so no write is left waiting on it.
+    let check = format!(
+        r#"mavi_ver="$mavi_pipe.version"; ( umask 077; exec {program} --version </dev/null >"$mavi_ver" 2>/dev/null ) 2>/dev/null & mavi_ask=$! ; ( sleep {CLAUDE_VERSION_WAIT_SECS}; kill -KILL "$mavi_ask" ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; set -- ; wait "$mavi_ask" 2>/dev/null && set -- $(sed -n "s,^\([0-9][0-9]*\)[.]\([0-9][0-9]*\)[.]\([0-9][0-9]*\).*,\1 \2 \3,p" "$mavi_ver" 2>/dev/null); kill "$mavi_dog" 2>/dev/null; rm -f "$mavi_ver"; {{ [ "$#" -ge 3 ] && {{ [ "$1" -gt {major} ] || {{ [ "$1" -eq {major} ] && {{ [ "$2" -gt {minor} ] || {{ [ "$2" -eq {minor} ] && [ "$3" -ge {patch} ]; }}; }}; }}; }}; }} 2>/dev/null || {{ if [ "$#" -ge 3 ]; then mavi_ver="is $1.$2.$3"; else mavi_ver="did not say its version"; fi; echo "The Mac's sign-in needs Claude Code {major}.{minor}.{patch} or newer on this host: that is the first version that can keep it out of the commands the agent runs, and the one that would start $mavi_ver. The agent was not started. Update Claude Code there, or turn the Mac's sign-in off for this host." >&2; [ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" && {{ ( sleep {CLAUDE_VERSION_WAIT_SECS}; echo >&3 ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; IFS= read -r mavi_ver <&3; mavi_ver=; kill "$mavi_dog" 2>/dev/null; }}; rm -f "$mavi_pipe" "$mavi_pipe.abort"; exit {EXIT_NO_SIGNIN}; }}; "#,
+        program = quote(program),
+    );
     // The watchdog holds none of the connection's streams, or ssh would wait
     // for its `sleep` after the agent ended. A space follows each `!` for csh
     // ([`AGENT_RECORDS`]).
     format!(
-        r#"mavi_pipe={pipe}; mavi_none() {{ rm -f "$mavi_pipe" "$mavi_pipe.abort"; echo "The Mac's sign-in did not reach this host, so the agent was not started." >&2; exit {EXIT_NO_SIGNIN}; }}; unset {env}; [ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" || mavi_none; ( sleep {MAC_SIGNIN_WAIT_SECS}; echo >&3 ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; IFS= read -r {env} <&3 || unset {env}; kill "$mavi_dog" 2>/dev/null; exec 3>&-; if [ -e "$mavi_pipe.abort" ] || [ "${{#{env}}}" -lt {floor} ]; then unset {env}; mavi_none; fi; rm -f "$mavi_pipe"; {SUBPROCESS_ENV_SCRUB}=1; export {SUBPROCESS_ENV_SCRUB} {env}; "#,
+        r#"mavi_pipe={pipe}; mavi_none() {{ rm -f "$mavi_pipe" "$mavi_pipe.abort"; echo "The Mac's sign-in did not reach this host, so the agent was not started." >&2; exit {EXIT_NO_SIGNIN}; }}; unset {env}; {check}[ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" || mavi_none; ( sleep {MAC_SIGNIN_WAIT_SECS}; echo >&3 ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; IFS= read -r {env} <&3 || unset {env}; kill "$mavi_dog" 2>/dev/null; exec 3>&-; if [ -e "$mavi_pipe.abort" ] || [ "${{#{env}}}" -lt {floor} ]; then unset {env}; mavi_none; fi; rm -f "$mavi_pipe"; {SUBPROCESS_ENV_SCRUB}=1; export {SUBPROCESS_ENV_SCRUB} {env}; "#,
         pipe = quote(pipe),
         env = crate::runner::mac_signin::TOKEN_ENV,
         floor = crate::harness::claude_key::MIN_TOKEN_LEN,
@@ -1461,6 +1494,7 @@ mod tests {
 
     const AGENT: RemoteAgent<'static> = RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
 

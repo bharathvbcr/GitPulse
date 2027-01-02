@@ -26,8 +26,10 @@
 //!   it for Health). A check that could not run is never silent.
 //! * It never leases a nested call (`GITPULSE_LEASE_HELD`, or the slot-gate
 //!   shim's `CARGO_SLOT_HELD`), a build the heavy-lane holder already booked
-//!   (`MAC_HEAVY_LABEL`), or a verb that builds nothing or never exits
-//!   (`cargo run`, `cargo clean`, `go env`; see `heavy_commands::leased`).
+//!   (`MAC_HEAVY_LABEL`), or a call that builds nothing or may never exit
+//!   (`cargo run`, `cargo clean`, `go env`, a fuzz run with no limit; see
+//!   `heavy_commands::leased`), nor a package script whose name does not say
+//!   that it builds or tests (`is_build_script`).
 //! * It never waits forever. After `wait_max_s` a build starts without a slot
 //!   and says so loudly, unless the governor refuses new work; then it keeps
 //!   waiting and gives up (exit 75, nothing built) at `wait_hard_s`.
@@ -40,8 +42,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::advisory_once::{marker_dir, private_dir, prune};
-use super::heavy_commands::leased;
+use super::heavy_commands::{base_name, is_assignment, leased};
 use super::load_gate::{availability_live, Availability};
+use super::signal_guard::command_words;
 use crate::sysload::lease::{
     self, capacity, may_take, order, session_of, Dir, Grant, LeaseCapacity, LeaseRecord,
     LeaseWaiter, Load, Own,
@@ -78,8 +81,12 @@ pub const PROGRAMS: [&str; 10] = [
 ];
 
 fn first_subcommand<'a>(words: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    first_subcommand_at(words, value_flags).map(|at| words[at].as_str())
+}
+
+fn first_subcommand_at(words: &[String], value_flags: &[&str]) -> Option<usize> {
     let mut skip_next = false;
-    for w in words {
+    for (at, w) in words.iter().enumerate() {
         if skip_next {
             skip_next = false;
             continue;
@@ -91,7 +98,7 @@ fn first_subcommand<'a>(words: &'a [String], value_flags: &[&str]) -> Option<&'a
         if w.starts_with('-') || w.starts_with('+') {
             continue;
         }
-        return Some(w.as_str());
+        return Some(at);
     }
     None
 }
@@ -100,11 +107,86 @@ fn has_any_flag(words: &[String], flags: &[&str]) -> bool {
     words.iter().any(|w| flags.iter().any(|f| w == f))
 }
 
-fn is_dev_or_watch_script(script: Option<&str>) -> bool {
-    matches!(
-        script,
-        Some("dev" | "start" | "serve" | "watch" | "preview" | "storybook")
-    )
+/// Options of `bun` that take a value, before `run` or after it.
+const BUN_VALUE_FLAGS: &[&str] = &["--cwd", "-c", "--config", "--env-file", "--filter", "-F"];
+
+/// The same for `npm` and `pnpm`, with the ones of `exec`. `-p` is none: only `npx` reads it
+/// as `--package`, and to `npm` it is `--parseable`.
+const NPM_VALUE_FLAGS: &[&str] = &[
+    "--prefix",
+    "-C",
+    "--dir",
+    "--filter",
+    "-F",
+    "--workspace",
+    "-w",
+    "--package",
+];
+
+/// Whether a package script's name says that it is a build or a test, and not
+/// one that keeps running. Only such a script takes a slot. Any other name runs
+/// without one: it may be a server that is up for days, and what a script does
+/// is not read from `package.json`.
+fn is_build_script(name: &str) -> bool {
+    let mut words = name.split([':', '-', '_']);
+    let known = matches!(
+        words.next(),
+        Some("build" | "test" | "tests" | "check" | "typecheck" | "lint" | "ci")
+    ) || name.starts_with("type-check");
+    known
+        && !words.any(|word| {
+            matches!(
+                word,
+                "dev" | "start" | "serve" | "watch" | "preview" | "storybook" | "ui"
+            )
+        })
+}
+
+/// The command line that `npm exec` runs with a shell in place of a program:
+/// `--call='tsc --noEmit'`, `--call …` or `-c …`.
+fn npm_exec_call(rest: &[String]) -> Option<&str> {
+    let mut words = rest.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if matches!(word, "--call" | "-c") {
+            return words.next();
+        }
+        if let Some(call) = ["--call=", "-c="]
+            .iter()
+            .find_map(|flag| word.strip_prefix(flag))
+        {
+            return Some(call);
+        }
+        if NPM_VALUE_FLAGS.contains(&word) {
+            words.next();
+        } else if word == "--" || !word.starts_with('-') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether the program that `npm exec` or `pnpm exec` runs, with what follows
+/// it in `rest`, is one that takes a slot. It is started from the project's own
+/// folder of programs, past the wrapper's link, so the slot is taken here. A
+/// command line takes one only if it is a single command: a server that starts
+/// after a build would keep the slot for days.
+fn is_leased_exec(manager: &str, rest: &[String]) -> bool {
+    // To `pnpm`, `-c` only says that a shell runs what follows.
+    if let Some(call) = npm_exec_call(rest).filter(|_| manager == "npm") {
+        return match command_words(call).as_deref() {
+            Some([command]) => {
+                // `NODE_ENV=test ./node_modules/.bin/vitest run` runs vitest.
+                let at = command.iter().position(|word| !is_assignment(word));
+                at.is_some_and(|at| is_leased_command(base_name(&command[at]), &command[at + 1..]))
+            }
+            _ => false,
+        };
+    }
+    first_subcommand_at(rest, NPM_VALUE_FLAGS).is_some_and(|at| {
+        // `vitest@3`: the version is not part of the name.
+        let program = rest[at].split('@').next().unwrap_or_default();
+        is_leased_command(program, &rest[at + 1..])
+    })
 }
 
 /// Whether `program` invoked with `words` is a heavy build/test/check command
@@ -121,18 +203,13 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
                 return false;
             }
-            let sub = first_subcommand(words, &["--cwd", "-c", "--config", "--env-file"]);
-            match sub {
-                Some("test" | "build") => true,
-                Some("run") => {
-                    let after_run: Vec<String> = words
-                        .iter()
-                        .skip_while(|w| w.as_str() != "run")
-                        .skip(1)
-                        .cloned()
-                        .collect();
-                    let script = first_subcommand(&after_run, &[]);
-                    script.is_some() && !is_dev_or_watch_script(script)
+            let Some(at) = first_subcommand_at(words, BUN_VALUE_FLAGS) else {
+                return false;
+            };
+            match words[at].as_str() {
+                "test" | "build" => true,
+                "run" => {
+                    first_subcommand(&words[at + 1..], BUN_VALUE_FLAGS).is_some_and(is_build_script)
                 }
                 _ => false,
             }
@@ -141,31 +218,15 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
                 return false;
             }
-            let sub = first_subcommand(
-                words,
-                &[
-                    "--prefix",
-                    "-C",
-                    "--dir",
-                    "--filter",
-                    "-F",
-                    "--workspace",
-                    "-w",
-                ],
-            );
-            match sub {
-                Some("test" | "t" | "tst" | "exec" | "build" | "typecheck" | "check" | "lint") => {
-                    true
-                }
-                Some("run" | "run-script") => {
-                    let after_run: Vec<String> = words
-                        .iter()
-                        .skip_while(|w| !matches!(w.as_str(), "run" | "run-script"))
-                        .skip(1)
-                        .cloned()
-                        .collect();
-                    let script = first_subcommand(&after_run, &["--workspace", "-w"]);
-                    script.is_some() && !is_dev_or_watch_script(script)
+            let Some(at) = first_subcommand_at(words, NPM_VALUE_FLAGS) else {
+                return false;
+            };
+            let rest = &words[at + 1..];
+            match words[at].as_str() {
+                "test" | "t" | "tst" | "build" | "typecheck" | "check" | "lint" => true,
+                "exec" => is_leased_exec(program, rest),
+                "run" | "run-script" => {
+                    first_subcommand(rest, NPM_VALUE_FLAGS).is_some_and(is_build_script)
                 }
                 _ => false,
             }
@@ -1386,6 +1447,11 @@ pub fn route_session(
             bin.display()
         ));
     }
+    // A session no app launched has only this moment to get a link for a tool
+    // installed since the links were made.
+    if let Some(path) = std::env::var_os("PATH") {
+        lease::link_installed(&bin, &path);
+    }
     let Some(env_file) = env_file else {
         return Route::Skipped(if launched {
             "GitPulse started this session with its lease folder first on PATH, but this host gave the hook no CLAUDE_ENV_FILE to keep it there, and a shell startup file (such as ~/.zshenv) can put another cargo ahead of it, so the gate cannot be verified".into()
@@ -1487,6 +1553,35 @@ mod universal_lease_tests {
             ("npm", &["run", "build"][..]),
             ("pnpm", &["--filter", "web", "test"][..]),
             ("pnpm", &["run", "check"][..]),
+            ("npm", &["run", "build:web"][..]),
+            ("npm", &["run", "test:e2e", "--", "--shard=1/2"][..]),
+            ("npm", &["run", "type-check"][..]),
+            ("npm", &["run", "--prefix", "web", "lint"][..]),
+            // A folder with the verb's own name is not the verb.
+            ("npm", &["--prefix", "run", "run", "build"][..]),
+            ("npm", &["--prefix", "exec", "exec", "vitest", "run"][..]),
+            ("bun", &["--cwd", "run", "run", "build"][..]),
+            ("bun", &["run", "--cwd", "web", "ci:local"][..]),
+            ("bun", &["run", "--filter", "web", "test-unit"][..]),
+            ("npm", &["exec", "--", "vitest", "run"][..]),
+            (
+                "npm",
+                &["exec", "--package", "typescript", "tsc", "--noEmit"][..],
+            ),
+            ("npm", &["-p", "run", "test:e2e"][..]),
+            ("npm", &["exec", "--call=tsc --noEmit"][..]),
+            ("npm", &["exec", "--call", "vitest run"][..]),
+            ("npm", &["exec", "-c=vitest run"][..]),
+            ("npm", &["exec", "-c", "NODE_ENV=test vitest run"][..]),
+            (
+                "npm",
+                &["exec", "-c", "./node_modules/.bin/tsc --noEmit"][..],
+            ),
+            (
+                "npm",
+                &["exec", "--package", "typescript", "-c", "'tsc' --noEmit"][..],
+            ),
+            ("pnpm", &["-r", "exec", "vitest@3", "run"][..]),
             ("vitest", &["run"][..]),
             ("tsc", &["--noEmit"][..]),
             ("pytest", &["tests/unit"][..]),
@@ -1505,6 +1600,27 @@ mod universal_lease_tests {
             ("bun", &["--version"][..]),
             ("npm", &["install"][..]),
             ("npm", &["run", "dev"][..]),
+            // Up until someone stops them.
+            ("npm", &["run", "dev:api"][..]),
+            ("npm", &["run", "start:prod"][..]),
+            ("npm", &["run", "test:watch"][..]),
+            ("npm", &["run", "test:e2e:ui"][..]),
+            ("pnpm", &["run", "build-watch"][..]),
+            ("bun", &["run", "server.ts"][..]),
+            ("bun", &["run", "--cwd", "build", "dev"][..]),
+            ("npm", &["exec", "-y", "some-mcp"][..]),
+            ("npm", &["exec", "-y", "@scope/test-mcp", "build"][..]),
+            ("npm", &["exec", "vitest", "--watch"][..]),
+            ("pnpm", &["exec", "next", "dev"][..]),
+            ("npm", &["exec"][..]),
+            ("npm", &["exec", "--call=next dev"][..]),
+            ("npm", &["exec", "--call=vitest --watch"][..]),
+            ("npm", &["exec", "-c", "tsc --noEmit && next dev"][..]),
+            ("npm", &["exec", "-c", "tsc 'unterminated"][..]),
+            ("npm", &["exec", "-c"][..]),
+            // A name that does not say what it runs, and none at all.
+            ("npm", &["run", "deploy"][..]),
+            ("npm", &["run"][..]),
             ("pnpm", &["add", "lodash"][..]),
             ("pnpm", &["--help"][..]),
             ("vitest", &["--watch"][..]),

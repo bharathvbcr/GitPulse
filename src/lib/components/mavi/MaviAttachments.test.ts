@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
+import ts from "typescript";
 import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
 import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
@@ -326,6 +327,79 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("backend: chosen.agent,");
     expect(newThreadSource).toContain("launcherId: selectedAcpLauncher?.id,");
     expect(newThreadSource).toContain("...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),");
+  });
+
+  /** Runs a piece of the form's script on `state`, and answers what became of it. */
+  function runInForm(code: string, state: Record<string, unknown>): Record<string, unknown> {
+    const js = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+    const names = Object.keys(state).join(", ");
+    const helpers = {
+      runsOverSsh,
+      defaultModelOf: (kind: string) => `${kind} default`,
+      applyReplacement: async () => {},
+      untrack: (read: () => unknown) => read(),
+      $effect: (run: () => void) => run(),
+    };
+    const body = `let { ${names} } = state; const { ${Object.keys(helpers).join(", ")} } = helpers;\n${js}\nreturn { ${names} };`;
+    return new Function("state", "helpers", body)(state, helpers) as Record<string, unknown>;
+  }
+  /** The form's own text from `start` to the end of that block. */
+  function block(start: string, end: string): string {
+    const at = newThreadSource.indexOf(start);
+    expect(at, start).toBeGreaterThan(-1);
+    return newThreadSource.slice(at, newThreadSource.indexOf(end, at) + end.length);
+  }
+
+  it("asks for the Bypass confirmation again for an agent picked from the & menu, and keeps the host it can run on", () => {
+    const pick = (from: Record<string, unknown>, opt: Record<string, unknown>) =>
+      runInForm(
+        `${block("async function selectAgentModel(", "\n  }\n")}void selectAgentModel(${JSON.stringify(opt)});`,
+        { agent: "codex", launcherId: null, model: "", where: "local", acknowledged: true, mode: "bypass", agentChosen: false, ...from },
+      );
+    // The tick was given to Codex.
+    expect(pick({}, { agent: "claude", model: "opus" })).toMatchObject({
+      agent: "claude",
+      model: "opus",
+      acknowledged: false,
+      agentChosen: true,
+    });
+    expect(pick({ agent: "claude" }, { agent: "acp", launcherId: "mine" })).toMatchObject({
+      agent: "acp",
+      launcherId: "mine",
+      acknowledged: false,
+    });
+    expect(pick({ agent: "acp", launcherId: "other" }, { agent: "acp", launcherId: "mine" })).toMatchObject({
+      launcherId: "mine",
+      acknowledged: false,
+    });
+    // Another model of the agent it was given to.
+    expect(pick({ agent: "claude" }, { agent: "claude", model: "opus" })).toMatchObject({
+      model: "opus",
+      acknowledged: true,
+      agentChosen: true,
+    });
+    const onHost = { agent: "claude", where: "ssh", mode: "ask", acknowledged: false };
+    expect(pick(onHost, { agent: "codex" })).toMatchObject({ agent: "codex", model: "codex default", where: "ssh" });
+    expect(pick(onHost, { agent: "acp", launcherId: "mine" })).toMatchObject({ agent: "acp", where: "ssh" });
+    expect(pick(onHost, { agent: "agy" })).toMatchObject({ agent: "agy", where: "local" });
+  });
+
+  it("resets the model and the Bypass confirmation when a changed default agent takes over the open form", () => {
+    const effect = block("$effect(() => {\n    const pref = maviPrefs.defaultAgent;", "\n  });\n");
+    const become = (pref: string, agentChosen = false) =>
+      runInForm(effect, {
+        maviPrefs: { defaultAgent: pref },
+        initialAgent: undefined,
+        agentChosen,
+        agent: "claude",
+        model: "opus",
+        where: "local",
+        acknowledged: true,
+      });
+    expect(become("agy")).toMatchObject({ agent: "agy", model: "agy default", acknowledged: false });
+    // The same agent, or one the person picked in the form, keeps what it had.
+    expect(become("claude")).toMatchObject({ agent: "claude", model: "opus", acknowledged: true });
+    expect(become("agy", true)).toMatchObject({ agent: "claude", model: "opus", acknowledged: true });
   });
 
   it("brings a Manvi draft back as Manvi, and reads its model then", () => {

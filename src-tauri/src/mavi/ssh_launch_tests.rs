@@ -24,8 +24,10 @@ const TOKEN: &str = "sk-ant-oat01-not-a-real-token-0123456789";
 const LEAK: &str = "do-not-send-this";
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// Prints its messages, then says what it was started with.
+/// Says a version that keeps the sign-in from what it runs, else prints its
+/// messages and writes down what it was started with.
 const CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo "2.1.300 (Claude Code)"; exit 0; }
 printf '%s %s\n' "${CLAUDE_CODE_OAUTH_TOKEN:-none}" "${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:-0}" >> "$HOME/claude-saw"
 echo started
 "#;
@@ -61,6 +63,7 @@ case " $* " in *" -O "*) exit 1 ;; esac
 env >> "$root/ssh-env"
 printf '%s\n' "$*" >> "$root/ssh-args"
 for last; do :; done
+[ -e "$root/unreachable" ] && exit 255
 if [ -e "$root/no-delivery" ]; then
   case "$last" in *'cat >"$p"'*) echo "the pipe broke" >&2; exit 1 ;; esac
 fi
@@ -292,6 +295,7 @@ fn the_wait_for_a_sign_in_ends_by_itself() {
     let host = Host::new();
     let agent = ssh::RemoteAgent {
         conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
         owner: "11111111-1111-4111-8111-111111111111",
     };
     let wait = format!("sleep {}", crate::runner::launch::MAC_SIGNIN_WAIT_SECS);
@@ -323,6 +327,330 @@ fn the_wait_for_a_sign_in_ends_by_itself() {
         assert!(!Path::new(&pipe).exists());
     }
     assert_eq!(host.read("home/claude-saw"), "");
+}
+
+/// The `claude` that would start is asked for its version there, whatever the
+/// runner check recorded. One that is older, or that does not say, never gets the
+/// sign-in: the agent does not start, the reason is said and nothing is left
+/// waiting. So through every login shell.
+#[test]
+fn a_claude_that_cannot_keep_the_sign_in_never_gets_it() {
+    let host = Host::new();
+    let agent = ssh::RemoteAgent {
+        conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
+        owner: "11111111-1111-4111-8111-111111111111",
+    };
+    let (major, minor, patch) = crate::runner::launch::MIN_SCRUB_CLAUDE;
+    let version = |minor, patch| format!("echo '{major}.{minor}.{patch} (Claude Code)'");
+    let unknown = "did not say its version";
+    let cases = [
+        (version(minor, patch), None),
+        (version(minor + 1, 0), None),
+        (
+            version(minor, patch - 1),
+            Some(format!("is {major}.{minor}.{}", patch - 1)),
+        ),
+        (
+            version(minor - 1, patch + 1),
+            Some(format!("is {major}.{}.{}", minor - 1, patch + 1)),
+        ),
+        // It fails, prints none, or prints another program's first.
+        (
+            format!("{}; exit 1", version(minor, patch)),
+            Some(unknown.into()),
+        ),
+        (":".into(), Some(unknown.into())),
+        ("echo 'node v18.19.1'".into(), Some(unknown.into())),
+        // More than a shell can compare.
+        (
+            "echo 99999999999999999999.1.1".into(),
+            Some("is 99999999999999999999.1.1".into()),
+        ),
+    ];
+    for shell in ["sh", "dash", "bash", "zsh", "fish", "tcsh"] {
+        if Command::new(shell)
+            .args(["-c", "exit 0"])
+            .output_locked()
+            .is_err()
+        {
+            continue;
+        }
+        for (answer, refused) in &cases {
+            let _ = std::fs::remove_file(host.root.join("home/claude-saw"));
+            host.install(
+                "claude",
+                &format!(
+                    r#"#!/bin/sh
+printf '%s %s\n' "${{CLAUDE_CODE_OAUTH_TOKEN:-none}}" "$1" >> "$HOME/claude-saw"
+[ "$1" = --version ] || exit 0
+{answer}
+"#
+                ),
+            );
+            let pipe = ssh::make_signin_pipe(&host.env, "devbox").unwrap();
+            let mut writer = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"[ -p "$2" ] && printf '%s\n' "$1" >"$2""#,
+                    "sh",
+                    TOKEN,
+                    &pipe,
+                ])
+                .stderr(Stdio::null())
+                .spawn_locked()
+                .unwrap();
+            let command =
+                ssh::remote_agent_command("~/repo", "claude", &[], &agent, Some(&pipe), false);
+            let out = Command::new(shell)
+                .args(["-c", &command])
+                .env("HOME", host.root.join("home"))
+                .stdin(Stdio::null())
+                .output_locked()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            let saw = host.read("home/claude-saw");
+            match refused {
+                None => {
+                    assert!(out.status.success(), "{shell} {answer}: {said}");
+                    assert_eq!(saw, format!("none --version\n{TOKEN} \n"), "{shell}");
+                }
+                Some(why) => {
+                    let code = out.status.code();
+                    assert_eq!(code, Some(ssh::EXIT_NO_SIGNIN), "{shell} {answer}: {said}");
+                    assert!(said.contains(why.as_str()), "{shell} {answer}: {said}");
+                    assert!(said.contains(&format!("{major}.{minor}.{patch} or newer")));
+                    assert_eq!(saw, "none --version\n", "{shell} {answer}: the agent ran");
+                }
+            }
+            assert!(!said.contains(TOKEN), "{shell} {answer}: it was printed");
+            assert!(
+                wait_until(LIMIT, || writer.try_wait().unwrap().is_some()),
+                "{shell} {answer}: the sign-in is still on its way"
+            );
+            // A write that is cut off would be told as a reason of its own.
+            let sent = writer.wait().unwrap();
+            assert!(sent.success(), "{shell} {answer}: {sent}");
+            assert!(host.pipes().is_empty(), "{:?}", host.pipes());
+        }
+    }
+}
+
+/// A `claude` that never answers does not hold the start for good.
+#[test]
+fn a_claude_that_does_not_say_its_version_is_not_waited_for_for_good() {
+    let host = Host::new();
+    host.install("claude", "#!/bin/sh\nexec sleep 60\n");
+    let agent = ssh::RemoteAgent {
+        conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        continues: None,
+        owner: "11111111-1111-4111-8111-111111111111",
+    };
+    let pipe = ssh::make_signin_pipe(&host.env, "devbox").unwrap();
+    let command = ssh::remote_agent_command("~/repo", "claude", &[], &agent, Some(&pipe), false);
+    let wait = format!("sleep {};", ssh::CLAUDE_VERSION_WAIT_SECS);
+    assert!(command.contains(&wait), "{command}");
+    let out = Command::new("sh")
+        .args(["-c", &command.replace(&wait, "sleep 1;")])
+        .env("HOME", host.root.join("home"))
+        .stdin(Stdio::null())
+        .output_locked()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(ssh::EXIT_NO_SIGNIN));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("did not say its version"), "{said}");
+    assert!(host.pipes().is_empty(), "{:?}", host.pipes());
+}
+
+/// Turns Codex and custom agents on hosts on, and has one of each there.
+fn with_remote_agents() -> Host {
+    let host = Host::new();
+    host.install("codex", &codex_script("", ""));
+    host.install("my-agent", &acp_script("", ""));
+    host.settings(json!({
+        "version": 1,
+        "custom_launchers": [
+            {"id": "mine", "label": "Mine", "binary": "my-agent", "mode": "acp"},
+        ],
+        "mavi_remote_agents": true,
+    }));
+    host
+}
+
+/// Starts an agent in the thread `key` and waits until it answers.
+fn start_in(state: &MaviState, backend: &str, key: &str, resume: Option<&str>) -> String {
+    let mut request = json!({"backend": backend, "launcherId": "mine", "threadKey": key});
+    if let Some(id) = resume {
+        request["resume"] = json!(id);
+    }
+    let id = start(state, over_ssh(request)).unwrap().id;
+    let answers = || state.summary(&id).unwrap().conversation_id.is_some();
+    assert!(
+        wait_until(LIMIT, answers),
+        "{backend}: {:?}",
+        state.get(&id).unwrap().replay(0).0
+    );
+    id
+}
+
+fn ended(state: &MaviState, id: &str) -> bool {
+    state.summary(id).unwrap().phase == MaviPhase::Ended
+}
+
+fn stop_all(state: &MaviState, ids: &[&String]) {
+    for id in ids {
+        state.get(id).unwrap().stop();
+        assert!(wait_until(LIMIT, || ended(state, id)));
+    }
+}
+
+/// Codex names its conversation only once it runs, and a custom agent has another
+/// one every time. A new start in the thread ends the agent the last one left on
+/// the host all the same, and no agent of another thread. A late end of that last
+/// start then leaves the new agent alone.
+#[test]
+fn a_new_start_in_a_thread_ends_the_agent_it_left_on_the_host_and_no_other() {
+    let host = with_remote_agents();
+    for (backend, resume) in [
+        ("codex", Some("0d235a3d-03cf-44a9-ad04-effb59321456")),
+        ("acp", None),
+    ] {
+        let state = MaviState::default();
+        let (key, other) = (ssh::new_uuid().unwrap(), ssh::new_uuid().unwrap());
+        let owner = |key: &str| {
+            let record = host.read(&format!("home/.waylode-mavi/{key}.agent"));
+            record.split(' ').nth(1).map(str::to_owned)
+        };
+        let first = start_in(&state, backend, &key, None);
+        let bystander = start_in(&state, backend, &other, None);
+        let first_owner = owner(&key).expect("an agent filed under its thread");
+        let other_owner = owner(&other).expect("an agent filed under its thread");
+
+        // The page still knows the first as running: its link is what was lost.
+        let second = start_in(&state, backend, &key, resume);
+        assert!(
+            wait_until(LIMIT, || ended(&state, &first)),
+            "{backend}: two agents work in one thread"
+        );
+        let second_owner = owner(&key).expect("the new agent's record");
+        assert_ne!(second_owner, first_owner, "{backend}");
+
+        ssh::end_remote_agents_in_env(&host.env, "devbox", &first_owner, None).unwrap();
+        assert_eq!(owner(&key), Some(second_owner), "{backend}");
+        assert_eq!(owner(&other), Some(other_owner), "{backend}");
+        assert!(!ended(&state, &second), "{backend}: the new agent ended");
+        assert!(
+            !ended(&state, &bystander),
+            "{backend}: another thread's agent ended"
+        );
+        stop_all(&state, &[&second, &bystander]);
+    }
+}
+
+/// An older Waylode filed a resumed Codex agent under its conversation. The thread's
+/// next start ends that one too, and no agent that holds another conversation.
+#[test]
+fn a_new_start_ends_the_agent_an_older_waylode_filed_under_its_conversation() {
+    let host = with_remote_agents();
+    let conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    let elsewhere = "7c1f0b52-9a3e-4d6b-8f20-1b2c3d4e5f60";
+    // A key that is no UUID is filed the way that version did it.
+    let older = MaviState::default();
+    let left = start_in(&older, "codex", "t1795634163229abc", Some(conversation));
+    let bystander = start_in(&older, "codex", "t1795634163229abd", Some(elsewhere));
+    let record = |name: &str| host.read(&format!("home/.waylode-mavi/{name}.agent"));
+    assert!(!record(conversation).is_empty());
+    let other = record(elsewhere);
+    assert!(!other.is_empty());
+
+    let state = MaviState::default();
+    let key = ssh::new_uuid().unwrap();
+    let new = start_in(&state, "codex", &key, Some(conversation));
+    assert!(
+        wait_until(LIMIT, || ended(&older, &left)),
+        "two agents hold one conversation"
+    );
+    assert_eq!(record(conversation), "", "a stale record stays");
+    assert!(!record(&key).is_empty(), "filed under the thread");
+    assert_eq!(record(elsewhere), other);
+    assert!(
+        !ended(&older, &bystander),
+        "another conversation's agent ended"
+    );
+    stop_all(&older, &[&bystander]);
+    stop_all(&state, &[&new]);
+}
+
+/// The record's name comes from the thread. Without a UUID for its key a start
+/// goes by the conversation it continues, or by a name nobody else has.
+#[test]
+fn a_remote_agent_is_filed_under_its_thread() {
+    let key = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
+    let conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    let name = |thread: Option<&str>, resumed: Option<&str>| remote_conversation(thread, resumed);
+    assert_eq!(name(Some(key), None).unwrap(), key);
+    assert_eq!(name(Some(key), Some(conversation)).unwrap(), key);
+    assert_eq!(
+        name(Some(key.to_ascii_uppercase().as_str()), None).unwrap(),
+        key
+    );
+    for older in [None, Some("t1795634163229abc"), Some("../../x")] {
+        assert_eq!(name(older, Some(conversation)).unwrap(), conversation);
+        let (one, two) = (name(older, None).unwrap(), name(older, None).unwrap());
+        assert!(ssh::is_uuid(&one) && one != two, "{one} {two}");
+    }
+    assert!(name(Some(key), Some("thr-1")).is_err());
+}
+
+/// When the host does not start a second agent beside one that cannot be stopped,
+/// the thread shows the host's reason, not only that the agent went away.
+#[test]
+fn a_thread_says_why_the_host_refused_its_start() {
+    let host = with_remote_agents();
+    let state = MaviState::default();
+    for backend in ["codex", "acp"] {
+        let key = ssh::new_uuid().unwrap();
+        let first = start_in(&state, backend, &key, None);
+        // The profile is read before the records are; `kill -0` still answers.
+        let profile = host.root.join("home/.profile");
+        std::fs::write(&profile, "kill() { [ \"$1\" = -0 ]; }\n").unwrap();
+        let request = json!({"backend": backend, "launcherId": "mine", "threadKey": key});
+        let second = start(&state, over_ssh(request)).unwrap().id;
+        assert!(wait_until(LIMIT, || ended(&state, &second)));
+        let said = state.get(&second).unwrap().replay(0).0;
+        assert!(
+            said.iter()
+                .any(|entry| entry.line.contains("no second one was started")),
+            "{backend}: {said:?}"
+        );
+        assert!(!ended(&state, &first), "{backend}");
+        std::fs::remove_file(profile).unwrap();
+        stop_all(&state, &[&first]);
+    }
+}
+
+/// What the thread says ends a leftover agent is something its agent can do.
+#[test]
+fn a_leftover_agent_is_said_to_end_with_the_next_start_the_thread_can_make() {
+    let host = with_remote_agents();
+    let state = MaviState::default();
+    for (backend, next) in [
+        ("codex", "Resuming this conversation ends it first."),
+        ("acp", "Starting a new agent in this thread ends it first."),
+    ] {
+        let id = start_in(&state, backend, &ssh::new_uuid().unwrap(), None);
+        let session = state.get(&id).unwrap();
+        session.send("hello").unwrap();
+        let unreachable = host.root.join("unreachable");
+        std::fs::write(&unreachable, "").unwrap();
+        session.stop();
+        let said = || {
+            let entries = session.replay(0).0;
+            entries.iter().any(|entry| entry.line.contains(next))
+        };
+        assert!(wait_until(LIMIT, said), "{:?}", session.replay(0).0);
+        std::fs::remove_file(unreachable).unwrap();
+    }
 }
 
 /// A Codex or custom agent runs on a host only once the person turned that on.

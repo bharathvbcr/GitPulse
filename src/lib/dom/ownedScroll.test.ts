@@ -48,9 +48,9 @@ const page = {
 
 function fire(type: string, target: Box, init: Record<string, unknown>) {
   const event = {
-    target, defaultPrevented: false, deltaX: 0, deltaY: 0, deltaMode: 0, timeStamp: clock,
+    target, cancelable: true, defaultPrevented: false, deltaX: 0, deltaY: 0, deltaMode: 0, timeStamp: clock,
     ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
-    preventDefault() { event.defaultPrevented = true; }, ...init,
+    preventDefault() { event.defaultPrevented ||= event.cancelable; }, ...init,
   };
   for (let n: Box | null = target; n; n = n.parentElement) n.listeners.get(type)?.forEach((fn) => fn(event));
   heardByPage.get(type)?.forEach((fn) => fn({ ...event, currentTarget: page }));
@@ -125,6 +125,31 @@ describe("ownScroll", () => {
     text.scrollTop = 40;
     wheel(text, 30);
     expect(panel.scrollTop).toBe(30);
+  });
+
+  it("leaves a gesture it can't stop to the native box around it, until that box has no room", () => {
+    const outer = new Box(100, 1000);
+    const list = new Box(100, 500).inside(outer);
+    list.own();
+    list.scrollTop = 400;
+    // At its end the list declines, so WebKit scrolls the box around it and keeps the gesture.
+    expect(wheel(list, 40).defaultPrevented).toBe(false);
+    clock += 10;
+    outer.scrollTop = 40;
+    wheel(list, -30, { cancelable: false });
+    expect(list.scrollTop).toBe(400);
+    outer.scrollTop = 0;
+    wheel(list, -30, { cancelable: false });
+    expect(list.scrollTop).toBe(370);
+  });
+
+  it("scrolls for a gesture it can't stop when nothing native would, and only once", () => {
+    const panel = new Box(100, 1000).inside(new Box(100, 1000, "visible"));
+    const list = new Box(100, 150).inside(panel);
+    panel.own(); list.own();
+    // The second one brings the list to its end; the panel must not take that too.
+    for (let i = 0; i < 2; i++) wheel(list, 30, { cancelable: false });
+    expect([list.scrollTop, panel.scrollTop]).toEqual([50, 0]);
   });
 
   it("scrolls by key, innermost box first and once", () => {

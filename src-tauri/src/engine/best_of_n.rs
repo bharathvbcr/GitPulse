@@ -2058,6 +2058,7 @@ impl BestOfNCoordinator {
             ),
             scan_note: landed.scan_note,
             auto_resolved: landed.auto_resolved,
+            already_landed: false,
         };
 
         let promoted_sha = merge
