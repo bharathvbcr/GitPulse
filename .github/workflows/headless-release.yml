@@ -75,6 +75,32 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
+      - name: Build headless runtime base for Git smoke check
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.headless
+          target: runtime-base
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: waylode-headless:git-smoke
+
+      - name: Smoke-test headless runtime Git floor and relative worktrees
+        run: |
+          docker run --rm --user waylode waylode-headless:git-smoke sh -eu -c '
+            git_version="$(git --version | sed -n "s/^git version \([0-9][0-9.]*\).*/\1/p")"
+            echo "headless runtime git version: ${git_version}"
+            test -n "${git_version}"
+            dpkg --compare-versions "${git_version}" ge 2.50.1
+            tmp_repo="$(mktemp -d)"
+            git init -q "${tmp_repo}"
+            git -C "${tmp_repo}" -c user.name=smoke -c user.email=smoke@example.com commit --allow-empty -q -m init
+            git -C "${tmp_repo}" worktree add -q --relative-paths "${tmp_repo}/wt" -b smoke-wt
+            git -C "${tmp_repo}" worktree list --porcelain -z >/dev/null
+            rm -rf "${tmp_repo}"
+          '
+
       - name: Build and push multi-arch headless OCI image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
