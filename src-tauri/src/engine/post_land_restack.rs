@@ -51,7 +51,7 @@ use crate::stack::StackedBranchNode;
 /// A contained agent could write there, so nothing in it is acted on.
 const OLD_RECORDS_DIR: &str = "gitpulse/restacks";
 const MAX_RECORD_ID_LEN: usize = 128;
-const RECORD_CAP_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const RECORD_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// Finished records kept per repository.
 const MAX_RECORDS: usize = 20;
 
@@ -1732,6 +1732,29 @@ fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {
         return Err(unreadable("record id does not match filename".to_string()).into());
     }
     Ok(stored.record)
+}
+
+/// Validates raw JSON bytes of a persisted restack `Stored` wrapper against its
+/// size bound, expected record ID, and ref/OID invariants.
+pub(crate) fn validate_restack_record_bytes(bytes: &[u8], expected_id: &str) -> Result<(), String> {
+    if bytes.len() > RECORD_CAP_BYTES {
+        return Err(format!(
+            "restack record {expected_id:?} exceeds maximum size ({RECORD_CAP_BYTES} bytes)"
+        ));
+    }
+    validate_record_id(expected_id).map_err(|e| e.into_message())?;
+    let mut stored: Stored = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid restack record JSON for {expected_id:?}: {e}"))?;
+    stored.record.stack_before = stored.stack_before;
+    validate_record(&stored.record)
+        .map_err(|e| format!("invalid restack record {expected_id:?}: {}", e.message()))?;
+    if stored.record.id != expected_id {
+        return Err(format!(
+            "restack record id {:?} does not match filename stem {expected_id:?}",
+            stored.record.id
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

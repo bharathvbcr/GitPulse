@@ -902,7 +902,7 @@ restore_state() {
       || die "could not move Waylode's state to $DEST; run up again to retry"
   fi
   mv "$mark/imported" "$mark/state"
-  say "restored tasks, ledger and terminal history"
+  say "restored tasks, ledger, terminal history, campaigns and restack records"
 }
 
 agent_is_present() { # $1 name, $2 version
