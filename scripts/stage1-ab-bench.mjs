@@ -40,6 +40,7 @@ export const MODES = Object.freeze(["redraw", "flood", "idle"]);
 export const MIN_RUNS = 7;
 export const MIN_DSR_SAMPLES = 5;
 export const FLOOD_YIELD_CHUNK_BYTES = 64 * 1024;
+export const MAX_CADENCE_RATIO = 1.25;
 export const PTYD_PROTOCOL = 6;
 export const PTYD_SOCKET_NAME = `ptyd-v${PTYD_PROTOCOL}.sock`;
 export const FRAME_PROBE_OSC = 7700;
@@ -134,6 +135,8 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   headless: boolean,
  *   live_display_verified: boolean,
  *   display_surface: string,
+ *   renderer_backend?: string,
+ *   software_renderer_detected?: boolean,
  *   platform: string,
  *   arch: string,
  *   runs: AbRunRecord[],
@@ -159,6 +162,8 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   display_surface: string,
  *   headless: boolean,
  *   live_display_verified: boolean,
+ *   renderer_backend: string,
+ *   software_renderer_detected: boolean,
  *   ptyd_protocol: number,
  *   gpui_version: string,
  *   runs_per_arm: number,
@@ -277,17 +282,259 @@ export function checkInterleaving(records, mode) {
   return { ok: maxStreak <= 2, maxStreak, offendingArm };
 }
 
+const SOFTWARE_RENDERER_RE = /\b(lavapipe|llvmpipe|softpipe|swrast|swiftshader)\b/i;
+
 /**
- * Fail-closed live GPU display check. Refuses headless environments so
- * headless runs can never masquerade as live GPU frame-time benchmarks.
- * @param {{ platform: string, env: Record<string, string | undefined>, hasWindowServer?: boolean }} info
- * @returns {{ ok: boolean, surface: string, reason?: string }}
+ * Extracts a normalized X11 display token such as `:99` from `DISPLAY` (e.g. `:99.0` or `localhost:99.0`).
+ * @param {string | undefined} display
+ * @returns {string | null}
+ */
+function normalizeX11DisplayToken(display) {
+  if (!display) return null;
+  const match = /:(\d+)(?:\.\d+)?$/.exec(display.trim());
+  return match ? `:${match[1]}` : null;
+}
+
+/**
+ * Inspects Linux `ps` output, `xdpyinfo` output, and environment variables for
+ * signs that the active X11 `DISPLAY` is backed by Xvfb.
+ * @param {{
+ *   display?: string,
+ *   env: Record<string, string | undefined>,
+ *   psOutput?: string,
+ *   xdpyinfoOutput?: string,
+ *   isXvfb?: boolean,
+ * }} info
+ * @returns {{ detected: boolean, detail: string | null }}
+ */
+function detectLinuxXvfb(info) {
+  if (info.isXvfb === true) {
+    return { detected: true, detail: `Xvfb (${info.display ?? "X11"})` };
+  }
+  const displayToken = normalizeX11DisplayToken(info.display);
+  if (info.psOutput) {
+    for (const rawLine of info.psOutput.split("\n")) {
+      const line = rawLine.trim();
+      if (!/\bXvfb\b/.test(line)) continue;
+      if (!displayToken) {
+        return { detected: true, detail: "Xvfb" };
+      }
+      const hasExplicitDisplay = /\s:\d+(?:\s|$)/.test(line);
+      if (
+        line.includes(` ${displayToken} `) ||
+        line.endsWith(` ${displayToken}`) ||
+        (displayToken === ":0" && !hasExplicitDisplay)
+      ) {
+        return { detected: true, detail: `Xvfb DISPLAY=${displayToken}` };
+      }
+    }
+  }
+  if (info.xdpyinfoOutput && /\b(xvfb|virtual\s+framebuffer)\b/i.test(info.xdpyinfoOutput)) {
+    return {
+      detected: true,
+      detail: displayToken ? `Xvfb DISPLAY=${displayToken} (xdpyinfo)` : "Xvfb (xdpyinfo)",
+    };
+  }
+  if (info.env.XAUTHORITY && /xvfb/i.test(info.env.XAUTHORITY)) {
+    return {
+      detected: true,
+      detail: displayToken ? `Xvfb DISPLAY=${displayToken} (XAUTHORITY)` : "Xvfb (XAUTHORITY)",
+    };
+  }
+  return { detected: false, detail: null };
+}
+
+/**
+ * Parses `vulkaninfo --summary` (or `vulkaninfo`) output to determine whether
+ * hardware Vulkan acceleration is present or only a software Vulkan driver
+ * (`lavapipe`, `llvmpipe`, `SwiftShader`, `PHYSICAL_DEVICE_TYPE_CPU`).
+ * @param {string | undefined} text
+ * @returns {{ hardware: boolean, software: boolean, backend: string | null, softwareDriver: string | null }}
+ */
+function parseLinuxVulkanInfo(text) {
+  if (!text || text.trim().length === 0) {
+    return { hardware: false, software: false, backend: null, softwareDriver: null };
+  }
+  /** @type {{ deviceType: string | null, deviceName: string | null, driverName: string | null }[]} */
+  const devices = [];
+  /** @type {{ deviceType: string | null, deviceName: string | null, driverName: string | null } | null} */
+  let current = null;
+
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (/^GPU\d+\s*:/.test(line)) {
+      current = { deviceType: null, deviceName: null, driverName: null };
+      devices.push(current);
+      continue;
+    }
+    const typeMatch = /^deviceType\s*=\s*(\S+)/i.exec(line);
+    if (typeMatch) {
+      if (!current) {
+        current = { deviceType: null, deviceName: null, driverName: null };
+        devices.push(current);
+      }
+      current.deviceType = typeMatch[1];
+      continue;
+    }
+    const nameMatch = /^deviceName\s*=\s*(.+)$/i.exec(line);
+    if (nameMatch) {
+      if (!current) {
+        current = { deviceType: null, deviceName: null, driverName: null };
+        devices.push(current);
+      }
+      current.deviceName = nameMatch[1].trim();
+      continue;
+    }
+    const driverMatch = /^driverName\s*=\s*(.+)$/i.exec(line);
+    if (driverMatch) {
+      if (!current) {
+        current = { deviceType: null, deviceName: null, driverName: null };
+        devices.push(current);
+      }
+      current.driverName = driverMatch[1].trim();
+    }
+  }
+
+  if (devices.length > 0) {
+    const hardwareDev = devices.find((d) => {
+      const isHwType =
+        d.deviceType === "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" ||
+        d.deviceType === "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU";
+      const label = `${d.deviceName ?? ""} ${d.driverName ?? ""}`;
+      return isHwType && !SOFTWARE_RENDERER_RE.test(label);
+    });
+    if (hardwareDev) {
+      const label = hardwareDev.deviceName ?? hardwareDev.driverName ?? "hardware-gpu";
+      return { hardware: true, software: false, backend: `vulkan:${label}`, softwareDriver: null };
+    }
+    const softwareDev = devices.find((d) => {
+      const label = `${d.deviceName ?? ""} ${d.driverName ?? ""}`;
+      return (
+        d.deviceType === "PHYSICAL_DEVICE_TYPE_CPU" ||
+        SOFTWARE_RENDERER_RE.test(label)
+      );
+    });
+    if (softwareDev) {
+      const label = softwareDev.deviceName ?? softwareDev.driverName ?? "cpu-vulkan";
+      return {
+        hardware: false,
+        software: true,
+        backend: `vulkan:${label}`,
+        softwareDriver: label,
+      };
+    }
+  }
+
+  const swMatch = SOFTWARE_RENDERER_RE.exec(text);
+  if (swMatch) {
+    return {
+      hardware: false,
+      software: true,
+      backend: `vulkan:${swMatch[1].toLowerCase()}`,
+      softwareDriver: swMatch[1].toLowerCase(),
+    };
+  }
+  return { hardware: false, software: false, backend: null, softwareDriver: null };
+}
+
+/**
+ * Parses `glxinfo -B` (or `glxinfo`) output to determine whether hardware
+ * OpenGL acceleration is present or a software renderer (`llvmpipe`,
+ * `softpipe`, `swrast`, `SwiftShader`) is active.
+ * @param {string | undefined} text
+ * @returns {{ hardware: boolean, software: boolean, backend: string | null, softwareDriver: string | null }}
+ */
+function parseLinuxGlxInfo(text) {
+  if (!text || text.trim().length === 0) {
+    return { hardware: false, software: false, backend: null, softwareDriver: null };
+  }
+  const rendererMatch = /OpenGL renderer string:\s*(.+)/i.exec(text);
+  const deviceMatch = /Device:\s*(.+)/i.exec(text);
+  const renderer = (rendererMatch?.[1] ?? deviceMatch?.[1] ?? "").trim();
+  const acceleratedNo = /Accelerated:\s*no\b/i.test(text) || /direct rendering:\s*no\b/i.test(text);
+  const acceleratedYes =
+    /Accelerated:\s*yes\b/i.test(text) || /direct rendering:\s*yes\b/i.test(text);
+
+  const swMatch = SOFTWARE_RENDERER_RE.exec(renderer || text);
+  if (swMatch || acceleratedNo) {
+    const label = renderer || swMatch?.[1]?.toLowerCase() || "software-gl";
+    return {
+      hardware: false,
+      software: true,
+      backend: `opengl:${label}`,
+      softwareDriver: label,
+    };
+  }
+  if (renderer && acceleratedYes) {
+    return {
+      hardware: true,
+      software: false,
+      backend: `opengl:${renderer}`,
+      softwareDriver: null,
+    };
+  }
+  return { hardware: false, software: false, backend: renderer ? `opengl:${renderer}` : null, softwareDriver: null };
+}
+
+/**
+ * Inspects Linux environment variables for forced software rendering.
+ * @param {Record<string, string | undefined>} env
+ * @returns {string[]}
+ */
+function detectLinuxSoftwareEnvVars(env) {
+  /** @type {string[]} */
+  const hits = [];
+  if (env.LIBGL_ALWAYS_SOFTWARE === "1" || env.LIBGL_ALWAYS_SOFTWARE?.toLowerCase() === "true") {
+    hits.push("LIBGL_ALWAYS_SOFTWARE=1");
+  }
+  if (env.GALLIUM_DRIVER && SOFTWARE_RENDERER_RE.test(env.GALLIUM_DRIVER)) {
+    hits.push(`GALLIUM_DRIVER=${env.GALLIUM_DRIVER}`);
+  }
+  if (env.MESA_LOADER_DRIVER_OVERRIDE && SOFTWARE_RENDERER_RE.test(env.MESA_LOADER_DRIVER_OVERRIDE)) {
+    hits.push(`MESA_LOADER_DRIVER_OVERRIDE=${env.MESA_LOADER_DRIVER_OVERRIDE}`);
+  }
+  for (const key of ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"]) {
+    const val = env[key];
+    if (val && /lvp_icd|lavapipe|swiftshader|vk_swiftshader/i.test(val)) {
+      hits.push(`${key}=${val}`);
+    }
+  }
+  return hits;
+}
+
+/**
+ * Fail-closed live GPU display check. Refuses headless environments and
+ * virtualized/software Linux displays (Xvfb, `lavapipe`, `llvmpipe`,
+ * `softpipe`, `swrast`, `SwiftShader`, `LIBGL_ALWAYS_SOFTWARE=1`) unless
+ * `allowSoftwareDisplay` is explicitly set for diagnostic VM runs.
+ * @param {{
+ *   platform: string,
+ *   env: Record<string, string | undefined>,
+ *   hasWindowServer?: boolean,
+ *   allowSoftwareDisplay?: boolean,
+ *   psOutput?: string,
+ *   xdpyinfoOutput?: string,
+ *   vulkaninfoOutput?: string,
+ *   glxinfoOutput?: string,
+ *   isXvfb?: boolean,
+ * }} info
+ * @returns {{
+ *   ok: boolean,
+ *   surface: string,
+ *   live_display_verified: boolean,
+ *   renderer_backend: string,
+ *   software_renderer_detected: boolean,
+ *   reason?: string,
+ * }}
  */
 export function checkLiveDisplayEnvironment(info) {
   if (info.env.HEADLESS === "1" || info.env.WAYLODE_HEADLESS === "1") {
     return {
       ok: false,
       surface: "headless",
+      live_display_verified: false,
+      renderer_backend: "none",
+      software_renderer_detected: false,
       reason: "HEADLESS=1 is set; live GPU display surface is required for Stage 1 A/B benchmarks",
     };
   }
@@ -296,38 +543,157 @@ export function checkLiveDisplayEnvironment(info) {
       return {
         ok: false,
         surface: "headless",
+        live_display_verified: false,
+        renderer_backend: "none",
+        software_renderer_detected: false,
         reason: "macOS Aqua/WindowServer GUI session is not active; cannot run live Metal frame-time benchmark",
       };
     }
-    return { ok: true, surface: "macos-metal" };
+    return {
+      ok: true,
+      surface: "macos-metal",
+      live_display_verified: true,
+      renderer_backend: "macos-metal",
+      software_renderer_detected: false,
+    };
   }
   if (info.platform === "linux") {
-    if (info.env.WAYLAND_DISPLAY && info.env.WAYLAND_DISPLAY.trim().length > 0) {
-      return { ok: true, surface: "linux-wayland" };
+    const hasWayland = Boolean(info.env.WAYLAND_DISPLAY && info.env.WAYLAND_DISPLAY.trim().length > 0);
+    const hasX11 = Boolean(info.env.DISPLAY && info.env.DISPLAY.trim().length > 0);
+    if (!hasWayland && !hasX11) {
+      return {
+        ok: false,
+        surface: "headless",
+        live_display_verified: false,
+        renderer_backend: "none",
+        software_renderer_detected: false,
+        reason: "No DISPLAY or WAYLAND_DISPLAY found on Linux; live GPU display surface is required for Stage 1 A/B benchmarks",
+      };
     }
-    if (info.env.DISPLAY && info.env.DISPLAY.trim().length > 0) {
-      return { ok: true, surface: "linux-x11" };
+
+    const baseSurface = hasWayland ? "linux-wayland" : "linux-x11";
+    const xvfb = hasWayland
+      ? { detected: false, detail: null }
+      : detectLinuxXvfb({
+          display: info.env.DISPLAY,
+          env: info.env,
+          psOutput: info.psOutput,
+          xdpyinfoOutput: info.xdpyinfoOutput,
+          isXvfb: info.isXvfb,
+        });
+    const envSoftware = detectLinuxSoftwareEnvVars(info.env);
+    const vulkan = parseLinuxVulkanInfo(info.vulkaninfoOutput);
+    const glx = parseLinuxGlxInfo(info.glxinfoOutput);
+
+    const softwareDetected = xvfb.detected || envSoftware.length > 0 || vulkan.software || glx.software;
+
+    /** @type {string[]} */
+    const backendParts = [];
+    if (vulkan.backend) backendParts.push(vulkan.backend);
+    if (glx.backend) backendParts.push(glx.backend);
+    if (envSoftware.length > 0) backendParts.push(...envSoftware);
+    const baseBackend =
+      backendParts.length > 0
+        ? backendParts.join(" / ")
+        : softwareDetected
+          ? "software"
+          : "unverified";
+    const rendererBackend = xvfb.detail ? `${baseBackend} (${xvfb.detail})` : baseBackend;
+
+    if (softwareDetected) {
+      /** @type {string[]} */
+      const causes = [];
+      if (xvfb.detail) causes.push(xvfb.detail);
+      if (vulkan.softwareDriver) causes.push(`software Vulkan (${vulkan.softwareDriver})`);
+      if (glx.softwareDriver) causes.push(`software OpenGL (${glx.softwareDriver})`);
+      if (envSoftware.length > 0) causes.push(envSoftware.join(", "));
+      const causeText = causes.join("; ");
+
+      if (info.allowSoftwareDisplay) {
+        return {
+          ok: true,
+          surface: "linux-xvfb-software",
+          live_display_verified: false,
+          renderer_backend: rendererBackend,
+          software_renderer_detected: true,
+          reason: `Running under --allow-software-display (${causeText}); verdict will remain UNDECIDED (fail-closed)`,
+        };
+      }
+      return {
+        ok: false,
+        surface: "linux-xvfb-software",
+        live_display_verified: false,
+        renderer_backend: rendererBackend,
+        software_renderer_detected: true,
+        reason: `Software or virtualized Linux display detected (${causeText}); hardware GPU is required for Stage 1 A/B (pass --allow-software-display for non-gating diagnostic runs)`,
+      };
     }
+
+    // Fail closed on Linux when hardware GPU acceleration cannot be confirmed
+    // (for example, when vulkaninfo/glxinfo are unavailable).
+    const hardwareConfirmed = vulkan.hardware || glx.hardware;
     return {
-      ok: false,
-      surface: "headless",
-      reason: "No DISPLAY or WAYLAND_DISPLAY found on Linux; live GPU display surface is required for Stage 1 A/B benchmarks",
+      ok: true,
+      surface: baseSurface,
+      live_display_verified: hardwareConfirmed,
+      renderer_backend: rendererBackend,
+      software_renderer_detected: false,
     };
   }
   return {
     ok: false,
     surface: "unsupported",
+    live_display_verified: false,
+    renderer_backend: "unsupported",
+    software_renderer_detected: false,
     reason: `Unsupported platform '${info.platform}' for Stage 1 A/B (macOS Metal and Linux Wayland/X11 only; Windows waylode-ptyd transport is out of scope)`,
   };
 }
 
 /**
- * Probes the current host to verify an active GPU window server.
- * @returns {{ ok: boolean, surface: string, reason?: string }}
+ * Best-effort probe command runner that returns `undefined` if the tool is
+ * missing or fails, so missing Linux utilities (`vulkaninfo`, `glxinfo`,
+ * `xdpyinfo`) never crash display provenance checks.
+ * @param {string} cmd
+ * @param {string[]} cmdArgs
+ * @returns {string | undefined}
  */
-export function detectLiveDisplay() {
+function tryProbeCommand(cmd, cmdArgs) {
+  try {
+    return execFileSync(cmd, cmdArgs, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Probes the current host to verify an active hardware-accelerated GPU window server.
+ * @param {{ allowSoftwareDisplay?: boolean }} [options]
+ * @returns {{
+ *   ok: boolean,
+ *   surface: string,
+ *   live_display_verified: boolean,
+ *   renderer_backend: string,
+ *   software_renderer_detected: boolean,
+ *   reason?: string,
+ * }}
+ */
+export function detectLiveDisplay(options = {}) {
   /** @type {boolean | undefined} */
   let hasWindowServer;
+  /** @type {string | undefined} */
+  let psOutput;
+  /** @type {string | undefined} */
+  let xdpyinfoOutput;
+  /** @type {string | undefined} */
+  let vulkaninfoOutput;
+  /** @type {string | undefined} */
+  let glxinfoOutput;
+
   if (process.platform === "darwin") {
     try {
       const manager = execFileSync("launchctl", ["managername"], {
@@ -338,11 +704,24 @@ export function detectLiveDisplay() {
     } catch {
       hasWindowServer = false;
     }
+  } else if (process.platform === "linux") {
+    psOutput = tryProbeCommand("ps", ["-eo", "pid=,comm=,args="]);
+    if (process.env.DISPLAY && process.env.DISPLAY.trim().length > 0) {
+      xdpyinfoOutput = tryProbeCommand("xdpyinfo", []);
+    }
+    vulkaninfoOutput = tryProbeCommand("vulkaninfo", ["--summary"]);
+    glxinfoOutput = tryProbeCommand("glxinfo", ["-B"]);
   }
+
   return checkLiveDisplayEnvironment({
     platform: process.platform,
     env: process.env,
     hasWindowServer,
+    allowSoftwareDisplay: Boolean(options.allowSoftwareDisplay),
+    psOutput,
+    xdpyinfoOutput,
+    vulkaninfoOutput,
+    glxinfoOutput,
   });
 }
 
@@ -917,8 +1296,23 @@ export function evaluateStage1Verdict(input) {
   /** @type {string[]} */
   const blocking = [];
 
-  if (input.headless || !input.live_display_verified || input.display_surface === "headless") {
+  if (input.headless || input.display_surface === "headless") {
     blocking.push("headless run cannot satisfy Stage 1 live GPU frame-time gate");
+  } else if (
+    input.software_renderer_detected ||
+    input.display_surface === "linux-xvfb-software"
+  ) {
+    const backendSuffix =
+      input.renderer_backend && input.renderer_backend !== "unknown"
+        ? `, ${input.renderer_backend}`
+        : "";
+    blocking.push(
+      `software-rendered or virtualized display (${input.display_surface}${backendSuffix}) cannot satisfy Stage 1 hardware-GPU gate`,
+    );
+  } else if (!input.live_display_verified) {
+    blocking.push(
+      `unverified display surface (${input.display_surface}) cannot satisfy Stage 1 hardware-GPU gate (live_display_verified=false)`,
+    );
   }
   if (input.build_profile !== "release") {
     blocking.push(`gpui build_profile must be 'release' (got '${input.build_profile}')`);
@@ -978,6 +1372,7 @@ export function evaluateStage1Verdict(input) {
   };
 
   const comparisons = {
+    redraw_frame_period_ms: compare("redraw", (r) => r.frame_period_ms),
     redraw_frame_p95_ms: compare("redraw", (r) => r.frame_p95_ms),
     redraw_dropped_frame_fraction: compare("redraw", (r) => r.dropped_frame_fraction),
     redraw_dsr_p95_ms: compare("redraw", (r) => r.dsr_p95_ms),
@@ -999,6 +1394,25 @@ export function evaluateStage1Verdict(input) {
     if (pair.gpui_median === null || pair.xterm_webgl_median === null) {
       const missingArm = pair.gpui_median === null ? "gpui" : "xterm-webgl";
       blocking.push(`missing required metric '${metric}' for arm '${missingArm}'`);
+    }
+  }
+
+  // Enforce cadence parity before comparing raw redraw_frame_p95_ms medians so
+  // software-rendered or mismatched refresh cadences fail closed as undecided.
+  const framePeriod = comparisons.redraw_frame_period_ms;
+  if (
+    framePeriod.gpui_median !== null &&
+    framePeriod.xterm_webgl_median !== null &&
+    framePeriod.gpui_median > 0 &&
+    framePeriod.xterm_webgl_median > 0
+  ) {
+    const slower = Math.max(framePeriod.gpui_median, framePeriod.xterm_webgl_median);
+    const faster = Math.min(framePeriod.gpui_median, framePeriod.xterm_webgl_median);
+    const cadenceRatio = round4(slower / faster);
+    if (cadenceRatio > MAX_CADENCE_RATIO) {
+      blocking.push(
+        `calibrated idle frame_period_ms mismatch between gpui (${framePeriod.gpui_median.toFixed(2)} ms) and xterm-webgl (${framePeriod.xterm_webgl_median.toFixed(2)} ms): slower/faster ratio ${cadenceRatio.toFixed(2)}x exceeds ${MAX_CADENCE_RATIO.toFixed(2)}x cadence-parity limit`,
+      );
     }
   }
 
@@ -1189,6 +1603,8 @@ export function buildUnifiedReport(input) {
     display_surface: input.display_surface,
     headless: input.headless,
     live_display_verified: input.live_display_verified,
+    renderer_backend: input.renderer_backend ?? "unknown",
+    software_renderer_detected: Boolean(input.software_renderer_detected),
     ptyd_protocol: PTYD_PROTOCOL,
     gpui_version: input.gpui_version ?? "0.3.0",
     runs_per_arm: input.runs_per_arm ?? Math.floor(runs.filter((r) => r.mode === "redraw" && r.arm === "gpui").length),
@@ -1250,6 +1666,7 @@ export function renderMarkdownReport(report) {
     "",
     `- **Stage 1 Verdict**: **${verdictLabel}**`,
     `- **Environment**: \`${report.platform}/${report.arch}\` | Display surface: \`${report.display_surface}\` | Live GPU verified: \`${report.live_display_verified}\``,
+    `- **Renderer**: \`${report.renderer_backend}\` | Software renderer detected: \`${report.software_renderer_detected}\``,
     `- **GPUI Build**: \`crates/waylode-gpui-term\` (\`gpui = "=${report.gpui_version}"\`, build profile: \`${report.build_profile}\`)`,
     `- **Terminal Host**: \`waylode-ptyd\` (\`PROTOCOL = ${report.ptyd_protocol}\`)`,
     `- **Methodology**: Interleaved ABBA runs (\`N = ${report.runs_per_arm}\` per arm) across \`${report.modes.join(", ")}\``,
@@ -1990,7 +2407,7 @@ export async function startXtermWebglBridge(socketPath, cols, rows) {
 // ---------------------------------------------------------------------------
 
 /** @param {string[]} argv */
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   /** @type {Record<string, string>} */
   const args = {
     runs: String(MIN_RUNS),
@@ -2010,7 +2427,12 @@ function parseCliArgs(argv) {
       args.help = "true";
       continue;
     }
-    if (key === "--workload-child" || key === "--skip-build" || key === "--no-agent") {
+    if (
+      key === "--workload-child" ||
+      key === "--skip-build" ||
+      key === "--no-agent" ||
+      key === "--allow-software-display"
+    ) {
       args[key.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = "true";
       continue;
     }
@@ -2326,11 +2748,15 @@ async function waitForRendererPid(arm, options, timeoutMs, processMonitor = null
  * @param {Record<string, string>} args
  */
 async function runLiveSuite(args) {
-  const display = detectLiveDisplay();
+  const allowSoftwareDisplay = args.allowSoftwareDisplay === "true";
+  const display = detectLiveDisplay({ allowSoftwareDisplay });
   if (!display.ok) {
     throw new Error(
-      `Aborting Stage 1 live A/B benchmark: ${display.reason}. Headless runs cannot satisfy Stage 1 live frame-time gates.`,
+      `Aborting Stage 1 live A/B benchmark: ${display.reason}.`,
     );
+  }
+  if (display.software_renderer_detected && display.reason) {
+    process.stderr.write(`Warning: ${display.reason}\n`);
   }
 
   const runs = Number(args.runs);
@@ -2614,8 +3040,10 @@ async function runLiveSuite(args) {
     build_profile: buildInfo.build_profile,
     gpui_version: buildInfo.gpui_version,
     headless: false,
-    live_display_verified: true,
+    live_display_verified: display.live_display_verified,
     display_surface: display.surface,
+    renderer_backend: display.renderer_backend,
+    software_renderer_detected: display.software_renderer_detected,
     platform: platform(),
     arch: arch(),
     runs_per_arm: runs,
@@ -2648,7 +3076,7 @@ export function writeReportArtifacts(report, jsonOut, mdOut) {
  */
 function runSummarize(inputPath, jsonOut, mdOut) {
   const raw = readFileSync(inputPath, "utf8").trim();
-  /** @type {VerdictInput} */
+  /** @type {VerdictInput & { runs_per_arm?: number, gpui_version?: string }} */
   let input;
   if (raw.startsWith("{") && !raw.includes("\n{")) {
     const parsed = JSON.parse(raw);
@@ -2657,8 +3085,12 @@ function runSummarize(inputPath, jsonOut, mdOut) {
       headless: Boolean(parsed.headless),
       live_display_verified: Boolean(parsed.live_display_verified),
       display_surface: parsed.display_surface ?? "headless",
+      renderer_backend: parsed.renderer_backend ?? "unknown",
+      software_renderer_detected: Boolean(parsed.software_renderer_detected),
       platform: parsed.platform ?? platform(),
       arch: parsed.arch ?? arch(),
+      gpui_version: parsed.gpui_version,
+      runs_per_arm: parsed.runs_per_arm,
       runs: parsed.runs ?? [],
     };
   } else {
@@ -2671,6 +3103,8 @@ function runSummarize(inputPath, jsonOut, mdOut) {
       headless: true,
       live_display_verified: false,
       display_surface: "headless",
+      renderer_backend: "unknown",
+      software_renderer_detected: false,
       platform: platform(),
       arch: arch(),
       runs,
@@ -2708,6 +3142,7 @@ async function main() {
         "  --xterm-browser <p>   Opt-in standalone headed Chrome/Chromium fallback",
         "  --xterm-pid <pid>     Existing WebContent/renderer PID for xterm.js WebGL",
         "  --skip-build          Skip cargo build --release in crates/waylode-gpui-term",
+        "  --allow-software-display  Allow non-gating diagnostic runs on Xvfb or software Vulkan/OpenGL",
         "  --json-out <path>     Output JSON report (default: docs/perf-data/stage1-ab-gpui-vs-xterm.json)",
         "  --md-out <path>       Output Markdown report (default: docs/perf-data/stage1-ab-gpui-vs-xterm.md)",
         "",

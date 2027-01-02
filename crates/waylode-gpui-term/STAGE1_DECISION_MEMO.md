@@ -3,7 +3,7 @@
 **Status:** Stage 1 prototype & parity evaluation complete (strictly isolated outside `src-tauri/`).
 **Pinned GPUI:** `gpui = "=0.3.0"`, `gpui_platform = "=0.3.0"`.
 **Terminal Host Protocol:** `waylode-ptyd` `PROTOCOL = 6` (`ptyd-v6.sock`).
-**Benchmark Data:** `docs/perf-data/stage1-gpui-terminal-bench.json` & `docs/perf-data/stage1-gpui-terminal-bench.md`.
+**Benchmark Data:** `docs/perf-data/stage1-ab-gpui-vs-xterm.{json,md}` (non-gating Linux Xvfb A/B reference) & `docs/perf-data/stage1-gpui-terminal-bench.{json,md}` (headless local-PTY baseline).
 
 ---
 
@@ -36,43 +36,46 @@ Executed via `./target/debug/waylode-gpui-term --local-pty-bench --bench-runs 7 
 
 > **Measurement Caveat:** These sandbox numbers measure the real OS PTY → `waylode-vt` → reply/probe pipeline in a `debug` build without an active GPU display swapchain. The chunk timing reflects `TerminalPaneState::feed(chunk)` processing per PTY read rather than GPU paint-to-paint frame intervals. Release builds reduce VT parse time further, while a live Metal window surface adds GPU rasterization and atlas memory overhead.
 
-### 2.2 Live-Window macOS Metal A/B (`webgl` vs `gpui`, `N >= 7` Interleaved Runs)
+### 2.2 Live-Window A/B (`xterm-webgl` vs `gpui`, `N >= 7` Interleaved Runs)
 
-**Status:** Harness and GPUI live repaint wiring complete; live macOS Metal capture pending on an attended macOS host (cannot be executed from headless Linux `x86_64`).
+**Status:** Unified cross-platform A/B harness (`scripts/stage1-ab-bench.mjs`) and GPUI live repaint wiring are complete. A 42-run release A/B capture (`7` interleaved ABBA rounds × `3` modes × `2` arms) was executed on Linux `x86_64` under `DISPLAY=:99` (`Xvfb` + software Vulkan/OpenGL `llvmpipe`, PR `#2279`) and is archived in `docs/perf-data/stage1-ab-gpui-vs-xterm.{json,md}` as **non-gating `UNDECIDED (fail-closed)`**. Hardware-GPU sign-off on an attended macOS Metal or hardware-accelerated Linux GPU host remains **pending** before Stage 2 approval.
 
-**Capture procedure (on macOS, same machine and display, release `waylode-gpui-term` vs shipping xterm.js WebGL pane):**
+**Hardware-GPU capture procedure (same machine and hardware-accelerated display, release `waylode-gpui-term` vs shipping xterm.js WebGL pane):**
 
 ```bash
-# 1. Build release waylode-gpui-term (isolated outside src-tauri/)
-cargo build --release --manifest-path crates/waylode-gpui-term/Cargo.toml
+# 1. Run 7 interleaved ABBA rounds across redraw, flood, and idle on a verified hardware GPU
+#    (builds release waylode-gpui-term outside src-tauri/ unless --skip-build is passed;
+#     exits 0=pass, 1=fail, 2=undecided/fail-closed)
+node scripts/stage1-ab-bench.mjs --runs 7
 
-# 2. Run 7 interleaved rounds (A B, B A, ...) for redraw, flood, and idle inside each live terminal session
-node scripts/tui-redraw-bench.mjs --mode redraw --arm webgl --transparency true \
-  --renderer-pid <webcontent_pid> --out tmp/stage1-ab.jsonl
-node scripts/tui-redraw-bench.mjs --mode redraw --arm gpui \
-  --renderer-pid <gpui_pid> --out tmp/stage1-ab.jsonl
-# Repeat with --mode flood and --mode idle for 7 interleaved rounds per arm
-
-# 3. Evaluate Stage 1 gate verdict and full spread (exits 0=ships, 1=misses, 2=undecided)
-node scripts/tui-redraw-bench.mjs --summarize tmp/stage1-ab.jsonl --baseline webgl --candidate gpui
+# 2. Re-summarize a saved report or JSONL log with fail-closed GPU & cadence-parity gating
+node scripts/stage1-ab-bench.mjs --summarize docs/perf-data/stage1-ab-gpui-vs-xterm.json \
+  --json-out docs/perf-data/stage1-ab-gpui-vs-xterm.json \
+  --md-out docs/perf-data/stage1-ab-gpui-vs-xterm.md
 ```
 
-| Metric (Arm) | min | p25 | median | p75 | iqr | p95 | max |
+> **Non-Gating Linux Xvfb Reference (`UNDECIDED (fail-closed)` — `docs/perf-data/stage1-ab-gpui-vs-xterm.json`):**
+> On the Linux `x86_64` VM (`DISPLAY=:99`, Xvfb + software Vulkan/OpenGL `llvmpipe`), GPUI wins **7 of 8** metrics (`0.00%` vs `14.64%` dropped frames, `4.16 ms` vs `31.23 ms` redraw DSR p95, `1.30 s` vs `5.25 s` main-thread CPU, `7.40` vs `5.29 MiB/s` flood throughput, `8.55 ms` vs `41.39 ms` flood DSR p95, `145.29` vs `344.17 MiB` RSS, and `2.07%` vs `16.05%` idle CPU).
+> On `redraw_frame_p95_ms` (`48.43 ms` vs `28.00 ms`), GPUI's idle calibrated `frame_period_ms` is already **`48.00 ms`** (`47.96–48.01 ms`, `0.00%` dropped frames) under software Vulkan on Xvfb, whereas WebKitGTK `requestAnimationFrame` paces `xterm-webgl` on a **`16.00 ms`** timer (`3.00x` cadence mismatch, exceeding the `1.25x` cadence-parity gate). Because both the display surface (`linux-xvfb-software`) and calibrated cadence fail closed, this run is recorded as **`UNDECIDED (fail-closed)`** (non-gating context only) until a verified hardware-GPU capture is run.
+
+| Metric (Arm) — Non-Gating Linux Xvfb Reference | min | p25 | median | p75 | iqr | p95 | max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Redraw main-thread CPU (s) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Redraw main-thread CPU (s) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Redraw frame p95 (ms) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Redraw frame p95 (ms) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Redraw dropped-frame fraction — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Redraw dropped-frame fraction — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| DSR input latency proxy p95 (ms) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| DSR input latency proxy p95 (ms) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Resident memory RSS (MiB) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Resident memory RSS (MiB) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Flood throughput (MiB/s) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Flood throughput (MiB/s) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Idle CPU (% of 1 core) — `webgl` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Idle CPU (% of 1 core) — `gpui` | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Redraw main-thread CPU (s) — `xterm-webgl` | 5.0700 | 5.1500 | **5.2500** | 5.4750 | 0.3250 | 5.6380 | 5.6800 |
+| Redraw main-thread CPU (s) — `gpui` | 1.2700 | 1.2850 | **1.3000** | 1.3450 | 0.0600 | 1.4900 | 1.5500 |
+| Redraw frame p95 (ms) — `xterm-webgl` *(16.00 ms idle rAF)* | 27.0000 | 28.0000 | **28.0000** | 31.5000 | 3.5000 | 34.0000 | 34.0000 |
+| Redraw frame p95 (ms) — `gpui` *(48.00 ms software-Vulkan floor)* | 48.3400 | 48.3800 | **48.4300** | 48.5100 | 0.1300 | 48.5680 | 48.5800 |
+| Redraw dropped-frame fraction — `xterm-webgl` | 0.1001 | 0.1263 | **0.1464** | 0.1960 | 0.0696 | 0.2597 | 0.2813 |
+| Redraw dropped-frame fraction — `gpui` | 0.0000 | 0.0000 | **0.0000** | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| Redraw DSR input latency p95 (ms) — `xterm-webgl` | 27.6561 | 28.6839 | **31.2342** | 34.8928 | 6.2089 | 151.4874 | 201.3631 |
+| Redraw DSR input latency p95 (ms) — `gpui` | 3.3618 | 3.4680 | **4.1619** | 4.7096 | 1.2416 | 5.4945 | 5.6663 |
+| Resident memory RSS (MiB) — `xterm-webgl` | 339.0547 | 341.6582 | **344.1680** | 346.0391 | 4.3809 | 347.3110 | 347.7188 |
+| Resident memory RSS (MiB) — `gpui` | 145.1367 | 145.2461 | **145.2852** | 145.5606 | 0.3144 | 145.6926 | 145.7031 |
+| Flood throughput (MiB/s) — `xterm-webgl` | 5.2301 | 5.2730 | **5.2868** | 5.3305 | 0.0575 | 5.4261 | 5.4492 |
+| Flood throughput (MiB/s) — `gpui` | 6.9380 | 7.3779 | **7.4029** | 7.4984 | 0.1205 | 7.5405 | 7.5584 |
+| Flood DSR input latency p95 (ms) — `xterm-webgl` | 0.4008 | 3.8057 | **41.3936** | 46.3259 | 42.5202 | 54.6145 | 56.8413 |
+| Flood DSR input latency p95 (ms) — `gpui` | 4.1888 | 6.7566 | **8.5530** | 9.7171 | 2.9605 | 12.1293 | 12.8873 |
+| Idle CPU (% of 1 core) — `xterm-webgl` | 15.9542 | 16.0260 | **16.0543** | 16.1772 | 0.1511 | 16.3724 | 16.4213 |
+| Idle CPU (% of 1 core) — `gpui` | 1.9655 | 2.0318 | **2.0652** | 2.1485 | 0.1166 | 2.3290 | 2.3993 |
 
 ---
 
@@ -102,7 +105,7 @@ node scripts/tui-redraw-bench.mjs --summarize tmp/stage1-ab.jsonl --baseline web
 ## 5. Stage 2 Exit Criteria (Before Any `src-tauri` Integration)
 
 Before promoting GPUI beyond this isolated crate:
-1. Execute the `N >= 7` interleaved live-window macOS Metal A/B runs (`redraw`, `flood`, and `idle`) using `scripts/tui-redraw-bench.mjs --arm webgl|gpui --renderer-pid <pid>` and `--summarize ... --baseline webgl --candidate gpui`, populate Section 2.2 with the measured spread table, and verify an exit-0 verdict.
+1. Execute the `N >= 7` interleaved live-window hardware-GPU A/B runs (`redraw`, `flood`, and `idle`) via `node scripts/stage1-ab-bench.mjs --runs 7` on an attended macOS Metal or hardware-accelerated Linux GPU host, verify `live_display_verified: true` with matched idle cadences (ratio <= `1.25`), and confirm an exit-0 (`PASS`) verdict.
 2. Validate macOS Japanese/Chinese/Korean IME composition (`EntityInputHandler`) and VoiceOver AccessKit navigation in a live window.
 3. Resolve the Windows `waylode-ptyd` transport story (named pipes + ConPTY) or explicitly scope GPUI terminal hosting to Unix first.
 4. Keep non-terminal workbench panes (Markdown/Mermaid/Code/Diff/Tasks) in the existing Svelte + `packages/waylode-core` architecture unless a separate Stage 3 cost/benefit review justifies replacing them.

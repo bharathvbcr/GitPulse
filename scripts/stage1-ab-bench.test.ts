@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -28,8 +28,10 @@ import {
   evaluateStage1Verdict,
   FLOOD_YIELD_CHUNK_BYTES,
   MIN_DSR_SAMPLES,
+  MAX_CADENCE_RATIO,
   MIN_RUNS,
   MODES,
+  parseCliArgs,
   parseClock,
   parseFrameReplies,
   parseLinuxProcStat,
@@ -361,16 +363,155 @@ describe("stage1-ab-bench: live display surface guard", () => {
     expect(checkLiveDisplayEnvironment({ platform: "win32", env: {} }).ok).toBe(false);
   });
 
-  it("accepts active macOS Metal and Linux Wayland/X11 surfaces", () => {
+  it("accepts active macOS Metal and Linux Wayland/X11 surfaces with accurate GPU verification", () => {
     expect(
       checkLiveDisplayEnvironment({ platform: "darwin", env: {}, hasWindowServer: true }),
-    ).toEqual({ ok: true, surface: "macos-metal" });
+    ).toEqual({
+      ok: true,
+      surface: "macos-metal",
+      live_display_verified: true,
+      renderer_backend: "macos-metal",
+      software_renderer_detected: false,
+    });
+    // Missing Linux probe tools fail closed on live_display_verified rather than assuming a hardware GPU.
     expect(
       checkLiveDisplayEnvironment({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" } }),
-    ).toEqual({ ok: true, surface: "linux-wayland" });
+    ).toEqual({
+      ok: true,
+      surface: "linux-wayland",
+      live_display_verified: false,
+      renderer_backend: "unverified",
+      software_renderer_detected: false,
+    });
     expect(
       checkLiveDisplayEnvironment({ platform: "linux", env: { DISPLAY: ":0" } }),
-    ).toEqual({ ok: true, surface: "linux-x11" });
+    ).toEqual({
+      ok: true,
+      surface: "linux-x11",
+      live_display_verified: false,
+      renderer_backend: "unverified",
+      software_renderer_detected: false,
+    });
+
+    // Confirmed hardware GPU on Linux sets live_display_verified: true even when lavapipe is co-installed.
+    const multiGpuVulkan = [
+      "Devices:",
+      "GPU0:",
+      "  deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+      "  deviceName = NVIDIA GeForce RTX 4090",
+      "GPU1:",
+      "  deviceType = PHYSICAL_DEVICE_TYPE_CPU",
+      "  deviceName = llvmpipe (LLVM 15.0.7, 256 bits)",
+    ].join("\n");
+    const hwGlx = [
+      "direct rendering: Yes",
+      "OpenGL renderer string: NVIDIA GeForce RTX 4090/PCIe/SSE2",
+    ].join("\n");
+    expect(
+      checkLiveDisplayEnvironment({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        psOutput: "  100 Xorg /usr/lib/xorg/Xorg :0 -seat seat0",
+        vulkaninfoOutput: multiGpuVulkan,
+        glxinfoOutput: hwGlx,
+      }),
+    ).toEqual({
+      ok: true,
+      surface: "linux-x11",
+      live_display_verified: true,
+      renderer_backend: "vulkan:NVIDIA GeForce RTX 4090 / opengl:NVIDIA GeForce RTX 4090/PCIe/SSE2",
+      software_renderer_detected: false,
+    });
+  });
+
+  it("rejects Linux Xvfb displays and software Vulkan/OpenGL drivers by default", () => {
+    const xvfbPs = " 4123 Xvfb /usr/bin/Xvfb :99 -screen 0 1280x720x24";
+    const xvfbCheck = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":99" },
+      psOutput: xvfbPs,
+    });
+    expect(xvfbCheck.ok).toBe(false);
+    expect(xvfbCheck.surface).toBe("linux-xvfb-software");
+    expect(xvfbCheck.live_display_verified).toBe(false);
+    expect(xvfbCheck.software_renderer_detected).toBe(true);
+    expect(xvfbCheck.reason).toContain("Xvfb");
+
+    const xdpyinfoCheck = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":99.0" },
+      xdpyinfoOutput: "name of display: :99.0\nvendor string: X.Org Virtual Framebuffer (Xvfb)\n",
+    });
+    expect(xdpyinfoCheck.ok).toBe(false);
+    expect(xdpyinfoCheck.software_renderer_detected).toBe(true);
+
+    const xauthCheck = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":99", XAUTHORITY: "/tmp/xvfb-run.abc123/Xauthority" },
+    });
+    expect(xauthCheck.ok).toBe(false);
+    expect(xauthCheck.software_renderer_detected).toBe(true);
+
+    const lavapipeVulkan = [
+      "GPU0:",
+      "  deviceType = PHYSICAL_DEVICE_TYPE_CPU",
+      "  deviceName = llvmpipe (LLVM 15.0.7, 256 bits)",
+      "  driverName = lavapipe",
+    ].join("\n");
+    const vulkanCheck = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":99" },
+      vulkaninfoOutput: lavapipeVulkan,
+    });
+    expect(vulkanCheck.ok).toBe(false);
+    expect(vulkanCheck.live_display_verified).toBe(false);
+    expect(vulkanCheck.software_renderer_detected).toBe(true);
+    expect(vulkanCheck.reason).toContain("llvmpipe");
+
+    for (const driver of ["llvmpipe", "softpipe", "swrast", "SwiftShader"]) {
+      const glxCheck = checkLiveDisplayEnvironment({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        glxinfoOutput: `Accelerated: no\nOpenGL renderer string: ${driver} (LLVM 15)\n`,
+      });
+      expect(glxCheck.ok).toBe(false);
+      expect(glxCheck.live_display_verified).toBe(false);
+      expect(glxCheck.software_renderer_detected).toBe(true);
+      expect(glxCheck.reason).toContain(driver);
+    }
+
+    const envSwCheck = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":0", LIBGL_ALWAYS_SOFTWARE: "1" },
+    });
+    expect(envSwCheck.ok).toBe(false);
+    expect(envSwCheck.live_display_verified).toBe(false);
+    expect(envSwCheck.software_renderer_detected).toBe(true);
+    expect(envSwCheck.reason).toContain("LIBGL_ALWAYS_SOFTWARE=1");
+  });
+
+  it("allows diagnostic runs under --allow-software-display while marking provenance unverified", () => {
+    const cli = parseCliArgs(["--runs", "7", "--allow-software-display"]);
+    expect(cli.allowSoftwareDisplay).toBe("true");
+
+    const allowed = checkLiveDisplayEnvironment({
+      platform: "linux",
+      env: { DISPLAY: ":99" },
+      allowSoftwareDisplay: true,
+      psOutput: " 4123 Xvfb /usr/bin/Xvfb :99 -screen 0 1280x720x24",
+      vulkaninfoOutput: "GPU0:\n  deviceType = PHYSICAL_DEVICE_TYPE_CPU\n  deviceName = llvmpipe\n",
+    });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.surface).toBe("linux-xvfb-software");
+    expect(allowed.live_display_verified).toBe(false);
+    expect(allowed.software_renderer_detected).toBe(true);
+    expect(allowed.renderer_backend).toContain("llvmpipe");
+    expect(allowed.renderer_backend).toContain("Xvfb");
+
+    // Completely headless Linux still fails closed even with --allow-software-display.
+    expect(
+      checkLiveDisplayEnvironment({ platform: "linux", env: {}, allowSoftwareDisplay: true }).ok,
+    ).toBe(false);
   });
 });
 
@@ -490,6 +631,71 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     const notInterleaved = evaluateStage1Verdict({ ...baseLiveInput(), runs: blocked });
     expect(notInterleaved.passed).toBe(false);
     expect(notInterleaved.reasons.join(" ")).toContain("not interleaved");
+
+    // Software-rendered --allow-software-display runs must never pass Stage 1.
+    const softwareDisplay = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      platform: "linux",
+      arch: "x64",
+      display_surface: "linux-xvfb-software",
+      live_display_verified: false,
+      renderer_backend: "vulkan:llvmpipe (Xvfb DISPLAY=:99)",
+      software_renderer_detected: true,
+    });
+    expect(softwareDisplay.status).toBe("undecided");
+    expect(softwareDisplay.decided).toBe(false);
+    expect(softwareDisplay.passed).toBe(false);
+    expect(softwareDisplay.reasons.join(" ")).toContain("linux-xvfb-software");
+  });
+
+  it("returns undecided when calibrated idle frame_period_ms diverges by >25% and preserves pass/fail within parity", () => {
+    expect(MAX_CADENCE_RATIO).toBe(1.25);
+
+    // 48.00 ms GPUI software Vulkan floor vs 16.00 ms xterm-webgl rAF -> 3.00x > 1.25x -> undecided.
+    const mismatched = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { frame_period_ms: 48.0, frame_p95_ms: 48.43 },
+        "redraw/xterm-webgl": { frame_period_ms: 16.0, frame_p95_ms: 28.0 },
+      }),
+    });
+    expect(mismatched.status).toBe("undecided");
+    expect(mismatched.decided).toBe(false);
+    expect(mismatched.passed).toBe(false);
+    expect(mismatched.reasons.join(" ")).toContain("frame_period_ms");
+    expect(mismatched.reasons.join(" ")).toContain("3.00x");
+
+    // Reverse direction (16.00 ms vs 48.00 ms) also fails closed as undecided.
+    const reverseMismatch = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { frame_period_ms: 16.0 },
+        "redraw/xterm-webgl": { frame_period_ms: 48.0 },
+      }),
+    });
+    expect(reverseMismatch.status).toBe("undecided");
+    expect(reverseMismatch.decided).toBe(false);
+
+    // Exact 1.25x boundary (20.00 ms vs 16.00 ms) is permitted and still decides pass/fail.
+    const atBoundaryPass = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { frame_period_ms: 20.0, frame_p95_ms: 19.5 },
+        "redraw/xterm-webgl": { frame_period_ms: 16.0, frame_p95_ms: 19.8 },
+      }),
+    });
+    expect(atBoundaryPass.status).toBe("pass");
+    expect(atBoundaryPass.decided).toBe(true);
+
+    const aboveBoundary = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { frame_period_ms: 20.1 },
+        "redraw/xterm-webgl": { frame_period_ms: 16.0 },
+      }),
+    });
+    expect(aboveBoundary.status).toBe("undecided");
+    expect(aboveBoundary.decided).toBe(false);
   });
 
   it("fails with clear reasons when GPUI regresses on frame time, DSR, flood, RSS, or idle CPU", () => {
@@ -584,9 +790,15 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(raisedFloor.reasons.join(" ")).toContain("fewer than 25 DSR samples");
   });
 
-  it("renders unified JSON and Markdown reports with spread tables, DSR n column, and plain GPUI tradeoffs", () => {
-    const report = buildUnifiedReport(baseLiveInput());
+  it("renders unified JSON and Markdown reports with spread tables, DSR n column, renderer provenance, and plain GPUI tradeoffs", () => {
+    const report = buildUnifiedReport({
+      ...baseLiveInput(),
+      renderer_backend: "macos-metal",
+      software_renderer_detected: false,
+    });
     expect(report.schema_version).toBe(1);
+    expect(report.renderer_backend).toBe("macos-metal");
+    expect(report.software_renderer_detected).toBe(false);
     expect(report.verdict.passed).toBe(true);
     expect(report.summary.rss_mib.gpui?.median).toBe(38.5);
     expect(report.summary.rss_mib["xterm-webgl"]?.median).toBe(142);
@@ -611,6 +823,7 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(redrawRow).toContain("| 3.10 | 60 | n/a |");
     expect(floodRow).toContain("| 4.40 | 20 | 95.00 |");
     expect(idleRow).toContain("| n/a | n/a | n/a |");
+    expect(md).toContain("Renderer**: `macos-metal` | Software renderer detected: `false`");
     // Verify plain-language GPUI strengths and weaknesses are present verbatim.
     for (const s of STAGE1_GPUI_TRADEOFFS.strengths) expect(md).toContain(s);
     for (const w of STAGE1_GPUI_TRADEOFFS.weaknesses) expect(md).toContain(w);
@@ -619,6 +832,38 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(md).toContain("packages/waylode-core");
     expect(md).toContain("vendored Tauri fork");
     expect(md).toContain("Windows waylode-ptyd transport gap");
+  });
+
+  it("re-summarizes the committed Linux Xvfb baseline as UNDECIDED with exit code 2", () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-summarize-"));
+    const jsonOut = path.join(workDir, "report.json");
+    const mdOut = path.join(workDir, "report.md");
+    const baselinePath = path.join(REPO_ROOT, "docs", "perf-data", "stage1-ab-gpui-vs-xterm.json");
+    const scriptPath = path.join(REPO_ROOT, "scripts", "stage1-ab-bench.mjs");
+    try {
+      let exitCode = 0;
+      let stdout = "";
+      try {
+        stdout = execFileSync(
+          process.execPath,
+          [scriptPath, "--summarize", baselinePath, "--json-out", jsonOut, "--md-out", mdOut],
+          { encoding: "utf8" },
+        );
+      } catch (err) {
+        const execErr = err as { status?: number; stdout?: string };
+        exitCode = execErr.status ?? 1;
+        stdout = String(execErr.stdout ?? "");
+      }
+      expect(exitCode).toBe(2);
+      const verdict = JSON.parse(stdout) as { status: string; decided: boolean; passed: boolean; reasons: string[] };
+      expect(verdict.status).toBe("undecided");
+      expect(verdict.decided).toBe(false);
+      expect(verdict.passed).toBe(false);
+      expect(verdict.reasons.join(" ")).toContain("linux-xvfb-software");
+      expect(verdict.reasons.join(" ")).toContain("frame_period_ms");
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 });
 
