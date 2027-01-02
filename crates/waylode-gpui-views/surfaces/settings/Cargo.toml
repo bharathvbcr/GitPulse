@@ -1,0 +1,23 @@
+[package]
+name = "waylode-gpui-settings"
+version = "0.2.0-beta.2"
+edition = "2021"
+rust-version = "1.100"
+description = "Native GPUI views of Waylode: settings, first run, diagnostics and updates"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = []
+# Real repositories, through the headless library of the app.
+waylode-backend = ["dep:waylode", "waylode-gpui-views/waylode-backend"]
+
+[dependencies]
+waylode-gpui-views = { workspace = true }
+waylode = { workspace = true, optional = true }
+gpui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

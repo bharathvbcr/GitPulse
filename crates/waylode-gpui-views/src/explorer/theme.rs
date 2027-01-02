@@ -41,7 +41,7 @@ impl TokenKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub bg: Hsla,
     pub surface: Hsla,
