@@ -41,11 +41,9 @@ pub fn codex_policy_for_mode(
         // sandbox Codex edits files without asking anyone.
         "ask" => Ok((CodexApprovalPolicy::OnRequest, CodexSandboxMode::ReadOnly)),
         "plan" => Ok((CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)),
-        "edit" => Ok((
-            CodexApprovalPolicy::OnFailure,
-            CodexSandboxMode::WorkspaceWrite,
-        )),
-        "preapproved" | "auto_review" => Ok((
+        // `"edit"` matches `workbench::terminal_command::policy` (`--ask-for-approval on-request`)
+        // so approval requests pass through Mavi's approval gate and never relax below `"preapproved"`.
+        "edit" | "preapproved" | "auto_review" => Ok((
             CodexApprovalPolicy::OnRequest,
             CodexSandboxMode::WorkspaceWrite,
         )),
@@ -1585,6 +1583,34 @@ mod tests {
     }
 
     #[test]
+    fn delegation_never_relaxes_codex_policy_or_sandbox() {
+        use crate::delegation::{allows_more, DelegateBackend, MODES};
+        for parent in MODES {
+            let (parent_policy, parent_sandbox) =
+                codex_policy_for_mode(parent, parent == "bypass").unwrap();
+            for child in MODES {
+                if allows_more(DelegateBackend::Codex, child, parent) {
+                    continue;
+                }
+                let (child_policy, child_sandbox) =
+                    codex_policy_for_mode(child, child == "bypass").unwrap();
+                assert!(
+                    !child_sandbox.is_relaxation_from(parent_sandbox),
+                    "delegation permits Codex `{parent}` -> `{child}`, relaxing sandbox {parent_sandbox:?} -> {child_sandbox:?}"
+                );
+                // `"inspect"` intentionally pairs `Never` with `ReadOnly` so Codex
+                // never prompts for write escalations.
+                if child != "inspect" {
+                    assert!(
+                        !child_policy.is_relaxation_from(parent_policy),
+                        "delegation permits Codex `{parent}` -> `{child}`, relaxing approval policy {parent_policy:?} -> {child_policy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn codex_policy_mapping_enforces_bypass_acknowledgement() {
         assert_eq!(
             codex_policy_for_mode("ask", false).unwrap(),
@@ -1597,7 +1623,7 @@ mod tests {
         assert_eq!(
             codex_policy_for_mode("edit", false).unwrap(),
             (
-                CodexApprovalPolicy::OnFailure,
+                CodexApprovalPolicy::OnRequest,
                 CodexSandboxMode::WorkspaceWrite
             )
         );
