@@ -924,3 +924,439 @@ fn cli_rejects_missing_trusted_dir_and_pin_binary_values() {
         );
     }
 }
+
+#[test]
+fn client_fd_socketpair_serves_portable_user_owned_daemons_without_filesystem_socket() {
+    use waylode_cred_broker::supervisor::{BrokerSupervisor, DaemonRole};
+
+    // Simulate a portable user-owned install under ~/.local/bin (non-root-owned dir).
+    let dir = TestTempDir::new();
+    let local_bin = dir.path().join(".local").join("bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let portable_broker = local_bin.join("waylode-cred-broker");
+    std::fs::copy(env!("CARGO_BIN_EXE_waylode-cred-broker"), &portable_broker).unwrap();
+    std::fs::set_permissions(&portable_broker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Launch with zero --socket path and per-daemon bound socketpair descriptors.
+    // Even though sample_bundle_json() configures per-scope role_tokens, supervised
+    // socketpair clients authenticate via their immutable bound descriptor without
+    // passing env-var role tokens.
+    let mut supervisor = BrokerSupervisor::launch(
+        &portable_broker,
+        sample_bundle_json().as_bytes(),
+        &[
+            DaemonRole::Wayloded,
+            DaemonRole::WaylodeMcp,
+            DaemonRole::Manvi,
+            DaemonRole::Admin,
+        ],
+    )
+    .expect("launch broker with --client-fd bindings");
+
+    // Verify no filesystem socket was created anywhere under the portable directory.
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        assert_ne!(
+            entry.path().extension().and_then(|e| e.to_str()),
+            Some("sock"),
+            "no filesystem socket should be created in --client-fd mode"
+        );
+    }
+
+    let mut wayloded = supervisor
+        .take_client_stream(DaemonRole::Wayloded)
+        .expect("wayloded stream");
+    let mut mcp = supervisor
+        .take_client_stream(DaemonRole::WaylodeMcp)
+        .expect("waylode-mcp stream");
+    let mut manvi = supervisor
+        .take_client_stream(DaemonRole::Manvi)
+        .expect("manvi stream");
+    let mut admin = supervisor
+        .take_client_stream(DaemonRole::Admin)
+        .expect("admin stream");
+
+    for s in [&wayloded, &mcp, &manvi, &admin] {
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    }
+
+    // 1. wayloded receives all four secret scopes without role_token, cannot rotate.
+    let anchor = rpc(
+        &mut wayloded,
+        serde_json::json!({
+            "op": "get",
+            "scope": "trust_anchor",
+            "key": "account-identity-ed25519-pub"
+        }),
+    );
+    assert!(
+        anchor.ok,
+        "wayloded trust_anchor failed: {:?}",
+        anchor.error
+    );
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+    assert_eq!(anchor.value.as_deref(), Some(expected_b64.as_str()));
+
+    let wayloded_rotate = rpc(
+        &mut wayloded,
+        serde_json::json!({"op": "rotate", "bundle": {}}),
+    );
+    assert!(!wayloded_rotate.ok);
+    assert_eq!(wayloded_rotate.code.as_deref(), Some("unauthorized"));
+
+    // 2. waylode-mcp is bound strictly to claude_key,forge_token:
+    //    succeeds on both without role_token, fails closed on trust_anchor and manvi_provider.
+    let mcp_ping = rpc(&mut mcp, serde_json::json!({"op": "ping"}));
+    assert!(mcp_ping.ok);
+    assert_eq!(
+        mcp_ping.scopes.unwrap(),
+        vec!["claude_key".to_string(), "forge_token".to_string()]
+    );
+
+    let mcp_claude = rpc(
+        &mut mcp,
+        serde_json::json!({"op": "get", "scope": "claude_key", "key": "api_key"}),
+    );
+    assert!(mcp_claude.ok);
+    assert_eq!(
+        mcp_claude.value.as_deref(),
+        Some("sk-ant-api03-BrokerTestKey0123456789abcdef")
+    );
+
+    let mcp_forge = rpc(
+        &mut mcp,
+        serde_json::json!({
+            "op": "get",
+            "scope": "forge_token",
+            "key": "dev.vbcr.waylode.github/octocat"
+        }),
+    );
+    assert!(mcp_forge.ok);
+    assert_eq!(
+        mcp_forge.value.as_deref(),
+        Some("token-forge-broker-secret-012345")
+    );
+
+    for (forbidden_scope, key) in [
+        ("trust_anchor", "account-identity-ed25519-pub"),
+        ("manvi_provider", "anthropic"),
+    ] {
+        let denied_get = rpc(
+            &mut mcp,
+            serde_json::json!({"op": "get", "scope": forbidden_scope, "key": key}),
+        );
+        assert!(
+            !denied_get.ok,
+            "waylode-mcp must fail closed on {forbidden_scope} get"
+        );
+        assert_eq!(denied_get.code.as_deref(), Some("forbidden_scope"));
+        assert!(denied_get.value.is_none());
+        assert!(denied_get.values.is_none());
+
+        let denied_exists = rpc(
+            &mut mcp,
+            serde_json::json!({"op": "exists", "scope": forbidden_scope, "key": key}),
+        );
+        assert!(
+            !denied_exists.ok,
+            "waylode-mcp must fail closed on {forbidden_scope} exists"
+        );
+        assert_eq!(denied_exists.code.as_deref(), Some("forbidden_scope"));
+        assert!(denied_exists.present.is_none());
+    }
+
+    // 3. manvi is bound strictly to manvi_provider.
+    let manvi_ok = rpc(
+        &mut manvi,
+        serde_json::json!({"op": "get", "scope": "manvi_provider", "key": "anthropic"}),
+    );
+    assert!(manvi_ok.ok);
+    assert_eq!(
+        manvi_ok
+            .values
+            .as_ref()
+            .and_then(|m| m.get("ANTHROPIC_API_KEY"))
+            .map(String::as_str),
+        Some("sk-ant-api03-ManviBrokerKey0123456789abcdef")
+    );
+
+    let manvi_denied = rpc(
+        &mut manvi,
+        serde_json::json!({"op": "get", "scope": "claude_key", "key": "api_key"}),
+    );
+    assert!(!manvi_denied.ok);
+    assert_eq!(manvi_denied.code.as_deref(), Some("forbidden_scope"));
+
+    // 4. Dedicated admin descriptor rotates credentials in memory without role_token,
+    //    cannot read secret scopes itself, and waylode-mcp observes the rotated key.
+    let admin_read = rpc(
+        &mut admin,
+        serde_json::json!({"op": "get", "scope": "claude_key", "key": "api_key"}),
+    );
+    assert!(!admin_read.ok);
+    assert_eq!(admin_read.code.as_deref(), Some("forbidden_scope"));
+
+    let rotated = rpc(
+        &mut admin,
+        serde_json::json!({
+            "op": "rotate",
+            "bundle": {
+                "claude_keys": {
+                    "api_key": "sk-ant-api03-SocketpairRotated0123456789"
+                }
+            }
+        }),
+    );
+    assert!(
+        rotated.ok,
+        "admin socketpair rotate failed: {:?}",
+        rotated.error
+    );
+    assert_eq!(rotated.rotated, Some(true));
+
+    let mcp_after = rpc(
+        &mut mcp,
+        serde_json::json!({"op": "get", "scope": "claude_key", "key": "api_key"}),
+    );
+    assert!(mcp_after.ok);
+    assert_eq!(
+        mcp_after.value.as_deref(),
+        Some("sk-ant-api03-SocketpairRotated0123456789")
+    );
+
+    drop(wayloded);
+    drop(mcp);
+    drop(manvi);
+    drop(admin);
+
+    // 5. SIGTERM terminates cleanly.
+    let status = supervisor.shutdown().expect("shutdown broker");
+    assert!(
+        status.success(),
+        "broker should exit cleanly on SIGTERM (got {status:?})"
+    );
+}
+
+#[test]
+fn bound_socketpair_enforces_uid_and_denied_binaries_and_supervisor_isolates_children() {
+    use waylode_cred_broker::server::{handle_request_with_scopes, BoundScopes};
+    use waylode_cred_broker::supervisor::{spawn_agent_lane, BrokerSupervisor, DaemonRole};
+
+    let bundle = SecretBundle::read_once(&mut Cursor::new(sample_bundle_json())).unwrap();
+    let store = SecretStore::new(bundle);
+    let policy = PeerPolicy::for_uid(1000);
+    let all_scopes =
+        BoundScopes::parse_csv("trust_anchor,claude_key,forge_token,manvi_provider,admin").unwrap();
+
+    // 1. DENIED_BINARIES (including unlinked variants) are ALWAYS rejected on bound socketpairs.
+    for denied in [
+        "waylode-hook",
+        "waylode-ptyd",
+        "gitpulse-hook",
+        "waylode-hook (deleted)",
+        "waylode-ptyd (deleted)",
+    ] {
+        let peer = PeerIdentity {
+            uid: 1000,
+            gid: 1000,
+            pid: Some(4242),
+            exe_path: Some(format!("/home/user/.local/bin/{denied}").into()),
+            exe_name: Some(denied.into()),
+        };
+        let ping =
+            handle_request_with_scopes(Request::Ping, &peer, &policy, &store, Some(&all_scopes));
+        assert!(!ping.ok, "{denied} must be denied Ping on bound socketpair");
+        assert_eq!(ping.code.as_deref(), Some("unauthorized"));
+
+        let get = handle_request_with_scopes(
+            Request::Get {
+                scope: Scope::ClaudeKey,
+                key: "api_key".into(),
+                role_token: None,
+            },
+            &peer,
+            &policy,
+            &store,
+            Some(&all_scopes),
+        );
+        assert!(!get.ok, "{denied} must be denied Get on bound socketpair");
+        assert_eq!(get.code.as_deref(), Some("forbidden_scope"));
+        assert!(get.value.is_none());
+
+        let rot = handle_request_with_scopes(
+            Request::Rotate {
+                bundle: Default::default(),
+                role_token: None,
+            },
+            &peer,
+            &policy,
+            &store,
+            Some(&all_scopes),
+        );
+        assert!(
+            !rot.ok,
+            "{denied} must be denied Rotate on bound socketpair"
+        );
+        assert_eq!(rot.code.as_deref(), Some("unauthorized"));
+    }
+
+    // 2. Wrong UID is ALWAYS rejected on bound socketpairs.
+    let wrong_uid_peer = PeerIdentity {
+        uid: 1001,
+        gid: 1001,
+        pid: Some(5001),
+        exe_path: Some("/home/user/.local/bin/wayloded".into()),
+        exe_name: Some("wayloded".into()),
+    };
+    let get = handle_request_with_scopes(
+        Request::Get {
+            scope: Scope::ClaudeKey,
+            key: "api_key".into(),
+            role_token: None,
+        },
+        &wrong_uid_peer,
+        &policy,
+        &store,
+        Some(&all_scopes),
+    );
+    assert!(!get.ok);
+    assert_eq!(get.code.as_deref(), Some("forbidden_scope"));
+
+    // 3. Supervisor refuses to grant descriptors to denied binaries, sets FD + FD_ONLY
+    //    for authorized daemons, and strips all broker env vars from agent-lane children.
+    let mut supervisor = BrokerSupervisor::launch(
+        Path::new(env!("CARGO_BIN_EXE_waylode-cred-broker")),
+        sample_bundle_json().as_bytes(),
+        &[DaemonRole::WaylodeMcp, DaemonRole::Manvi],
+    )
+    .expect("launch broker");
+
+    for denied_bin in [
+        "/usr/local/bin/waylode-hook",
+        "/home/u/.local/bin/waylode-ptyd",
+    ] {
+        let mut cmd = std::process::Command::new(denied_bin);
+        let err = supervisor
+            .spawn_daemon(DaemonRole::WaylodeMcp, &mut cmd)
+            .expect_err("denied binary must be refused a broker descriptor");
+        assert!(err.contains("denied binary"), "unexpected error: {err}");
+    }
+
+    // Spawn an authorized child for Manvi and verify MANVI_CRED_BROKER_FD + FD_ONLY=1
+    // are set, WAYLODE_CRED_BROKER_* are stripped, and the FD is actually open.
+    let mut manvi_cmd = std::process::Command::new("/bin/sh");
+    manvi_cmd
+        .args([
+            "-c",
+            "printf 'FD=%s;FD_ONLY=%s;SOCK=%s;TOK=%s;WFD=%s\\n' \
+             \"${MANVI_CRED_BROKER_FD:-}\" \
+             \"${MANVI_CRED_BROKER_FD_ONLY:-}\" \
+             \"${MANVI_CRED_BROKER_SOCKET:-}\" \
+             \"${MANVI_CRED_BROKER_TOKEN:-}\" \
+             \"${WAYLODE_CRED_BROKER_FD:-}\"",
+        ])
+        .env("MANVI_CRED_BROKER_SOCKET", "/tmp/leaked.sock")
+        .env("MANVI_CRED_BROKER_TOKEN", "leaked-token")
+        .env("WAYLODE_CRED_BROKER_FD", "99")
+        .stdout(std::process::Stdio::piped());
+    let manvi_out = supervisor
+        .spawn_daemon(DaemonRole::Manvi, &mut manvi_cmd)
+        .expect("spawn manvi")
+        .wait_with_output()
+        .expect("wait manvi");
+    assert!(manvi_out.status.success());
+    let manvi_stdout = String::from_utf8_lossy(&manvi_out.stdout);
+    assert!(
+        manvi_stdout.contains("FD_ONLY=1;SOCK=;TOK=;WFD="),
+        "unexpected manvi env: {manvi_stdout}"
+    );
+    assert!(
+        !manvi_stdout.starts_with("FD=;"),
+        "MANVI_CRED_BROKER_FD must be populated: {manvi_stdout}"
+    );
+
+    // Spawn an agent-lane child and verify all broker env vars are stripped.
+    let mut agent_cmd = std::process::Command::new("/bin/sh");
+    agent_cmd
+        .args([
+            "-c",
+            "printf 'W=%s:%s:%s:%s;M=%s:%s:%s:%s\\n' \
+             \"${WAYLODE_CRED_BROKER_SOCKET:-}\" \
+             \"${WAYLODE_CRED_BROKER_FD:-}\" \
+             \"${WAYLODE_CRED_BROKER_TOKEN:-}\" \
+             \"${WAYLODE_CRED_BROKER_FD_ONLY:-}\" \
+             \"${MANVI_CRED_BROKER_SOCKET:-}\" \
+             \"${MANVI_CRED_BROKER_FD:-}\" \
+             \"${MANVI_CRED_BROKER_TOKEN:-}\" \
+             \"${MANVI_CRED_BROKER_FD_ONLY:-}\"",
+        ])
+        .env("WAYLODE_CRED_BROKER_SOCKET", "/tmp/a.sock")
+        .env("WAYLODE_CRED_BROKER_FD", "7")
+        .env("WAYLODE_CRED_BROKER_TOKEN", "secret")
+        .env("WAYLODE_CRED_BROKER_FD_ONLY", "1")
+        .env("MANVI_CRED_BROKER_SOCKET", "/tmp/b.sock")
+        .env("MANVI_CRED_BROKER_FD", "8")
+        .env("MANVI_CRED_BROKER_TOKEN", "secret2")
+        .env("MANVI_CRED_BROKER_FD_ONLY", "1")
+        .stdout(std::process::Stdio::piped());
+    let agent_out = spawn_agent_lane(&mut agent_cmd)
+        .expect("spawn agent lane")
+        .wait_with_output()
+        .expect("wait agent lane");
+    assert!(agent_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&agent_out.stdout).trim(),
+        "W=:::;M=:::"
+    );
+
+    let _ = supervisor.shutdown();
+}
+
+#[test]
+fn cli_version_and_invalid_client_fd_flags() {
+    let bin = env!("CARGO_BIN_EXE_waylode-cred-broker");
+
+    for flag in ["--version", "-V"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("spawn --version");
+        assert!(out.status.success(), "{flag} must exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with("waylode-cred-broker "),
+            "unexpected version output: {stdout}"
+        );
+    }
+
+    let invalid_cases: &[&[&str]] = &[
+        &["--stdin"],
+        &["--stdin", "--client-fd"],
+        &["--stdin", "--client-fd", "4"],
+        &["--stdin", "--client-fd", "2:claude_key"],
+        &["--stdin", "--client-fd", "4:"],
+        &["--stdin", "--client-fd", "4:claude_key,"],
+        &["--stdin", "--client-fd", "4:unknown_scope"],
+        &[
+            "--stdin",
+            "--client-fd",
+            "4:claude_key",
+            "--client-fd",
+            "4:forge_token",
+        ],
+        &["--bundle-fd", "4", "--client-fd", "4:claude_key"],
+        &["--stdin", "--client-fd", "99:claude_key"],
+    ];
+
+    for args in invalid_cases {
+        let out = std::process::Command::new(bin)
+            .args(*args)
+            .output()
+            .expect("spawn invalid args");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?} must exit 2 (stderr: {})",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

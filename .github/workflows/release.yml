@@ -562,6 +562,10 @@ jobs:
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
             --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
+          if [[ "$TARGET" != *-windows-* ]]; then
+            cargo build --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --release --target "$TARGET" \
+              --bin waylode-cred-broker
+          fi
 
       - name: Package Headless CLI Archive
         shell: bash
@@ -581,16 +585,21 @@ jobs:
           if [[ "$ARCHIVE" == "zip" ]]; then
             EXE=".exe"
           fi
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
+          cli_bins=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc)
+          for bin in "${cli_bins[@]}"; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
-          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
+          if [[ "$ARCHIVE" != "zip" ]]; then
+            cp "crates/waylode-cred-broker/target/${TARGET}/release/waylode-cred-broker" "${STAGE_DIR}/waylode-cred-broker"
+            cli_bins+=(waylode-cred-broker)
+          fi
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${cli_bins[@]}"
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
           if [[ "$ARCHIVE" == "zip" ]]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
           else
-            chmod +x "${STAGE_DIR}"/*
-            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
+            chmod 0755 "${STAGE_DIR}"/*
+            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" "${cli_bins[@]}"
           fi
           ls -lh "${OUT_DIR}/${ASSET}"
           echo "Staged headless CLI archive: ${ASSET}"
@@ -766,6 +775,9 @@ jobs:
             export CC="musl-gcc"
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --release --target "$TARGET" --bins
+          if [[ "$TARGET" != *-windows-* ]]; then
+            cargo build --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --release --target "$TARGET" --bin waylode-cred-broker
+          fi
 
       - name: Build DevCouncil Binaries
         shell: bash
@@ -828,6 +840,9 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
+          if [ "$GOOS" != "windows" ]; then
+            cp "crates/waylode-cred-broker/target/${TARGET}/release/waylode-cred-broker" "${STAGE_DIR}/waylode-cred-broker"
+          fi
           for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
             cp "_suite_deps/DevCouncil/rust/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
@@ -840,6 +855,9 @@ jobs:
           fi
 
           expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
+          if [ "$GOOS" != "windows" ]; then
+            expected+=(waylode-cred-broker)
+          fi
           if [ "$GOOS" = "linux" ]; then
             expected+=(manvi-proxy-bridge)
           fi
