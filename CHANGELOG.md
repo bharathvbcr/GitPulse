@@ -17,6 +17,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   longer answers an ended one or, instead, what an agent asked another. The app also
   says when no session of an agent was seen running, since that agent may read a reply
   only once its session is resumed.
+- **The sidebar's commit box is smaller.** The message, **Generate** and co-authors share
+  one card that grows as you type. **Skip hooks**, **Sign off**, signing and the agent
+  session moved into **Commit options**, and a chip beside **Commit** names each one in
+  effect. What a commit breaks is one line that opens for its files.
 
 ### Fixed
 
