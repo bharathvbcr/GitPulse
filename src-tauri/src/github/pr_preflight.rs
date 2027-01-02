@@ -137,6 +137,10 @@ pub struct PrPreflightReport {
     /// without an override. False for a local branch, which cannot be merged.
     #[serde(default)]
     pub merge_gate_passes: bool,
+    /// Whether the auto-merge gate, under that policy, lets this report through
+    /// without an override. False for a local branch or when `allow_auto_merge` is off.
+    #[serde(default)]
+    pub auto_merge_gate_passes: bool,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -970,6 +974,7 @@ pub(crate) fn preflight_against(
                 branch_protection: None,
                 auto_merge_allowed: false,
                 merge_gate_passes: false,
+                auto_merge_gate_passes: false,
                 warnings: vec![reason],
                 blockers: Vec::new(),
             });
@@ -1200,6 +1205,7 @@ pub(crate) fn preflight_against(
         branch_protection,
         auto_merge_allowed: number.is_some() && policy.allow_auto_merge,
         merge_gate_passes: false,
+        auto_merge_gate_passes: false,
         warnings,
         blockers,
     };
@@ -1210,6 +1216,14 @@ pub(crate) fn preflight_against(
         };
         report.merge_gate_passes =
             evaluate_preflight_gate(&report, &policy, &merge, false, None).is_ok();
+        if policy.allow_auto_merge {
+            let auto_merge = PrGateAction::AutoMerge {
+                number,
+                expected_head_oid: report.head_oid.clone(),
+            };
+            report.auto_merge_gate_passes =
+                evaluate_preflight_gate(&report, &policy, &auto_merge, false, None).is_ok();
+        }
     }
     Ok(report)
 }
