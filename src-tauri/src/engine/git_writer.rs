@@ -9281,7 +9281,18 @@ fn plan_push_argv(
             // branch given without a remote must never be emitted alone: it
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
-            args.push(unconfirmed_push_remote(repo, branch)?);
+            let remote = unconfirmed_push_remote(repo, branch)?;
+            // `HEAD` names whatever is checked out, so it has no upstream of
+            // its own to set. A half-written upstream is the person's to fix.
+            if branch != "HEAD"
+                && matches!(
+                    branch_upstream(repo, branch),
+                    Ok(BranchUpstream::Unconfigured)
+                )
+            {
+                args.push("-u".into());
+            }
+            args.push(remote);
             args.push(branch.to_string());
         }
     }
@@ -15912,7 +15923,7 @@ mod tests {
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
         assert_eq!(
             argv,
-            vec!["push", "origin", "main"],
+            vec!["push", "-u", "origin", "main"],
             "the branch must never be the lone word git reads as the repository"
         );
     }
@@ -16219,9 +16230,17 @@ mod tests {
         // `main` is checked out and pushes to the same place.
         git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "feat"]);
+        assert_eq!(argv, vec!["push", "-u", "origin", "feat"]);
 
+        // A remote of its own without a branch to track is left as it is, and
+        // an upstream that is already configured is kept.
         git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.feat.merge", "refs/heads/feat"],
+        );
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "team", "feat"]);
     }
@@ -16771,7 +16790,57 @@ mod tests {
         let (repo, _origin, _team) = two_remote_repo();
         git_in(repo.path(), &["checkout", "-q", "--detach"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "main"]);
+        assert_eq!(argv, vec!["push", "-u", "origin", "main"]);
+    }
+
+    #[test]
+    fn explicit_branch_push_sets_upstream_only_when_unconfigured() {
+        let (repo, _origin, _team) = two_remote_repo();
+        // Configure upstream on HEAD (`main`) so the test proves upstream lookup
+        // inspects the explicit target branch rather than HEAD.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        git_in(repo.path(), &["branch", "feat/stack-a"]);
+
+        // Unconfigured explicit branch gets `-u`.
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "-u", "origin", "feat/stack-a"]);
+
+        // Executing the push actually records upstream tracking for the non-HEAD branch.
+        GitWriter::push(&repo_path(&repo), None, Some("feat/stack-a"), false)
+            .expect("initial explicit branch push succeeds and sets upstream");
+        assert_eq!(
+            branch_upstream(repo.path(), "feat/stack-a").unwrap(),
+            BranchUpstream::Configured
+        );
+
+        // Once upstream is configured, subsequent pushes omit `-u`.
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "origin", "feat/stack-a"]);
+
+        // A non-HEAD branch tracking a different remote preserves its upstream without `-u`.
+        git_in(
+            repo.path(),
+            &["config", "branch.feat/stack-a.remote", "team"],
+        );
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat/stack-a"]);
+
+        // Symbolic HEAD is not a local branch name and must not pass `-u`.
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("HEAD"), false).unwrap();
+        assert_eq!(argv, vec!["push", "origin", "HEAD"]);
+
+        // Refspecs containing `:` remain rejected.
+        assert!(
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a:other"), false)
+                .is_err()
+        );
     }
 
     #[test]
