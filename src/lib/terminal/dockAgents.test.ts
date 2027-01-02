@@ -12,7 +12,6 @@ import {
   isDockAgentRunning,
   isolationReducedBadge,
   ISOLATION_REDUCED_LABEL,
-  NOT_LOCAL_AGENT_SUFFIX,
   oscAttentionLabel,
   NO_GATE_LABEL,
   oscStatusBadge,
@@ -251,28 +250,19 @@ describe("groupDockAgentsByRepo", () => {
   });
 });
 
-describe("OSC 7501 badge and attention (spec 004 T-41)", () => {
-  it("keeps today's words for a status a local agent sent, or one not yet decided", () => {
-    for (const local of [true, undefined]) {
-      expect(oscStatusBadge({ state: "blocked", detail: null, local })).toEqual({ label: "Input", cls: "text-warn" });
-      expect(oscAttentionLabel({ state: "blocked", detail: null, local })).toBe("Needs input");
-      expect(oscAttentionLabel({ state: "error", detail: null, local })).toBe("Failed");
-    }
-  });
-
-  it("says when no local agent was seen to send it", () => {
-    expect(oscStatusBadge({ state: "blocked", detail: "Approve?", local: false })).toEqual({
-      label: `Input (${NOT_LOCAL_AGENT_SUFFIX})`,
-      cls: "text-warn",
-    });
-    expect(oscStatusBadge({ state: "working", detail: null, local: false })?.label).toBe(`Working (${NOT_LOCAL_AGENT_SUFFIX})`);
-    expect(oscAttentionLabel({ state: "blocked", detail: null, local: false })).toBe(`Needs input (${NOT_LOCAL_AGENT_SUFFIX})`);
-    expect(oscAttentionLabel({ state: "error", detail: null, local: false })).toBe(`Failed (${NOT_LOCAL_AGENT_SUFFIX})`);
+describe("OSC 7501 badge and attention", () => {
+  it("shows the state alone, with no words about who sent it", () => {
+    // A status that carries an origin flag from an older caller reads the same.
+    const status = { state: "blocked" as const, detail: "Approve?", local: false };
+    expect(oscStatusBadge(status)).toEqual({ label: "Input", cls: "text-warn" });
+    expect(oscStatusBadge({ ...status, state: "working" })?.label).toBe("Working");
+    expect(oscAttentionLabel(status)).toBe("Needs input");
+    expect(oscAttentionLabel({ ...status, state: "error" })).toBe("Failed");
   });
 
   it("asks for no attention and shows no badge where there is none", () => {
     expect(oscStatusBadge(null)).toBeNull();
-    expect(oscAttentionLabel({ state: "working", detail: null, local: false })).toBeNull();
+    expect(oscAttentionLabel({ state: "working", detail: null })).toBeNull();
     expect(oscAttentionLabel(undefined)).toBeNull();
   });
 });

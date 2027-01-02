@@ -13,6 +13,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **An agent's status no longer says "not a local agent".** Tabs, pane heads, the
+  Agents list, notifications and the clipboard question used those words, also for
+  agents running on this computer. A status now shows its state alone, and a
+  notification whose sender could not be checked says "Terminal". Clipboard writes
+  are asked about as before.
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.

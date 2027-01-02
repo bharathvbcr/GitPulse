@@ -2007,8 +2007,7 @@
       nextKeys.every(
         (key) =>
           prevEffectiveAgentStatuses[key]?.state === next[key]?.state &&
-          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail &&
-          prevEffectiveAgentStatuses[key]?.local === next[key]?.local,
+          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail,
       )
     ) {
       return prevEffectiveAgentStatuses;

@@ -11,8 +11,8 @@ import { describe, expect, it } from "vitest";
  * classifier (`AgentKind::name` in `sysload/procscan.rs`, sent as
  * `TerminalContext.agent`); the frontend decides with `isLocalLauncher`
  * over `LOCAL_OSC52_LAUNCHERS`. A kind the backend adds that the set lacks
- * would make that agent's clipboard writes ask and its OSC 7501 badges say
- * "not a local agent", while the Rust notice for the same status names it.
+ * would make that agent's clipboard writes ask, while the Rust notice for the
+ * same tab names it.
  */
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 
@@ -47,10 +47,16 @@ describe("local launcher contract", () => {
     expect(localLauncherSet().filter((name) => !kinds.has(name))).toEqual([]);
   });
 
-  it("says 'not a local agent' in the same words on both sides", () => {
+  it("says 'not a local agent' on neither side", () => {
+    for (const file of [
+      "../src-tauri/src/terminal/mod.rs",
+      "../src/lib/terminal/dockAgents.ts",
+      "../src/lib/components/TerminalSession.svelte",
+    ]) {
+      expect(read(file), file).not.toMatch(/\(not a local agent\)|is not a local agent wants/);
+    }
     expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
-      'pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";',
+      'pub(crate) const UNVERIFIED_SENDER_LABEL: &str = "Terminal";',
     );
-    expect(read("../src/lib/terminal/dockAgents.ts")).toContain('export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";');
   });
 });
