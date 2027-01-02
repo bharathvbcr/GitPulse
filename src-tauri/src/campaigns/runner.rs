@@ -791,6 +791,21 @@ impl CampaignRunner {
         lock(&self.live).contains_key(&(repo_path.to_string(), campaign_id.to_string()))
     }
 
+    /// How many campaigns this process is running or landing now.
+    pub fn live_count(&self) -> usize {
+        lock(&self.live).len()
+    }
+
+    /// [`Self::shut_down`], then waits up to `limit` for every campaign to have
+    /// stopped its agents and saved where it was.
+    pub fn shut_down_and_wait(&self, limit: Duration) {
+        self.shut_down();
+        let deadline = Instant::now() + limit;
+        while self.live_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// For the app's exit: starts no further step and tells running ones to stop.
     pub fn shut_down(&self) {
         self.closing.store(true, Ordering::Release);

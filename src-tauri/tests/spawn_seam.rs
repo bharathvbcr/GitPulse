@@ -238,6 +238,20 @@ const ALLOWED: &[(&str, &str)] = &[
          bounds its start, `procguard::spawn` starts it, and `Slirp4netnsGuard` \
          stops it through its `Registration`",
     ),
+    (
+        "src/bin/wayloded.rs",
+        "in-place self-restart after `updater.apply_staged`: calls Unix \
+         `CommandExt::exec` to replace the current `wayloded` process image with \
+         the newly verified swapped binary (never spawns a child process, so \
+         `engine::process` / `procguard::spawn` cannot apply)",
+    ),
+    (
+        "src/cli/daemon.rs",
+        "in-place self-restart of `wl daemon --listen` after `updater.apply_staged`: \
+         calls Unix `CommandExt::exec` to replace the current daemon process image \
+         with the newly verified swapped binary (never spawns a child process, so \
+         `engine::process` / `procguard::spawn` cannot apply)",
+    ),
 ];
 
 #[test]

@@ -10577,22 +10577,7 @@ thread_local! {
 fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
     #[cfg(test)]
     if let Some(config) = BEST_OF_N_IN_PROCESS.with(|slot| slot.borrow().clone()) {
-        let request = crate::daemon::protocol::RpcRequest {
-            protocol: Some(crate::daemon::protocol::PROTOCOL_VERSION.to_string()),
-            id: Value::from(1),
-            method: method.to_string(),
-            params,
-            timeout_ms: None,
-        };
-        let response =
-            crate::daemon::handlers::dispatch_request(request, &config, std::time::Instant::now())
-                .response;
-        return match response.error {
-            Some(err) => Err(format!("{} ({}): {}", err.kind, err.code, err.message)),
-            None => response
-                .result
-                .ok_or_else(|| "daemon returned neither result nor error".to_string()),
-        };
+        return crate::daemon::call_in_process(method, params, &config);
     }
     crate::daemon::call_daemon_rpc(method, params, None)
 }
