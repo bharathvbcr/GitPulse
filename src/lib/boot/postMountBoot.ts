@@ -13,6 +13,7 @@ import { openExternal } from "../desktop/openExternal";
 import { installWindowStatePersistence } from "../desktop/windowState";
 import { sectionDisabled } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
+import { requestHealthDomain } from "../health/domainRequest";
 import { loadGithubAlerts, maybeNotifyGithubAlerts } from "../health/githubAlerts";
 import { isTauri } from "../platform";
 import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -116,7 +117,10 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
           message,
           {
             label: "Open Health",
-            onClick: () => repoStore.setActiveTab("insights", "health"),
+            onClick: () => {
+              requestHealthDomain("security");
+              repoStore.setActiveTab("insights", "health");
+            },
           },
           12_000,
         );

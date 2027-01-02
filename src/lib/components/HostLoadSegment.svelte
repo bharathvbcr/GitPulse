@@ -13,6 +13,7 @@
   import Plug from "@lucide/svelte/icons/plug";
   import Thermometer from "@lucide/svelte/icons/thermometer";
   import { portal } from "../dom/portal";
+  import { requestHealthDomain } from "../health/domainRequest";
   import { bytes } from "../health/hostLoad";
   import {
     bottomBarMetrics,
@@ -86,6 +87,7 @@
   }
 
   function openHealthView(): void {
+    requestHealthDomain("agent-host");
     repoStore.setActiveTab("insights", "health");
     closePanel(false);
   }

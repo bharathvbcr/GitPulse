@@ -398,6 +398,13 @@
           check("ArrowLeft goes back", () =>
             domainTab("security").getAttribute("aria-selected") === "true"
               && document.activeElement === domainTab("security"));
+          const { requestHealthDomain } = await import("../src/lib/health/domainRequest.ts");
+          requestHealthDomain("agent-host");
+          await tick();
+          check("a control elsewhere can open Health on its own tab", () =>
+            domainTab("agent-host").getAttribute("aria-selected") === "true" && shown(section("host-load")));
+          await selectDomain("security");
+          check("and the request is used once", () => shown(section("vulnerabilities")) && !shown(section("host-load")));
           check("a tab with findings or a shortfall is not badged as clear", () =>
             ["dependencies", "code-map"].every(id =>
               root.querySelector(`[data-health-domain-badge="${id}"]`).getAttribute("data-tone") !== "ok"));

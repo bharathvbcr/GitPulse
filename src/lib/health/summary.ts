@@ -569,12 +569,14 @@ export function summarizeHealthDomains(
   const domainCounts: Record<HealthDomainId, { count: number; atLeast: boolean }> = {
     security: {
       count: vulnerabilities + dependabotOpen + codeScanningOpen + (secrets?.findings_total ?? 0),
+      // The same floors the facets state. `audit.total` is exact when the
+      // audit completed, however few of its rows were listed.
       atLeast:
-        vulnerabilities > report.vulnerabilities.length ||
-        dependabot?.truncated === true ||
-        codeScanning?.truncated === true ||
-        secrets?.findings_truncated === true ||
-        (secrets?.findings_unreadable ?? 0) > 0,
+        report.audit_complete !== true ||
+        [dependabot, codeScanning].some(
+          (alerts) => alerts?.available === true && (alerts.truncated || (alerts.partial_tiers ?? []).length > 0),
+        ) ||
+        (secrets !== null && (secrets.findings_truncated || secrets.findings_unreadable > 0 || !secrets.ok)),
     },
     dependencies: {
       count:

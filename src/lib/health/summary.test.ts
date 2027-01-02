@@ -541,6 +541,19 @@ describe("summarizeHealthDomains — per-tab badges", () => {
     expect(codeMap).toMatchObject({ tone: "unknown", count: 0 });
   });
 
+  it("marks a security count as a floor only when a check was cut short", () => {
+    const audit = { info: 0, low: 0, moderate: 0, high: 5, critical: 0, total: 5 };
+    const listed = [{ severity: "high" } as never];
+    const security = (overrides: Partial<HealthSummaryInput>) => badges(cleanInput(overrides))[0];
+    // A complete audit's total is exact even when fewer rows are listed.
+    expect(security({ report: report({ audit, vulnerabilities: listed }) })).toMatchObject({ count: 5, atLeast: false });
+    expect(security({ report: report({ audit, vulnerabilities: listed, audit_complete: false }) }).atLeast).toBe(true);
+    const alerts = [{ severity: "low" } as never];
+    expect(security({ dependabot: dependabot({ alerts }) }).atLeast).toBe(false);
+    expect(security({ dependabot: dependabot({ alerts, partial_tiers: ["critical"] }) }).atLeast).toBe(true);
+    expect(security({ codeScanning: codeScanning({ alerts, partial_tiers: ["high"] }) }).atLeast).toBe(true);
+  });
+
   it("never reads an unread host or incident list as clear", () => {
     expect(badges(cleanInput(), { hostPressure: null })[3].tone).toBe("unknown");
     expect(badges(cleanInput(), { incidentsUnread: true })[3].tone).toBe("unknown");

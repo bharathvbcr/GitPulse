@@ -16,6 +16,7 @@
   import { toastStore } from "../stores/toastStore";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { requestHealthDomain } from "../health/domainRequest";
   import { repoStoreFocus } from "../terminal/sessionFocus";
   import {
     hasUndismissedInterrupted,
@@ -98,6 +99,7 @@
         const first = summary.agents.find((offer) => offer.repo_path);
         if (first) await repoStoreFocus.openRepo(first.repo_path);
       }
+      requestHealthDomain("agent-host");
       repoStore.setActiveTab("insights", "health");
     } catch (error) {
       toastStore.error(`Couldn't open Health. ${formatError(error)}`);

@@ -124,6 +124,7 @@
     HEALTH_DOMAINS,
     healthSectionGroup,
   } from "../health/sections";
+  import { healthDomainRequest, takeHealthDomainRequest } from "../health/domainRequest";
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
   import { sessionLedgerStore } from "../health/terminalIncidents";
   import { hostLoadStatus } from "../stores/hostLoadStore";
@@ -1263,6 +1264,16 @@
 
   // Declared last: the first call runs synchronously, during this script.
   onDestroy(currentRepoPath.subscribe((path) => untrack(() => followRepository(path))));
+
+  // A control elsewhere (the host-load strip, an alert) asked for one tab. It
+  // wins over the tab remembered for this repository.
+  $effect(() => {
+    if ($healthDomainRequest === null) return;
+    untrack(() => {
+      const domain = takeHealthDomainRequest();
+      if (domain) setActiveDomain(domain);
+    });
+  });
 
   async function openExternal(url: string) {
     // The shared opener throws on failure (no window.open fallback: inside a
