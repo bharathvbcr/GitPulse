@@ -836,8 +836,8 @@ fn exe_stem() -> Option<String> {
 
 /// Where the platform keeps a user's application logs. `None` for root when that
 /// is among another user's files.
-fn default_log_dir() -> Option<PathBuf> {
-    let dir = platform_log_dir("Waylode")?;
+pub(crate) fn default_log_dir() -> Option<PathBuf> {
+    let dir = crate::path_layout::log_dir()?;
     #[cfg(unix)]
     {
         // SAFETY: `geteuid` takes nothing, cannot fail and touches no memory.
@@ -865,30 +865,17 @@ fn is_root_in_a_users_folder(euid: u32, dir: &Path) -> bool {
 
 /// The directory the transition-era `gitpulse*` binaries still write to.
 /// Pruned by [`retention`] and never created or removed by it.
-fn legacy_log_dir() -> Option<PathBuf> {
+/// Suppressed whenever any Waylode path override is active so portable
+/// profiles never touch host `GitPulse` log directories.
+pub(crate) fn legacy_log_dir() -> Option<PathBuf> {
+    if crate::path_layout::any_override_active() {
+        return None;
+    }
     platform_log_dir("GitPulse")
 }
 
 fn platform_log_dir(brand: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::env_compat::absolute_base(std::env::var_os("HOME"))
-            .map(|home| home.join("Library/Logs").join(brand))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
-            .map(|base| base.join(brand).join("logs"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        crate::env_compat::xdg_base(
-            std::env::var_os("XDG_STATE_HOME"),
-            std::env::var_os("HOME"),
-            ".local/state",
-        )
-        .map(|base| base.join(brand.to_ascii_lowercase()))
-    }
+    crate::path_layout::platform_log_dir(brand, &brand.to_ascii_lowercase())
 }
 
 /// Which directory and file stem this process's durable log uses, if any.
@@ -906,8 +893,11 @@ fn sink_target(stem: Option<&str>, explicit: Option<&Path>) -> Option<(PathBuf, 
 }
 
 fn durable_sink() -> Option<FileSink> {
-    let explicit = crate::env_compat::var_os_compat(LOG_DIR_ENV, LEGACY_LOG_DIR_ENV);
-    let (dir, stem) = sink_target(exe_stem().as_deref(), explicit.as_deref().map(Path::new))?;
+    let explicit = match crate::env_compat::var_os_compat(LOG_DIR_ENV, LEGACY_LOG_DIR_ENV) {
+        Some(raw) => Some(crate::env_compat::absolute_base(Some(raw))?),
+        None => None,
+    };
+    let (dir, stem) = sink_target(exe_stem().as_deref(), explicit.as_deref())?;
     if MARK_ON_FIRST_LINE.load(Ordering::Acquire) {
         Some(FileSink::open_marked_on_first_line(&dir, &stem))
     } else {
