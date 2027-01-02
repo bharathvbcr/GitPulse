@@ -3535,29 +3535,10 @@ pub fn legacy_config_dir() -> Option<PathBuf> {
 }
 
 /// Where the platform keeps Waylode state that can be rebuilt at any time:
-/// deleting it costs recomputation, never data. Derived from the per-user
-/// home like [`default_config_dir`], never `temp_dir()`, which agent hosts
-/// commonly make private per process.
+/// deleting it costs recomputation, never data. Delegates to
+/// [`crate::path_layout::cache_dir`].
 pub fn default_cache_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::env_compat::absolute_base(std::env::var_os("HOME"))
-            .map(|home| home.join("Library").join("Caches").join("Waylode"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
-            .map(|base| base.join("Waylode").join("Cache"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        crate::env_compat::xdg_base(
-            std::env::var_os("XDG_CACHE_HOME"),
-            std::env::var_os("HOME"),
-            ".cache",
-        )
-        .map(|base| base.join("waylode"))
-    }
+    crate::path_layout::cache_dir()
 }
 
 const MAX_PROFILE_DEPTH: usize = 32;

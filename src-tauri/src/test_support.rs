@@ -1805,6 +1805,8 @@ mod hermetic_canary {
             "path_layout::runtime_dir",
             crate::path_layout::runtime_dir(),
         );
+        assert_under_root("path_layout::cache_dir", crate::path_layout::cache_dir());
+        assert_under_root("path_layout::log_dir", crate::path_layout::log_dir());
         assert_under_root(
             "tool_config::default_cache_dir",
             crate::tool_config::default_cache_dir(),
@@ -1821,6 +1823,97 @@ mod hermetic_canary {
         assert_under_root(
             "repository_trust::persistent_root",
             crate::repository_trust::persistent_root().ok(),
+        );
+    }
+
+    /// Setting only `WAYLODE_HOME` must isolate every PathLayout root and all
+    /// five runtime subsystems even when `HOME`, `APPDATA`, `LOCALAPPDATA`, and
+    /// `XDG_*` point to a sentinel directory outside `WAYLODE_HOME`.
+    #[test]
+    fn waylode_home_alone_isolates_all_subsystems_from_host_env() {
+        use crate::test_support::env::bind_env;
+
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let wl_home = root.path().join("waylode-home");
+        let sentinel = root.path().join("host-sentinel");
+
+        let _env = bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+            .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_RUNTIME_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_CACHE_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_LOG_DIR_ENV)
+            .remove(crate::path_layout::LEGACY_LOG_DIR_ENV)
+            .remove("WAYLODE_CONTAINER_LANE_ROOT")
+            .remove("GITPULSE_CONTAINER_LANE_ROOT")
+            .remove("GITPULSE_CONFIG_DIR")
+            .set("HOME", &sentinel)
+            .set("USERPROFILE", &sentinel)
+            .set("APPDATA", sentinel.join("AppData").join("Roaming"))
+            .set("LOCALAPPDATA", sentinel.join("AppData").join("Local"))
+            .set("XDG_CONFIG_HOME", sentinel.join("xdg-config"))
+            .set("XDG_STATE_HOME", sentinel.join("xdg-state"))
+            .set("XDG_CACHE_HOME", sentinel.join("xdg-cache"))
+            .set("XDG_DATA_HOME", sentinel.join("xdg-data"))
+            .set("XDG_RUNTIME_DIR", sentinel.join("xdg-runtime"));
+
+        let assert_in_wl_home = |name: &str, resolved: Option<PathBuf>| {
+            let path =
+                resolved.unwrap_or_else(|| panic!("{name} did not resolve under WAYLODE_HOME"));
+            assert!(
+                path.starts_with(&wl_home),
+                "{name} resolved to {}, outside WAYLODE_HOME {}",
+                path.display(),
+                wl_home.display()
+            );
+            assert!(
+                !path.starts_with(&sentinel),
+                "{name} leaked into host sentinel {}",
+                sentinel.display()
+            );
+        };
+
+        assert_in_wl_home("path_layout::config_dir", crate::path_layout::config_dir());
+        assert_in_wl_home("path_layout::state_dir", crate::path_layout::state_dir());
+        assert_in_wl_home(
+            "path_layout::runtime_dir",
+            crate::path_layout::runtime_dir(),
+        );
+        assert_in_wl_home("path_layout::cache_dir", crate::path_layout::cache_dir());
+        assert_in_wl_home("path_layout::log_dir", crate::path_layout::log_dir());
+
+        // Five runtime subsystems routed through PathLayout:
+        assert_in_wl_home(
+            "tool_config::default_cache_dir",
+            crate::tool_config::default_cache_dir(),
+        );
+        assert_in_wl_home(
+            "logging::default_log_dir",
+            crate::logging::default_log_dir(),
+        );
+        assert_in_wl_home(
+            "desktop::awake::hotspot::default_logs_dir",
+            crate::desktop::awake::hotspot::default_logs_dir(),
+        );
+        assert_in_wl_home(
+            "isolation::git_boundary::default_container_lane_root",
+            Some(crate::isolation::git_boundary::default_container_lane_root(
+                "hermetic-lane",
+            )),
+        );
+        #[cfg(feature = "gui")]
+        assert_in_wl_home(
+            "desktop::labs_entitlement::default_token_file_path",
+            crate::desktop::labs_entitlement::default_token_file_path(),
+        );
+
+        // Legacy host GitPulse log directory must stay suppressed.
+        assert_eq!(
+            crate::logging::legacy_log_dir(),
+            None,
+            "legacy_log_dir must be suppressed when WAYLODE_HOME is set"
         );
     }
 

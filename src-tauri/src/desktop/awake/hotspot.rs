@@ -144,40 +144,10 @@ pub fn discover_wifi_interface() -> Result<String, String> {
     Err("Wi-Fi hardware port discovery is supported only on macOS.".into())
 }
 
-/// Default per-user logs directory (`~/Library/Logs/Waylode` on macOS).
+/// Default per-user logs directory.
+/// Delegates to [`crate::path_layout::log_dir`].
 pub fn default_logs_dir() -> Option<PathBuf> {
-    if let Some(explicit) = crate::env_compat::var_os_compat(
-        crate::logging::LOG_DIR_ENV,
-        crate::logging::LEGACY_LOG_DIR_ENV,
-    ) {
-        if !explicit.is_empty() {
-            return Some(PathBuf::from(explicit));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|home| PathBuf::from(home).join("Library/Logs/Waylode"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|h| !h.is_empty())
-            .map(|base| PathBuf::from(base).join("Waylode/logs"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        std::env::var_os("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|home| PathBuf::from(home).join(".local/state"))
-            })
-            .map(|base| base.join("waylode"))
-    }
+    crate::path_layout::log_dir()
 }
 
 /// Appends a single timestamped handoff/gap line to `<logs_dir>/awake-handoffs.log`.
