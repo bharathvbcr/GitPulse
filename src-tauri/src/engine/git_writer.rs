@@ -423,6 +423,8 @@ pub struct CheckoutOutcome {
 pub enum IndexAction {
     Stage,
     Unstage,
+    #[serde(rename = "intent_to_add")]
+    IntentToAdd,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1250,6 +1252,10 @@ impl IndexAction {
             // Path-limited reset only changes the index and also works on an
             // unborn branch. `restore --staged` requires an existing HEAD.
             Self::Unstage => vec!["git".into(), "reset".into(), "--quiet".into(), "--".into()],
+            // Register untracked paths in the index without staging their
+            // content so subsequent `git diff` / `git apply --cached` can stage
+            // individual hunks.
+            Self::IntentToAdd => vec!["git".into(), "add".into(), "-N".into(), "--".into()],
         }
     }
 }
@@ -1279,7 +1285,7 @@ fn index_chunks(prefix: &[String], paths: &[String]) -> Vec<Vec<String>> {
     chunks
 }
 
-fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
+fn plain_index_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
     if files.is_empty() || files.len() > MAX_INDEX_PATHS {
         return Err(format!("Select between 1 and {MAX_INDEX_PATHS} paths").into());
     }
@@ -1296,10 +1302,17 @@ fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandEr
             return Err("Selected paths exceed the 4 MiB request limit".into());
         }
         if seen.insert(file) {
-            paths.push(format!(":(literal){file}"));
+            paths.push(file.clone());
         }
     }
     Ok(paths)
+}
+
+fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
+    Ok(plain_index_paths(repo, files)?
+        .into_iter()
+        .map(|file| format!(":(literal){file}"))
+        .collect())
 }
 
 /// Creates each folder in `levels` (shallowest first) and records the ones this
@@ -2467,6 +2480,68 @@ impl GitWriter {
         }
         let completed = paths.len();
         Ok((verdicts, completed))
+    }
+
+    /// Updates the Git index executable bit (`100755` when `executable` is
+    /// `true`, `100644` when `false`) for each tracked path via
+    /// `git update-index --chmod=+x/-x -- <paths>`.
+    ///
+    /// `git update-index --chmod` accepts neither `--pathspec-from-file` nor
+    /// `:(literal)` pathspecs, so validated plain repository-relative paths are
+    /// split into bounded argument chunks via [`index_chunks`]. Every chunk is
+    /// judged before the first write under [`worktree_mutation_lock`].
+    pub fn set_executable_mode_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        executable: bool,
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        let paths = plain_index_paths(&repo, files)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let mode_flag = if executable {
+            "--chmod=+x"
+        } else {
+            "--chmod=-x"
+        };
+        let prefix = vec![
+            "git".to_string(),
+            "update-index".to_string(),
+            mode_flag.to_string(),
+            "--".to_string(),
+        ];
+        let plans = index_chunks(&prefix, &paths);
+        let mut verdicts = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let args: Vec<&str> = plan.iter().map(String::as_str).collect();
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
+        }
+        let applied = std::cell::Cell::new(false);
+        let failed = |error: CommandError| {
+            let partly = if applied.get() {
+                " The selection was partly updated before this failure."
+            } else {
+                ""
+            };
+            error.wrap(|error| {
+                format!(
+                    "Executable mode update failed for the {} selected paths: {error}.{partly} Make sure each selected file is tracked in Git.",
+                    paths.len()
+                )
+            })
+        };
+        for chunk in &plans {
+            if chunk.len() > prefix.len() {
+                let args: Vec<&str> = chunk.iter().skip(1).map(String::as_str).collect();
+                git_text(&repo, &args).map_err(failed)?;
+                applied.set(true);
+            }
+        }
+        Ok((verdicts, paths.len()))
     }
 
     /// Moves or renames a file or directory, tracked or not, under one
@@ -18254,6 +18329,163 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn intent_to_add_enables_selective_hunk_staging_on_untracked_file() {
+        let dir = init_repo();
+        let path = repo_path(&dir);
+        let file = "notes.txt";
+        std::fs::write(dir.path().join(file), "alpha\nbeta\ngamma\n").unwrap();
+
+        let mut judged = Vec::new();
+        let (verdicts, completed) = GitWriter::change_index_with(
+            &path,
+            &[file.to_string()],
+            IndexAction::IntentToAdd,
+            |argv| {
+                judged.push(
+                    argv.as_strs()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(completed, 1);
+        assert_eq!(
+            judged,
+            vec![vec![
+                "git".to_string(),
+                "add".to_string(),
+                "-N".to_string(),
+                "--".to_string(),
+                format!(":(literal){file}"),
+            ]]
+        );
+
+        let diff = git_text(dir.path(), &["diff", "--", file]).unwrap();
+        assert!(
+            diff.contains("--- /dev/null"),
+            "expected --- /dev/null in intent-to-add diff, got:\n{diff}"
+        );
+
+        let ls = git_text(dir.path(), &["ls-files", "--stage", "--", file]).unwrap();
+        let index_blob = ls.split_whitespace().nth(1).unwrap().to_string();
+
+        let selective_patch = format!(
+            "diff --git a/{file} b/{file}\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n"
+        );
+        let shown = IndexEntry::new(file.to_string(), Some(index_blob));
+        GitWriter::apply_patch_to_index(&path, &selective_patch, &shown).unwrap();
+
+        let staged = git_text(dir.path(), &["diff", "--cached", "--", file]).unwrap();
+        assert!(staged.contains("+alpha\n+beta\n"), "staged diff:\n{staged}");
+        assert!(
+            !staged.contains("+gamma"),
+            "gamma must remain unstaged:\n{staged}"
+        );
+
+        let unstaged = git_text(dir.path(), &["diff", "--", file]).unwrap();
+        assert!(
+            unstaged.contains("+gamma"),
+            "gamma must remain unstaged:\n{unstaged}"
+        );
+    }
+
+    #[test]
+    fn set_executable_mode_flips_index_mode_and_honors_gate_denials() {
+        let dir = init_repo();
+        let path = repo_path(&dir);
+        let file = "run.sh";
+        std::fs::write(dir.path().join(file), "#!/bin/sh\necho hi\n").unwrap();
+        git(dir.path(), &["add", "--", file]);
+        git(dir.path(), &["commit", "-q", "-m", "add script"]);
+
+        let mode_of = |name: &str| -> String {
+            let out = git_text(dir.path(), &["ls-files", "--stage", "--", name]).unwrap();
+            out.split_whitespace().next().unwrap_or("").to_string()
+        };
+        assert_eq!(mode_of(file), "100644");
+
+        // Gate denial must prevent any index write.
+        let denied = GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |_| {
+            Err("denied by policy".into())
+        });
+        assert!(denied.is_err());
+        assert_eq!(mode_of(file), "100644");
+
+        // Flip to executable (+x -> 100755).
+        let mut judged = Vec::new();
+        let (verdicts, completed) =
+            GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |argv| {
+                judged.push(
+                    argv.as_strs()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(completed, 1);
+        assert_eq!(
+            judged,
+            vec![vec![
+                "git".to_string(),
+                "update-index".to_string(),
+                "--chmod=+x".to_string(),
+                "--".to_string(),
+                file.to_string(),
+            ]]
+        );
+        assert_eq!(mode_of(file), "100755");
+
+        // Flip back to non-executable (-x -> 100644).
+        let mut judged_off = Vec::new();
+        let (_, completed_off) =
+            GitWriter::set_executable_mode_with(&path, &[file.to_string()], false, |argv| {
+                judged_off.push(
+                    argv.as_strs()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed_off, 1);
+        assert_eq!(
+            judged_off,
+            vec![vec![
+                "git".to_string(),
+                "update-index".to_string(),
+                "--chmod=-x".to_string(),
+                "--".to_string(),
+                file.to_string(),
+            ]]
+        );
+        assert_eq!(mode_of(file), "100644");
+    }
+
+    #[test]
+    fn set_executable_mode_rejects_untracked_paths_with_clear_error() {
+        let dir = init_repo();
+        let path = repo_path(&dir);
+        let file = "untracked.sh";
+        std::fs::write(dir.path().join(file), "#!/bin/sh\n").unwrap();
+
+        let err = GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |_| Ok(()))
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Executable mode update failed") && msg.contains("tracked in Git"),
+            "unexpected error: {msg}"
+        );
     }
 }
 

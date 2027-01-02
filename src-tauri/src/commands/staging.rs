@@ -67,6 +67,51 @@ pub async fn cmd_change_index(
     .await
 }
 
+/// Registers an untracked file in the index with `git add -N` so individual
+/// hunks can be staged selectively without staging the whole file.
+#[tauri::command(async)]
+pub async fn cmd_intent_to_add(
+    repo_path: String,
+    file_path: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let (verdicts, _) = GitWriter::change_index_with(
+            &repo_path,
+            &[file_path],
+            IndexAction::IntentToAdd,
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+        )?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index commands were evaluated")?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Toggles the Git index executable bit (`100755` / `100644`) for a tracked
+/// file via `git update-index --chmod=+x` or `--chmod=-x`.
+#[tauri::command(async)]
+pub async fn cmd_set_executable_mode(
+    repo_path: String,
+    file_path: String,
+    executable: bool,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let (verdicts, _) =
+            GitWriter::set_executable_mode_with(&repo_path, &[file_path], executable, |argv| {
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index commands were evaluated")?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_stage_selective_patch(
     repo_path: String,

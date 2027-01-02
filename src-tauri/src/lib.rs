@@ -1090,6 +1090,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_stage_file,
             cmd_change_index,
             cmd_unstage_file,
+            cmd_intent_to_add,
+            cmd_set_executable_mode,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
             cmd_discard_selective_patch,

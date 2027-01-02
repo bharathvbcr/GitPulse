@@ -1476,6 +1476,18 @@
     return await repoStore.unstageFile(path);
   }
 
+  async function intentToAddFile(path: string) {
+    closeContextMenu();
+    if (isOverrideRepo) return;
+    return await repoStore.intentToAddFile(path);
+  }
+
+  async function setExecutableMode(path: string, executable: boolean) {
+    closeContextMenu();
+    if (isOverrideRepo) return;
+    return await repoStore.setExecutableMode(path, executable);
+  }
+
   async function discardFile(path: string) {
     closeContextMenu();
     if (isOverrideRepo) return;
@@ -2545,11 +2557,27 @@
               <Check size={13} />
               <span>Stage file</span>
             </button>
+            {#if isUntrackedStatusCode(status.status_code)}
+              <button type="button" role="menuitem" class="gp-menu-item" onclick={() => intentToAddFile(row.path)}>
+                <FilePlus size={13} class="text-info" />
+                <span>Mark intent to add</span>
+              </button>
+            {/if}
             <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => discardFile(row.path)}>
               <Undo2 size={13} />
               <span>Discard changes…</span>
             </button>
           {/if}
+        {/if}
+        {#if !isOverrideRepo && (!status || !isUntrackedStatusCode(status.status_code))}
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => setExecutableMode(row.path, true)}>
+            <SquareTerminal size={13} class="text-textMuted" />
+            <span>Make executable (+x)</span>
+          </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => setExecutableMode(row.path, false)}>
+            <FileCode size={13} class="text-textMuted" />
+            <span>Remove executable (-x)</span>
+          </button>
         {/if}
 
         {#if !isOverrideRepo}

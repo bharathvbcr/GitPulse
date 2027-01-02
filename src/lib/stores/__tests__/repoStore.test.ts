@@ -3533,6 +3533,8 @@ describe("repoStore index and worktree mutations refresh the status facet only",
       cmd_get_status: async () => mixed as never,
       cmd_stage_file: unit,
       cmd_unstage_file: unit,
+      cmd_intent_to_add: unit,
+      cmd_set_executable_mode: unit,
       cmd_change_index: unit,
       cmd_stage_selective_patch: unit,
       cmd_unstage_selective_patch: unit,
@@ -3581,6 +3583,27 @@ describe("repoStore index and worktree mutations refresh the status facet only",
     expect(revisionMoved).toBe(true);
   });
 
+  it("intentToAddFile and setExecutableMode invoke their guarded IPC commands with the active repo path", async () => {
+    const seen: Array<{ cmd: string; args: unknown }> = [];
+    const invoke = makeInvoke({
+      cmd_get_status: async () => mixed as never,
+      cmd_intent_to_add: async (cmd, args) => { seen.push({ cmd, args }); return undefined as never; },
+      cmd_set_executable_mode: async (cmd, args) => { seen.push({ cmd, args }); return undefined as never; },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/staging-modes");
+
+    expect((await store.intentToAddFile("new.ts")).ok).toBe(true);
+    expect((await store.setExecutableMode("run.sh", true)).ok).toBe(true);
+    expect((await store.setExecutableMode("run.sh", false)).ok).toBe(true);
+
+    expect(seen).toEqual([
+      { cmd: "cmd_intent_to_add", args: { repoPath: "/r/staging-modes", filePath: "new.ts" } },
+      { cmd: "cmd_set_executable_mode", args: { repoPath: "/r/staging-modes", filePath: "run.sh", executable: true } },
+      { cmd: "cmd_set_executable_mode", args: { repoPath: "/r/staging-modes", filePath: "run.sh", executable: false } },
+    ]);
+  });
+
   it("an operation probe that failed is not taken for an idle repository", async () => {
     const { calls } = await afterMutation((s) => s.stageFile("a.ts"), {
       cmd_repo_operation: async () => { throw new Error("probe failed"); },
@@ -3592,6 +3615,9 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   it.each([
     ["stageFile", (s: Store) => s.stageFile("a.ts")],
     ["unstageFile", (s: Store) => s.unstageFile("b.ts")],
+    ["intentToAddFile", (s: Store) => s.intentToAddFile("a.ts")],
+    ["setExecutableMode (+x)", (s: Store) => s.setExecutableMode("b.ts", true)],
+    ["setExecutableMode (-x)", (s: Store) => s.setExecutableMode("b.ts", false)],
     ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true, "422c2b7")],
     ["unstage patch", (s: Store) => s.stageSelectivePatch(patch, false, "19ad5dd")],
     ["stageAll", (s: Store) => s.stageAll()],
