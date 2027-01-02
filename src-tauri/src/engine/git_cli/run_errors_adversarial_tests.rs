@@ -276,6 +276,38 @@ fn hooked_commands_retry_only_for_a_lock_in_their_own_git_dir() {
     assert!(lock_retry_wanted(Some(path), "add", &foreign));
 }
 
+/// The lock is placed by its directory, never by what its own path resolves to.
+/// On Windows a lock that its owner removes at that moment can resolve to the
+/// place where the system keeps deleted files, and the command was not run
+/// again. A link stands in for that here: it resolves outside the repository.
+#[cfg(unix)]
+#[test]
+fn a_lock_whose_own_path_resolves_elsewhere_is_still_this_repositorys() {
+    let repo = repo_with_commit();
+    let elsewhere = repo_with_commit();
+    let path = repo.path();
+    let own = |path: &Path| {
+        format!(
+            "error: Unable to create '{}/.git/index.lock': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale\nfatal: Unable to write index.",
+            path.display()
+        )
+    };
+    let gone = elsewhere.path().join("deleted");
+    std::fs::write(&gone, b"").unwrap();
+    std::os::unix::fs::symlink(&gone, path.join(".git/index.lock")).unwrap();
+    assert!(lock_retry_wanted(Some(path), "merge", &own(path)));
+
+    // The other way round, a lock of another repository stays that one's.
+    let inside = path.join(".git/inside");
+    std::fs::write(&inside, b"").unwrap();
+    std::os::unix::fs::symlink(&inside, elsewhere.path().join(".git/index.lock")).unwrap();
+    assert!(!lock_retry_wanted(
+        Some(path),
+        "merge",
+        &own(elsewhere.path())
+    ));
+}
+
 /// A lock failure that happens before any hook ran says nothing was run. The
 /// hook never executes, so replaying cannot run it twice. (Documents why the
 /// wholesale exclusion of `commit` is unnecessary.)
