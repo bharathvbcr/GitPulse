@@ -37,20 +37,22 @@ export const LINUX_SUITE_BINARIES = ["manvi-proxy-bridge"];
 
 /**
  * Returns the exact required binary list for `target`:
- * on Unix targets (Linux and macOS) includes `waylode-cred-broker`;
- * on Linux targets also includes `manvi-proxy-bridge`;
- * on Windows targets returns the cross-platform list alone.
+ * - cross-platform `SUITE_BINARIES` on all targets,
+ * - plus `UNIX_SUITE_BINARIES` (`waylode-cred-broker`) on Linux and macOS,
+ * - plus `LINUX_SUITE_BINARIES` (`manvi-proxy-bridge`) on Linux.
  *
  * @param {string} target
  * @returns {string[]}
  */
 export function expectedSuiteBinaries(target) {
-  if (target.includes("windows")) {
-    return [...SUITE_BINARIES];
+  const bins = [...SUITE_BINARIES];
+  if (!target.includes("windows")) {
+    bins.push(...UNIX_SUITE_BINARIES);
   }
-  return target.includes("linux")
-    ? [...SUITE_BINARIES, ...UNIX_SUITE_BINARIES, ...LINUX_SUITE_BINARIES]
-    : [...SUITE_BINARIES, ...UNIX_SUITE_BINARIES];
+  if (target.includes("linux")) {
+    bins.push(...LINUX_SUITE_BINARIES);
+  }
+  return bins;
 }
 
 const VALID_FORMATS = new Set(["tar.gz", "zip"]);

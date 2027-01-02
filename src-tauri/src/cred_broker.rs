@@ -17,16 +17,35 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 /// Environment variable naming the `0600` Unix domain socket path of the broker.
 pub const BROKER_SOCKET_ENV: &str = "WAYLODE_CRED_BROKER_SOCKET";
 /// Environment variable naming an inherited pre-connected `socketpair` FD (>= 3).
 pub const BROKER_FD_ENV: &str = "WAYLODE_CRED_BROKER_FD";
-/// Optional scoped role token presented to the broker alongside `SO_PEERCRED`.
+/// Optional fallback scoped role token presented to the broker alongside
+/// `SO_PEERCRED` when a per-scope token variable is unset.
 pub const BROKER_TOKEN_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN";
+/// Per-scope role token for `trust_anchor` requests.
+pub const BROKER_TOKEN_TRUST_ANCHOR_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN_TRUST_ANCHOR";
+/// Per-scope role token for `claude_key` requests.
+pub const BROKER_TOKEN_CLAUDE_KEY_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN_CLAUDE_KEY";
+/// Per-scope role token for `forge_token` requests.
+pub const BROKER_TOKEN_FORGE_TOKEN_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN_FORGE_TOKEN";
+
+#[cfg(unix)]
+const BROKER_TOKEN_ENV_VARS: [&str; 4] = [
+    BROKER_TOKEN_TRUST_ANCHOR_ENV,
+    BROKER_TOKEN_CLAUDE_KEY_ENV,
+    BROKER_TOKEN_FORGE_TOKEN_ENV,
+    BROKER_TOKEN_ENV,
+];
+
 /// Enables strict descriptor-only mode when set to a truthy value (`1`/`true`/`yes`/`on`),
 /// refusing filesystem socket handoff and failing closed if no inherited `socketpair` FD is present.
 pub const BROKER_FD_ONLY_ENV: &str = "WAYLODE_CRED_BROKER_FD_ONLY";
@@ -37,6 +56,9 @@ pub const ALL_BROKER_ENV_VARS: &[&str] = &[
     BROKER_SOCKET_ENV,
     BROKER_FD_ENV,
     BROKER_TOKEN_ENV,
+    BROKER_TOKEN_TRUST_ANCHOR_ENV,
+    BROKER_TOKEN_CLAUDE_KEY_ENV,
+    BROKER_TOKEN_FORGE_TOKEN_ENV,
     BROKER_FD_ONLY_ENV,
     "MANVI_CRED_BROKER_SOCKET",
     "MANVI_CRED_BROKER_FD",
@@ -91,10 +113,12 @@ fn parse_env_opt_in(raw: &str) -> bool {
 static BROKER_READER: AtomicBool = AtomicBool::new(false);
 
 /// Declares this process authorized to read scoped credentials from the
-/// per-VM ephemeral credential broker. Called ONLY by `wayloded` and
-/// `waylode-mcp` (pinned by contract test).
+/// per-VM ephemeral credential broker and loads + scrubs broker role token
+/// environment variables into [`Zeroizing`] memory. Called ONLY by `wayloded`
+/// and `waylode-mcp` (pinned by contract test).
 pub fn declare_broker_reader() {
     BROKER_READER.store(true, Ordering::SeqCst);
+    let _ = load_and_scrub_env_tokens();
 }
 
 /// Whether [`declare_broker_reader`] ran in this process.
@@ -176,12 +200,106 @@ struct BrokerResponse {
     error: Option<String>,
 }
 
+/// Per-scope role tokens held strictly in [`Zeroizing`] memory.
+///
+/// Each scope looks up its dedicated token first and falls back to `fallback`
+/// (`WAYLODE_CRED_BROKER_TOKEN`) only when the per-scope token is unset.
+#[derive(Clone, Default)]
+pub struct ScopeRoleTokens {
+    pub trust_anchor: Option<Zeroizing<String>>,
+    pub claude_key: Option<Zeroizing<String>>,
+    pub forge_token: Option<Zeroizing<String>>,
+    pub fallback: Option<Zeroizing<String>>,
+}
+
+impl ScopeRoleTokens {
+    /// Resolves the role token to present for `scope`, falling back to
+    /// `fallback` only when the per-scope token is unset.
+    pub fn token_for_scope(&self, scope: &str) -> Option<&str> {
+        let scoped = match scope {
+            "trust_anchor" => self.trust_anchor.as_deref(),
+            "claude_key" => self.claude_key.as_deref(),
+            "forge_token" => self.forge_token.as_deref(),
+            _ => None,
+        };
+        scoped.or(self.fallback.as_deref()).map(String::as_str)
+    }
+}
+
+impl fmt::Debug for ScopeRoleTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopeRoleTokens")
+            .field(
+                "trust_anchor",
+                &self.trust_anchor.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "claude_key",
+                &self.claude_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "forge_token",
+                &self.forge_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fallback", &self.fallback.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[cfg(unix)]
+static CACHED_ENV_TOKENS: Mutex<Option<ScopeRoleTokens>> = Mutex::new(None);
+
+/// Loads broker role tokens from the process environment into [`Zeroizing`]
+/// memory, caches them for subsequent [`BrokerClient::from_env`] calls, and
+/// scrubs all broker token environment variables from the process environment.
+pub fn load_and_scrub_env_tokens() -> ScopeRoleTokens {
+    #[cfg(unix)]
+    {
+        let mut guard = CACHED_ENV_TOKENS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let any_env_present = BROKER_TOKEN_ENV_VARS
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+        if any_env_present {
+            let loaded = ScopeRoleTokens {
+                trust_anchor: env_non_empty(BROKER_TOKEN_TRUST_ANCHOR_ENV).map(Zeroizing::new),
+                claude_key: env_non_empty(BROKER_TOKEN_CLAUDE_KEY_ENV).map(Zeroizing::new),
+                forge_token: env_non_empty(BROKER_TOKEN_FORGE_TOKEN_ENV).map(Zeroizing::new),
+                fallback: env_non_empty(BROKER_TOKEN_ENV).map(Zeroizing::new),
+            };
+            for key in BROKER_TOKEN_ENV_VARS {
+                std::env::remove_var(key);
+            }
+            *guard = Some(loaded.clone());
+            loaded
+        } else {
+            guard.clone().unwrap_or_default()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ScopeRoleTokens::default()
+    }
+}
+
+/// Clears cached in-memory environment tokens (intended for hermetic tests).
+pub fn clear_cached_env_tokens() {
+    #[cfg(unix)]
+    {
+        let mut guard = CACHED_ENV_TOKENS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
 /// Client bound to a specific Unix domain socket path (or the environment's
 /// configured socket / inherited FD).
 #[derive(Debug, Clone)]
 pub struct BrokerClient {
     socket_path: Option<PathBuf>,
-    role_token: Option<String>,
+    tokens: ScopeRoleTokens,
     fd_only: bool,
 }
 
@@ -193,6 +311,12 @@ impl BrokerClient {
     /// (`WAYLODE_CRED_BROKER_SOCKET`). When `WAYLODE_CRED_BROKER_FD_ONLY` (or
     /// [`set_broker_fd_only`]) is active, filesystem socket handoff is refused
     /// and the client fails closed if no inherited descriptor is present.
+    ///
+    /// Loads per-scope role tokens (`WAYLODE_CRED_BROKER_TOKEN_TRUST_ANCHOR`,
+    /// `WAYLODE_CRED_BROKER_TOKEN_CLAUDE_KEY`,
+    /// `WAYLODE_CRED_BROKER_TOKEN_FORGE_TOKEN`) and the fallback
+    /// `WAYLODE_CRED_BROKER_TOKEN` into [`Zeroizing`] memory and scrubs them
+    /// from the process environment.
     pub fn from_env() -> Self {
         #[cfg(unix)]
         {
@@ -204,7 +328,7 @@ impl BrokerClient {
                 } else {
                     env_non_empty(BROKER_SOCKET_ENV).map(PathBuf::from)
                 },
-                role_token: env_non_empty(BROKER_TOKEN_ENV),
+                tokens: load_and_scrub_env_tokens(),
                 fd_only,
             }
         }
@@ -212,17 +336,31 @@ impl BrokerClient {
         {
             Self {
                 socket_path: None,
-                role_token: None,
+                tokens: ScopeRoleTokens::default(),
                 fd_only: false,
             }
         }
     }
 
-    /// Constructs a client targeting an explicit Unix domain socket path.
+    /// Constructs a client targeting an explicit Unix domain socket path with a
+    /// single fallback role token.
     pub fn for_socket(socket_path: PathBuf, role_token: Option<String>) -> Self {
         Self {
             socket_path: Some(socket_path),
-            role_token,
+            tokens: ScopeRoleTokens {
+                fallback: role_token.map(Zeroizing::new),
+                ..ScopeRoleTokens::default()
+            },
+            fd_only: false,
+        }
+    }
+
+    /// Constructs a client targeting an explicit Unix domain socket path with
+    /// distinct per-scope role tokens.
+    pub fn for_socket_with_tokens(socket_path: PathBuf, tokens: ScopeRoleTokens) -> Self {
+        Self {
+            socket_path: Some(socket_path),
+            tokens,
             fd_only: false,
         }
     }
@@ -257,7 +395,7 @@ impl BrokerClient {
             &BrokerRequest::Get {
                 scope: "trust_anchor",
                 key: account,
-                role_token: self.role_token.as_deref(),
+                role_token: self.tokens.token_for_scope("trust_anchor"),
             },
             std::time::Duration::from_millis(250),
         )?;
@@ -283,7 +421,7 @@ impl BrokerClient {
             &BrokerRequest::Get {
                 scope: "claude_key",
                 key,
-                role_token: self.role_token.as_deref(),
+                role_token: self.tokens.token_for_scope("claude_key"),
             },
             std::time::Duration::from_millis(250),
         )?;
@@ -304,7 +442,7 @@ impl BrokerClient {
             &BrokerRequest::Exists {
                 scope: "claude_key",
                 key,
-                role_token: self.role_token.as_deref(),
+                role_token: self.tokens.token_for_scope("claude_key"),
             },
             std::time::Duration::from_millis(250),
         )?;
@@ -328,7 +466,7 @@ impl BrokerClient {
             &BrokerRequest::Get {
                 scope: "forge_token",
                 key: &key,
-                role_token: self.role_token.as_deref(),
+                role_token: self.tokens.token_for_scope("forge_token"),
             },
             std::time::Duration::from_millis(250),
         )?;
@@ -682,6 +820,7 @@ mod tests {
         let _sock_set =
             crate::test_support::env::bind_env(BROKER_SOCKET_ENV, Some("/tmp/ignored.sock"));
         let _tok_unset = crate::test_support::env::bind_env(BROKER_TOKEN_ENV, None);
+        clear_cached_env_tokens();
 
         assert!(is_broker_fd_only());
         assert!(is_configured());
@@ -752,6 +891,17 @@ mod tests {
         let _ = server_end_wait(srv);
         // Keep AsRawFd used only if needed; avoid unused import warning.
         let _ = raw_fd.as_raw_fd();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_lane_env_strip_covers_every_role_token_variable() {
+        for var in BROKER_TOKEN_ENV_VARS {
+            assert!(
+                ALL_BROKER_ENV_VARS.contains(&var),
+                "{var} is scrubbed from this process but not stripped from agent-lane children"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -890,6 +890,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devcouncil",
       "devmap",
       "dcstore",
@@ -931,6 +932,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -940,6 +942,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
+    const pinManifest = readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8");
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/wayloded$/m);
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/waylode-mcp$/m);
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+    expect(pinManifest).not.toContain("waylode-hook");
+    expect(pinManifest).not.toContain("waylode-ptyd");
 
     // --skip-* flags selectively omit component binaries while still installing requested ones.
     const onlyManviDir = path.join(s.dir, "out-bin-manvi-only");
@@ -1000,7 +1008,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     mkdirSync(suiteStage, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
-    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
+    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "waylode-cred-broker", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
       const p = path.join(suiteStage, bin);
       writeFileSync(p, `#!/bin/sh\necho "${bin}"\n`);
       chmodSync(p, 0o755);
@@ -1083,6 +1091,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -1092,9 +1101,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
+    const fromSourcePins = readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8");
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/wayloded$/m);
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/waylode-mcp$/m);
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+    expect(fromSourcePins).not.toContain("waylode-hook");
+    expect(fromSourcePins).not.toContain("waylode-ptyd");
     const cargoCalls = readFileSync(cargoLog, "utf8");
     expect(cargoCalls).toContain("--no-default-features");
     expect(cargoCalls).toContain("--bin wayloded");
+    expect(cargoCalls).toContain("--bin waylode-cred-broker");
     expect(cargoCalls).toContain("--bin devmap");
     const goCalls = readFileSync(goLog, "utf8");
     expect(goCalls).toContain("./cmd/manvi");
@@ -1177,6 +1193,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -1219,6 +1236,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(wf).toContain("aarch64-unknown-linux-musl");
     expect(wf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
     expect(wf).toContain("scripts/start-packed-programs.sh");
+    // The suite archive carries the same Unix programs here and in release.yml.
+    expect(wf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
+    expect(wf).toMatch(/expected=\([^)]*\bwaylode-cred-broker\b[^)]*\)/);
     expect(wf).toContain("git ls-remote --exit-code origin");
     expect(wf).toContain("environment: release-signing");
     expect(wf).toContain("GPG_PRIVATE_KEY");
