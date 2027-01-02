@@ -100,13 +100,13 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | More than one host | ◐† | ✅ | ✅ | ? | ✅ | ✅ | ✅ | ✅ | ◐ |
 | **Parallel agents** | Run agents in parallel | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Isolated checkout per agent | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-|  | Agents from several vendors | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
+|  | Agents from several vendors | ✅ | ✅ | ✅ | ✅ | ? | ❌ | ❌ | ✅ | ✅ |
 |  | Agents message each other | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ✅ |
 |  | Warn before edits collide | ◐ | ? | ? | ? | ? | ? | ? | ? | ? |
 |  | Task board | ✅ | ? | ✅ | ◐ | ✅ | ◐ | ? | ✅ | ? |
 |  | Agents file follow-up tasks | ✅ | ◐ | ✅ | ? | ✅ | ◐ | ? | ✅ | ? |
 |  | Run with the computer off | ◐† | ◐ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
-|  | Launch gate on machine load | ◐ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
+|  | Launch gate on machine load | ✅† | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
 |  | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? | ? | ? |
 |  | Finds agents it did not start | ✅ | ◐ | ◐ | ◐ | ? | ✅ | ◐ | ? | ? |
 |  | Command and policy guard | ◐ | ◐ | ◐ | ◐ | ✅ | ✅ | ✅ | ◐ | ◐ |
@@ -157,10 +157,10 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Act from the graph | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Compare two commits | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ◐ | ? | ◐ | ◐ |
-|  | Review in the app | ✅ | ✅ | ✅ | ? | ? | ◐ | ? |
+|  | Review in the app | ✅ | ✅ | ✅ | ? | ? | ◐ | ❌ |
 |  | Show CI checks | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
 |  | Merge a pull request | ✅ | ✅ | ✅ | ? | ? | ❌ | ? |
-|  | More than one host | ◐† | ✅ | ✅ | ✅ | ? | ? | ◐ |
+|  | More than one host | ◐† | ✅ | ✅ | ✅ | ? | ❌ | ◐ |
 | **Parallel agents** | Run agents in parallel | ✅ | ✅ | ❌ | ? | ? | ? | ? |
 |  | Isolated checkout per agent | ✅ | ✅ | ◐ | ? | ? | ? | ? |
 | **Agent chat and session experience** | Approve actions in the app | ✅† | ✅ | ❌ | ? | ? | ? | ? |
@@ -210,7 +210,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Task board | ✅ | ◐ | ? |
 |  | Agents file follow-up tasks | ✅ | ? | ? |
 |  | Run with the computer off | ◐† | ✅ | ? |
-|  | Launch gate on machine load | ◐ | ◐ | ? |
+|  | Launch gate on machine load | ✅† | ◐ | ? |
 |  | Land several branches together | ✅† | ? | ? |
 |  | Finds agents it did not start | ✅ | ◐ | ◐ |
 |  | Command and policy guard | ◐ | ◐ | ◐ |

@@ -202,7 +202,13 @@
       ]
     },
     "agents.multi_vendor": {
-      "status": "unverified"
+      "status": "no",
+      "basis": "structural",
+      "note": "Claude Desktop's Code tab runs Anthropic's Claude Code agent only, not coding agents from other vendors.",
+      "quote": "In the Claude Desktop app, Claude Code is the **Code** tab.",
+      "sources": [
+        "d"
+      ]
     },
     "agents.messaging": {
       "status": "yes",

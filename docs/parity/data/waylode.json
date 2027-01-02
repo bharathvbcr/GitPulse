@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "waylode",
   "name": "Waylode",
-  "version": "main at f6c00e7f (0.2.0-beta.2, not published)",
-  "checked": "2026-12-27",
+  "version": "main at 6880fa028 (0.2.0-beta.2, not published)",
+  "checked": "2026-12-29",
   "sources": {
     "lib": {
       "kind": "repo",
@@ -97,9 +97,21 @@
     },
     "filehistlib": {
       "kind": "repo",
-      "title": "File history read and its limits",
+      "title": "File history read (renames, literal pathspec, pagination)",
       "path": "src/lib/files/fileHistory.ts",
-      "checked": "2026-12-25"
+      "checked": "2026-12-29"
+    },
+    "filehistcmd": {
+      "kind": "repo",
+      "title": "File history Tauri command",
+      "path": "src-tauri/src/commands/file_history.rs",
+      "checked": "2026-12-29"
+    },
+    "filehistclient": {
+      "kind": "repo",
+      "title": "Paginated file history client",
+      "path": "src/lib/files/history/client.ts",
+      "checked": "2026-12-29"
     },
     "repopanel": {
       "kind": "repo",
@@ -309,7 +321,13 @@
       "kind": "repo",
       "title": "Manvi new thread form",
       "path": "src/lib/components/mavi/MaviNewThread.svelte",
-      "checked": "2026-12-25"
+      "checked": "2026-12-29"
+    },
+    "maviproviders": {
+      "kind": "repo",
+      "title": "Manvi thread providers and capability limits",
+      "path": "src/lib/mavi/providers.ts",
+      "checked": "2026-12-29"
     },
     "mavistore": {
       "kind": "repo",
@@ -319,9 +337,9 @@
     },
     "mavihost": {
       "kind": "repo",
-      "title": "Manvi host",
+      "title": "Manvi host (including local sysload::admit launch gate)",
       "path": "src-tauri/src/mavi/mod.rs",
-      "checked": "2026-12-25"
+      "checked": "2026-12-29"
     },
     "maviwire": {
       "kind": "repo",
@@ -665,11 +683,13 @@
     },
     "git.blame_history": {
       "status": "yes",
-      "note": "Line blame and a per-file history menu; the menu lists the newest 20 commits, does not follow renames, and cannot list a path containing spaces.",
+      "note": "Line blame and per-file history; file history passes paths as literal pathspecs (handling spaces), follows renames, and paginates past 20 commits (default 50, up to 200 per page).",
       "sources": [
         "blame",
         "filehist",
         "filehistlib",
+        "filehistclient",
+        "filehistcmd",
         "lib"
       ]
     },
@@ -792,10 +812,12 @@
     },
     "agents.multi_vendor": {
       "status": "yes",
-      "note": "Launches Claude Code, Codex, Grok, Antigravity and Manvi as terminal sessions; the structured chat view starts Claude Code only.",
+      "note": "Launches Claude Code, Codex, Grok, Antigravity and Manvi as terminal sessions; the structured chat view starts Claude Code, Codex, Manvi and custom ACP launcher profiles.",
       "sources": [
         "tabs",
-        "launch"
+        "launch",
+        "mavinew",
+        "maviproviders"
       ]
     },
     "agents.messaging": {
@@ -845,14 +867,16 @@
       "unreleased": true
     },
     "agents.load": {
-      "status": "partial",
-      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Manvi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
+      "status": "yes",
+      "note": "Terminal, task, and local Manvi thread starts and resumes are refused by default under critical memory pressure or low disk. Local Manvi thread gating and low-disk refusal are on main, not in a published release.",
       "sources": [
         "gov",
         "launch",
         "term",
+        "mavihost",
         "toolcfg"
-      ]
+      ],
+      "unreleased": true
     },
     "agents.batch_land": {
       "status": "yes",
@@ -885,20 +909,22 @@
     },
     "chat.timeline": {
       "status": "yes",
-      "note": "Messages, tool calls and edits appear as structured items for Claude Code only; the other agents are raw terminals.",
+      "note": "Messages, tool calls and edits appear as structured items for Claude Code, Codex, Manvi and custom ACP launcher profiles; other agents run in the terminal dock.",
       "sources": [
         "mavitl",
         "mavihost",
+        "maviproviders",
         "app"
       ],
       "unreleased": true
     },
     "chat.approvals": {
       "status": "yes",
-      "note": "Claude Code permission requests are allowed or denied on a card in the conversation, with no allow-for-session choice; terminal agents ask in their own terminal.",
+      "note": "Claude Code, Codex and Manvi permission requests are allowed or denied on a card in the conversation, with no allow-for-session choice; custom ACP launchers and terminal agents use their own prompts.",
       "sources": [
         "maviappr",
         "mavihost",
+        "maviproviders",
         "lib"
       ],
       "unreleased": true
@@ -914,10 +940,11 @@
     },
     "chat.resume": {
       "status": "yes",
-      "note": "A Claude Code thread is kept and resumed with its earlier turns after a restart, but its process ends when the app quits.",
+      "note": "Claude Code and Codex threads are kept and resumed with earlier turns after a restart (custom ACP threads cannot resume once their process ends), and the agent process ends when the app quits.",
       "sources": [
         "mavistore",
-        "mavihost"
+        "mavihost",
+        "maviproviders"
       ],
       "unreleased": true
     },
