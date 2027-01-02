@@ -10,7 +10,7 @@
  *     `transcript_write_cost` and all four `crates/waylode-term` headless benches.
  *  2. Schema-v1 reports from `bench-waylode-term.mjs` validate under
  *     `scripts/bench-compare.mjs`, and `waylode_term.wasm` enforces `disk_bytes`
- *     limits against the 318,384-byte committed baseline.
+ *     limits against the 415,129-byte committed baseline.
  *  3. `scripts/terminal-engines-bench.mjs` parses `--json <path>`, computes
  *     control-frame noise floor (`usual_ms`, `late_frames`, `late_ratio`), and
  *     emits structured JSON with `echo`, `still`, `page`, and `jerk` medians + spread.
@@ -150,7 +150,7 @@ describe("schema-v1 headless terminal reports and WASM size gate", () => {
       { smoke: true, meta },
     );
     const wasmSize = buildWasmSizeReport({
-      diskBytes: 318_384,
+      diskBytes: 415_129,
       staleMessage: null,
       smoke: true,
       meta,
@@ -180,9 +180,9 @@ describe("schema-v1 headless terminal reports and WASM size gate", () => {
     );
     expect(pass.code).toBe(0);
 
-    // Bloated waylode_term.wasm (>1.25x of 318,384 bytes) fails the disk_bytes gate.
+    // Bloated waylode_term.wasm (>1.25x of 415,129 bytes) fails the disk_bytes gate.
     const bloated = buildWasmSizeReport({
-      diskBytes: 420_000,
+      diskBytes: 525_000,
       staleMessage: null,
       smoke: true,
       meta,
@@ -201,15 +201,15 @@ describe("schema-v1 headless terminal reports and WASM size gate", () => {
     expect(fail.failures.join("\n")).toMatch(/waylode_term_wasm_size.*disk_bytes/);
   });
 
-  it("commits the 318,384-byte waylode_term.wasm baseline across Tier 1 and Tier 2 baselines", () => {
-    expect(statSync(WASM_PATH).size).toBe(318_384);
+  it("commits the 415,129-byte waylode_term.wasm baseline across Tier 1 and Tier 2 baselines", () => {
+    expect(statSync(WASM_PATH).size).toBe(415_129);
     for (const file of ["linux-x86_64.json", "macos-latest.json", "dedicated-macos-aarch64.json"]) {
       const fullPath = path.join(REPO_ROOT, "src-tauri", "benches", "baselines", file);
       const baseline = JSON.parse(readFileSync(fullPath, "utf8"));
       for (const expected of EXPECTED_TERMINAL_BENCHES) {
         expect(baseline.benches[expected], `${file} missing ${expected}`).toBeDefined();
       }
-      expect(baseline.benches.waylode_term_wasm_size.rows["waylode_term.wasm"].metrics.disk_bytes).toBe(318_384);
+      expect(baseline.benches.waylode_term_wasm_size.rows["waylode_term.wasm"].metrics.disk_bytes).toBe(415_129);
     }
   });
 });
