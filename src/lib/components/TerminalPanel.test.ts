@@ -1044,6 +1044,20 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
   });
 });
 
+describe("TerminalPanel unselected split pane dimming", () => {
+  it("dims by pane selection, never takes a click, and is gone when the strength is zero", () => {
+    expect(source).toContain(
+      "{@const isVeiledPane = $interfaceStore.unfocusedPaneVeil > 0 && isPaneVeilEligible(splitRoot, tabState.activeId, zoomedPaneId, tab.id)}",
+    );
+    expect(source).toContain("class:isolate={isVeiledPane}");
+    const veil = source.slice(source.indexOf("{#if isVeiledPane}"));
+    const block = veil.slice(0, veil.indexOf("{/if}"));
+    expect(block).toContain('class="pointer-events-none absolute inset-0 bg-background"');
+    expect(block).toContain("style:opacity={$interfaceStore.unfocusedPaneVeil}");
+    expect(block).toContain('aria-hidden="true"');
+  });
+});
+
 describe("TerminalPanel split-peer polling visibility gate", () => {
   it("gates fetchAgentPeers and the 30s timer on visible via startSplitPeersPolling", () => {
     expect(source).toContain("startSplitPeersPolling({");

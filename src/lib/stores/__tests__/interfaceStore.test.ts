@@ -983,6 +983,31 @@ it("treats smooth mouse-wheel scrolling as on by default, switchable, and falls 
   }
 });
 
+it("dims unselected split panes 12 percent by default and holds the strength to 0 through 0.5", async () => {
+  interfaceStore.reset();
+  expect(get(interfaceStore).unfocusedPaneVeil).toBe(0.12);
+  for (const [asked, kept] of [[0, 0], [0.9, 0.5], [-1, 0], [0.234, 0.23], [Number.NaN, 0.12]]) {
+    interfaceStore.setUnfocusedPaneVeil(asked);
+    expect(get(interfaceStore).unfocusedPaneVeil).toBe(kept);
+  }
+  interfaceStore.reset();
+
+  const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ unfocusedPaneVeil: 2 }) });
+  try {
+    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).unfocusedPaneVeil).toBe(0.5);
+    storage.setItem("gitpulse_interface_prefs", JSON.stringify({ unfocusedPaneVeil: "dim" }));
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).unfocusedPaneVeil).toBe(0.12);
+  } finally {
+    if (restore) Object.defineProperty(globalThis, "window", restore);
+    else Reflect.deleteProperty(globalThis, "window");
+    vi.resetModules();
+  }
+});
+
 it("keeps the agent prompt box off by default, switchable, and off for a corrupt value", async () => {
   interfaceStore.reset();
   expect(get(interfaceStore).terminalAgentComposer).toBe(false);

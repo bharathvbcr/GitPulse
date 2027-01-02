@@ -548,6 +548,22 @@ function zoomApplies(root: SplitNode | null, activeId: string | null, zoomedPane
 }
 
 /**
+ * Whether `paneId` is a shown pane of a split that is not the selected one, so
+ * it may be dimmed. It follows the selected pane, never DOM focus: opening the
+ * command palette or a menu does not dim the terminal being worked in.
+ */
+export function isPaneVeilEligible(
+  root: SplitNode | null,
+  activeId: string | null,
+  zoomedPaneId: string | null,
+  paneId: string,
+): boolean {
+  if (!root || root.kind !== "branch" || paneId === activeId) return false;
+  if (zoomApplies(root, activeId, zoomedPaneId)) return false;
+  return hasPane(root, paneId);
+}
+
+/**
  * The boxes and sashes of every shown pane, as fractions of the pane canvas.
  *
  * `viewportHeight` is the height the dock gives the pane area. With it, a

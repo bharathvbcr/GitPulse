@@ -431,6 +431,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   terminalOptionAsMeta: boolean;
   /**
+   * How strongly the unselected panes of a split are dimmed, from 0 (off) to
+   * `PANE_VEIL_MAX`.
+   */
+  unfocusedPaneVeil: number;
+  /**
    * Glide a mouse-wheel notch over about 150 ms instead of moving several rows
    * at once (`terminal/scrollFeel.ts`). On by default; a trackpad always
    * scrolls directly, and the system's reduced-motion preference turns the
@@ -795,6 +800,7 @@ const DEFAULTS: InterfacePrefs = {
   screenReaderMode: "auto",
   terminalScreenReader: false,
   terminalOptionAsMeta: true,
+  unfocusedPaneVeil: 0.12,
   terminalSmoothWheel: true,
   terminalGpu: true,
   terminalRustEngine: true,
@@ -883,6 +889,15 @@ function freshDefaults(): InterfacePrefs {
     taskHandoff: { ...DEFAULTS.taskHandoff },
     seenCoachMarks: { ...DEFAULTS.seenCoachMarks },
   };
+}
+
+/** The strongest dimming of an unselected split pane; past this its text is hard to read. */
+export const PANE_VEIL_MAX = 0.5;
+
+/** A dimming strength from 0 to `PANE_VEIL_MAX`, in whole percent; anything else falls back. */
+function clampPaneVeil(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.round(Math.max(0, Math.min(PANE_VEIL_MAX, value)) * 100) / 100;
 }
 
 /** Stored preferences are user data: a wrong type falls back, never throws. */
@@ -1090,6 +1105,7 @@ function readPrefs(): InterfacePrefs {
           : DEFAULTS.screenReaderMode,
       terminalScreenReader: bool(parsed.terminalScreenReader, DEFAULTS.terminalScreenReader),
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
+      unfocusedPaneVeil: clampPaneVeil(parsed.unfocusedPaneVeil, DEFAULTS.unfocusedPaneVeil),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalRustEngine: bool(parsed.terminalRustEngine, DEFAULTS.terminalRustEngine),
@@ -1521,6 +1537,8 @@ function createInterfaceStore() {
         screenReaderMode: on ? "on" : "off",
       }),
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
+    setUnfocusedPaneVeil: (strength: number) =>
+      patch({ unfocusedPaneVeil: clampPaneVeil(strength, DEFAULTS.unfocusedPaneVeil) }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalRustEngine: (on: boolean) => patch({ terminalRustEngine: on }),

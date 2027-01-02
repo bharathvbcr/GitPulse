@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { interfaceStore, type ScreenReaderMode, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
+  import { interfaceStore, PANE_VEIL_MAX, type ScreenReaderMode,type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
   import { describeTerminalEngines, terminalEngineStatus } from "../../terminal/engineStatus";
   import { SESSION_TYPES } from "../../terminal/tabs";
   import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, TERMINAL_SCROLLBACK_MAX } from "../../terminal/viewControls";
@@ -209,6 +209,29 @@
       <p class="text-micro text-textMuted">
         Off by default. Works in terminals on the standard engine, and applies to those at once. The Rust terminal
         engine does not use it.
+      </p>
+    </div>
+
+    <div>
+      <div class="flex items-center justify-between gap-4">
+        <div class="text-xs font-medium text-textPrimary">
+          Dim unselected split panes ({$interfaceStore.unfocusedPaneVeil > 0
+            ? `${Math.round($interfaceStore.unfocusedPaneVeil * 100)}%`
+            : "Off"})
+        </div>
+        <input
+          type="range"
+          aria-label="Dim unselected split panes"
+          min={0}
+          max={PANE_VEIL_MAX}
+          step={0.01}
+          value={$interfaceStore.unfocusedPaneVeil}
+          oninput={(e) => interfaceStore.setUnfocusedPaneVeil(Number((e.currentTarget as HTMLInputElement).value))}
+        />
+      </div>
+      <p class="text-micro text-textMuted">
+        12% by default; all the way left turns it off. The selected pane is never dimmed. Applies to open splits at
+        once.
       </p>
     </div>
 
