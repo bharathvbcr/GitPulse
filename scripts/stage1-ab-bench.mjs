@@ -33,8 +33,10 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-/** @type {readonly ("gpui" | "xterm-webgl")[]} */
-export const ARMS = Object.freeze(["gpui", "xterm-webgl"]);
+/** @type {readonly ("gpui" | "rust-wasm" | "xterm-webgl")[]} */
+export const ARMS = Object.freeze(["gpui", "rust-wasm", "xterm-webgl"]);
+export const PRIMARY_BASELINE_ARM = "rust-wasm";
+export const REFERENCE_ARMS = Object.freeze(["xterm-webgl"]);
 /** @type {readonly ("redraw" | "flood" | "idle")[]} */
 export const MODES = Object.freeze(["redraw", "flood", "idle"]);
 /** @type {readonly ("host" | "renderer" | "gpu" | "network")[]} */
@@ -81,12 +83,13 @@ const DEFAULT_MD_OUT = path.join(DEFAULT_PERF_DIR, "stage1-ab-gpui-vs-xterm.md")
  */
 export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
   strengths: Object.freeze([
-    "No webview workarounds: native Metal/Vulkan rendering eliminates WKWebView/WebKit process crashes, WebGL context eviction under multi-pane GPU slot pressure, and DOM/canvas fallback churn.",
-    "No JSON IPC round-trip: connects directly to waylode-ptyd PROTOCOL = 6 over a binary Unix domain socket (raw payloads, no base64, no Tauri IPC bridge or JS main-thread marshaling).",
+    "No webview workarounds: native Metal/Vulkan rendering eliminates WKWebView/WebKit process crashes, WebGL2 context eviction under multi-pane GPU slot pressure, and OffscreenCanvas/DOM fallback churn.",
+    "No JSON IPC or WASM worker boundary: connects directly to waylode-ptyd PROTOCOL = 6 over a binary Unix domain socket (raw payloads, no base64, no Tauri IPC bridge or Web Worker postMessage marshaling).",
     "Path to remove the vendored Tauri fork: decoupling the terminal renderer from WKWebView removes the primary driver of custom Tauri/WebKit patches.",
-    "Lower baseline RSS and idle CPU: avoids hosting a separate WebContent process with Svelte, @xterm/xterm, and WebGL glyph atlases per window.",
+    "Lower baseline RSS and idle CPU: avoids hosting a separate WebContent process with Svelte, the crates/waylode-term Rust-in-WASM Web Worker (up to 4 WebGL2 terminals per worker), or fallback @xterm/xterm glyph atlases per window.",
   ]),
   weaknesses: Object.freeze([
+    "Narrowed latency gap against the shipping Rust-in-WASM Web Worker engine: crates/waylode-term already runs VT parsing and WebGL2 rendering off the JS main thread (up to 4 terminals per worker via OffscreenCanvas), cutting key-to-letter median latency from 22.0 ms (xterm.js) to 15.6 ms and shrinking the margin GPUI must justify.",
     "Manual AccessKit accessibility wiring: GPUI exposes low-level Element::a11y_role/write_a11y_info hooks without a built-in terminal screen-reader model, making VoiceOver/NVDA/Orca support our maintenance burden.",
     "Manual EntityInputHandler IME composition wiring: preedit marking, range replacement, and CJK/dead-key edge cases across macOS/Linux/Windows must be implemented and maintained by hand.",
     "Missing webview and Mermaid or Markdown libraries: extending GPUI beyond the terminal pane would lose mature web libraries (Mermaid, Markdown/KaTeX, CSS layout, Playwright harnesses).",
@@ -97,6 +100,10 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
 });
 
 /**
+ * @typedef {"gpui" | "rust-wasm" | "xterm-webgl"} Stage1Arm
+ *
+ * @typedef {"gpui" | "rust" | "xterm"} ObservedEngine
+ *
  * @typedef {{
  *   n: number,
  *   min: number,
@@ -111,7 +118,7 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  * @typedef {{
  *   iteration: number,
  *   mode: "redraw" | "flood" | "idle",
- *   arm: "gpui" | "xterm-webgl",
+ *   arm: Stage1Arm,
  * }} ScheduleEntry
  *
  * @typedef {"host" | "renderer" | "gpu" | "network"} ProcessRole
@@ -128,7 +135,8 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   at: string,
  *   iteration: number,
  *   mode: "redraw" | "flood" | "idle",
- *   arm: "gpui" | "xterm-webgl",
+ *   arm: Stage1Arm,
+ *   observed_engine?: ObservedEngine | null,
  *   renderer_pid: number,
  *   process_pids?: number[],
  *   wall_s: number,
@@ -172,11 +180,22 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  * }} VerdictInput
  *
  * @typedef {{
+ *   gpui_median: number | null,
+ *   rust_wasm_median: number | null,
+ *   xterm_webgl_median: number | null,
+ *   ratio: number | null,
+ *   ratio_vs_rust_wasm: number | null,
+ *   ratio_vs_xterm_webgl: number | null,
+ * }} MetricComparison
+ *
+ * @typedef {{
  *   status: "pass" | "fail" | "undecided",
  *   decided: boolean,
  *   passed: boolean,
+ *   primary_baseline: "rust-wasm",
+ *   reference_arms: readonly string[],
  *   reasons: string[],
- *   comparisons: Record<string, { gpui_median: number | null, xterm_webgl_median: number | null, ratio: number | null }>,
+ *   comparisons: Record<string, MetricComparison>,
  * }} Stage1Verdict
  *
  * @typedef {{
@@ -196,6 +215,9 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   runs_per_arm: number,
  *   modes: string[],
  *   arms: string[],
+ *   primary_baseline: "rust-wasm",
+ *   reference_arms: string[],
+ *   schema_note?: string | null,
  *   summary: Record<string, Record<string, SpreadStats | null>>,
  *   renderer_only: Record<string, Record<string, SpreadStats | null>>,
  *   process_breakdown: Record<string, Record<ProcessRole, Record<string, SpreadStats | null>>>,
@@ -259,8 +281,9 @@ export function computeSpread(values) {
 }
 
 /**
- * Builds an ABBA interleaved run schedule across `runs` iterations and `modes`
- * so consecutive runs of the same engine never exceed 2.
+ * Builds a balanced three-arm cyclic interleaved run schedule across `runs`
+ * iterations and `modes` so each arm rotates evenly through positions 0, 1, 2
+ * and consecutive runs of the same engine never exceed 1 per mode.
  * @param {number} runs
  * @param {readonly ("redraw" | "flood" | "idle")[]} [modes]
  * @returns {ScheduleEntry[]}
@@ -272,8 +295,9 @@ export function buildInterleavedSchedule(runs, modes = MODES) {
   /** @type {ScheduleEntry[]} */
   const schedule = [];
   for (let i = 0; i < runs; i += 1) {
-    /** @type {readonly ("gpui" | "xterm-webgl")[]} */
-    const order = i % 2 === 0 ? ["gpui", "xterm-webgl"] : ["xterm-webgl", "gpui"];
+    const offset = i % ARMS.length;
+    /** @type {Stage1Arm[]} */
+    const order = ARMS.map((_, idx) => ARMS[(offset + idx) % ARMS.length]);
     for (const mode of modes) {
       for (const arm of order) {
         schedule.push({ iteration: i + 1, mode, arm });
@@ -963,14 +987,14 @@ function classifyWebKitHelperRole(e) {
  * output, partitioned by role (`host`, `renderer`, `gpu`, `network`).
  *
  * - For `gpui`, returns the single `waylode-gpui-term` process under `renderer`.
- * - For `xterm-webgl`, includes the Tauri or Chromium host (`parentPid`) plus
+ * - For `rust-wasm` and `xterm-webgl`, includes the Tauri or Chromium host (`parentPid`) plus
  *   descendant renderer, GPU, and network helpers on Linux WebKitGTK and
  *   Chromium, and newly spawned unparented `WebKit.WebContent`, `WebKit.GPU`,
  *   and `WebKit.Networking` XPC services on macOS when `allowUnparentedWebKit`
  *   is set (excluding pre-existing PIDs in `excludePids`).
  * - Always excludes shared `waylode-ptyd` and `--workload-child` processes.
  *
- * @param {"gpui" | "xterm-webgl"} arm
+ * @param {Stage1Arm} arm
  * @param {string} psOutput
  * @param {{
  *   parentPid?: number,
@@ -1032,7 +1056,7 @@ export function discoverProcessTree(arm, psOutput, options = {}) {
     return { rendererPid: null, processes, byRole };
   }
 
-  // xterm-webgl with explicit --xterm-pid and no parentPid: track that PID as renderer.
+  // rust-wasm or xterm-webgl with explicit --xterm-pid and no parentPid: track that PID as renderer.
   if (options.preferredPid && !options.parentPid) {
     const found = entries.find((e) => e.pid === options.preferredPid);
     if (found) {
@@ -1091,7 +1115,7 @@ export function discoverProcessTree(arm, psOutput, options = {}) {
 /**
  * Discovers a renderer PID from `ps -eo pid=,ppid=,comm=,args=` output.
  *
- * For `xterm-webgl`, enforces strict renderer process discovery: when
+ * For `rust-wasm` and `xterm-webgl`, enforces strict renderer process discovery: when
  * `options.parentPid` is provided, waits for a real WebKit (`WebKit.WebContent`
  * or `WebKitWebProcess`) or Chromium (`--type=renderer`) child process rather
  * than falling back immediately to `options.parentPid`. On macOS WKWebView,
@@ -1100,7 +1124,7 @@ export function discoverProcessTree(arm, psOutput, options = {}) {
  * only newly spawned `WebKit.WebContent` processes while still never locking
  * onto `options.parentPid`.
  *
- * @param {"gpui" | "xterm-webgl"} arm
+ * @param {Stage1Arm} arm
  * @param {string} psOutput
  * @param {{
  *   parentPid?: number,
@@ -1686,20 +1710,56 @@ export function parseFrameReplies(text) {
   return replies;
 }
 
+/**
+ * Parses `OSC 7700 ; engine ; engine=<rust|xterm|gpui> BEL` replies from terminal stdin.
+ * Also extracts `engine=<rust|xterm|gpui>` when appended to `OSC 7700 ; frames ; ... BEL`.
+ * @param {string} text
+ * @returns {ObservedEngine[]}
+ */
+export function parseEngineReplies(text) {
+  /** @type {ObservedEngine[]} */
+  const engines = [];
+  const re = new RegExp(`\\u001b\\]${FRAME_PROBE_OSC};(?:engine|frames);([^\\u0007\\u001b]*)\\u0007`, "g");
+  for (const match of text.matchAll(re)) {
+    for (const pair of match[1].split(";")) {
+      const [key, value] = pair.split("=");
+      if (key === "engine" && (value === "rust" || value === "xterm" || value === "gpui")) {
+        engines.push(value);
+      }
+    }
+  }
+  return engines;
+}
+
+/**
+ * Expected `observed_engine` value for each Tauri benchmark arm.
+ * @type {Record<string, ObservedEngine>}
+ */
+const EXPECTED_OBSERVED_ENGINE = Object.freeze({
+  "rust-wasm": "rust",
+  "xterm-webgl": "xterm",
+});
+
 // ---------------------------------------------------------------------------
 // Fail-closed Stage 1 Verdict & Unified Report Rendering
 // ---------------------------------------------------------------------------
 
 /**
- * Evaluates the fail-closed Stage 1 gate verdict over a set of A/B run records.
+ * Evaluates the fail-closed Stage 1 gate verdict over a set of three-arm
+ * (`gpui`, `rust-wasm`, `xterm-webgl`) run records.
  *
- * Refuses to mark Stage 1 as passed when:
+ * Refuses to mark Stage 1 as passed (`status: "undecided"`) when:
  * - run headless or without verified live GPU display surface
  * - GPUI binary was compiled in debug mode (`build_profile !== "release"`)
  * - fewer than `min_runs` (default 7) valid runs exist per `(mode, arm)`
  * - runs are not interleaved (`streak > 2` in any mode)
+ * - any `rust-wasm` run observes `xterm` (or lacks verified `observed_engine: "rust"`),
+ *   or any `xterm-webgl` run observes `rust` (or lacks verified `observed_engine: "xterm"`)
  * - any run lost a DSR reply, recorded fewer than `min_dsr_samples` (default 5) DSR samples in a non-idle mode, or returned zero `OSC 7700` GPU paint intervals
  * - any required metric (frame time, DSR latency, flood throughput, RSS, idle CPU) is missing
+ *
+ * Performance pass/fail regressions gate `gpui` primarily against the shipping
+ * default `rust-wasm` arm while emitting `xterm-webgl` reference ratios.
  *
  * @param {VerdictInput} input
  * @returns {Stage1Verdict}
@@ -1742,6 +1802,26 @@ export function evaluateStage1Verdict(input) {
     );
   }
 
+  // Fail closed on any Tauri arm engine mismatch or missing observed_engine verification.
+  for (const [arm, expectedEngine] of Object.entries(EXPECTED_OBSERVED_ENGINE)) {
+    const armRuns = records.filter((r) => r.arm === arm);
+    const mismatched = armRuns.filter(
+      (r) => typeof r.observed_engine === "string" && r.observed_engine !== expectedEngine,
+    );
+    if (mismatched.length > 0) {
+      const seen = [...new Set(mismatched.map((r) => r.observed_engine))].join(", ");
+      blocking.push(
+        `engine mismatch on ${arm}: ${mismatched.length} run(s) observed '${seen}' instead of '${expectedEngine}'`,
+      );
+    }
+    const unverified = armRuns.filter((r) => r.observed_engine === undefined || r.observed_engine === null);
+    if (unverified.length > 0) {
+      blocking.push(
+        `unverified engine on ${arm}: ${unverified.length} run(s) missing observed_engine (expected '${expectedEngine}')`,
+      );
+    }
+  }
+
   /** @param {string} mode @param {string} arm */
   const pick = (mode, arm) => valid.filter((r) => r.mode === mode && r.arm === arm);
 
@@ -1774,15 +1854,27 @@ export function evaluateStage1Verdict(input) {
   /**
    * @param {string} mode
    * @param {(r: AbRunRecord) => unknown} getter
+   * @returns {MetricComparison}
    */
   const compare = (mode, getter) => {
     const gpuiSpread = computeSpread(pick(mode, "gpui").map(getter));
+    const rustSpread = computeSpread(pick(mode, PRIMARY_BASELINE_ARM).map(getter));
     const xtermSpread = computeSpread(pick(mode, "xterm-webgl").map(getter));
     const gpuiMed = gpuiSpread?.median ?? null;
+    const rustMed = rustSpread?.median ?? null;
     const xtermMed = xtermSpread?.median ?? null;
-    const ratio =
+    const ratioVsRust =
+      gpuiMed !== null && rustMed !== null && rustMed !== 0 ? round4(gpuiMed / rustMed) : null;
+    const ratioVsXterm =
       gpuiMed !== null && xtermMed !== null && xtermMed !== 0 ? round4(gpuiMed / xtermMed) : null;
-    return { gpui_median: gpuiMed, xterm_webgl_median: xtermMed, ratio };
+    return {
+      gpui_median: gpuiMed,
+      rust_wasm_median: rustMed,
+      xterm_webgl_median: xtermMed,
+      ratio: ratioVsRust,
+      ratio_vs_rust_wasm: ratioVsRust,
+      ratio_vs_xterm_webgl: ratioVsXterm,
+    };
   };
 
   const comparisons = {
@@ -1804,28 +1896,39 @@ export function evaluateStage1Verdict(input) {
     ),
   };
 
-  for (const [metric, pair] of Object.entries(comparisons)) {
-    if (pair.gpui_median === null || pair.xterm_webgl_median === null) {
-      const missingArm = pair.gpui_median === null ? "gpui" : "xterm-webgl";
-      blocking.push(`missing required metric '${metric}' for arm '${missingArm}'`);
+  for (const [metric, trio] of Object.entries(comparisons)) {
+    if (trio.gpui_median === null) {
+      blocking.push(`missing required metric '${metric}' for arm 'gpui'`);
+    }
+    if (trio.rust_wasm_median === null) {
+      blocking.push(`missing required metric '${metric}' for arm 'rust-wasm'`);
+    }
+    if (trio.xterm_webgl_median === null) {
+      blocking.push(`missing required metric '${metric}' for arm 'xterm-webgl'`);
     }
   }
 
   // Enforce cadence parity before comparing raw redraw_frame_p95_ms medians so
   // software-rendered or mismatched refresh cadences fail closed as undecided.
   const framePeriod = comparisons.redraw_frame_period_ms;
-  if (
-    framePeriod.gpui_median !== null &&
-    framePeriod.xterm_webgl_median !== null &&
-    framePeriod.gpui_median > 0 &&
-    framePeriod.xterm_webgl_median > 0
-  ) {
-    const slower = Math.max(framePeriod.gpui_median, framePeriod.xterm_webgl_median);
-    const faster = Math.min(framePeriod.gpui_median, framePeriod.xterm_webgl_median);
+  for (const [baselineArm, baselineMedian] of /** @type {[string, number | null][]} */ ([
+    ["rust-wasm", framePeriod.rust_wasm_median],
+    ["xterm-webgl", framePeriod.xterm_webgl_median],
+  ])) {
+    if (
+      framePeriod.gpui_median === null ||
+      baselineMedian === null ||
+      framePeriod.gpui_median <= 0 ||
+      baselineMedian <= 0
+    ) {
+      continue;
+    }
+    const slower = Math.max(framePeriod.gpui_median, baselineMedian);
+    const faster = Math.min(framePeriod.gpui_median, baselineMedian);
     const cadenceRatio = round4(slower / faster);
     if (cadenceRatio > MAX_CADENCE_RATIO) {
       blocking.push(
-        `calibrated idle frame_period_ms mismatch between gpui (${framePeriod.gpui_median.toFixed(2)} ms) and xterm-webgl (${framePeriod.xterm_webgl_median.toFixed(2)} ms): slower/faster ratio ${cadenceRatio.toFixed(2)}x exceeds ${MAX_CADENCE_RATIO.toFixed(2)}x cadence-parity limit`,
+        `calibrated idle frame_period_ms mismatch between gpui (${framePeriod.gpui_median.toFixed(2)} ms) and ${baselineArm} (${baselineMedian.toFixed(2)} ms): slower/faster ratio ${cadenceRatio.toFixed(2)}x exceeds ${MAX_CADENCE_RATIO.toFixed(2)}x cadence-parity limit`,
       );
     }
   }
@@ -1835,6 +1938,8 @@ export function evaluateStage1Verdict(input) {
       status: "undecided",
       decided: false,
       passed: false,
+      primary_baseline: PRIMARY_BASELINE_ARM,
+      reference_arms: REFERENCE_ARMS,
       reasons: blocking,
       comparisons,
     };
@@ -1845,91 +1950,91 @@ export function evaluateStage1Verdict(input) {
   const frameP95 = comparisons.redraw_frame_p95_ms;
   if (
     frameP95.gpui_median !== null &&
-    frameP95.xterm_webgl_median !== null &&
-    frameP95.gpui_median > frameP95.xterm_webgl_median * 1.05
+    frameP95.rust_wasm_median !== null &&
+    frameP95.gpui_median > frameP95.rust_wasm_median * 1.05
   ) {
     regressions.push(
-      `GPUI redraw frame p95 (${frameP95.gpui_median.toFixed(2)} ms) exceeds xterm-webgl (${frameP95.xterm_webgl_median.toFixed(2)} ms) by >5%`,
+      `GPUI redraw frame p95 (${frameP95.gpui_median.toFixed(2)} ms) exceeds rust-wasm (${frameP95.rust_wasm_median.toFixed(2)} ms) by >5%`,
     );
   }
   const dropped = comparisons.redraw_dropped_frame_fraction;
   if (
     dropped.gpui_median !== null &&
-    dropped.xterm_webgl_median !== null &&
-    dropped.gpui_median > dropped.xterm_webgl_median + 0.01
+    dropped.rust_wasm_median !== null &&
+    dropped.gpui_median > dropped.rust_wasm_median + 0.01
   ) {
     regressions.push(
-      `GPUI dropped-frame fraction (${dropped.gpui_median.toFixed(4)}) is worse than xterm-webgl (${dropped.xterm_webgl_median.toFixed(4)})`,
+      `GPUI dropped-frame fraction (${dropped.gpui_median.toFixed(4)}) is worse than rust-wasm (${dropped.rust_wasm_median.toFixed(4)})`,
     );
   }
   const dsr = comparisons.redraw_dsr_p95_ms;
   if (
     dsr.gpui_median !== null &&
-    dsr.xterm_webgl_median !== null &&
-    dsr.gpui_median > dsr.xterm_webgl_median
+    dsr.rust_wasm_median !== null &&
+    dsr.gpui_median > dsr.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI redraw DSR p95 latency (${dsr.gpui_median.toFixed(2)} ms) is worse than xterm-webgl (${dsr.xterm_webgl_median.toFixed(2)} ms)`,
+      `GPUI redraw DSR p95 latency (${dsr.gpui_median.toFixed(2)} ms) is worse than rust-wasm (${dsr.rust_wasm_median.toFixed(2)} ms)`,
     );
   }
   const mainCpu = comparisons.redraw_main_thread_cpu_s;
   if (
     mainCpu.gpui_median !== null &&
-    mainCpu.xterm_webgl_median !== null &&
-    mainCpu.gpui_median > mainCpu.xterm_webgl_median
+    mainCpu.rust_wasm_median !== null &&
+    mainCpu.gpui_median > mainCpu.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI redraw main-thread CPU (${mainCpu.gpui_median.toFixed(3)} s) exceeds xterm-webgl (${mainCpu.xterm_webgl_median.toFixed(3)} s)`,
+      `GPUI redraw main-thread CPU (${mainCpu.gpui_median.toFixed(3)} s) exceeds rust-wasm (${mainCpu.rust_wasm_median.toFixed(3)} s)`,
     );
   }
   const flood = comparisons.flood_mb_per_s;
   if (
     flood.gpui_median !== null &&
-    flood.xterm_webgl_median !== null &&
-    flood.gpui_median < flood.xterm_webgl_median
+    flood.rust_wasm_median !== null &&
+    flood.gpui_median < flood.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI flood throughput (${flood.gpui_median.toFixed(2)} MiB/s) is lower than xterm-webgl (${flood.xterm_webgl_median.toFixed(2)} MiB/s)`,
+      `GPUI flood throughput (${flood.gpui_median.toFixed(2)} MiB/s) is lower than rust-wasm (${flood.rust_wasm_median.toFixed(2)} MiB/s)`,
     );
   }
   const floodDsr = comparisons.flood_dsr_p95_ms;
   if (
     floodDsr.gpui_median !== null &&
-    floodDsr.xterm_webgl_median !== null &&
-    floodDsr.gpui_median > floodDsr.xterm_webgl_median
+    floodDsr.rust_wasm_median !== null &&
+    floodDsr.gpui_median > floodDsr.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI flood DSR p95 latency (${floodDsr.gpui_median.toFixed(2)} ms) is worse than xterm-webgl (${floodDsr.xterm_webgl_median.toFixed(2)} ms)`,
+      `GPUI flood DSR p95 latency (${floodDsr.gpui_median.toFixed(2)} ms) is worse than rust-wasm (${floodDsr.rust_wasm_median.toFixed(2)} ms)`,
     );
   }
   const rss = comparisons.rss_mib;
   if (
     rss.gpui_median !== null &&
-    rss.xterm_webgl_median !== null &&
-    rss.gpui_median > rss.xterm_webgl_median
+    rss.rust_wasm_median !== null &&
+    rss.gpui_median > rss.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI redraw resident memory (${rss.gpui_median.toFixed(2)} MiB) exceeds xterm-webgl (${rss.xterm_webgl_median.toFixed(2)} MiB)`,
+      `GPUI redraw resident memory (${rss.gpui_median.toFixed(2)} MiB) exceeds rust-wasm (${rss.rust_wasm_median.toFixed(2)} MiB)`,
     );
   }
   const floodRss = comparisons.flood_rss_mib;
   if (
     floodRss.gpui_median !== null &&
-    floodRss.xterm_webgl_median !== null &&
-    floodRss.gpui_median > floodRss.xterm_webgl_median
+    floodRss.rust_wasm_median !== null &&
+    floodRss.gpui_median > floodRss.rust_wasm_median
   ) {
     regressions.push(
-      `GPUI flood resident memory (${floodRss.gpui_median.toFixed(2)} MiB) exceeds xterm-webgl (${floodRss.xterm_webgl_median.toFixed(2)} MiB)`,
+      `GPUI flood resident memory (${floodRss.gpui_median.toFixed(2)} MiB) exceeds rust-wasm (${floodRss.rust_wasm_median.toFixed(2)} MiB)`,
     );
   }
   const idle = comparisons.idle_cpu_pct;
   if (
     idle.gpui_median !== null &&
-    idle.xterm_webgl_median !== null &&
-    idle.gpui_median > idle.xterm_webgl_median + 1.0
+    idle.rust_wasm_median !== null &&
+    idle.gpui_median > idle.rust_wasm_median + 1.0
   ) {
     regressions.push(
-      `GPUI idle CPU (${idle.gpui_median.toFixed(2)}%) exceeds xterm-webgl (${idle.xterm_webgl_median.toFixed(2)}%) by >1 pp`,
+      `GPUI idle CPU (${idle.gpui_median.toFixed(2)}%) exceeds rust-wasm (${idle.rust_wasm_median.toFixed(2)}%) by >1 pp`,
     );
   }
 
@@ -1937,13 +2042,15 @@ export function evaluateStage1Verdict(input) {
     status: regressions.length === 0 ? "pass" : "fail",
     decided: true,
     passed: regressions.length === 0,
+    primary_baseline: PRIMARY_BASELINE_ARM,
+    reference_arms: REFERENCE_ARMS,
     reasons: regressions,
     comparisons,
   };
 }
 
 /**
- * Builds the unified Stage 1 A/B JSON report with aggregated spreads,
+ * Builds the unified Stage 1 three-arm JSON report with aggregated spreads,
  * fail-closed verdict, and plain-language GPUI tradeoffs.
  * @param {VerdictInput & { runs_per_arm?: number, gpui_version?: string }} input
  * @returns {UnifiedAbReport}
@@ -1953,79 +2060,40 @@ export function buildUnifiedReport(input) {
   /** @param {string} mode @param {string} arm @param {(r: AbRunRecord) => unknown} getter */
   const spreadFor = (mode, arm, getter) =>
     computeSpread(runs.filter((r) => r.mode === mode && r.arm === arm).map(getter));
+  /** @param {string} mode @param {(r: AbRunRecord) => unknown} getter */
+  const spreadByArm = (mode, getter) => ({
+    gpui: spreadFor(mode, "gpui", getter),
+    "rust-wasm": spreadFor(mode, "rust-wasm", getter),
+    "xterm-webgl": spreadFor(mode, "xterm-webgl", getter),
+  });
 
   /** @type {Record<string, Record<string, SpreadStats | null>>} */
   const summary = {
-    redraw_frame_p95_ms: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.frame_p95_ms),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.frame_p95_ms),
-    },
-    redraw_dropped_frame_fraction: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.dropped_frame_fraction),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.dropped_frame_fraction),
-    },
-    redraw_dsr_p95_ms: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.dsr_p95_ms),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.dsr_p95_ms),
-    },
-    redraw_main_thread_cpu_s: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.main_thread_cpu_s),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.main_thread_cpu_s),
-    },
-    flood_mb_per_s: {
-      gpui: spreadFor("flood", "gpui", (r) => r.mb_per_s),
-      "xterm-webgl": spreadFor("flood", "xterm-webgl", (r) => r.mb_per_s),
-    },
-    flood_dsr_p95_ms: {
-      gpui: spreadFor("flood", "gpui", (r) => r.dsr_p95_ms),
-      "xterm-webgl": spreadFor("flood", "xterm-webgl", (r) => r.dsr_p95_ms),
-    },
-    rss_mib: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.rss_mib),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.rss_mib),
-    },
-    flood_rss_mib: {
-      gpui: spreadFor("flood", "gpui", (r) => r.rss_mib),
-      "xterm-webgl": spreadFor("flood", "xterm-webgl", (r) => r.rss_mib),
-    },
-    idle_cpu_pct: {
-      gpui: spreadFor("idle", "gpui", (r) =>
-        typeof r.idle_cpu_pct === "number"
-          ? r.idle_cpu_pct
-          : r.wall_s > 0
-            ? (100 * r.process_cpu_s) / r.wall_s
-            : null,
-      ),
-      "xterm-webgl": spreadFor("idle", "xterm-webgl", (r) =>
-        typeof r.idle_cpu_pct === "number"
-          ? r.idle_cpu_pct
-          : r.wall_s > 0
-            ? (100 * r.process_cpu_s) / r.wall_s
-            : null,
-      ),
-    },
+    redraw_frame_p95_ms: spreadByArm("redraw", (r) => r.frame_p95_ms),
+    redraw_dropped_frame_fraction: spreadByArm("redraw", (r) => r.dropped_frame_fraction),
+    redraw_dsr_p95_ms: spreadByArm("redraw", (r) => r.dsr_p95_ms),
+    redraw_main_thread_cpu_s: spreadByArm("redraw", (r) => r.main_thread_cpu_s),
+    flood_mb_per_s: spreadByArm("flood", (r) => r.mb_per_s),
+    flood_dsr_p95_ms: spreadByArm("flood", (r) => r.dsr_p95_ms),
+    rss_mib: spreadByArm("redraw", (r) => r.rss_mib),
+    flood_rss_mib: spreadByArm("flood", (r) => r.rss_mib),
+    idle_cpu_pct: spreadByArm("idle", (r) =>
+      typeof r.idle_cpu_pct === "number"
+        ? r.idle_cpu_pct
+        : r.wall_s > 0
+          ? (100 * r.process_cpu_s) / r.wall_s
+          : null,
+    ),
   };
 
   const renderer_only = {
-    redraw_main_thread_cpu_s: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.main_thread_cpu_s),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.main_thread_cpu_s),
-    },
-    redraw_process_cpu_s: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.process_cpu_s),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.process_cpu_s),
-    },
-    rss_mib: {
-      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.rss_mib),
-      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.rss_mib),
-    },
-    idle_cpu_pct: {
-      gpui: spreadFor("idle", "gpui", (r) => r.renderer_only?.idle_cpu_pct),
-      "xterm-webgl": spreadFor("idle", "xterm-webgl", (r) => r.renderer_only?.idle_cpu_pct),
-    },
+    redraw_main_thread_cpu_s: spreadByArm("redraw", (r) => r.renderer_only?.main_thread_cpu_s),
+    redraw_process_cpu_s: spreadByArm("redraw", (r) => r.renderer_only?.process_cpu_s),
+    rss_mib: spreadByArm("redraw", (r) => r.renderer_only?.rss_mib),
+    idle_cpu_pct: spreadByArm("idle", (r) => r.renderer_only?.idle_cpu_pct),
   };
 
-  /** @param {"gpui" | "xterm-webgl"} arm */
+  /** @param {Stage1Arm} arm */
   const breakdownForArm = (arm) => {
     /** @type {Record<ProcessRole, Record<string, SpreadStats | null>>} */
     const roles = {
@@ -2050,13 +2118,20 @@ export function buildUnifiedReport(input) {
 
   const process_breakdown = {
     gpui: breakdownForArm("gpui"),
+    "rust-wasm": breakdownForArm("rust-wasm"),
     "xterm-webgl": breakdownForArm("xterm-webgl"),
   };
 
+  const hasRustWasmRuns = runs.some((r) => r.arm === "rust-wasm");
+  const hasLegacyTwoArmRuns = runs.length > 0 && !hasRustWasmRuns;
+  const schemaNote = hasLegacyTwoArmRuns
+    ? "Legacy two-arm input detected (no 'rust-wasm' runs or verified observed_engine). Schema v2 requires interleaved three-arm runs across gpui, rust-wasm, and xterm-webgl with OSC 7700 engine verification; verdict fails closed as undecided."
+    : null;
+
   const verdict = evaluateStage1Verdict(input);
   return {
-    schema_version: 1,
-    benchmark: "stage1-ab-gpui-vs-xterm-webgl",
+    schema_version: 2,
+    benchmark: "stage1-ab-gpui-vs-rust-wasm-vs-xterm-webgl",
     generated_at: new Date().toISOString(),
     platform: input.platform,
     arch: input.arch,
@@ -2071,6 +2146,9 @@ export function buildUnifiedReport(input) {
     runs_per_arm: input.runs_per_arm ?? Math.floor(runs.filter((r) => r.mode === "redraw" && r.arm === "gpui").length),
     modes: [...MODES],
     arms: [...ARMS],
+    primary_baseline: PRIMARY_BASELINE_ARM,
+    reference_arms: [...REFERENCE_ARMS],
+    ...(schemaNote ? { schema_note: schemaNote } : {}),
     summary,
     renderer_only,
     process_breakdown,
@@ -2098,9 +2176,9 @@ function formatSpreadRow(label, arm, stats) {
 }
 
 /**
- * Renders the unified Stage 1 A/B Markdown report with spread statistics,
- * fail-closed Stage 1 verdict, plain-language GPUI strengths & weaknesses,
- * and per-run rows.
+ * Renders the unified Stage 1 three-arm Markdown report with spread statistics,
+ * primary vs reference median ratios, fail-closed Stage 1 verdict, plain-language
+ * GPUI strengths & weaknesses, and per-run rows with verified `observed_engine`.
  * @param {UnifiedAbReport} report
  * @returns {string}
  */
@@ -2124,32 +2202,59 @@ export function renderMarkdownReport(report) {
     ["idle_cpu_pct", "Idle CPU (% of 1 core)"],
   ];
 
+  const fmtOpt = (/** @type {number | null | undefined} */ v, d = 4) =>
+    typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "n/a";
+
   const lines = [
-    "# Stage 1 Live A/B Benchmark Report: GPUI vs xterm.js WebGL",
+    "# Stage 1 Live A/B Benchmark Report: GPUI vs Rust-in-WASM (Primary) & xterm.js WebGL (Reference)",
     "",
     `- **Stage 1 Verdict**: **${verdictLabel}**`,
+    `- **Primary Shipping Gate**: \`gpui\` vs \`rust-wasm\` (\`crates/waylode-term\` Web Worker + WebGL2/OffscreenCanvas, up to 4 terminals per worker); \`xterm-webgl\` (fallback \`@xterm/xterm\` + \`@xterm/addon-webgl\`) reported as reference arm`,
     `- **Environment**: \`${report.platform}/${report.arch}\` | Display surface: \`${report.display_surface}\` | Live GPU verified: \`${report.live_display_verified}\``,
     `- **Renderer**: \`${report.renderer_backend}\` | Software renderer detected: \`${report.software_renderer_detected}\``,
     `- **GPUI Build**: \`crates/waylode-gpui-term\` (\`gpui = "=${report.gpui_version}"\`, build profile: \`${report.build_profile}\`)`,
     `- **Terminal Host**: \`waylode-ptyd\` (\`PROTOCOL = ${report.ptyd_protocol}\`)`,
-    `- **Methodology**: Interleaved ABBA runs (\`N = ${report.runs_per_arm}\` per arm) across \`${report.modes.join(", ")}\``,
+    `- **Methodology**: Balanced three-arm interleaved rotation across \`${report.arms.join(", ")}\` (\`N = ${report.runs_per_arm}\` per arm) for \`${report.modes.join(", ")}\``,
     "",
+  ];
+
+  if (report.schema_note) {
+    lines.push(`> **Schema note**: ${report.schema_note}`, "");
+  }
+
+  lines.push(
     "## Stage 1 Gate Verdict",
     "",
     report.verdict.reasons.length === 0
-      ? "All Stage 1 live-window gate preconditions and performance criteria passed."
+      ? "All Stage 1 live-window gate preconditions, engine verification checks, and primary `gpui` vs `rust-wasm` criteria passed."
       : report.verdict.reasons.map((reason) => `- ${reason}`).join("\n"),
+    "",
+    "## Median Ratios (GPUI vs Primary `rust-wasm` & Reference `xterm-webgl`)",
+    "",
+    "| Metric | `gpui` | `rust-wasm` (primary) | `gpui / rust-wasm` | `xterm-webgl` (reference) | `gpui / xterm-webgl` |",
+    "| --- | ---: | ---: | ---: | ---: | ---: |",
+  );
+
+  for (const [key, label] of metricLabels) {
+    const cmp = report.verdict.comparisons[key];
+    lines.push(
+      `| ${label} | ${fmtOpt(cmp?.gpui_median)} | ${fmtOpt(cmp?.rust_wasm_median)} | ${fmtOpt(cmp?.ratio_vs_rust_wasm)} | ${fmtOpt(cmp?.xterm_webgl_median)} | ${fmtOpt(cmp?.ratio_vs_xterm_webgl)} |`,
+    );
+  }
+
+  lines.push(
     "",
     "## Aggregated Spread Across Interleaved Runs",
     "",
     "| Metric | Arm | N | min | p25 | median | p75 | iqr | p95 | max |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-  ];
+  );
 
   for (const [key, label] of metricLabels) {
-    const pair = report.summary[key] ?? { gpui: null, "xterm-webgl": null };
-    lines.push(formatSpreadRow(label, "gpui", pair.gpui ?? null));
-    lines.push(formatSpreadRow(label, "xterm-webgl", pair["xterm-webgl"] ?? null));
+    const trio = report.summary[key] ?? { gpui: null, "rust-wasm": null, "xterm-webgl": null };
+    for (const arm of ARMS) {
+      lines.push(formatSpreadRow(label, arm, trio[arm] ?? null));
+    }
   }
 
   /** @param {SpreadStats | null | undefined} stats */
@@ -2158,7 +2263,7 @@ export function renderMarkdownReport(report) {
       ? stats.median.toFixed(4)
       : "n/a";
 
-  /** @param {string} label @param {"gpui" | "xterm-webgl"} arm @param {string} summaryKey @param {string} roleKey */
+  /** @param {string} label @param {Stage1Arm} arm @param {string} summaryKey @param {string} roleKey */
   const formatBreakdownRow = (label, arm, summaryKey, roleKey) => {
     const fullTree =
       summaryKey === "redraw_process_cpu_s"
@@ -2179,22 +2284,13 @@ export function renderMarkdownReport(report) {
     "",
     "| Metric | Arm | Full Tree | Renderer Only | Host | Renderer | GPU | Network |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    formatBreakdownRow("Resident memory RSS (MiB)", "gpui", "rss_mib", "rss_mib"),
-    formatBreakdownRow("Resident memory RSS (MiB)", "xterm-webgl", "rss_mib", "rss_mib"),
-    formatBreakdownRow(
-      "Redraw process CPU (s)",
-      "gpui",
-      "redraw_process_cpu_s",
-      "redraw_process_cpu_s",
+    ...ARMS.map((arm) => formatBreakdownRow("Resident memory RSS (MiB)", arm, "rss_mib", "rss_mib")),
+    ...ARMS.map((arm) =>
+      formatBreakdownRow("Redraw process CPU (s)", arm, "redraw_process_cpu_s", "redraw_process_cpu_s"),
     ),
-    formatBreakdownRow(
-      "Redraw process CPU (s)",
-      "xterm-webgl",
-      "redraw_process_cpu_s",
-      "redraw_process_cpu_s",
+    ...ARMS.map((arm) =>
+      formatBreakdownRow("Idle CPU (% of 1 core)", arm, "idle_cpu_pct", "idle_cpu_pct"),
     ),
-    formatBreakdownRow("Idle CPU (% of 1 core)", "gpui", "idle_cpu_pct", "idle_cpu_pct"),
-    formatBreakdownRow("Idle CPU (% of 1 core)", "xterm-webgl", "idle_cpu_pct", "idle_cpu_pct"),
   );
 
   lines.push(
@@ -2211,12 +2307,13 @@ export function renderMarkdownReport(report) {
     "",
     "## Per-Run Measurements",
     "",
-    "| Iter | Mode | Arm | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
-    "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Iter | Mode | Arm | Engine | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
+    "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...report.runs.map((r) => {
       const num = (/** @type {number | null | undefined} */ v, d = 2) =>
         typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "n/a";
-      return `| ${r.iteration} | ${r.mode} | \`${r.arm}\` | ${r.renderer_pid} | ${num(r.wall_s, 2)} | ${num(r.main_thread_cpu_s, 3)} | ${num(r.process_cpu_s, 3)} | ${num(r.rss_mib, 2)} | ${num(r.idle_cpu_pct, 3)} | ${num(r.frame_p95_ms, 2)} | ${r.frame_intervals ?? "n/a"} | ${num(r.dsr_p95_ms, 2)} | ${r.dsr_n ?? "n/a"} | ${num(r.mb_per_s, 2)} |`;
+      const engine = r.observed_engine ?? "n/a";
+      return `| ${r.iteration} | ${r.mode} | \`${r.arm}\` | \`${engine}\` | ${r.renderer_pid} | ${num(r.wall_s, 2)} | ${num(r.main_thread_cpu_s, 3)} | ${num(r.process_cpu_s, 3)} | ${num(r.rss_mib, 2)} | ${num(r.idle_cpu_pct, 3)} | ${num(r.frame_p95_ms, 2)} | ${r.frame_intervals ?? "n/a"} | ${num(r.dsr_p95_ms, 2)} | ${r.dsr_n ?? "n/a"} | ${num(r.mb_per_s, 2)} |`;
     }),
     "",
     "## Reproducing",
@@ -2421,6 +2518,44 @@ export async function waitForLiveDsrReady(stdin, stdout, options = {}) {
 }
 
 /**
+ * Queries the attached terminal's mounted engine (`rust` or `xterm`) via
+ * `OSC 7700 ; engine BEL` so the harness can verify `data-engine` and fail
+ * closed on silent fallback or mislabeling.
+ *
+ * @param {import("node:events").EventEmitter} stdin
+ * @param {{ write: (chunk: string) => unknown }} stdout
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<ObservedEngine | null>}
+ */
+export async function queryObservedEngine(stdin, stdout, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 1_500;
+  let buffer = "";
+  /** @type {ObservedEngine | null} */
+  let observed = null;
+  /** @param {Buffer | string} chunk */
+  const onData = (chunk) => {
+    buffer += Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
+    const found = parseEngineReplies(buffer);
+    if (found.length > 0) {
+      observed = found[found.length - 1];
+      buffer = buffer.slice(buffer.lastIndexOf("\u0007") + 1);
+    }
+    if (buffer.length > 4096) buffer = buffer.slice(-512);
+  };
+  stdin.on("data", onData);
+  try {
+    stdout.write(`\u001b]${FRAME_PROBE_OSC};engine\u0007`);
+    const deadline = performance.now() + timeoutMs;
+    while (observed === null && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return observed;
+  } finally {
+    stdin.off("data", onData);
+  }
+}
+
+/**
  * Writes `targetBytes` of formatted flood lines to `stdout`, yielding to the
  * event loop via `setImmediate` after every `yieldEveryBytes` (default 64 KiB)
  * written so `setInterval` DSR probes and `stdin` reply listeners can run even
@@ -2501,6 +2636,7 @@ export async function signalReadyAndWaitForAck(readyFile, ackFile, options = {})
  */
 export async function runWorkloadSession(args, io) {
   const mode = args.mode;
+  const arm = args.arm;
   const resultFile = args.resultFile;
   if (!resultFile) throw new Error("--workload-child requires --result-file <path>");
   const { stdin, stdout } = io;
@@ -2513,9 +2649,13 @@ export async function runWorkloadSession(args, io) {
 
   /** @type {Record<string, unknown>} */
   let payload = {};
+  const probeEngine = async () =>
+    arm === "gpui" ? "gpui" : await queryObservedEngine(stdin, stdout);
+
   if (mode === "redraw") {
     // Wait for live renderer attach and post-replay DSR reply before calibrating.
     await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    const initialEngine = await probeEngine();
     const calProbe = createFrameProbeDriver(
       /** @type {NodeJS.ReadStream} */ (/** @type {unknown} */ (stdin)),
       /** @type {NodeJS.WriteStream} */ (/** @type {unknown} */ (stdout)),
@@ -2565,10 +2705,12 @@ export async function runWorkloadSession(args, io) {
     const wallS = (performance.now() - start) / 1000;
     const paced = await frameProbe.stop();
     frameProbe.close();
+    const observedEngine = (await probeEngine()) ?? initialEngine;
     stdout.write("\u001b[?25h\u001b[?1049l");
 
     const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
     payload = {
+      observed_engine: observedEngine,
       wall_s: round4(wallS),
       cols,
       rows,
@@ -2588,6 +2730,7 @@ export async function runWorkloadSession(args, io) {
     };
   } else if (mode === "flood") {
     await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    const initialEngine = await probeEngine();
     await signalReadyAndWaitForAck(args.readyFile, args.ackFile, io.ackOptions);
     const targetBytes = mib * 1024 * 1024;
     const dsr = createDsrProbe(
@@ -2598,8 +2741,10 @@ export async function runWorkloadSession(args, io) {
     const { bytes } = await writeFloodPayload(stdout, targetBytes);
     const lost = await dsr.drain();
     const wallS = (performance.now() - start) / 1000;
+    const observedEngine = (await probeEngine()) ?? initialEngine;
     const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
     payload = {
+      observed_engine: observedEngine,
       wall_s: round4(wallS),
       bytes,
       mb_per_s: round4(bytes / (1024 * 1024) / Math.max(wallS, 0.001)),
@@ -2610,11 +2755,14 @@ export async function runWorkloadSession(args, io) {
     };
   } else if (mode === "idle") {
     await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    const initialEngine = await probeEngine();
     stdout.write(`stage1-ab idle (${seconds}s)\r\n`);
     await signalReadyAndWaitForAck(args.readyFile, args.ackFile, io.ackOptions);
     const start = performance.now();
     await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    const observedEngine = (await probeEngine()) ?? initialEngine;
     payload = {
+      observed_engine: observedEngine,
       wall_s: round4((performance.now() - start) / 1000),
     };
   } else {
@@ -2738,6 +2886,10 @@ export async function startXtermWebglBridge(socketPath, cols, rows, options = {}
     };
     term.parser.registerOscHandler(${FRAME_PROBE_OSC}, (data) => {
       const [cmd, ...fields] = data.split(";");
+      if (cmd === "engine") {
+        ws.send(new TextEncoder().encode("\\u001b]${FRAME_PROBE_OSC};engine;engine=xterm\\u0007"));
+        return true;
+      }
       if (cmd === "frames-start") {
         if (rafId !== null) cancelAnimationFrame(rafId);
         intervals = []; lastTs = null;
@@ -3012,6 +3164,16 @@ export function parseCliArgs(argv) {
       key === "--allow-software-display"
     ) {
       args[key.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = "true";
+      continue;
+    }
+    if (key === "--xterm-browser") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        args.xtermBrowser = "true";
+      } else {
+        args.xtermBrowser = next;
+        i += 1;
+      }
       continue;
     }
     const value = argv[i + 1];
@@ -3329,7 +3491,7 @@ export async function executeReadyAckBracket(options) {
 
 /**
  * Queries `ps` and returns the current process tree for `arm`.
- * @param {"gpui" | "xterm-webgl"} arm
+ * @param {Stage1Arm} arm
  * @param {{
  *   parentPid?: number,
  *   sessionHint?: string,
@@ -3344,8 +3506,26 @@ function discoverCurrentProcessTree(arm, options) {
 }
 
 /**
+ * Validates live-suite CLI options before launching any renderer.
+ *
+ * Refuses `--xterm-browser` whenever the `rust-wasm` arm is included because
+ * `startXtermWebglBridge` mounts only raw `@xterm/xterm` and `@xterm/addon-webgl`
+ * and cannot run or claim a `rust-wasm` (`crates/waylode-term`) baseline.
+ *
+ * @param {Record<string, string>} args
+ * @param {readonly Stage1Arm[]} [arms]
+ */
+export function validateLiveSuiteOptions(args, arms = ARMS) {
+  if (args.xtermBrowser && arms.includes("rust-wasm")) {
+    throw new Error(
+      "Cannot use --xterm-browser with the 'rust-wasm' arm: startXtermWebglBridge mounts only raw @xterm/xterm + @xterm/addon-webgl and cannot claim a rust-wasm (crates/waylode-term) baseline. Run against the shipping Waylode Tauri binary (--tauri-bin <path> or default src-tauri/target/release/waylode) so both rust-wasm and xterm-webgl arms are pinned and verified.",
+    );
+  }
+}
+
+/**
  * Polls `ps` to discover the renderer PID for an arm.
- * @param {"gpui" | "xterm-webgl"} arm
+ * @param {Stage1Arm} arm
  * @param {{
  *   parentPid?: number,
  *   sessionHint?: string,
@@ -3370,10 +3550,12 @@ async function waitForRendererPid(arm, options, timeoutMs, processMonitor = null
 }
 
 /**
- * Runs the full interleaved live-window A/B suite over `waylode-ptyd`.
+ * Runs the full interleaved live-window three-arm suite over `waylode-ptyd`.
  * @param {Record<string, string>} args
  */
 async function runLiveSuite(args) {
+  validateLiveSuiteOptions(args, ARMS);
+
   const allowSoftwareDisplay = args.allowSoftwareDisplay === "true";
   const display = detectLiveDisplay({ allowSoftwareDisplay });
   if (!display.ok) {
@@ -3471,6 +3653,8 @@ async function runLiveSuite(args) {
           args: [
             selfScript,
             "--workload-child",
+            "--arm",
+            step.arm,
             "--mode",
             step.mode,
             "--seconds",
@@ -3571,6 +3755,7 @@ async function runLiveSuite(args) {
               WAYLODE_STAGE1_BENCH_SOCKET: socketPath,
               WAYLODE_STAGE1_BENCH_COLS: String(cols),
               WAYLODE_STAGE1_BENCH_ROWS: String(rows),
+              WAYLODE_STAGE1_BENCH_ENGINE: step.arm,
               WAYLODE_PTYD: ptydBin,
               WAYLODE_CONFIG_DIR: tauriConfigDir,
               WAYLODE_STATE_DIR: tauriStateDir,
@@ -3578,14 +3763,14 @@ async function runLiveSuite(args) {
               WAYLODE_SHELL_INTEGRATION: "0",
             },
           });
-          rendererMonitor = createChildProcessMonitor(rendererProc, "waylode tauri xterm");
+          rendererMonitor = createChildProcessMonitor(rendererProc, `waylode tauri ${step.arm}`);
           discoveryOptions = {
             parentPid: rendererProc.pid,
             excludePids: existingWebKitPids,
             allowUnparentedWebKit: process.platform === "darwin",
           };
           rendererPid = await waitForRendererPid(
-            "xterm-webgl",
+            step.arm,
             discoveryOptions,
             20_000,
             rendererMonitor,
@@ -3655,7 +3840,7 @@ async function runLiveSuite(args) {
         records.push(record);
         appendFileSync(rawJsonl, `${JSON.stringify(record)}\n`, "utf8");
         process.stderr.write(
-          `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} pid=${primaryRendererPid} tree=${delta.total.pids.length} rss=${record.rss_mib ?? "n/a"}MiB\n`,
+          `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} engine=${record.observed_engine ?? "n/a"} pid=${primaryRendererPid} tree=${delta.total.pids.length} rss=${record.rss_mib ?? "n/a"}MiB\n`,
         );
       } finally {
         if (rendererProc) {
@@ -3783,7 +3968,7 @@ async function main() {
   if (args.help) {
     process.stdout.write(
       [
-        "Stage 1 standalone cross-platform A/B benchmark runner (GPUI vs xterm.js WebGL)",
+        "Stage 1 standalone cross-platform three-arm benchmark runner (GPUI vs Rust-in-WASM & xterm.js WebGL)",
         "",
         "Usage:",
         "  node scripts/stage1-ab-bench.mjs --runs 7 [options]",
@@ -3800,9 +3985,9 @@ async function main() {
         "  --rows <N>            Terminal rows (default: 24)",
         "  --ptyd-bin <path>     Path to waylode-ptyd binary",
         "  --gpui-bin <path>     Path to release waylode-gpui-term binary",
-        "  --tauri-bin <path>    Path to Waylode Tauri binary for live xterm.js pane (default)",
-        "  --xterm-browser <p>   Opt-in standalone headed Chrome/Chromium fallback",
-        "  --xterm-pid <pid>     Existing WebContent/renderer PID for xterm.js WebGL",
+        "  --tauri-bin <path>    Path to Waylode Tauri binary for pinned rust-wasm & xterm-webgl panes (default)",
+        "  --xterm-browser [p]   Rejected for the three-arm suite (cannot run rust-wasm)",
+        "  --xterm-pid <pid>     Existing WebContent/renderer PID",
         "  --no-agent            Use 10,000-row shell scrollback on all arms (default: 4,000-row agent mode)",
         "  --skip-build          Skip cargo build --release in crates/waylode-gpui-term",
         "  --allow-software-display  Allow non-gating diagnostic runs on Xvfb or software Vulkan/OpenGL",

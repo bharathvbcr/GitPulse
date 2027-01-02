@@ -466,6 +466,7 @@
   import { countTerminal, engineSwitchNote, noteEngineFallback } from "../terminal/engineStatus";
   import { cutStart } from "../dom/cutStart";
   import { RustTerminal, type PasteEnd } from "../terminal/rust/rustTerminal";
+  import type { Stage1BenchEngine } from "../terminal/stage1Bench";
   import { createScrollFeel, isScrolledBack, prefersReducedMotion, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
   import { createRevealPin } from "../terminal/revealPin";
@@ -567,6 +568,7 @@
     resume,
     attachSessionId,
     attachSpawned,
+    engineOverride = null,
     active,
     onscreen = false,
     warming = false,
@@ -627,6 +629,8 @@
     attachSessionId?: string;
     /** `attachSessionId`'s acknowledgement, when its output is already bound on the PTY bus: adopted as it is, not attached again. */
     attachSpawned?: TerminalSpawned;
+    /** Explicit engine pin used only by gated Stage 1 benchmark launches; null in all normal launches. */
+    engineOverride?: Stage1BenchEngine | null;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -1605,8 +1609,14 @@
       get(osScreenReaderState),
       prefs.terminalScreenReader,
     );
+    // Gated Stage 1 benchmark pinning: inert (`null`) in all normal user launches.
+    if (engineOverride === "xterm-webgl") return buildXterm();
     // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
-    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || srActive) return buildXterm();
+    if (engineOverride === "rust-wasm") {
+      if (rustRefused) return buildXterm();
+    } else if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || srActive) {
+      return buildXterm();
+    }
     const refusal = rustTerminalRefusal();
     if (refusal !== null) { noteEngineFallback(refusal); return buildXterm(); }
     const { os } = get(hostPlatform);
@@ -1859,7 +1869,8 @@
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
       // Asked before this view: the program that did is not waiting, and the answer would be typed into another.
       if (replaying) return true;
-      const reply = handleFrameProbeCommand(frameProbe, payload);
+      const engine = created instanceof RustTerminal ? "rust" : "xterm";
+      const reply = handleFrameProbeCommand(frameProbe, payload, { engine });
       if (reply) created.input(reply, false);
       return true;
     });

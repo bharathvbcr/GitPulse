@@ -46,17 +46,21 @@ import {
   MODES,
   parseCliArgs,
   parseClock,
+  parseEngineReplies,
   parseFrameReplies,
   parseLinuxProcStat,
   parseLinuxProcStatmRssMib,
   parseLinuxProcStatusRssMib,
   parseMacOsPsThreads,
   parseMacOsRssMib,
+  PRIMARY_BASELINE_ARM,
   PROCESS_ROLES,
   PTYD_PROTOCOL,
   PTYD_SOCKET_NAME,
   PtydFrameDecoder,
   PtydUnixClient,
+  queryObservedEngine,
+  REFERENCE_ARMS,
   renderMarkdownReport,
   resolveStage1Scrollback,
   runWorkloadSession,
@@ -68,6 +72,7 @@ import {
   STAGE1_GPUI_TRADEOFFS,
   startXtermWebglBridge,
   terminateChildProcess,
+  validateLiveSuiteOptions,
   waitForFileOrAbort,
   waitForLiveDsrReady,
   writeFloodPayload,
@@ -91,7 +96,9 @@ const PS_DISCOVERY = [
 ].join("\n");
 
 /**
- * Generates N interleaved live release runs for both arms across redraw, flood, and idle.
+ * Generates N interleaved live release runs for all three arms (`gpui`,
+ * `rust-wasm`, `xterm-webgl`) across redraw, flood, and idle with verified
+ * `observed_engine` values.
  */
 function makeInterleavedRuns(
   overrides: Record<string, Partial<AbRunRecord>> = {},
@@ -101,37 +108,64 @@ function makeInterleavedRuns(
   let tick = 0;
   return schedule.map((step) => {
     const isGpui = step.arm === "gpui";
+    const isRustWasm = step.arm === "rust-wasm";
+    const observed_engine = isGpui ? "gpui" : isRustWasm ? "rust" : "xterm";
     const base: AbRunRecord = {
       at: new Date(Date.UTC(2026, 11, 18, 0, 0, tick++)).toISOString(),
       iteration: step.iteration,
       mode: step.mode,
       arm: step.arm,
-      renderer_pid: isGpui ? 2001 : 3003,
+      observed_engine,
+      renderer_pid: isGpui ? 2001 : isRustWasm ? 3002 : 3003,
       wall_s: step.mode === "idle" ? 30 : 15,
-      main_thread_cpu_s: step.mode === "idle" ? (isGpui ? 0.02 : 0.15) : isGpui ? 1.4 : 4.2,
-      process_cpu_s: step.mode === "idle" ? (isGpui ? 0.03 : 0.25) : isGpui ? 2.1 : 6.0,
-      rss_mib: isGpui ? 38.5 : 142.0,
-      ...(step.mode === "idle" ? { idle_cpu_pct: isGpui ? 0.1 : 0.8333 } : {}),
+      main_thread_cpu_s:
+        step.mode === "idle"
+          ? isGpui
+            ? 0.02
+            : isRustWasm
+              ? 0.08
+              : 0.15
+          : isGpui
+            ? 1.4
+            : isRustWasm
+              ? 2.2
+              : 4.2,
+      process_cpu_s:
+        step.mode === "idle"
+          ? isGpui
+            ? 0.03
+            : isRustWasm
+              ? 0.14
+              : 0.25
+          : isGpui
+            ? 2.1
+            : isRustWasm
+              ? 3.6
+              : 6.0,
+      rss_mib: isGpui ? 38.5 : isRustWasm ? 118.0 : 142.0,
+      ...(step.mode === "idle"
+        ? { idle_cpu_pct: isGpui ? 0.1 : isRustWasm ? 0.4667 : 0.8333 }
+        : {}),
       ...(step.mode === "redraw"
         ? {
             dsr_n: 60,
             dsr_lost: 0,
-            dsr_p50_ms: isGpui ? 1.8 : 4.9,
-            dsr_p95_ms: isGpui ? 3.1 : 9.4,
+            dsr_p50_ms: isGpui ? 1.8 : isRustWasm ? 2.9 : 4.9,
+            dsr_p95_ms: isGpui ? 3.1 : isRustWasm ? 5.2 : 9.4,
             frame_intervals: 890,
             frame_period_ms: 16.67,
-            frame_p50_ms: isGpui ? 16.6 : 16.7,
-            frame_p95_ms: isGpui ? 17.1 : 19.8,
-            dropped_frame_fraction: isGpui ? 0.002 : 0.025,
+            frame_p50_ms: isGpui ? 16.6 : isRustWasm ? 16.65 : 16.7,
+            frame_p95_ms: isGpui ? 17.1 : isRustWasm ? 17.8 : 19.8,
+            dropped_frame_fraction: isGpui ? 0.002 : isRustWasm ? 0.008 : 0.025,
           }
         : {}),
       ...(step.mode === "flood"
         ? {
             dsr_n: 20,
             dsr_lost: 0,
-            dsr_p50_ms: isGpui ? 2.1 : 6.2,
-            dsr_p95_ms: isGpui ? 4.4 : 14.5,
-            mb_per_s: isGpui ? 95.0 : 48.0,
+            dsr_p50_ms: isGpui ? 2.1 : isRustWasm ? 3.4 : 6.2,
+            dsr_p95_ms: isGpui ? 4.4 : isRustWasm ? 7.8 : 14.5,
+            mb_per_s: isGpui ? 95.0 : isRustWasm ? 72.0 : 48.0,
             bytes: 50 * 1024 * 1024,
           }
         : {}),
@@ -141,20 +175,31 @@ function makeInterleavedRuns(
 }
 
 describe("stage1-ab-bench: interleaving logic", () => {
-  it("generates an ABBA interleaved schedule across all 3 modes with streak <= 2", () => {
+  it("generates a balanced three-arm cyclic interleaved schedule across all 3 modes with streak <= 1", () => {
+    expect(ARMS).toEqual(["gpui", "rust-wasm", "xterm-webgl"]);
+    expect(PRIMARY_BASELINE_ARM).toBe("rust-wasm");
+    expect(REFERENCE_ARMS).toEqual(["xterm-webgl"]);
+
     const schedule = buildInterleavedSchedule(MIN_RUNS);
     expect(schedule).toHaveLength(MIN_RUNS * MODES.length * ARMS.length);
-    // Iteration 1 starts with gpui, iteration 2 starts with xterm-webgl.
+    // Iteration 1: gpui -> rust-wasm -> xterm-webgl
     expect(schedule[0]).toEqual({ iteration: 1, mode: "redraw", arm: "gpui" });
-    expect(schedule[1]).toEqual({ iteration: 1, mode: "redraw", arm: "xterm-webgl" });
-    expect(schedule[6]).toEqual({ iteration: 2, mode: "redraw", arm: "xterm-webgl" });
-    expect(schedule[7]).toEqual({ iteration: 2, mode: "redraw", arm: "gpui" });
+    expect(schedule[1]).toEqual({ iteration: 1, mode: "redraw", arm: "rust-wasm" });
+    expect(schedule[2]).toEqual({ iteration: 1, mode: "redraw", arm: "xterm-webgl" });
+    // Iteration 2 rotates starting arm to rust-wasm
+    expect(schedule[9]).toEqual({ iteration: 2, mode: "redraw", arm: "rust-wasm" });
+    expect(schedule[10]).toEqual({ iteration: 2, mode: "redraw", arm: "xterm-webgl" });
+    expect(schedule[11]).toEqual({ iteration: 2, mode: "redraw", arm: "gpui" });
+    // Iteration 3 rotates starting arm to xterm-webgl
+    expect(schedule[18]).toEqual({ iteration: 3, mode: "redraw", arm: "xterm-webgl" });
+    expect(schedule[19]).toEqual({ iteration: 3, mode: "redraw", arm: "gpui" });
+    expect(schedule[20]).toEqual({ iteration: 3, mode: "redraw", arm: "rust-wasm" });
 
     const records = makeInterleavedRuns();
     for (const mode of MODES) {
       const result = checkInterleaving(records, mode);
       expect(result.ok).toBe(true);
-      expect(result.maxStreak).toBeLessThanOrEqual(2);
+      expect(result.maxStreak).toBe(1);
     }
   });
 
@@ -204,8 +249,10 @@ describe("stage1-ab-bench: cross-platform CPU, RSS, and PID parsers", () => {
     expect(parseLinuxProcStatmRssMib("bad")).toBeNull();
   });
 
-  it("discovers GPUI and xterm-webgl renderer PIDs automatically", () => {
+  it("discovers GPUI, rust-wasm, and xterm-webgl renderer PIDs automatically", () => {
     expect(discoverRendererPid("gpui", PS_DISCOVERY, { sessionHint: "sess-gpui-1" })).toBe(2001);
+    expect(discoverRendererPid("rust-wasm", PS_DISCOVERY, { parentPid: 3001 })).toBe(3003);
+    expect(discoverRendererPid("rust-wasm", PS_DISCOVERY)).toBe(4001);
     expect(discoverRendererPid("xterm-webgl", PS_DISCOVERY, { parentPid: 3001 })).toBe(3003);
     expect(discoverRendererPid("xterm-webgl", PS_DISCOVERY)).toBe(4001);
   });
@@ -359,15 +406,67 @@ describe("stage1-ab-bench: DSR live-readiness handshake & gated Tauri mode", () 
     expect(fakeStdin.listenerCount("data")).toBe(0);
   });
 
-  it("keeps gated Stage 1 benchmark attach mode inactive by default and parses explicit params", () => {
+  it("keeps gated Stage 1 benchmark attach mode inactive by default and parses explicit params including engine", () => {
     expect(parseStage1BenchParams("")).toBeNull();
     expect(parseStage1BenchParams("?wake=1")).toBeNull();
+    expect(parseStage1BenchParams("?engine=rust-wasm")).toBeNull();
     expect(parseStage1BenchParams("?stage1BenchSession=")).toBeNull();
     expect(parseStage1BenchParams("?stage1BenchSession=term-42-1&cols=80&rows=24")).toEqual({
       sessionId: "term-42-1",
       cols: 80,
       rows: 24,
+      engine: null,
     });
+    expect(
+      parseStage1BenchParams("?stage1BenchSession=term-42-2&cols=80&rows=24&engine=rust-wasm"),
+    ).toEqual({
+      sessionId: "term-42-2",
+      cols: 80,
+      rows: 24,
+      engine: "rust-wasm",
+    });
+    expect(
+      parseStage1BenchParams("?stage1BenchSession=term-42-3&engine=xterm-webgl"),
+    ).toEqual({
+      sessionId: "term-42-3",
+      cols: null,
+      rows: null,
+      engine: "xterm-webgl",
+    });
+    expect(
+      parseStage1BenchParams("?stage1BenchSession=term-42-4&engine=gpui"),
+    ).toEqual({
+      sessionId: "term-42-4",
+      cols: null,
+      rows: null,
+      engine: null,
+    });
+  });
+
+  it("queries and parses OSC 7700 observed_engine replies cleanly", async () => {
+    expect(parseEngineReplies("\u001b]7700;engine;engine=rust\u0007")).toEqual(["rust"]);
+    expect(
+      parseEngineReplies("\u001b]7700;frames;n=12;p95=16.70;engine=xterm\u0007"),
+    ).toEqual(["xterm"]);
+    expect(parseEngineReplies("\u001b]7700;engine;engine=bogus\u0007")).toEqual([]);
+
+    const fakeStdin = new EventEmitter();
+    const sent: string[] = [];
+    const fakeStdout = {
+      write(chunk: string) {
+        sent.push(chunk);
+        if (chunk === "\u001b]7700;engine\u0007") {
+          setTimeout(() => {
+            fakeStdin.emit("data", Buffer.from("\u001b]7700;engine;engine=rust\u0007"));
+          }, 5);
+        }
+        return true;
+      },
+    };
+    const observed = await queryObservedEngine(fakeStdin, fakeStdout, { timeoutMs: 500 });
+    expect(observed).toBe("rust");
+    expect(sent).toEqual(["\u001b]7700;engine\u0007"]);
+    expect(fakeStdin.listenerCount("data")).toBe(0);
   });
 });
 
@@ -589,12 +688,74 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     runs: makeInterleavedRuns(),
   });
 
-  it("passes when release interleaved live-window metrics beat or match xterm-webgl", () => {
+  it("passes when release interleaved live-window metrics beat or match rust-wasm and emits xterm-webgl reference ratios", () => {
     const verdict = evaluateStage1Verdict(baseLiveInput());
     expect(verdict.status).toBe("pass");
     expect(verdict.decided).toBe(true);
     expect(verdict.passed).toBe(true);
+    expect(verdict.primary_baseline).toBe("rust-wasm");
+    expect(verdict.reference_arms).toEqual(["xterm-webgl"]);
     expect(verdict.reasons).toEqual([]);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.gpui_median).toBe(3.1);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.rust_wasm_median).toBe(5.2);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.xterm_webgl_median).toBe(9.4);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.ratio).toBeCloseTo(3.1 / 5.2, 4);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.ratio_vs_rust_wasm).toBeCloseTo(3.1 / 5.2, 4);
+    expect(verdict.comparisons.redraw_dsr_p95_ms.ratio_vs_xterm_webgl).toBeCloseTo(3.1 / 9.4, 4);
+  });
+
+  it("fails closed as undecided on observed_engine mismatch or missing verification", () => {
+    // Silent fallback: rust-wasm arm observed xterm
+    const silentFallback = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "redraw/rust-wasm": { observed_engine: "xterm" } }),
+    });
+    expect(silentFallback.status).toBe("undecided");
+    expect(silentFallback.decided).toBe(false);
+    expect(silentFallback.passed).toBe(false);
+    expect(silentFallback.reasons.join(" ")).toContain("engine mismatch on rust-wasm");
+    expect(silentFallback.reasons.join(" ")).toContain("observed 'xterm' instead of 'rust'");
+
+    // Reverse mismatch: xterm-webgl arm observed rust
+    const reverseMismatch = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "flood/xterm-webgl": { observed_engine: "rust" } }),
+    });
+    expect(reverseMismatch.status).toBe("undecided");
+    expect(reverseMismatch.decided).toBe(false);
+    expect(reverseMismatch.passed).toBe(false);
+    expect(reverseMismatch.reasons.join(" ")).toContain("engine mismatch on xterm-webgl");
+    expect(reverseMismatch.reasons.join(" ")).toContain("observed 'rust' instead of 'xterm'");
+
+    // Unverified: observed_engine missing
+    const unverified = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "idle/rust-wasm": { observed_engine: null } }),
+    });
+    expect(unverified.status).toBe("undecided");
+    expect(unverified.decided).toBe(false);
+    expect(unverified.reasons.join(" ")).toContain("unverified engine on rust-wasm");
+  });
+
+  it("gates GPUI primarily against rust-wasm even when GPUI still beats xterm-webgl", () => {
+    // GPUI DSR p95 (6.5 ms) beats xterm-webgl (9.4 ms) but is worse than rust-wasm (5.2 ms).
+    // GPUI flood (60 MiB/s) beats xterm-webgl (48 MiB/s) but is lower than rust-wasm (72 MiB/s).
+    const regressedVsRust = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { dsr_p95_ms: 6.5 },
+        "flood/gpui": { mb_per_s: 60.0 },
+      }),
+    });
+    expect(regressedVsRust.status).toBe("fail");
+    expect(regressedVsRust.decided).toBe(true);
+    expect(regressedVsRust.passed).toBe(false);
+    const joined = regressedVsRust.reasons.join("\n");
+    expect(joined).toContain("rust-wasm");
+    expect(joined).toContain("DSR p95");
+    expect(joined).toContain("flood throughput");
+    expect(regressedVsRust.comparisons.redraw_dsr_p95_ms.ratio_vs_rust_wasm).toBeGreaterThan(1);
+    expect(regressedVsRust.comparisons.redraw_dsr_p95_ms.ratio_vs_xterm_webgl).toBeLessThan(1);
   });
 
   it("refuses to pass when run headless, compiled in debug, not interleaved, or missing metrics", () => {
@@ -701,6 +862,7 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
       ...baseLiveInput(),
       runs: makeInterleavedRuns({
         "redraw/gpui": { frame_period_ms: 20.0, frame_p95_ms: 19.5 },
+        "redraw/rust-wasm": { frame_period_ms: 16.0, frame_p95_ms: 19.8 },
         "redraw/xterm-webgl": { frame_period_ms: 16.0, frame_p95_ms: 19.8 },
       }),
     });
@@ -716,6 +878,14 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     });
     expect(aboveBoundary.status).toBe("undecided");
     expect(aboveBoundary.decided).toBe(false);
+
+    // The primary rust-wasm baseline is held to the same cadence limit as the reference arm.
+    const rustMismatch = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "redraw/rust-wasm": { frame_period_ms: 8.33 } }),
+    });
+    expect(rustMismatch.status).toBe("undecided");
+    expect(rustMismatch.reasons.join(" ")).toContain("gpui (16.67 ms) and rust-wasm (8.33 ms)");
   });
 
   it("fails with clear reasons when GPUI regresses on frame time, DSR, flood, RSS, or idle CPU", () => {
@@ -771,6 +941,20 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(floodRssRegressed.decided).toBe(true);
     expect(floodRssRegressed.passed).toBe(false);
     expect(floodRssRegressed.reasons.join("\n")).toContain("flood resident memory");
+
+    // Each value beats xterm-webgl but loses to rust-wasm, so the primary baseline must fail it.
+    const regressedVsRust = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({
+        "redraw/gpui": { main_thread_cpu_s: 3.0 },
+        "flood/gpui": { dsr_p95_ms: 10.0, rss_mib: 130.0 },
+      }),
+    });
+    expect(regressedVsRust.status).toBe("fail");
+    const joined = regressedVsRust.reasons.join("\n");
+    expect(joined).toContain("redraw main-thread CPU (3.000 s) exceeds rust-wasm");
+    expect(joined).toContain("flood DSR p95 latency (10.00 ms) is worse than rust-wasm");
+    expect(joined).toContain("flood resident memory (130.00 MiB) exceeds rust-wasm");
   });
 
   it("rejects under-sampled non-idle runs (such as dsr_n: 1) and honors min_dsr_samples override", () => {
@@ -810,30 +994,38 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(raisedFloor.reasons.join(" ")).toContain("fewer than 25 DSR samples");
   });
 
-  it("renders unified JSON and Markdown reports with spread tables, DSR n column, renderer provenance, and plain GPUI tradeoffs", () => {
+  it("renders unified three-arm JSON and Markdown reports with spread tables, ratios, DSR n column, renderer provenance, and plain GPUI tradeoffs", () => {
     const report = buildUnifiedReport({
       ...baseLiveInput(),
       renderer_backend: "macos-metal",
       software_renderer_detected: false,
     });
-    expect(report.schema_version).toBe(1);
+    expect(report.schema_version).toBe(2);
     expect(report.renderer_backend).toBe("macos-metal");
     expect(report.software_renderer_detected).toBe(false);
+    expect(report.arms).toEqual(["gpui", "rust-wasm", "xterm-webgl"]);
+    expect(report.primary_baseline).toBe("rust-wasm");
+    expect(report.reference_arms).toEqual(["xterm-webgl"]);
     expect(report.verdict.passed).toBe(true);
     expect(report.summary.rss_mib.gpui?.median).toBe(38.5);
     expect(report.summary.rss_mib["xterm-webgl"]?.median).toBe(142);
     expect(report.summary.flood_rss_mib.gpui?.median).toBe(38.5);
     expect(report.summary.flood_rss_mib["xterm-webgl"]?.median).toBe(142);
     expect(report.gpui_tradeoffs.strengths.length).toBeGreaterThanOrEqual(4);
-    expect(report.gpui_tradeoffs.weaknesses.length).toBeGreaterThanOrEqual(6);
+    expect(report.gpui_tradeoffs.weaknesses.length).toBeGreaterThanOrEqual(7);
 
     const md = renderMarkdownReport(report);
     expect(md).toContain("| Metric | Arm | N | min | p25 | median | p75 | iqr | p95 | max |");
     expect(md).toContain("Redraw resident memory RSS (MiB)");
     expect(md).toContain("Flood resident memory RSS (MiB)");
     expect(md).toContain(
-      "| Iter | Mode | Arm | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
+      "| Iter | Mode | Arm | Engine | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
     );
+    expect(md).toContain("`rust-wasm`");
+    expect(md).toContain("`xterm-webgl`");
+    expect(md).toContain("`gpui / rust-wasm`");
+    expect(md).toContain("`gpui / xterm-webgl`");
+    expect(md).toContain("| Iter | Mode | Arm | Engine |");
     expect(md).toContain("**PASS**");
     // Verify per-run DSR n values for redraw (60), flood (20), and idle (n/a).
     const perRunLines = md.split("\n").filter((line) => line.startsWith("| 1 | "));
@@ -847,6 +1039,8 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     // Verify plain-language GPUI strengths and weaknesses are present verbatim.
     for (const s of STAGE1_GPUI_TRADEOFFS.strengths) expect(md).toContain(s);
     for (const w of STAGE1_GPUI_TRADEOFFS.weaknesses) expect(md).toContain(w);
+    expect(md).toContain("crates/waylode-term");
+    expect(md).toContain("15.6 ms");
     expect(md).toContain("AccessKit");
     expect(md).toContain("EntityInputHandler");
     expect(md).toContain("packages/waylode-core");
@@ -884,6 +1078,45 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("summarizes legacy two-arm records safely as undecided with a clear schema note", () => {
+    const legacyRuns = makeInterleavedRuns()
+      .filter((r) => r.arm !== "rust-wasm")
+      .map(({ observed_engine: _ignored, ...rest }) => rest);
+    const report = buildUnifiedReport({
+      ...baseLiveInput(),
+      runs: legacyRuns,
+    });
+    expect(report.verdict.status).toBe("undecided");
+    expect(report.verdict.passed).toBe(false);
+    expect(report.schema_note).toContain("Legacy two-arm input detected");
+    const md = renderMarkdownReport(report);
+    expect(md).toContain("> **Schema note**:");
+  });
+
+  it("rejects --xterm-browser for the rust-wasm arm with an actionable error message", () => {
+    expect(() => validateLiveSuiteOptions({ xtermBrowser: "true" }, ARMS)).toThrow(
+      /Cannot use --xterm-browser with the 'rust-wasm' arm/,
+    );
+    expect(() =>
+      validateLiveSuiteOptions({ xtermBrowser: "/usr/bin/google-chrome" }, ARMS),
+    ).toThrow(/startXtermWebglBridge/);
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "stage1-ab-bench.mjs");
+    let caught: { status?: number; stderr?: string } | null = null;
+    try {
+      execFileSync(process.execPath, [scriptPath, "--xterm-browser"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      caught = err as { status?: number; stderr?: string };
+    }
+    expect(caught).not.toBeNull();
+    expect(caught?.status).not.toBe(0);
+    expect(caught?.stderr).toContain("rust-wasm");
+    expect(caught?.stderr).toContain("--xterm-browser");
   });
 });
 
@@ -1361,6 +1594,12 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
           }, 5);
         } else if (chunk === "\u001b[?1049h\u001b[?25l") {
           events.push("workload-alt-screen");
+        } else if (chunk === "\u001b]7700;engine\u0007") {
+          events.push("engine-query");
+          setTimeout(
+            () => fakeStdin.emit("data", Buffer.from("\u001b]7700;engine;engine=rust\u0007")),
+            2,
+          );
         } else if (chunk === "\u001b[6n") {
           setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 2);
         }
@@ -1371,6 +1610,7 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
     try {
       const childPromise = runWorkloadSession(
         {
+          arm: "rust-wasm",
           mode: "redraw",
           seconds: "0.08",
           hz: "30",
@@ -1408,6 +1648,8 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
       const payload = await childPromise;
       expect(bracket).toEqual({ before: { phase: "before" }, after: { phase: "after" } });
       expect(Number(payload.frame_intervals)).toBeGreaterThan(0);
+      expect(payload.observed_engine).toBe("rust");
+      expect(events.indexOf("engine-query")).toBeLessThan(events.indexOf("telemetry-before"));
 
       // Strict ordering: DSR ready -> calibrate start/stop -> telemetryBefore -> timed workload -> telemetryAfter.
       expect(events.indexOf("dsr-ready")).toBeGreaterThanOrEqual(0);
@@ -1449,6 +1691,12 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
             } else if (chunk.includes("flood ") && !sawFirstFloodLine) {
               sawFirstFloodLine = true;
               events.push("flood-start");
+            } else if (chunk === "\u001b]7700;engine\u0007") {
+              events.push("engine-query");
+              setTimeout(
+                () => fakeStdin.emit("data", Buffer.from("\u001b]7700;engine;engine=rust\u0007")),
+                2,
+              );
             } else if (chunk === "\u001b[6n") {
               setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 2);
             }
@@ -1458,6 +1706,7 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
 
         const childPromise = runWorkloadSession(
           {
+            arm: "rust-wasm",
             mode,
             seconds: "0.05",
             mib: "0.01",
@@ -1490,8 +1739,10 @@ describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
             return 2;
           },
         });
-        await childPromise;
+        const payload = await childPromise;
 
+        expect(payload.observed_engine).toBe("rust");
+        expect(events.indexOf("engine-query")).toBeLessThan(events.indexOf("telemetry-before"));
         expect(events.indexOf("telemetry-before")).toBeGreaterThan(events.indexOf("dsr-ready"));
         if (mode === "idle") {
           expect(events.indexOf("telemetry-before")).toBeGreaterThan(events.indexOf("idle-banner"));

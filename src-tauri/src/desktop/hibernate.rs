@@ -705,6 +705,7 @@ pub(crate) fn stage1_bench_url_from_env(
     session: Option<&str>,
     cols: Option<&str>,
     rows: Option<&str>,
+    engine: Option<&str>,
 ) -> Option<String> {
     let session = session.map(str::trim).filter(|s| !s.is_empty())?;
     let mut encoded = String::with_capacity(session.len());
@@ -732,6 +733,12 @@ pub(crate) fn stage1_bench_url_from_env(
     {
         url.push_str(&format!("&rows={r}"));
     }
+    if let Some(eng) = engine
+        .map(str::trim)
+        .filter(|e| matches!(*e, "rust-wasm" | "xterm-webgl"))
+    {
+        url.push_str(&format!("&engine={eng}"));
+    }
     Some(url)
 }
 
@@ -739,7 +746,13 @@ fn stage1_bench_url() -> Option<String> {
     let session = std::env::var("WAYLODE_STAGE1_BENCH_SESSION").ok();
     let cols = std::env::var("WAYLODE_STAGE1_BENCH_COLS").ok();
     let rows = std::env::var("WAYLODE_STAGE1_BENCH_ROWS").ok();
-    stage1_bench_url_from_env(session.as_deref(), cols.as_deref(), rows.as_deref())
+    let engine = std::env::var("WAYLODE_STAGE1_BENCH_ENGINE").ok();
+    stage1_bench_url_from_env(
+        session.as_deref(),
+        cols.as_deref(),
+        rows.as_deref(),
+        engine.as_deref(),
+    )
 }
 
 pub fn build_main_window_with_visibility<R: Runtime>(
@@ -1626,19 +1639,72 @@ mod tests {
 
     #[test]
     fn stage1_bench_url_is_inactive_by_default_and_encodes_session() {
-        assert_eq!(stage1_bench_url_from_env(None, None, None), None);
+        assert_eq!(stage1_bench_url_from_env(None, None, None, None), None);
         assert_eq!(
-            stage1_bench_url_from_env(Some(""), Some("80"), Some("24")),
+            stage1_bench_url_from_env(Some(""), Some("80"), Some("24"), Some("rust-wasm")),
             None
         );
-        assert_eq!(stage1_bench_url_from_env(Some("   "), None, None), None);
         assert_eq!(
-            stage1_bench_url_from_env(Some("term-123-1"), Some("80"), Some("24")),
+            stage1_bench_url_from_env(Some("   "), None, None, Some("xterm-webgl")),
+            None
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-1"), Some("80"), Some("24"), None),
             Some("index.html?stage1BenchSession=term-123-1&cols=80&rows=24".to_owned())
         );
         assert_eq!(
-            stage1_bench_url_from_env(Some("sess with space&x=1"), Some("0"), Some("bad")),
+            stage1_bench_url_from_env(Some("sess with space&x=1"), Some("0"), Some("bad"), None),
             Some("index.html?stage1BenchSession=sess%20with%20space%26x%3D1".to_owned())
+        );
+    }
+
+    #[test]
+    fn stage1_bench_url_from_env_pins_valid_engines_and_ignores_invalid() {
+        assert_eq!(
+            stage1_bench_url_from_env(
+                Some("term-123-1"),
+                Some("80"),
+                Some("24"),
+                Some("rust-wasm"),
+            ),
+            Some(
+                "index.html?stage1BenchSession=term-123-1&cols=80&rows=24&engine=rust-wasm"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(
+                Some("term-123-2"),
+                Some("120"),
+                Some("40"),
+                Some("  xterm-webgl  "),
+            ),
+            Some(
+                "index.html?stage1BenchSession=term-123-2&cols=120&rows=40&engine=xterm-webgl"
+                    .to_owned()
+            )
+        );
+        // Omitted, empty, or invalid engine values are ignored.
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-3"), None, None, None),
+            Some("index.html?stage1BenchSession=term-123-3".to_owned())
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-3"), None, None, Some("")),
+            Some("index.html?stage1BenchSession=term-123-3".to_owned())
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-3"), None, None, Some("gpui")),
+            Some("index.html?stage1BenchSession=term-123-3".to_owned())
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-3"), None, None, Some("rust-wasm&evil=1")),
+            Some("index.html?stage1BenchSession=term-123-3".to_owned())
+        );
+        // Engine env var alone remains inert when session is absent.
+        assert_eq!(
+            stage1_bench_url_from_env(None, None, None, Some("rust-wasm")),
+            None
         );
     }
 
