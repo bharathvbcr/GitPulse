@@ -1072,7 +1072,9 @@ pub(crate) fn spawn_codex_driver(
         rt.block_on(async move {
             let is_ssh = config.confine_ssh_env;
             let mut active_approval_policy = config.approval_policy;
-            let mut active_sandbox_mode = config.sandbox_mode;
+            // Set by a live mode switch. Until then the thread's own sandbox stands, with
+            // the writable folders and network access of the person's Codex configuration.
+            let mut switched_sandbox_mode: Option<CodexSandboxMode> = None;
             let mut active_person_reviews = config.person_reviews;
             let mut active_model = model.clone();
             let client = match CodexAppServerClient::spawn(config) {
@@ -1226,7 +1228,7 @@ pub(crate) fn spawn_codex_driver(
                         let overrides = CodexTurnOverrides {
                             model: active_model.clone(),
                             approval_policy: Some(active_approval_policy),
-                            sandbox_mode: Some(active_sandbox_mode),
+                            sandbox_mode: switched_sandbox_mode,
                             person_reviews: Some(active_person_reviews),
                         };
                         match client
@@ -1289,7 +1291,7 @@ pub(crate) fn spawn_codex_driver(
                         match policy {
                             Ok((approval, sandbox)) => {
                                 active_approval_policy = approval;
-                                active_sandbox_mode = sandbox;
+                                switched_sandbox_mode = Some(sandbox);
                                 active_person_reviews = !is_ssh && mode != "auto_review";
                                 let _ = reply.send(Ok(mode));
                             }

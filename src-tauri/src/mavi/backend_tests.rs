@@ -768,6 +768,10 @@ fn codex_live_mode_and_model_switches_apply_to_next_turn_and_enforce_guardrails(
         .collect();
     assert_eq!(all_turns.len(), 2);
     assert_eq!(all_turns[1]["params"]["sandbox"], "read-only");
+    assert_eq!(
+        all_turns[1]["params"]["sandboxPolicy"],
+        json!({ "type": "readOnly" })
+    );
     assert_eq!(all_turns[1]["params"]["approvalPolicy"], "never");
 }
 

@@ -111,6 +111,16 @@ impl CodexSandboxMode {
         }
     }
 
+    /// The tagged `SandboxPolicy` that `turn/start` takes as `sandboxPolicy`;
+    /// only `thread/start` and `thread/resume` take the plain mode as `sandbox`.
+    fn as_turn_policy(self) -> Value {
+        json!({ "type": match self {
+            CodexSandboxMode::ReadOnly => "readOnly",
+            CodexSandboxMode::WorkspaceWrite => "workspaceWrite",
+            CodexSandboxMode::DangerFullAccess => "dangerFullAccess",
+        } })
+    }
+
     fn strictness_rank(self) -> u8 {
         match self {
             CodexSandboxMode::ReadOnly => 2,
@@ -749,6 +759,7 @@ impl CodexAppServerClient {
             }
             if let Some(sandbox) = overrides.sandbox_mode {
                 params.insert("sandbox".into(), json!(sandbox.as_wire_str()));
+                params.insert("sandboxPolicy".into(), sandbox.as_turn_policy());
             }
             if let Some(true) = overrides.person_reviews {
                 params.insert("approvalsReviewer".into(), json!("user"));
