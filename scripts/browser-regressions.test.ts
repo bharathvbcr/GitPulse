@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, requestLog, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, requestLog, resolveEngine, verdictRowFloor, waitForProcessClose, warmSwift } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -295,6 +295,21 @@ describe("failure reporting a CI reader can see", () => {
     const ci = readFileSync(path.join(here, "..", ".github", "workflows", "ci.yml"), "utf8");
     const step = ci.slice(ci.indexOf("name: Native Renderer Regressions (WKWebView)"), ci.indexOf("run: bun run test:webkit:all"));
     expect(step).toContain('GITPULSE_WEBKIT_TAKE_FOCUS: "1"');
+  });
+
+  // A cold `xcrun swift` outlasted the ten seconds one page allows for it, so
+  // the first page of the sweep failed without being opened.
+  it("starts Swift before the first page, with time for a cold Mac", async () => {
+    const calls: { command: string; timeout: number }[] = [];
+    await warmSwift(async (file, args, { timeout }) => { calls.push({ command: [file, ...args].join(" "), timeout }); });
+    expect(calls).toEqual([{ command: "xcrun swift --version", timeout: 180_000 }]);
+    await expect(warmSwift(async () => { throw new Error("no toolchain"); })).rejects.toThrow("no toolchain");
+
+    const gate = readFileSync(new URL("./browser-regressions.mjs", import.meta.url), "utf8");
+    const main = gate.slice(gate.indexOf("async function main()"));
+    const warm = main.indexOf('if (engine === "webkit") await warmSwift();');
+    expect(warm).toBeGreaterThan(-1);
+    expect(main.indexOf("await runHarness(")).toBeGreaterThan(warm);
   });
 
   it("escapes an annotation so its text cannot end the command early", async () => {

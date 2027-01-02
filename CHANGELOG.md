@@ -135,6 +135,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **One Escape closes one thing over a pull request.** With a menu or a repository tab's
   hover card open, Escape closed it and the pull request behind it. It now closes only the
   menu or card.
+- **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
+  again.** It could fail with "index.lock: File exists", because Windows gave another
+  place for the file being deleted.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
