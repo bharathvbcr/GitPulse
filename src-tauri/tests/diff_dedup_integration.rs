@@ -303,31 +303,26 @@ fn land_identity_type1_lookup_preserves_reverted_by() {
 
 #[test]
 fn land_queue_deduplicates_equivalent_worktrees_in_batch_and_across_batches() {
-    let base_src =
-        "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x + 1\n}\n";
-    let (dir, base) = init_repo_with_file("calc.rs", base_src);
+    let source = |note: &str, sum: &str| {
+        format!("pub fn compute(x: i64) -> i64 {{\n    // {note}\n    let y = x;\n    {sum}\n}}\n")
+    };
+    let (dir, old_base) = init_repo_with_file("calc.rs", &source("adds", "y + 1"));
     let repo = dir.path();
+    fs::write(repo.join("calc.rs"), source("adds one", "y + 1")).unwrap();
+    git(repo, &["commit", "-q", "-a", "-m", "reword the comment"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
 
-    let lane_a = commit_variant(
-        repo,
-        &base,
-        "lane-dup-a",
-        "calc.rs",
-        "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1\n}\n",
-    );
-    let lane_b = commit_variant(
-        repo,
-        &base,
-        "lane-dup-b",
-        "calc.rs",
-        "// comment & formatting variant\npub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(\n    x: i64\n) -> i64 {\n    x * 2 /* double */ + 1\n}\n",
-    );
+    // The same change three times. The third starts where the comment beside it
+    // was another, so its patch-id differs and only Type-1 matches.
+    let changed = source("adds one", "y * 2 + 1");
+    let lane_a = commit_variant(repo, &base, "lane-dup-a", "calc.rs", &changed);
+    let lane_b = commit_variant(repo, &base, "lane-dup-b", "calc.rs", &changed);
     let lane_c = commit_variant(
         repo,
-        &base,
+        &old_base,
         "lane-dup-c",
         "calc.rs",
-        "pub fn unrelated() -> i64 {\n    1\n}\n\n/* third worktree */\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1 // same logic\n}\n",
+        &source("adds", "y * 2 + 1"),
     );
 
     git(repo, &["checkout", "-q", "-b", "integration"]);
@@ -360,7 +355,6 @@ fn land_queue_deduplicates_equivalent_worktrees_in_batch_and_across_batches() {
 
     // 2) Cross-batch deduplication via persisted land_identities.
     let mut req_c = LandRequest::new(repo, "lane-dup-c", "integration", &lane_c);
-    req_c.squash = true;
     req_c.verify_in_scratch = false;
     let res_c = registry.submit(req_c).unwrap();
     assert!(

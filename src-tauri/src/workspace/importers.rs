@@ -1296,6 +1296,45 @@ fn validate_mcp_label(field: &str, raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Checks what starts a server before it is stored: the URL of a remote one, or
+/// the program of a local one. Both are handed on as one JSON string and never
+/// to a shell, so a URL keeps its query and an absolute path its spaces.
+fn validate_mcp_command(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if trimmed.len() > MAX_MCP_ARG_BYTES {
+            return Err(format!("MCP server URL exceeds {MAX_MCP_ARG_BYTES} bytes."));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("MCP server URL cannot contain whitespace or control characters.".into());
+        }
+        return match url::Url::parse(trimmed) {
+            Ok(url) if url.has_host() => Ok(trimmed.to_owned()),
+            _ => Err("MCP server URL is not a valid http or https address.".into()),
+        };
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return crate::tool_config::validate_custom_launcher_binary(trimmed)
+            .map_err(|err| err.replace("Custom launcher binary", "MCP server command"));
+    }
+    if trimmed.len() > MAX_MCP_ARG_BYTES {
+        return Err(format!(
+            "MCP server command exceeds {MAX_MCP_ARG_BYTES} bytes."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("MCP server command cannot contain control characters.".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("MCP server command cannot contain '..' path traversal components.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn apply_mcp_imports_in_memory(
     existing: &mut Vec<SavedMcpServerEntry>,
     items: &[McpImportItem],
@@ -1326,13 +1365,13 @@ fn apply_mcp_imports_in_memory(
                 continue;
             }
         };
-        let command = match crate::tool_config::validate_custom_launcher_binary(&item.command) {
+        let command = match validate_mcp_command(&item.command) {
             Ok(valid) => valid,
             Err(err) => {
                 failed.push(FailedMcpImport {
                     name: base_name,
                     source,
-                    error: err.replace("Custom launcher binary", "MCP server command"),
+                    error: err,
                 });
                 continue;
             }
@@ -5918,6 +5957,48 @@ mod tests {
             apply_mcp_imports_in_memory(&mut store, &[item(args.clone())]);
             assert_eq!(store.len(), 1, "{args:?}");
             assert_eq!(store[0].args, args);
+        }
+    }
+
+    /// What the preview offers for a remote server, or for a program in a folder
+    /// with a space in its name, can be stored.
+    #[test]
+    fn mcp_import_stores_urls_with_a_query_and_absolute_paths_with_spaces() {
+        let item = |command: &str| McpImportItem {
+            name: "srv".to_owned(),
+            target_name: None,
+            command: command.to_owned(),
+            args: vec![],
+            source: "claude_code".to_owned(),
+            on_conflict: McpConflictPolicy::Skip,
+            enabled: false,
+        };
+        let program = if cfg!(windows) {
+            r"C:\Program Files (x86)\My Tool\mcp.exe"
+        } else {
+            "/Applications/My Tool.app/Contents/MacOS/mcp"
+        };
+        for good in [
+            "https://mcp.example.com/mcp?project=abc",
+            "http://127.0.0.1:8080/mcp?a=1&b=2#top",
+            program,
+        ] {
+            let mut store = Vec::new();
+            let (_, _, failed) = apply_mcp_imports_in_memory(&mut store, &[item(good)]);
+            assert!(failed.is_empty(), "{good:?}: {failed:?}");
+            assert_eq!(store.len(), 1, "{good:?}");
+            assert_eq!(store[0].command, good);
+        }
+        for bad in [
+            "https://",
+            "https://mcp.example.com/a b",
+            "https://mcp.example.com/\nmcp",
+            "my tool",
+        ] {
+            let mut store = Vec::new();
+            let (_, _, failed) = apply_mcp_imports_in_memory(&mut store, &[item(bad)]);
+            assert_eq!(failed.len(), 1, "{bad:?}");
+            assert!(store.is_empty(), "{bad:?}");
         }
     }
 
