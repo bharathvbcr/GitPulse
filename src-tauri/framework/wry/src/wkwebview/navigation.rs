@@ -1,5 +1,7 @@
 use objc2::DeclaredClass;
-use objc2_foundation::{NSHTTPURLResponse, NSObjectProtocol, NSString, NSURLResponse, ns_string};
+use objc2_foundation::{
+  NSError, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURL, NSURLResponse, ns_string,
+};
 use objc2_web_kit::{
   WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationResponse,
   WKNavigationResponsePolicy,
@@ -10,7 +12,7 @@ use crate::wkwebview::ios::WKWebView::WKWebView;
 #[cfg(target_os = "macos")]
 use objc2_web_kit::WKWebView;
 
-use crate::PageLoadEvent;
+use crate::{PageLoadEvent, url_from_webview};
 
 use super::class::wry_navigation_delegate::WryNavigationDelegate;
 
@@ -155,5 +157,80 @@ pub(crate) fn web_content_process_did_terminate(
     &this.ivars().on_web_content_process_terminate_handler
   {
     on_web_content_process_terminate();
+  }
+}
+
+/// `NSURLErrorCancelled` (`Foundation/NSURLError.h`).
+const NS_URL_ERROR_CANCELLED: isize = -999;
+/// `WKErrorFrameLoadInterruptedByPolicyChange` (`WebKit/WKError.h`).
+const WK_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE: isize = 102;
+
+pub(crate) fn should_report_navigation_error(domain: &str, code: isize) -> bool {
+  if code == NS_URL_ERROR_CANCELLED {
+    return false;
+  }
+  if domain == "WebKitErrorDomain" && code == WK_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE {
+    return false;
+  }
+  true
+}
+
+fn failing_url_from_error(error: &NSError, webview: &WKWebView) -> String {
+  let user_info = error.userInfo();
+  if let Some(url) = user_info
+    .objectForKey(ns_string!("NSErrorFailingURLStringKey"))
+    .and_then(|value| value.downcast::<NSString>().ok())
+  {
+    let url = url.to_string();
+    if !url.is_empty() {
+      return url;
+    }
+  }
+  if let Some(url) = user_info
+    .objectForKey(ns_string!("NSErrorFailingURLErrorKey"))
+    .and_then(|value| value.downcast::<NSURL>().ok())
+    .and_then(|url| url.absoluteString())
+  {
+    let url = url.to_string();
+    if !url.is_empty() {
+      return url;
+    }
+  }
+  url_from_webview(webview).unwrap_or_default()
+}
+
+pub(crate) fn did_fail_navigation(
+  this: &WryNavigationDelegate,
+  webview: &WKWebView,
+  _navigation: Option<&WKNavigation>,
+  error: &NSError,
+) {
+  let domain = error.domain().to_string();
+  let code = error.code();
+  if !should_report_navigation_error(&domain, code) {
+    return;
+  }
+  if let Some(on_navigation_error) = &this.ivars().on_navigation_error_handler {
+    on_navigation_error(failing_url_from_error(error, webview));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn suppresses_cancelled_and_policy_interrupted_errors() {
+    assert!(!should_report_navigation_error(
+      "NSURLErrorDomain",
+      NS_URL_ERROR_CANCELLED
+    ));
+    assert!(!should_report_navigation_error(
+      "WebKitErrorDomain",
+      WK_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE
+    ));
+    assert!(should_report_navigation_error("NSURLErrorDomain", -1003));
+    assert!(should_report_navigation_error("NSURLErrorDomain", -1004));
+    assert!(should_report_navigation_error("NSURLErrorDomain", -1009));
   }
 }

@@ -61,6 +61,7 @@ fn builder(
     let report = Arc::new(report);
     let (on_nav, nav_id) = (report.clone(), id.to_owned());
     let (on_load, load_id) = (report.clone(), id.to_owned());
+    let (on_nav_error, nav_error_id) = (report.clone(), id.to_owned());
     let (on_title, title_id) = (report.clone(), id.to_owned());
     let (on_terminate, terminate_id) = (report, id.to_owned());
     WebViewBuilder::new()
@@ -92,6 +93,16 @@ fn builder(
                 PageLoadEvent::Finished => PageEvent::Loaded { url },
             };
             on_load(event, &load_id);
+        })
+        .with_on_navigation_error_handler(move |url| {
+            if !url.is_empty() {
+                on_nav_error(
+                    PageEvent::Unreachable {
+                        url: cap(&url, MAX_URL_CHARS),
+                    },
+                    &nav_error_id,
+                );
+            }
         })
         .with_document_title_changed_handler(move |title| {
             on_title(
