@@ -1834,6 +1834,122 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     (text.split_off(cut), true)
 }
 
+/// Result of a single transcript writer capacity measurement.
+#[derive(Debug, Clone, Copy)]
+pub struct CapacityMeasurement {
+    pub bytes: usize,
+    pub chunks: usize,
+    pub elapsed: Duration,
+    pub mb_per_s: f64,
+}
+
+/// Result of a single paced transcript flood measurement.
+#[derive(Debug, Clone, Copy)]
+pub struct FloodMeasurement {
+    pub bytes: usize,
+    pub chunks: usize,
+    pub dropped_bytes: usize,
+    pub push_max_us: u64,
+    pub elapsed: Duration,
+    pub mb_per_s: f64,
+}
+
+/// Measures sustained encrypted + redacted transcript writer throughput in `root_dir`,
+/// feeding `output` in `chunk_bytes` slices without overflowing the bounded queue.
+pub fn bench_capacity(
+    root_dir: &Path,
+    output: &[u8],
+    chunk_bytes: usize,
+) -> Result<CapacityMeasurement, String> {
+    let chunk_bytes = chunk_bytes.max(1);
+    let root = root_dir
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {}: {e}", root_dir.display()))?;
+    let store = Transcripts::open(root.join("transcripts"), Limits::default())?;
+    let tap = store
+        .arm("term-1-1", None)
+        .map_err(|e| format!("arm transcript session: {e:?}"))?;
+    if !store.flush(Duration::from_secs(30)) {
+        return Err("transcript store failed to flush after arm".to_owned());
+    }
+    let started = std::time::Instant::now();
+    let mut chunks = 0usize;
+    for chunk in output.chunks(chunk_bytes) {
+        if lock(&store.inner.queue).cost > 2 * 1024 * 1024 && !store.flush(Duration::from_secs(600))
+        {
+            return Err("transcript store failed to drain queue during capacity run".to_owned());
+        }
+        tap.chunk(chunk);
+        chunks += 1;
+    }
+    drop(tap);
+    if !store.flush(Duration::from_secs(600)) {
+        return Err("transcript store failed to flush on close".to_owned());
+    }
+    let elapsed = started.elapsed();
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    store.shutdown();
+    Ok(CapacityMeasurement {
+        bytes: output.len(),
+        chunks,
+        elapsed,
+        mb_per_s: output.len() as f64 / 1e6 / secs,
+    })
+}
+
+/// Measures paced transcript flood behavior at `mb_per_s`, recording dropped bytes
+/// and worst-case `Tap::chunk` push latency (`push_max_us`) on the PTY reader thread.
+pub fn bench_flood(
+    root_dir: &Path,
+    output: &[u8],
+    chunk_bytes: usize,
+    mb_per_s: f64,
+) -> Result<FloodMeasurement, String> {
+    let chunk_bytes = chunk_bytes.max(1);
+    let root = root_dir
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {}: {e}", root_dir.display()))?;
+    let store = Transcripts::open(root.join("transcripts"), Limits::default())?;
+    let tap = store
+        .arm("term-1-1", None)
+        .map_err(|e| format!("arm transcript session: {e:?}"))?;
+    if !store.flush(Duration::from_secs(30)) {
+        return Err("transcript store failed to flush after arm".to_owned());
+    }
+    let started = std::time::Instant::now();
+    let (mut sent, mut chunks, mut dropped_bytes, mut push_max) =
+        (0usize, 0usize, 0usize, Duration::ZERO);
+    for chunk in output.chunks(chunk_bytes) {
+        let due = Duration::from_secs_f64(sent as f64 / 1e6 / mb_per_s.max(0.1));
+        while started.elapsed() < due {
+            std::hint::spin_loop();
+        }
+        let pushing = std::time::Instant::now();
+        tap.chunk(chunk);
+        push_max = push_max.max(pushing.elapsed());
+        sent += chunk.len();
+        chunks += 1;
+        if lock(&store.inner.queue).gaps.contains_key("term-1-1") {
+            dropped_bytes += chunk.len();
+        }
+    }
+    let elapsed = started.elapsed();
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    drop(tap);
+    if !store.flush(Duration::from_secs(600)) {
+        return Err("transcript store failed to flush on close".to_owned());
+    }
+    store.shutdown();
+    Ok(FloodMeasurement {
+        bytes: sent,
+        chunks,
+        dropped_bytes,
+        push_max_us: push_max.as_micros() as u64,
+        elapsed,
+        mb_per_s: sent as f64 / 1e6 / secs,
+    })
+}
+
 #[cfg(test)]
 #[path = "transcripts_tests.rs"]
 mod tests;

@@ -3350,6 +3350,86 @@
         }
       }
     },
+    "transcript_write_cost": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "capacity: log lines": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "capacity: no newlines": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "capacity: coloured no newlines": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "capacity: credential names": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "flood: log lines 50 MB/s": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "flood: no newlines 100 MB/s": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "flood: coloured no newlines 25 MB/s": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        },
+        "flood: credential names 25 MB/s": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 4194304,
+            "chunks": 4096
+          }
+        }
+      }
+    },
     "watcher": {
       "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
@@ -3403,6 +3483,256 @@
             "kinds": 3,
             "paths_recorded": 64,
             "truncated": 1
+          }
+        }
+      }
+    },
+    "waylode_term_frame_native": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "Log / Idle": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          }
+        },
+        "Log / OneDirtyRow": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Log / FullRepaint": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          }
+        },
+        "Log / ScrollPixel": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          }
+        },
+        "Log / ScrollRow": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Dense / Idle": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          }
+        },
+        "Dense / OneDirtyRow": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Dense / FullRepaint": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          }
+        },
+        "Dense / ScrollPixel": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          }
+        },
+        "Dense / ScrollRow": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        }
+      }
+    },
+    "waylode_term_frame_wasm": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "Log / Idle": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          }
+        },
+        "Log / OneDirtyRow": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Log / FullRepaint": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          }
+        },
+        "Log / ScrollPixel": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          }
+        },
+        "Log / ScrollRow": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Dense / Idle": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 0
+          }
+        },
+        "Dense / OneDirtyRow": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        },
+        "Dense / FullRepaint": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 6100
+          }
+        },
+        "Dense / ScrollPixel": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 3
+          }
+        },
+        "Dense / ScrollRow": {
+          "n": 11,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "allocations": 0,
+            "rows_per_frame_x100": 100
+          }
+        }
+      }
+    },
+    "waylode_term_vt": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "feed: log_lines": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 59
+          }
+        },
+        "feed: ansi_colour": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 283
+          }
+        },
+        "feed: dense_screen": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "bytes": 1048576,
+            "history_bytes_per_row": 94
+          }
+        }
+      }
+    },
+    "waylode_term_wasm_size": {
+      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "waylode_term.wasm": {
+          "n": 1,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "stale": 0
+          },
+          "metrics": {
+            "disk_bytes": 318384
           }
         }
       }
