@@ -41,6 +41,27 @@ fn drained_shared_gate(dir: &std::path::Path) -> (&'static SpawnGate, shared_bud
     (gate, other)
 }
 
+/// The level is that of whichever budget is lower, and reading it takes nothing.
+#[test]
+#[cfg(unix)]
+fn the_budget_is_at_its_reserve_when_the_shared_one_is() {
+    let at_reserve = |gate| super::gate::with_gate_for_test(gate, super::rate_budget_at_reserve);
+    let dir = tempfile::tempdir().unwrap();
+    let (gate, _other) = drained_shared_gate(dir.path());
+    assert!(gate.state.lock().unwrap().tokens > gate.background_reserve());
+    assert!(at_reserve(gate));
+
+    let full = tempfile::tempdir().unwrap();
+    let path = full.path().join("spawn-budget.v2");
+    let gate: &'static SpawnGate = Box::leak(Box::new(
+        SpawnGate::with_rate(16, 8, 1).sharing(Ok(path.clone())),
+    ));
+    for _ in 0..50 {
+        assert!(!at_reserve(gate));
+    }
+    assert!(at_reserve(super::gate_at_reserve()), "this process's own");
+}
+
 fn wait_as_mcp<T>(body: impl FnOnce() -> T) -> T {
     with_background_budget_wait(true, || with_background_processes(body))
 }

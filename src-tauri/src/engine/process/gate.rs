@@ -667,6 +667,32 @@ pub(crate) fn background_deferral_cause() -> Option<&'static str> {
     }
 }
 
+/// Whether the git rate budget is down to the reserve background work may not
+/// spend, in this process or in the record all of them share. For a reactive
+/// pass that is many spawns long and can be continued later: it is allowed the
+/// rest, but taking it holds the budget at nothing for as long as the pass
+/// lasts, and everything else is then refused. Spends nothing.
+pub(crate) fn rate_budget_at_reserve() -> bool {
+    let gate = spawn_gate();
+    if gate.refill_per_sec == u32::MAX
+        || PROCESS_UNLIMITED_RATE.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    let reserve = gate.background_reserve();
+    {
+        let mut state = gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.refill(&mut state, gate.clock.now());
+        if state.tokens <= reserve {
+            return true;
+        }
+    }
+    gate.shared_level().is_some_and(|level| level <= reserve)
+}
+
 /// Applies the spawn gate's host-load shedding verdict to an in-process read
 /// before it starts work, keeping `sysload::shed` single-owned in
 /// [`pressure_refusal`].
@@ -1254,6 +1280,17 @@ impl SpawnGate {
     /// it must be called with the gate mutex released; the answer is applied
     /// by [`Self::settle_shared`].
     fn ask_shared(&self, class: Admission) -> (shared_budget::Take, Option<u32>) {
+        self.ask_shared_above(self.floor_for(class))
+    }
+
+    /// The tokens in the shared budget, or `None` where there is none to read.
+    /// The record never holds more than a burst, so asking for a token above that
+    /// is always denied and takes nothing.
+    fn shared_level(&self) -> Option<u32> {
+        self.ask_shared_above(self.burst).1
+    }
+
+    fn ask_shared_above(&self, floor: u32) -> (shared_budget::Take, Option<u32>) {
         let Some(shared) = &self.shared else {
             return (shared_budget::Take::Granted, None);
         };
@@ -1266,13 +1303,13 @@ impl SpawnGate {
             )
             .unwrap_or(u64::MAX);
             shared.take_at_leveled(
-                self.floor_for(class),
+                floor,
                 self.burst,
                 self.refill_per_sec,
                 self.wall_epoch_ns.saturating_add(elapsed_ns),
             )
         } else {
-            shared.take_leveled(self.floor_for(class), self.burst, self.refill_per_sec)
+            shared.take_leveled(floor, self.burst, self.refill_per_sec)
         }
     }
 
@@ -2080,6 +2117,15 @@ pub(crate) fn spent_gate() -> &'static SpawnGate {
     let (burst, rate) = production_spawn_rate();
     let gate = frozen_gate(SpawnGate::with_rate(spawn_limit(), burst, rate));
     gate.state.lock().unwrap().tokens = 0;
+    gate
+}
+
+/// [`spent_gate`] with nothing above the reserve spent: background work is refused
+/// and reactive work has a quarter of a burst.
+#[cfg(all(test, unix))]
+pub(crate) fn gate_at_reserve() -> &'static SpawnGate {
+    let gate = spent_gate();
+    gate.state.lock().unwrap().tokens = gate.background_reserve();
     gate
 }
 

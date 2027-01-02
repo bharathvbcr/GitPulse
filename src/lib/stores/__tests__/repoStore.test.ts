@@ -1868,6 +1868,34 @@ describe("repoStore branch stats", () => {
     expect(get(store).statsPending).toBe(false);
   });
 
+  it("waits as long as it is told between churn batches", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const invoke = makeInvoke({
+        cmd_branch_stats: async () => {
+          calls += 1;
+          const capped = calls < 3;
+          return { compared_to: "x", updates: [], computed: 1, cached: 0, capped, compute_failures: 0, retry_after_ms: capped ? 5_000 : 0 } as never;
+        },
+      });
+      const { store } = makeStore(invoke);
+      await store.openRepo("/r/paced");
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(calls).toBe(1);
+      expect(get(store).statsPending).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toBe(3);
+      expect(get(store).statsPending).toBe(false);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("coalesces intermediate stats publishes every 8 batches and on drain", async () => {
     const path = "/r/coalesce";
     const branches = [

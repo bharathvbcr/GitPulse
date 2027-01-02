@@ -317,6 +317,23 @@ pub fn merge_conflicts_from_lanes(
     max_pairs: usize,
     budget: Duration,
 ) -> MergeConflicts {
+    merge_conflicts_around(repo, lanes, None, active_paths, max_pairs, budget)
+}
+
+/// [`merge_conflicts_from_lanes`] of only the pairs with a lane whose path is in
+/// `around`, when it is given: a caller that will read no other pair must not wait
+/// for them. Pairs left out this way are in none of the counts.
+pub(crate) fn merge_conflicts_around(
+    repo: &Path,
+    lanes: &[&WorktreeInfo],
+    around: Option<&HashSet<String>>,
+    active_paths: Option<&HashSet<String>>,
+    max_pairs: usize,
+    budget: Duration,
+) -> MergeConflicts {
+    let wanted = |a: &WorktreeInfo, b: &WorktreeInfo| {
+        around.is_none_or(|paths| paths.contains(&a.path) || paths.contains(&b.path))
+    };
     let started = Instant::now();
     let overall = started.checked_add(budget).unwrap_or(started);
     // Told once for the call: a merge in a partial clone would make git fetch
@@ -339,6 +356,9 @@ pub fn merge_conflicts_from_lanes(
     let mut pairs_total: u32 = 0;
     for (index, a) in valid_lanes.iter().enumerate() {
         for b in &valid_lanes[index + 1..] {
+            if !wanted(a, b) {
+                continue;
+            }
             if a.head == b.head {
                 out.same_head_pairs += 1;
             } else {
@@ -365,6 +385,7 @@ pub fn merge_conflicts_from_lanes(
     } else {
         Candidates::default()
     };
+    pairs.retain(|&(a, b)| wanted(valid_lanes[a], valid_lanes[b]));
     let candidate_total = pairs.len();
     out.disjoint_skipped = out.pairs_total.saturating_sub(candidate_total as u32);
 

@@ -170,6 +170,9 @@ export interface BranchStatsReport {
   capped: boolean;
   /** Branches whose churn walk errored this call — missing, not pending. */
   compute_failures: number;
+  /** When `capped`: how long to wait before asking for the rest, so that the
+   *  drain leaves git starts for everything else. */
+  retry_after_ms?: number;
 }
 
 export interface OpenRepoTab {

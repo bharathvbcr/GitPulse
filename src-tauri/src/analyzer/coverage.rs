@@ -1440,6 +1440,20 @@ fn coverage_third_party_dir(dir: &str) -> bool {
     })
 }
 
+/// The outermost `testdata` directory `rel` is under, if any. It holds inputs to
+/// tests, which are never built, installed or tested themselves (see the same rule
+/// in [`super::deps`]): packages made to fail, or for a tool nobody has.
+fn testdata_root(rel: &str) -> Option<&str> {
+    let mut end = 0;
+    for part in rel.split_inclusive('/') {
+        end += part.len();
+        if part == "testdata/" {
+            return Some(&rel[..end - 1]);
+        }
+    }
+    None
+}
+
 fn quote_rel(rel: &str) -> String {
     if rel.chars().any(char::is_whitespace) {
         format!("\"{rel}\"")
@@ -1454,6 +1468,8 @@ const MAX_GO_WORK_BYTES: u64 = 64 * 1024;
 /// Bound on discovered Go modules. Hitting it is disclosed, never silently
 /// truncated — a partial module list means partial coverage.
 const MAX_GO_MODULES: usize = 16;
+/// Bound on the `testdata` directories one pytest command names.
+const MAX_PYTHON_TESTDATA: usize = 16;
 /// Depth and breadth bounds for the `go.mod` fallback search. A repository
 /// with a deep vendor tree must not turn a scan into a full-disk walk.
 const MAX_GO_WALK_DEPTH: usize = 3;
@@ -2238,6 +2254,16 @@ fn pytest_generate_command(python_rel: Option<&str>) -> String {
         Some(python) => format!("{python} -m pytest --cov --cov-report=xml"),
         None => "pytest --cov --cov-report=xml".to_string(),
     }
+}
+
+/// `command`, a pytest one, told not to collect the tests under `roots`.
+fn pytest_command_skipping(command: &str, roots: &[String]) -> String {
+    let mut out = command.to_string();
+    for root in roots.iter().filter(|root| !rel_is_command_unsafe(root)) {
+        out.push(' ');
+        out.push_str(&quote_rel(&format!("--ignore={root}")));
+    }
+    out
 }
 
 fn swift_test_cover_command(dir: &str) -> Option<String> {
@@ -3109,6 +3135,7 @@ struct CoverageCommandLayout<'a> {
     go_work_at_root: bool,
     package_swift_dirs: &'a [String],
     has_python_tests: bool,
+    python_testdata: &'a [String],
     has_pubspec: bool,
     has_dotnet_proj: bool,
 }
@@ -3121,6 +3148,7 @@ impl<'a> CoverageCommandLayout<'a> {
             go_work_at_root: detected.go_work_at_root,
             package_swift_dirs: &detected.package_swift_dirs,
             has_python_tests: detected.has_python_tests,
+            python_testdata: &detected.python_testdata,
             has_pubspec: detected.has_pubspec,
             has_dotnet_proj: detected.has_dotnet_proj,
         }
@@ -3152,7 +3180,11 @@ fn fill_suggested_commands(
     });
     let rust = rust_coverage_plan(repo, layout.cargo_dirs, llvm_cov_ready);
     let python = if family_present(families, "python") {
-        python_coverage_plan(repo, layout.has_python_tests)
+        let mut plan = python_coverage_plan(repo, layout.has_python_tests);
+        for command in &mut plan.generate {
+            *command = pytest_command_skipping(command, layout.python_testdata);
+        }
+        plan
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
@@ -3258,6 +3290,8 @@ struct FamilyScan {
     go_work_at_root: bool,
     package_swift_dirs: Vec<String>,
     has_python_tests: bool,
+    /// The `testdata` directories with what pytest would collect.
+    python_testdata: Vec<String>,
     has_pubspec: bool,
     has_dotnet_proj: bool,
     listing_partial: bool,
@@ -3291,6 +3325,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     let mut go_work_at_root = false;
     let mut package_swift_dirs: Vec<String> = Vec::new();
     let mut has_python_tests = false;
+    let mut python_testdata: Vec<String> = Vec::new();
     let mut has_pubspec = false;
     let mut has_dotnet_proj = false;
     let mut classified = 0usize;
@@ -3306,7 +3341,12 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
             break;
         }
         classified += 1;
-        let name = file_name_of_rel(&rel);
+        let testdata = testdata_root(&rel);
+        // A manifest among test inputs is no package of this repository.
+        let name = match testdata {
+            Some(_) => "",
+            None => file_name_of_rel(&rel),
+        };
         if name == "Cargo.toml" {
             let dir = rel_parent_dir(&rel);
             if !cargo_dirs.contains(&dir) {
@@ -3359,7 +3399,12 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
             }
         }
         if is_python_test_path(&rel) {
-            has_python_tests = true;
+            match testdata {
+                None => has_python_tests = true,
+                Some(root) if python_testdata.iter().any(|known| known == root) => {}
+                Some(_) if python_testdata.len() >= MAX_PYTHON_TESTDATA => listing_partial = true,
+                Some(root) => python_testdata.push(root.to_string()),
+            }
         }
         let info = LanguageDetector::detect_from_path(&rel);
         let Some(family) = LanguageDetector::coverage_family_hint(&rel, &info) else {
@@ -3421,6 +3466,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
         go_work_at_root,
         package_swift_dirs,
         has_python_tests,
+        python_testdata,
         has_pubspec,
         has_dotnet_proj,
         listing_partial,
@@ -7306,6 +7352,71 @@ src/main.go:4.1,4.8 1 0
         }
     }
 
+    /// What is under `testdata` is the input of some test: packages that do not
+    /// build and suites that fail. None of it is run for coverage.
+    #[test]
+    fn packages_and_tests_under_testdata_are_not_planned() {
+        let repo = git_repo();
+        write(repo.path(), "go.mod", "module app\n");
+        write(repo.path(), "main.go", "package main\n");
+        let fixtures = "rust/testdata/langs";
+        for (rel, text) in [
+            ("swift/Package.swift", "// swift-tools-version:5.9\n"),
+            ("swift/Sources/A/a.swift", "let a = 1\n"),
+            ("crate/Cargo.toml", "[package]\nname = \"bad\"\n"),
+            ("crate/src/lib.rs", ""),
+            ("go/go.mod", "module bad\n"),
+            ("go/bad.go", "package bad\n"),
+            ("py/test_bad.py", "import nothing_has_this_name\n"),
+        ] {
+            write(repo.path(), &format!("{fixtures}/{rel}"), text);
+        }
+        let commands = |family: &str| {
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+            let found = report.families.iter().find(|f| f.family == family);
+            found.map_or(Vec::new(), |f| f.suggested_commands.clone())
+        };
+        for family in ["swift", "rust", "python"] {
+            assert_eq!(commands(family), Vec::<String>::new(), "{family}");
+        }
+        assert!(
+            commands("go").iter().all(|c| !c.contains("testdata")),
+            "{:?}",
+            commands("go")
+        );
+
+        // With tests of its own pytest runs, and is told to leave the others out.
+        write(repo.path(), "test_app.py", "def test_a():\n    pass\n");
+        let detected = detect_families(repo.path()).expect("families");
+        assert!(detected.has_python_tests);
+        assert_eq!(detected.python_testdata, ["rust/testdata"]);
+        for command in commands("python") {
+            assert!(command.ends_with(" --ignore=rust/testdata"), "{command}");
+            let argv: Vec<String> = command.split(' ').map(str::to_owned).collect();
+            crate::terminal::validate_manvi_action(
+                &argv,
+                crate::terminal::ManviActionKind::CoverageGenerator,
+            )
+            .unwrap_or_else(|err| panic!("{command}: {err}"));
+        }
+    }
+
+    #[test]
+    fn testdata_is_a_whole_directory_name() {
+        assert_eq!(
+            testdata_root("a/testdata/b/testdata/c.py"),
+            Some("a/testdata")
+        );
+        assert_eq!(testdata_root("testdata/c.py"), Some("testdata"));
+        for outside in ["a/mytestdata/c.py", "testdata", "a/testdata.py", ""] {
+            assert_eq!(testdata_root(outside), None, "{outside}");
+        }
+        assert_eq!(
+            pytest_command_skipping("pytest --cov", &["a b/testdata".into(), "x;y".into()]),
+            "pytest --cov \"--ignore=a b/testdata\""
+        );
+    }
+
     /// GitPulse itself is a Tauri tree: cargo lives under `src-tauri/`, and
     /// `package.json` has a `coverage` script. The chips next to "no report"
     /// must offer those commands, not a root `cargo llvm-cov` (no Cargo.toml)
@@ -9715,6 +9826,7 @@ mod mapping_tests {
             go_work_at_root: false,
             package_swift_dirs: &[],
             has_python_tests: false,
+            python_testdata: &[],
             has_pubspec: false,
             has_dotnet_proj: false,
         };

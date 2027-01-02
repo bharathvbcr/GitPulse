@@ -10337,9 +10337,12 @@ fn merge_file_claims_into_radar_holders(
 }
 
 /// Runs Layer 3 ODB merge conflict checks via `insights::merge_conflicts::merge_conflicts_from_lanes`.
+///
+/// `around` limits it to the pairs with a worktree at one of those paths.
 fn radar_odb_conflicts(
     anchor_path: &Path,
     non_bare: &[&WorktreeInfo],
+    around: Option<&HashSet<String>>,
     active_paths: &HashSet<String>,
     max_pairs: usize,
     odb_budget: Duration,
@@ -10356,9 +10359,10 @@ fn radar_odb_conflicts(
         return (Vec::new(), true, errors);
     }
 
-    let mc = crate::insights::merge_conflicts::merge_conflicts_from_lanes(
+    let mc = crate::insights::merge_conflicts::merge_conflicts_around(
         anchor_path,
         non_bare,
+        around,
         Some(active_paths),
         max_pairs,
         odb_budget,
@@ -10492,6 +10496,7 @@ fn resolve_peer_ref_lanes(
 fn radar_odb_conflicts_with_peer_refs(
     anchor_path: &Path,
     non_bare: &[&WorktreeInfo],
+    around: Option<&HashSet<String>>,
     peer_lanes: &[WorktreeInfo],
     active_paths: &HashSet<String>,
     max_pairs: usize,
@@ -10500,8 +10505,14 @@ fn radar_odb_conflicts_with_peer_refs(
     let started = Instant::now();
     let deadline = started.checked_add(odb_budget).unwrap_or(started);
 
-    let (mut conflicts, mut truncated, mut errors) =
-        radar_odb_conflicts(anchor_path, non_bare, active_paths, max_pairs, odb_budget);
+    let (mut conflicts, mut truncated, mut errors) = radar_odb_conflicts(
+        anchor_path,
+        non_bare,
+        around,
+        active_paths,
+        max_pairs,
+        odb_budget,
+    );
 
     if peer_lanes.is_empty() || non_bare.is_empty() {
         return (conflicts, truncated, errors);
@@ -10630,6 +10641,17 @@ fn scan_parallel_agent_radar_internal(
     repo_path: &str,
     peer_refs: &[String],
 ) -> Result<RadarScanInternal, CommandError> {
+    scan_radar_around(repo_path, peer_refs, None)
+}
+
+/// [`scan_parallel_agent_radar_internal`] that merges only the pairs with a worktree
+/// `merged_with` holds for, when it is given: a hundred worktrees make thousands of
+/// pairs, and a launch waits for this. Claims and the semantic layer are whole.
+fn scan_radar_around(
+    repo_path: &str,
+    peer_refs: &[String],
+    merged_with: Option<&dyn Fn(&WorktreeInfo) -> bool>,
+) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
@@ -10751,10 +10773,18 @@ fn scan_parallel_agent_radar_internal(
             active_paths.insert(wt.clone());
         }
     }
+    let around: Option<HashSet<String>> = merged_with.map(|holds| {
+        non_bare
+            .iter()
+            .filter(|wt| holds(wt))
+            .map(|wt| wt.path.clone())
+            .collect()
+    });
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
     let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
         &anchor_path,
         &non_bare,
+        around.as_ref(),
         &peer_lanes,
         &active_paths,
         crate::tool_config::fleet_limits().max_odb_radar_pairs,
@@ -11766,6 +11796,35 @@ pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
     run_siblings::evaluate_launch_preflight_beside(req, None)
+}
+
+/// The radar scan [`judge_launch`] needs for `req`.
+///
+/// Of the merges it reads those with the checkout or the branch launched on, and any
+/// other whose conflicts are in files the launch names. Without such files the others
+/// are not made: they could only use up the time and refuse the launch for it.
+fn scan_for_launch(req: &LaunchPreflightRequest) -> Result<RadarScanInternal, CommandError> {
+    let names_files = req
+        .candidate_files
+        .iter()
+        .chain(req.candidate_file_symbols.keys())
+        .any(|file| normalize_preflight_rel_path(file).is_some());
+    if names_files {
+        return scan_parallel_agent_radar_internal(&req.repo_path, &[]);
+    }
+    let checkout = req
+        .checkout_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(&req.repo_path);
+    let launched_on = |wt: &WorktreeInfo| {
+        same_worktree_path(&wt.path, checkout)
+            || req
+                .target_branch
+                .as_deref()
+                .is_some_and(|branch| wt.branch.as_deref() == Some(branch))
+    };
+    scan_radar_around(&req.repo_path, &[], Some(&launched_on))
 }
 
 /// What a finished radar scan means for the launch `req`.
@@ -19436,8 +19495,14 @@ mod tests {
             }
             let refs: Vec<&WorktreeInfo> = storage.iter().collect();
             let active = HashSet::new();
-            let (conflicts, truncated, errors) =
-                radar_odb_conflicts(&root, &refs, &active, MAX_ODB_RADAR_PAIRS, RADAR_ODB_BUDGET);
+            let (conflicts, truncated, errors) = radar_odb_conflicts(
+                &root,
+                &refs,
+                None,
+                &active,
+                MAX_ODB_RADAR_PAIRS,
+                RADAR_ODB_BUDGET,
+            );
             assert!(
                 !truncated,
                 "{total_branches} branches must not truncate with pre-filter: errors={errors:?}"

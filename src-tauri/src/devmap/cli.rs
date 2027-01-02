@@ -1312,9 +1312,19 @@ impl PreparedBuild {
         if let super::init::ExcludeOutcome::Refused { reason } =
             super::init::ensure_state_dir_excluded(&repo)
         {
+            // The check did not run, so it says nothing about the directory, and the
+            // gate that put it off puts off an automatic build too: that is the
+            // outcome, which the caller retries.
+            if process::is_deferred_under_load(&reason)
+                && process::current_admission() == process::Admission::Background
+            {
+                let settled = settle(Err(reason));
+                drop(guard);
+                return settled;
+            }
             log::warn!(
                 target: "devmap",
-                "{}: building an index whose state directory git will show as untracked — {reason}",
+                "{}: building an index whose state directory git may show as untracked — {reason}",
                 repo.display()
             );
         }
@@ -4067,6 +4077,40 @@ printf '%s\n' '{\"ok\":true}'
             ),
             "the build path left the state directory visible: {after:?}"
         );
+    }
+
+    /// An automatic build whose ignore check the gate put off is put off with it: it
+    /// starts nothing, and reports the gate's own sentence, which is retried.
+    #[test]
+    #[cfg(unix)]
+    fn a_deferred_ignore_check_defers_a_background_build() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let bin = write_fake_devmap(repo.path());
+        fs::write(
+            &bin,
+            "#!/bin/sh\ntouch \"$0.ran\"\nprintf '{\"ok\":true}\\n'\n",
+        )
+        .unwrap();
+        let _bound = bind_test_binary(bin.to_string_lossy().into_owned());
+        let path = repo.path().to_string_lossy().into_owned();
+        let ran = || Path::new(&format!("{}.ran", bin.display())).exists();
+
+        let prepared = prepare(&path, false).expect("prepare");
+        // Only git is short of starts here, so the build itself would be let through.
+        let refused = process::with_background_processes(|| {
+            process::with_gate_for_test(process::spent_gate(), || {
+                prepared.run_then(|outcome| outcome)
+            })
+        })
+        .expect_err("the check could not run");
+        assert!(process::is_deferred_under_load(&refused), "{refused}");
+        assert!(refused.contains("check-ignore"), "{refused}");
+        assert!(!ran(), "the build was started all the same");
+        assert!(!is_build_in_flight(&path), "the writer slot is given back");
+
+        assert!(refresh(&path).expect("refresh").ok);
+        assert!(ran());
     }
 
     /// Hygiene is not a precondition for code intelligence. A repository whose

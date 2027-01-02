@@ -94,9 +94,10 @@ pub(in crate::engine::process) use gate::SpawnPermit;
 pub(crate) use gate::{
     background_deferral_cause, check_in_process_admission, class_slots, current_admission,
     deferred_under_load_error, grant_post_action_credit_now, is_deferred_under_load, is_shedding,
-    is_slot_wait_timeout, load_warning, mark_user_action, production_spawn_rate, run_command_scope,
-    with_admission, with_background_processes, with_disk_relief, with_spawn_source,
-    with_unmetered_spawn_rate, Admission, SPAWN_QUEUE_BUDGET, TIMEOUT_MARKER,
+    is_slot_wait_timeout, load_warning, mark_user_action, production_spawn_rate,
+    rate_budget_at_reserve, run_command_scope, with_admission, with_background_processes,
+    with_disk_relief, with_spawn_source, with_unmetered_spawn_rate, Admission, SPAWN_QUEUE_BUDGET,
+    TIMEOUT_MARKER,
 };
 pub use gate::{
     carry_admission, current_admission_name, run_as_user_action, run_process_as_background,
@@ -118,10 +119,10 @@ pub(crate) use gate::{
     take_post_action_credit, with_background_budget_wait, Refusal, SpawnGate,
     POST_ACTION_CREDIT_SPAWNS, SLOT_WAIT_SUFFIX,
 };
-// Its only callers are the devmap read-budget tests, which spawn real children
-// and are unix-only.
+// Their only callers are tests against a bucket of their own, which spawn real
+// children and are unix-only.
 #[cfg(all(test, unix))]
-pub(crate) use gate::with_gate_for_test;
+pub(crate) use gate::{gate_at_reserve, with_gate_for_test};
 
 #[cfg(all(test, unix))]
 pub(crate) use gate::hold_credit_open;

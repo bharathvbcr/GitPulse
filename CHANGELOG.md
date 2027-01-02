@@ -11,6 +11,24 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a repository with many branches no longer holds up everything else
+  that needs git while the line counts of its branches are worked out. The
+  counting leaves part of the limit on git starts alone and pauses between
+  rounds, so the first count of a large repository takes longer, and index
+  builds and other reads are not put off until it ends.
+- Starting an agent in a repository with many worktrees no longer waits for
+  every pair of them to be test-merged, which could take longer than the check
+  is allowed and refuse the launch. Without files named in the launch, only the
+  merges with the worktree it starts in are made.
+- Coverage no longer runs packages and tests found under `testdata`
+  directories, which are inputs to other tests and often fail on purpose.
+- An automatic index build that could not check whether its directory is
+  ignored by git, because too many git processes were starting, is now put off
+  and retried. It used to warn that the directory would show as untracked, which
+  nothing had found, and try the build anyway.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade

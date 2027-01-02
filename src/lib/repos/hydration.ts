@@ -21,8 +21,8 @@ import { needsFullPoll } from "./watchState";
 /**
  * Upper bound of cmd_branch_stats batches drained per fetch. The backend
  * computes at most 96 unique uncached tips per call, so 64 batches cover
- * ~6100 unique tips; past the bound draining stops silently and churn
- * resumes on the next refresh.
+ * ~6100 unique tips (fewer when it runs out of time or git starts first);
+ * past the bound draining stops silently and churn resumes on the next refresh.
  */
 export const STATS_DRAIN_MAX_BATCHES = 64;
 
@@ -544,6 +544,11 @@ export function createHydrationController(deps: HydrationDeps) {
         if (drained) {
           drainedCleanly = true;
           break;
+        }
+        const pause = report.retry_after_ms ?? 0;
+        if (pause > 0) {
+          await new Promise((resolve) => setTimeout(resolve, pause));
+          if (deps.sessionById(id)?.generation !== generation) return;
         }
       }
       flush(false, !drainedCleanly || lastBatchHadFailures);

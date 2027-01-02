@@ -106,7 +106,7 @@ pub fn evaluate_launch_preflight_beside(
     req: &LaunchPreflightRequest,
     run: Option<&RunSiblings>,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
-    let mut scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    let mut scan = scan_for_launch(req)?;
     if let Some(run) = run {
         let checkout = req
             .checkout_path
@@ -158,6 +158,74 @@ mod tests {
         for value in ["", "race", "race/", "race/a/b", "lane/a", "/a"] {
             assert_eq!(RunSiblings::parse(value), None, "{value}");
         }
+    }
+
+    /// A launch that names no file waits only for the merges with its own checkout:
+    /// two other worktrees that conflict are none of its business. One that names the
+    /// file they conflict in is still stopped.
+    #[test]
+    fn a_launch_merges_only_the_pairs_it_is_judged_by() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let git = |at: &std::path::Path, args: &[&str]| crate::test_support::git_in(at, args);
+        std::fs::write(root.join("a.rs"), "one\n").unwrap();
+        git(&root, &["add", "a.rs"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let lanes = lanes.path().canonicalize().unwrap();
+        for branch in ["left", "right"] {
+            let path = lanes.join(branch);
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    path.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(path.join("a.rs"), format!("{branch}\n")).unwrap();
+            git(&path, &["commit", "-q", "-am", branch]);
+        }
+        let request = |checkout: &std::path::Path, files: &[&str]| LaunchPreflightRequest {
+            repo_path: root.to_str().unwrap().to_owned(),
+            checkout_path: Some(checkout.to_str().unwrap().to_owned()),
+            candidate_files: files.iter().map(|file| file.to_string()).collect(),
+            ..Default::default()
+        };
+        let merged = |req: &LaunchPreflightRequest| {
+            let report = scan_for_launch(req).unwrap().report;
+            assert!(report.scan_errors.is_empty(), "{report:?}");
+            report.odb_merge_conflicts.len()
+        };
+
+        let here = request(&root, &[]);
+        assert_eq!(merged(&here), 0);
+        assert!(
+            !evaluate_launch_preflight_beside(&here, None)
+                .unwrap()
+                .blocked
+        );
+
+        let on_left = request(&lanes.join("left"), &[]);
+        assert_eq!(merged(&on_left), 1);
+        assert!(
+            evaluate_launch_preflight_beside(&on_left, None)
+                .unwrap()
+                .blocked
+        );
+        let by_branch = LaunchPreflightRequest {
+            target_branch: Some("right".into()),
+            ..request(&root, &[])
+        };
+        assert_eq!(merged(&by_branch), 1);
+
+        let naming_it = request(&root, &["a.rs"]);
+        assert_eq!(merged(&naming_it), 1);
+        let verdict = evaluate_launch_preflight_beside(&naming_it, None).unwrap();
+        assert!(!verdict.odb_hits.is_empty(), "{verdict:?}");
     }
 
     /// One repository with a race of two and somebody else's worktree. What the

@@ -31,6 +31,10 @@ const MAX_BRANCH_STAT_TARGETS: usize = 96;
 /// the next call resumes (the oid-keyed churn cache is the cursor). The tip in
 /// progress finishes, so a call can overrun by one walk, never by a pass.
 const BRANCH_STATS_CALL_BUDGET: Duration = Duration::from_secs(5);
+/// How long a caller is told to wait before it continues a pass that was cut
+/// ([`BranchStatsReport::retry_after_ms`]). As long as a call may walk, so that
+/// about half of the git starts the rate limit gives back stay for other work.
+const BRANCH_STATS_PAUSE: Duration = BRANCH_STATS_CALL_BUDGET;
 /// Most distinct bases a call asks `merge-base --is-ancestor` about when it
 /// carries stored answers over a default-branch advance: one process each. The
 /// bases rows were kept against are normally one (the default branch's previous
@@ -131,7 +135,8 @@ pub struct BranchStatsReport {
     pub computed: usize,
     /// Served from the oid-keyed churn cache.
     pub cached: usize,
-    /// True when more unique uncached tips existed than MAX_BRANCH_STAT_TARGETS;
+    /// True when unique uncached tips were left: more than MAX_BRANCH_STAT_TARGETS,
+    /// out of time, or the git rate budget down to its reserve;
     /// callers re-invoke to drain the rest (the oid-keyed churn cache is the
     /// implicit cursor: already-computed tips hit the cache, so each re-call
     /// advances to the next tranche). Already-cached tips ride along so a
@@ -141,6 +146,10 @@ pub struct BranchStatsReport {
     /// attempted, errored). A failed branch silently missing from `updates`
     /// must stay countable: "checked and failed" is not "not yet reached".
     pub compute_failures: usize,
+    /// How long a caller that drains the rest waits before it asks again: 0 when
+    /// there is no rest. Asking at once would spend every git start the rate
+    /// limit gives back, and defer all other work until the last branch is done.
+    pub retry_after_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1092,6 +1101,7 @@ impl GitReader {
                 cached: 0,
                 capped: false,
                 compute_failures: 0,
+                retry_after_ms: 0,
             });
         };
 
@@ -1126,6 +1136,11 @@ impl GitReader {
             cached,
             capped,
             compute_failures,
+            retry_after_ms: if capped {
+                BRANCH_STATS_PAUSE.as_millis() as u64
+            } else {
+                0
+            },
         })
     }
 
@@ -5959,7 +5974,9 @@ fn compute_eligible_churn(
     let mut attempted: usize = 0;
     let mut computed_map: HashMap<String, Churn> = HashMap::new();
     for tip in unique_uncached {
-        if attempted > 0 && started.elapsed() >= budget {
+        // Nor does it take the last of the rate budget, which then refuses the
+        // reads behind what the user is looking at and every index build.
+        if attempted > 0 && (started.elapsed() >= budget || process::rate_budget_at_reserve()) {
             capped = true;
             break;
         }
@@ -17692,6 +17709,44 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
 
             let warm = GitReader::branch_stats(path).unwrap();
             assert_eq!((warm.computed, warm.cached, warm.capped), (0, 6, false));
+        });
+    }
+
+    /// The pass stops with the reserve of the git rate budget still there, so that it
+    /// does not hold everything else off, and says when to go on.
+    #[test]
+    #[cfg(unix)]
+    fn branch_stats_leaves_the_reserve_of_the_rate_budget() {
+        unhurried(|| {
+            let dir = crate::test_support::git_repo();
+            let root = dir.path().canonicalize().unwrap();
+            let git = |args: &[&str]| crate::test_support::git_in(&root, args);
+            git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+            git(&["branch", "-M", "main"]);
+            for n in 0..3 {
+                let branch = format!("topic-{n}");
+                git(&["checkout", "-q", "-b", &branch, "main"]);
+                std::fs::write(root.join(format!("{branch}.txt")), "x\n").unwrap();
+                git(&["add", "."]);
+                git(&["commit", "-q", "-m", &branch]);
+            }
+            git(&["checkout", "-q", "main"]);
+
+            let path = root.to_str().unwrap();
+            let cut = process::with_gate_for_test(process::gate_at_reserve(), || {
+                GitReader::branch_stats(path).unwrap()
+            });
+            assert_eq!(
+                (cut.computed, cut.capped),
+                (1, true),
+                "one tip, for progress"
+            );
+            assert_eq!(cut.compute_failures, 0, "what was not begun did not fail");
+            assert_eq!(cut.retry_after_ms, BRANCH_STATS_PAUSE.as_millis() as u64);
+
+            let rest = GitReader::branch_stats(path).unwrap();
+            assert_eq!((rest.computed, rest.cached, rest.capped), (2, 1, false));
+            assert_eq!(rest.retry_after_ms, 0);
         });
     }
 
