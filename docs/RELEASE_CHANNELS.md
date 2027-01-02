@@ -296,7 +296,7 @@ the contract the pipeline guarantees):
 A nightly is cut by the workflow; there is no step to run locally.
 
 ```sh
-gh workflow run nightly.yml                 # as the schedule would: only if main moved and CI is green
+gh workflow run nightly.yml                 # as the schedule would: the newest commit of main with a green CI run, if newer than the last nightly
 gh workflow run nightly.yml -f force=true   # even though main has not moved since the last nightly
 ```
 

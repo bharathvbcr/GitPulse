@@ -89,7 +89,8 @@ jobs:
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
-          cache-on-failure: true
+          # Never saved, as in benches.yml (docs/CI.md).
+          save-if: false
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2

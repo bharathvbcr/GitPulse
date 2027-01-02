@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
-import { namedInRustSources, planPullRequest, RUST_INERT, UI_INERT } from "./ci-plan.mjs";
+import { namedInRustSources, planPullRequest, RUST_INERT, touchesPlatformCode, UI_INERT } from "./ci-plan.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
@@ -17,11 +17,11 @@ const workflows = readdirSync(path.join(ROOT, ".github/workflows")).filter((name
 
 describe("ci plan", () => {
   it("runs the suites a change can break and leaves out the others", () => {
-    expect(plan(["src-tauri/src/lib.rs"])).toEqual({ rust: true, ui: false, full: false });
-    expect(plan(["apps/mobile/lib/main.dart"])).toEqual({ rust: false, ui: false, full: false });
-    expect(plan(["public/favicon.svg"])).toEqual({ rust: false, ui: true, full: false });
-    expect(plan(["docs/CI.md", "README.md"])).toEqual({ rust: false, ui: false, full: false });
-    expect(plan(["README.md", "crates/waylode-term/Cargo.toml"])).toEqual({ rust: true, ui: false, full: false });
+    expect(plan(["src-tauri/src/lib.rs"])).toEqual({ rust: true, ui: false, webkit: false, full: false });
+    expect(plan(["apps/mobile/lib/main.dart"])).toEqual({ rust: false, ui: false, webkit: false, full: false });
+    expect(plan(["public/favicon.svg"])).toEqual({ rust: false, ui: true, webkit: false, full: false });
+    expect(plan(["docs/CI.md", "README.md"])).toEqual({ rust: false, ui: false, webkit: false, full: false });
+    expect(plan(["README.md", "crates/waylode-term/Cargo.toml"])).toEqual({ rust: true, ui: false, webkit: false, full: false });
   });
 
   it("runs the Rust suite for a file outside it that a Rust source names", () => {
@@ -33,19 +33,40 @@ describe("ci plan", () => {
   });
 
   it("runs both suites for a path nobody classified, and everything when the change is empty", () => {
-    expect(plan(["something-new/file.xyz"])).toEqual({ rust: true, ui: true, full: false });
-    expect(plan([])).toEqual({ rust: true, ui: true, full: true });
+    expect(plan(["something-new/file.xyz"])).toEqual({ rust: true, ui: true, webkit: false, full: false });
+    expect(plan([])).toEqual({ rust: true, ui: true, webkit: true, full: true });
   });
 
   it("runs the whole matrix when the pipeline itself changes", () => {
     for (const file of [".github/workflows/ci.yml", "scripts/ci-plan.mjs", "scripts/ci-linux-rust-build.sh", "src-tauri/.config/nextest.toml", "rust-toolchain.toml"]) {
       expect(existsSync(path.join(ROOT, file)), file).toBe(true);
-      expect(plan([file]), file).toEqual({ rust: true, ui: true, full: true });
+      expect(plan([file]), file).toEqual({ rust: true, ui: true, webkit: true, full: true });
+    }
+  });
+
+  it("runs the WKWebView sweep, and neither other system's Rust suite, for a change to its own programs", () => {
+    for (const file of ["scripts/browser-regressions.mjs", "scripts/harness-page-runner.mjs", "scripts/webkit-regressions.swift", "scripts/webkit-allow-list.mjs"]) {
+      expect(existsSync(path.join(ROOT, file)), file).toBe(true);
+      expect(plan([file]), file).toMatchObject({ webkit: true, full: false });
+    }
+    expect(read(".github/workflows/ci.yml")).toMatch(/\n {2}frontend-webkit:\n(?: {4}.*\n)*? {4}if: .*needs\.plan\.outputs\.webkit != 'false'/);
+  });
+
+  it("notices code for Windows or macOS alone", () => {
+    for (const diff of [
+      "+++ b/src-tauri/src/enterprise_install/windows.rs\n+let x = 1;",
+      "+++ b/src-tauri/tests/windows_runtime.rs\n+let x = 1;",
+      "+++ b/src-tauri/src/a.rs\n+    #[cfg(windows)]",
+      "+++ b/src-tauri/src/a.rs\n-#[cfg(all(unix, not(windows)))]",
+      '+++ b/src-tauri/src/a.rs\n+if cfg!(target_os = "macos") {',
+    ]) expect(touchesPlatformCode(diff), diff).toBe(true);
+    for (const diff of ["", "+++ b/src-tauri/src/a.rs\n+let windows = open();", '+++ b/src-tauri/src/a.rs\n+#[cfg(target_os = "linux")]']) {
+      expect(touchesPlatformCode(diff), diff).toBe(false);
     }
   });
 
   it("gives a draft the short run, and reruns when it leaves draft", () => {
-    expect(plan(["src-tauri/src/lib.rs"], false, true)).toEqual({ rust: false, ui: false, full: false });
+    expect(plan(["src-tauri/src/lib.rs"], false, true)).toEqual({ rust: false, ui: false, webkit: false, full: false });
     expect(read(".github/workflows/ci.yml")).toMatch(/types: \[[^\]]*\bready_for_review\b/);
   });
 
@@ -110,6 +131,21 @@ describe("runner slots", () => {
     expect(checked).toBeGreaterThan(10);
   });
 
+  // A merge gate that can be skipped, or that leaves a job out, passes a red pull request.
+  it("has a merge gate that always runs and waits for every other check of the code", () => {
+    const jobs = (parseWorkflowYaml(read(".github/workflows/ci.yml")) as Map<string, Map<string, unknown>>).get("jobs") as unknown as Map<string, Map<string, unknown>>;
+    const gate = jobs.get("merge-gate")!;
+    expect((gate.get("if") as { value: string }).value).toBe("${{ always() }}");
+    const needs = (gate.get("needs") as { value: string }[]).map((need) => need.value).sort();
+    // arm-bundle runs by hand; reuse-lint and dco-check always report, so the ruleset can name them.
+    const left = ["merge-gate", "arm-bundle", "reuse-lint", "dco-check"];
+    expect(needs).toEqual([...jobs.keys()].filter((id) => !left.includes(id)).sort());
+  });
+
+  it("leaves the shared cache to the jobs pull requests read", () => {
+    for (const name of ["coverage.yml", "benches.yml", "test-parallel.yml", "deep-checks.yml", "manvi-compat.yml"]) expect(read(`.github/workflows/${name}`), name).toMatch(/uses: Swatinem\/rust-cache@[\s\S]{0,500}?save-if: false/);
+  });
+
   it("skips a draft's desktop build and starts it when the draft is ready", () => {
     const text = read(".github/workflows/e2e-desktop.yml");
     expect(text).toMatch(/types: \[[^\]]*\bready_for_review\b/);
@@ -118,7 +154,9 @@ describe("runner slots", () => {
 
   it("finishes the run of a branch and replaces only a pull request's", () => {
     const cancels = (name: string) => /^ {2}cancel-in-progress: (.+)$/m.exec(read(`.github/workflows/${name}`))?.[1];
-    expect(cancels("ci.yml")).toBe("${{ github.event_name == 'pull_request' }}");
+    expect(cancels("ci.yml")).toBe("${{ github.event_name != 'push' }}");
+    // A run started by hand has its own group, so it replaces neither a push nor its place in the queue.
+    expect(read(".github/workflows/ci.yml")).toContain("  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-by-hand' || '' }}\n");
     expect(cancels("e2e-desktop.yml")).toBe("${{ github.event_name == 'pull_request' }}");
     expect(cancels("coverage.yml")).toBe("false");
   });

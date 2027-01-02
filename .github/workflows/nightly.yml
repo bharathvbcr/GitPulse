@@ -1,7 +1,8 @@
 # The nightly channel: a prerelease of main, cut daily when main has moved.
 #
-#   plan      decide (scripts/nightly-plan.mjs): main moved since the last
-#             nightly, ci.yml green for its HEAD, no tag for today yet. It runs
+#   plan      decide (scripts/nightly-plan.mjs): the newest commit of main that
+#             ci.yml finished green is newer than the last nightly, no tag for
+#             today yet. It runs
 #             only on main: from any other ref its first step fails the run
 #   tag       in the CI checkout only, bump EVERY version manifest and lockfile
 #             (scripts/bump-release-version.mjs --nightly), commit that DETACHED
@@ -27,7 +28,7 @@ name: Nightly
 on:
   schedule:
     # 08:23 UTC, off the hour and clear of the other crons: benches 05:37,
-    # e2e-desktop 04:37, test-parallel and stale 03:17, fuzz Wed 03:17,
+    # e2e-desktop Mon 04:37, test-parallel and stale 03:17, fuzz Wed 03:17,
     # deep-checks Tue 04:41, scorecard Tue 06:30, bun-audit Mon 06:00.
     - cron: '23 8 * * *'
   workflow_dispatch:

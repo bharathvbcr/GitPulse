@@ -1,8 +1,15 @@
 name: Collision Radar PR Gate
 
 on:
-  # Two Rust builds, so only for pull requests that change Rust, scripts or
-  # workflows. Run it by hand for any other branch.
+  # Keeps the two programs built for the pull requests. Compares nothing.
+  push:
+    branches: [main]
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.lock'
+      - '.github/workflows/collision-radar.yml'
+  # Only for pull requests that change Rust, scripts or workflows. Run it by
+  # hand for any other branch.
   pull_request:
     branches: [main]
     paths:
@@ -31,7 +38,8 @@ permissions:
 
 concurrency:
   group: collision-radar-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A push to main must finish its build, or a busy hour never saves one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   collision-radar:
@@ -51,22 +59,46 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Building the two programs took 10 to 13 minutes, for a scan of 7 seconds,
+      # on every push to a pull request. They read Git objects and build nothing of
+      # the pull request, so main's copy serves. The key is the sources that decide
+      # the verdict: a pull request that changes one finds no copy and builds its own.
+      - name: Restore the radar programs
+        id: programs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/radar
+          key: radar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/collision-radar.yml', 'crates/waylode-worktree/Cargo.*', 'crates/waylode-worktree/src/**', 'src-tauri/Cargo.*', 'src-tauri/src/bin/waylode-mcp.rs', 'src-tauri/src/repository_trust*', 'src-tauri/src/repository_trust/**', 'src-tauri/src/preflight_policy.rs', 'src-tauri/src/engine/**', 'src-tauri/src/codeintel/**', 'src-tauri/vendored/devmap-*/**') }}
+
       - name: Setup Rust Toolchain
+        if: ${{ steps.programs.outputs.cache-hit != 'true' }}
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: '1.100.0'
 
       # Both builds leave the desktop code out (no `gui` feature), so neither
-      # needs the GTK and WebKit packages.
-      - name: Build waylode-worktree
-        run: cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
+      # needs the GTK and WebKit packages. `radar --peer-ref` runs only in an
+      # approved repository, and `waylode-mcp trust` is the headless build's own
+      # way to approve one from a setup script.
+      - name: Build the radar programs
+        if: ${{ steps.programs.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+          mkdir -p ~/.cache/gitpulse-ci/radar
+          strip -o ~/.cache/gitpulse-ci/radar/waylode-worktree crates/waylode-worktree/target/debug/waylode-worktree
+          strip -o ~/.cache/gitpulse-ci/radar/waylode-mcp src-tauri/target/debug/waylode-mcp
 
-      # `radar --peer-ref` runs only in an approved repository. This is the
-      # headless build's own way to approve one from a setup script.
-      - name: Build waylode-mcp (headless)
-        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+      - name: Keep the radar programs
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/radar
+          key: ${{ steps.programs.outputs.cache-primary-key }}
 
       - name: Fetch Open Peer PR Refs and Run Collision Radar
+        if: ${{ github.event_name != 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
           FAIL_ON: ${{ inputs.fail-on || 'odb' }}
@@ -105,7 +137,7 @@ jobs:
           # Approve this runner's throwaway checkout, and only it: comparing with
           # other refs needs that. Recorded as a scripted grant. The radar reads
           # Git objects and runs nothing from the checkout.
-          ./src-tauri/target/debug/waylode-mcp trust --yes "$PWD"
+          "$HOME/.cache/gitpulse-ci/radar/waylode-mcp" trust --yes "$PWD"
 
           args=(
             --json radar
@@ -123,7 +155,7 @@ jobs:
           fi
 
           radar_code=0
-          ./crates/waylode-worktree/target/debug/waylode-worktree "${args[@]}" > radar-report.json 2> radar-stderr.log || radar_code=$?
+          "$HOME/.cache/gitpulse-ci/radar/waylode-worktree" "${args[@]}" > radar-report.json 2> radar-stderr.log || radar_code=$?
 
           if [ -s radar-stderr.log ]; then
             cat radar-stderr.log >&2
