@@ -71,14 +71,14 @@ function materializePayload(payload: CommitGraphPayload): CommitGraphPayload {
 }
 
 describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
-  it("decodes multi-branch graph with merges, dangling stubs, and pinned mainline field-for-field", () => {
+  it("decodes multi-branch graph with merges, dangling stubs, and pinned mainline field-for-field", async () => {
     const bytes = hexToBytes(fixture.multi_branch.binary_hex);
     expect(isBinaryCommitGraph(bytes)).toBe(true);
     expect(isBinaryCommitGraph(bytes.buffer)).toBe(true);
     expect(isBinaryCommitGraph(fixture.multi_branch.expected)).toBe(false);
 
     // Decode from ArrayBuffer
-    const decoded = decodeCommitGraphBinary(bytes.buffer);
+    const decoded = await decodeCommitGraphBinary(bytes.buffer);
     const expected = fixture.multi_branch.expected as CommitGraphPayload;
 
     expect(materializePayload(decoded)).toEqual(expected);
@@ -98,20 +98,44 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     unalignedBacking.set(bytes, 1);
     const unalignedView = unalignedBacking.subarray(1);
     expect(unalignedView.byteOffset).toBe(1);
-    expect(materializePayload(decodeCommitGraphBinary(unalignedView))).toEqual(expected);
+    expect(materializePayload(await decodeCommitGraphBinary(unalignedView))).toEqual(expected);
   });
 
-  it("decodes non-SHA1 IDs, unchanged, and window_unchanged frames field-for-field", () => {
+  it("decodes non-SHA1 IDs, unchanged, and window_unchanged frames field-for-field", async () => {
     for (const key of ["non_sha1", "unchanged", "window_unchanged"] as const) {
       const entry = fixture[key];
-      const decoded = decodeCommitGraphBinary(hexToBytes(entry.binary_hex));
+      const decoded = await decodeCommitGraphBinary(hexToBytes(entry.binary_hex));
       expect(materializePayload(decoded)).toEqual(entry.expected);
     }
   });
 
-  it("renders identical GraphRenderer pass-through lane segments for binary vs legacy rows", () => {
+  it("decodes compressed_summaries frames above 64 KiB field-for-field", async () => {
+    const entry = fixture.compressed_summaries;
+    const expected = entry.expected as CommitGraphPayload;
+    const bytes = hexToBytes(entry.binary_hex);
+    const headerView = new DataView(bytes.buffer, bytes.byteOffset, 64);
+    const flags = headerView.getUint32(8, true);
+    const uncompressedLen = headerView.getUint32(44, true);
+    const compressedLen = headerView.getUint32(60, true);
+
+    expect(flags & (1 << 8)).not.toBe(0);
+    expect(uncompressedLen).toBeGreaterThanOrEqual(65_536);
+    expect(compressedLen).toBeGreaterThan(0);
+    expect(compressedLen).toBeLessThan(uncompressedLen);
+
+    const decoded = await decodeCommitGraphBinary(bytes.buffer);
+    expect(materializePayload(decoded)).toEqual(expected);
+
+    // Unaligned Uint8Array view parity check.
+    const unalignedBacking = new Uint8Array(bytes.byteLength + 1);
+    unalignedBacking.set(bytes, 1);
+    const unaligned = await decodeCommitGraphBinary(unalignedBacking.subarray(1));
+    expect(materializePayload(unaligned)).toEqual(expected);
+  });
+
+  it("renders identical GraphRenderer pass-through lane segments for binary vs legacy rows", async () => {
     const expected = fixture.multi_branch.expected as CommitGraphPayload;
-    const decoded = decodeCommitGraphBinary(hexToBytes(fixture.multi_branch.binary_hex));
+    const decoded = await decodeCommitGraphBinary(hexToBytes(fixture.multi_branch.binary_hex));
 
     const captureDrawOps = (rows: VisualCommitRow[]) => {
       const ops: string[] = [];
@@ -201,29 +225,86 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     expect(state2.rows[0].id).toBe(expected.rows[0].id);
   });
 
-  it("rejects truncated and corrupt GPBG binary buffers", () => {
-    expect(() => decodeCommitGraphBinary(new Uint8Array(10))).toThrow(/too short/i);
+  it("rejects truncated, corrupt, and invalid compressed GPBG binary buffers", async () => {
+    await expect(decodeCommitGraphBinary(new Uint8Array(10))).rejects.toThrow(/too short/i);
 
     const badMagic = new Uint8Array(64);
     badMagic.set([0x4e, 0x4f, 0x50, 0x45], 0);
-    expect(() => decodeCommitGraphBinary(badMagic)).toThrow(/invalid magic/i);
+    await expect(decodeCommitGraphBinary(badMagic)).rejects.toThrow(/invalid magic/i);
 
     const bytes = hexToBytes(fixture.multi_branch.binary_hex);
     const badVersion = bytes.slice();
     new DataView(badVersion.buffer).setUint32(4, 99, true);
-    expect(() => decodeCommitGraphBinary(badVersion)).toThrow(/unsupported version/i);
+    await expect(decodeCommitGraphBinary(badVersion)).rejects.toThrow(/unsupported version/i);
 
     for (const cut of [0, 32, 64, Math.floor(bytes.length / 2), bytes.length - 1]) {
-      expect(() => decodeCommitGraphBinary(bytes.subarray(0, cut))).toThrow();
+      await expect(decodeCommitGraphBinary(bytes.subarray(0, cut))).rejects.toThrow();
     }
+
+    // Non-zero header[15] without FLAG_COMPRESSED_SUMMARIES must be rejected.
+    const strayHeader15 = bytes.slice();
+    new DataView(strayHeader15.buffer).setUint32(60, 16, true);
+    await expect(decodeCommitGraphBinary(strayHeader15)).rejects.toThrow(
+      /compressed_summary_bytes_len/i,
+    );
+
+    // FLAG_COMPRESSED_SUMMARIES set with header[15] === 0 for non-empty summaries must be rejected.
+    const compressedBytes = hexToBytes(fixture.compressed_summaries.binary_hex);
+    const zeroCompressedLen = compressedBytes.slice();
+    new DataView(zeroCompressedLen.buffer).setUint32(60, 0, true);
+    await expect(decodeCommitGraphBinary(zeroCompressedLen)).rejects.toThrow(
+      /compressed_summary_bytes_len/i,
+    );
+
+    // Corrupt deflate payload must be rejected.
+    const corruptCompressed = compressedBytes.slice();
+    const authorBytesOffset = Buffer.from(corruptCompressed).indexOf(
+      Buffer.from("Adaada@example.com", "utf-8"),
+    );
+    expect(authorBytesOffset).toBeGreaterThan(64);
+    // 2 authors => (2 * 2 + 1) * 4 = 20 bytes of author_str_offsets precede author_bytes.
+    const compressedEnd = authorBytesOffset - 20;
+    const compressedLen = new DataView(corruptCompressed.buffer).getUint32(60, true);
+    const compressedStart = compressedEnd - compressedLen;
+    expect(compressedStart).toBeGreaterThan(64);
+    for (let i = compressedStart; i < Math.min(compressedStart + 32, compressedEnd); i++) {
+      corruptCompressed[i] ^= 0xff;
+    }
+    await expect(decodeCommitGraphBinary(corruptCompressed)).rejects.toThrow();
+
+    // Inflated output exceeding header[11] (zip-bomb cap) must be rejected.
+    const { deflateRawSync } = await import("node:zlib");
+    const bombDeflate = new Uint8Array(deflateRawSync(Buffer.alloc(4096, 0x41)));
+    // Replace the uncompressed summary bytes in multi_branch with a deflate stream
+    // that expands to 4096 bytes (much larger than multi_branch's summaryBytesLen).
+    const multiView = new DataView(bytes.buffer, bytes.byteOffset, 64);
+    const multiFlags = multiView.getUint32(8, true);
+    const multiSummaryLen = multiView.getUint32(44, true);
+    const firstSummary = (fixture.multi_branch.expected as CommitGraphPayload).rows[0].summary;
+    const summaryStart = Buffer.from(bytes).indexOf(Buffer.from(firstSummary, "utf-8"));
+    expect(summaryStart).toBeGreaterThan(64);
+    const origAfterSummary = Math.ceil((summaryStart + multiSummaryLen) / 4) * 4;
+    const paddedBombLen = Math.ceil((summaryStart + bombDeflate.byteLength) / 4) * 4 - summaryStart;
+    const bombFrame = new Uint8Array(
+      summaryStart + paddedBombLen + (bytes.byteLength - origAfterSummary),
+    );
+    bombFrame.set(bytes.subarray(0, summaryStart), 0);
+    bombFrame.set(bombDeflate, summaryStart);
+    bombFrame.set(bytes.subarray(origAfterSummary), summaryStart + paddedBombLen);
+    const bombView = new DataView(bombFrame.buffer);
+    bombView.setUint32(8, multiFlags | (1 << 8), true);
+    bombView.setUint32(60, bombDeflate.byteLength, true);
+    await expect(decodeCommitGraphBinary(bombFrame)).rejects.toThrow(
+      /exceeded expected length|length mismatch/i,
+    );
   });
 
-  it("decodes a scrolled GPBG binary CommitGraphSlice field-for-field with a non-null LaneSegmentTable", () => {
+  it("decodes a scrolled GPBG binary CommitGraphSlice field-for-field with a non-null LaneSegmentTable", async () => {
     const entry = fixture.viewport_slice;
     const expected = entry.expected as CommitGraphSlice;
     const bytes = hexToBytes(entry.binary_hex);
 
-    const decoded = decodeBinaryCommitGraphSlice(bytes.buffer);
+    const decoded = await decodeBinaryCommitGraphSlice(bytes.buffer);
     expect({
       ...decoded,
       rows: decoded.rows.map(materializeRow),
@@ -238,7 +319,7 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     // Unaligned Uint8Array view parity check.
     const unalignedBacking = new Uint8Array(bytes.byteLength + 1);
     unalignedBacking.set(bytes, 1);
-    const unaligned = decodeBinaryCommitGraphSlice(unalignedBacking.subarray(1));
+    const unaligned = await decodeBinaryCommitGraphSlice(unalignedBacking.subarray(1));
     expect({
       ...unaligned,
       rows: unaligned.rows.map(materializeRow),
@@ -304,7 +385,7 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     expect([...binaryOps].sort()).toEqual([...legacyOps].sort());
   });
 
-  it("decodes a GPBG binary CommitGraphSlice carrying bottom-exiting crossing edges field-for-field", () => {
+  it("decodes a GPBG binary CommitGraphSlice carrying bottom-exiting crossing edges field-for-field", async () => {
     const entry = fixture.viewport_slice_bottom_exiting;
     const expected = entry.expected as CommitGraphSlice;
     const bytes = hexToBytes(entry.binary_hex);
@@ -319,7 +400,7 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
       ),
     ).toBe(true);
 
-    const decoded = decodeBinaryCommitGraphSlice(bytes.buffer);
+    const decoded = await decodeBinaryCommitGraphSlice(bytes.buffer);
     expect({
       ...decoded,
       rows: decoded.rows.map(materializeRow),

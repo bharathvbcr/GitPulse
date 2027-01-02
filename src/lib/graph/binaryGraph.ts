@@ -39,6 +39,7 @@ const FLAG_WIDE_LANES = 1 << 4;
 const FLAG_SEPARATE_FROM_LANE = 1 << 5;
 const FLAG_SEPARATE_PARENT_STARTS = 1 << 6;
 const FLAG_WIDE_AUTHORS = 1 << 7;
+const FLAG_COMPRESSED_SUMMARIES = 1 << 8;
 
 const ROW_FLAG_IS_MERGE = 1 << 0;
 const ROW_FLAG_IS_ROOT = 1 << 1;
@@ -344,7 +345,84 @@ interface DecodedGpbgFrame {
   maxOccupiedLane: number;
 }
 
-function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
+/**
+ * Inflates a raw deflate (`deflate-raw`) byte slice using Web `DecompressionStream`,
+ * streaming writes concurrently with reads and capping output at `expectedLen + 1`
+ * bytes to prevent zip-bomb memory exhaustion and reject length mismatches.
+ */
+async function inflateRawBounded(
+  compressed: Uint8Array,
+  expectedLen: number,
+): Promise<Uint8Array> {
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  // Copy into a standalone ArrayBuffer-backed Uint8Array and write concurrently
+  // so backpressure on large inflated payloads cannot deadlock the stream.
+  const inputCopy = new Uint8Array(compressed.byteLength);
+  inputCopy.set(compressed);
+  const writePromise = writer
+    .write(inputCopy)
+    .then(() => writer.close())
+    .catch((err: unknown) => err);
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const limit = expectedLen + 1;
+  let overflowed = false;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total >= limit) {
+          overflowed = true;
+          await reader.cancel("GPBG inflated summary_bytes exceeded expected length");
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (err) {
+    await writePromise;
+    throw new Error(
+      `GPBG failed to inflate summary_bytes: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    reader.releaseLock();
+  }
+
+  const writeErr = await writePromise;
+  if (overflowed) {
+    throw new Error(`GPBG inflated summary_bytes exceeded expected length ${expectedLen}`);
+  }
+  if (writeErr !== undefined) {
+    throw new Error(
+      `GPBG failed to inflate summary_bytes: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+    );
+  }
+  if (total !== expectedLen) {
+    throw new Error(
+      `GPBG inflated summary_bytes length mismatch: got ${total}, expected ${expectedLen}`,
+    );
+  }
+
+  if (chunks.length === 1) {
+    return chunks[0];
+  }
+  const out = new Uint8Array(expectedLen);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): Promise<DecodedGpbgFrame> {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (bytes.byteLength < HEADER_BYTES) {
     throw new Error(
@@ -376,6 +454,7 @@ function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
   const authorBytesLen = header[12];
   const overrideParentBytesLen = header[13];
   const metaJsonLen = header[14];
+  const compressedSummaryBytesLen = header[15];
 
   const hasMore = (flags & FLAG_HAS_MORE) !== 0;
   const unchanged = (flags & FLAG_UNCHANGED) !== 0;
@@ -385,10 +464,26 @@ function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
   const separateFromLane = (flags & FLAG_SEPARATE_FROM_LANE) !== 0;
   const separateParentStarts = (flags & FLAG_SEPARATE_PARENT_STARTS) !== 0;
   const wideAuthors = (flags & FLAG_WIDE_AUTHORS) !== 0;
+  const compressedSummaries = (flags & FLAG_COMPRESSED_SUMMARIES) !== 0;
 
   if (rawSha1Oids && idBytesLen !== rowCount * 20) {
     throw new Error(
       `GPBG raw SHA-1 OID byte length mismatch: ${idBytesLen} !== ${rowCount * 20}`,
+    );
+  }
+  if (!compressedSummaries && compressedSummaryBytesLen !== 0) {
+    throw new Error(
+      `GPBG compressed_summary_bytes_len must be 0 without FLAG_COMPRESSED_SUMMARIES (got ${compressedSummaryBytesLen})`,
+    );
+  }
+  if (compressedSummaries && summaryBytesLen > 0 && compressedSummaryBytesLen === 0) {
+    throw new Error(
+      "GPBG compressed_summary_bytes_len must be non-zero when FLAG_COMPRESSED_SUMMARIES is set for non-empty summaries",
+    );
+  }
+  if (compressedSummaries && rowCount === 0 && compressedSummaryBytesLen !== 0) {
+    throw new Error(
+      `GPBG compressed_summary_bytes_len must be 0 for empty graph (got ${compressedSummaryBytesLen})`,
     );
   }
 
@@ -483,7 +578,13 @@ function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
   const summaryOffsets =
     rowCount > 0 ? reader.readU32Array(rowCount + 1, "summary_offsets") : new Uint32Array(0);
   validateMonotonicOffsets(summaryOffsets, rowCount, summaryBytesLen, "summary_offsets");
-  const summaryBytes = reader.readU8Slice(summaryBytesLen, "summary_bytes", 1);
+  const summaryBytes =
+    rowCount > 0 && compressedSummaries
+      ? await inflateRawBounded(
+          reader.readU8Slice(compressedSummaryBytesLen, "compressed_summary_bytes", 1),
+          summaryBytesLen,
+        )
+      : reader.readU8Slice(summaryBytesLen, "summary_bytes", 1);
 
   // 10. Interned authors
   const authorStrOffsets =
@@ -770,8 +871,10 @@ function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
  * Decodes a `GPBG` v1 binary commit-graph frame into a `CommitGraphPayload`
  * with lazy row accessors and a zero-duplication `LaneSegmentTable`.
  */
-export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): CommitGraphPayload {
-  const { rows, meta, hasMore, unchanged, windowUnchanged } = decodeGpbgFrame(input);
+export async function decodeCommitGraphBinary(
+  input: ArrayBuffer | Uint8Array,
+): Promise<CommitGraphPayload> {
+  const { rows, meta, hasMore, unchanged, windowUnchanged } = await decodeGpbgFrame(input);
   const payload: CommitGraphPayload = {
     rows,
     head_id: meta.head_id ?? null,
@@ -803,10 +906,10 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
  * `LaneSegmentTable` in `segmentTables` so `GraphRenderer.render` stays on its
  * segment fast path past row 250.
  */
-export function decodeBinaryCommitGraphSlice(
+export async function decodeBinaryCommitGraphSlice(
   input: ArrayBuffer | Uint8Array,
-): CommitGraphSlice {
-  const { rows, meta, maxOccupiedLane } = decodeGpbgFrame(input);
+): Promise<CommitGraphSlice> {
+  const { rows, meta, maxOccupiedLane } = await decodeGpbgFrame(input);
   return {
     handle: meta.handle ?? "",
     start_row: meta.start_row ?? 0,
