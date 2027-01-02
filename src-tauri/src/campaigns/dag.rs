@@ -985,12 +985,13 @@ impl CampaignDagSupervisor {
     /// Releases stale write leases on every `Running`, `Failed`, or `Blocked`
     /// node, resets those nodes to `Pending` (clearing stale error/timestamps
     /// and worktree/branch metadata), and returns `(reset_node_ids, stale_lanes)`
-    /// where `stale_lanes` lists `(branch, worktree_path)` pairs to clean up
-    /// before scheduling resumes.
+    /// where `stale_lanes` lists `(node_id, branch, worktree_path)` tuples to
+    /// retire safely before scheduling resumes.
     pub fn prepare_resume(
         &mut self,
         now_ms: u64,
-    ) -> Result<(Vec<String>, Vec<(Option<String>, Option<String>)>), CampaignDagError> {
+    ) -> Result<(Vec<String>, Vec<(String, Option<String>, Option<String>)>), CampaignDagError>
+    {
         if self.landed {
             return Err(CampaignDagError::Io(format!(
                 "campaign '{}' has already been landed",
@@ -1030,7 +1031,11 @@ impl CampaignDagSupervisor {
             ) {
                 let _ = self.controller.release_lane_leases(&node.id);
                 if node.branch.is_some() || node.worktree_path.is_some() {
-                    stale_lanes.push((node.branch.take(), node.worktree_path.take()));
+                    stale_lanes.push((
+                        node.id.clone(),
+                        node.branch.take(),
+                        node.worktree_path.take(),
+                    ));
                 }
                 self.run.merged_inputs.remove(&node.id);
                 node.status = NodeStatus::Pending;

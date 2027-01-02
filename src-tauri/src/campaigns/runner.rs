@@ -630,25 +630,6 @@ fn merge_parent_commits_quarantined(
     Ok(merged_oid)
 }
 
-/// Removes stale worktree and branch left behind by an interrupted or failed
-/// step before resuming it.
-fn cleanup_stale_lane(root: &Path, branch: Option<&str>, worktree_path: Option<&str>) {
-    if let Some(path) = worktree_path {
-        if Path::new(path).exists() {
-            let _ = git_captured(root, &["worktree", "remove", "--force", path]);
-            if Path::new(path).exists() {
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
-        let _ = git_captured(root, &["worktree", "prune"]);
-    }
-    if let Some(branch) = branch {
-        if validate_ref_name(branch).is_ok() {
-            let _ = git_captured(root, &["branch", "-D", branch]);
-        }
-    }
-}
-
 /// The step's task, with what the runner needs of its agent.
 fn prompt_for(sup: &CampaignDagSupervisor, index: usize, input: &str) -> String {
     let node = &sup.dag.nodes[index];
@@ -946,8 +927,28 @@ impl CampaignRunner {
             Ok(stale_lanes)
         })?;
 
-        for (branch, worktree_path) in stale_lanes {
-            cleanup_stale_lane(&root, branch.as_deref(), worktree_path.as_deref());
+        if !stale_lanes.is_empty() {
+            let mut wait = CLEANUP_WAIT;
+            let lane_group = format!("campaign-{campaign_id}");
+            let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(route, &root, argv);
+            for (node_id, branch, worktree_path) in stale_lanes {
+                let (Some(branch), Some(lane)) = (branch, worktree_path) else {
+                    continue;
+                };
+                let _ = retire_lane(
+                    &repo,
+                    &LaneToSave {
+                        race_id: &lane_group,
+                        candidate_id: &node_id,
+                        branch: &branch,
+                        worktree_path: &lane,
+                        base_oid: &sup.dag.base_oid,
+                        unsaved: &[],
+                    },
+                    &mut wait,
+                    &mut gate,
+                );
+            }
         }
 
         let runner = Arc::clone(self);
