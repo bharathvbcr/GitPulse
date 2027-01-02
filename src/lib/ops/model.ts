@@ -240,6 +240,17 @@ export interface OpUndoPlan {
   seq: number;
   expected_refs: OpUndoExpectation[];
   confirm_dirty: boolean;
+  /** The `changed_since` list the person agreed to; the undo refuses when it is another one by now. */
+  reviewed_since?: OpRefSince[];
+}
+
+/** A branch or tag an undo would change although its operation did not leave it where it is now. */
+export interface OpRefSince {
+  refname: string;
+  /** Null when it is gone and the undo would make it again. */
+  current_oid: string | null;
+  /** Null when it was made since and the undo would delete it. */
+  restored_oid: string | null;
 }
 
 export interface OpUndoOutcome {
@@ -265,6 +276,10 @@ export interface LatestOpSnapshot {
   head_oid: string | null;
   has_stash: boolean;
   expected_refs: OpUndoExpectation[];
+  /** The refs an undo would change besides what the operation itself did. */
+  changed_since: OpRefSince[];
+  /** False when nobody recorded where the operation left the refs: `changed_since` then has its own changes too. */
+  result_known: boolean;
 }
 
 export interface NonStandardRefSample {

@@ -88,6 +88,14 @@ export interface Guarded<T> {
   output: T;
 }
 
+/** `Guarded` for an action that a one-click Undo is offered for. */
+export interface GuardedOp<T> {
+  policy: PolicyVerdict;
+  output: T;
+  /** The snapshot that undoes this action and no other; null when it cannot be undone that way. */
+  op_seq: number | null;
+}
+
 export interface HarnessStatus {
   available: boolean;
   binary: string;

@@ -100,10 +100,8 @@
       if ($repoStore.currentPath !== request.repoPath) return;
       if (outcome.ok) {
         const said = mode === "squash" ? squashNotice(typeof outcome.output === "string" ? outcome.output : null) : null;
+        // The store already said that it merged, with the Undo.
         if (said) toastStore.warning(said, undefined, 0);
-        else toastStore.success(mode === "squash"
-          ? `Squashed ${chosen.name} into ${request.targetBranch}`
-          : `Merged ${chosen.name} into ${request.targetBranch}`);
         onClose();
       } else {
         const failure = describeFailure({ verb: "merge", object: chosen.name }, outcome.error ?? "");

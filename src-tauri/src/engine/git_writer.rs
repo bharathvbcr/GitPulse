@@ -3670,6 +3670,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     return Err(err);
                 }
             };
+            Self::finish_op_snapshot(&repo, &op_snapshot);
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -3930,6 +3931,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
+        git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
+        guard_staged_secrets(repo, &[], Some(message), secrets)?;
+        // After the add: a stash keeps a new file only once it is staged, and an
+        // undo takes each file the commit added off the disk.
         let op_snapshot = Self::record_op_snapshot(
             repo_path,
             "git commit (quick)",
@@ -3937,22 +3942,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
             None,
             &OpAsk::default(),
         )?;
-        let run = (|| -> Result<String, CommandError> {
-            git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-            guard_staged_secrets(repo, &[], Some(message), secrets)?;
-            Self::commit_inner(
-                repo,
-                message,
-                false,
-                no_verify,
-                None,
-                FixupMode::Standard,
-                None,
-                options,
-            )
-        })();
-        if run.is_err() {
-            Self::cleanup_unused_op_snapshot(repo, &op_snapshot);
+        let run = Self::commit_inner(
+            repo,
+            message,
+            false,
+            no_verify,
+            None,
+            FixupMode::Standard,
+            None,
+            options,
+        );
+        match run {
+            Ok(_) => Self::finish_op_snapshot(repo, &op_snapshot),
+            Err(_) => Self::cleanup_unused_op_snapshot(repo, &op_snapshot),
         }
         run
     }
@@ -4925,6 +4927,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 return Err(err);
             }
         };
+        Self::finish_op_snapshot(&repo, &op_snapshot);
         // A commit made between that read and the deletion went with the ref.
         let deleted = deleted_branch_tip(&repo, &said);
         let confirmed = deleted.is_some();
@@ -5047,7 +5050,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         // `record_op_snapshot` acquires `repo_mutation_lock` internally, so it
         // must run before we lock `repo_mutation_lock` to avoid deadlocking.
-        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let op_snapshot =
+            Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         if is_checked_out_in_any_worktree(&repo, branch_name)? {
@@ -5068,6 +5072,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         .to_string();
         validate_oid(&old_tip)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::finish_op_snapshot(&repo, &op_snapshot);
         Self::clear_stack_metadata(&repo, branch_name)?;
         Ok(old_tip)
     }
@@ -5372,11 +5377,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     .map(|error| error.message().to_string()),
                 operation: Some(operation),
             }),
-            (None, Ok(())) => Ok(RebaseOutcome {
-                status: RebaseOutcomeStatus::Completed,
-                operation: None,
-                detail: None,
-            }),
+            (None, Ok(())) => {
+                Self::finish_op_snapshot(&repo, &op_snapshot);
+                Ok(RebaseOutcome {
+                    status: RebaseOutcomeStatus::Completed,
+                    operation: None,
+                    detail: None,
+                })
+            }
             (None, Err(error)) => {
                 Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
                 Err(error)
@@ -6645,7 +6653,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             repo_path,
             &format!("git merge {branch_name}"),
         )?;
-        git_text(&repo, &argv).map_err(|e| {
+        let merged = git_text(&repo, &argv).map_err(|e| {
             if !matches!(
                 crate::engine::repo_op::detect_kind(&repo),
                 Ok(Some(OperationKind::Merge))
@@ -6653,7 +6661,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
             }
             crate::engine::stash::keep_autostash(&repo, e)
-        })
+        })?;
+        Self::finish_op_snapshot(&repo, &op_snapshot);
+        Ok(merged)
     }
 
     /// Squash-merges `branch` into the checkout at `repo` and commits it.
@@ -6735,6 +6745,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let unfinished = |e| Self::unfinished_squash_commit(repo, branch, e);
         gate(&GateArgv::plain_args(&commit)).map_err(unfinished)?;
         git_text(repo, &commit).map_err(unfinished)?;
+        if let Some(snapshot) = &op_snapshot {
+            Self::finish_op_snapshot(repo, snapshot);
+        }
         Ok(true)
     }
 
@@ -7477,7 +7490,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
             None
         };
         match git_text(&repo, &Self::argv_refs(&argv)[1..]) {
-            Ok(out) => Ok(out),
+            Ok(out) => {
+                if let Some(snapshot) = &op_snapshot {
+                    Self::finish_op_snapshot(&repo, snapshot);
+                }
+                Ok(out)
+            }
             Err(err) => {
                 if let Some(ref snap) = op_snapshot {
                     if crate::engine::repo_op::detect_kind(&repo)
@@ -7547,7 +7565,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             &OpAsk::default(),
         )?;
         match git_text(&repo, &argv[1..]) {
-            Ok(out) => Ok(out),
+            Ok(out) => {
+                Self::finish_op_snapshot(&repo, &op_snapshot);
+                Ok(out)
+            }
             Err(err) => {
                 Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
                 Err(err)
@@ -9806,6 +9827,22 @@ pub struct OpUndoPlan {
     pub seq: u64,
     pub expected_refs: Vec<OpUndoExpectation>,
     pub confirm_dirty: bool,
+    /// What [`LatestOpSnapshot::changed_since`] listed when the person agreed.
+    /// The undo refuses when the list is another one by now. `None` from a
+    /// review that shows every ref itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_since: Option<Vec<OpRefSince>>,
+}
+
+/// A branch or tag that an undo would change although the operation it undoes
+/// did not leave it where it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpRefSince {
+    pub refname: String,
+    /// `None` when it is gone and the undo would make it again.
+    pub current_oid: Option<String>,
+    /// `None` when it was made since and the undo would delete it.
+    pub restored_oid: Option<String>,
 }
 
 /// Result of restoring snapshot `seq` via atomic CAS `update-ref`.
@@ -9837,6 +9874,11 @@ pub struct LatestOpSnapshot {
     pub head_oid: Option<String>,
     pub has_stash: bool,
     pub expected_refs: Vec<OpUndoExpectation>,
+    /// The refs an undo would change besides what the operation itself did.
+    pub changed_since: Vec<OpRefSince>,
+    /// Whether it is on record where the operation left the refs. When not,
+    /// as for an agent's command, `changed_since` has its own changes too.
+    pub result_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -9855,6 +9897,20 @@ struct OpSnapshotPayload {
     head_oid: Option<String>,
     stash_oid: Option<String>,
     refs: Vec<OpSnapshotRefRecord>,
+    /// The operation that was under way in the checkout (a merge that the
+    /// snapshotted commit concludes, say). Its state is not in the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<String>,
+    /// The refs that were not as in `refs` once the operation was done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<Vec<OpRefLeft>>,
+}
+
+/// Where an operation left a ref it changed: `None` when it deleted it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OpRefLeft {
+    refname: String,
+    oid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -10067,6 +10123,36 @@ fn read_op_payloads(
             Some((op_ref.clone(), payload.ok()?))
         })
         .collect()
+}
+
+/// Writes the commit that holds `payload`, which no ref names yet.
+fn write_snapshot_commit(
+    repo: &Path,
+    tree_oid: &str,
+    parents: &[String],
+    payload: &OpSnapshotPayload,
+) -> Result<String, CommandError> {
+    let payload_bytes = serde_json::to_vec(payload)
+        .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
+    let mut args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
+    args.extend(["commit-tree", tree_oid]);
+    for parent in parents {
+        args.extend(["-p", parent.as_str()]);
+    }
+    args.extend(["-F", "-"]);
+    let commit_run = git_captured_with_stdin(repo, &args, &payload_bytes)?;
+    if !commit_run.success {
+        return Err(format!(
+            "Failed to write op snapshot commit object: {}",
+            String::from_utf8_lossy(&commit_run.stderr).trim()
+        )
+        .into());
+    }
+    let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
+        .trim()
+        .to_string();
+    validate_oid(&snapshot_oid)?;
+    Ok(snapshot_oid)
 }
 
 fn resolve_snapshot_tree_oid(repo: &Path, head_oid: Option<&str>) -> Result<String, CommandError> {
@@ -11136,6 +11222,13 @@ impl GitWriter {
                 }
             }
         };
+        // Unreadable counts as under way: an undo then refuses and loses nothing.
+        let parked = resolve_git_dir(repo)
+            .ok()
+            .map_or(Some("Git operation"), |git_dir| {
+                crate::engine::repo_op::parked_in(&git_dir).unwrap_or(Some("Git operation"))
+            })
+            .map(str::to_string);
         let tree_oid = resolve_snapshot_tree_oid(repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(repo, head_oid.as_deref(), &live_refs)?;
 
@@ -11226,33 +11319,10 @@ impl GitWriter {
                         oid: r.oid.clone(),
                     })
                     .collect(),
+                parked: parked.clone(),
+                left: None,
             };
-            let payload_bytes = serde_json::to_vec(&payload)
-                .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
-            let mut args: Vec<String> = SNAPSHOT_IDENTITY_ARGS
-                .iter()
-                .map(|a| (*a).to_string())
-                .chain(["commit-tree".to_string(), tree_oid.clone()])
-                .collect();
-            for p in &parents {
-                args.push("-p".into());
-                args.push(p.clone());
-            }
-            args.push("-F".into());
-            args.push("-".into());
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let commit_run = git_captured_with_stdin(repo, &arg_refs, &payload_bytes)?;
-            if !commit_run.success {
-                return Err(format!(
-                    "Failed to write op snapshot commit object: {}",
-                    String::from_utf8_lossy(&commit_run.stderr).trim()
-                )
-                .into());
-            }
-            let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
-                .trim()
-                .to_string();
-            validate_oid(&snapshot_oid)?;
+            let snapshot_oid = write_snapshot_commit(repo, &tree_oid, &parents, &payload)?;
 
             // The state was read above. If the asker has stopped waiting, its write
             // may already have changed the repository, so what was read is not a
@@ -11429,6 +11499,7 @@ impl GitWriter {
             seq,
             expected_refs,
             confirm_dirty: false,
+            reviewed_since: None,
         })
     }
 
@@ -11516,6 +11587,8 @@ impl GitWriter {
             .into_iter()
             .map(|r| (r.refname, r.oid))
             .collect();
+        let changed_since = op_undo::refs_to_review(&repo, &payload, &live_refs)?;
+        let result_known = payload.left.is_some();
         let expected_refs = payload
             .refs
             .into_iter()
@@ -11537,6 +11610,8 @@ impl GitWriter {
             head_oid: payload.head_oid,
             has_stash: payload.stash_oid.is_some(),
             expected_refs,
+            changed_since,
+            result_known,
         }))
     }
 

@@ -33,6 +33,8 @@ const SAMPLE_LATEST_OP: LatestOpSnapshot = {
       expected_oid: "2222222222222222222222222222222222222222",
     },
   ],
+  changed_since: [],
+  result_known: true,
 };
 
 const SAMPLE_REDO_OP: LatestOpSnapshot = {
@@ -51,6 +53,8 @@ const SAMPLE_REDO_OP: LatestOpSnapshot = {
       expected_oid: "1111111111111111111111111111111111111111",
     },
   ],
+  changed_since: [],
+  result_known: true,
 };
 
 const UNDO_OUTCOME: OpUndoOutcome = {
@@ -93,9 +97,12 @@ function makeInvoke(overrides: Record<string, (args?: Record<string, unknown>) =
       case "cmd_reset":
       case "cmd_cherry_pick":
       case "cmd_delete_branch":
-        return { output: "ok" };
+        return { output: "ok", op_seq: SAMPLE_LATEST_OP.seq };
       case "cmd_rebase_interactive":
-        return { output: { status: "completed", message: "done", conflicted_files: [] } };
+        return {
+          output: { status: "completed", message: "done", conflicted_files: [] },
+          op_seq: SAMPLE_LATEST_OP.seq,
+        };
       case "cmd_undo_op_snapshot":
         return { output: UNDO_OUTCOME };
       default:
@@ -110,7 +117,7 @@ describe("repoStore unified pre-op snapshots, Undo/Redo toasts, and entry points
     askConfirmMock.mockReset();
   });
 
-  it("attaches a 12s Undo action toast after all 6 covered operations succeed", async () => {
+  it("attaches a 12s Undo action toast after each covered operation succeeds", async () => {
     const store = createRepoStore({ invoke: makeInvoke(), persistWorkspace: false });
     await store.openRepo("/repo");
 
@@ -121,7 +128,6 @@ describe("repoStore unified pre-op snapshots, Undo/Redo toasts, and entry points
       () => store.resetTo("hard", "HEAD~1"),
       () => store.rebaseInteractive("main", [{ action: "Pick", commit_id: "abc1234" }]),
       () => store.cherryPick(["abc123456789"]),
-      () => store.deleteBranch("old-branch"),
     ];
 
     for (const run of ops) {
@@ -244,13 +250,135 @@ describe("repoStore unified pre-op snapshots, Undo/Redo toasts, and entry points
     expect(undoMenu.enabled).not.toContain("redo-op");
     expect(undoMenu.labels.find((l) => l.id === "undo-op")?.text).toBe("Undo Commit: add feature");
 
-    // Pre-undo snapshot (is_redo: true) -> both undo and redo enabled.
+    // Pre-undo snapshot (is_redo: true) -> only redo: an undo never applies again.
     latest = SAMPLE_REDO_OP;
     await store.refresh();
     const redoMenu = buildMenuState(get(store), DEFAULT_INTERFACE_PREFS, "system", {}, false);
-    expect(redoMenu.enabled).toContain("undo-op");
+    expect(redoMenu.enabled).not.toContain("undo-op");
+    expect(redoMenu.labels.find((l) => l.id === "undo-op")?.text).toBe("Undo Last Git Operation");
     expect(redoMenu.enabled).toContain("redo-op");
     expect(redoMenu.labels.find((l) => l.id === "redo-op")?.text).toBe("Redo Commit: add feature");
+  });
+
+  /** Commits, and answers with the toast's Undo once `latest` is what the repository has by then. */
+  async function clickUndoOfCommit(
+    latest: LatestOpSnapshot,
+    commit: { output: string; op_seq: number | null } = { output: "ok", op_seq: SAMPLE_LATEST_OP.seq },
+  ) {
+    const plans: OpUndoPlan[] = [];
+    const store = createRepoStore({
+      invoke: makeInvoke({
+        cmd_commit: () => commit,
+        cmd_latest_op_snapshot: () => latest,
+        cmd_undo_op_snapshot: (args) => {
+          plans.push(args?.plan as OpUndoPlan);
+          return { output: UNDO_OUTCOME };
+        },
+      }),
+      persistWorkspace: false,
+    });
+    await store.openRepo("/repo");
+    toastStore.clear();
+    await store.commit("add feature");
+    const [toast] = get(toastStore);
+    return { store, plans, toast, done: await toast.action?.onClick() };
+  }
+
+  it("a toast undoes the operation it names and no later one", async () => {
+    const own = await clickUndoOfCommit(SAMPLE_LATEST_OP);
+    expect(own.done).toBe(true);
+    expect(own.plans.map((plan) => plan.seq)).toEqual([4]);
+
+    // A merge ran after the commit; then the merge was undone.
+    for (const latest of [{ ...SAMPLE_LATEST_OP, seq: 6, label: "Merge 'feat'" }, { ...SAMPLE_REDO_OP, seq: 7 }]) {
+      const late = await clickUndoOfCommit(latest);
+      expect(late.done).toBe(false);
+      expect(late.plans).toEqual([]);
+      expect(get(toastStore).find((t) => t.kind === "error")?.message).toContain("Another Git operation ran since");
+    }
+  });
+
+  it("offers no Undo for an operation that has no snapshot to go back to", async () => {
+    const { toast } = await clickUndoOfCommit(SAMPLE_LATEST_OP, { output: "ok", op_seq: null });
+    expect(toast.message).toBe("Committed: add feature");
+    expect(toast.action).toBeUndefined();
+  });
+
+  it("the Redo of an undo's toast is bound to that undo", async () => {
+    let latest = SAMPLE_LATEST_OP;
+    const plans: OpUndoPlan[] = [];
+    const store = createRepoStore({
+      invoke: makeInvoke({
+        cmd_latest_op_snapshot: () => latest,
+        cmd_undo_op_snapshot: (args) => {
+          plans.push(args?.plan as OpUndoPlan);
+          return { output: UNDO_OUTCOME };
+        },
+      }),
+      persistWorkspace: false,
+    });
+    await store.openRepo("/repo");
+    await store.undoLastOp();
+    const redo = get(toastStore).find((t) => t.action?.label === "Redo");
+    // Another undo is the latest by now.
+    latest = { ...SAMPLE_REDO_OP, seq: 9 };
+    expect(await redo?.action?.onClick()).toBe(false);
+    latest = SAMPLE_REDO_OP;
+    expect(await redo?.action?.onClick()).toBe(true);
+    expect(plans.map((plan) => plan.seq)).toEqual([4, 5]);
+  });
+
+  it("a second Undo does not apply the operation again", async () => {
+    const undo = vi.fn();
+    const store = createRepoStore({
+      invoke: makeInvoke({ cmd_latest_op_snapshot: () => SAMPLE_REDO_OP, cmd_undo_op_snapshot: undo }),
+      persistWorkspace: false,
+    });
+    await store.openRepo("/repo");
+    expect(await store.undoLastOp()).toMatchObject({ ok: false, error: "No Git operation to undo." });
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it("leaves Undo of a deleted branch to its caller", async () => {
+    const store = createRepoStore({ invoke: makeInvoke(), persistWorkspace: false });
+    await store.openRepo("/repo");
+    toastStore.clear();
+    expect((await store.deleteBranch("old-branch")).ok).toBe(true);
+    expect(get(toastStore)).toEqual([]);
+  });
+
+  it("lists the refs that changed since and undoes them only when that is agreed to", async () => {
+    const changed_since = [
+      { refname: "refs/heads/idea", current_oid: "3".repeat(40), restored_oid: null },
+      { refname: "refs/heads/main", current_oid: "3".repeat(40), restored_oid: "1".repeat(40) },
+      { refname: "refs/tags/v1", current_oid: null, restored_oid: "1".repeat(40) },
+    ];
+    const plans: OpUndoPlan[] = [];
+    const store = createRepoStore({
+      invoke: makeInvoke({
+        cmd_latest_op_snapshot: () => ({ ...SAMPLE_LATEST_OP, changed_since }),
+        cmd_undo_op_snapshot: (args) => {
+          plans.push(args?.plan as OpUndoPlan);
+          return { output: { ...UNDO_OUTCOME, kept: ["busy was kept: in use"] } };
+        },
+      }),
+      persistWorkspace: false,
+    });
+    await store.openRepo("/repo");
+
+    askConfirmMock.mockResolvedValueOnce(false);
+    expect((await store.undoLastOp()).ok).toBe(false);
+    expect(plans).toEqual([]);
+    const { message } = askConfirmMock.mock.calls[0][0] as { message: string };
+    expect(message).toContain("idea: deleted (now at 33333333)");
+    expect(message).toContain("main: moved from 33333333 back to 11111111");
+    expect(message).toContain("tag v1: made again at 11111111");
+
+    askConfirmMock.mockResolvedValueOnce(true);
+    expect((await store.undoLastOp()).ok).toBe(true);
+    // What was agreed to goes along, so the backend can refuse another list.
+    expect(plans[0].reviewed_since).toEqual(changed_since);
+    expect(get(toastStore).at(-1)?.message).toContain("busy was kept: in use");
   });
 
   it("dispatches git.undo_op and git.redo_op keyboard shortcuts", async () => {

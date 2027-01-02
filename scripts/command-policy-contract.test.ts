@@ -16,7 +16,7 @@ function functionSource(name: string): string {
 }
 
 /**
- * Every command whose return type is `Guarded<T>`.
+ * Every command whose return type is `Guarded<T>` or `GuardedOp<T>`.
  *
  * DERIVED, not listed. The previous version of this contract named five
  * commands by hand, so the eighteen added since were covered by nothing and a
@@ -27,7 +27,7 @@ function functionSource(name: string): string {
  */
 function guardedCommands(): string[] {
   const found = [
-    ...source.matchAll(/pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded</gs),
+    ...source.matchAll(/pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded(?:Op)?</gs),
   ].map((match) => match[1]);
   return [...new Set(found)];
 }

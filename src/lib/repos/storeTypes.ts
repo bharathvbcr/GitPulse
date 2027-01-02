@@ -24,6 +24,8 @@ export interface MutationOutcome<T = unknown> {
   cause?: unknown;
   policy?: PolicyVerdict;
   output?: T;
+  /** The snapshot that undoes this action and no other, when it has one (`GuardedOp`). */
+  opSeq?: number;
   /**
    * On a failure: whether the error was filed on the session that is active
    * now, so the app's error toast already shows it. A refusal, or a failure in

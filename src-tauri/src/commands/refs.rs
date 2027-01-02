@@ -69,15 +69,20 @@ pub async fn cmd_delete_branch(
     repo_path: String,
     branch_name: String,
     force: bool,
-) -> Result<Guarded<()>, IpcError> {
+) -> Result<GuardedOp<()>, IpcError> {
     off_thread(move || {
         let argv = GitWriter::delete_branch_argv(&branch_name, force)?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         // Tip is journalled inside delete_branch as ledger before_ref; callers
         // that still hold the name (sidebar toast / cleanup candidate) restore
         // with create_branch and do not need the SHA on this wire.
-        let _tip = GitWriter::delete_branch(&repo_path, &branch_name, force)?;
-        Ok(Guarded { policy, output: () })
+        let (_tip, op_seq) =
+            GitWriter::noting_op_seq(|| GitWriter::delete_branch(&repo_path, &branch_name, force))?;
+        Ok(GuardedOp {
+            policy,
+            output: (),
+            op_seq,
+        })
     })
     .await
 }

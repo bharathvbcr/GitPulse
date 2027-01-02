@@ -156,6 +156,29 @@ function commitOptionArgs(options: CommitOptions | null | undefined): CommitOpti
 function isDirtyWorktreeUndoRefusal(cause: unknown): boolean {
   return ipcErrorKind(cause) === "restore_would_overwrite";
 }
+
+/** How many refs the undo question names before it only counts them. */
+const REFS_SINCE_SHOWN = 12;
+
+/** The branches and tags an undo changes besides its own operation's, for the person to agree to. */
+function describeRefsSince({ changed_since, result_known }: LatestOpSnapshot): string {
+  const lines = changed_since.slice(0, REFS_SINCE_SHOWN).map(({ refname, current_oid, restored_oid }) => {
+    const name = refname.replace(/^refs\/(heads|tags)\//, (_, kind) => (kind === "tags" ? "tag " : ""));
+    if (!restored_oid) return `${name}: deleted (now at ${current_oid?.slice(0, 8)})`;
+    return current_oid
+      ? `${name}: moved from ${current_oid.slice(0, 8)} back to ${restored_oid.slice(0, 8)}`
+      : `${name}: made again at ${restored_oid.slice(0, 8)}`;
+  });
+  const more = changed_since.length - lines.length;
+  return [
+    result_known
+      ? "These branches and tags changed after the operation, and this changes them too:"
+      : "Waylode did not see this operation finish, so its own changes are in this list. These branches and tags would change:",
+    ...lines,
+    ...(more > 0 ? [`and ${more} more`] : []),
+    "A backup of each commit they are at now is kept under refs/gitpulse/backups/.",
+  ].join("\n");
+}
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
@@ -1334,7 +1357,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (outcome.ok) {
         const summary = label ? `Committed: ${label}` : "Commit created";
         announcePolite(summary);
-        offerOpUndoToast(summary, toastTarget);
+        offerOpUndoToast(summary, toastTarget, outcome.opSeq);
       }
       return outcome;
     },
@@ -1360,7 +1383,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (outcome.ok) {
         const summary = label ? `Committed: ${label}` : "Commit created";
         announcePolite(summary);
-        offerOpUndoToast(summary, toastTarget);
+        offerOpUndoToast(summary, toastTarget, outcome.opSeq);
       }
       return outcome;
     },
@@ -1438,8 +1461,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target, facet: "branches", expected: handled ? () => true : undefined },
       );
       if (outcome.ok) {
+        // No toast here: the caller's `offerBranchUndo` is the one owner of
+        // Undo for a deleted branch, and says it once for a whole cleanup.
         void refreshLatestOp(toastTarget);
-        offerOpUndoToast(`Deleted branch ${branchName}`, toastTarget);
       }
       return outcome;
     },
@@ -1503,7 +1527,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           commits.length === 1
             ? `Cherry-picked ${commits[0].slice(0, 8)}`
             : `Cherry-picked ${commits.length} commits`;
-        offerOpUndoToast(summary, toastTarget);
+        offerOpUndoToast(summary, toastTarget, outcome.opSeq);
       }
       return outcome;
     },
@@ -1545,7 +1569,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target: repository },
       );
       if (outcome.ok) {
-        offerOpUndoToast(`Reset (${mode}) to ${target.slice(0, 12)}`, toastTarget);
+        offerOpUndoToast(`Reset (${mode}) to ${target.slice(0, 12)}`, toastTarget, outcome.opSeq);
       }
       return outcome;
     },
@@ -2083,7 +2107,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         }),
       );
       if (outcome.ok && outcome.output?.status === "completed") {
-        offerOpUndoToast("Rebase completed", toastTarget);
+        offerOpUndoToast("Rebase completed", toastTarget, outcome.opSeq);
       }
       return outcome;
     },
@@ -2096,6 +2120,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         offerOpUndoToast(
           mode === "squash" ? `Squash-merged ${branchName}` : `Merged ${branchName}`,
           toastTarget,
+          outcome.opSeq,
         );
       }
       return outcome;
@@ -2444,10 +2469,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target: { tabId: session.id, path: session.path } },
       );
     },
-    undoLastOp: async (target?: MutationTarget | null): Promise<MutationOutcome<OpUndoOutcome>> =>
-      runOpUndoOrRedo("undo", target),
-    redoLastOp: async (target?: MutationTarget | null): Promise<MutationOutcome<OpUndoOutcome>> =>
-      runOpUndoOrRedo("redo", target),
+    // `seq` names the operation a toast is about; without it, the latest one.
+    undoLastOp: async (target?: MutationTarget | null, seq?: number): Promise<MutationOutcome<OpUndoOutcome>> =>
+      runOpUndoOrRedo("undo", target, seq),
+    redoLastOp: async (target?: MutationTarget | null, seq?: number): Promise<MutationOutcome<OpUndoOutcome>> =>
+      runOpUndoOrRedo("redo", target, seq),
   };
 
   function refreshLatestOp(target: MutationTarget | null): Promise<void> {
@@ -2462,15 +2488,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       .catch(() => {});
   }
 
-  function offerOpUndoToast(summary: string, target: MutationTarget | null): void {
+  /**
+   * Says `summary`, with an Undo (or Redo) for snapshot `seq` and no other. The
+   * toast outlives the moment it was true in: a later operation, here or by an
+   * agent, makes another snapshot the latest. Without a `seq` it offers nothing.
+   */
+  function offerOpUndoToast(
+    summary: string,
+    target: MutationTarget | null,
+    seq: number | undefined,
+    label: "Undo" | "Redo" = "Undo",
+  ): void {
+    if (seq === undefined) {
+      toastStore.success(summary);
+      return;
+    }
     toastStore.success(summary, {
-      label: "Undo",
+      label,
       onClick: async () => {
-        const undone = await store.undoLastOp(target);
-        if (!undone.ok && undone.error && !undone.surfaced) {
-          toastStore.error(undone.error);
+        const done = await (label === "Undo" ? store.undoLastOp(target, seq) : store.redoLastOp(target, seq));
+        if (!done.ok && done.error && !done.surfaced) {
+          toastStore.error(done.error);
         }
-        return undone.ok;
+        return done.ok;
       },
     });
   }
@@ -2478,6 +2518,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   async function runOpUndoOrRedo(
     kind: "undo" | "redo",
     target?: MutationTarget | null,
+    seq?: number,
   ): Promise<MutationOutcome<OpUndoOutcome>> {
     const session =
       target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
@@ -2505,21 +2546,40 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         surfaced: false,
       };
     }
-    if (!latest) {
+    if (seq !== undefined && latest?.seq !== seq) {
+      return {
+        ok: false as const,
+        error: "Another Git operation ran since, so nothing was changed.",
+        surfaced: false,
+      };
+    }
+    // The latest snapshot of an undo goes back to before that undo: only Redo
+    // may use it, or a second Undo would apply the operation again.
+    if (!latest || latest.is_redo !== (kind === "redo")) {
       return {
         ok: false as const,
         error: kind === "redo" ? "Nothing to redo." : "No Git operation to undo.",
         surfaced: false,
       };
     }
-    if (kind === "redo" && !latest.is_redo) {
-      return { ok: false as const, error: "Nothing to redo.", surfaced: false };
+    const verb = kind === "redo" ? "Redo" : "Undo";
+    if (latest.changed_since.length > 0) {
+      const confirmed = await askConfirm({
+        title: `${verb} ${latest.label}?`,
+        message: describeRefsSince(latest),
+        confirmLabel: `${verb} anyway`,
+        destructive: true,
+      });
+      if (!confirmed) {
+        return { ok: false as const, surfaced: true };
+      }
     }
     const actionKind = kind === "redo" ? "redo-op" : "undo-op";
     const plan: OpUndoPlan = {
       seq: latest.seq,
       expected_refs: latest.expected_refs,
       confirm_dirty: false,
+      reviewed_since: latest.changed_since,
     };
     let outcome = await runMutating<OpUndoOutcome>(
       actionKind,
@@ -2529,10 +2589,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     );
     if (!outcome.ok && isDirtyWorktreeUndoRefusal(outcome.cause)) {
       const confirmed = await askConfirm({
-        title: kind === "redo" ? `Redo ${latest.label}?` : `Undo ${latest.label}?`,
+        title: `${verb} ${latest.label}?`,
         message:
           "The working tree has uncommitted changes that would be overwritten. Allow this operation to discard uncommitted changes?",
-        confirmLabel: kind === "redo" ? "Redo anyway" : "Undo anyway",
+        confirmLabel: `${verb} anyway`,
         destructive: true,
       });
       if (!confirmed) {
@@ -2550,33 +2610,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       );
     }
     if (outcome.ok) {
-      if (kind === "undo") {
-        const summary = `Undid ${latest.label}`;
-        announcePolite(summary);
-        toastStore.success(summary, {
-          label: "Redo",
-          onClick: async () => {
-            const redone = await store.redoLastOp(resolvedTarget);
-            if (!redone.ok && redone.error && !redone.surfaced) {
-              toastStore.error(redone.error);
-            }
-            return redone.ok;
-          },
-        });
-      } else {
-        const summary = `Redid ${latest.label}`;
-        announcePolite(summary);
-        toastStore.success(summary, {
-          label: "Undo",
-          onClick: async () => {
-            const undone = await store.undoLastOp(resolvedTarget);
-            if (!undone.ok && undone.error && !undone.surfaced) {
-              toastStore.error(undone.error);
-            }
-            return undone.ok;
-          },
-        });
-      }
+      const summary = [`${kind === "redo" ? "Redid" : "Undid"} ${latest.label}`, ...(outcome.output?.kept ?? [])].join(". ");
+      announcePolite(summary);
+      offerOpUndoToast(summary, resolvedTarget, outcome.output?.pre_undo_seq, kind === "redo" ? "Undo" : "Redo");
     }
     return outcome;
   }

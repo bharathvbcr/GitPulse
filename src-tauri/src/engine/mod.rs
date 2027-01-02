@@ -112,7 +112,7 @@ pub use git_reader::{
     PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    CommitSessionContext, FixupMode, GitWriter, LatestOpSnapshot, OpRefEntry, OpSnapshotList,
+    CommitSessionContext, FixupMode, GitWriter, LatestOpSnapshot, OpRefEntry, OpRefSince, OpSnapshotList,
     OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind,
     RebaseOutcome, RebaseOutcomeStatus, RebaseStep, ResetMode,
 };

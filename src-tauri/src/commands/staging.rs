@@ -257,7 +257,7 @@ pub async fn cmd_commit(
     squash_target: Option<String>,
     signoff: Option<bool>,
     sign: Option<bool>,
-) -> Result<Guarded<String>, IpcError> {
+) -> Result<GuardedOp<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
         let fixup = fixup_target.as_deref();
@@ -271,23 +271,29 @@ pub async fn cmd_commit(
             GitWriter::commit_argv(&message, amend, skip_hooks, fixup, mode, squash, options)?;
         let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_options(
-            &repo_path,
-            &message,
-            amend,
-            secret_policy(shown_findings),
-            skip_hooks,
-            session_context.as_ref(),
-            fixup,
-            mode,
-            squash,
-            options,
-        )?;
+        let (output, op_seq) = GitWriter::noting_op_seq(|| {
+            GitWriter::commit_with_options(
+                &repo_path,
+                &message,
+                amend,
+                secret_policy(shown_findings),
+                skip_hooks,
+                session_context.as_ref(),
+                fixup,
+                mode,
+                squash,
+                options,
+            )
+        })?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
         // is on and a low-confidence draft for this repository is pending.
         crate::lappi::record_commit_outcome(&repo_path, &message);
-        Ok(Guarded { policy, output })
+        Ok(GuardedOp {
+            policy,
+            output,
+            op_seq,
+        })
     })
     .await
 }
@@ -307,7 +313,7 @@ pub async fn cmd_quick_commit(
     session_context: Option<CommitSessionContext>,
     signoff: Option<bool>,
     sign: Option<bool>,
-) -> Result<Guarded<String>, IpcError> {
+) -> Result<GuardedOp<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
         let options = CommitOptions {
@@ -330,16 +336,22 @@ pub async fn cmd_quick_commit(
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
-        let output = GitWriter::quick_commit_with_options(
-            &repo_path,
-            &message,
-            secret_policy(shown_findings),
-            skip_hooks,
-            session_context.as_ref(),
-            options,
-        )?;
+        let (output, op_seq) = GitWriter::noting_op_seq(|| {
+            GitWriter::quick_commit_with_options(
+                &repo_path,
+                &message,
+                secret_policy(shown_findings),
+                skip_hooks,
+                session_context.as_ref(),
+                options,
+            )
+        })?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
-        Ok(Guarded { policy, output })
+        Ok(GuardedOp {
+            policy,
+            output,
+            op_seq,
+        })
     })
     .await
 }
