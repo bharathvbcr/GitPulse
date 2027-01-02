@@ -38,6 +38,10 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// Transfers controller ownership of a hosted server to the calling connection.
+pub const OP_SERVE_TAKEOVER: &str = "serve.takeover";
+/// Reads the profile worker's enhancement configuration.
+pub const OP_WORK_ENHANCEMENTS_CONFIGURATION: &str = "work.enhancements.configuration";
 /// A Mavi thread that Manvi runs. Off unless the person turned it on.
 pub const OP_MAVI_START: &str = "work.mavi.start";
 pub const OP_MAVI_SEND: &str = "work.mavi.send";
