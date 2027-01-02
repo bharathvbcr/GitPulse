@@ -53,6 +53,7 @@ pub enum CliCommand {
     Update(update::UpdateCommand),
     Policy(policy::PolicyCommand),
     A2a(a2a::A2aCommand),
+    ManviFaultSuite(crate::harness::fault_suite::FaultSuiteConfig),
     Help(&'static str),
 }
 
@@ -106,6 +107,22 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const MANVI_FAULT_SUITE_USAGE: &str = "\
+waylode manvi-fault-suite — Run the repeatable Manvi host-plane fault and soak suite
+
+USAGE:
+    waylode manvi-fault-suite --candidate <path> [options]
+
+OPTIONS:
+    --candidate <path>          Path to candidate manvi binary (required)
+    --baseline <path>           Optional path to pinned release manvi binary for comparison
+    --soak-seconds <secs>       Soak test duration in seconds (default: 10)
+    --json-out <path>           Write structured JSON report to <path>
+    --markdown-out <path>       Write Markdown summary to <path>
+    --platform-override <os>    Override detected OS name (linux|macos; for testing)
+    -h, --help                  Print this help message
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -136,6 +153,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "policy" => Some(policy::parse(rest).map(CliCommand::Policy)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         "a2a" => Some(a2a::parse(rest).map(CliCommand::A2a)),
+        "manvi-fault-suite" => Some(parse_manvi_fault_suite(rest)),
         _ => None,
     }
 }
@@ -287,6 +305,83 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     })
 }
 
+fn parse_manvi_fault_suite(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut candidate: Option<std::path::PathBuf> = None;
+    let mut baseline: Option<std::path::PathBuf> = None;
+    let mut soak_seconds: u64 = 10;
+    let mut json_out: Option<std::path::PathBuf> = None;
+    let mut markdown_out: Option<std::path::PathBuf> = None;
+    let mut platform_override: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode manvi-fault-suite`".to_string())?;
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            let val = args
+                .get(*idx + 1)
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| format!("`{flag}` requires a value"))?;
+            if val.is_empty() {
+                return Err(format!("`{flag}` requires a non-empty value"));
+            }
+            *idx += 1;
+            Ok(val.to_string())
+        };
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(MANVI_FAULT_SUITE_USAGE)),
+            "--candidate" => {
+                candidate = Some(std::path::PathBuf::from(next_val(&mut i, "--candidate")?))
+            }
+            "--baseline" => {
+                baseline = Some(std::path::PathBuf::from(next_val(&mut i, "--baseline")?))
+            }
+            "--soak-seconds" => {
+                let raw = next_val(&mut i, "--soak-seconds")?;
+                soak_seconds = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--soak-seconds` value `{raw}`"))?;
+            }
+            "--json-out" => {
+                json_out = Some(std::path::PathBuf::from(next_val(&mut i, "--json-out")?))
+            }
+            "--markdown-out" => {
+                markdown_out = Some(std::path::PathBuf::from(next_val(
+                    &mut i,
+                    "--markdown-out",
+                )?))
+            }
+            "--platform-override" => {
+                platform_override = Some(next_val(&mut i, "--platform-override")?)
+            }
+            other => {
+                return Err(format!(
+                    "unknown option `{other}` for `waylode manvi-fault-suite`"
+                ))
+            }
+        }
+        i += 1;
+    }
+
+    // Check platform before requiring --candidate so unsupported OSes fail immediately.
+    let target_os = platform_override.as_deref().unwrap_or(std::env::consts::OS);
+    crate::harness::fault_suite::ensure_supported_platform(target_os)?;
+
+    let candidate = candidate
+        .ok_or_else(|| "`waylode manvi-fault-suite` requires `--candidate <path>`".to_string())?;
+    Ok(CliCommand::ManviFaultSuite(
+        crate::harness::fault_suite::FaultSuiteConfig {
+            candidate,
+            baseline,
+            soak_seconds,
+            json_out,
+            markdown_out,
+            platform_override,
+        },
+    ))
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     let code = run(cmd);
@@ -323,6 +418,21 @@ fn run(cmd: CliCommand) -> i32 {
         CliCommand::Update(sub) => update::run(sub),
         CliCommand::Policy(sub) => policy::run(sub),
         CliCommand::A2a(sub) => a2a::run(sub),
+        CliCommand::ManviFaultSuite(cfg) => match crate::harness::fault_suite::run_suite(&cfg) {
+            Ok(report) => {
+                let summary = crate::harness::fault_suite::render_markdown_summary(&report);
+                let _ = writeln!(std::io::stdout().lock(), "{summary}");
+                if report.passed {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr().lock(), "manvi-fault-suite: {err}");
+                2
+            }
+        },
     }
 }
 

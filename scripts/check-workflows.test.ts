@@ -1448,7 +1448,7 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
   });
 
-  it("exposes manvi-compat.yml with the seven Manvi consumer-gate inputs, correlation_id run-name, and SHA-256 verification", () => {
+  it("exposes manvi-compat.yml with per-OS Manvi consumer-gate inputs, Linux+macOS matrix, correlation_id run-name, SHA-256 verification, and fault suite", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const text = readFileSync(path.join(dir, "manvi-compat.yml"), "utf8");
     const root = parseWorkflowYaml(text);
@@ -1461,13 +1461,23 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
       "manvi_artifact_name",
       "manvi_binary_sha256",
       "manvi_binary_url",
+      "manvi_linux_artifact_name",
+      "manvi_linux_binary_sha256",
+      "manvi_linux_binary_url",
+      "manvi_macos_artifact_name",
+      "manvi_macos_binary_sha256",
+      "manvi_macos_binary_url",
       "manvi_repo",
       "manvi_run_id",
       "manvi_sha",
     ]);
     const runName = (root as Map<string, { value: string }>).get("run-name")?.value ?? "";
     expect(runName).toContain("inputs.correlation_id");
+    expect(text).toContain("ubuntu-latest");
+    expect(text).toContain("macos-latest");
     expect(text).toContain("sha256sum -c -");
+    expect(text).toContain("shasum -a 256 -c -");
+    expect(text).toContain("manvi-fault-suite");
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
   });

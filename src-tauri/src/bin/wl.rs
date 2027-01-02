@@ -34,6 +34,7 @@ SUBCOMMANDS:\n\
     a2a <host|export|import|peers>           Carry agent messages between two clones as packets\n\
     best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
+    manvi-fault-suite --candidate <bin> [opts]     Run the Manvi host-plane fault and soak suite\n\
 \n\
 OPTIONS:\n\
     -h, --help                               Print this help message\n\
