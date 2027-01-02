@@ -234,12 +234,19 @@ CREATE TABLE IF NOT EXISTS land_identities (
   landed_oid      TEXT NOT NULL,
   status          TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('intent','confirmed','aborted')),
   invocation_id   TEXT,
-  recorded_at     TEXT NOT NULL
+  recorded_at     TEXT NOT NULL,
+  patch_id        TEXT,
+  type1_hash      TEXT,
+  non_ast_digest  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_land_identities_patch_id
+  ON land_identities(repo_path, target_ref, patch_id, id DESC) WHERE patch_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_land_identities_type1
+  ON land_identities(repo_path, target_ref, type1_hash, non_ast_digest, id DESC) WHERE type1_hash IS NOT NULL;
 "#;
 
 /// This build's event schema version, written into every row.
@@ -429,7 +436,10 @@ fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
     Ok(schema_object_names()
         .iter()
         .all(|name| present.contains(*name))
-        && has_column(conn, "transcript_cursors", "parser_state").map_err(failed)?)
+        && has_column(conn, "transcript_cursors", "parser_state").map_err(failed)?
+        && has_column(conn, "land_identities", "patch_id").map_err(failed)?
+        && has_column(conn, "land_identities", "type1_hash").map_err(failed)?
+        && has_column(conn, "land_identities", "non_ast_digest").map_err(failed)?)
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -469,11 +479,23 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
         return Err(writer_too_old(db_path, stamped));
     }
     if stamped < WRITER_VERSION {
+        if has_table(&tx, "land_identities")? {
+            add_column_if_missing(&tx, "land_identities", "patch_id", "TEXT").map_err(failed)?;
+            add_column_if_missing(&tx, "land_identities", "type1_hash", "TEXT").map_err(failed)?;
+            add_column_if_missing(&tx, "land_identities", "non_ast_digest", "TEXT")
+                .map_err(failed)?;
+        }
         tx.execute_batch(SCHEMA).map_err(failed)?;
         migrate_to_writer_2(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
+        if has_table(&tx, "land_identities")? {
+            add_column_if_missing(&tx, "land_identities", "patch_id", "TEXT").map_err(failed)?;
+            add_column_if_missing(&tx, "land_identities", "type1_hash", "TEXT").map_err(failed)?;
+            add_column_if_missing(&tx, "land_identities", "non_ast_digest", "TEXT")
+                .map_err(failed)?;
+        }
         tx.execute_batch(SCHEMA).map_err(failed)?;
         add_column_if_missing(&tx, "transcript_cursors", "parser_state", "TEXT").map_err(failed)?;
     }

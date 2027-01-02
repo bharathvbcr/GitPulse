@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::diff_dedup::{
+    cluster_diff_candidates, DedupCluster, DedupMatchKind, DiffCandidate, DEFAULT_TYPE3_THRESHOLD,
+};
 use crate::engine::git_cli::{git_text, validate_repo_git_safe};
 use crate::engine::git_reader::GitReader;
 use crate::github::orchestrate::{LEGACY_PR_REF_PREFIX, PR_REF_PREFIX};
@@ -202,10 +205,17 @@ pub struct PrTriageBatchEntry {
     pub budget_exhausted: bool,
     pub advisor_status: String,
     pub advisory_label: Option<String>,
+    /// Canonical PR number when this PR matches another PR in the batch via
+    /// Stage-1 `patch_id` or Stage-2 AST deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<u64>,
+    /// Match kind classifying the relationship to `duplicate_of`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_match_kind: Option<DedupMatchKind>,
 }
 
 /// Result of a budgeted local batch PR triage pass (zero network calls).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PrTriageBatchReport {
     pub items: Vec<PrTriageBatchEntry>,
     pub triaged_count: u32,
@@ -213,6 +223,10 @@ pub struct PrTriageBatchReport {
     pub truncated: bool,
     pub elapsed_ms: u64,
     pub generated_at: String,
+    /// Local deterministic (`PatchId`, `Type1Exact`) and advisory
+    /// (`Type2Structural`, `Type3NearClone`) duplicate clusters across triaged PRs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_clusters: Vec<DedupCluster>,
 }
 
 /// Runs deterministic local PR triage and, if `ask_on_pr_triage` is enabled in
@@ -459,6 +473,7 @@ pub(super) fn triage_pr_batch_with_store(
             truncated: false,
             elapsed_ms: 0,
             generated_at,
+            duplicate_clusters: Vec::new(),
         });
     }
 
@@ -473,6 +488,7 @@ pub(super) fn triage_pr_batch_with_store(
 
     let mut remaining_impact_queries = max_impact_queries;
     let mut items = Vec::with_capacity(slice.len());
+    let mut dedup_candidates: Vec<DiffCandidate> = Vec::with_capacity(slice.len());
     let mut triaged_count: u32 = 0;
     let mut budget_exhausted = false;
     let mut pending_to_register: Vec<(String, String)> = Vec::new();
@@ -504,6 +520,8 @@ pub(super) fn triage_pr_batch_with_store(
                 budget_exhausted: true,
                 advisor_status: "not_asked".to_string(),
                 advisory_label: None,
+                duplicate_of: None,
+                duplicate_match_kind: None,
             });
             continue;
         }
@@ -574,6 +592,13 @@ pub(super) fn triage_pr_batch_with_store(
                 }
             }
         }
+        if let (Some(ref base_rev), Some(ref head_rev)) = (&base_oid, &head_oid) {
+            dedup_candidates.push(DiffCandidate {
+                id: pr.number.to_string(),
+                base_rev: base_rev.clone(),
+                head_rev: head_rev.clone(),
+            });
+        }
         triaged_count = triaged_count.saturating_add(1);
         items.push(PrTriageBatchEntry {
             number: pr.number,
@@ -593,8 +618,12 @@ pub(super) fn triage_pr_batch_with_store(
             budget_exhausted: false,
             advisor_status: "not_asked".to_string(),
             advisory_label: None,
+            duplicate_of: None,
+            duplicate_match_kind: None,
         });
     }
+
+    let duplicate_clusters = attach_triage_duplicate_clusters(&repo, &dedup_candidates, &mut items);
 
     if let Some(store) = store {
         if !pending_to_register.is_empty() {
@@ -619,7 +648,54 @@ pub(super) fn triage_pr_batch_with_store(
         truncated,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         generated_at,
+        duplicate_clusters,
     })
+}
+
+fn attach_triage_duplicate_clusters(
+    repo: &Path,
+    candidates: &[DiffCandidate],
+    items: &mut [PrTriageBatchEntry],
+) -> Vec<DedupCluster> {
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let Ok(report) = cluster_diff_candidates(repo, candidates, DEFAULT_TYPE3_THRESHOLD) else {
+        return Vec::new();
+    };
+    let mut all_clusters =
+        Vec::with_capacity(report.deterministic_clusters.len() + report.advisory_clusters.len());
+    for mut cluster in report
+        .deterministic_clusters
+        .into_iter()
+        .chain(report.advisory_clusters.into_iter())
+    {
+        cluster
+            .member_ids
+            .sort_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX));
+        if let Some(first) = cluster.member_ids.first() {
+            cluster.canonical_id = first.clone();
+        }
+        let canonical_num = cluster.canonical_id.parse::<u64>().ok();
+        if let Some(canon) = canonical_num {
+            for member_id in cluster.member_ids.iter().skip(1) {
+                if let Ok(member_num) = member_id.parse::<u64>() {
+                    if let Some(entry) = items.iter_mut().find(|e| e.number == member_num) {
+                        let should_set = match entry.duplicate_match_kind {
+                            None => true,
+                            Some(prev) => !prev.is_deterministic() && cluster.deterministic,
+                        };
+                        if should_set {
+                            entry.duplicate_of = Some(canon);
+                            entry.duplicate_match_kind = Some(cluster.match_kind);
+                        }
+                    }
+                }
+            }
+        }
+        all_clusters.push(cluster);
+    }
+    all_clusters
 }
 
 fn pr_pending_key(repo_path: &str, pr_number: u64) -> String {
@@ -1617,5 +1693,149 @@ mod stack_scan_tests {
         assert!(summary.truncated);
         assert_eq!(summary.scanned_prs, 0);
         assert_eq!(summary.conflicting_prs, 0);
+    }
+
+    #[test]
+    fn triage_pr_batch_groups_duplicate_prs_with_match_kinds() {
+        let dir = git_repo();
+        let repo = dir.path();
+        crate::test_support::trust_repo(repo);
+        write(
+            repo,
+            "calc.rs",
+            "pub fn compute(values: &[i64]) -> i64 {\n    0\n}\n",
+        );
+        git_in(repo, &["add", "calc.rs"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base = git_stdout(repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let body_a = r#"pub fn compute(values: &[i64]) -> i64 {
+    let mut total = 0;
+    for &item in values {
+        if item > 10 {
+            total += item * 2;
+        } else if item > 0 {
+            total += item + 1;
+        } else {
+            total -= item;
+        }
+    }
+    total
+}
+"#;
+        let body_a_commented = r#"// Equivalent PR with comments & whitespace
+pub fn compute(
+    values: &[i64]
+) -> i64 {
+    let mut total = 0;
+    for &item in values {
+        if item > 10 {
+            total += item * 2; // double
+        } else if item > 0 {
+            total += item + 1;
+        } else {
+            total -= item;
+        }
+    }
+    total
+}
+"#;
+        let body_renamed = r#"pub fn compute(items: &[i64]) -> i64 {
+    let mut acc = 0;
+    for &elem in items {
+        if elem > 99 {
+            acc += elem * 3;
+        } else if elem > 0 {
+            acc += elem + 5;
+        } else {
+            acc -= elem;
+        }
+    }
+    acc
+}
+"#;
+
+        let commit_pr = |branch: &str, src: &str| -> String {
+            git_in(repo, &["checkout", "-q", "-B", branch, &base]);
+            write(repo, "calc.rs", src);
+            git_in(repo, &["add", "calc.rs"]);
+            git_in(repo, &["commit", "-q", "-m", branch]);
+            let sha = git_stdout(repo, &["rev-parse", "HEAD"]).trim().to_string();
+            git_in(repo, &["checkout", "-q", "main"]);
+            sha
+        };
+
+        let sha10 = commit_pr("pr-10", body_a);
+        let sha11 = commit_pr("pr-11", body_a);
+        let sha12 = commit_pr("pr-12", body_a_commented);
+        let sha13 = commit_pr("pr-13", body_renamed);
+
+        let inputs = vec![
+            PrTriageBatchItemInput {
+                number: 10,
+                base_ref: Some(base.clone()),
+                head_ref: None,
+                head_oid: Some(sha10),
+            },
+            PrTriageBatchItemInput {
+                number: 11,
+                base_ref: Some(base.clone()),
+                head_ref: None,
+                head_oid: Some(sha11),
+            },
+            PrTriageBatchItemInput {
+                number: 12,
+                base_ref: Some(base.clone()),
+                head_ref: None,
+                head_oid: Some(sha12),
+            },
+            PrTriageBatchItemInput {
+                number: 13,
+                base_ref: Some(base),
+                head_ref: None,
+                head_oid: Some(sha13),
+            },
+        ];
+
+        let report = triage_pr_batch_with_store(
+            &repo.to_string_lossy(),
+            &inputs,
+            Duration::from_secs(10),
+            0,
+            None,
+        )
+        .expect("batch triage report");
+
+        let det = report
+            .duplicate_clusters
+            .iter()
+            .find(|c| c.deterministic)
+            .expect("deterministic cluster");
+        assert_eq!(det.match_kind, DedupMatchKind::Type1Exact);
+        assert_eq!(det.canonical_id, "10");
+        assert_eq!(det.member_ids, vec!["10", "11", "12"]);
+
+        let adv = report
+            .duplicate_clusters
+            .iter()
+            .find(|c| !c.deterministic)
+            .expect("advisory Type-2 cluster");
+        assert_eq!(adv.match_kind, DedupMatchKind::Type2Structural);
+        assert_eq!(adv.canonical_id, "10");
+        assert_eq!(adv.member_ids, vec!["10", "13"]);
+
+        let entry12 = report.items.iter().find(|e| e.number == 12).unwrap();
+        assert_eq!(entry12.duplicate_of, Some(10));
+        assert_eq!(
+            entry12.duplicate_match_kind,
+            Some(DedupMatchKind::Type1Exact)
+        );
+
+        let entry13 = report.items.iter().find(|e| e.number == 13).unwrap();
+        assert_eq!(entry13.duplicate_of, Some(10));
+        assert_eq!(
+            entry13.duplicate_match_kind,
+            Some(DedupMatchKind::Type2Structural)
+        );
     }
 }

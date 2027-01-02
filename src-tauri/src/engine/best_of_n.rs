@@ -12,6 +12,9 @@
 
 use crate::ci_local::{redefined_checks, run_ci_local_since, CiLocalReport};
 use crate::engine::conflict_service::auto_resolved_note;
+use crate::engine::diff_dedup::{
+    cluster_diff_candidates, DedupCluster, DedupMatchKind, DiffCandidate, DEFAULT_TYPE3_THRESHOLD,
+};
 use crate::engine::git_cli::{
     git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
 };
@@ -41,7 +44,7 @@ use crate::ipc_error::CommandError;
 #[cfg(feature = "gui")]
 use crate::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -369,6 +372,13 @@ pub struct ComparisonRow {
     pub cost_usd: f64,
     pub score: f64,
     pub rationale: String,
+    /// Canonical candidate id when this lane matches another candidate via
+    /// Stage-1 `patch_id` or Stage-2 AST deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
+    /// Match kind classifying the relationship to `duplicate_of`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_match_kind: Option<DedupMatchKind>,
 }
 
 /// Structured comparison matrix across all candidate lanes of a race.
@@ -380,6 +390,10 @@ pub struct ComparisonMatrix {
     pub recommended_winner_id: Option<String>,
     pub tie_break_rule: String,
     pub rows: Vec<ComparisonRow>,
+    /// Local deterministic (`PatchId`, `Type1Exact`) and advisory
+    /// (`Type2Structural`, `Type3NearClone`) duplicate clusters across candidates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_clusters: Vec<DedupCluster>,
 }
 
 /// Full state of a Best-of-N race.
@@ -2858,6 +2872,8 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             cost_usd: c.metrics.cost_usd,
             score: c.score.composite_score,
             rationale: c.score.rationale.clone(),
+            duplicate_of: None,
+            duplicate_match_kind: None,
         })
         .collect();
 
@@ -2869,6 +2885,8 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
     for (idx, row) in rows.iter_mut().enumerate() {
         row.rank = idx + 1;
     }
+
+    let duplicate_clusters = annotate_duplicate_candidates(race, &mut rows);
 
     let recommended_winner_id = rows
         .iter()
@@ -2886,7 +2904,73 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
         recommended_winner_id,
         tie_break_rule: "ci_passed > affected tests passed > unverified > ci_failed; then lower diff churn, lower USD cost, faster duration".to_string(),
         rows,
+        duplicate_clusters,
     }
+}
+
+/// Clusters non-retired Best-of-N candidates strictly against local Git objects
+/// and annotates duplicate rows with their highest-ranked canonical peer.
+fn annotate_duplicate_candidates(
+    race: &BestOfNRace,
+    rows: &mut [ComparisonRow],
+) -> Vec<DedupCluster> {
+    let repo = Path::new(&race.repo_path);
+    if race.base_oid.is_empty() || !repo.exists() {
+        return Vec::new();
+    }
+
+    let rank_by_id: HashMap<String, usize> = rows
+        .iter()
+        .map(|r| (r.candidate_id.clone(), r.rank))
+        .collect();
+
+    let candidates: Vec<DiffCandidate> = rows
+        .iter()
+        .filter(|r| r.status != CandidateStatus::Retired && !r.branch.is_empty())
+        .filter(|r| git_text(repo, &["rev-parse", "--verify", &r.branch]).is_ok())
+        .map(|r| DiffCandidate {
+            id: r.candidate_id.clone(),
+            base_rev: race.base_oid.clone(),
+            head_rev: r.branch.clone(),
+        })
+        .collect();
+
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+
+    let Ok(report) = cluster_diff_candidates(repo, &candidates, DEFAULT_TYPE3_THRESHOLD) else {
+        return Vec::new();
+    };
+
+    let mut all_clusters =
+        Vec::with_capacity(report.deterministic_clusters.len() + report.advisory_clusters.len());
+    for mut cluster in report
+        .deterministic_clusters
+        .into_iter()
+        .chain(report.advisory_clusters.into_iter())
+    {
+        cluster
+            .member_ids
+            .sort_by_key(|id| rank_by_id.get(id).copied().unwrap_or(usize::MAX));
+        if let Some(first) = cluster.member_ids.first() {
+            cluster.canonical_id = first.clone();
+        }
+        for member_id in cluster.member_ids.iter().skip(1) {
+            if let Some(row) = rows.iter_mut().find(|r| &r.candidate_id == member_id) {
+                let should_set = match row.duplicate_match_kind {
+                    None => true,
+                    Some(prev) => !prev.is_deterministic() && cluster.deterministic,
+                };
+                if should_set {
+                    row.duplicate_of = Some(cluster.canonical_id.clone());
+                    row.duplicate_match_kind = Some(cluster.match_kind);
+                }
+            }
+        }
+        all_clusters.push(cluster);
+    }
+    all_clusters
 }
 
 /// Read-only ephemeral tree snapshot of a candidate worktree synthesized inside
@@ -6269,5 +6353,143 @@ read wait_eof
                 cand.worktree_path
             );
         }
+    }
+
+    #[test]
+    fn build_comparison_matrix_groups_duplicate_and_near_clone_candidates() {
+        let (_dir, root) = init_repo();
+        std::fs::write(
+            root.join("calc.rs"),
+            "pub fn compute(values: &[i64]) -> i64 {\n    0\n}\n",
+        )
+        .unwrap();
+        git(&root, &["add", "calc.rs"]);
+        git(&root, &["commit", "-m", "add calc.rs"]);
+
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+        let wt_parent = root.join(".gitpulse").join("races");
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Dedup matrix",
+                "Implement compute",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Cand 1".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Cand 2".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Cand 3".into(),
+                        provider: "gemini".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Cand 4".into(),
+                        provider: "custom".into(),
+                        model: None,
+                    },
+                ],
+                Some(&wt_parent),
+            )
+            .expect("create race");
+
+        let body_a = r#"pub fn compute(values: &[i64]) -> i64 {
+    let mut total = 0;
+    for &item in values {
+        if item > 10 {
+            total += item * 2;
+        } else if item > 0 {
+            total += item + 1;
+        } else {
+            total -= item;
+        }
+    }
+    total
+}
+"#;
+        let body_a_commented = r#"// Formatting and comment variant
+pub fn compute(
+    values: &[i64]
+) -> i64 {
+    let mut total = 0;
+    for &item in values {
+        if item > 10 {
+            total += item * 2; // double
+        } else if item > 0 {
+            total += item + 1;
+        } else {
+            total -= item;
+        }
+    }
+    total
+}
+"#;
+        let body_renamed = r#"pub fn compute(items: &[i64]) -> i64 {
+    let mut acc = 0;
+    for &elem in items {
+        if elem > 99 {
+            acc += elem * 3;
+        } else if elem > 0 {
+            acc += elem + 5;
+        } else {
+            acc -= elem;
+        }
+    }
+    acc
+}
+"#;
+
+        for (cand, src, msg) in [
+            (&race.candidates[0], body_a, "cand 1 impl"),
+            (&race.candidates[1], body_a, "cand 2 identical patch"),
+            (
+                &race.candidates[2],
+                body_a_commented,
+                "cand 3 type1 variant",
+            ),
+            (&race.candidates[3], body_renamed, "cand 4 type2 rename"),
+        ] {
+            let wt = Path::new(&cand.worktree_path);
+            std::fs::write(wt.join("calc.rs"), src).unwrap();
+            git(wt, &["add", "calc.rs"]);
+            git(wt, &["commit", "-m", msg]);
+        }
+
+        let matrix = coordinator
+            .comparison_matrix(&race.id)
+            .expect("comparison matrix");
+
+        let det = matrix
+            .duplicate_clusters
+            .iter()
+            .find(|c| c.deterministic)
+            .expect("deterministic duplicate cluster");
+        assert_eq!(det.match_kind, DedupMatchKind::Type1Exact);
+        assert_eq!(det.member_ids.len(), 3);
+
+        let adv = matrix
+            .duplicate_clusters
+            .iter()
+            .find(|c| !c.deterministic)
+            .expect("advisory Type-2 structural cluster");
+        assert_eq!(adv.match_kind, DedupMatchKind::Type2Structural);
+        assert!(adv.member_ids.contains(&race.candidates[3].id));
+
+        let cand4_row = matrix
+            .rows
+            .iter()
+            .find(|r| r.candidate_id == race.candidates[3].id)
+            .expect("cand 4 row");
+        assert_eq!(
+            cand4_row.duplicate_match_kind,
+            Some(DedupMatchKind::Type2Structural)
+        );
     }
 }

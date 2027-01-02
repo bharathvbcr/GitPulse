@@ -3,7 +3,10 @@
 
 import { get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+import type { DedupCluster, DedupMatchKind } from "../diff/dedupTypes";
 import { isTauri } from "../platform";
+
+export type { DedupCluster, DedupMatchKind };
 
 /**
  * GitPulse's Lappi switches (`src-tauri/src/lappi`), all off by default.
@@ -148,6 +151,8 @@ export interface PrTriageBatchEntry {
   budget_exhausted: boolean;
   advisor_status: string;
   advisory_label: string | null;
+  duplicate_of?: number;
+  duplicate_match_kind?: DedupMatchKind;
 }
 
 export interface PrTriageBatchReport {
@@ -157,6 +162,7 @@ export interface PrTriageBatchReport {
   truncated: boolean;
   elapsed_ms: number;
   generated_at: string;
+  duplicate_clusters?: DedupCluster[];
 }
 
 /** Mirrors `LappiSettings::default` in Rust: all off. */
