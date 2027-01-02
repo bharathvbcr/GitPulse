@@ -364,10 +364,24 @@ impl CampaignDag {
         false
     }
 
-    /// What may run agents: one chain, each step after the one before it,
-    /// starting with an author and ending with a verifier. Only then is there
-    /// one commit that holds everything, is checked as a whole and lands by one
-    /// fast-forward.
+    /// Returns all terminal `Verifier` nodes (nodes with no dependents) in
+    /// deterministic DAG order.
+    pub fn terminal_verifiers(&self) -> Vec<&CampaignNode> {
+        let depended_on: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .flat_map(|n| n.depends_on.iter().map(String::as_str))
+            .collect();
+        self.nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Verifier && !depended_on.contains(n.id.as_str()))
+            .collect()
+    }
+
+    /// What may run agents: an acyclic graph of 2 to [`MAX_CAMPAIGN_STEPS`]
+    /// steps with one or more terminal `Verifier` nodes where every `Author`
+    /// node reaches at least one `Verifier` node, and no node fans in multiple
+    /// upstream dependencies (each parallel branch lands via `LandQueue`).
     pub fn check_runnable(&self) -> Result<(), String> {
         let steps = self.nodes.len();
         if !(2..=MAX_CAMPAIGN_STEPS).contains(&steps) {
@@ -375,22 +389,71 @@ impl CampaignDag {
                 "A campaign runs 2 to {MAX_CAMPAIGN_STEPS} steps, not {steps}."
             ));
         }
-        let chained = self.nodes.iter().enumerate().all(|(i, node)| match i {
-            0 => node.depends_on.is_empty(),
-            _ => node.depends_on.len() == 1 && node.depends_on[0] == self.nodes[i - 1].id,
-        });
-        if !chained {
-            return Err(
-                "A campaign's steps run one after the other: each depends on the one before it alone."
-                    .to_string(),
-            );
+        self.validate().map_err(|e| e.to_string())?;
+
+        for node in &self.nodes {
+            if node.depends_on.len() > 1 {
+                return Err(format!(
+                    "Step '{}' depends on {} steps; diamond fan-in is not supported (each parallel branch must land through LandQueue).",
+                    node.id,
+                    node.depends_on.len()
+                ));
+            }
+            if node.role == NodeRole::Verifier && node.depends_on.is_empty() {
+                return Err(format!(
+                    "Verifier step '{}' must depend on an upstream step to verify.",
+                    node.id
+                ));
+            }
         }
-        if self.nodes[0].role != NodeRole::Author
-            || self.nodes[steps - 1].role != NodeRole::Verifier
-        {
-            return Err(
-                "A campaign starts with an author step and ends with a verifier step.".to_string(),
-            );
+
+        let authors: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Author)
+            .collect();
+        if authors.is_empty() {
+            return Err("A campaign requires at least one author step.".to_string());
+        }
+
+        let depended_on: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .flat_map(|n| n.depends_on.iter().map(String::as_str))
+            .collect();
+        let terminals: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| !depended_on.contains(n.id.as_str()))
+            .collect();
+        if terminals.is_empty() {
+            return Err("A campaign requires at least one terminal verifier step.".to_string());
+        }
+        for terminal in &terminals {
+            if terminal.role != NodeRole::Verifier {
+                return Err(format!(
+                    "Terminal step '{}' is an author without a downstream verifier.",
+                    terminal.id
+                ));
+            }
+        }
+
+        let verifiers: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Verifier)
+            .collect();
+        if verifiers.is_empty() {
+            return Err("A campaign requires at least one verifier step.".to_string());
+        }
+        for author in &authors {
+            let gated = verifiers.iter().any(|v| self.reaches(&author.id, &v.id));
+            if !gated {
+                return Err(format!(
+                    "Author step '{}' is not gated by any verifier step.",
+                    author.id
+                ));
+            }
         }
         Ok(())
     }
@@ -803,6 +866,89 @@ impl CampaignDagSupervisor {
             landed_oid,
             true,
         )?)
+    }
+
+    /// Resets an interrupted (`Running`, `Failed`, or `Blocked`) node back to
+    /// `Pending` during crash recovery, releasing any stale write leases and
+    /// recording a `node_recovered_reset` bulletin entry.
+    pub fn reset_node_for_retry(
+        &mut self,
+        node_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<BulletinEntry, CampaignDagError> {
+        let idx = self
+            .dag
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id)
+            .ok_or_else(|| CampaignDagError::UnknownNode(node_id.to_string()))?;
+        let status = self.dag.nodes[idx].status;
+        if !matches!(
+            status,
+            NodeStatus::Running | NodeStatus::Failed | NodeStatus::Blocked
+        ) {
+            return Err(CampaignDagError::InvalidTransition {
+                node_id: node_id.to_string(),
+                from: status,
+                expected: NodeStatus::Running,
+            });
+        }
+        let _ = self.controller.release_lane_leases(node_id);
+        let node_mut = &mut self.dag.nodes[idx];
+        node_mut.status = NodeStatus::Pending;
+        node_mut.error = None;
+        node_mut.started_at_ms = None;
+        node_mut.finished_at_ms = None;
+        node_mut.proposal_id = None;
+        self.dag.updated_at_ms = now_ms;
+        let entry = self
+            .controller
+            .post_bulletin(node_id, "node_recovered_reset", reason)?;
+        Ok(entry)
+    }
+
+    /// Adopts a verified clean pre-crash commit on an interrupted `Author`
+    /// node (`Running` or `Failed`), transitioning it to `Passed` and posting a
+    /// `node_recovered_adopted` bulletin entry.
+    pub fn adopt_recovered_author(
+        &mut self,
+        node_id: &str,
+        commit_oid: &str,
+        now_ms: u64,
+    ) -> Result<BulletinEntry, CampaignDagError> {
+        let idx = self
+            .dag
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id)
+            .ok_or_else(|| CampaignDagError::UnknownNode(node_id.to_string()))?;
+        let status = self.dag.nodes[idx].status;
+        if !matches!(status, NodeStatus::Running | NodeStatus::Failed) {
+            return Err(CampaignDagError::InvalidTransition {
+                node_id: node_id.to_string(),
+                from: status,
+                expected: NodeStatus::Running,
+            });
+        }
+        validate_revision_oid(commit_oid)?;
+        {
+            let node_mut = &mut self.dag.nodes[idx];
+            node_mut.status = NodeStatus::Passed;
+            node_mut.error = None;
+            node_mut.started_at_ms.get_or_insert(now_ms);
+            node_mut.finished_at_ms = Some(now_ms);
+        }
+        self.run
+            .commits
+            .insert(node_id.to_string(), commit_oid.to_string());
+        self.dag.updated_at_ms = now_ms;
+        let entry = self.controller.post_bulletin(
+            node_id,
+            "node_recovered_adopted",
+            &format!("adopted clean pre-crash commit {commit_oid}"),
+        )?;
+        Ok(entry)
     }
 
     /// Marks the campaign landed after the adversarial `Verifier` gate passes

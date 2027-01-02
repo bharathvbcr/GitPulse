@@ -13,8 +13,9 @@ use super::dag::{
 use super::replay_bundle::{
     export_replay_bundle, PolicyVerdictEntry, ReplayBundleRequest, ToolTraceEntry,
 };
+use super::runner::check_launcher;
 #[cfg(feature = "gui")]
-use super::runner::{check_launcher, shared_campaign_runner};
+use super::runner::shared_campaign_runner;
 #[cfg(feature = "gui")]
 use crate::commands::off_thread;
 use crate::engine::git_cli::{git_text, validate_repo};
@@ -86,7 +87,6 @@ pub struct ReplayBundleExport {
     pub bundle_json: String,
 }
 
-#[cfg(feature = "gui")]
 fn parse_role(raw: &str) -> Result<NodeRole, CommandError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "author" => Ok(NodeRole::Author),
@@ -167,19 +167,39 @@ fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
     let mut notes = vec!["Nothing has landed.".to_string()];
     if status == "verified" {
         let short = |oid: &str| oid.get(..12).unwrap_or(oid).to_string();
-        let verified = sup
-            .dag
-            .nodes
-            .last()
-            .and_then(|n| sup.run.commits.get(&n.id));
-        if let (Some(commit), Some(target)) = (verified, &sup.run.target_branch) {
-            let (base, commit) = (short(&sup.dag.base_oid), short(commit));
-            notes.push(format!(
-                "Land fast-forwards {target} from {base} to the verified commit {commit}. The repository's checks run the changed code on this computer."
-            ));
-            notes.push(format!(
-                "To read the change first: git diff {base} {commit}"
-            ));
+        let terminals = sup.dag.terminal_verifiers();
+        if let Some(target) = &sup.run.target_branch {
+            let base = short(&sup.dag.base_oid);
+            if terminals.len() <= 1 {
+                let verified = terminals
+                    .first()
+                    .and_then(|n| sup.run.commits.get(&n.id))
+                    .or_else(|| {
+                        sup.dag
+                            .nodes
+                            .last()
+                            .and_then(|n| sup.run.commits.get(&n.id))
+                    });
+                if let Some(commit) = verified {
+                    let commit = short(commit);
+                    notes.push(format!(
+                        "Land fast-forwards {target} from {base} to the verified commit {commit}. The repository's checks run the changed code on this computer."
+                    ));
+                    notes.push(format!(
+                        "To read the change first: git diff {base} {commit}"
+                    ));
+                }
+            } else {
+                let verified_commits: Vec<String> = terminals
+                    .iter()
+                    .filter_map(|n| sup.run.commits.get(&n.id).map(|c| short(c)))
+                    .collect();
+                notes.push(format!(
+                    "Land submits {} verified branches ({}) to LandQueue onto {target} from {base}. The repository's checks run the combined change on this computer.",
+                    verified_commits.len(),
+                    verified_commits.join(", ")
+                ));
+            }
         }
     }
     for node in &sup.dag.nodes {
@@ -202,7 +222,12 @@ fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
     if status == "waiting" {
         notes.push(added_since_the_step(sup));
     }
-    if status != "verified" && status != "waiting" {
+    if status == "interrupted" {
+        notes.push(
+            "This campaign was interrupted. Start or resume it to adopt clean commits or reset dirty worktrees and continue."
+                .to_string(),
+        );
+    } else if status != "verified" && status != "waiting" {
         notes.push(
             "A started campaign does not run again. To try again, create a new one.".to_string(),
         );
@@ -243,9 +268,10 @@ fn added_since_the_step(sup: &CampaignDagSupervisor) -> String {
     else {
         return UNREADABLE.to_string();
     };
-    let input = match index.checked_sub(1) {
+    let node = &sup.dag.nodes[index];
+    let input = match node.depends_on.first() {
         None => Some(&sup.dag.base_oid),
-        Some(before) => sup.run.commits.get(&sup.dag.nodes[before].id),
+        Some(dep) => sup.run.commits.get(dep),
     };
     let (Some(input), Some(lane)) = (input, &sup.dag.nodes[index].worktree_path) else {
         return UNREADABLE.to_string();
@@ -333,7 +359,6 @@ pub(crate) fn current_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
     to_dag_view(sup, live)
 }
 
-#[cfg(feature = "gui")]
 fn slug_campaign_id(title: &str, ms: u64) -> String {
     let mut slug: String = title
         .chars()
@@ -377,6 +402,65 @@ pub async fn cmd_campaign_list(
     .await
 }
 
+/// Validates, initializes, and persists a new draft Campaign DAG without
+/// starting or landing it. Shared by desktop IPC, direct CLI, and MCP draft creation.
+pub fn create_campaign_draft(
+    repo_path: &str,
+    title: String,
+    max_parallel: usize,
+    nodes: Vec<CampaignNodeSpec>,
+) -> Result<CampaignDagSupervisor, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let base_oid = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
+    let ms = ids::now_millis();
+    let id = slug_campaign_id(&title, ms);
+    let mut dag_nodes = Vec::with_capacity(nodes.len());
+    for spec in nodes {
+        let role = parse_role(&spec.role)?;
+        check_launcher(&spec.launcher)?;
+        let task_id = spec
+            .task_id
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| spec.id.clone());
+        dag_nodes.push(CampaignNode {
+            id: spec.id,
+            title: spec.title,
+            task_id,
+            depends_on: spec.depends_on,
+            launcher: spec.launcher,
+            role,
+            status: NodeStatus::Pending,
+            proposal_id: None,
+            lease_scopes: Vec::new(),
+            error: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            branch: None,
+            worktree_path: None,
+        });
+    }
+    let dag = CampaignDag {
+        id,
+        title,
+        repo_path: repo.to_string_lossy().into_owned(),
+        base_oid,
+        max_concurrency: max_parallel,
+        nodes: dag_nodes,
+        created_at_ms: ms,
+        updated_at_ms: ms,
+    };
+    dag.check_runnable().map_err(CommandError::plain)?;
+    let mut sup =
+        CampaignDagSupervisor::new(dag).map_err(|e| CommandError::plain(e.to_string()))?;
+    sup.run.target_branch = git_text(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    crate::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, ms);
+    save_supervisor(&sup).map_err(|e| CommandError::plain(e.to_string()))?;
+    Ok(sup)
+}
+
 /// Validates, initializes, and persists a new Campaign DAG on the Task Board.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
@@ -389,54 +473,7 @@ pub async fn cmd_campaign_create(
 ) -> Result<CampaignDagView, IpcError> {
     shared_campaign_runner().ensure_tauri_emitter(&app);
     off_thread(move || {
-        let repo = validate_repo(&repo_path)?;
-        let base_oid = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-        let ms = ids::now_millis();
-        let id = slug_campaign_id(&title, ms);
-        let mut dag_nodes = Vec::with_capacity(nodes.len());
-        for spec in nodes {
-            let role = parse_role(&spec.role)?;
-            check_launcher(&spec.launcher)?;
-            let task_id = spec
-                .task_id
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| spec.id.clone());
-            dag_nodes.push(CampaignNode {
-                id: spec.id,
-                title: spec.title,
-                task_id,
-                depends_on: spec.depends_on,
-                launcher: spec.launcher,
-                role,
-                status: NodeStatus::Pending,
-                proposal_id: None,
-                lease_scopes: Vec::new(),
-                error: None,
-                started_at_ms: None,
-                finished_at_ms: None,
-                branch: None,
-                worktree_path: None,
-            });
-        }
-        let dag = CampaignDag {
-            id,
-            title,
-            repo_path: repo.to_string_lossy().into_owned(),
-            base_oid,
-            max_concurrency: max_parallel,
-            nodes: dag_nodes,
-            created_at_ms: ms,
-            updated_at_ms: ms,
-        };
-        dag.check_runnable().map_err(CommandError::plain)?;
-        let mut sup =
-            CampaignDagSupervisor::new(dag).map_err(|e| CommandError::plain(e.to_string()))?;
-        sup.run.target_branch = git_text(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        crate::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, ms);
-        save_supervisor(&sup).map_err(|e| CommandError::plain(e.to_string()))?;
+        let sup = create_campaign_draft(&repo_path, title, max_parallel, nodes)?;
         Ok(current_view(&sup))
     })
     .await

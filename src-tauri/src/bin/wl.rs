@@ -33,6 +33,7 @@ SUBCOMMANDS:\n\
     workspace <export|import|rebind|...>     Move task, ledger, terminal and index state offline\n\
     a2a <host|export|import|peers>           Carry agent messages between two clones as packets\n\
     best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
+    campaign <list|status|create|start|land|cancel>  Run and land Campaign DAGs directly\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
 \n\
 OPTIONS:\n\

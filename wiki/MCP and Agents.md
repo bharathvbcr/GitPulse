@@ -123,7 +123,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/WayLo
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tools** on `main` (`100 waylode_*` + `13 devmap_*`, or 100 with `WAYLODE_MCP_NO_DEVMAP=1`); all 100 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **116 tools** on `main` (`103 waylode_*` + `13 devmap_*`, or 103 with `WAYLODE_MCP_NO_DEVMAP=1`); all 103 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -157,7 +157,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tool
 | `waylode_thread_delegate`, `waylode_thread_status`, `waylode_thread_wait`, `waylode_thread_message`, `waylode_thread_stop` | From a Manvi thread only: hand work or a review to other Manvi threads, each in a worktree of its own, read or wait for their results, send them more, and stop them. Results also arrive in the parent thread on their own; only the person answers a delegated thread's requests |
 | `waylode_kickoff_agent`, `waylode_agent_register` / `waylode_agent_deregister` / `_peers` / `_send` / `_inbox` / `_wait`, `waylode_session_teardown` | Orchestrate supervised agent sessions (`waylode_kickoff_agent`), manage peer registrations and bounded peer-to-peer A2A messaging across worktrees (including idempotent wrap-up deregistration via `waylode_agent_deregister`), and safely tear down idle/kickoff terminal sessions or managed runs on wrap-up (`waylode_session_teardown`) |
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
-| `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |
+| `waylode_campaign_audit`, `waylode_campaign_list`, `waylode_campaign_status`, `waylode_campaign_create` | Inspect formal campaign invariants (`waylode_campaign_audit`), list persisted Campaign DAGs (`waylode_campaign_list`), read a campaign's DAG/node status (`waylode_campaign_status`), and draft a validated Campaign DAG without executing it (`waylode_campaign_create`); starting, resuming, and landing campaigns remain human-invoked |
 
 Prompts: `waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief` (legacy `gitpulse_*` prompt names also resolve).
 

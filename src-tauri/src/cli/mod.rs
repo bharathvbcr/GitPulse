@@ -5,6 +5,7 @@
 
 pub mod a2a;
 pub mod best_of_n;
+pub mod campaign;
 pub mod conflict;
 pub mod daemon;
 pub mod doctor;
@@ -44,6 +45,7 @@ pub enum CliCommand {
         repo: Option<String>,
     },
     BestOfN(best_of_n::BestOfNCommand),
+    Campaign(campaign::CampaignCommand),
     Conflict(conflict::ConflictCommand),
     Proposals(proposals::ProposalsCommand),
     Workspace(workspace::WorkspaceCommand),
@@ -127,6 +129,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         })),
         "daemon" => Some(parse_daemon(rest)),
         "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
+        "campaign" => Some(campaign::parse(rest).map(CliCommand::Campaign)),
         "conflict" => Some(conflict::parse(rest).map(CliCommand::Conflict)),
         "proposals" => Some(proposals::parse(rest).map(CliCommand::Proposals)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
@@ -314,6 +317,7 @@ fn run(cmd: CliCommand) -> i32 {
             repo,
         } => daemon::run(serve_stdio, listen, socket.as_deref(), repo.as_deref()),
         CliCommand::BestOfN(sub) => best_of_n::run(sub),
+        CliCommand::Campaign(sub) => campaign::run(sub),
         CliCommand::Conflict(sub) => conflict::run(sub),
         CliCommand::Proposals(sub) => proposals::run(sub),
         CliCommand::Workspace(sub) => workspace::run(sub),
