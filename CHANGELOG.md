@@ -20,6 +20,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
+  again.** It could fail with "index.lock: File exists", because Windows gave another
+  place for the file being deleted.
 - **One agent can no longer change what another has through a claim transfer, an inbox
   or a registration.** `waylode_claim_transfer` moved the receiver's lane to the
   `worktree_path` it was given, and one that did not exist dropped every claim that
