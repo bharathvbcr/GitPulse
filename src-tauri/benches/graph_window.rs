@@ -761,6 +761,8 @@ fn main() {
         handle: None,
         total_rows: None,
         max_lane: None,
+        provisional: false,
+        commit_graph_state: None,
     };
 
     // Interleaved null A/A pair to establish the host noise floor in nanoseconds.

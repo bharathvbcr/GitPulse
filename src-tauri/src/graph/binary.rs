@@ -20,6 +20,7 @@ use crate::graph::{
     CollapsedLinearRun, CommitGraphSlice, CrossingEdge, LaneConnection, RefDecoration,
     SolvedCommitRow, SolvedGraph, SupernodeMetadata, VisualCommitRow,
 };
+use crate::storage::commit_graph::CommitGraphState;
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,10 @@ pub struct GraphPayloadMeta {
     pub boundary_active_lane_colors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crossing_edges: Vec<CrossingEdge>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_graph_state: Option<CommitGraphState>,
 }
 
 fn is_empty_slice<T>(slice: &[T]) -> bool {
@@ -114,6 +119,10 @@ struct MetaTail<'a> {
     supernodes: Vec<(u32, &'a SupernodeMetadata)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     collapsed_runs: Vec<(u32, &'a CollapsedLinearRun)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provisional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit_graph_state: Option<CommitGraphState>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -150,6 +159,10 @@ struct OwnedMetaTail {
     supernodes: Vec<(u32, SupernodeMetadata)>,
     #[serde(default)]
     collapsed_runs: Vec<(u32, CollapsedLinearRun)>,
+    #[serde(default)]
+    provisional: bool,
+    #[serde(default)]
+    commit_graph_state: Option<CommitGraphState>,
 }
 
 /// One lane-lifecycle segment replacing per-row `active_lanes` / `active_lane_colors`.
@@ -827,6 +840,8 @@ fn encode_graph_binary_inner_with_threshold<R: GraphRowFields>(
         crossing_edges: &meta.crossing_edges,
         supernodes,
         collapsed_runs,
+        provisional: meta.provisional,
+        commit_graph_state: meta.commit_graph_state,
     };
     let meta_json = serde_json::to_vec(&meta_tail).expect("serialize graph metadata tail");
 
@@ -1599,6 +1614,8 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
             boundary_active_lanes: tail.boundary_active_lanes,
             boundary_active_lane_colors: tail.boundary_active_lane_colors,
             crossing_edges: tail.crossing_edges,
+            provisional: tail.provisional,
+            commit_graph_state: tail.commit_graph_state,
         },
         row_count,
         conn_count,
