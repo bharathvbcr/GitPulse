@@ -592,7 +592,47 @@ mod tests {
                 workspace::WorkspaceCommand::Rebind {
                     old_root: "/vm-a/repo".into(),
                     new_root: "/vm-b/repo".into(),
+                    old_common_git_dir: None,
                     config_dir: Some("/vm-b/config".into()),
+                    json: false,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "rebind",
+                "--old-root",
+                "/vm-a/wt",
+                "--new-root",
+                "/vm-b/repo",
+                "--old-common-git-dir",
+                "/vm-a/repo/.git",
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Rebind {
+                    old_root: "/vm-a/wt".into(),
+                    new_root: "/vm-b/repo".into(),
+                    old_common_git_dir: Some("/vm-a/repo/.git".into()),
+                    config_dir: None,
+                    json: false,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "rebind",
+                "--old-root=/vm-a/wt",
+                "--new-root=/vm-b/repo",
+                "--old-common-git-dir=/vm-a/repo/.git",
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Rebind {
+                    old_root: "/vm-a/wt".into(),
+                    new_root: "/vm-b/repo".into(),
+                    old_common_git_dir: Some("/vm-a/repo/.git".into()),
+                    config_dir: None,
                     json: false,
                 }
             )))

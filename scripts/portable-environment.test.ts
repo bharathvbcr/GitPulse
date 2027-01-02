@@ -144,7 +144,7 @@ describe.skipIf(process.platform !== "linux")("scripts/cloud/portable.sh", () =>
     expect(existsSync(path.join(m.dest, ".git/hooks/post-checkout"))).toBe(false);
     expect(m.calls().slice(1)).toEqual([
       expect.stringMatching(/^workspace\|import\|--archive\|.*state\.tar\|--repo\|.*\/b\/work\/my repo\|--no-replace\|$/),
-      `workspace|rebind|--old-root|${m.repo}|--new-root|${m.dest}|`,
+      `workspace|rebind|--old-root|${m.repo}|--new-root|${m.dest}|--old-common-git-dir|${path.join(m.repo, ".git")}|`,
     ]);
     expect(upped.out).toContain(`waylode-mcp trust ${m.dest}`);
   }, BUDGET);
@@ -841,5 +841,51 @@ describe.skipIf(process.platform !== "linux")("scripts/cloud/portable.sh", () =>
     const done = up("/usr/bin");
     expect(done.status, done.err).toBe(0);
     expect(done.out).toContain(`ready: ${m.dest}`);
+  }, BUDGET);
+
+  it("packs a linked worktree with its common Git dir and passes --old-common-git-dir on up", () => {
+    const m = machines();
+    const lane = path.join(m.dir, "a/linked lane");
+    m.git(m.repo, "worktree", "add", "-q", "-b", "agent/linked", lane, "main");
+    writeFileSync(path.join(lane, "file.txt"), "from linked worktree\n");
+    m.git(lane, "commit", "-q", "-am", "linked commit");
+
+    const packed = m.run("a", ["pack", "--repo", lane, "--bin-dir", m.suite, "--out", m.bundle]);
+    expect(packed.status, packed.err).toBe(0);
+
+    // Verify manifest carries format=1, source_root, and source_common_git_dir.
+    const manifestResult = spawnSync("tar", ["-xOf", m.bundle, "waylode-portable/manifest"], { encoding: "utf8" });
+    expect(manifestResult.status, manifestResult.stderr).toBe(0);
+    const manifestLines = manifestResult.stdout.trim().split("\n");
+    expect(manifestLines).toContain("format=1");
+    expect(manifestLines).toContain(`source_root=${lane}`);
+    expect(manifestLines).toContain(`source_common_git_dir=${path.join(m.repo, ".git")}`);
+
+    const upped = m.up();
+    expect(upped.status, upped.err).toBe(0);
+    expect(m.git(m.dest, "symbolic-ref", "HEAD")).toBe("refs/heads/agent/linked");
+    expect(m.git(m.dest, "log", "-1", "--format=%s")).toBe("linked commit");
+    expect(m.calls().slice(1)).toEqual([
+      expect.stringMatching(/^workspace\|import\|--archive\|.*state\.tar\|--repo\|.*\/b\/work\/my repo\|--no-replace\|$/),
+      `workspace|rebind|--old-root|${lane}|--new-root|${m.dest}|--old-common-git-dir|${path.join(m.repo, ".git")}|`,
+    ]);
+
+    // Older format=1 bundles without source_common_git_dir still restore without --old-common-git-dir.
+    forge(m.bundle, (inside) => {
+      const manifestPath = path.join(inside, "manifest");
+      const filtered = readFileSync(manifestPath, "utf8")
+        .split("\n")
+        .filter((line) => !line.startsWith("source_common_git_dir="))
+        .join("\n");
+      writeFileSync(manifestPath, filtered);
+    });
+    const destLegacy = path.join(m.dir, "b/work/legacy repo");
+    const beforeLegacy = m.calls().length;
+    const legacyUp = m.run("b", ["up", m.bundle, "--dest", destLegacy, "--bin-dir", m.binB]);
+    expect(legacyUp.status, legacyUp.err).toBe(0);
+    expect(m.calls().slice(beforeLegacy)).toEqual([
+      expect.stringMatching(/^workspace\|import\|--archive\|.*state\.tar\|--repo\|.*\/b\/work\/legacy repo\|--no-replace\|$/),
+      `workspace|rebind|--old-root|${lane}|--new-root|${destLegacy}|`,
+    ]);
   }, BUDGET);
 });

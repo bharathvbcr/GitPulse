@@ -572,6 +572,14 @@ cmd_pack() {
   REPO="$(git -C "$asked" rev-parse --show-toplevel 2>/dev/null)" || die "not a Git checkout: $asked"
   REPO="$(cd "$REPO" && pwd -P)"
   case "$REPO" in *"$NL"*) die "a repository path with a line break cannot be packed" ;; esac
+  COMMON_GIT_DIR="$(git -C "$REPO" rev-parse --git-common-dir 2>/dev/null && printf x)" \
+    || die "could not resolve common Git directory for $REPO"
+  COMMON_GIT_DIR="${COMMON_GIT_DIR%"$NL"x}"
+  case "$COMMON_GIT_DIR" in /*) ;; *) COMMON_GIT_DIR="$REPO/$COMMON_GIT_DIR" ;; esac
+  COMMON_GIT_DIR="$(cd "$COMMON_GIT_DIR" && pwd -P && printf x)" \
+    || die "could not resolve common Git directory for $REPO"
+  COMMON_GIT_DIR="${COMMON_GIT_DIR%"$NL"x}"
+  case "$COMMON_GIT_DIR" in *"$NL"*) die "a common Git directory path with a line break cannot be packed" ;; esac
   git -C "$REPO" rev-parse -q --verify 'HEAD^{commit}' >/dev/null || die "$REPO has no commit yet"
   [ "$(git -C "$REPO" rev-parse --is-shallow-repository)" = false ] \
     || die "$REPO is a shallow clone, whose history is incomplete; run: git fetch --unshallow"
@@ -619,6 +627,7 @@ cmd_pack() {
   {
     printf 'format=1\n'
     printf 'source_root=%s\n' "$REPO"
+    printf 'source_common_git_dir=%s\n' "$COMMON_GIT_DIR"
     printf 'object_format=%s\n' "$(git -C "$REPO" rev-parse --show-object-format 2>/dev/null || printf 'sha1')"
     printf 'head_ref=%s\n' "$head_ref"
     printf 'head_oid=%s\n' "$(git -C "$REPO" rev-parse HEAD)"
@@ -884,8 +893,14 @@ restore_state() {
     fi
     mv "$mark/importing" "$mark/imported"
   fi
-  "$wl" workspace rebind --old-root "$(field source_root)" --new-root "$DEST" >/dev/null \
-    || die "could not move Waylode's state to $DEST; run up again to retry"
+  old_common_git_dir="$(field source_common_git_dir)"
+  if [ -n "$old_common_git_dir" ]; then
+    "$wl" workspace rebind --old-root "$(field source_root)" --new-root "$DEST" --old-common-git-dir "$old_common_git_dir" >/dev/null \
+      || die "could not move Waylode's state to $DEST; run up again to retry"
+  else
+    "$wl" workspace rebind --old-root "$(field source_root)" --new-root "$DEST" >/dev/null \
+      || die "could not move Waylode's state to $DEST; run up again to retry"
+  fi
   mv "$mark/imported" "$mark/state"
   say "restored tasks, ledger and terminal history"
 }
