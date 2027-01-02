@@ -14,6 +14,7 @@
     eventToConfigChord,
     keymapStore,
   } from "../stores/keymapStore";
+  import { resetKeymapWithUndo } from "../settings/bulkResetUndo";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -561,7 +562,11 @@
               <button
                 type="button"
                 class="gp-btn text-micro px-2 py-0.5"
-                onclick={() => keymapStore.resetToDefaults()}
+                onclick={() => {
+                  resetKeymapWithUndo();
+                  recordingAction = null;
+                  recordError = null;
+                }}
               >
                 Reset all
               </button>

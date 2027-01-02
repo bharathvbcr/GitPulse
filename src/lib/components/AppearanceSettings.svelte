@@ -7,6 +7,7 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { TOUR_STEPS } from "../tools/productTour";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { resetAppearanceWithUndo } from "../settings/bulkResetUndo";
   import { hostPlatform } from "../stores/platformStore";
   import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
@@ -809,7 +810,7 @@
       data-variant="ghost"
       data-size="sm"
       data-reset-appearance
-      onclick={() => interfaceStore.resetAppearance()}
+      onclick={() => resetAppearanceWithUndo()}
     >
       <RotateCcw size={12} />
       Reset appearance

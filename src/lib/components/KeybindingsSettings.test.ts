@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { render } from "svelte/server";
@@ -97,5 +98,14 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
     expect(body).toContain('data-testid="keybindings-rebind-diff.stage_line"');
     expect(body).not.toContain('data-testid="keybindings-reset-diff.stage_line"');
     expect(body).toContain('data-testid="keybindings-reset-palette.open"');
+  });
+
+  it("wires Reset keymap and Keymap preset to Undo toasts and guards Reset file to defaults with askConfirm", () => {
+    const source = readFileSync(new URL("./KeybindingsSettings.svelte", import.meta.url), "utf8");
+    expect(source).toContain("resetKeymapWithUndo()");
+    expect(source).toContain("applyKeymapPresetWithUndo(");
+    expect(source).toContain("confirmResetKeybindingsFile()");
+    expect(source).not.toContain("keymapStore.resetToDefaults(");
+    expect(source).not.toContain("keymapStore.applyPreset(");
   });
 });

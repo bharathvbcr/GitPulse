@@ -133,5 +133,11 @@ describe("ShortcutsModal", () => {
       expect(body).toContain("Toggle dark / light appearance");
       expect(body).toContain("Find in this diff");
     });
+
+    it("wires Reset all to resetKeymapWithUndo instead of a direct unrecoverable reset", () => {
+      const source = readFileSync(new URL("./ShortcutsModal.svelte", import.meta.url), "utf8");
+      expect(source).toContain("resetKeymapWithUndo()");
+      expect(source).not.toContain("keymapStore.resetToDefaults()");
+    });
   });
 });

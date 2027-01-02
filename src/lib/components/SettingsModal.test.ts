@@ -1046,3 +1046,15 @@ describe("SettingsModal custom editor template", () => {
     expect(effect).not.toContain("$interfaceStore");
   });
 });
+
+describe("Bulk reset Undo toast wiring", () => {
+  it("routes Reset section in SettingsModal through resetSectionWithUndo", () => {
+    expect(source).toContain("resetSectionWithUndo(entry.label, SECTION_RESET_FIELDS[entry.id]!)");
+    expect(source).not.toContain("onclick={() => interfaceStore.resetSection(");
+  });
+
+  it("routes Reset appearance in AppearanceSettings through resetAppearanceWithUndo", () => {
+    expect(appearanceSource).toContain("onclick={() => resetAppearanceWithUndo()}");
+    expect(appearanceSource).not.toContain("interfaceStore.resetAppearance()");
+  });
+});
