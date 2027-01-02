@@ -33,7 +33,7 @@
   const sums = $derived(privateBytesTotal(storage.worktrees));
   const partialSum = $derived(Math.max(storage.worktrees_listed ?? 0, storage.worktrees.length) > storage.worktrees.length);
   const overBudget = $derived(maxPrivateBytes !== null && maxPrivateBytes > 0 && sums.total > maxPrivateBytes);
-  const unexamined = $derived(staleReport ? Math.max(0, staleReport.listed - staleReport.examined) : 0);
+  const unexamined = $derived(staleReport ? staleReport.unexamined : 0);
 
   async function loadBudget(mine: number) {
     try {

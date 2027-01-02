@@ -566,7 +566,8 @@ without writing the system clipboard.
 vertical list: padding-only overflow, retargeting, hiding, unmounting, a
 supplied hint, 400 rounds of child churn, a seeded storm of resizes, scrolls,
 refills, retargets and zooms, a fractional-width sweep at eight zoom levels,
-and every wheel case. The storm's oracle reads item boxes, not `scrollWidth`,
+every wheel case, and the scrollbars `VirtualList` draws on macOS when a row's
+text changes and the number of rows does not. The storm's oracle reads item boxes, not `scrollWidth`,
 so padding cannot pass for content; under 2.5px hidden it skips as undecidable.
 A failing storm prints its seed. Replay it on the dev server with
 `/harness/scroll-cue.html?seed=<n>&ops=<n>`.

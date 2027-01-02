@@ -54,6 +54,7 @@ export const ATTENTION_EVENTS = {
   agent_completed: { kind: "finished", urgency: "informational", label: "Finished its work" },
   turn_finished: { kind: "finished", urgency: "informational", label: "Finished its turn" },
   error: { kind: "error", urgency: "error", label: "Stopped on an error" },
+  turn_interrupted: { kind: "clear", urgency: "clear", label: "Interrupted" },
   prompt_submitted: { kind: "clear", urgency: "clear", label: "Working again" },
   tool_finished: { kind: "clear", urgency: "clear", label: "Working again" },
   session_start: { kind: "clear", urgency: "clear", label: "Session started" },

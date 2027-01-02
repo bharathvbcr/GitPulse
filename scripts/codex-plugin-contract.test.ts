@@ -78,15 +78,33 @@ describe("Codex peer-inbox push delivery", () => {
   // path), use Claude's event schema, and `SessionStart`, `UserPromptSubmit`
   // and `Stop` can add context. This package's shared hooks file already speaks
   // that format, so the manifest names it rather than relying on the default.
+  // The entry can also be a list of paths. `Interrupt` is an event of Codex
+  // alone, so it is in a file of its own that no other host is pointed to.
   const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
   type Entry = { hooks: Array<{ command: string }> };
   const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
   const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
-  it("names the shared hooks file in the manifest", () => {
+  it("names the shared hooks file and Codex's own in the manifest", () => {
     const manifest = readJson(path.join(PLUGIN, ".codex-plugin", "plugin.json"));
-    expect(manifest.hooks).toBe("./hooks/hooks.json");
-    expect(existsSync(path.resolve(PLUGIN, String(manifest.hooks)))).toBe(true);
+    const files = manifest.hooks as string[];
+    expect(files).toEqual(["./hooks/hooks.json", "./hooks/codex-hooks.json"]);
+    for (const file of files) expect(existsSync(path.resolve(PLUGIN, file)), file).toBe(true);
+  });
+
+  it("reports an interrupted turn, within the three seconds Codex allows, and only to Codex", () => {
+    const own = readJson(path.join(PLUGIN, "hooks", "codex-hooks.json"));
+    expect(own).toEqual({
+      hooks: {
+        Interrupt: [
+          { hooks: [{ type: "command", command: "waylode-hook notify turn_interrupted", timeout: 3, async: true }] },
+        ],
+      },
+    });
+    expect(Object.keys(events())).not.toContain("Interrupt");
+    for (const host of [".claude-plugin", ".cursor-plugin"]) {
+      expect(readFileSync(path.join(PLUGIN, host, "plugin.json"), "utf8"), host).not.toContain("codex-hooks");
+    }
   });
 
   it("delivers peer messages when a session starts, on each prompt, and after tool calls", () => {

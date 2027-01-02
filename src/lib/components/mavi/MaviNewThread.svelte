@@ -198,6 +198,11 @@
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
+      // The tick for Bypass and the model were chosen for the agent before.
+      if (untrack(() => agent) !== pref) {
+        acknowledged = false;
+        model = untrack(() => defaultModelOf(pref));
+      }
       agent = pref;
       if (!runsOverSsh(pref) && untrack(() => where) === "ssh") where = "local";
     }
@@ -212,6 +217,8 @@
   let hosts = $state<string[]>([]);
   /** The saved runners reached over plain ssh. A thread cannot run in a container. */
   let runners = $state<RunnerView[]>([]);
+  /** Aliases saved as containers: taken as well, so never offered to save. */
+  let containerAliases = $state<string[]>([]);
   /** False once the host said that this OS has no runners. */
   let runnersSupported = $state(true);
   let approvals = $state<ApprovalList | null>(null);
@@ -226,7 +233,9 @@
   let matchedRunner = $derived(
     runners.find((r) => (selectedRunnerId ? r.id === selectedRunnerId : r.alias === host.trim())) ?? null,
   );
-  let canSaveHost = $derived(offersSaveHost(host, !!matchedRunner, runnersSupported));
+  let canSaveHost = $derived(
+    offersSaveHost(host, !!matchedRunner || containerAliases.includes(host.trim()), runnersSupported),
+  );
   let signinChoices = $derived(
     matchedRunner ? startSigninChoices(approvals, matchedRunner.id, agent) : [],
   );
@@ -646,7 +655,12 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
-    void listRunners().then((list) => (runners = list.filter((r) => !r.container))).catch(() => (runners = []));
+    void listRunners()
+      .then((list) => {
+        runners = list.filter((r) => !r.container);
+        containerAliases = list.filter((r) => r.container).map((r) => r.alias);
+      })
+      .catch(() => (runners = []));
     void getRunnerStatus().then((status) => (runnersSupported = status.platform_supported)).catch(() => {});
     void listRunnerApprovals().then((list) => (approvals = list)).catch(() => (approvals = null));
     void acpLaunchers.load();
@@ -749,11 +763,12 @@
 
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
+    // A tick for Bypass was given to the agent picked then.
+    if (agent !== opt.agent || launcherId !== (opt.launcherId ?? null)) acknowledged = false;
     agent = opt.agent;
     launcherId = opt.launcherId ?? null;
     model = opt.model ?? defaultModelOf(opt.agent);
     if (!runsOverSsh(opt.agent)) where = "local";
-    if (opt.agent !== "claude") acknowledged = false;
     await applyReplacement("");
   }
 

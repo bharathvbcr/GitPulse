@@ -65,6 +65,8 @@ pub const STASH: &str = "stash";
 pub const STASH_POP: &str = "stash-pop";
 pub const QUICK_COMMIT: &str = "quick-commit";
 pub const REBASE: &str = "rebase";
+pub const UNDO_OP: &str = "undo-op";
+pub const REDO_OP: &str = "redo-op";
 pub const PALETTE: &str = "palette";
 pub const FOCUS_FILTER: &str = "focus-filter";
 pub const OPEN_RECENT: &str = "open-recent";
@@ -193,6 +195,8 @@ pub enum NativeAction {
     StashPop,
     QuickCommit,
     Rebase,
+    UndoOp,
+    RedoOp,
     Palette,
     FocusFilter,
     OpenRecent(String),
@@ -277,6 +281,8 @@ impl NativeAction {
             STASH_POP => Self::StashPop,
             QUICK_COMMIT => Self::QuickCommit,
             REBASE => Self::Rebase,
+            UNDO_OP => Self::UndoOp,
+            REDO_OP => Self::RedoOp,
             PALETTE => Self::Palette,
             FOCUS_FILTER => Self::FocusFilter,
             CLOSE_TAB => Self::CloseTab,
@@ -352,6 +358,8 @@ impl NativeAction {
             Self::StashPop => STASH_POP,
             Self::QuickCommit => QUICK_COMMIT,
             Self::Rebase => REBASE,
+            Self::UndoOp => UNDO_OP,
+            Self::RedoOp => REDO_OP,
             Self::Palette => PALETTE,
             Self::FocusFilter => FOCUS_FILTER,
             Self::OpenRecent(_) => OPEN_RECENT,

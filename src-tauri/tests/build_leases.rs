@@ -842,8 +842,13 @@ fn a_stale_hook_behind_the_links_never_passes_a_build_it_did_not_run() {
     std::fs::create_dir_all(&app).unwrap();
     let hook = app.join("waylode-hook");
     std::os::unix::fs::symlink(HOOK, &hook).unwrap();
-    lease::ensure_links(&config, &hook).expect("a current hook is linked");
+    lease::ensure_links(&config, &hook, world.bin.as_os_str()).expect("a current hook is linked");
     let bin = lease::bin_dir(&config);
+    assert!(bin.join("cargo").symlink_metadata().is_ok());
+    assert!(
+        bin.join("go").symlink_metadata().is_err(),
+        "go is not installed here, so nothing says that it is"
+    );
     let base = format!("{}:/usr/bin:/bin", world.bin.display());
     // The PATH an agent GitPulse launches is given, from the product.
     let routed = path_of(&lease::launch_env(
@@ -859,7 +864,7 @@ fn a_stale_hook_behind_the_links_never_passes_a_build_it_did_not_run() {
     // starts again, which is when it makes its links.
     std::fs::remove_file(&hook).unwrap();
     install_script(&hook, STALE_HOOK);
-    let relinked = lease::ensure_links(&config, &hook);
+    let relinked = lease::ensure_links(&config, &hook, world.bin.as_os_str());
 
     // A session routed before the swap runs a build. Either the real cargo
     // runs, or the call fails loudly: never exit 0 with nothing built.

@@ -739,7 +739,8 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
     expect(new Set(routesFixture.routes.map((r) => r.event))).toEqual(new Set(bridgeEvents));
     expect(Object.keys(ATTENTION_EVENTS).sort()).toEqual([...bridgeEvents].sort());
 
-    for (const route of routesFixture.routes) {
+    // `Interrupt` is in the file that only Codex reads.
+    for (const route of routesFixture.routes.filter((r) => r.hook !== "Interrupt")) {
       const entries = claudeHooks.hooks[route.hook] ?? [];
       const matching = entries.filter((entry) =>
         route.matcher ? entry.matcher === route.matcher : !entry.matcher,

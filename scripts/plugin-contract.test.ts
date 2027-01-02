@@ -962,7 +962,9 @@ describe("notify routes", () => {
   const fixture = JSON.parse(readFileSync(path.join(ROOT, "scripts", "fixtures", "notify-routes.json"), "utf8")) as {
     routes: Array<{ hook: string; matcher: string | null; event: string; injected: boolean }>;
   };
-  const shipped = (JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as { hooks: Hooks }).hooks;
+  const read = (file: string) => (JSON.parse(readFileSync(path.join(PLUGIN, "hooks", file), "utf8")) as { hooks: Hooks }).hooks;
+  // What every host reads, and what only Codex reads.
+  const shipped: Hooks = { ...read("hooks.json"), ...read("codex-hooks.json") };
   const bridge = readFileSync(path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"), "utf8");
   const table = bridge.slice(bridge.indexOf("pub const EVENTS"), bridge.indexOf("];", bridge.indexOf("pub const EVENTS")));
   const EVENTS = [...table.matchAll(/name: "([a-z_]+)"/g)].map((match) => match[1]);
@@ -1012,7 +1014,7 @@ describe("notify routes", () => {
 
   it("reads the events and the routes it checks against", () => {
     expect(EVENTS.length).toBeGreaterThanOrEqual(12);
-    expect(fixture.routes.length).toBe(14);
+    expect(fixture.routes.length).toBe(15);
   });
 
   it("routes exactly the events the socket serves, through exactly the table's entries", () => {
@@ -1029,7 +1031,7 @@ describe("notify routes", () => {
 
   it("fails when any notify entry is deleted", () => {
     const at = positions(shipped);
-    expect(at.length).toBe(14);
+    expect(at.length).toBe(15);
     for (const [hook, g, h] of at) {
       const copy = structuredClone(shipped);
       copy[hook][g].hooks.splice(h, 1);

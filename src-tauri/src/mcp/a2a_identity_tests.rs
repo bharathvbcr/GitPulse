@@ -677,7 +677,7 @@ fn a_session_id_of_another_providers_agent_opens_none_of_its_mail() {
                    "provider_session_id": "shared"}),
         )
         .expect_err("the session is codex's");
-    assert!(taken.contains("peer_takeover_refused"), "{taken}");
+    assert!(taken.contains("peer_takeover_refused"));
     let read = |who: &Agent, name: &str| -> Vec<String> {
         let page = who.call(
             "waylode_agent_inbox",
@@ -769,7 +769,7 @@ fn the_session_given_beside_a_shared_name_decides_whose_inbox_is_read() {
                        "ack": false}),
             )
             .expect_err("the twin of either provider could be meant");
-        assert!(refused.starts_with("ambiguous_peer:"), "{refused}");
+        assert!(refused.starts_with("ambiguous_peer:"));
         who.call(
             "waylode_agent_inbox",
             json!({"repo_path": repo, "for_peer": who.peer_id, "provider_session_id": "twin",
@@ -817,7 +817,7 @@ fn an_agent_registers_the_session_its_own_hook_could_not_name() {
     let own = register("ses_x").expect("its own session");
     assert_eq!(own["peer"]["provider"], "grok", "{own}");
     let taken = register("ses_y").expect_err("the session is codex's");
-    assert!(taken.contains("peer_takeover_refused"), "{taken}");
+    assert!(taken.contains("peer_takeover_refused"));
 }
 
 #[test]
@@ -1114,6 +1114,36 @@ fn a_handoff_moves_the_claims_its_offerer_made_under_a_callsign() {
         .map(|lane| lane.agent_id.as_str())
         .collect();
     assert_eq!(holders, [hand.peer_id.as_str()], "{lanes:?}");
+}
+
+/// Only the offer gives claims away. Whoever accepts one that keeps them does not get them by
+/// asking, while the offerer may still be at work on the files.
+#[test]
+fn an_accept_takes_no_claims_the_offer_did_not_give() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000011-0000-4000-8000-000000000001", json!({}));
+    let hand = Agent::join(&repo, "1d000011-0000-4000-8000-000000000002", json!({}));
+    lead.call(
+        "waylode_worktree_claim",
+        json!({"repo_path": repo, "agent_id": lead.peer_id, "branch": "main",
+               "claimed_files": ["src/kept.rs"]}),
+    );
+    let before = crate::engine::agent_bus::list_lanes(&repo).expect("lanes");
+    lead.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "offer", "handoff_id": "ho-kept",
+               "from_peer": lead.peer_id, "to_peer": hand.peer_id, "title": "Review it",
+               "acceptance": ["reviewed"], "files": ["src/kept.rs"]}),
+    );
+    let accepted = hand.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "accept", "handoff_id": "ho-kept",
+               "actor_peer": hand.peer_id, "transfer_claims": true}),
+    );
+    assert_eq!(accepted["handoff"]["status"], "accepted", "{accepted}");
+    assert_eq!(accepted["claim_transfer"]["ok"], false, "{accepted}");
+    let lanes = crate::engine::agent_bus::list_lanes(&repo).expect("lanes");
+    assert_eq!(lanes, before);
 }
 
 fn kickoff(repo: &str, from: &Agent, extra: Value) -> Value {
@@ -1477,6 +1507,44 @@ fn a_reply_from_the_app_names_every_agent_it_did_not_reach() {
     let reached = reply(&worker.peer_id);
     assert_eq!(reached.note, None);
     assert_eq!(worker.pending(), 2);
+}
+
+/// The mailbox of a session that is not running takes the message, and nobody reads it until the
+/// session is resumed. The app says so of each such agent, the first recipient or a later one.
+#[test]
+fn a_reply_from_the_app_says_which_agents_were_not_seen_running() {
+    let (_dir, repo) = trusted_git_repo();
+    let worker = Agent::join(&repo, "1d000014-0000-4000-8000-000000000001", json!({}));
+    let gone = Agent::join(&repo, "1d000014-0000-4000-8000-000000000002", json!({}));
+    let gone_id = gone.peer_id.clone();
+    drop(gone);
+    let reply = |thread: &str, to: &str| {
+        tauri::async_runtime::block_on(crate::commands::cmd_worktree_send_message(
+            repo.clone(),
+            "developer".into(),
+            Some(to.into()),
+            Some(thread.into()),
+            Some("reply".into()),
+            "Yes.".into(),
+            None,
+            None,
+        ))
+        .expect("reply")
+    };
+    let over = format!("No session of {gone_id} was seen running");
+    let alone = reply("t-over", &gone_id);
+    assert_eq!(alone.delivery_outcome.as_deref(), Some("requires_resume"));
+    assert!(alone.note.is_some_and(|note| note.contains(&over)));
+
+    ask(&repo, &worker, None, "t-both", "May I?");
+    let both = reply("t-both", &gone_id);
+    assert_eq!(
+        both.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    let note = both.note.unwrap_or_default();
+    assert!(note.contains(&over), "{note}");
+    assert!(!note.contains(&worker.peer_id), "{note}");
 }
 
 /// MCP-2: the server reads what the sender changed; the message, the hook text and the status all

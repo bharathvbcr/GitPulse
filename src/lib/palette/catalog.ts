@@ -23,6 +23,8 @@ import Percent from "@lucide/svelte/icons/percent";
 import Plug from "@lucide/svelte/icons/plug";
 import Plus from "@lucide/svelte/icons/plus";
 import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+import RotateCw from "@lucide/svelte/icons/rotate-cw";
 import Search from "@lucide/svelte/icons/search";
 import Settings from "@lucide/svelte/icons/settings";
 import SquareArrowOutUpRight from "@lucide/svelte/icons/square-arrow-out-up-right";
@@ -480,6 +482,28 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     ...quickCommands(state, unavailable, worktree, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.quick_commit"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
+    {
+      id: "undo_op",
+      label: state.latestOp ? `Undo ${state.latestOp.label}` : "Undo last Git operation",
+      description: state.latestOp ? `Restore refs and working tree before ${state.latestOp.label}` : "Undo the most recent recorded Git operation",
+      keywords: "undo revert rollback snapshot operation history",
+      category: "Git actions",
+      icon: RotateCcw,
+      shortcut: shortcutFor("git.undo_op"),
+      disabledReason: worktree ?? (state.latestOp ? undefined : "No recorded Git operation to undo."),
+      action: () => repoStore.undoLastOp(target),
+    },
+    {
+      id: "redo_op",
+      label: state.latestOp?.is_redo ? `Redo ${state.latestOp.label}` : "Redo last Git operation",
+      description: state.latestOp?.is_redo ? `Re-apply ${state.latestOp.label}` : "Redo the most recently undone Git operation",
+      keywords: "redo replay restore snapshot operation",
+      category: "Git actions",
+      icon: RotateCw,
+      shortcut: shortcutFor("git.redo_op"),
+      disabledReason: worktree ?? (state.latestOp?.is_redo ? undefined : "Nothing to redo."),
+      action: () => repoStore.redoLastOp(target),
+    },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, shortcut: shortcutFor("git.create_branch"), closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
       if (!name?.trim()) return { ok: false };

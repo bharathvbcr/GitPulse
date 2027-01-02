@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { DEFERRED_UNDER_LOAD_MARKER, MAX_DEFERRED_RETRIES } from "../async/deferral";
-import { withDeferralRetry } from "./invoke";
+import { COMMAND_DEADLINES_MS, withDeferralRetry } from "./invoke";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -373,6 +373,17 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("waits for an AI pull request draft longer than the host lets a model run", () => {
+    const seconds = (file: string, name: string) => {
+      const source = readFileSync(join(repoRoot, "src-tauri", "src", ...file.split("/")), "utf8");
+      return Number(new RegExp(`const ${name}: Duration = Duration::from_secs\\((\\d+)\\);`).exec(source)?.[1]);
+    };
+    // A local model gets up to two sidecar calls before its reply and one after it.
+    const local = seconds("ai/mod.rs", "COMPLETION_TIMEOUT") + 3 * seconds("harness/sidecar.rs", "DEFAULT_CALL_TIMEOUT");
+    const manvi = seconds("harness/sidecar.rs", "ASSIST_TIMEOUT");
+    expect(COMMAND_DEADLINES_MS.cmd_github_generate_pr_draft).toBeGreaterThan(Math.max(local, manvi) * 1000);
   });
 
   it("leaves other commands unbounded, and Infinity opts a bounded one out", async () => {

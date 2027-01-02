@@ -1065,6 +1065,16 @@ pub const EVENTS: &[Event] = &[
         role: Role::State,
         urgency: Urgency::Informational,
     },
+    // Codex's `Interrupt`: the user stopped the turn, and no `Stop` follows.
+    // Claude Code has no such hook. It answers no question and shows nothing:
+    // only the terminal and the run timeline need to know.
+    Event {
+        name: "turn_interrupted",
+        phrase: "was interrupted",
+        need: Need::Clear,
+        role: Role::Resolve,
+        urgency: Urgency::Clear,
+    },
     // `UserPromptSubmit`: the user answered, from wherever they answered.
     Event {
         name: "prompt_submitted",
@@ -2961,7 +2971,7 @@ mod tests {
 
     #[test]
     fn every_event_carries_its_canonical_urgency_and_need() {
-        assert_eq!(EVENTS.len(), 13);
+        assert_eq!(EVENTS.len(), 14);
         for (name, expected_urgency, expected_str, expected_need) in [
             (
                 "permission_prompt",
@@ -3012,6 +3022,7 @@ mod tests {
                 "informational",
                 Need::Ask,
             ),
+            ("turn_interrupted", Urgency::Clear, "clear", Need::Clear),
             ("prompt_submitted", Urgency::Clear, "clear", Need::Clear),
             ("tool_finished", Urgency::Clear, "clear", Need::Clear),
             ("session_start", Urgency::Clear, "clear", Need::Clear),

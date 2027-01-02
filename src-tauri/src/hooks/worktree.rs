@@ -101,6 +101,7 @@ use crate::engine::worktree_hooks::{HookCaller, SKIPPED_FOR_AGENT};
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::engine::GitWriter;
 use crate::harness::host_route::HookRoute;
+use crate::harness::policy::shell_quote;
 use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyVerdict};
 use crate::ipc_error::IpcErrorKind;
 
@@ -928,7 +929,7 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
                     format!(
                         "refused: could not tell whether it holds work ({why}). The worktree is kept; \
                          remove it yourself with `git worktree remove --force {}` once you have checked",
-                        worktree.display()
+                        shell_quote(&worktree.display().to_string())
                     ),
                 )
             }

@@ -5,6 +5,7 @@ import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
 import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
+import { type LatestOpSnapshot } from "../ops/model";
 import type { ChangeKind, RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
@@ -57,6 +58,7 @@ export interface MetadataFacetPayload {
   stashFailed: boolean;
   stashTruncated: boolean;
   fetchedAt: number | null;
+  latestOp: LatestOpSnapshot | null;
 }
 
 export type HydrationFacet = "status" | "branches" | "metadata" | "boot" | "all";
@@ -184,7 +186,7 @@ export function createHydrationController(deps: HydrationDeps) {
   }
 
   async function loadMetadataFacet(path: string): Promise<MetadataFacetPayload> {
-    const [tags, operation, stash, fetchedAt] = await Promise.all([
+    const [tags, operation, stash, fetchedAt, latestOp] = await Promise.all([
       invokeFn<unknown>("cmd_list_tags", { repoPath: path })
         .then((raw) => parseTagList(raw))
         .catch(() => ({ tags: [] as TagInfo[], truncated: false, failed: true })),
@@ -197,6 +199,9 @@ export function createHydrationController(deps: HydrationDeps) {
       invokeFn<number | null>("cmd_last_fetch_at", { repoPath: path })
         .then((value) => (typeof value === "number" ? value : null))
         .catch(() => null),
+      invokeFn<LatestOpSnapshot | null>("cmd_latest_op_snapshot", { repoPath: path })
+        .then((value) => (value && typeof value.seq === "number" ? value : null))
+        .catch(() => null),
     ]);
     return {
       tags: tags.tags,
@@ -207,6 +212,7 @@ export function createHydrationController(deps: HydrationDeps) {
       stashFailed: stash.failed,
       stashTruncated: stash.truncated,
       fetchedAt,
+      latestOp,
     };
   }
 
