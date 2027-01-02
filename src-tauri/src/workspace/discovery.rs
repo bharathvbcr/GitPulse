@@ -11,6 +11,7 @@
 //! entries read and time, and says which bound stopped it. On macOS it never
 //! lists the folders the system asks the person about before an app reads them.
 
+use crate::engine::process::canonicalize_plain;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs;
@@ -171,12 +172,13 @@ fn scan_chosen(
     home: Option<&Path>,
     macos: bool,
 ) -> Result<LocalRepositoryScan, String> {
-    let root = fs::canonicalize(folder)
+    // The plain spelling: these paths are shown, and handed back to be opened.
+    let root = canonicalize_plain(folder)
         .map_err(|error| format!("Cannot open '{}': {error}", folder.display()))?;
     if !root.is_dir() {
         return Err(format!("'{}' is not a folder.", root.display()));
     }
-    let canonical_home = home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.into()));
+    let canonical_home = home.map(|home| canonicalize_plain(home).unwrap_or_else(|_| home.into()));
     let homes: Vec<&Path> = home.into_iter().chain(canonical_home.as_deref()).collect();
     Ok(walk(
         vec![root],
@@ -187,7 +189,7 @@ fn scan_chosen(
 }
 
 fn scan_common(home: &Path, macos: bool, limits: Limits) -> LocalRepositoryScan {
-    let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.into());
+    let canonical_home = canonicalize_plain(home).unwrap_or_else(|_| home.into());
     let fence = Fence::new(&[home, &canonical_home], macos);
     let mut scan = LocalRepositoryScan::default();
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -201,7 +203,7 @@ fn scan_common(home: &Path, macos: bool, limits: Limits) -> LocalRepositoryScan 
         } else if metadata.is_dir() {
             // A case-insensitive disk answers to a name in any case; keep the
             // folder's own spelling once.
-            let Ok(canonical) = fs::canonicalize(&candidate) else {
+            let Ok(canonical) = canonicalize_plain(&candidate) else {
                 continue;
             };
             if !roots.contains(&canonical) {
@@ -370,6 +372,14 @@ mod tests {
         let scan = chosen(root);
 
         assert_eq!(names(&scan), ["app", "lane"]);
+        // Windows resolves to `\\?\C:\…`, which git refuses as an argument.
+        for path in scan
+            .roots
+            .iter()
+            .chain(scan.repositories.iter().map(|found| &found.path))
+        {
+            assert!(!path.starts_with(r"\\?\"), "verbatim path: {path}");
+        }
         assert_eq!(scan.max_depth, MAX_DEPTH);
         assert!(!scan.timed_out && !scan.entry_limit_reached);
     }
