@@ -146,17 +146,42 @@ RUN set -eu; \
     CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -o /out/manvi-proxy-bridge ./cmd/manvi-proxy-bridge; \
     chmod 0755 /out/manvi /out/manvi-proxy-bridge
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime-base
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        git \
-        openssh-client \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/sh waylode \
-    && mkdir -p /home/waylode/workspace \
-    && chown waylode:waylode /home/waylode/workspace
+# Install signed Debian Git >= 2.50.1 from trixie-backports. Stock Debian
+# Bookworm (2.39.5) and stock Debian Trixie (2.47.3) are below Waylode's
+# MIN_CLONE_GIT_VERSION (2.45.1), WORKTREE_RELATIVE_PATHS (2.48.0), and
+# MIN_SUBMODULE_GIT_VERSION (2.50.1).
+RUN set -eu; \
+    printf '%s\n' \
+      'Types: deb' \
+      'URIs: http://deb.debian.org/debian' \
+      'Suites: trixie-backports' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      > /etc/apt/sources.list.d/trixie-backports.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      openssh-client; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      -t trixie-backports \
+      git; \
+    rm -rf /var/lib/apt/lists/*; \
+    git --version; \
+    git_version="$(git --version | sed -n 's/^git version \([0-9][0-9.]*\).*/\1/p')"; \
+    test -n "${git_version}"; \
+    dpkg --compare-versions "${git_version}" ge 2.50.1; \
+    command -v ssh >/dev/null; \
+    tmp_repo="$(mktemp -d)"; \
+    git init -q "${tmp_repo}"; \
+    git -C "${tmp_repo}" worktree list --porcelain -z >/dev/null; \
+    rm -rf "${tmp_repo}"; \
+    useradd --create-home --shell /bin/sh waylode; \
+    mkdir -p /home/waylode/workspace; \
+    chown waylode:waylode /home/waylode/workspace
+
+FROM runtime-base AS runtime
 
 COPY --from=waylode-builder /out/wl /usr/local/bin/wl
 COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
