@@ -491,10 +491,9 @@ pub async fn cmd_github_pr_sync_refs(
         } else {
             let remote_name =
                 crate::github::orchestrate::resolve_sync_remote(&repo_path, remote.as_deref())?;
-            let _policy = guard(
-                &repo_path,
-                &["git", "fetch", "--no-tags", "--", remote_name.as_str()],
-            )?;
+            let argv = crate::github::orchestrate::sync_pr_refs_fetch_argv(&remote_name);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let _policy = guard(&repo_path, &refs)?;
             Some(remote_name)
         };
         let req = crate::github::orchestrate::PrSyncRequest {

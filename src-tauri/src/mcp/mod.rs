@@ -10205,10 +10205,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.remote.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
-                let _policy = crate::harness::guard_command(
-                    &a.repo_path,
-                    &["git", "fetch", "--no-tags", "--", remote_name.as_str()],
-                )?;
+                let argv = crate::github::orchestrate::sync_pr_refs_fetch_argv(&remote_name);
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let _policy = crate::harness::guard_command(&a.repo_path, &refs)?;
                 Some(remote_name)
             };
             let req = crate::github::orchestrate::PrSyncRequest {

@@ -756,6 +756,21 @@ pub(crate) fn resolve_sync_remote(
     Ok(remote_name)
 }
 
+/// Builds the canonical `git fetch` argv prefix for [`sync_pr_refs`].
+///
+/// Shared by `cmd_github_pr_sync_refs`, `waylode_pr_sync`, and `sync_pr_refs`
+/// so the command line judged by policy matches the executed `git fetch`
+/// invocation (`git fetch --no-tags -- <remote>`).
+pub(crate) fn sync_pr_refs_fetch_argv(remote_name: &str) -> Vec<String> {
+    vec![
+        "git".to_string(),
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        "--".to_string(),
+        remote_name.to_string(),
+    ]
+}
+
 /// Syncs PR head refs (`refs/pull/<n>/head`) into `refs/waylode/pr/<n>/head`.
 pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
     let repo = if req.offline {
@@ -807,7 +822,8 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
         };
 
         if !refspecs.is_empty() {
-            let mut argv: Vec<&str> = vec!["fetch", "--no-tags", "--", remote_name.as_str()];
+            let fetch_argv = sync_pr_refs_fetch_argv(&remote_name);
+            let mut argv: Vec<&str> = fetch_argv[1..].iter().map(String::as_str).collect();
             for spec in &refspecs {
                 argv.push(spec.as_str());
             }
