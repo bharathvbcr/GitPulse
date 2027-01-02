@@ -15,8 +15,7 @@
 
 use crate::engine::conflict_service::{merge_in_quarantine, AutoResolveBudget, OdbMerge};
 use crate::engine::git_cli::{
-    git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
-    without_lazy_fetch,
+    git_text, git_text_network, validate_repo, validate_repo_git_safe, without_lazy_fetch,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::object_quarantine::{
@@ -2370,44 +2369,7 @@ fn is_branch_locked(
     locked_set.contains(ref_name) || locked_tips.contains(head_sha)
 }
 
-/// Computes canonical `git patch-id --stable` over `git diff <base> <head>`.
-/// Returns `(patch_id, is_empty_diff)`.
-pub fn compute_canonical_patch_id(
-    repo: &Path,
-    base: &str,
-    head: &str,
-) -> Result<(String, bool), CommandError> {
-    let diff_bytes = git(
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--binary",
-            // Submodules are listed whatever `.gitmodules` says.
-            "--ignore-submodules=none",
-            base,
-            head,
-        ],
-    )?;
-    if diff_bytes.is_empty() {
-        return Ok(("empty".to_string(), true));
-    }
-
-    let output = git_with_stdin(repo, &["patch-id", "--stable"], &diff_bytes)?;
-    let stdout = String::from_utf8_lossy(&output);
-    let patch_id = stdout
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if patch_id.is_empty() {
-        Ok(("empty".to_string(), true))
-    } else {
-        Ok((patch_id, false))
-    }
-}
+pub use crate::engine::diff_dedup::compute_canonical_patch_id;
 
 /// Creates a synthetic merge commit inside `quarantine` from the merged `tree`
 /// with `parent_tip` and `pr_head` as parents so subsequent PRs in the batch

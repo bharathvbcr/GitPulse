@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
 use crate::engine::conflict_service::AutoResolvedFile;
+use crate::engine::diff_dedup::{compute_candidate_fingerprint, deterministic_type1_key};
+use crate::engine::git_cli::git_text;
 use crate::engine::git_cli::{
     git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
     resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
@@ -67,7 +69,8 @@ use crate::harness::{GateArgv, HostRoute};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::LandScan;
 use crate::ledger::land_identity::{
-    abort_land_intent, check_already_landed, confirm_land_intent, record_land_intent,
+    abort_land_intent, check_already_landed, check_already_landed_by_fingerprint,
+    confirm_land_intent, record_land_intent_with_fingerprint, LandIdentityFingerprint,
 };
 use crate::sysload::{FreeSpace, Reading, LOW_DISK_FLOOR};
 
@@ -2784,10 +2787,11 @@ impl LandQueueRegistry {
             );
         }
 
-        let identities = [(
-            pkg.summary.source_commit_oid.clone(),
-            candidate_commit_oid.clone(),
-        )];
+        let identities = [RecordedLandIdentity {
+            source_oid: pkg.summary.source_commit_oid.clone(),
+            landed_oid: candidate_commit_oid.clone(),
+            fingerprint: crate::ledger::land_identity::LandIdentityFingerprint::default(),
+        }];
         let session_notes: Vec<(String, LandingSession)> = effective_session
             .into_iter()
             .map(|session| (candidate_commit_oid.clone(), session))
@@ -6677,7 +6681,9 @@ impl LandQueueRegistry {
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
-        let mut recorded_identities: Vec<(String, String)> = Vec::new();
+        let mut landed_by_patch_id: HashMap<String, String> = HashMap::new();
+        let mut landed_by_type1: HashMap<(String, String), String> = HashMap::new();
+        let mut recorded_identities: Vec<RecordedLandIdentity> = Vec::new();
         let mut recorded_sessions: Vec<(String, LandingSession)> = Vec::new();
         let mut steps: Vec<(usize, StepResult)> = Vec::with_capacity(remaining.len());
         let mut discovered_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
@@ -6754,6 +6760,58 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: req.source_oid.clone(),
                         reverted_by: None,
+                    },
+                ));
+                continue;
+            }
+
+            // Deterministic local deduplication (Stage-1 patch-id and Stage-2
+            // Type-1 exact AST match with equal non_ast_digest). Advisory
+            // Type-2/Type-3 matches are intentionally excluded.
+            let land_fingerprint = compute_land_fingerprint(repo, tip, &req.source_oid);
+            if let Some(prev_tip) = land_fingerprint
+                .patch_id
+                .as_ref()
+                .and_then(|pid| landed_by_patch_id.get(pid))
+                .or_else(|| {
+                    match (
+                        land_fingerprint.type1_hash.as_ref(),
+                        land_fingerprint.non_ast_digest.as_ref(),
+                    ) {
+                        (Some(t1), Some(na)) => landed_by_type1.get(&(t1.clone(), na.clone())),
+                        _ => None,
+                    }
+                })
+            {
+                steps.push((
+                    orig_idx,
+                    StepResult::AlreadyLanded {
+                        landed_oid: prev_tip.clone(),
+                        reverted_by: None,
+                    },
+                ));
+                continue;
+            }
+            if let Some(matched) = check_already_landed_by_fingerprint(
+                repo,
+                &target_ref,
+                land_fingerprint.patch_id.as_deref(),
+                land_fingerprint.type1_hash.as_deref(),
+                land_fingerprint.non_ast_digest.as_deref(),
+                tip,
+            )
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })? {
+                if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
+                    steps.push((orig_idx, behind));
+                    continue;
+                }
+                steps.push((
+                    orig_idx,
+                    StepResult::AlreadyLanded {
+                        landed_oid: matched.landed_oid,
+                        reverted_by: matched.reverted_by,
                     },
                 ));
                 continue;
@@ -7023,7 +7081,24 @@ impl LandQueueRegistry {
             }
             members.push(orig_idx);
             landed_as.insert(req.source_oid.clone(), cur.clone());
-            recorded_identities.push((req.source_oid.clone(), cur.clone()));
+            if let Some(ref pid) = land_fingerprint.patch_id {
+                landed_by_patch_id
+                    .entry(pid.clone())
+                    .or_insert_with(|| cur.clone());
+            }
+            if let (Some(ref t1), Some(ref na)) = (
+                &land_fingerprint.type1_hash,
+                &land_fingerprint.non_ast_digest,
+            ) {
+                landed_by_type1
+                    .entry((t1.clone(), na.clone()))
+                    .or_insert_with(|| cur.clone());
+            }
+            recorded_identities.push(RecordedLandIdentity {
+                source_oid: req.source_oid.clone(),
+                landed_oid: cur.clone(),
+                fingerprint: land_fingerprint,
+            });
             if let Some(session) = effective_session {
                 if cur != req.source_oid || req.session.is_some() {
                     recorded_sessions.push((cur.clone(), session));
@@ -7061,7 +7136,7 @@ impl LandQueueRegistry {
         target_branch: &str,
         expected_tip: &str,
         candidate_tip: &str,
-        identities: &[(String, String)],
+        identities: &[RecordedLandIdentity],
         session_notes: &[(String, LandingSession)],
         member_count: usize,
         verified_tip: Option<&str>,
@@ -7091,10 +7166,15 @@ impl LandQueueRegistry {
             INVOCATION_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let target_ref = format!("refs/heads/{target_branch}");
-        for (source_oid, landed_oid) in identities {
-            if let Err(err) =
-                record_land_intent(repo, &target_ref, source_oid, landed_oid, &invocation_id)
-            {
+        for ident in identities {
+            if let Err(err) = record_land_intent_with_fingerprint(
+                repo,
+                &target_ref,
+                &ident.source_oid,
+                &ident.landed_oid,
+                &invocation_id,
+                &ident.fingerprint,
+            ) {
                 return PublishOutcome::Failed(LandError::Failed {
                     message: format!("failed to record land intent in ledger: {err}"),
                 });
@@ -7332,13 +7412,48 @@ fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<LandingSess
         .and_then(LandingSession::from_note)
 }
 
+#[derive(Debug, Clone)]
+struct RecordedLandIdentity {
+    source_oid: String,
+    landed_oid: String,
+    fingerprint: LandIdentityFingerprint,
+}
+
+fn compute_land_fingerprint(repo: &Path, tip: &str, source_oid: &str) -> LandIdentityFingerprint {
+    let Ok(base) = git_text(repo, &["merge-base", tip, source_oid]) else {
+        return LandIdentityFingerprint::default();
+    };
+    let base = base.trim();
+    if base.is_empty() {
+        return LandIdentityFingerprint::default();
+    }
+    let Ok(cand) = compute_candidate_fingerprint(repo, source_oid, base, source_oid) else {
+        return LandIdentityFingerprint::default();
+    };
+    if cand.is_empty_diff {
+        return LandIdentityFingerprint::default();
+    }
+    let patch_id = (!cand.patch_id.is_empty() && cand.patch_id != "empty").then_some(cand.patch_id);
+    let (type1_hash, non_ast_digest) = cand
+        .ast
+        .as_ref()
+        .and_then(deterministic_type1_key)
+        .map(|(t1, na)| (Some(t1.to_string()), Some(na.to_string())))
+        .unwrap_or((None, None));
+    LandIdentityFingerprint {
+        patch_id,
+        type1_hash,
+        non_ast_digest,
+    }
+}
+
 struct AttemptState {
     quarantine: QuarantineSession,
     cur_tip: String,
     cur_tree_oid: Option<String>,
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
-    recorded_identities: Vec<(String, String)>,
+    recorded_identities: Vec<RecordedLandIdentity>,
     recorded_sessions: Vec<(String, LandingSession)>,
     steps: Vec<(usize, StepResult)>,
     discovered_conflicts: Vec<devmap_query::ExternalConflictPair>,
@@ -7947,7 +8062,7 @@ struct PreparedAttempt {
     cur_tip: String,
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
-    recorded_identities: Vec<(String, String)>,
+    recorded_identities: Vec<RecordedLandIdentity>,
     recorded_sessions: Vec<(String, LandingSession)>,
     steps: Vec<(usize, StepResult)>,
     verified_tip: Option<String>,
@@ -12502,6 +12617,86 @@ mod tests {
         let retry3 = registry.submit(req).unwrap();
         assert!(retry3.already_landed);
         assert_eq!(retry3.reverted_by, None);
+    }
+
+    #[test]
+    fn equivalent_worktree_commits_deduplicate_in_batch_and_across_batches() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("calc.rs"),
+            "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x + 1\n}\n",
+        )
+        .unwrap();
+        git(repo, &["add", "calc.rs"]);
+        git(repo, &["commit", "-q", "-m", "add calc.rs"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Two distinct commits with equivalent Type-1 changes (comments & formatting differ).
+        let lane_a = make_branch_commit(
+            repo,
+            "lane-dup-a",
+            "calc.rs",
+            "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1\n}\n",
+            &base,
+        );
+        let lane_b = make_branch_commit(
+            repo,
+            "lane-dup-b",
+            "calc.rs",
+            "// comment-only and formatting variant\npub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(\n    x: i64\n) -> i64 {\n    x * 2 /* double */ + 1\n}\n",
+            &base,
+        );
+        let lane_c = make_branch_commit(
+            repo,
+            "lane-dup-c",
+            "calc.rs",
+            "pub fn unrelated() -> i64 {\n    1\n}\n\n/* third worktree */\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1 // same logic\n}\n",
+            &base,
+        );
+        assert_ne!(lane_a, lane_b);
+        assert_ne!(lane_a, lane_c);
+        assert_ne!(lane_b, lane_c);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..Default::default()
+            },
+            passing_scratch_verifier(),
+        ));
+
+        // 1) In-batch deduplication: submit lane_a and lane_b concurrently so they share one batch.
+        let reg_a = Arc::clone(&registry);
+        let reg_b = Arc::clone(&registry);
+        let mut req_a = app_request(repo, "lane-dup-a", "main", &lane_a);
+        req_a.squash = true;
+        let mut req_b = app_request(repo, "lane-dup-b", "main", &lane_b);
+        req_b.squash = true;
+
+        let h_a = std::thread::spawn(move || reg_a.submit(req_a).unwrap());
+        let h_b = std::thread::spawn(move || reg_b.submit(req_b).unwrap());
+        let res_a = h_a.join().unwrap();
+        let res_b = h_b.join().unwrap();
+
+        // Exactly one lands fresh, and the duplicate resolves to AlreadyLanded pointing to it.
+        assert_ne!(
+            res_a.already_landed, res_b.already_landed,
+            "expected one fresh land and one AlreadyLanded: res_a={res_a:?}, res_b={res_b:?}"
+        );
+        assert_eq!(res_a.landed_oid, res_b.landed_oid);
+        let landed_oid = res_a.landed_oid.clone();
+
+        // 2) Cross-batch deduplication via persisted `land_identities` fingerprints.
+        let mut req_c = app_request(repo, "lane-dup-c", "main", &lane_c);
+        req_c.squash = true;
+        let res_c = registry.submit(req_c).unwrap();
+        assert!(
+            res_c.already_landed,
+            "sequential duplicate worktree must deduplicate via persisted land_identities: {res_c:?}"
+        );
+        assert_eq!(res_c.landed_oid, landed_oid);
+        assert_eq!(res_c.reverted_by, None);
     }
 
     /// A landing cut off after the branch moved leaves the checkout behind. The

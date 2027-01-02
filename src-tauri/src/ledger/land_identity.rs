@@ -21,7 +21,8 @@ use crate::engine::git_writer::is_full_oid;
 use crate::ipc_error::CommandError;
 
 use super::{
-    canonical_repo, has_table, ids, ledger_path, open_readonly, with_conn, write_tx, LedgerError,
+    canonical_repo, has_column, has_table, ids, ledger_path, open_readonly, with_conn, write_tx,
+    LedgerError,
 };
 
 /// Maximum number of commits walked between `landed_oid..tip` when checking
@@ -43,6 +44,17 @@ pub struct LandIdentityMatch {
     pub landed_oid: String,
     pub reverted_by: Option<String>,
     pub recorded_at: String,
+}
+
+/// Optional deterministic diff fingerprints stored alongside a `land_identities`
+/// row so equivalent parallel worktrees (Stage-1 `patch_id` or Stage-2
+/// `Type1Exact` with equal `non_ast_digest`) resolve to `AlreadyLanded` across
+/// batches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandIdentityFingerprint {
+    pub patch_id: Option<String>,
+    pub type1_hash: Option<String>,
+    pub non_ast_digest: Option<String>,
 }
 
 fn normalize_target_ref(target_ref: &str) -> String {
@@ -81,11 +93,41 @@ pub fn record_land_identity(
     source_oid: &str,
     landed_oid: &str,
 ) -> Result<(), LedgerError> {
-    record_row(repo, target_ref, source_oid, landed_oid, "confirmed", None)
+    record_row(
+        repo,
+        target_ref,
+        source_oid,
+        landed_oid,
+        "confirmed",
+        None,
+        None,
+    )
+}
+
+/// Persists a confirmed `(target_ref, source_oid) -> landed_oid` mapping along
+/// with its optional deterministic diff fingerprints (`patch_id`, `type1_hash`,
+/// `non_ast_digest`).
+pub fn record_land_identity_with_fingerprint(
+    repo: &Path,
+    target_ref: &str,
+    source_oid: &str,
+    landed_oid: &str,
+    fingerprint: &LandIdentityFingerprint,
+) -> Result<(), LedgerError> {
+    record_row(
+        repo,
+        target_ref,
+        source_oid,
+        landed_oid,
+        "confirmed",
+        None,
+        Some(fingerprint),
+    )
 }
 
 /// Records an unconfirmed intent before CAS `update-ref` so a crash or split
 /// between ref update and confirmation can still reconcile via `is_ancestor`.
+#[cfg(test)]
 pub(crate) fn record_land_intent(
     repo: &Path,
     target_ref: &str,
@@ -100,6 +142,28 @@ pub(crate) fn record_land_intent(
         landed_oid,
         "intent",
         Some(invocation_id),
+        None,
+    )
+}
+
+/// Records an unconfirmed intent with optional deterministic diff fingerprints
+/// before CAS `update-ref`.
+pub(crate) fn record_land_intent_with_fingerprint(
+    repo: &Path,
+    target_ref: &str,
+    source_oid: &str,
+    landed_oid: &str,
+    invocation_id: &str,
+    fingerprint: &LandIdentityFingerprint,
+) -> Result<(), LedgerError> {
+    record_row(
+        repo,
+        target_ref,
+        source_oid,
+        landed_oid,
+        "intent",
+        Some(invocation_id),
+        Some(fingerprint),
     )
 }
 
@@ -121,19 +185,30 @@ fn record_row(
     landed_oid: &str,
     status: &str,
     invocation_id: Option<&str>,
+    fingerprint: Option<&LandIdentityFingerprint>,
 ) -> Result<(), LedgerError> {
     validate_oid("source_oid", source_oid)?;
     validate_oid("landed_oid", landed_oid)?;
     let canon = repo_key(repo)?;
     let normalized_ref = normalize_target_ref(target_ref);
     let now = ids::iso8601_utc(ids::now_millis());
+    let patch_id = fingerprint
+        .and_then(|fp| fp.patch_id.as_deref())
+        .filter(|s| !s.is_empty() && *s != "empty");
+    let type1_hash = fingerprint
+        .and_then(|fp| fp.type1_hash.as_deref())
+        .filter(|s| !s.is_empty());
+    let non_ast_digest = fingerprint
+        .and_then(|fp| fp.non_ast_digest.as_deref())
+        .filter(|s| !s.is_empty());
     with_conn(&canon, |conn| {
         let tx = write_tx(conn)
             .map_err(|e| LedgerError::new("tx_failed", format!("begin land_identity tx: {e}")))?;
         tx.execute(
             "INSERT INTO land_identities (
-               repo_path, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+               repo_path, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at,
+               patch_id, type1_hash, non_ast_digest
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 canon,
                 normalized_ref,
@@ -141,7 +216,10 @@ fn record_row(
                 landed_oid,
                 status,
                 invocation_id,
-                now
+                now,
+                patch_id,
+                type1_hash,
+                non_ast_digest
             ],
         )
         .map_err(|e| LedgerError::new("insert_failed", format!("land_identities insert: {e}")))?;
@@ -215,6 +293,189 @@ pub fn check_already_landed(
     }
 
     Ok(None)
+}
+
+/// Checks whether a deterministic diff fingerprint (Stage-1 `patch_id` or
+/// Stage-2 `type1_hash` with equal `non_ast_digest`) has already been landed
+/// onto `target_ref` and is still reachable from `tip`.
+///
+/// Preserves full `is_ancestor` and [`find_revert_of`] semantics: if a matching
+/// landed commit was later reverted, `reverted_by` is populated rather than
+/// silently hiding a valid re-land.
+pub fn check_already_landed_by_fingerprint(
+    repo: &Path,
+    target_ref: &str,
+    patch_id: Option<&str>,
+    type1_hash: Option<&str>,
+    non_ast_digest: Option<&str>,
+    tip: &str,
+) -> Result<Option<LandIdentityMatch>, CommandError> {
+    validate_oid("tip", tip).map_err(|e| CommandError::plain(e.to_string()))?;
+    let patch_id = patch_id.filter(|s| !s.is_empty() && *s != "empty");
+    let type1_key = match (
+        type1_hash.filter(|s| !s.is_empty()),
+        non_ast_digest.filter(|s| !s.is_empty()),
+    ) {
+        (Some(t1), Some(na)) => Some((t1, na)),
+        _ => None,
+    };
+    if patch_id.is_none() && type1_key.is_none() {
+        return Ok(None);
+    }
+
+    let canon = repo_key(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let normalized_ref = normalize_target_ref(target_ref);
+
+    let db_path = ledger_path(&canon);
+    let Some(conn) = open_readonly(&db_path).map_err(|e| CommandError::plain(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if !has_table(&conn, "land_identities").map_err(|e| CommandError::plain(e.to_string()))? {
+        return Ok(None);
+    }
+    if !has_column(&conn, "land_identities", "patch_id")
+        .map_err(|e| CommandError::plain(e.to_string()))?
+        || !has_column(&conn, "land_identities", "type1_hash")
+            .map_err(|e| CommandError::plain(e.to_string()))?
+        || !has_column(&conn, "land_identities", "non_ast_digest")
+            .map_err(|e| CommandError::plain(e.to_string()))?
+    {
+        return Ok(None);
+    }
+
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    if let Some(pid) = patch_id {
+        candidates.extend(
+            query_candidates_by_patch_id(&conn, &canon, &normalized_ref, pid)
+                .map_err(|e| CommandError::plain(e.to_string()))?,
+        );
+    }
+    if let Some((t1, na)) = type1_key {
+        candidates.extend(
+            query_candidates_by_type1(&conn, &canon, &normalized_ref, t1, na)
+                .map_err(|e| CommandError::plain(e.to_string()))?,
+        );
+    }
+
+    for (source_oid, landed_oid, recorded_at) in candidates {
+        if !is_ancestor_or_skip_missing(repo, &landed_oid, tip)? {
+            continue;
+        }
+        let reverted_by = find_revert_of(repo, &landed_oid, tip)?;
+        return Ok(Some(LandIdentityMatch {
+            target_ref: normalized_ref,
+            source_oid,
+            landed_oid,
+            reverted_by,
+            recorded_at,
+        }));
+    }
+
+    Ok(None)
+}
+
+fn query_candidates_by_patch_id(
+    conn: &Connection,
+    repo_key: &str,
+    target_ref: &str,
+    patch_id: &str,
+) -> Result<Vec<(String, String, String)>, LedgerError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_oid, landed_oid, recorded_at
+             FROM land_identities
+             WHERE repo_path = ?1
+               AND target_ref = ?2
+               AND patch_id = ?3
+               AND status IN ('confirmed', 'intent')
+             ORDER BY CASE status WHEN 'confirmed' THEN 0 ELSE 1 END, id DESC
+             LIMIT ?4",
+        )
+        .map_err(|e| {
+            LedgerError::new(
+                "query_failed",
+                format!("land_identities patch_id prepare: {e}"),
+            )
+        })?;
+    let rows = stmt
+        .query_map(
+            params![repo_key, target_ref, patch_id, MAX_CANDIDATE_ROWS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(|e| {
+            LedgerError::new(
+                "query_failed",
+                format!("land_identities patch_id query: {e}"),
+            )
+        })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| {
+            LedgerError::new("query_failed", format!("land_identities patch_id row: {e}"))
+        })?);
+    }
+    Ok(out)
+}
+
+fn query_candidates_by_type1(
+    conn: &Connection,
+    repo_key: &str,
+    target_ref: &str,
+    type1_hash: &str,
+    non_ast_digest: &str,
+) -> Result<Vec<(String, String, String)>, LedgerError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_oid, landed_oid, recorded_at
+             FROM land_identities
+             WHERE repo_path = ?1
+               AND target_ref = ?2
+               AND type1_hash = ?3
+               AND non_ast_digest = ?4
+               AND status IN ('confirmed', 'intent')
+             ORDER BY CASE status WHEN 'confirmed' THEN 0 ELSE 1 END, id DESC
+             LIMIT ?5",
+        )
+        .map_err(|e| {
+            LedgerError::new(
+                "query_failed",
+                format!("land_identities type1 prepare: {e}"),
+            )
+        })?;
+    let rows = stmt
+        .query_map(
+            params![
+                repo_key,
+                target_ref,
+                type1_hash,
+                non_ast_digest,
+                MAX_CANDIDATE_ROWS as i64
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(|e| {
+            LedgerError::new("query_failed", format!("land_identities type1 query: {e}"))
+        })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| {
+            LedgerError::new("query_failed", format!("land_identities type1 row: {e}"))
+        })?);
+    }
+    Ok(out)
 }
 
 fn query_candidates(
@@ -540,5 +801,94 @@ mod tests {
             .unwrap()
             .expect("confirmed intent matches");
         assert_eq!(hit.landed_oid, c2);
+    }
+
+    #[test]
+    fn fingerprint_lookup_matches_type1_and_populates_reverted_by() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        // Create a lane commit and land it onto main.
+        git(repo, &["checkout", "-q", "-b", "lane-fp"]);
+        std::fs::write(
+            repo.join("calc.rs"),
+            "pub fn calc(x: i64) -> i64 { x + 1 }\n",
+        )
+        .unwrap();
+        git(repo, &["add", "calc.rs"]);
+        git(repo, &["commit", "-q", "-m", "lane fp"]);
+        let source_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(
+            repo.join("calc.rs"),
+            "pub fn calc(x: i64) -> i64 { x + 1 }\n",
+        )
+        .unwrap();
+        git(repo, &["add", "calc.rs"]);
+        git(repo, &["commit", "-q", "-m", "land lane fp"]);
+        let landed_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let fp = LandIdentityFingerprint {
+            patch_id: Some("patch-id-aaa".to_string()),
+            type1_hash: Some("type1-hash-bbb".to_string()),
+            non_ast_digest: Some("non-ast-ccc".to_string()),
+        };
+        record_land_identity_with_fingerprint(repo, "main", &source_oid, &landed_oid, &fp).unwrap();
+
+        // Lookup by type1_hash + non_ast_digest (different patch_id) matches.
+        let matched = check_already_landed_by_fingerprint(
+            repo,
+            "main",
+            Some("different-patch-id"),
+            Some("type1-hash-bbb"),
+            Some("non-ast-ccc"),
+            &landed_oid,
+        )
+        .unwrap()
+        .expect("type1 match");
+        assert_eq!(matched.landed_oid, landed_oid);
+        assert_eq!(matched.reverted_by, None);
+
+        // Mismatched non_ast_digest must NOT match.
+        assert!(check_already_landed_by_fingerprint(
+            repo,
+            "main",
+            None,
+            Some("type1-hash-bbb"),
+            Some("different-non-ast"),
+            &landed_oid,
+        )
+        .unwrap()
+        .is_none());
+
+        // Revert the landed commit -> reverted_by must be populated on type1_hash lookup.
+        git(repo, &["revert", "--no-edit", &landed_oid]);
+        let revert_oid = git(repo, &["rev-parse", "HEAD"]);
+        let matched = check_already_landed_by_fingerprint(
+            repo,
+            "main",
+            None,
+            Some("type1-hash-bbb"),
+            Some("non-ast-ccc"),
+            &revert_oid,
+        )
+        .unwrap()
+        .expect("reverted type1 match");
+        assert_eq!(matched.landed_oid, landed_oid);
+        assert_eq!(matched.reverted_by.as_deref(), Some(revert_oid.as_str()));
+
+        // Force-reset past landed_oid -> no longer reachable from tip.
+        assert!(check_already_landed_by_fingerprint(
+            repo,
+            "main",
+            None,
+            Some("type1-hash-bbb"),
+            Some("non-ast-ccc"),
+            &base_oid,
+        )
+        .unwrap()
+        .is_none());
     }
 }

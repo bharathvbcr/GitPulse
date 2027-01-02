@@ -5,7 +5,10 @@ import { invoke } from "../ipc/invoke";
 import type { CompareFiles } from "../diff/compareTypes";
 import type { DiffPayload } from "../repos/storeTypes";
 import type { AutoResolvedFile } from "../branches/types";
+import type { DedupCluster, DedupMatchKind } from "../diff/dedupTypes";
 import { withUnseenShown } from "../workbench/postLandRestack";
+
+export type { DedupCluster, DedupMatchKind };
 
 /** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
 export type NodeRole = "author" | "verifier";
@@ -400,6 +403,8 @@ export interface ComparisonRow {
   cost_usd: number;
   score: number;
   rationale: string;
+  duplicate_of?: string;
+  duplicate_match_kind?: DedupMatchKind;
 }
 
 export interface ComparisonMatrix {
@@ -409,6 +414,7 @@ export interface ComparisonMatrix {
   recommended_winner_id: string | null;
   tie_break_rule: string;
   rows: ComparisonRow[];
+  duplicate_clusters?: DedupCluster[];
 }
 
 export function listCampaigns(repoPath: string): Promise<CampaignDagView[]> {
