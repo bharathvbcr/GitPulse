@@ -1195,6 +1195,9 @@ mod tests {
         assert!(!allows_more(Claude, "preapproved", "ask"));
         assert!(allows_more(Codex, "preapproved", "ask"));
         assert!(!allows_more(Codex, "preapproved", "edit"));
+        // Codex `edit` and `preapproved` share the same reach (`OnRequest` +
+        // `WorkspaceWrite`, kept aligned by `mavi::codex` monotonicity tests).
+        assert!(!allows_more(Codex, "edit", "preapproved"));
         assert!(allows_more(Codex, "auto_review", "edit"));
         assert!(!allows_more(Codex, "edit", "auto_review"));
         assert!(allows_more(Acp, "edit", "ask"));
