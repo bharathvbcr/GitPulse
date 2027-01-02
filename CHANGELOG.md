@@ -11,6 +11,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **The sidebar's Git tab lists open pull requests.** A Pull Requests section above the
+  branches shows the last list read for the repository; Refresh reads it from GitHub, and
+  the section never does so on its own. Resting the pointer on a row, or moving the
+  keyboard onto it, shows the pull request's card beside the sidebar, and choosing the row
+  opens it in Work → Remote. The card now also shows how many checks passed and failed,
+  labels and assignees.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

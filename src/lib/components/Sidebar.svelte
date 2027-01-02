@@ -63,7 +63,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPushMenu, loadSlotHost, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPullRequests, loadSidebarPushMenu, loadSlotHost, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -894,15 +894,32 @@
     <!-- Main Scrollable Section -->
     <div class="relative flex-1 min-h-0 mt-2">
     <div bind:this={bodyScroller} class="h-full overflow-y-auto p-3 space-y-5 scroll-py-12">
-      <!-- Above the branch list on purpose. This says why everything below it
-           may be incomplete, and the branch list has no height cap in this
-           scroller — under it, on a repository with many branches, the notice
-           sat below the fold. It renders nothing when there is nothing to
-           extend, so it costs no space on a repository that is already fine. -->
-      <TrustExtensionBanner />
+      <!-- The height is inline: the shared stylesheet is at its byte budget. -->
+      <div class="flex flex-col gap-5" style="min-height: calc(100% - (var(--gp-sidebar-cue-band) + var(--gp-sidebar-cue-ramp) - 0.75rem))">
+        <!-- Above the branch list on purpose. This says why everything below it
+             may be incomplete, and the branch list has no height cap in this
+             scroller — under it, on a repository with many branches, the notice
+             sat below the fold. It renders nothing when there is nothing to
+             extend, so it costs no space on a repository that is already fine. -->
+        <TrustExtensionBanner />
 
-      <div class="gp-sidebar-branches">
-        <LazyMount load={loadBranchList} name="Branches" />
+        <!-- Above the branch list, which fills the body: under it nobody would
+             see the section without scrolling. Its list is capped and scrolls. -->
+        <LazyMount
+          load={loadSidebarPullRequests}
+          name="The pull request list"
+          props={{
+            collapsed: sections.pullRequests,
+            onToggle: () => toggleSection("pullRequests"),
+            currentNumber: currentPr?.number ?? null,
+          }}
+        />
+
+        <div class="gp-sidebar-branches">
+          <div class="absolute inset-0">
+            <LazyMount load={loadBranchList} name="Branches" />
+          </div>
+        </div>
       </div>
 
       <div bind:this={worktreesSection}>

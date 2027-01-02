@@ -2112,7 +2112,8 @@ html.light .gp-sidebar[data-sidebar-panel] {
   --gp-fade-mask: linear-gradient(to bottom, transparent var(--gp-clear-start), #000 calc(var(--gp-clear-start) + var(--gp-sidebar-cue-ramp)), #000 calc(100% - var(--gp-clear-end) - var(--gp-sidebar-cue-ramp)), transparent calc(100% - var(--gp-clear-end)));
 }
 
-/* The branch list fills the sidebar body except for a strip at the bottom:
+/* The branch list, with whatever sits above it (the pull requests, a trust
+   notice), fills the sidebar body except for a strip at the bottom:
    the body's cue band and ramp, less the body's 0.75rem (p-3) padding. While
    worktrees and changes wait below, the body fades that strip out and draws
    its "Worktrees" cue there. A list that ran into it had its last row (the
@@ -2120,8 +2121,8 @@ html.light .gp-sidebar[data-sidebar-panel] {
    floor keeps a short window from squeezing the list to nothing; the body
    scrolls instead. */
 .gp-sidebar-branches {
-  height: calc(100% - (var(--gp-sidebar-cue-band) + var(--gp-sidebar-cue-ramp) - 0.75rem));
-  min-height: 18rem;
+  position: relative;
+  flex: 1 0 14rem;
 }
 
 html.macos :is(.gp-menu, .gp-card.shadow-float) {

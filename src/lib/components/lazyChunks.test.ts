@@ -67,6 +67,7 @@ const DEFERRED = [
   "RepoPanel",
   "BranchList",
   "WorktreesPanel",
+  "SidebarPullRequests",
   "RepoTabBarMenus",
   "RepoGroupPicker",
   "HarnessBadge",
