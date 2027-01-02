@@ -150,10 +150,14 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        bubblewrap \
         ca-certificates \
         git \
         openssh-client \
+        passt \
     && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/bwrap \
+    && test -x /usr/bin/pasta \
     && useradd --create-home --shell /bin/sh waylode \
     && mkdir -p /home/waylode/workspace \
     && chown waylode:waylode /home/waylode/workspace

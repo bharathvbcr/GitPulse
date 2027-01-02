@@ -94,6 +94,19 @@ in it, `~/.local/bin` included, belongs to the repository you run them from.
 The target needs `git`, `tar`, and `npm` if the bundle names an agent. Only the agent
 install uses the network.
 
+For Linux containment (mount-namespace sandboxing and `EgressMode::Allowlist` network
+filtering), the host also needs `bubblewrap` (`/usr/bin/bwrap`) and `passt`
+(`/usr/bin/pasta`). `Containerfile.headless` bundles both, and the cloud-init templates
+install `bubblewrap` (plus `passt` on distributions whose package repositories provide
+it, such as Debian 12 and Ubuntu 24.04). On manual Linux hosts, install both packages
+with your distribution's package manager (for example `apt-get install bubblewrap passt`).
+
+Run headless agents as a non-root user (such as `waylode`). Root execution is
+unsupported: once `Manvi` advances past commit `f1223451` (`ErrLandlockAsRoot`), Landlock
+fallback is refused when running as root (checking real, effective, and saved UID) so
+root sessions without `bubblewrap` fail closed on all modes rather than running with
+weakened isolation.
+
 1. Checks every file against the bundle's checksums, which shows that it is undamaged.
 2. Installs the suite. A Waylode, DevCouncil or Manvi program that is already
    there and differs is left alone unless you pass `--replace-suite`; `--skip-suite`
@@ -111,13 +124,26 @@ restored is never overwritten. If it was killed while restoring the state, it as
 
 ## Containers
 
-The headless image has the suite, so pack with `--no-suite` and use `--skip-suite`:
+The headless image already includes the suite, `bubblewrap` (`/usr/bin/bwrap`), and
+`passt` (`/usr/bin/pasta`), and defaults to the unprivileged `waylode` user. Pack with
+`--no-suite` and use `--skip-suite`:
 
 ```sh
 podman build -f Containerfile.headless -t waylode-headless .
-podman run -d --name work waylode-headless
+podman run -d --name work \
+  --security-opt label=disable \
+  --security-opt seccomp=unconfined \
+  waylode-headless
 podman exec -i work tar -xof - -C /tmp < env.tar
 podman exec work /tmp/waylode-portable/portable.sh up --skip-suite --dest /home/waylode/workspace/repo
 ```
+
+Running `bwrap` and `pasta` inside a container requires the container runtime to permit
+unprivileged user, mount, and network namespaces. Default Docker and Podman seccomp and
+AppArmor/SELinux profiles block `clone(CLONE_NEWUSER)` and `mount`, so pass
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined` on Docker (or
+`--security-opt label=disable --security-opt seccomp=unconfined` on Podman), or supply a
+custom seccomp profile that allows user-namespace creation without granting
+`--privileged`. Keep the container user non-root (`waylode`).
 
 The image has no Node.js, so add it to your own image before you name agents.

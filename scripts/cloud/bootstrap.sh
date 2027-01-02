@@ -2,33 +2,17 @@
 # SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-# Shared POSIX host bootstrap for Waylode headless runners (cloud-init, SSH hosts,
-# OCI containers, and VMs).
-#
-# Installs the version-locked, SHA-256-verified static Linux musl unified suite
-# archive (`waylode-suite-<version>-<target>.tar.gz`) for x86_64 and aarch64:
-#   - Waylode headless: wl (when present), wayloded, waylode-mcp, waylode-hook, waylode-ptyd
-#   - DevCouncil:       devmap, dcstore, dcverify, dcgrep
-#   - Manvi:            manvi, manvi-proxy-bridge
-#
-# Source compilation is disabled by default and only runs when --from-source
-# (or WAYLODE_FROM_SOURCE=1) is explicitly requested.
-#
-# Non-interactive repository trust seeding (--trust-folder <dir>) invokes
-# `waylode-mcp trust --yes --folder <dir>` only outside agent sessions.
-#
-# Usage:
-#   scripts/cloud/bootstrap.sh [options]
-#     --bin-dir <dir>          Install directory (default: /usr/local/bin as root, else $HOME/.local/bin)
-#     --waylode-version <tag>  Waylode release tag (default: $WAYLODE_VERSION, else this release)
-#     --devmap-version <ref>   DevCouncil git ref for --from-source (default: pinned sidecar-pins.json rev)
-#     --manvi-version <ref>    Manvi git ref for --from-source (default: pinned sidecar-pins.json rev)
-#     --gpg-key <path>         Release GPG public key for verifying Waylode_<version>_SHA256SUMS.txt.asc
-#     --trust-folder <dir>     Seed repository trust via waylode-mcp (host bootstrap only)
-#     --from-source            Explicitly opt in to building from source instead of prebuilt archives
-#     --skip-waylode           Skip installing Waylode headless binaries
-#     --skip-devmap            Skip installing DevCouncil binaries
-#     --skip-manvi             Skip installing Manvi binaries
+# POSIX host bootstrap for Waylode headless runners (cloud-init, SSH, OCI, VMs).
+# Installs SHA-256-verified static Linux musl suite archives (x86_64/aarch64).
+# Usage: scripts/cloud/bootstrap.sh [options]
+#   --bin-dir <dir>          Install dir (default: /usr/local/bin as root, else ~/.local/bin)
+#   --waylode-version <tag>  Release tag (default: $WAYLODE_VERSION)
+#   --devmap-version <ref>   DevCouncil ref for --from-source
+#   --manvi-version <ref>    Manvi ref for --from-source
+#   --gpg-key <path>         Release GPG public key for SHA256SUMS.txt.asc
+#   --trust-folder <dir>     Seed repository trust via waylode-mcp (outside agents)
+#   --from-source            Build from source instead of prebuilt archives
+#   --skip-waylode|--skip-devmap|--skip-manvi  Skip component install
 
 set -eu
 
@@ -94,7 +78,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,31p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *)
@@ -384,5 +368,11 @@ if [ -n "$TRUST_FOLDER" ]; then
   fi
   "$mcp_bin" trust --yes --folder "$TRUST_FOLDER"
 fi
+
+sys_bin="${WAYLODE_CONTAINMENT_BIN_DIR:-/usr/bin}"
+missing=""
+[ -x "$sys_bin/bwrap" ] || missing="/usr/bin/bwrap (bubblewrap)"
+[ -x "$sys_bin/pasta" ] || missing="${missing:+$missing, }/usr/bin/pasta (passt)"
+[ -z "$missing" ] || printf 'bootstrap.sh: warning: missing containment prerequisite: %s; install bubblewrap and passt\n' "$missing" >&2
 
 printf 'bootstrap.sh: installed headless toolchain into %s\n' "$BIN_DIR"
