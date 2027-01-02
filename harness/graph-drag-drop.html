@@ -24,6 +24,7 @@
      * 4. Self-drops, tags, HEAD, and remote-branch invalid drops rejected with 0 Git mutations.
      * 5. Keyboard pick (g / Space), target navigation, Enter to drop, Escape to cancel + ARIA live-region announcements.
      * 6. Window blur and repository switch clear active drag/pick state.
+     * 7. The keyboard row stays on its commit when rows move, and its menu acts on that commit.
      */
     import "../src/app.css";
     import { createChecks } from "./checks.ts";
@@ -104,6 +105,9 @@
       },
     ];
 
+    // What the graph answers; the cursor checks move commits under the keyboard row.
+    let graphAnswer = () => rows;
+
     function buildBranches() {
       return [
         { name: "main", is_remote: false, is_current: currentBranch === "main", commit_id: hex(0), ahead: 0, behind: 0 },
@@ -145,7 +149,7 @@
       cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
       cmd_get_commit_graph: (a) => {
         calls.push({ cmd: "cmd_get_commit_graph", args: a });
-        return { rows, head_id: hex(0), refs: buildRefs(), has_more: false, mainline_id: hex(0), mainline_name: "main" };
+        return { rows: graphAnswer(a.repoPath), head_id: hex(0), refs: buildRefs(), has_more: false, mainline_id: hex(0), mainline_name: "main" };
       },
       cmd_get_commit_details: (a) => {
         calls.push({ cmd: "cmd_get_commit_details", args: a });
@@ -186,6 +190,10 @@
       cmd_cherry_pick: (a) => {
         calls.push({ cmd: "cmd_cherry_pick", args: a });
         return { status: "applied" };
+      },
+      cmd_export_archive: (a) => {
+        calls.push({ cmd: "cmd_export_archive", args: a });
+        return null;
       },
       cmd_rebase_interactive: (a) => {
         calls.push({ cmd: "cmd_rebase_interactive", args: a });
@@ -270,6 +278,7 @@
     const liveRegion = () => preview.querySelector('[data-testid="graph-drag-live-region"]');
     const announced = () => [...preview.querySelectorAll('[role="status"]')].map((el) => el.textContent).join(" ");
     const graphStoreValue = () => { let value; graphStore.subscribe((v) => (value = v))(); return value; };
+    const commitTarget = () => { let value; repoStore.subscribe((v) => (value = v.commitTarget))(); return value; };
     const mutationCalls = () => calls.filter((c) => ["cmd_merge_branch", "cmd_rebase_interactive", "cmd_cherry_pick", "cmd_checkout_branch"].includes(c.cmd));
 
     function simulateDragAndDrop(source, target) {
@@ -509,6 +518,68 @@
         check("window blur automatically clears active keyboard pick state", () =>
           !graphDragState.isActive && !activeOption().dataset.dragPicked
         );
+
+        // 8. The keyboard row is a commit, not a row number
+        const activeId = () => activeOption()?.dataset.commitId;
+        const landed = { ...rows[3], id: hex(9), parent_ids: [hex(0)], summary: "feat: just landed", is_root: false };
+        const menu = () => document.querySelector('[role="menu"][aria-label="Commit actions"]');
+        const menuItem = (label) => [...menu().querySelectorAll('[role="menuitem"]')].find((b) => b.textContent.trim() === label);
+        const choose = async (label) => {
+          key(list(), "F10", { shiftKey: true });
+          await until(() => menu(), "commit menu opened");
+          menuItem(label).click();
+          await until(() => !menu(), "commit menu closed");
+        };
+        await goTo(2);
+        key(list(), "Enter");
+        await goTo(1);
+        graphAnswer = () => [landed, ...rows];
+        await graphStore.loadGraph(root, "", null);
+        await tick();
+        check("a commit landing on top leaves the keyboard row on its commit", () => activeId() === hex(1), () => activeId());
+        await choose("Create fixup=amend! commit");
+        check("the row menu's fixup=amend! targets the commit the person was on", () => {
+          const target = commitTarget();
+          return target?.kind === "fixup-amend" && target.commitId === hex(1);
+        }, () => JSON.stringify(commitTarget()));
+        await choose("Create fixup=reword! commit");
+        check("the row menu's fixup=reword! targets it too", () => {
+          const target = commitTarget();
+          return target?.kind === "fixup-reword" && target.commitId === hex(1);
+        }, () => JSON.stringify(commitTarget()));
+        repoStore.setCommitTarget(null);
+        await choose("Export archive…");
+        await until(() => calls.some((c) => c.cmd === "cmd_export_archive"), "archive asked for");
+        check("the row menu exports that commit as an archive", () =>
+          calls.find((c) => c.cmd === "cmd_export_archive").args.rev === hex(1));
+        key(list(), "ArrowDown");
+        await tick();
+        check("the arrows go on from where that commit is now", () => activeId() === hex(2), () => activeId());
+        key(list(), "ArrowUp");
+        graphAnswer = () => [rows[0], rows[2], rows[3]];
+        await graphStore.loadGraph(root, "", null);
+        await tick();
+        check("once its commit is gone the keyboard row is the selected commit", () => activeId() === hex(2), () => activeId());
+
+        graphAnswer = () => rows;
+        await graphStore.loadGraph(root, "", null);
+        await goTo(3);
+        graphAnswer = () => [rows[2], rows[3]];
+        await graphStore.loadGraph(root, "", null);
+        await tick();
+        check("a list shorter than its old place keeps the keyboard row on its commit", () => activeId() === hex(3), () => activeId());
+
+        // Another repository that holds the same commits, in another order.
+        const other = "/workspace/graph-other";
+        graphAnswer = (path) => (path === other ? [rows[3], rows[1], rows[0]] : rows);
+        await graphStore.loadGraph(root, "", null);
+        await goTo(1);
+        await repoStore.openRepo(other);
+        graphStore.showRepo(other);
+        await graphStore.loadGraph(other, "", null);
+        await until(() => graphStoreValue().rows[0]?.id === hex(3), "other repository drawn");
+        await tick();
+        check("another repository starts without the last one's keyboard row", () => activeId() === hex(3), () => activeId());
 
         check("No unexpected commands", () => unexpected.length === 0);
         check("No runtime errors", () => crashes.length === 0);
