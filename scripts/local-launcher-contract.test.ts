@@ -53,7 +53,7 @@ describe("local launcher contract", () => {
       "../src/lib/terminal/dockAgents.ts",
       "../src/lib/components/TerminalSession.svelte",
     ]) {
-      expect(read(file), file).not.toMatch(/\(not a local agent\)|is not a local agent wants/);
+      expect(read(file), file).not.toMatch(/not a local agent/i);
     }
     expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
       'pub(crate) const UNVERIFIED_SENDER_LABEL: &str = "Terminal";',
