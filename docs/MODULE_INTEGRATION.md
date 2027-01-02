@@ -379,8 +379,12 @@ not prove it was built from the current worktree.
 
 Artifact location is also part of integration. Waylode delegates database,
 repository-map and graph paths to `devmap_extract::paths`, the CLI's canonical
-owner. Its precedence is `DEVMAP_HOME`, an existing `.devmap`, an existing
-`.devcouncil`, then the default `.devmap`. A legacy-only repository continues
+owner. Its precedence is `DEVMAP_HOME`, an absolute `DEVMAP_STATE_ROOT`, an
+existing `.devmap`, an existing `.devcouncil`, then the default `.devmap`. An
+absolute `DEVMAP_HOME` is one directory used as given, so every checkout shares
+it. `DEVMAP_STATE_ROOT` gives each worktree its own directory,
+`<DEVMAP_STATE_ROOT>/worktrees/<leaf-slug>-<sha256-prefix>`; a `devmap` binary
+from before that variable ignores it. A legacy-only repository continues
 to work. If both directories exist, the standalone index wins consistently
 across the CLI, desktop and MCP readers. Configure an override for the intended
 repository; it selects the artifact location explicitly.

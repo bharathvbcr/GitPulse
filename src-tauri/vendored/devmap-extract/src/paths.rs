@@ -22,17 +22,20 @@
 //!
 //! So the directory is *resolved*, in this order:
 //!
-//! 1. `$DEVMAP_HOME` — an explicit answer always wins, and is the only way to
-//!    put state outside the repository.
-//! 2. `<root>/.devmap/` when it already exists — the standalone layout.
-//! 3. `<root>/.devcouncil/` when it already exists — a DevCouncil repository
+//! 1. `$DEVMAP_HOME` — an explicit flat override always wins.
+//! 2. `$DEVMAP_STATE_ROOT` — when non-empty and absolute, scopes each worktree
+//!    into `<DEVMAP_STATE_ROOT>/worktrees/<leaf-slug>-<sha256-prefix>` derived
+//!    from the canonicalized `root` path. Relative or empty values are safely
+//!    ignored and fall through to the next rung.
+//! 3. `<root>/.devmap/` when it already exists — the standalone layout.
+//! 4. `<root>/.devcouncil/` when it already exists — a DevCouncil repository
 //!    keeps its layout, so both writers keep agreeing about one file.
-//! 4. `<root>/.devmap/` — a repository with neither gets the standalone layout.
+//! 5. `<root>/.devmap/` — a repository with neither gets the standalone layout.
 //!
-//! Rule 3 is the compatibility rule and it is deliberately *not* a fallback that
+//! Rule 4 is the compatibility rule and it is deliberately *not* a fallback that
 //! fires after a failed read: it is checked before anything is created, so a
 //! DevCouncil repository never ends up with two state directories, one of them
-//! half-written. Rule 2 precedes it so that a repository which has migrated —
+//! half-written. Rule 3 precedes it so that a repository which has migrated —
 //! `.devmap/` present, `.devcouncil/` still on disk for the orchestrator — reads
 //! and writes the migrated location.
 //!
@@ -43,8 +46,10 @@
 //! the CLI, the daemon, a hook invoked with no shell, and the MCP server — none
 //! of which share a config loader.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 /// The standalone state directory: what a repository gets when nothing else
 /// applies.
@@ -58,6 +63,23 @@ pub const LEGACY_STATE_DIR: &str = ".devcouncil";
 /// Environment override for the state directory. An absolute path is used as
 /// given; a relative one is joined onto the repository root.
 pub const HOME_ENV: &str = "DEVMAP_HOME";
+
+/// Environment root for scoped external per-worktree state directories.
+///
+/// When non-empty and absolute (and `DEVMAP_HOME` is unset/empty), each
+/// worktree resolves to `<DEVMAP_STATE_ROOT>/worktrees/<leaf-slug>-<sha256-prefix>`
+/// derived deterministically from the canonicalized worktree root.
+pub const STATE_ROOT_ENV: &str = "DEVMAP_STATE_ROOT";
+
+/// Subdirectory under `DEVMAP_STATE_ROOT` holding per-worktree scoped stores.
+pub const SCOPED_WORKTREES_SUBDIR: &str = "worktrees";
+
+/// Maximum length of the human-readable leaf slug in scoped directory names.
+const MAX_LEAF_SLUG_LEN: usize = 32;
+
+/// Number of leading SHA-256 bytes encoded as lowercase hex in scoped directory
+/// names (8 bytes = 16 hex characters).
+const SCOPED_HASH_BYTES: usize = 8;
 
 /// Both directory names, for the ignore lists that must never index generated
 /// state. Order is not significant.
@@ -98,26 +120,46 @@ pub const STACK_LEASE_RELPATH: &str = "codeintel/stack_lease.json";
 /// StackedStore worktree-local delta SQLite database, relative to the state directory.
 pub const STACK_DELTA_RELPATH: &str = "codeintel/delta.sqlite";
 
-/// Resolve the state directory for `root`, reading `$DEVMAP_HOME` and the
-/// filesystem.
+/// Resolve the state directory for `root`, reading `$DEVMAP_HOME`,
+/// `$DEVMAP_STATE_ROOT`, and the filesystem.
 ///
-/// See the module docs for the precedence. `root` is used as given: a relative
-/// root yields relative artifact paths, which is what the CLI's CWD-relative
-/// defaults need.
+/// See the module docs for the precedence. `root` is used as given when
+/// resolving in-repo paths: a relative root yields relative artifact paths,
+/// which is what the CLI's CWD-relative defaults need.
 pub fn state_dir(root: impl AsRef<Path>) -> PathBuf {
-    resolve_state_dir(root.as_ref(), std::env::var_os(HOME_ENV), |path| {
-        path.is_dir()
-    })
+    resolve_state_dir_with_state_root(
+        root.as_ref(),
+        std::env::var_os(HOME_ENV),
+        std::env::var_os(STATE_ROOT_ENV),
+        |path| path.is_dir(),
+    )
 }
 
-/// The resolution itself, with the environment and the filesystem passed in.
-///
-/// Split out so the precedence can be tested without setting process-wide
-/// environment variables — which no test can do safely while other tests run in
-/// the same process.
+/// The four-rung resolution without `$DEVMAP_STATE_ROOT`, preserved for
+/// backward compatibility with existing callers and tests.
 pub fn resolve_state_dir(
     root: &Path,
     home: Option<OsString>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    resolve_state_dir_with_state_root(root, home, None, is_dir)
+}
+
+/// The full five-rung state directory resolution, with environment variables
+/// and the filesystem passed in so the precedence can be tested without
+/// mutating process-wide environment state:
+///
+/// 1. Non-empty `home` (`DEVMAP_HOME`): flat override (absolute verbatim,
+///    relative joined onto `root`).
+/// 2. Non-empty, absolute `state_root` (`DEVMAP_STATE_ROOT`): scoped under
+///    `<state_root>/worktrees/<leaf-slug>-<sha256-prefix>`.
+/// 3. Existing `<root>/.devmap`.
+/// 4. Existing `<root>/.devcouncil`.
+/// 5. Default `<root>/.devmap`.
+pub fn resolve_state_dir_with_state_root(
+    root: &Path,
+    home: Option<OsString>,
+    state_root: Option<OsString>,
     is_dir: impl Fn(&Path) -> bool,
 ) -> PathBuf {
     if let Some(home) = home {
@@ -135,6 +177,12 @@ pub fn resolve_state_dir(
         }
     }
 
+    if let Some(state_root) = state_root {
+        if let Some(scoped) = scoped_state_dir(root, Path::new(&state_root)) {
+            return scoped;
+        }
+    }
+
     let standalone = root.join(STATE_DIR);
     if is_dir(&standalone) {
         return standalone;
@@ -146,6 +194,164 @@ pub fn resolve_state_dir(
     }
 
     standalone
+}
+
+/// Compute the deterministic scoped state directory for `root` under
+/// `state_root`, returning `None` if `state_root` is empty or relative.
+pub fn scoped_state_dir(root: &Path, state_root: &Path) -> Option<PathBuf> {
+    if state_root.as_os_str().is_empty() || !state_root.is_absolute() {
+        return None;
+    }
+    let key = scoped_worktree_dir_name(root);
+    Some(state_root.join(SCOPED_WORKTREES_SUBDIR).join(key))
+}
+
+/// Compute the scoped state directory for `root` from `$DEVMAP_STATE_ROOT`
+/// alone (ignoring `$DEVMAP_HOME`). Returns `None` when `$DEVMAP_STATE_ROOT`
+/// is unset, empty, or relative.
+pub fn scoped_state_dir_from_env(root: &Path) -> Option<PathBuf> {
+    let raw = std::env::var_os(STATE_ROOT_ENV)?;
+    scoped_state_dir(root, Path::new(&raw))
+}
+
+/// Diagnostic warning when `$DEVMAP_STATE_ROOT` is set to an invalid (empty or
+/// relative) value, or `None` when unset or valid absolute.
+pub fn state_root_warning() -> Option<String> {
+    let raw = std::env::var_os(STATE_ROOT_ENV);
+    state_root_warning_for(raw.as_deref())
+}
+
+/// Pure version of [`state_root_warning`] for unit testing without mutating
+/// process environment variables.
+pub fn state_root_warning_for(raw: Option<&OsStr>) -> Option<String> {
+    let value = raw?;
+    if value.is_empty() {
+        return Some(format!(
+            "{STATE_ROOT_ENV} is set but empty; ignoring it and falling back to in-repo state \
+             resolution. Set {STATE_ROOT_ENV} to an absolute directory path or unset it."
+        ));
+    }
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Some(format!(
+            "{STATE_ROOT_ENV} ({}) must be an absolute path; ignoring it and falling back to \
+             in-repo state resolution.",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\...` -> `\\...`) so canonicalized paths match Go's `PlainPath`
+/// across platforms.
+fn plain_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if !rest.is_empty() {
+            return format!(r"\\{rest}");
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Lexically normalize a path (resolving `.` and `..` without touching disk).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Canonicalize `root` for deterministic cross-language hashing: resolves
+/// symlinks when `root` exists on disk, otherwise falls back to lexical
+/// absolute normalization, strips Windows verbatim prefixes, and normalizes
+/// path separators to `/`.
+fn canonical_root_for_scoping(root: &Path) -> String {
+    let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| {
+        let abs = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
+        };
+        normalize_lexical(&abs)
+    });
+    let plain = plain_path_string(&resolved);
+    let slashed = if cfg!(windows) {
+        plain.replace('\\', "/")
+    } else {
+        plain
+    };
+    if slashed.len() > 1 {
+        slashed.trim_end_matches('/').to_string()
+    } else {
+        slashed
+    }
+}
+
+/// Derive a safe, lowercase ASCII slug from the final path segment.
+fn leaf_slug_from_canonical(canonical_slash_path: &str) -> String {
+    let leaf = canonical_slash_path
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in leaf.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() > MAX_LEAF_SLUG_LEN {
+        slug.truncate(MAX_LEAF_SLUG_LEN);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        "root".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Deterministic `<leaf-slug>-<sha256-prefix>` directory name for `root`.
+///
+/// Mirrors the Go implementations in
+/// `backend/go_orchestrator/repomap/statedir.go` and
+/// `backend/go_orchestrator/dc/devmap/store_paths.go` byte-for-byte.
+pub fn scoped_worktree_dir_name(root: &Path) -> String {
+    let canonical = canonical_root_for_scoping(root);
+    let slug = leaf_slug_from_canonical(&canonical);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(SCOPED_HASH_BYTES * 2);
+    for byte in &digest[..SCOPED_HASH_BYTES] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("{slug}-{hex}")
 }
 
 /// `base` joined with a `/`-separated relative path, one component at a time,
@@ -659,5 +865,153 @@ mod tests {
         assert_eq!(all.len(), 3);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn state_root_five_rung_precedence_and_scoping() {
+        let state_root = PathBuf::from("/mnt/state/devmap");
+        let root = Path::new("/nonexistent/projects/DevCouncil");
+
+        // Rung 1: DEVMAP_HOME beats DEVMAP_STATE_ROOT and in-repo dirs.
+        let got_home = resolve_state_dir_with_state_root(
+            root,
+            Some(OsString::from("/var/flat-home")),
+            Some(state_root.as_os_str().to_os_string()),
+            dirs(&[
+                "/nonexistent/projects/DevCouncil/.devmap",
+                "/nonexistent/projects/DevCouncil/.devcouncil",
+            ]),
+        );
+        assert_eq!(got_home, Path::new("/var/flat-home"));
+
+        // Rung 2: absolute DEVMAP_STATE_ROOT beats in-repo .devmap and .devcouncil.
+        let got_scoped = resolve_state_dir_with_state_root(
+            root,
+            None,
+            Some(state_root.as_os_str().to_os_string()),
+            dirs(&[
+                "/nonexistent/projects/DevCouncil/.devmap",
+                "/nonexistent/projects/DevCouncil/.devcouncil",
+            ]),
+        );
+        let expected_name = scoped_worktree_dir_name(root);
+        assert!(
+            expected_name.starts_with("devcouncil-"),
+            "unexpected dir name: {expected_name}"
+        );
+        assert_eq!(
+            got_scoped,
+            state_root.join("worktrees").join(&expected_name)
+        );
+
+        // Distinct worktrees under the same DEVMAP_STATE_ROOT get distinct directories.
+        let wt2 = Path::new("/nonexistent/projects/DevCouncil-wt2");
+        let got_wt2 = resolve_state_dir_with_state_root(
+            wt2,
+            None,
+            Some(state_root.as_os_str().to_os_string()),
+            dirs(&[]),
+        );
+        assert_ne!(got_scoped, got_wt2);
+
+        // Relative DEVMAP_STATE_ROOT falls through to Rung 3/4/5.
+        let got_rel = resolve_state_dir_with_state_root(
+            root,
+            None,
+            Some(OsString::from("relative/state")),
+            dirs(&["/nonexistent/projects/DevCouncil/.devcouncil"]),
+        );
+        assert_eq!(
+            got_rel,
+            Path::new("/nonexistent/projects/DevCouncil/.devcouncil")
+        );
+
+        // Empty DEVMAP_STATE_ROOT falls through to Rung 3/4/5.
+        let got_empty = resolve_state_dir_with_state_root(
+            root,
+            None,
+            Some(OsString::new()),
+            dirs(&["/nonexistent/projects/DevCouncil/.devcouncil"]),
+        );
+        assert_eq!(
+            got_empty,
+            Path::new("/nonexistent/projects/DevCouncil/.devcouncil")
+        );
+    }
+
+    #[test]
+    fn state_root_warning_rejects_empty_and_relative_only() {
+        assert_eq!(state_root_warning_for(None), None);
+        assert_eq!(
+            state_root_warning_for(Some(OsStr::new("/mnt/state/devmap"))),
+            None
+        );
+        let empty_warn = state_root_warning_for(Some(OsStr::new(""))).expect("empty warns");
+        assert!(empty_warn.contains(STATE_ROOT_ENV), "{empty_warn}");
+        let rel_warn =
+            state_root_warning_for(Some(OsStr::new("relative/dir"))).expect("relative warns");
+        assert!(rel_warn.contains(STATE_ROOT_ENV), "{rel_warn}");
+        assert!(rel_warn.contains("relative/dir"), "{rel_warn}");
+    }
+
+    #[test]
+    fn state_root_canonicalizes_symlinked_roots_to_same_dir() {
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "devmap-state-root-sym-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let real = base.join("real-wt");
+            let link = base.join("link-wt");
+            let state_root = base.join("state-vol");
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+
+            let real_dir = scoped_state_dir(&real, &state_root).unwrap();
+            let link_dir = scoped_state_dir(&link, &state_root).unwrap();
+            assert_eq!(real_dir, link_dir);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn scoped_worktree_dir_name_matches_pinned_cross_language_vectors() {
+        // Pinned vectors shared with Go tests in:
+        // - backend/go_orchestrator/repomap/statedir_test.go
+        // - backend/go_orchestrator/dc/devmap/store_paths_test.go
+        #[cfg(unix)]
+        {
+            let cases = [
+                ("/nonexistent/repo", "repo-"),
+                ("/nonexistent/My_Worktree.v2", "my-worktree-v2-"),
+                ("/", "root-"),
+            ];
+            for (input, expected_prefix) in cases {
+                let got = scoped_worktree_dir_name(Path::new(input));
+                assert!(
+                    got.starts_with(expected_prefix),
+                    "input={input}: got {got}, expected prefix {expected_prefix}"
+                );
+                let hash_part = got.strip_prefix(expected_prefix).unwrap();
+                assert_eq!(
+                    hash_part.len(),
+                    SCOPED_HASH_BYTES * 2,
+                    "input={input}: hash part {hash_part} must be 16 hex chars"
+                );
+            }
+            // Exact SHA-256 vector for "/nonexistent/repo":
+            let digest = Sha256::digest(b"/nonexistent/repo");
+            let expected_hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(
+                scoped_worktree_dir_name(Path::new("/nonexistent/repo")),
+                format!("repo-{expected_hex}")
+            );
+        }
     }
 }

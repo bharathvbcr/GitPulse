@@ -625,8 +625,16 @@ fn built_for_another_folder(store: &Store, repo: &Path) -> bool {
 /// and so does a format newer than this build, whatever else is true of it.
 fn classify_own_map(repo: &Path) -> OwnMap {
     let db_path = map_path(repo);
-    if let Some(reason) = leads_outside(repo, &db_path) {
-        return OwnMap::Kept(reason);
+    let state_dir = devmap_query::paths::state_dir(repo);
+    let state_is_in_repo = state_dir.strip_prefix(repo).is_ok();
+    if state_is_in_repo {
+        if let Some(reason) = leads_outside(repo, &db_path) {
+            return OwnMap::Kept(reason);
+        }
+    } else if std::fs::symlink_metadata(&state_dir).is_ok() {
+        if let Some(reason) = leads_outside(&state_dir, &db_path) {
+            return OwnMap::Kept(reason);
+        }
     }
     let newer = |found: i32| {
         OwnMap::Kept(format!(
