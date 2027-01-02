@@ -22,6 +22,7 @@ ARG DEVMAP_REV=27c90537784459162d8a12a1540f0f12253b1ba6
 ARG MANVI_REV=4bb9a22f394896790346d375c7cb05898b43005b
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap \
     ca-certificates \
     curl \
     gnupg \
@@ -50,7 +51,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     fonts-liberation \
     fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/bwrap
 
 # Install Git >= 2.36 (currently 2.56.x) from the official Launchpad git-core PPA
 # using its pinned signing key. Stock Ubuntu 22.04 ships Git 2.34.1, which is below

@@ -151,7 +151,8 @@ FROM debian:trixie-slim AS runtime-base
 # Install signed Debian Git >= 2.50.1 from trixie-backports. Stock Debian
 # Bookworm (2.39.5) and stock Debian Trixie (2.47.3) are below Waylode's
 # MIN_CLONE_GIT_VERSION (2.45.1), WORKTREE_RELATIVE_PATHS (2.48.0), and
-# MIN_SUBMODULE_GIT_VERSION (2.50.1).
+# MIN_SUBMODULE_GIT_VERSION (2.50.1). bubblewrap and passt (pasta) are the Linux
+# containment programs; both come from stock Trixie.
 RUN set -eu; \
     printf '%s\n' \
       'Types: deb' \
@@ -162,8 +163,10 @@ RUN set -eu; \
       > /etc/apt/sources.list.d/trixie-backports.sources; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bubblewrap \
       ca-certificates \
-      openssh-client; \
+      openssh-client \
+      passt; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       -t trixie-backports \
       git; \
@@ -173,6 +176,8 @@ RUN set -eu; \
     test -n "${git_version}"; \
     dpkg --compare-versions "${git_version}" ge 2.50.1; \
     command -v ssh >/dev/null; \
+    test -x /usr/bin/bwrap; \
+    test -x /usr/bin/pasta; \
     tmp_repo="$(mktemp -d)"; \
     git init -q "${tmp_repo}"; \
     git -C "${tmp_repo}" worktree list --porcelain -z >/dev/null; \

@@ -529,7 +529,7 @@ describe("headless suite archives", () => {
       ]);
       writeFileSync(pkg, kept, "utf8");
 
-      // Reintroduce is_default_branch gating and stale Containerfile.headless default.
+      // Reintroduce is_default_branch gating, stale Containerfile.headless default, and missing containment packages.
       writeFileSync(
         path.join(dir, ".github/workflows/headless-release.yml"),
         readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8").replace(
@@ -540,13 +540,22 @@ describe("headless suite archives", () => {
       );
       writeFileSync(
         path.join(dir, "Containerfile.headless"),
-        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")
+          .replace(/\bbubblewrap\b/g, "")
+          .replace(/\bpasst\b/g, "")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        "utf8",
+      );
+      writeFileSync(
+        path.join(dir, "scripts/cloud/cloud-init.yaml"),
+        readFileSync(path.join(dir, "scripts/cloud/cloud-init.yaml"), "utf8").replace("  - bubblewrap\n", ""),
         "utf8",
       );
       const drifted = inspectHeadlessProvisioningContract(dir);
       expect(drifted.ok).toBe(false);
       expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("Containerfile.headless runtime stage must install bubblewrap and passt"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("scripts/cloud/cloud-init.yaml must declare bubblewrap in packages:"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
