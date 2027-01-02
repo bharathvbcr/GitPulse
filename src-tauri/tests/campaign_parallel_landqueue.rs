@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use waylode_lib::campaigns::lock::CampaignFileLock;
 use waylode_lib::campaigns::{
     create_campaign, load_supervisor, save_supervisor, CampaignAgentRun, CampaignDagSupervisor,
