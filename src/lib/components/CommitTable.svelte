@@ -93,15 +93,92 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
+  import { popover, popoverExit } from "../ui/popover";
   import GitCommit from "@lucide/svelte/icons/git-commit";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
   import Loader from "@lucide/svelte/icons/loader";
   import CommitRow from "./CommitRow.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadMergeBranchDialog } from "./lazyLoaders";
   import ScrollCue from "./ScrollCue.svelte";
   import GraphClipNotice from "./GraphClipNotice.svelte";
+  import type { MergeRequest } from "../branches/mergeSelection";
+  import {
+    graphDragState,
+    type GraphBranchPayload,
+    type GraphDropAction,
+    type GraphDropTarget,
+  } from "../graph/graphDragState.svelte";
+  import {
+    routeBranchMergeDrop,
+    routeBranchRebaseDrop,
+    routeCommitCherryPickDrop,
+  } from "../graph/graphDropActions";
 
   let isLoadingMore = $state(false);
+  let dropChooser = $state<{
+    source: GraphBranchPayload;
+    target: GraphDropTarget;
+    anchor: { x: number; y: number };
+  } | null>(null);
+  let mergeRequest = $state<MergeRequest | null>(null);
+
+  function closeDropChooser() {
+    dropChooser = null;
+  }
+
+  function dispatchRebaseDialog(initialOnto: string) {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: { initialOnto } }));
+  }
+
+  function handleGraphDrop(action: GraphDropAction, anchor: { x: number; y: number }) {
+    if (action.kind === "branch-onto-branch") {
+      dropChooser = { source: action.source, target: action.target, anchor };
+      return;
+    }
+    closeDropChooser();
+    void routeCommitCherryPickDrop(action.commit, action.target);
+  }
+
+  function chooseDropMerge() {
+    const current = dropChooser;
+    if (!current) return;
+    closeDropChooser();
+    void routeBranchMergeDrop(current.source, current.target, {
+      openMergeDialog: (req) => {
+        mergeRequest = req;
+      },
+      openRebaseDialog: dispatchRebaseDialog,
+    });
+  }
+
+  function chooseDropRebase() {
+    const current = dropChooser;
+    if (!current) return;
+    closeDropChooser();
+    void routeBranchRebaseDrop(current.source, current.target, {
+      openMergeDialog: (req) => {
+        mergeRequest = req;
+      },
+      openRebaseDialog: dispatchRebaseDialog,
+    });
+  }
+
+  const dropChooserDismissal = $derived({
+    anchor: {
+      kind: "point" as const,
+      x: dropChooser?.anchor.x ?? 0,
+      y: dropChooser?.anchor.y ?? 0,
+    },
+    estimate: { width: 240, height: 112 },
+    dismiss: { pointer: "click" as const, escape: "capture" as const },
+    menuKeyboard: true,
+    onDismiss: closeDropChooser,
+  });
 
   let loadMoreLabel = $derived.by(() => {
     const next = nextLoadLimit($graphStore.maxCommits);
@@ -948,6 +1025,16 @@
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
       if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.key === "Escape" && graphDragState.isActive) {
+        graphDragState.cancel("escape");
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "Escape" && dropChooser) {
+        closeDropChooser();
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Escape" && selectedCommitIds.size > 1) {
         clearMultiSelection();
         event.preventDefault();
@@ -1079,6 +1166,11 @@
         (path !== selectionRepoPath || signature !== selectionFilterSignature)
       ) {
         clearMultiSelection();
+        if (path !== selectionRepoPath) {
+          graphDragState.cancel("repo-switch");
+          dropChooser = null;
+          mergeRequest = null;
+        }
       }
       selectionRepoPath = path;
       selectionFilterSignature = signature;
@@ -1158,7 +1250,19 @@
     canvas?.addEventListener("contextlost", onContextLost);
     canvas?.addEventListener("contextrestored", onContextRestored);
 
+    const onWindowBlur = () => {
+      if (graphDragState.isActive) {
+        graphDragState.cancel("blur");
+      }
+      if (dropChooser) {
+        dropChooser = null;
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+
     return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      graphDragState.cancel("blur");
       detachDpr();
       canvas?.removeEventListener("contextlost", onContextLost);
       canvas?.removeEventListener("contextrestored", onContextRestored);
@@ -1279,6 +1383,7 @@
               const path = $repoStore.currentPath;
               if (path) void graphStore.expandLinearRun(path, runId);
             }}
+            onGraphDrop={handleGraphDrop}
           />
         {/each}
       </div>
@@ -1356,4 +1461,59 @@
        same graph context the pointer tooltip shows, merge destination and
        author stats included, so none of it is pointer-only. -->
   <div class="sr-only" role="status" aria-live="polite">{focusAnnouncement}</div>
+  <div class="sr-only" role="status" aria-live="polite" data-testid="graph-drag-live-region">{graphDragState.announcement}</div>
+
+  {#if dropChooser}
+    {@const mergeDisabled = dropChooser.target.branchKind === "remote-branch"}
+    {@const rebaseDisabled = dropChooser.source.branchKind === "remote-branch"}
+    <div
+      use:portal={"body"}
+      use:popover={dropChooserDismissal}
+      out:popoverExit
+      class="fixed min-w-56 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+      style="z-index: {LAYERS.MENU};"
+      role="menu"
+      aria-label="Branch drop actions"
+      aria-orientation="vertical"
+      data-testid="graph-drop-chooser"
+      tabindex="-1"
+    >
+      <div class="px-2.5 py-1.5 text-micro text-textMuted font-mono truncate">
+        {dropChooser.source.name} → {dropChooser.target.name}
+      </div>
+      <div class="gp-menu-sep" role="separator"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item disabled:opacity-50 disabled:cursor-not-allowed"
+        data-testid="graph-drop-merge"
+        disabled={mergeDisabled}
+        title={mergeDisabled ? "Remote branches cannot be merge targets directly." : undefined}
+        onclick={chooseDropMerge}
+      >
+        <GitMerge size={12} class="text-accent shrink-0" />
+        <span class="truncate">Merge {dropChooser.source.name} into {dropChooser.target.name}…</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item disabled:opacity-50 disabled:cursor-not-allowed"
+        data-testid="graph-drop-rebase"
+        disabled={rebaseDisabled}
+        title={rebaseDisabled ? "Remote branches cannot be rebased directly." : undefined}
+        onclick={chooseDropRebase}
+      >
+        <GitBranch size={12} class="text-accent shrink-0" />
+        <span class="truncate">Rebase {dropChooser.source.name} onto {dropChooser.target.name}…</span>
+      </button>
+    </div>
+  {/if}
+
+  {#if mergeRequest}
+    <LazyMount
+      load={loadMergeBranchDialog}
+      name="The merge dialog"
+      props={{ request: mergeRequest, onClose: () => { mergeRequest = null; } }}
+    />
+  {/if}
 </div>

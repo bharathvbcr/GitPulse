@@ -45,6 +45,17 @@
     MAX_REPLAY_COMMITS,
     type SelectionModifiers,
   } from "../graph/commitSelection";
+  import {
+    GRAPH_DRAG_MIME,
+    dropTargetKey,
+    graphDragState,
+    isDraggableBranchRef,
+    parseGraphDragPayload,
+    serializeGraphDragPayload,
+    type GraphBranchKind,
+    type GraphDropAction,
+    type GraphDropTarget,
+  } from "../graph/graphDragState.svelte";
 
   let {
     row,
@@ -60,6 +71,7 @@
     onBlurRow,
     suspect = null,
     onExpandRun,
+    onGraphDrop,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -99,6 +111,8 @@
     suspect?: SuspectMark | null;
     /** Called when the user clicks to expand a collapsed linear run on this row. */
     onExpandRun?: (runId: string) => void;
+    /** Called when a dragged or keyboard-picked branch/commit is dropped onto a valid branch chip. */
+    onGraphDrop?: (action: GraphDropAction, anchor: { x: number; y: number }) => void;
   } = $props();
 
   let isCopied = $state(false);
@@ -255,6 +269,199 @@
     }
   }
 
+  const isCommitPicked = $derived(
+    graphDragState.payload?.kind === "commit" && graphDragState.payload.commitId === row.id,
+  );
+
+  function branchDropTarget(ref: RefItem): GraphDropTarget | null {
+    if (!isDraggableBranchRef(ref)) return null;
+    return {
+      name: ref.name,
+      branchKind: ref.kind as GraphBranchKind,
+      commitId: row.id,
+    };
+  }
+
+  function isBranchPicked(ref: RefItem): boolean {
+    const active = graphDragState.payload;
+    return (
+      active?.kind === "branch" &&
+      active.name === ref.name &&
+      active.branchKind === ref.kind &&
+      active.commitId === row.id
+    );
+  }
+
+  function isBranchValidDropTarget(ref: RefItem): boolean {
+    const target = branchDropTarget(ref);
+    return target !== null && graphDragState.canDropOn(target);
+  }
+
+  function isBranchDropHovered(ref: RefItem): boolean {
+    return (
+      isBranchValidDropTarget(ref) &&
+      graphDragState.hoveredTargetKey === dropTargetKey(row.id, ref)
+    );
+  }
+
+  function branchChipDragClass(ref: RefItem): string {
+    if (isBranchDropHovered(ref)) {
+      return "cursor-grab ring-2 ring-accent bg-accent/20";
+    }
+    if (isBranchPicked(ref)) {
+      return "cursor-grabbing ring-2 ring-accent opacity-75";
+    }
+    if (isBranchValidDropTarget(ref)) {
+      return "cursor-copy ring-1 ring-accent/55";
+    }
+    return "cursor-grab focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent";
+  }
+
+  function branchChipAriaLabel(ref: RefItem): string {
+    if (isBranchPicked(ref)) {
+      return `Branch ${ref.name}, picked. Navigate to a target branch and press Enter to drop, or Escape to cancel.`;
+    }
+    if (isBranchValidDropTarget(ref)) {
+      return `Branch ${ref.name}, valid drop target. Press Enter to drop here.`;
+    }
+    return `Branch ${ref.name}. Press G or Space to pick for merge or rebase.`;
+  }
+
+  function handleCommitDragStart(e: DragEvent) {
+    if (row.supernode) {
+      e.preventDefault();
+      return;
+    }
+    const payload = {
+      kind: "commit" as const,
+      commitId: row.id,
+      summary: row.summary || "",
+    };
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData(GRAPH_DRAG_MIME, serializeGraphDragPayload(payload));
+      e.dataTransfer.setData("text/plain", row.id.slice(0, 7));
+    }
+    graphDragState.startPointerDrag(payload);
+  }
+
+  function handleBranchDragStart(e: DragEvent, ref: RefItem) {
+    if (!isDraggableBranchRef(ref)) return;
+    e.stopPropagation();
+    const payload = {
+      kind: "branch" as const,
+      name: ref.name,
+      branchKind: ref.kind as GraphBranchKind,
+      commitId: row.id,
+    };
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData(GRAPH_DRAG_MIME, serializeGraphDragPayload(payload));
+      e.dataTransfer.setData("text/plain", ref.name);
+    }
+    graphDragState.startPointerDrag(payload);
+  }
+
+  function handleDragEnd() {
+    graphDragState.cancel("dragend");
+  }
+
+  function handleBranchDragOver(e: DragEvent, ref: RefItem) {
+    const target = branchDropTarget(ref);
+    if (!target) return;
+    const key = dropTargetKey(row.id, ref);
+    if (!graphDragState.canDropOn(target)) {
+      if (graphDragState.hoveredTargetKey === key) {
+        graphDragState.setHoveredTarget(null);
+      }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = graphDragState.payload?.kind === "commit" ? "copy" : "move";
+    }
+    if (graphDragState.hoveredTargetKey !== key) {
+      graphDragState.setHoveredTarget(key);
+    }
+  }
+
+  function handleBranchDragLeave(e: DragEvent, ref: RefItem) {
+    const key = dropTargetKey(row.id, ref);
+    if (graphDragState.hoveredTargetKey !== key) return;
+    const next = e.relatedTarget;
+    if (next instanceof Node && e.currentTarget instanceof Node && e.currentTarget.contains(next)) {
+      return;
+    }
+    graphDragState.setHoveredTarget(null);
+  }
+
+  function handleBranchDrop(e: DragEvent, ref: RefItem) {
+    const target = branchDropTarget(ref);
+    if (!target) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const fallback = parseGraphDragPayload(e.dataTransfer?.getData(GRAPH_DRAG_MIME));
+    const action = graphDragState.resolveDrop(target, fallback);
+    if (!action) {
+      graphDragState.cancel("dragend");
+      return;
+    }
+    const anchor =
+      e.clientX > 0 || e.clientY > 0
+        ? { x: e.clientX, y: e.clientY }
+        : e.currentTarget instanceof HTMLElement
+          ? (() => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              return { x: rect.left + rect.width / 2, y: rect.bottom };
+            })()
+          : { x: 0, y: 0 };
+    graphDragState.cancel("complete");
+    onGraphDrop?.(action, anchor);
+  }
+
+  function handleBranchKeydown(e: KeyboardEvent, ref: RefItem) {
+    if (!isDraggableBranchRef(ref)) return;
+    if (e.key === "Escape") {
+      if (graphDragState.isActive) {
+        e.preventDefault();
+        e.stopPropagation();
+        graphDragState.cancel("escape");
+      }
+      return;
+    }
+    if (graphDragState.isKeyboardPicking) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = branchDropTarget(ref);
+        const action = target ? graphDragState.resolveDrop(target) : null;
+        if (!action) {
+          graphDragState.announce(`Cannot drop onto ${ref.name}. Choose a different branch or press Escape to cancel.`);
+          return;
+        }
+        const rect =
+          e.currentTarget instanceof HTMLElement
+            ? e.currentTarget.getBoundingClientRect()
+            : { left: 0, width: 0, bottom: 0 };
+        graphDragState.cancel("complete");
+        graphDragState.announce(`Dropped onto branch ${ref.name}.`);
+        onGraphDrop?.(action, { x: rect.left + rect.width / 2, y: rect.bottom });
+      }
+      return;
+    }
+    if ((e.key === "g" || e.key === "G" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      graphDragState.startKeyboardPick({
+        kind: "branch",
+        name: ref.name,
+        branchKind: ref.kind as GraphBranchKind,
+        commitId: row.id,
+      });
+    }
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
@@ -266,8 +473,23 @@
       return;
     }
     if (e.key === "Escape") {
+      if (graphDragState.isActive) {
+        e.preventDefault();
+        graphDragState.cancel("escape");
+        return;
+      }
       closeMenu();
       onBlurRow?.();
+      return;
+    }
+    if (e.target !== e.currentTarget) return;
+    if ((e.key === "g" || e.key === "G") && !e.metaKey && !e.ctrlKey && !e.altKey && !row.supernode) {
+      e.preventDefault();
+      graphDragState.startKeyboardPick({
+        kind: "commit",
+        commitId: row.id,
+        summary: row.summary || "",
+      });
       return;
     }
     if (e.key !== "Enter" && e.key !== " ") return;
@@ -308,16 +530,21 @@
 <div
   role="button"
   tabindex="0"
+  draggable={!row.supernode}
+  ondragstart={handleCommitDragStart}
+  ondragend={handleDragEnd}
   onclick={handleRowClick}
   onkeydown={handleKeydown}
   onfocus={handleFocus}
   onblur={() => onBlurRow?.()}
   oncontextmenu={handleContextMenu}
   aria-pressed={isSelected || isMultiSelected}
+  data-commit-id={row.id}
+  data-drag-picked={isCommitPicked ? "true" : undefined}
   data-multi-selected={isMultiSelected ? "true" : undefined}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : isMultiSelected ? 'bg-accent/10 text-textPrimary ring-1 ring-inset ring-accent/25' : 'hover:bg-surfaceHover text-textPrimary'}"
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isCommitPicked ? 'ring-2 ring-inset ring-accent bg-accent/15 text-textPrimary' : isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : isMultiSelected ? 'bg-accent/10 text-textPrimary ring-1 ring-inset ring-accent/25' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button, or Supernode expand pill -->
   {#if row.supernode}
@@ -406,7 +633,22 @@
             <!-- The branch colour is the graph's own lane colour (canvas palette),
                  so it is handed through as a style, not mapped to a role tone. -->
             <span
-              class="gp-chip {refChipFit(r.name)} font-mono font-semibold"
+              role="button"
+              tabindex="0"
+              draggable={true}
+              ondragstart={(e) => handleBranchDragStart(e, r)}
+              ondragend={handleDragEnd}
+              ondragover={(e) => handleBranchDragOver(e, r)}
+              ondragleave={(e) => handleBranchDragLeave(e, r)}
+              ondrop={(e) => handleBranchDrop(e, r)}
+              onkeydown={(e) => handleBranchKeydown(e, r)}
+              aria-label={branchChipAriaLabel(r)}
+              aria-pressed={isBranchPicked(r) || undefined}
+              data-branch-chip={r.name}
+              data-branch-kind={r.kind}
+              data-drag-picked={isBranchPicked(r) ? "true" : undefined}
+              data-drop-target={isBranchDropHovered(r) ? "hover" : isBranchValidDropTarget(r) ? "valid" : undefined}
+              class="gp-chip {refChipFit(r.name)} font-mono font-semibold {branchChipDragClass(r)}"
               style="border-color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')}; color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')};"
               title={r.name}
             >
@@ -414,7 +656,26 @@
               <span class="min-w-0 truncate">{r.name}</span>
             </span>
           {:else if r.kind === "remote-branch"}
-            <span class="gp-chip {refChipFit(r.name)} font-mono" data-tone="info" title={r.name}>
+            <span
+              role="button"
+              tabindex="0"
+              draggable={true}
+              ondragstart={(e) => handleBranchDragStart(e, r)}
+              ondragend={handleDragEnd}
+              ondragover={(e) => handleBranchDragOver(e, r)}
+              ondragleave={(e) => handleBranchDragLeave(e, r)}
+              ondrop={(e) => handleBranchDrop(e, r)}
+              onkeydown={(e) => handleBranchKeydown(e, r)}
+              aria-label={branchChipAriaLabel(r)}
+              aria-pressed={isBranchPicked(r) || undefined}
+              data-branch-chip={r.name}
+              data-branch-kind={r.kind}
+              data-drag-picked={isBranchPicked(r) ? "true" : undefined}
+              data-drop-target={isBranchDropHovered(r) ? "hover" : isBranchValidDropTarget(r) ? "valid" : undefined}
+              class="gp-chip {refChipFit(r.name)} font-mono {branchChipDragClass(r)}"
+              data-tone="info"
+              title={r.name}
+            >
               <Cloud size={10} class="shrink-0" />
               <span class="min-w-0 truncate">{r.name}</span>
             </span>
@@ -451,7 +712,26 @@
               <span class="min-w-0 truncate">{shortRefLabel(r.name)}</span>
             </span>
           {:else}
-            <span class="gp-chip {refChipFit(r.name)} font-mono text-textPrimary" data-tone="neutral" title={r.name}>
+            <span
+              role="button"
+              tabindex="0"
+              draggable={true}
+              ondragstart={(e) => handleBranchDragStart(e, r)}
+              ondragend={handleDragEnd}
+              ondragover={(e) => handleBranchDragOver(e, r)}
+              ondragleave={(e) => handleBranchDragLeave(e, r)}
+              ondrop={(e) => handleBranchDrop(e, r)}
+              onkeydown={(e) => handleBranchKeydown(e, r)}
+              aria-label={branchChipAriaLabel(r)}
+              aria-pressed={isBranchPicked(r) || undefined}
+              data-branch-chip={r.name}
+              data-branch-kind={r.kind}
+              data-drag-picked={isBranchPicked(r) ? "true" : undefined}
+              data-drop-target={isBranchDropHovered(r) ? "hover" : isBranchValidDropTarget(r) ? "valid" : undefined}
+              class="gp-chip {refChipFit(r.name)} font-mono text-textPrimary {branchChipDragClass(r)}"
+              data-tone="neutral"
+              title={r.name}
+            >
               <GitBranch size={10} class="shrink-0 text-textMuted" />
               <span class="min-w-0 truncate">{r.name}</span>
             </span>
