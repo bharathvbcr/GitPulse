@@ -22,6 +22,16 @@ pub struct Guarded<T> {
     pub output: T,
 }
 
+/// [`Guarded`] for an action that a one-click Undo is offered for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardedOp<T> {
+    pub policy: crate::harness::PolicyVerdict,
+    pub output: T,
+    /// The snapshot that undoes this action and no other. `None` when it
+    /// cannot be undone that way.
+    pub op_seq: Option<u64>,
+}
+
 /// Evaluates one command line, refusing the action when a rule fires.
 ///
 /// Thin delegate to the harness's canonical owner (`crate::harness::

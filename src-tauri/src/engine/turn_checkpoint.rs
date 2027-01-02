@@ -147,7 +147,8 @@ const REF_CREATE_ATTEMPTS: usize = 8;
 
 /// Git options every staging command runs with: no shared index and no
 /// fsmonitor daemon may be written or started on the checkpoint's behalf.
-const STAGING_FLAGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
+pub(super) const STAGING_FLAGS: [&str; 4] =
+    ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
 
 /// Which turn boundary a checkpoint was taken at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,12 +505,12 @@ impl Drop for CaptureGuard {
 
 /// A private index file, removed (with its lock sibling) however the capture
 /// ends: normal return, early error, or a panic unwinding through it.
-struct TempIndex {
-    path: PathBuf,
+pub(super) struct TempIndex {
+    pub(super) path: PathBuf,
 }
 
 impl TempIndex {
-    fn create(dir: Option<&Path>) -> Result<Self, String> {
+    pub(super) fn create(dir: Option<&Path>) -> Result<Self, String> {
         let dir = match dir {
             Some(dir) => dir.to_path_buf(),
             None => default_index_dir(),
@@ -542,7 +543,7 @@ impl TempIndex {
 
     /// Seeds the file with the bytes of `source`, the worktree's real index.
     /// `Ok(false)` when there is no real index to copy.
-    fn seed_from(&self, source: &Path) -> Result<bool, String> {
+    pub(super) fn seed_from(&self, source: &Path) -> Result<bool, String> {
         let mut input = match std::fs::File::open(source) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

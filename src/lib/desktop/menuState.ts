@@ -593,7 +593,8 @@ export function buildMenuState(
   allow("stash-pop", mutable && !repo.stashFailed && repo.stashEntries.length > 0);
   allow("quick-commit", mutable && changes > 0);
   const latestOp = repo.latestOp ?? null;
-  const canUndoOp = mutable && latestOp !== null;
+  // After an undo the latest snapshot is the one that redoes it.
+  const canUndoOp = mutable && latestOp !== null && !latestOp.is_redo;
   const canRedoOp = mutable && latestOp !== null && latestOp.is_redo;
   allow("undo-op", canUndoOp);
   allow("redo-op", canRedoOp);
@@ -601,7 +602,7 @@ export function buildMenuState(
     "undo-op",
     busy.includes("undo-op")
       ? "Undoing Operation…"
-      : latestOp
+      : latestOp && !latestOp.is_redo
         ? `Undo ${latestOp.label}`
         : "Undo Last Git Operation",
   );

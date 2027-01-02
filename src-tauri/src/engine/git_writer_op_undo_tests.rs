@@ -696,6 +696,7 @@ fn undo_latest(root: &Path, confirm_dirty: bool) -> Result<OpUndoOutcome, Comman
         seq: latest.seq,
         expected_refs: latest.expected_refs,
         confirm_dirty,
+        reviewed_since: Some(latest.changed_since),
     };
     GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(()))
 }
@@ -1112,4 +1113,221 @@ fn unified_pre_op_snapshot_latency_under_budget() {
         dirty_ms[2],
         budget_ms
     );
+}
+
+/// Commits what is staged, as the app does.
+fn commit_staged(root: &Path, message: &str) -> Result<String, CommandError> {
+    GitWriter::commit_with_options(
+        root.to_str().unwrap(),
+        message,
+        false,
+        crate::engine::git_writer::SecretPolicy::Enforce,
+        true,
+        None,
+        None,
+        crate::engine::git_writer::FixupMode::Standard,
+        None,
+        crate::engine::git_writer::CommitOptions::default(),
+    )
+}
+
+fn read(root: &Path, name: &str) -> String {
+    std::fs::read_to_string(root.join(name)).unwrap()
+}
+
+/// A file git only knows by name (`git add -N`) stops no operation, and its
+/// content is in the snapshot.
+#[test]
+fn a_file_added_with_intent_to_add_stops_no_operation_and_is_kept() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    git_in(&root, &["branch", "spare"]);
+    std::fs::write(root.join("named.txt"), "only named\n").unwrap();
+    git_in(&root, &["add", "-N", "--", "named.txt"]);
+    std::fs::write(root.join("a.txt"), "staged\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    let status = git_text(&root, &["status", "--porcelain=v1"]).unwrap();
+    assert!(status.contains(" A named.txt"), "{status}");
+
+    GitWriter::delete_branch(path, "spare", true).unwrap();
+    assert_eq!(
+        git_text(&root, &["status", "--porcelain=v1"]).unwrap(),
+        status,
+        "the real index is as it was"
+    );
+    commit_staged(&root, "one file").unwrap();
+    assert_eq!(
+        git_text(&root, &["show", "--name-only", "--format=", "HEAD"])
+            .unwrap()
+            .trim(),
+        "a.txt"
+    );
+
+    undo_latest(&root, true).unwrap();
+    assert_eq!(read(&root, "named.txt"), "only named\n");
+    assert_eq!(read(&root, "a.txt"), "staged\n");
+}
+
+/// The undone commit added the file, so going back takes it off the disk; the
+/// snapshot puts it back.
+#[test]
+fn undoing_a_quick_commit_leaves_its_new_files_on_disk() {
+    let (_dir, root) = fresh_repo();
+    std::fs::write(root.join("fresh.txt"), "new\n").unwrap();
+    GitWriter::quick_commit(root.to_str().unwrap(), "all of it").unwrap();
+    undo_latest(&root, false).unwrap();
+    assert_eq!(read(&root, "fresh.txt"), "new\n");
+    assert_eq!(
+        git_text(&root, &["status", "--porcelain=v1"]).unwrap(),
+        "A  fresh.txt\n"
+    );
+}
+
+/// The number a write answers with is its own snapshot's, whatever is recorded
+/// after it.
+#[test]
+fn a_write_names_the_snapshot_that_undoes_it() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    git_in(&root, &["branch", "gone"]);
+    let (_, seq) =
+        GitWriter::noting_op_seq(|| GitWriter::delete_branch(path, "gone", true)).unwrap();
+    GitWriter::record_op_snapshot(path, "git merge x", None, None, &OpAsk::default()).unwrap();
+    let listed = GitWriter::list_op_snapshots(path, 10).unwrap();
+    let own = listed
+        .entries
+        .iter()
+        .find(|entry| Some(entry.seq) == seq)
+        .unwrap();
+    assert_eq!(own.command, "git branch -D gone");
+
+    let (_, none) =
+        GitWriter::noting_op_seq(|| GitWriter::create_branch(path, "made", None)).unwrap();
+    assert_eq!(none, None, "nothing recorded, nothing to name");
+}
+
+/// What moved after the operation is listed, and the undo does not go over it
+/// unless that list was agreed to.
+#[test]
+fn an_undo_lists_the_refs_that_changed_after_the_operation() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    let base = rev(&root, "HEAD");
+    std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    commit_staged(&root, "mine").unwrap();
+    let latest = || GitWriter::latest_op_snapshot(path).unwrap().unwrap();
+    assert!(latest().result_known);
+    assert!(
+        latest().changed_since.is_empty(),
+        "only the commit's own change"
+    );
+
+    let pulled = commit(&root, "pulled.txt", "theirs\n");
+    git_in(&root, &["branch", "idea"]);
+    let seen = latest();
+    let since = |refname: &str, restored: Option<&String>| OpRefSince {
+        refname: refname.to_string(),
+        current_oid: Some(pulled.clone()),
+        restored_oid: restored.cloned(),
+    };
+    assert_eq!(
+        seen.changed_since,
+        [
+            since("refs/heads/idea", None),
+            since("refs/heads/main", Some(&base)),
+        ]
+    );
+
+    let mut plan = OpUndoPlan {
+        seq: seen.seq,
+        expected_refs: seen.expected_refs,
+        confirm_dirty: false,
+        reviewed_since: Some(Vec::new()),
+    };
+    let before = state(&root);
+    let error = GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(())).unwrap_err();
+    assert!(
+        error.message().contains("changed since"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(state(&root), before);
+
+    plan.reviewed_since = Some(seen.changed_since);
+    GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(())).unwrap();
+    assert_eq!(rev(&root, "HEAD"), base);
+}
+
+/// Nobody saw an agent's command end, so its own change is listed too.
+#[test]
+fn an_operation_without_a_recorded_result_lists_every_ref_it_would_change() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    GitWriter::record_op_snapshot(path, "git commit", None, None, &OpAsk::default()).unwrap();
+    commit(&root, "b.txt", "b\n");
+    let latest = GitWriter::latest_op_snapshot(path).unwrap().unwrap();
+    assert!(!latest.result_known);
+    assert_eq!(latest.changed_since.len(), 1);
+    assert_eq!(latest.changed_since[0].refname, "refs/heads/main");
+}
+
+/// The edits a person agreed to lose are gone from the disk when the undo fails
+/// later on. The snapshot taken before it has them, so it stays and is named.
+#[cfg(unix)]
+#[test]
+fn a_failed_undo_keeps_the_changes_it_discarded() {
+    let mut fixture = after_an_operation();
+    let root = fixture.root.clone();
+    let path = root.to_str().unwrap().to_string();
+    std::fs::write(root.join("b.txt"), "only here\n").unwrap();
+    fixture.plan.confirm_dirty = true;
+    let lane = root.parent().unwrap().join("lane");
+    on_checkout(
+        &root,
+        1,
+        &format!("git worktree add -q '{}' main", lane.display()),
+    );
+    let error = undo(&fixture, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(read(&root, "b.txt"), "b\n", "the edit is off the disk");
+
+    let kept = GitWriter::list_op_snapshots(&path, 1)
+        .unwrap()
+        .entries
+        .remove(0);
+    let stash = kept.stash_oid.unwrap();
+    assert!(
+        error.message().contains(&kept.op_ref) && error.message().contains(&stash),
+        "{}",
+        error.message()
+    );
+    git_in(&root, &["stash", "apply", "-q", "--index", &stash]);
+    assert_eq!(read(&root, "b.txt"), "only here\n");
+}
+
+/// Undone, a commit that concluded a merge would leave the merged changes
+/// without the merge. So it is refused, and no Undo is offered for it.
+#[test]
+fn a_commit_that_concludes_a_merge_is_not_undone() {
+    let (_dir, root) = fresh_repo();
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    commit(&root, "a.txt", "side\n");
+    git_in(&root, &["switch", "-q", "main"]);
+    commit(&root, "a.txt", "main\n");
+    git_captured(&root, &["merge", "side"]).unwrap();
+    assert!(root.join(".git/MERGE_HEAD").exists());
+    std::fs::write(root.join("a.txt"), "both\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+
+    let (_, seq) = GitWriter::noting_op_seq(|| commit_staged(&root, "merge side")).unwrap();
+    assert_eq!(seq, None);
+    rev(&root, "HEAD^2");
+    let before = state(&root);
+    let error = undo_latest(&root, true).unwrap_err();
+    assert!(
+        error.message().contains("while a merge was in progress"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(state(&root), before);
 }

@@ -24,7 +24,7 @@ pub async fn cmd_rebase_interactive(
     onto_commit: String,
     steps: Vec<RebaseStep>,
     update_refs: Option<bool>,
-) -> Result<Guarded<RebaseOutcome>, IpcError> {
+) -> Result<GuardedOp<RebaseOutcome>, IpcError> {
     off_thread(move || {
         let update_refs = update_refs.unwrap_or(false);
         // One `git rebase -i` runs, but its line says nothing of the commits
@@ -38,13 +38,15 @@ pub async fn cmd_rebase_interactive(
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             fold.record(guard(&repo_path, &refs)?);
         }
-        let output = GitWriter::execute_rebase_sequence_with_update_refs(
-            &repo_path,
-            &onto_commit,
-            &steps,
-            update_refs,
-        )?;
-        Ok(Guarded {
+        let (output, op_seq) = GitWriter::noting_op_seq(|| {
+            GitWriter::execute_rebase_sequence_with_update_refs(
+                &repo_path,
+                &onto_commit,
+                &steps,
+                update_refs,
+            )
+        })?;
+        Ok(GuardedOp {
             // Representative-verdict policy for multi-command actions: the
             // strictest pass travels with the result (Blocked can never be
             // attached — it errors out above). A single "last" verdict would
@@ -54,6 +56,7 @@ pub async fn cmd_rebase_interactive(
                 .finish()
                 .expect("at least one planned command is always gated"),
             output,
+            op_seq,
         })
     })
     .await
@@ -68,21 +71,24 @@ pub async fn cmd_merge_branch(
     repo_path: String,
     branch_name: String,
     mode: Option<MergeMode>,
-) -> Result<Guarded<String>, IpcError> {
+) -> Result<GuardedOp<String>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
-        let output = GitWriter::merge_branch(
-            &repo_path,
-            &branch_name,
-            mode.unwrap_or_default(),
-            &mut |args| {
-                fold.record(guard_argv(&repo_path, args)?);
-                Ok(())
-            },
-        )?;
-        Ok(Guarded {
+        let (output, op_seq) = GitWriter::noting_op_seq(|| {
+            GitWriter::merge_branch(
+                &repo_path,
+                &branch_name,
+                mode.unwrap_or_default(),
+                &mut |args| {
+                    fold.record(guard_argv(&repo_path, args)?);
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(GuardedOp {
             policy: fold.finish().unwrap_or_else(no_git_verdict),
             output,
+            op_seq,
         })
     })
     .await
@@ -329,16 +335,21 @@ pub async fn cmd_cherry_pick(
     no_commit: Option<bool>,
     record_origin: Option<bool>,
     mainline: Option<u32>,
-) -> Result<Guarded<String>, IpcError> {
+) -> Result<GuardedOp<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
         let record_origin = record_origin.unwrap_or(false);
         let argv =
             GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin, mainline)?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
-        let output =
-            GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin, mainline)?;
-        Ok(Guarded { policy, output })
+        let (output, op_seq) = GitWriter::noting_op_seq(|| {
+            GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin, mainline)
+        })?;
+        Ok(GuardedOp {
+            policy,
+            output,
+            op_seq,
+        })
     })
     .await
 }
@@ -390,12 +401,17 @@ pub async fn cmd_reset(
     repo_path: String,
     mode: ResetMode,
     target: String,
-) -> Result<Guarded<String>, IpcError> {
+) -> Result<GuardedOp<String>, IpcError> {
     off_thread(move || {
         let argv = GitWriter::reset_argv(mode, &target);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::reset(&repo_path, mode, &target)?;
-        Ok(Guarded { policy, output })
+        let (output, op_seq) =
+            GitWriter::noting_op_seq(|| GitWriter::reset(&repo_path, mode, &target))?;
+        Ok(GuardedOp {
+            policy,
+            output,
+            op_seq,
+        })
     })
     .await
 }

@@ -85,6 +85,12 @@ export function mutationOutput<T>(result: unknown): T | undefined {
   return result === undefined ? undefined : (result as T);
 }
 
+/** The snapshot a `GuardedOp<T>` result can be undone with. */
+function mutationOpSeq(result: unknown): number | undefined {
+  if (!result || typeof result !== "object" || !("op_seq" in result)) return undefined;
+  return typeof result.op_seq === "number" ? result.op_seq : undefined;
+}
+
 export interface MutationRunnerDeps {
   activeSession(): RepoSession | undefined;
   sessionById(id: string): RepoSession | undefined;
@@ -278,9 +284,13 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         }
       }
       const output = mutationOutput<T>(result);
-      return output === undefined
-        ? { ok: true, policy }
-        : { ok: true, policy, output };
+      const opSeq = mutationOpSeq(result);
+      return {
+        ok: true,
+        policy,
+        ...(output === undefined ? {} : { output }),
+        ...(opSeq === undefined ? {} : { opSeq }),
+      };
     } catch (err: unknown) {
       const error = describeError(err, "repo");
       harnessStore.recordAction({ repoPath: path, kind, label, ok: false });

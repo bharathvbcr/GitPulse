@@ -287,7 +287,42 @@ fn refuse_over_ignored_files(repo: &Path, commit: &str) -> Result<(), CommandErr
     .into())
 }
 
+thread_local! {
+    /// The snapshot of the last operation this thread finished that can be
+    /// undone, for [`GitWriter::noting_op_seq`].
+    static FINISHED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 impl GitWriter {
+    /// Runs one write and answers with it the number of the snapshot it can be
+    /// undone with. An Undo button carries that number: the newest snapshot can
+    /// be another operation's by the time it is clicked.
+    pub(crate) fn noting_op_seq<T>(
+        write: impl FnOnce() -> Result<T, CommandError>,
+    ) -> Result<(T, Option<u64>), CommandError> {
+        FINISHED.set(None);
+        let output = write()?;
+        Ok((output, FINISHED.take()))
+    }
+
+    /// The operation `snapshot` was taken for is done. Keeps beside it where
+    /// that left the branches and tags, so that an undo can tell what changed
+    /// later. The operation stands whether or not this can be written; an undo
+    /// then asks about every ref it would change.
+    pub(crate) fn finish_op_snapshot(repo: &Path, snapshot: &OpSnapshotSummary) {
+        match write_result(repo, snapshot) {
+            // Its undo is refused, so none is offered.
+            Ok(Some(_parked)) => return,
+            Ok(None) => {}
+            Err(why) => log::warn!(
+                "op snapshot {} has no record of where its operation left the refs: {}",
+                snapshot.op_ref,
+                why.message()
+            ),
+        }
+        FINISHED.set(Some(snapshot.seq));
+    }
+
     /// Goes back to snapshot `plan.seq`: its branches and tags, what was checked
     /// out, and the uncommitted changes it kept.
     ///
@@ -325,6 +360,14 @@ impl GitWriter {
             .find(|(s, _, _)| *s == plan.seq)
             .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
         let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
+        if let Some(parked) = &payload.parked {
+            return Err(format!(
+                "{} ran while a {parked} was in progress, and Waylode cannot bring that {parked} \
+                 back: a commit made after the undo would not be part of it. Nothing was changed.",
+                Self::format_op_snapshot_label(&payload.command)
+            )
+            .into());
+        }
 
         let ground = Ground::read(&repo)?;
         let (before, elsewhere) = (ground.head.clone(), &ground.elsewhere);
@@ -333,6 +376,15 @@ impl GitWriter {
             .map(|row| (row.refname, row.oid))
             .collect();
         check_review(plan, &payload, &live)?;
+        if let Some(reviewed) = &plan.reviewed_since {
+            if *reviewed != refs_to_review(&repo, &payload, &live)? {
+                return Err(
+                    "Branches or tags changed since this undo was reviewed. Nothing was changed. \
+                     Review it again."
+                        .into(),
+                );
+            }
+        }
 
         if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
             return Err(CommandError::typed(
@@ -413,17 +465,31 @@ impl GitWriter {
 
         let undone = run_steps(&repo, &steps, &changes, &before, &to);
         if let Err(stopped) = undone {
-            Self::cleanup_unused_op_snapshot(&repo, &pre_undo);
             let Stopped { why, went_back } = *stopped;
             // A command that stopped halfway, or was stopped, can have changed
             // files although `HEAD` never moved. So it is looked at, not assumed.
+            let mut untouched = false;
             let is_back = went_back.and_then(|()| {
-                if ground.is_back(&Ground::read(&repo)?, plan.confirm_dirty) {
+                let now = Ground::read(&repo)?;
+                untouched = now == ground;
+                if ground.is_back(&now, plan.confirm_dirty) {
                     Ok(())
                 } else {
                     Err("files in this checkout are not as they were".into())
                 }
             });
+            // The snapshot can hold the only copy of what was discarded.
+            let kept = match &pre_undo.stash_oid {
+                Some(stash) if !untouched => format!(
+                    " The uncommitted changes to tracked files are kept in {}; `git stash apply \
+                     --index {stash}` brings them back.",
+                    pre_undo.op_ref
+                ),
+                _ => {
+                    Self::cleanup_unused_op_snapshot(&repo, &pre_undo);
+                    String::new()
+                }
+            };
             let state = match is_back {
                 Ok(()) if plan.confirm_dirty => {
                     "Every branch, tag and checkout is as it was. The uncommitted changes you \
@@ -438,13 +504,14 @@ impl GitWriter {
                 ),
             };
             return Err(format!(
-                "Snapshot {} was not restored: {} {state}",
+                "Snapshot {} was not restored: {} {state}{kept}",
                 plan.seq,
                 why.message()
             )
             .into());
         }
 
+        Self::finish_op_snapshot(&repo, &pre_undo);
         let head_after = read_head_oid(&repo)?;
         let restored_refs = payload.refs.len() - changes.held.len() + changes.deleted;
         crate::ledger::record_op_undo_event(
@@ -466,6 +533,107 @@ impl GitWriter {
             pre_undo_seq: Some(pre_undo.seq),
         })
     }
+}
+
+/// Rewrites `snapshot`, under the same ref, with what its operation did to the
+/// refs. Answers with the operation that was under way around it.
+fn write_result(repo: &Path, snapshot: &OpSnapshotSummary) -> Result<Option<String>, CommandError> {
+    let OpSnapshotSummary {
+        seq,
+        op_ref,
+        snapshot_oid,
+        ..
+    } = snapshot;
+    let raw = git_text(repo, &["cat-file", "commit", snapshot_oid])?;
+    let mut payload = parse_op_payload(&raw, *seq, op_ref, snapshot_oid)?;
+    let live: HashMap<String, String> = read_heads_and_tags(repo)?
+        .into_iter()
+        .map(|row| (row.refname, row.oid))
+        .collect();
+    let recorded: HashMap<&str, &str> = payload
+        .refs
+        .iter()
+        .map(|record| (record.refname.as_str(), record.oid.as_str()))
+        .collect();
+    let moved = live
+        .iter()
+        .filter(|(refname, oid)| recorded.get(refname.as_str()) != Some(&oid.as_str()))
+        .map(|(refname, oid)| OpRefLeft {
+            refname: refname.clone(),
+            oid: Some(oid.clone()),
+        });
+    let gone = recorded
+        .keys()
+        .filter(|refname| !live.contains_key(**refname))
+        .map(|refname| OpRefLeft {
+            refname: (*refname).to_string(),
+            oid: None,
+        });
+    let left = moved.chain(gone).collect();
+    payload.left = Some(left);
+
+    let header = raw.split("\n\n").next().unwrap_or_default();
+    let named = |kind: &str| -> Vec<String> {
+        header
+            .lines()
+            .filter_map(|line| line.strip_prefix(kind))
+            .map(str::to_string)
+            .collect()
+    };
+    let tree = named("tree ").pop().ok_or("the snapshot has no tree")?;
+    let rewritten = write_snapshot_commit(repo, &tree, &named("parent "), &payload)?;
+    git_text(repo, &["update-ref", op_ref, &rewritten, snapshot_oid])?;
+    Ok(payload.parked)
+}
+
+/// The branches and tags an undo of `payload` would change although its
+/// operation did not leave them where they are now. Without a record of where
+/// it left them, that is every one the undo would change.
+pub(super) fn refs_to_review(
+    repo: &Path,
+    payload: &OpSnapshotPayload,
+    live: &HashMap<String, String>,
+) -> Result<Vec<OpRefSince>, CommandError> {
+    let recorded: HashMap<&str, &str> = payload
+        .refs
+        .iter()
+        .map(|record| (record.refname.as_str(), record.oid.as_str()))
+        .collect();
+    let left = payload.left.as_ref().map(|left| {
+        let mut at = recorded.clone();
+        for OpRefLeft { refname, oid } in left {
+            match oid {
+                Some(oid) => at.insert(refname, oid),
+                None => at.remove(refname.as_str()),
+            };
+        }
+        at
+    });
+    let mut names: Vec<&str> = live.keys().map(String::as_str).collect();
+    names.extend(recorded.keys().filter(|name| !live.contains_key(**name)));
+    names.sort_unstable();
+    let mut since: Vec<OpRefSince> = names
+        .into_iter()
+        .filter_map(|refname| {
+            let current = live.get(refname).map(String::as_str);
+            let restored = recorded.get(refname).copied();
+            let as_left = left
+                .as_ref()
+                .is_some_and(|left| left.get(refname).copied() == current);
+            (current != restored && !as_left).then(|| OpRefSince {
+                refname: refname.to_string(),
+                current_oid: current.map(str::to_string),
+                restored_oid: restored.map(str::to_string),
+            })
+        })
+        .collect();
+    if !since.is_empty() {
+        let elsewhere = checked_out_elsewhere(repo)?;
+        since.retain(|changed| {
+            changed.current_oid.is_none() || held(repo, &elsewhere, &changed.refname).is_none()
+        });
+    }
+    Ok(since)
 }
 
 /// The plan covers the snapshot's refs, and none has moved since it was made.
@@ -624,6 +792,22 @@ fn check_stash(repo: &Path, seq: u64, to: &Head, stash: &str) -> Result<(), Comm
     .into())
 }
 
+/// The branch `refname` names and why it stays as it is: moving it under a
+/// worktree would change that worktree's files against its branch, whoever works
+/// there.
+fn held(
+    repo: &Path,
+    elsewhere: &HashMap<String, String>,
+    refname: &str,
+) -> Option<(String, String)> {
+    let branch = refname.strip_prefix("refs/heads/")?;
+    let why = match elsewhere.get(branch) {
+        Some(path) => format!("the worktree at {path} has it checked out"),
+        None => crate::harness::branch_protection::branch_hold(repo, branch)?.reason,
+    };
+    Some((branch.to_string(), why))
+}
+
 /// The ref transaction, its opposite, and what it leaves alone.
 #[derive(Default)]
 struct RefChanges {
@@ -644,23 +828,13 @@ impl RefChanges {
         live: &HashMap<String, String>,
         elsewhere: &HashMap<String, String>,
     ) -> Result<Self, CommandError> {
-        // Why a branch stays as it is: moving it under a worktree would change
-        // that worktree's files against its branch, whoever works there.
-        let hold = |refname: &str| -> Option<(String, String)> {
-            let branch = refname.strip_prefix("refs/heads/")?;
-            let why = match elsewhere.get(branch) {
-                Some(path) => format!("the worktree at {path} has it checked out"),
-                None => crate::harness::branch_protection::branch_hold(repo, branch)?.reason,
-            };
-            Some((branch.to_string(), why))
-        };
         let mut changes = Self::default();
         let at = crate::ledger::ids::now_millis();
         for OpSnapshotRefRecord { refname, oid } in &payload.refs {
             match live.get(refname) {
                 Some(now) if now == oid => changes.forward.push(format!("verify {refname} {oid}")),
                 Some(now) => {
-                    if let Some((branch, why)) = hold(refname) {
+                    if let Some((branch, why)) = held(repo, elsewhere, refname) {
                         changes
                             .kept
                             .push(format!("{branch} was not moved back: {why}"));
@@ -691,7 +865,7 @@ impl RefChanges {
         for (refname, oid) in made_since {
             validate_agent_ref_name(refname)?;
             validate_oid(oid)?;
-            if let Some((branch, why)) = hold(refname) {
+            if let Some((branch, why)) = held(repo, elsewhere, refname) {
                 changes.kept.push(format!("{branch} was kept: {why}"));
                 continue;
             }

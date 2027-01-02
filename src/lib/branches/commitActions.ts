@@ -22,7 +22,7 @@ import { askConfirm, askText } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
 import { formatError } from "../ui/formatError";
-import { plural, shortHash } from "../format";
+import { shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
 import { RestoreNeedsConfirmation, type RestoreLoss } from "../repos/storeTypes";
@@ -182,10 +182,7 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
   // HEAD moved, so every reflog selector shifted: the label the details pane
   // would put in the next prompt (`HEAD@{2}`) now names a different entry.
   historySelectionLabel.set(null);
-  toastStore.success(
-    `${preview.branch ?? "HEAD"} reset to ${shortHash(preview.target)}` +
-      (preview.leaving_total > 0 ? ` — ${plural(preview.leaving_total, "commit")} left the branch` : ""),
-  );
+  // No toast here: `resetTo` already said it, with the Undo.
   return true;
 }
 

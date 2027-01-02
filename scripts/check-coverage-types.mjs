@@ -198,7 +198,7 @@ export const CONTRACTS = Object.freeze([
   { label: "tasks", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "types.ts"), structs: ["TaskScope", "TaskLease", "TaskEvidence", "TaskGap", "DevCouncilRun", "TaskView"] },
   { label: "ops", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["BranchCleanupCandidate", "BranchCleanupPlan", "CommitReviewReport", "TagCleanupPlan", "TagCleanupEntry"] },
   { label: "release", rustPath: rust("commands", "refs.rs"), tsPath: ts("ops", "model.ts"), structs: ["ReleasePublishResult"] },
-  { label: "op-log", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("ops", "model.ts"), structs: ["OpRefEntry", "OpSnapshotSummary", "OpSnapshotList", "OpUndoExpectation", "OpUndoPlan", "OpUndoOutcome", "LatestOpSnapshot"] },
+  { label: "op-log", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("ops", "model.ts"), structs: ["OpRefEntry", "OpSnapshotSummary", "OpSnapshotList", "OpUndoExpectation", "OpRefSince", "OpUndoPlan", "OpUndoOutcome", "LatestOpSnapshot"] },
   // The Diff view's history rail: a comparison's file list (whose `truncated`
   // is what keeps a cut list from passing as whole) and a commit's git note
   // (whose `note: null` is a measured "no note", never a failed read).
@@ -211,7 +211,7 @@ export const CONTRACTS = Object.freeze([
   // The envelope on every gated command: `policy` travels with `output` so the
   // UI can tell an approved action from one that ran with no gate available.
   // Renaming either field would have broken 33 commands at once, silently.
-  { label: "guarded", rustPath: rust("commands", "policy.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["Guarded"] },
+  { label: "guarded", rustPath: rust("commands", "policy.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["Guarded", "GuardedOp"] },
   { label: "branches", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["BranchInfo", "TagInfo", "TagList"] },
   { label: "commits", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitDetails", "CommitFileChange"] },
   { label: "graph", rustPath: rust("graph", "assemble.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },

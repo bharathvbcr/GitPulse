@@ -291,6 +291,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   // passes this to the store, which runs there or refuses; a command that does
   // not go through the store (the terminal launch) checks it with `checkOrigin`.
   const target: MutationTarget | null = state.activeTabId && state.currentPath ? { tabId: state.activeTabId, path: state.currentPath } : null;
+  // After an undo the latest snapshot is the one that redoes it.
+  const undoOp = state.latestOp?.is_redo ? null : state.latestOp;
   const currentInfo = state.branches.find((branch) => branch.is_current && !branch.is_remote);
   const forcePush = planForcePush(currentInfo);
   const checkOrigin = () => {
@@ -484,13 +486,13 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.quick_commit"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
     {
       id: "undo_op",
-      label: state.latestOp ? `Undo ${state.latestOp.label}` : "Undo last Git operation",
-      description: state.latestOp ? `Restore refs and working tree before ${state.latestOp.label}` : "Undo the most recent recorded Git operation",
+      label: undoOp ? `Undo ${undoOp.label}` : "Undo last Git operation",
+      description: undoOp ? `Restore refs and working tree before ${undoOp.label}` : "Undo the most recent recorded Git operation",
       keywords: "undo revert rollback snapshot operation history",
       category: "Git actions",
       icon: RotateCcw,
       shortcut: shortcutFor("git.undo_op"),
-      disabledReason: worktree ?? (state.latestOp ? undefined : "No recorded Git operation to undo."),
+      disabledReason: worktree ?? (undoOp ? undefined : "No recorded Git operation to undo."),
       action: () => repoStore.undoLastOp(target),
     },
     {

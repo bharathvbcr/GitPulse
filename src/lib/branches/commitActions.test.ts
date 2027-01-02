@@ -221,6 +221,8 @@ describe("resetKeepTo", () => {
     const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
     expect(confirm.destructive).toBe(true);
     expect(confirm.message).toContain("(HEAD@{2})");
+    // `resetTo` says it, with the Undo.
+    expect(toasts).toEqual([]);
   });
 
   it("is not destructive when no commit leaves the branch", async () => {

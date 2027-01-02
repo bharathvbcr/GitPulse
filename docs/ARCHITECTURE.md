@@ -432,6 +432,13 @@ new ref-write surface whose authority and hygiene rules are bounded as follows:
   refs atomically with `git update-ref --stdin -z` against explicit expected
   old OIDs (refusing and naming any ref that moved since review), and logs a
   `git.op.undo` row carrying `before_ref` and `after_ref`.
+- **One-click Undo names one operation and asks about the rest.** An app
+  operation that is done rewrites its snapshot with where it left the branches
+  and tags (`GitWriter::finish_op_snapshot`), and its command answers with the
+  snapshot's number. The toast undoes that number or nothing. Refs that changed
+  after the operation (`LatestOpSnapshot::changed_since`) are listed and
+  confirmed, and the undo refuses when the list is another one by then. An undo
+  never applies an operation again; only Redo uses the snapshot an undo takes.
 - **No repository config writes.** `git commit-tree` uses inline `-c` author,
   email, and `commit.gpgsign=false` flags only; retention pruning
   (`MAX_OPS = 50` oldest eviction and seven-day expiry) deletes refs solely via

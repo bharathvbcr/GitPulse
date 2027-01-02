@@ -195,7 +195,7 @@ function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] 
   const compared: GuardedCommand[] = [];
   const derived: string[] = [];
   for (const match of PRODUCTION_COMMANDS.matchAll(
-    /pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded</gs,
+    /pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded(?:Op)?</gs,
   )) {
     const name = match[1];
     const body = fnBody(PRODUCTION_COMMANDS, name);
