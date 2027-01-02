@@ -64,4 +64,25 @@ describe("Manvi's review in a pull request", () => {
     expect(body).toContain("not independently verified");
     expect(body).toContain("It does not approve, comment or merge.");
   });
+
+  it("keeps the Files tab mounted after first open so AI and Manvi reviews survive tab switches", () => {
+    const source = read("./PullRequestDetail.svelte");
+    expect(source).toContain("let filesOpened = $state(false);");
+
+    const selectTabMatch = source.match(/function selectTab\(tab: PullRequestTab\)\s*\{[\s\S]*?\n  \}/);
+    expect(selectTabMatch?.[0]).toBeDefined();
+    expect(selectTabMatch![0]).toMatch(/if\s*\(\s*tab\s*===\s*"files"\s*\)\s*\{?[\s\S]*?filesOpened\s*=\s*true;/);
+
+    const detailResetBlocks = [...source.matchAll(/\$effect\(\(\) => \{\s*void detailKey;[\s\S]*?\n  \}\);/g)].map(
+      (match) => match[0],
+    );
+    expect(detailResetBlocks.length).toBeGreaterThan(0);
+    expect(detailResetBlocks.some((block) => block.includes("conversationOpened = false;") && block.includes("filesOpened = false;"))).toBe(true);
+
+    expect(source).toMatch(
+      /id=\{panelId\(tabGroup,\s*"files"\)\}[^>]*hidden=\{activeTab !== "files"\}>\s*\{#if filesOpened\}/,
+    );
+    expect(source).not.toMatch(/\{#if activeTab === "files"\}/);
+    expect(source).toMatch(/\{#if filesOpened\}[\s\S]*?<AiReviewPanel[\s\S]*?<ManviReviewSection/);
+  });
 });
