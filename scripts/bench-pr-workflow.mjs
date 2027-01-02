@@ -358,7 +358,7 @@ export async function createFixtureReplayServer() {
   });
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
@@ -370,21 +370,21 @@ export async function createFixtureReplayServer() {
     }
 
     // --- Deterministic JSON fixture API (used by Waylode IPC bridge) ---
-    if (url.pathname === "/api/fixture/reset" && req.method === "POST") {
+    if (pathname === "/api/fixture/reset" && req.method === "POST") {
       state = createInitialFixtureState();
       return sendJson(res, 200, { ok: true });
     }
-    if (url.pathname === "/api/fixture/state" && req.method === "GET") {
+    if (pathname === "/api/fixture/state" && req.method === "GET") {
       return sendJson(res, 200, state);
     }
-    if (url.pathname === "/api/fixture/branches") {
+    if (pathname === "/api/fixture/branches") {
       return sendJson(res, 200, [
         { name: "main", is_head: false, is_remote: false, upstream: "origin/main", ahead: 0, behind: 0, is_gone: false },
         { name: "feat/search", is_head: true, is_remote: false, upstream: "origin/feat/search", ahead: 1, behind: 0, is_gone: false },
         { name: "origin/main", is_head: false, is_remote: true, upstream: null, ahead: 0, behind: 0, is_gone: false },
       ]);
     }
-    if (url.pathname === "/api/fixture/fill-from-commits") {
+    if (pathname === "/api/fixture/fill-from-commits") {
       return sendJson(res, 200, {
         title: WORKFLOW_INPUTS.title,
         body: WORKFLOW_INPUTS.body,
@@ -395,7 +395,7 @@ export async function createFixtureReplayServer() {
         commit_count: 1,
       });
     }
-    if (url.pathname === "/api/fixture/preflight") {
+    if (pathname === "/api/fixture/preflight") {
       return sendJson(res, 200, {
         verdict: "ready",
         number: PULL_NUMBER,
@@ -416,7 +416,7 @@ export async function createFixtureReplayServer() {
         blockers: [],
       });
     }
-    if (url.pathname === "/api/fixture/triage") {
+    if (pathname === "/api/fixture/triage") {
       return sendJson(res, 200, {
         deterministic_risk: "low",
         reasons: [],
@@ -427,16 +427,16 @@ export async function createFixtureReplayServer() {
         generated_at: "2026-12-29T00:00:00Z",
       });
     }
-    if (url.pathname === "/api/fixture/order") {
+    if (pathname === "/api/fixture/order") {
       return sendJson(res, 200, {
         ok: true, available: true, error: null, prs_total: 1, prs_analyzed: 1, pairs_total: 0, pairs_checked: 0,
         truncated: false, devmap_available: false, order: [], conflicts: [], dependencies: [], cycles: [], unindexed_files: [], warnings: [], from_cache: true,
       });
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}`) {
       return sendJson(res, 200, buildPrDetail());
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}/diff`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}/diff`) {
       return sendJson(res, 200, {
         number: PULL_NUMBER,
         truncated: false,
@@ -445,7 +445,7 @@ export async function createFixtureReplayServer() {
         patch: FIXTURE_PATCH,
       });
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}/files`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}/files`) {
       return sendJson(res, 200, {
         number: PULL_NUMBER,
         page: 1,
@@ -456,7 +456,7 @@ export async function createFixtureReplayServer() {
         ],
       });
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}/threads`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}/threads`) {
       return sendJson(res, 200, {
         number: PULL_NUMBER,
         threads: state.threads,
@@ -465,7 +465,7 @@ export async function createFixtureReplayServer() {
         head_oid: HEAD_OID,
       });
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}/timeline`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}/timeline`) {
       return sendJson(res, 200, {
         number: PULL_NUMBER,
         items: state.reviews.map((r) => ({
@@ -488,10 +488,10 @@ export async function createFixtureReplayServer() {
         end_cursor: null,
       });
     }
-    if (url.pathname === `/api/fixture/pr/${PULL_NUMBER}/viewed`) {
+    if (pathname === `/api/fixture/pr/${PULL_NUMBER}/viewed`) {
       return sendJson(res, 200, { number: PULL_NUMBER, pull_request_id: "PR_42", truncated: false, files: state.viewedMarks });
     }
-    if (url.pathname.startsWith(`/api/fixture/pr/${PULL_NUMBER}/checks/`) && url.pathname.endsWith("/annotations")) {
+    if (pathname.startsWith(`/api/fixture/pr/${PULL_NUMBER}/checks/`) && pathname.endsWith("/annotations")) {
       return sendJson(res, 200, {
         available: true,
         check_run_id: 102,
@@ -502,7 +502,7 @@ export async function createFixtureReplayServer() {
         ],
       });
     }
-    if (url.pathname.startsWith(`/api/fixture/pr/${PULL_NUMBER}/checks/`) && url.pathname.endsWith("/logs")) {
+    if (pathname.startsWith(`/api/fixture/pr/${PULL_NUMBER}/checks/`) && pathname.endsWith("/logs")) {
       return sendJson(res, 200, {
         available: true,
         check_run_id: 102,
@@ -515,7 +515,7 @@ export async function createFixtureReplayServer() {
         error: null,
       });
     }
-    if (url.pathname === "/api/fixture/action" && req.method === "POST") {
+    if (pathname === "/api/fixture/action" && req.method === "POST") {
       const action = await readJson(req);
       if (action.kind === "create") {
         state.created = true;
@@ -579,14 +579,14 @@ export async function createFixtureReplayServer() {
       }
       return sendJson(res, 200, { policy: null, output: `done ${action.kind}` });
     }
-    if (url.pathname === "/api/fixture/rerun" && req.method === "POST") {
+    if (pathname === "/api/fixture/rerun" && req.method === "POST") {
       state.reranFailedJobs = true;
       state.checks = state.checks.map((c) => (c.bucket === "fail" ? { ...c, conclusion: "SUCCESS", bucket: "pass" } : c));
       return sendJson(res, 200, { policy: null, output: "Re-running failed jobs of CI" });
     }
 
     // --- Local recorded-fixture GitHub web UI pages (multi-page PR flow) ---
-    if (url.pathname === "/github/acme/gitpulse/compare/main...feat/search" && req.method === "GET") {
+    if (pathname === "/github/acme/gitpulse/compare/main...feat/search" && req.method === "GET") {
       return sendHtml(
         res,
         renderGitHubPage(
@@ -607,14 +607,14 @@ export async function createFixtureReplayServer() {
         ),
       );
     }
-    if (url.pathname === "/github/acme/gitpulse/compare/main...feat/search" && req.method === "POST") {
+    if (pathname === "/github/acme/gitpulse/compare/main...feat/search" && req.method === "POST") {
       const form = await readForm(req);
       state.created = true;
       state.title = form.get("title") || state.title;
       state.body = form.get("body") || state.body;
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}`);
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}` && req.method === "GET") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}` && req.method === "GET") {
       const badge = state.merged
         ? '<span class="gh-badge merged" data-testid="gh-pr-state-merged">Merged</span>'
         : '<span class="gh-badge open" data-testid="gh-pr-state-open">Open</span>';
@@ -647,7 +647,7 @@ export async function createFixtureReplayServer() {
         ),
       );
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/files` && req.method === "GET") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/files` && req.method === "GET") {
       const threadsHtml = state.threads
         .map(
           (t) => `<div class="gh-card" data-testid="gh-thread-${escapeHtml(t.id)}">
@@ -708,14 +708,14 @@ export async function createFixtureReplayServer() {
         ),
       );
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/review` && req.method === "POST") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/review` && req.method === "POST") {
       const form = await readForm(req);
       const verdict = form.get("verdict") || "comment";
       state.reviewDecision = verdict === "approve" ? "APPROVED" : "COMMENTED";
       state.reviews.push({ id: `PRR_${state.reviews.length + 1}`, author: "reviewer", state: state.reviewDecision, body: form.get("body") || "" });
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}`);
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/inline-comment` && req.method === "POST") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/inline-comment` && req.method === "POST") {
       const form = await readForm(req);
       const id = `PRRT_${state.threads.length + 1}`;
       state.threads.push({
@@ -734,7 +734,7 @@ export async function createFixtureReplayServer() {
       });
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}/files`);
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/resolve` && req.method === "POST") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/resolve` && req.method === "POST") {
       const form = await readForm(req);
       const thread = state.threads.find((t) => t.id === form.get("thread_id"));
       if (thread) {
@@ -743,7 +743,7 @@ export async function createFixtureReplayServer() {
       }
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}/files`);
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/checks` && req.method === "GET") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/checks` && req.method === "GET") {
       const rows = state.checks
         .map(
           (c) => `<div class="gh-row">
@@ -783,12 +783,12 @@ export async function createFixtureReplayServer() {
         ),
       );
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/checks/rerun` && req.method === "POST") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/checks/rerun` && req.method === "POST") {
       state.reranFailedJobs = true;
       state.checks = state.checks.map((c) => (c.bucket === "fail" ? { ...c, conclusion: "SUCCESS", bucket: "pass" } : c));
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}/checks`);
     }
-    if (url.pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/merge` && req.method === "POST") {
+    if (pathname === `/github/acme/gitpulse/pull/${PULL_NUMBER}/merge` && req.method === "POST") {
       state.merged = true;
       return redirect(res, `/github/acme/gitpulse/pull/${PULL_NUMBER}`);
     }

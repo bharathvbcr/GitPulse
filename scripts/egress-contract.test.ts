@@ -18,8 +18,7 @@ import { describe, expect, it } from "vitest";
  */
 const EGRESS: Readonly<Record<string, readonly [count: number, why: string]>> = {
   "src-tauri/src/ai/http.rs TcpStream::connect": [1, "the local model server the person confirmed"],
-  "src-tauri/src/browser/local_servers.rs TcpStream::connect": [1, "is a dev server listening on this machine"],
-  "src-tauri/src/engine/portless.rs TcpStream::connect": [1, "is a local proxy listening on this machine"],
+  "src-tauri/src/engine/portless.rs TcpStream::connect": [1, "is a local proxy, or the dev server a browser pane opens, listening on this machine"],
   "src-tauri/src/isolation/egress_proxy.rs TcpStream::connect": [2, "the sandbox's proxy, forwarding what the session's rules allow"],
   "src-tauri/src/isolation/git_signing_broker.rs TcpStream::connect": [1, "a sandbox asking this machine's signing broker"],
   "src-tauri/src/isolation/os_sandbox.rs TcpStream::connect": [1, "a sandbox reaching the proxy above"],
