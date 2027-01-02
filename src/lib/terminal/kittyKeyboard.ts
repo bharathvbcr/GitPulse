@@ -203,6 +203,10 @@ export function encodeKittyOrModifyOtherKeys(
   if (kittyFlags === 0 && modifyOtherKeys === 0) return null;
   if (event.isComposing || event.keyCode === 229 || event.key === "Dead" || event.key === "AltGraph") return null;
 
+  // Command chords such as copy and paste stay with the app, as in the Rust
+  // engine's `terminalTakesKeydown`.
+  if (event.metaKey && (event.key.length === 1 || event.key === "Enter" || event.key === "Tab")) return null;
+
   const isKeyup = event.type === "keyup";
   const eventType: 1 | 2 | 3 = isKeyup ? 3 : event.repeat ? 2 : 1;
   const mods = modifierMask(event);
@@ -244,6 +248,9 @@ export function encodeKittyOrModifyOtherKeys(
         ? formatCsiU(27, 0, 0, mods, eventType, kittyFlags, "")
         : null;
     }
+    // A program without "report all keys" would read these releases as typing,
+    // so the protocol leaves them out.
+    if (isKeyup && !reportAll && (event.key === "Enter" || event.key === "Tab" || event.key === "Backspace")) return null;
     if (event.key === "Enter") {
       return reportAll || mods !== 0 || emitEvent
         ? formatCsiU(13, 0, 0, mods, eventType, kittyFlags, "")
