@@ -74,7 +74,7 @@ pub struct RunnerStatus {
     pub primary: bool,
     /// Problem reading `runners.json`, if any.
     pub problem: Option<String>,
-    /// False on Windows: there is no `/usr/bin/ssh` contract there.
+    /// True on Unix and Windows where OpenSSH remote runners are supported.
     pub platform_supported: bool,
     /// Whether SSH connection sharing is on.
     pub multiplexing: bool,

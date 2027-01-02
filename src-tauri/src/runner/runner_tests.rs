@@ -1819,21 +1819,48 @@ fn a_platform_without_remote_runners_keeps_the_local_reads_off_ssh() {
     assert!(w.registry().runners.is_empty());
 }
 
-// The real platform, nothing forced: the contract a Windows CI run pins.
-#[cfg(not(unix))]
+// The real platform, nothing forced: only non-Unix/non-Windows OSes are unsupported.
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn off_unix_every_runner_entry_point_is_refused_naming_the_platform() {
     assert!(!super::service::platform_supported());
     let w = World::new();
     assert_entry_points_refused_off_platform(&w, &NO_TARGETS);
-    #[cfg(windows)]
-    {
-        let error = w.service.add("mini", None, None).unwrap_err();
-        assert!(error.message().contains("Windows"), "{}", error.message());
-    }
     let dir = TempDir::new().unwrap();
     let (service, cloud) = cloud_service(dir.path());
     assert_provision_refused_off_platform(&service, &cloud);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn platform_supported_is_enabled_on_unix_and_windows_and_windows_tabs_use_env_remove() {
+    assert!(super::service::platform_supported());
+    let win_env = super::ssh::SshEnv {
+        ssh: PathBuf::from(super::transport::WINDOWS_OPENSSH_PATH),
+        config_file: None,
+        known_hosts_file: None,
+        control_dir: None,
+    };
+    let ssh_args = super::ssh::tab_argv(&win_env, "mini", "tmux").unwrap();
+    let (program, args, env_remove) =
+        super::service::build_ssh_tab_command(&win_env, ssh_args.clone(), true);
+    assert_eq!(program, super::transport::WINDOWS_OPENSSH_PATH);
+    assert!(!program.contains("/usr/bin/env"));
+    assert_eq!(args, ssh_args);
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
+    for name in [
+        "GITPULSE_SESSION_TOKEN",
+        "GITPULSE_TERMINAL_SESSION",
+        "GITPULSE_RUN_ID",
+        "GITPULSE_SESSION_ID",
+        "GITPULSE_NOTIFY_SOCKET",
+        "GITPULSE_AGENT_KIND",
+    ] {
+        assert!(
+            env_remove.iter().any(|n| n == name),
+            "{name} missing from env_remove: {env_remove:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- adding, probing

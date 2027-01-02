@@ -252,6 +252,7 @@ pub async fn cmd_terminal_spawn(
                     .map(str::trim)
                     .and_then(crate::terminal::session_identity::Launcher::from_name),
                 placement: None,
+                scrub_env: Vec::new(),
             },
             isolation,
         ) {

@@ -23,6 +23,7 @@ const EGRESS: Readonly<Record<string, readonly [count: number, why: string]>> = 
   "src-tauri/src/isolation/egress_proxy.rs TcpStream::connect": [2, "the sandbox's proxy, forwarding what the session's rules allow"],
   "src-tauri/src/isolation/git_signing_broker.rs TcpStream::connect": [1, "a sandbox asking this machine's signing broker"],
   "src-tauri/src/isolation/os_sandbox.rs TcpStream::connect": [1, "a sandbox reaching the proxy above"],
+  "src-tauri/src/runner/ptyd.rs TcpStream::connect": [1, "loopback-only TCP bridge for a remote waylode-ptyd session"],
   "src-tauri/src/github/forge/mod.rs forge_http_client": [2, "defined and used: the forge host the person set up"],
   "src-tauri/src/github/forge/mod.rs reqwest client": [1, "the client the line above builds"],
   "src-tauri/src/tls.rs reqwest client": [1, "the shared client builder"],

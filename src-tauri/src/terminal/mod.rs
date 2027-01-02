@@ -24,7 +24,6 @@ pub mod events;
 mod executor;
 mod flow;
 pub(crate) mod foreground;
-#[cfg(unix)]
 pub mod host;
 pub mod incident;
 #[cfg(unix)]
@@ -1800,7 +1799,6 @@ impl Engine {
 }
 
 /// Direct stream binding for a remote `waylode-ptyd` session attached to a local tab.
-#[cfg(unix)]
 pub trait RemoteTerminalHandle: Send + Sync {
     fn write(&self, data: &[u8]) -> Result<(), String>;
     fn resize(&self, rows: u16, cols: u16) -> Result<(), String>;
@@ -1854,6 +1852,8 @@ pub struct TerminalSessions {
     engine: Engine,
     pub(crate) incidents: Arc<incident::Recorder>,
     control: Executor,
+    /// Remote `waylode-ptyd` tab handles keyed by local tab session id.
+    remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
@@ -1865,6 +1865,7 @@ impl Default for TerminalSessions {
         let engine = Engine::default();
         Self {
             control: engine.control.clone(),
+            remote_sessions: Arc::default(),
             orchestration: engine.orchestration.clone(),
             engine,
             incidents: Arc::default(),
@@ -2540,6 +2541,38 @@ impl TerminalSessions {
     /// Option A orchestration registry.
     pub fn orchestration(&self) -> &Arc<orchestrate::OrchestrationRegistry> {
         &self.orchestration
+    }
+
+    /// Registers a remote `waylode-ptyd` handle under `local_id`.
+    pub(crate) fn register_remote_session(
+        &self,
+        local_id: String,
+        handle: Arc<dyn RemoteTerminalHandle>,
+    ) {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(local_id, handle);
+    }
+
+    /// Removes a remote `waylode-ptyd` handle for `local_id`, returning it if present.
+    pub(crate) fn unregister_remote_session(
+        &self,
+        local_id: &str,
+    ) -> Option<Arc<dyn RemoteTerminalHandle>> {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(local_id)
+    }
+
+    /// Looks up a remote `waylode-ptyd` handle for `local_id`.
+    pub(crate) fn remote_session(&self, local_id: &str) -> Option<Arc<dyn RemoteTerminalHandle>> {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(local_id)
+            .cloned()
     }
 
     pub fn from_settings() -> Self {
@@ -4671,7 +4704,7 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
 /// attaching to the live remote session on `create == false`) instead of
 /// spawning a nested local PTY over `ssh -t`.
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(unix, feature = "gui"))]
+#[cfg(feature = "gui")]
 pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -5519,14 +5552,13 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     }
     #[cfg(not(unix))]
     {
-        engine_detach_all(&state.engine)
+        engine_detach_all(&state.engine) + detach_all_remote(state)
     }
 }
 
 /// Lets go of every runner session the replaced page showed, so a tab of the new
 /// page can take it over. On a thread of its own: each is a call to its runner,
 /// and the caller is the main thread.
-#[cfg(unix)]
 fn detach_all_remote(state: &TerminalSessions) -> usize {
     let handles: Vec<_> = state
         .remote_sessions
@@ -5747,16 +5779,16 @@ impl Takeover {
 /// stops it. Returns whether it was live and is now detached; an id that has
 /// already ended is not an error, there is simply nothing left to keep.
 pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool, String> {
+    if let Some(remote) = state.unregister_remote_session(session_id) {
+        let detached = remote.detach()?;
+        state.session_ledger().record_lifecycle(
+            "detach",
+            serde_json::json!({ "session_id": session_id, "was_live": detached }),
+        );
+        return Ok(detached);
+    }
     #[cfg(unix)]
     {
-        if let Some(remote) = state.unregister_remote_session(session_id) {
-            let detached = remote.detach()?;
-            state.session_ledger().record_lifecycle(
-                "detach",
-                serde_json::json!({ "session_id": session_id, "was_live": detached }),
-            );
-            return Ok(detached);
-        }
         let detached = state.host.detach(session_id)?;
         state.session_ledger().record_lifecycle(
             "detach",
@@ -6489,7 +6521,14 @@ pub(crate) fn spawn_at_with_isolation(
         .spawn(events, request, output, observer)
         .map_err(CommandError::from);
     #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
+    let started_res = start_session_with(
+        &state.engine,
+        request,
+        output,
+        events,
+        observer,
+        &hints.scrub_env,
+    );
 
     let started = match started_res {
         Ok(started) => started,
@@ -6599,7 +6638,7 @@ fn launch_gate(
 /// Starts one session in `engine`. Everything here runs where the PTY will live
 /// — the repository and trust checks, the fork, the reader — so the checks hold
 /// for the process that forks.
-#[cfg_attr(unix, allow(dead_code))]
+#[allow(dead_code)]
 pub(in crate::terminal) fn engine_start_session(
     engine: &Engine,
     request: SpawnRequest,
@@ -6607,7 +6646,7 @@ pub(in crate::terminal) fn engine_start_session(
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<dyn SessionObserver>>,
 ) -> Result<Started, CommandError> {
-    start_session_with(engine, request, output, events, observer)
+    start_session_with(engine, request, output, events, observer, &[])
 }
 
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
@@ -6620,7 +6659,7 @@ pub(in crate::terminal) fn engine_start_unobserved(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
 ) -> Result<Started, CommandError> {
-    start_session_with::<NoObserver>(engine, request, output, events, None)
+    start_session_with::<NoObserver>(engine, request, output, events, None, &[])
 }
 
 fn start_session_with<O: SessionObserver + ?Sized + 'static>(
@@ -6629,6 +6668,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<O>>,
+    scrub_env: &[String],
 ) -> Result<Started, CommandError> {
     let SpawnRequest {
         session_id,
@@ -7278,6 +7318,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 && !spec.owner.is_waylode_os_sandbox()
         });
         inject_agent_build_cache_env(&mut cmd, &repo, on_host);
+    }
+    for name in scrub_env {
+        cmd.env_remove(name);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
@@ -8390,17 +8433,17 @@ pub(crate) fn write_input_with_origin(
     data: &[u8],
     origin: InputOrigin,
 ) -> Result<(), String> {
+    if data.len() > MAX_PTY_INPUT_BYTES {
+        return Err(format!(
+            "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
+            data.len()
+        ));
+    }
+    if let Some(remote) = state.remote_session(session_id) {
+        return remote.write(data);
+    }
     #[cfg(unix)]
     {
-        if data.len() > MAX_PTY_INPUT_BYTES {
-            return Err(format!(
-                "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
-                data.len()
-            ));
-        }
-        if let Some(remote) = state.remote_session(session_id) {
-            return remote.write(data);
-        }
         state
             .host
             .write_blocking_with_origin(session_id, data, origin)
@@ -8557,11 +8600,11 @@ pub fn resize_session(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
+    if let Some(remote) = state.remote_session(session_id) {
+        return remote.resize(rows, cols);
+    }
     #[cfg(unix)]
     {
-        if let Some(remote) = state.remote_session(session_id) {
-            return remote.resize(rows, cols);
-        }
         let out = state.host.resize_blocking(session_id, rows, cols);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
@@ -8862,16 +8905,16 @@ pub fn kill_session_as(
             "repo": repo,
         }),
     );
+    // Closing a remote runner tab detaches the local view while leaving
+    // the remote session running (matching tmux tab-close semantics so
+    // reopening a tab reattaches via `Request::Attach`).
+    if let Some(remote) = state.unregister_remote_session(session_id) {
+        let _ = remote.detach();
+        state.orchestration.mark_ended(session_id, None);
+        return Ok(KillOutcome::Killed);
+    }
     #[cfg(unix)]
     {
-        // Closing a remote runner tab detaches the local view while leaving
-        // the remote session running (matching tmux tab-close semantics so
-        // reopening a tab reattaches via `Request::Attach`).
-        if let Some(remote) = state.unregister_remote_session(session_id) {
-            let _ = remote.detach();
-            state.orchestration.mark_ended(session_id, None);
-            return Ok(KillOutcome::Killed);
-        }
         state.host.kill(session_id)?;
     }
     #[cfg(not(unix))]
@@ -9044,11 +9087,11 @@ pub fn acknowledge_output(
     session_id: &str,
     bytes: usize,
 ) -> Result<(), String> {
+    if let Some(remote) = state.remote_session(session_id) {
+        return remote.ack(bytes);
+    }
     #[cfg(unix)]
     {
-        if let Some(remote) = state.remote_session(session_id) {
-            return remote.ack(bytes);
-        }
         state.host.ack(session_id, bytes)
     }
     #[cfg(not(unix))]

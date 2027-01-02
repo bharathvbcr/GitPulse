@@ -15,16 +15,22 @@
 
 #[cfg(unix)]
 pub mod bridge;
+#[cfg(unix)]
 pub mod client;
+#[cfg(unix)]
 pub mod compat_v4;
+#[cfg(unix)]
 pub mod legacy;
 pub mod proto;
-mod receipts;
-pub mod server;
 #[cfg(unix)]
+mod receipts;
+#[cfg(unix)]
+pub mod server;
 pub mod takeover;
+#[cfg(unix)]
 mod transcripts;
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 pub use proto::PROTOCOL;
@@ -36,13 +42,17 @@ pub const BINARY_ENV: &str = "WAYLODE_PTYD";
 /// Legacy environment variable for [`BINARY_ENV`].
 pub const LEGACY_BINARY_ENV: &str = "GITPULSE_PTYD";
 /// The host's folder inside a profile.
+#[cfg(unix)]
 const DIR: &str = "pty-host";
 /// Where receipts live inside the host directory.
+#[cfg(unix)]
 const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
+#[cfg(unix)]
 const TRANSCRIPTS_DIR: &str = "transcripts";
 
 /// The host directory in Waylode's runtime directory.
+#[cfg(unix)]
 pub fn default_dir() -> Option<PathBuf> {
     crate::path_layout::runtime_subdir_validated(DIR, 24)
 }
@@ -56,6 +66,7 @@ pub fn default_dir() -> Option<PathBuf> {
 /// shares none with this one, and to refuse beside it would leave the person
 /// without terminals until its last session ended. It is one of the
 /// [`earlier_dirs`] instead.
+#[cfg(unix)]
 pub fn lock_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
     let settings = settings_dir();
     let mut dirs = crate::path_layout::owner_lock_dirs(dir, default_dir(), DIR);
@@ -65,6 +76,7 @@ pub fn lock_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
 
 /// Where 0.2.0-beta.2 has its host on Linux: in the settings folder. `None` where
 /// that is the folder of this version's host.
+#[cfg(unix)]
 pub(crate) fn settings_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         return None;
@@ -78,6 +90,7 @@ pub(crate) fn settings_dir() -> Option<PathBuf> {
 /// speaks to it as to any host it leaves behind: it is listed and can be
 /// stopped, or asked to exit when idle. The settings folder is held to the same
 /// rule as this version's own (`local_socket::private_dir`).
+#[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct EarlierDirs {
     pub dirs: Vec<PathBuf>,
@@ -87,6 +100,7 @@ pub struct EarlierDirs {
 }
 
 /// See [`EarlierDirs`].
+#[cfg(unix)]
 pub fn earlier_dirs() -> EarlierDirs {
     let mut found = EarlierDirs::default();
     if let Some(dir) = settings_dir() {
@@ -106,22 +120,26 @@ pub fn earlier_dirs() -> EarlierDirs {
 }
 
 /// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).
+#[cfg(unix)]
 pub fn legacy_dir() -> Option<PathBuf> {
     crate::tool_config::legacy_config_dir().map(|dir| dir.join("pty-host"))
 }
 
 /// The socket a host of `protocol` listens on. Versioned, so an app never
 /// speaks to a host of another protocol by accident.
+#[cfg(unix)]
 pub fn socket_name(protocol: u32) -> String {
     format!("ptyd-v{protocol}.sock")
 }
 
 /// The one-owner lock a host of `protocol` holds.
+#[cfg(unix)]
 pub fn lock_name(protocol: u32) -> String {
     format!("ptyd-v{protocol}.lock")
 }
 
 /// The protocol a socket name in the host directory is for.
+#[cfg(unix)]
 pub fn socket_protocol(name: &str) -> Option<u32> {
     name.strip_prefix("ptyd-v")?
         .strip_suffix(".sock")?
@@ -129,7 +147,7 @@ pub fn socket_protocol(name: &str) -> Option<u32> {
         .ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

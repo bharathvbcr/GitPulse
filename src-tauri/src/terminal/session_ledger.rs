@@ -353,6 +353,9 @@ pub struct SpawnHints {
     pub launcher: Option<super::session_identity::Launcher>,
     /// Where the session runs. Absent means this Mac.
     pub placement: Option<super::session_identity::Placement>,
+    /// Environment variable names removed from the spawned PTY child just before
+    /// launch (replaces `/usr/bin/env -u` on Windows for interactive SSH tabs).
+    pub scrub_env: Vec<String>,
 }
 
 /// A conversation a new session continues, by its id and the row it was found in.

@@ -72,6 +72,21 @@ pub fn is_recorded_path(text: &str) -> bool {
     transport::is_recorded_path(text)
 }
 
+/// Whether `text` is a validated local SSH path (POSIX or Windows drive path)
+/// safe to pass to the local OpenSSH client.
+pub fn is_local_ssh_path(text: &str) -> bool {
+    transport::is_local_ssh_path(text)
+}
+
+/// User-facing error message when the configured OpenSSH client binary is not
+/// available on this machine.
+pub fn unavailable_message(ssh: &Path) -> String {
+    format!(
+        "OpenSSH ({}) is not available here, so remote runners cannot be used.",
+        ssh.display()
+    )
+}
+
 /// Whether `text` can be one word on a remote command line (see
 /// [`transport::is_remote_text`]): anything but empty, over-long or multi-line.
 pub fn is_remote_text(text: &str) -> bool {
@@ -255,6 +270,35 @@ pub fn stream_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String
     Ok(args)
 }
 
+/// Raw stdio forwarding (`ssh -W <remote_target>`) for environments where a
+/// Windows pipe wrapper or login shell interferes with binary `PROTOCOL = 6`
+/// framing over `ssh -T`. Does not allocate a TTY or invoke a remote shell.
+pub fn stdio_forward_argv(
+    env: &SshEnv,
+    alias: &str,
+    remote_target: &str,
+) -> Result<Vec<String>, RunnerRefusal> {
+    if !is_remote_text(remote_target)
+        || remote_target.starts_with('-')
+        || remote_target.chars().any(char::is_whitespace)
+    {
+        return Err(RunnerRefusal::new(
+            Code::RunnerNotReady,
+            "The stdio-forward target for ssh -W is empty, contains whitespace, or starts with '-'.",
+        ));
+    }
+    let mut args = common_options(env, false)?;
+    args.extend([
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-W".into(),
+        remote_target.into(),
+    ]);
+    args.extend(keepalive_args());
+    args.extend(["--".into(), alias.into()]);
+    Ok(args)
+}
+
 /// [`stream_argv`] over the connection a sign-in left open, for a host that
 /// turned the stream's own login down. It joins that connection and never
 /// becomes one: ssh takes the first value given for an option.
@@ -406,18 +450,28 @@ pub fn git_ssh_command(env: &SshEnv) -> Result<String, RunnerRefusal> {
 
 /// Quotes one word for `core.sshCommand` (`/bin/sh -c`). Allows the inner
 /// double quotes around `UserKnownHostsFile="<path>"` when `<path>` itself
-/// matches [`is_recorded_path`], while keeping [`sh_quote`] strict for all
+/// matches [`is_local_ssh_path`], while keeping [`sh_quote`] strict for all
 /// other words.
 fn quote_git_ssh_word(word: &str) -> Result<String, RunnerRefusal> {
     if let Some(path) = word
         .strip_prefix("UserKnownHostsFile=\"")
         .and_then(|rest| rest.strip_suffix('"'))
     {
-        if is_recorded_path(path) {
+        if is_local_ssh_path(path) {
             return Ok(format!("'{word}'"));
         }
     }
     sh_quote(word)
+}
+
+fn is_windows_ssh_binary(ssh: &Path) -> bool {
+    let raw = ssh.to_string_lossy();
+    let bytes = raw.as_bytes();
+    raw.to_ascii_lowercase().ends_with(".exe")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
 }
 
 /// [`git_ssh_command`] with the names to remove given, so a test can pass some.
@@ -425,13 +479,49 @@ pub fn git_ssh_command_scrubbing(
     env: &SshEnv,
     scrubbed: &[String],
 ) -> Result<String, RunnerRefusal> {
-    let mut words = vec![ENV_PROGRAM.to_string()];
-    for name in scrubbed {
-        words.push("-u".into());
-        words.push(name.clone());
+    git_ssh_command_for_platform(
+        env,
+        scrubbed,
+        cfg!(windows) || is_windows_ssh_binary(&env.ssh),
+    )
+}
+
+/// Builds `core.sshCommand` for either Unix (`'/usr/bin/env' '-u' ...`) or
+/// Windows (no `/usr/bin/env`, forward-slash normalized local paths for Git
+/// for Windows' POSIX `sh` and Win32-OpenSSH).
+pub fn git_ssh_command_for_platform(
+    env: &SshEnv,
+    scrubbed: &[String],
+    windows_target: bool,
+) -> Result<String, RunnerRefusal> {
+    let mut words: Vec<String> = Vec::new();
+    if !windows_target {
+        words.push(ENV_PROGRAM.to_string());
+        for name in scrubbed {
+            words.push("-u".into());
+            words.push(name.clone());
+        }
     }
-    words.push(env.ssh.to_string_lossy().into_owned());
-    words.extend(common_options(env, true)?);
+    let ssh_word = env.ssh.to_string_lossy().into_owned();
+    words.push(if windows_target {
+        transport::normalize_ssh_path(&ssh_word)
+    } else {
+        ssh_word
+    });
+    let mut options = common_options(env, true)?;
+    if windows_target {
+        // Normalize any `-F <config_file>` path to forward slashes so Git for
+        // Windows' `sh` and `ssh.exe` agree without backslash escaping.
+        let mut iter = options.iter_mut();
+        while let Some(arg) = iter.next() {
+            if arg == "-F" {
+                if let Some(path_arg) = iter.next() {
+                    *path_arg = transport::normalize_ssh_path(path_arg);
+                }
+            }
+        }
+    }
+    words.extend(options);
     words.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
     words.extend(keepalive_args());
     let quoted: Result<Vec<String>, RunnerRefusal> =
@@ -488,9 +578,7 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
-/// `terminal::host::takeover::RESPECT_ENV`, which exists only on Unix. A test
-/// holds the two together.
-const RESPECT_ENV: &str = "WAYLODE_CONNECT_NO_TAKEOVER";
+use crate::terminal::host::takeover::RESPECT_ENV;
 
 /// The remote command for a runner's persistent `waylode-ptyd connect` bridge.
 /// Validates that `waylode_ptyd` is an absolute single-line path and POSIX-quotes
@@ -823,7 +911,7 @@ fn run_command(
     if !env.available() {
         return Err(RunnerRefusal::new(
             Code::SshUnavailable,
-            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+            unavailable_message(&env.ssh),
         ));
     }
     let out = run_bounded_capped(cmd, "ssh", timeout, stdin, stdout_cap).map_err(|error| {
@@ -1006,7 +1094,7 @@ impl ExecRoute {
         if !hop.env.available() {
             return Err(RunnerRefusal::new(
                 Code::SshUnavailable,
-                "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+                unavailable_message(&hop.env.ssh),
             ));
         }
         let mut words = Vec::with_capacity(inner.args.len() + 1);
@@ -1082,7 +1170,7 @@ fn write_owned_ssh_file(
     std::fs::create_dir_all(dir)
         .map_err(|_| refusal(format!("Could not create the folder for the {what} file.")))?;
     let path = dir.join(format!("{stem}{suffix}"));
-    if !path.to_str().is_some_and(is_recorded_path) {
+    if !path.to_str().is_some_and(is_local_ssh_path) {
         return Err(refusal(format!(
             "The {what} path contains characters Waylode will not pass to ssh."
         )));
@@ -1169,7 +1257,7 @@ pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<StreamChild, Runner
     if !env.available() {
         return Err(RunnerRefusal::new(
             Code::SshUnavailable,
-            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+            unavailable_message(&env.ssh),
         ));
     }
     let mut cmd = command(env, argv);
@@ -2022,6 +2110,67 @@ mod tests {
         for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
             assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
         }
+    }
+
+    #[test]
+    fn windows_git_ssh_command_omits_usr_bin_env_and_normalizes_paths() {
+        let win_env = SshEnv {
+            ssh: PathBuf::from(transport::WINDOWS_OPENSSH_PATH),
+            config_file: Some(PathBuf::from(
+                r"C:\Users\alice\AppData\Roaming\waylode\runner-ssh-configs\r-1.ssh_config",
+            )),
+            known_hosts_file: Some(PathBuf::from(
+                r"C:\Users\alice\AppData\Roaming\waylode\runner-known-hosts\r-1.known_hosts",
+            )),
+            control_dir: None,
+        };
+        let cmd = git_ssh_command_for_platform(&win_env, &["GITPULSE_SESSION_TOKEN".into()], true)
+            .unwrap();
+        assert!(!cmd.contains("/usr/bin/env"), "{cmd}");
+        assert!(
+            cmd.starts_with("'C:/Windows/System32/OpenSSH/ssh.exe' "),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains(
+                "'C:/Users/alice/AppData/Roaming/waylode/runner-ssh-configs/r-1.ssh_config'"
+            ),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains(
+                r#"'UserKnownHostsFile="C:/Users/alice/AppData/Roaming/waylode/runner-known-hosts/r-1.known_hosts"'"#
+            ),
+            "{cmd}"
+        );
+        assert!(cmd.contains("'ControlPath=none'"), "{cmd}");
+        assert!(cmd.contains("'BatchMode=yes'"), "{cmd}");
+        assert!(cmd.contains("'-T'"), "{cmd}");
+    }
+
+    #[test]
+    fn stdio_forward_argv_builds_hardened_ssh_w_and_rejects_unsafe_targets() {
+        let e = SshEnv {
+            ssh: PathBuf::from(transport::WINDOWS_OPENSSH_PATH),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let argv = stdio_forward_argv(&e, "mini", "127.0.0.1:43210").unwrap();
+        assert!(argv.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
+        assert!(argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(argv.windows(2).any(|w| w == ["-W", "127.0.0.1:43210"]));
+        assert!(argv.ends_with(&["--".to_string(), "mini".to_string()]));
+        for bad in ["", "-oProxyCommand=evil", "127.0.0.1 22", "host:22\n"] {
+            assert!(stdio_forward_argv(&e, "mini", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unavailable_message_names_configured_ssh_binary() {
+        let msg = unavailable_message(Path::new(transport::WINDOWS_OPENSSH_PATH));
+        assert!(msg.contains(transport::WINDOWS_OPENSSH_PATH), "{msg}");
+        assert!(!msg.contains("/usr/bin/ssh"), "{msg}");
     }
 }
 
