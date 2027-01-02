@@ -40,12 +40,16 @@
      * but as text rather than as a control that would scroll nowhere.
      */
     rendered,
+    /** Shows the tab that owns `id` before the jump scrolls and focuses it. */
+    onSelectSection,
   }: {
     summary: HealthSummary;
     rendered: ReadonlySet<string>;
+    onSelectSection?: (id: string) => void | Promise<void>;
   } = $props();
 
-  function jump(id: string) {
+  async function jump(id: string) {
+    await onSelectSection?.(id);
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });

@@ -6,7 +6,9 @@ import {
   issueTone,
   severityTone,
   summarizeHealth,
+  summarizeHealthDomains,
   worstTone,
+  type AgentHostSummaryInput,
   type HealthSummaryInput,
   type HealthTone,
 } from "./summary";
@@ -491,5 +493,78 @@ describe("summarizeHealth — every facet has a jump target", () => {
       if (f.tone === "clear") continue;
       expect(f.caveat, `facet ${f.id} is not clear and says nothing`).toBeTruthy();
     }
+  });
+});
+
+describe("summarizeHealthDomains — per-tab badges", () => {
+  const quietHost: AgentHostSummaryInput = {
+    incidentCount: 0,
+    incidentsUnread: false,
+    ledgerOfferCount: 0,
+    ledgerUnreadableCount: 0,
+    ledgerReconcilePending: false,
+    hostPressure: "normal",
+    hostGovernorRefusing: false,
+    hostDiskSevere: false,
+    hostSensorDead: false,
+    hostProcsUnreadable: false,
+    hostMemguardWarn: false,
+    hostProblemCount: 0,
+  };
+  const badges = (input: HealthSummaryInput, host: Partial<AgentHostSummaryInput> = {}) =>
+    summarizeHealthDomains(input, summarizeHealth(input), { ...quietHost, ...host });
+
+  it("badges all four domains clear on a clean scan", () => {
+    expect(badges(cleanInput()).map((b) => [b.id, b.tone, b.count])).toEqual([
+      ["security", "clear", 0],
+      ["dependencies", "clear", 0],
+      ["code-map", "clear", 0],
+      ["agent-host", "clear", 0],
+    ]);
+  });
+
+  it("carries each domain's worst tone and count, marking a floor as one", () => {
+    const [security, dependencies, codeMap] = badges(
+      cleanInput({
+        report: report({
+          audit: { info: 0, low: 0, moderate: 0, high: 2, critical: 0, total: 2 },
+          vulnerabilities: [{ severity: "high" } as never],
+          issues: [{ severity: "warning", code: "x", message: "warn" }],
+        }),
+        dependabot: dependabot({ alerts: [{ severity: "low" } as never], truncated: true }),
+        codegraph: null,
+        deadCode: null,
+      }),
+    );
+    expect(security).toMatchObject({ tone: "critical", count: 3, atLeast: true });
+    expect(dependencies).toMatchObject({ tone: "warn", count: 1, atLeast: false });
+    expect(codeMap).toMatchObject({ tone: "unknown", count: 0 });
+  });
+
+  it("marks a security count as a floor only when a check was cut short", () => {
+    const audit = { info: 0, low: 0, moderate: 0, high: 5, critical: 0, total: 5 };
+    const listed = [{ severity: "high" } as never];
+    const security = (overrides: Partial<HealthSummaryInput>) => badges(cleanInput(overrides))[0];
+    // A complete audit's total is exact even when fewer rows are listed.
+    expect(security({ report: report({ audit, vulnerabilities: listed }) })).toMatchObject({ count: 5, atLeast: false });
+    expect(security({ report: report({ audit, vulnerabilities: listed, audit_complete: false }) }).atLeast).toBe(true);
+    const alerts = [{ severity: "low" } as never];
+    expect(security({ dependabot: dependabot({ alerts }) }).atLeast).toBe(false);
+    expect(security({ dependabot: dependabot({ alerts, partial_tiers: ["critical"] }) }).atLeast).toBe(true);
+    expect(security({ codeScanning: codeScanning({ alerts, partial_tiers: ["high"] }) }).atLeast).toBe(true);
+  });
+
+  it("never reads an unread host or incident list as clear", () => {
+    expect(badges(cleanInput(), { hostPressure: null })[3].tone).toBe("unknown");
+    expect(badges(cleanInput(), { incidentsUnread: true })[3].tone).toBe("unknown");
+  });
+
+  it("raises the agent and host badge for incidents, recovery offers and pressure", () => {
+    expect(
+      badges(cleanInput(), { incidentCount: 1, ledgerOfferCount: 2, hostPressure: "warn" })[3],
+    ).toMatchObject({ tone: "warn", count: 4 });
+    expect(badges(cleanInput(), { ledgerOfferCount: 1, ledgerUnreadableCount: 1 })[3].tone).toBe(
+      "critical",
+    );
   });
 });

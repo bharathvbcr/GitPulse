@@ -11,6 +11,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- Health groups its sections into four tabs (Security, Dependencies, Code map, Agent & host). The verdict card stays above them, each tab carries a badge with its count and state, and a summary chip opens the tab that holds its section.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

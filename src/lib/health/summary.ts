@@ -42,6 +42,7 @@ import type {
 import type { CodeintelStatus } from "../codeintel/types";
 import { verdict as secretsVerdict } from "../secrets/summary";
 import type { SecretsReport } from "../secrets/types";
+import { HEALTH_DOMAINS, healthSectionGroup, type HealthDomainId } from "./sections";
 
 /**
  * How a facet reads, worst last.
@@ -490,4 +491,112 @@ export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
     caveats,
     clearClaimable: tone === "clear",
   };
+}
+
+/** The badge on one domain tab. */
+export interface HealthDomainBadge {
+  id: HealthDomainId;
+  label: string;
+  tone: HealthTone;
+  /** Observed findings or alerts for this domain. */
+  count: number;
+  /** True when a contributing count is truncated or a floor. */
+  atLeast: boolean;
+}
+
+/** Live readings behind the Agent & host badge; none of them come from a scan. */
+export interface AgentHostSummaryInput {
+  incidentCount: number;
+  /** The incident list has not been read, or reading it failed. */
+  incidentsUnread: boolean;
+  ledgerOfferCount: number;
+  ledgerUnreadableCount: number;
+  ledgerReconcilePending: boolean;
+  /** Null until the sampler has given a usable level. */
+  hostPressure: "normal" | "warn" | "critical" | null;
+  hostGovernorRefusing: boolean;
+  hostDiskSevere: boolean;
+  hostSensorDead: boolean;
+  hostProcsUnreadable: boolean;
+  hostMemguardWarn: boolean;
+  hostProblemCount: number;
+}
+
+function agentHostBadge(input: AgentHostSummaryInput): { tone: HealthTone; count: number } {
+  const tones: HealthTone[] = [];
+  let hostAlerts = 0;
+  const alert = (tone: HealthTone, count = 1) => {
+    tones.push(tone);
+    hostAlerts += count;
+  };
+
+  if (input.incidentCount > 0) tones.push("warn");
+  if (input.incidentsUnread) tones.push("unknown");
+  if (input.ledgerUnreadableCount > 0) tones.push("critical");
+  else if (input.ledgerOfferCount > 0) tones.push("warn");
+  if (input.ledgerReconcilePending) tones.push("unknown");
+
+  if (input.hostPressure === "critical") alert("critical");
+  else if (input.hostPressure === "warn") alert("warn");
+  else if (input.hostPressure === null) tones.push("unknown");
+  if (input.hostGovernorRefusing) alert("critical");
+  if (input.hostDiskSevere) alert("critical");
+  if (input.hostSensorDead) alert("warn");
+  if (input.hostProcsUnreadable) tones.push("unknown");
+  if (input.hostMemguardWarn) alert("warn");
+  if (input.hostProblemCount > 0) alert("warn", input.hostProblemCount);
+
+  return {
+    tone: worstTone(tones),
+    count: input.incidentCount + input.ledgerOfferCount + hostAlerts,
+  };
+}
+
+/**
+ * Each domain tab's worst tone and finding count, so a tab that is not showing
+ * never hides a warning or a check that could not run.
+ */
+export function summarizeHealthDomains(
+  input: HealthSummaryInput,
+  summary: HealthSummary,
+  agentHost: AgentHostSummaryInput,
+): readonly HealthDomainBadge[] {
+  const { report, dependabot, codeScanning, deadCode, secrets } = input;
+
+  const vulnerabilities = Math.max(report.audit.total, report.vulnerabilities.length);
+  const dependabotOpen = dependabot?.available ? dependabot.alerts.length : 0;
+  const codeScanningOpen = codeScanning?.available ? codeScanning.alerts.length : 0;
+  const domainCounts: Record<HealthDomainId, { count: number; atLeast: boolean }> = {
+    security: {
+      count: vulnerabilities + dependabotOpen + codeScanningOpen + (secrets?.findings_total ?? 0),
+      // The same floors the facets state. `audit.total` is exact when the
+      // audit completed, however few of its rows were listed.
+      atLeast:
+        report.audit_complete !== true ||
+        [dependabot, codeScanning].some(
+          (alerts) => alerts?.available === true && (alerts.truncated || (alerts.partial_tiers ?? []).length > 0),
+        ) ||
+        (secrets !== null && (secrets.findings_truncated || secrets.findings_unreadable > 0 || !secrets.ok)),
+    },
+    dependencies: {
+      count:
+        observedTotal(report, "health issues", report.issues.length) +
+        observedTotal(report, "outdated npm packages", report.outdated.length),
+      atLeast: false,
+    },
+    "code-map": {
+      count: deadCode?.available ? Math.max(deadCode.total, deadCode.shown) : 0,
+      atLeast: deadCode?.available === true && deadCode.truncated,
+    },
+    "agent-host": { count: 0, atLeast: false },
+  };
+  const host = agentHostBadge(agentHost);
+
+  return HEALTH_DOMAINS.map(({ id, label }) => {
+    if (id === "agent-host") return { id, label, tone: host.tone, count: host.count, atLeast: false };
+    const tone = worstTone(
+      summary.facets.filter((facet) => healthSectionGroup(facet.id) === id).map((facet) => facet.tone),
+    );
+    return { id, label, tone, ...domainCounts[id] };
+  });
 }
