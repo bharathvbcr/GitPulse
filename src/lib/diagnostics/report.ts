@@ -41,6 +41,8 @@ export type PanelSource =
   | "config"
   | "exclude"
   | "sparse-checkout"
+  | "lfs"
+  | "lfs-locks"
   | "conflict"
   | "suspects"
   | "fleet"

@@ -90,8 +90,9 @@ pub async fn cmd_intent_to_add(
     .await
 }
 
-/// Toggles the Git index executable bit (`100755` / `100644`) for a tracked
-/// file via `git update-index --chmod=+x` or `--chmod=-x`.
+/// Sets the executable bit (`100755` / `100644`) a tracked file has in the
+/// index, via `git update-index --cacheinfo`, which leaves its unstaged
+/// changes unstaged.
 #[tauri::command(async)]
 pub async fn cmd_set_executable_mode(
     repo_path: String,
