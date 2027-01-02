@@ -31,6 +31,7 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.ping",
     "daemon.capabilities",
     "daemon.workload_status",
+    "daemon.drain_and_shutdown",
     "daemon.shutdown",
     "updater.apply_staged",
     "workspace.insights",
@@ -496,12 +497,33 @@ pub enum DaemonLifecyclePhase {
 /// Reply returned by `daemon.workload_status`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonWorkloadStatusResult {
+    pub version: String,
+    pub pid: u32,
     pub phase: DaemonLifecyclePhase,
     pub active_rpcs: usize,
     pub workload: BusyWorkloadSnapshot,
     pub ready_for_update: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defer_reasons: Vec<String>,
+}
+
+/// Optional parameters for `daemon.drain_and_shutdown`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownParams {
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Reply returned by `daemon.drain_and_shutdown`. `drained` is false when the
+/// time ran out first; the daemon stops either way.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownResult {
+    pub ok: bool,
+    pub drained: bool,
+    pub shutting_down: bool,
+    pub remaining_active_rpcs: usize,
+    pub remaining_git_mutations: usize,
+    pub remaining_campaigns: usize,
 }
 
 /// Parameters for `updater.apply_staged`.
@@ -521,6 +543,8 @@ pub struct UpdaterApplyStagedParams {
 /// listening socket and re-execs onto the newly swapped binary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdaterApplyStagedResult {
+    /// The daemon's process, which an in-place restart keeps.
+    pub pid: u32,
     pub outcome: ApplySwapOutcome,
     pub restarting: bool,
     pub restart_mode: String,

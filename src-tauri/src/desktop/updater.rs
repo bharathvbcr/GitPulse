@@ -5792,26 +5792,30 @@ pub fn collect_host_busy_workload_snapshot_in(
     state_dir: Option<&Path>,
     ptyd_preserved_terminals: usize,
 ) -> BusyWorkloadSnapshot {
+    let dirs: Vec<&Path> = config_dir
+        .into_iter()
+        .chain(state_dir.filter(|state| config_dir != Some(*state)))
+        .collect();
+
     #[cfg(unix)]
-    let active_build_leases = config_dir.map_or(0, |dir| {
-        crate::sysload::lease::Dir::open(&crate::sysload::lease::lease_dir(dir)).map_or(
-            0,
-            |lease_dir| {
-                lease_dir
-                    .board(&crate::sysload::lease::Own::default())
-                    .occupied()
-            },
-        )
-    });
+    let active_build_leases = dirs
+        .iter()
+        .filter_map(|dir| {
+            crate::sysload::lease::Dir::open(&crate::sysload::lease::lease_dir(dir)).ok()
+        })
+        .map(|leases| {
+            leases
+                .board(&crate::sysload::lease::Own::default())
+                .occupied()
+        })
+        .sum();
     #[cfg(not(unix))]
     let active_build_leases = 0;
 
-    let agent_active_in_config =
-        config_dir.is_some_and(crate::sysload::sampler::active_agent_work_present);
-    let agent_active_in_state = state_dir
-        .filter(|s| config_dir != Some(*s))
-        .is_some_and(crate::sysload::sampler::active_agent_work_present);
-    let active_agent_runs = usize::from(agent_active_in_config || agent_active_in_state);
+    let active_agent_runs = usize::from(
+        dirs.iter()
+            .any(|dir| crate::sysload::sampler::active_agent_work_present(dir)),
+    );
 
     let active_git_mutations = crate::engine::git_writer::active_git_mutation_count();
 

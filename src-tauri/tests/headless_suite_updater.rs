@@ -1664,3 +1664,687 @@ fn headless_suite_apply_rejects_tampered_staged_binary_without_modifying_install
         b"original-wayloded"
     );
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn wl_update_apply_defers_on_active_build_lease_and_workbench_run_and_allows_force() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    use std::os::unix::fs::PermissionsExt;
+
+    let wl_bin = env!("CARGO_BIN_EXE_wl");
+    let tmp = tempfile::tempdir().unwrap();
+    let waylode_home = tmp.path().join("waylode-home");
+    let state_dir = waylode_home.join("state");
+    let config_dir = waylode_home.join("config");
+    let runtime_dir = waylode_home.join("runtime");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let old_wl = b"#!/bin/sh\necho wl 0.2.0\n";
+    let old_wayloded = b"#!/bin/sh\necho wayloded 0.2.0\n";
+    for (name, content) in [
+        ("wl", old_wl.as_slice()),
+        ("wayloded", old_wayloded.as_slice()),
+    ] {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let new_wl = b"#!/bin/sh\necho wl 9.9.3\n";
+    let new_wayloded = b"#!/bin/sh\necho wayloded 9.9.3\n";
+    let archive_name = "waylode-headless-v9.9.3-x86_64-unknown-linux-gnu.tar.gz";
+    let archive = build_tar_gz(&[
+        ("waylode-headless-v9.9.3/wl", new_wl.as_slice()),
+        ("waylode-headless-v9.9.3/wayloded", new_wayloded.as_slice()),
+    ]);
+    let (manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.3",
+        archive_name,
+        &archive,
+    );
+    let manifest_path = tmp.path().join("manifest.json");
+    let archive_path = tmp.path().join(archive_name);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&archive_path, &archive).unwrap();
+
+    let missing_sock = tmp.path().join("no-wayloded.sock");
+    let run_wl = |extra_args: &[&str], manifest_override: &std::path::Path| {
+        let mut cmd = Command::new(wl_bin);
+        cmd.env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .env("WAYLODE_HOME", &waylode_home)
+        .env("WAYLODE_CONFIG_DIR", &config_dir)
+        .env("WAYLODE_STATE_DIR", &state_dir)
+        .env("WAYLODE_RUNTIME_DIR", &runtime_dir)
+        .env(waylode_lib::daemon::DAEMON_SOCKET_ENV, &missing_sock)
+        .args([
+            "update",
+            "apply",
+            "--yes",
+            "--json",
+            "--manifest",
+            manifest_override.to_str().unwrap(),
+            "--payload",
+            archive_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .args(extra_args);
+        cmd.output_locked().unwrap()
+    };
+
+    // 1. Active build lease defers the update and leaves binaries untouched.
+    let lease_root = waylode_lib::sysload::lease::lease_dir(&state_dir);
+    let lease_dir = waylode_lib::sysload::lease::Dir::open(&lease_root).unwrap();
+    let lease_record = waylode_lib::sysload::lease::LeaseRecord {
+        pid: std::process::id() as i32,
+        start_us: 1,
+        session_key: "test:updater".to_string(),
+        priority: waylode_lib::sysload::lease::Priority::Terminal,
+        terminal_session: None,
+        run_id: None,
+        cwd: tmp.path().to_string_lossy().into_owned(),
+        label: "cargo build".to_string(),
+        enqueued_mono_ns: 1,
+        granted_mono_ns: Some(2),
+        tier_at_grant: None,
+        verdict_unavailable_reason: None,
+        overflow: false,
+    };
+    let grant = lease_dir
+        .take(1, &lease_record)
+        .unwrap()
+        .expect("slot 1 must be free");
+    let lease_out = run_wl(&[], &manifest_path);
+    assert!(!lease_out.status.success(), "active build lease must defer");
+    let lease_json: serde_json::Value =
+        serde_json::from_slice(&lease_out.stdout).expect("valid deferred JSON");
+    assert_eq!(lease_json["ok"], false);
+    assert_eq!(lease_json["applied"], false);
+    assert_eq!(lease_json["deferred_busy"], true);
+    assert_eq!(lease_json["daemon_restarted"], false);
+    assert!(
+        lease_json["defer_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|r| r.as_str().is_some_and(|s| s.contains("build lease")))),
+        "expected build lease defer reason: {lease_json}"
+    );
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+    drop(grant);
+
+    // 2. Active `workbench.sqlite` run defers the update and leaves binaries untouched.
+    let wb_path = state_dir.join("workbench.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&wb_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER NOT NULL);
+             INSERT INTO work_runs (id, state, expires_at) VALUES ('run-1', 'running', 0);",
+        )
+        .unwrap();
+    }
+    let wb_out = run_wl(&[], &manifest_path);
+    assert!(!wb_out.status.success(), "active workbench run must defer");
+    let wb_json: serde_json::Value =
+        serde_json::from_slice(&wb_out.stdout).expect("valid deferred JSON");
+    assert_eq!(wb_json["ok"], false);
+    assert_eq!(wb_json["applied"], false);
+    assert_eq!(wb_json["deferred_busy"], true);
+    assert!(
+        wb_json["defer_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|r| r.as_str().is_some_and(|s| s.contains("agent run")))),
+        "expected agent run defer reason: {wb_json}"
+    );
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+
+    // 3. `--force` MUST still fail closed on invalid signature.
+    let mut bad_sig_manifest = manifest.clone();
+    bad_sig_manifest.waylode.meta_sig = "invalid-signature".to_string();
+    let bad_sig_path = tmp.path().join("bad-sig-manifest.json");
+    std::fs::write(
+        &bad_sig_path,
+        serde_json::to_string_pretty(&bad_sig_manifest).unwrap(),
+    )
+    .unwrap();
+    let bad_sig_out = run_wl(&["--force"], &bad_sig_path);
+    assert!(
+        !bad_sig_out.status.success(),
+        "--force must never bypass signature verification"
+    );
+    let bad_sig_json: serde_json::Value =
+        serde_json::from_slice(&bad_sig_out.stdout).expect("valid JSON");
+    assert_eq!(bad_sig_json["ok"], false);
+    assert_eq!(bad_sig_json["applied"], false);
+    assert_eq!(bad_sig_json["deferred_busy"], false);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+
+    // 4. Enterprise policy `updates_disabled: true` still fails closed even with
+    //    empty/forced workload snapshot.
+    let staging_dir = tmp.path().join("policy-staging");
+    let keyring = UpdaterKeyring::new(pubkey.clone(), None).unwrap();
+    let platform_key = format!("linux-{}-headless-suite", std::env::consts::ARCH);
+    let target = VerifiedUpdaterTarget {
+        version: "9.9.3".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: platform_key.clone(),
+        url: manifest.platforms[&platform_key].url.clone(),
+        signature: manifest.platforms[&platform_key].signature.clone(),
+        sha256: sha256_hex(&archive),
+        file_name: archive_name.to_string(),
+        notes_url: manifest.waylode.notes_url.clone(),
+        critical: false,
+    };
+    let entitlement = LabsEntitlementState::NotEntitled {
+        reason: "oss".to_string(),
+    };
+    let staged = stage_verified_payload(
+        &staging_dir,
+        &target,
+        &archive,
+        &pubkey,
+        &entitlement,
+        false,
+    )
+    .unwrap();
+    let disabled_policy = PolicyLoadOutcome::Loaded {
+        policy: serde_json::from_value(serde_json::json!({ "updates_disabled": true })).unwrap(),
+        path: tmp.path().join("policy.json"),
+    };
+    let policy_err = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
+        "0.2.0",
+        &keyring,
+        &BusyWorkloadSnapshot::default(),
+        &disabled_policy,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(policy_err, UpdaterError::UpdatesDisabledByPolicy(_)),
+        "expected UpdatesDisabledByPolicy, got {policy_err:?}"
+    );
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+
+    // 5. `--yes --force` with valid signature proceeds past active workbench run.
+    let forced_out = run_wl(&["--force"], &manifest_path);
+    assert!(
+        forced_out.status.success(),
+        "--force with valid signature should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&forced_out.stdout),
+        String::from_utf8_lossy(&forced_out.stderr)
+    );
+    let forced_json: serde_json::Value =
+        serde_json::from_slice(&forced_out.stdout).expect("valid forced apply JSON");
+    assert_eq!(forced_json["ok"], true);
+    assert_eq!(forced_json["applied"], true);
+    assert_eq!(forced_json["deferred_busy"], false);
+    assert_eq!(forced_json["daemon_restarted"], false);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), new_wl);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn wl_update_apply_probes_live_daemon_git_mutations_and_fails_closed_on_probe_error() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let wl_bin = env!("CARGO_BIN_EXE_wl");
+    let tmp = tempfile::tempdir().unwrap();
+    let waylode_home = tmp.path().join("home");
+    std::fs::create_dir_all(waylode_home.join("state")).unwrap();
+    std::fs::create_dir_all(waylode_home.join("config")).unwrap();
+    std::fs::create_dir_all(waylode_home.join("runtime")).unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let old_wl = b"#!/bin/sh\necho wl 0.2.0\n";
+    let old_wayloded = b"#!/bin/sh\necho wayloded 0.2.0\n";
+    for (name, content) in [
+        ("wl", old_wl.as_slice()),
+        ("wayloded", old_wayloded.as_slice()),
+    ] {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let archive_name = "waylode-headless-v9.9.4-x86_64-unknown-linux-gnu.tar.gz";
+    let archive = build_tar_gz(&[
+        ("waylode-headless-v9.9.4/wl", b"#!/bin/sh\necho wl 9.9.4\n"),
+        (
+            "waylode-headless-v9.9.4/wayloded",
+            b"#!/bin/sh\necho wayloded 9.9.4\n",
+        ),
+    ]);
+    let (manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.4",
+        archive_name,
+        &archive,
+    );
+    let manifest_path = tmp.path().join("manifest.json");
+    let archive_path = tmp.path().join(archive_name);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&archive_path, &archive).unwrap();
+
+    // Helper: spawn a one-shot mock daemon socket returning `reply_line`.
+    let run_with_mock_daemon = |sock_name: &str, reply_line: String| {
+        let sock_path = tmp.path().join(sock_name);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = stream.write_all(reply_line.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+        });
+
+        let out = Command::new(wl_bin)
+            .env(
+                waylode_lib::logging::LOG_DIR_ENV,
+                hermetic_env::hermetic::root().join("logs"),
+            )
+            .env("WAYLODE_HOME", &waylode_home)
+            .env("WAYLODE_CONFIG_DIR", waylode_home.join("config"))
+            .env("WAYLODE_STATE_DIR", waylode_home.join("state"))
+            .env("WAYLODE_RUNTIME_DIR", waylode_home.join("runtime"))
+            .env(waylode_lib::daemon::DAEMON_SOCKET_ENV, &sock_path)
+            .args([
+                "update",
+                "apply",
+                "--yes",
+                "--json",
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "--payload",
+                archive_path.to_str().unwrap(),
+                "--pubkey",
+                &pubkey,
+                "--bin-dir",
+                bin_dir.to_str().unwrap(),
+            ])
+            .output_locked()
+            .unwrap();
+        handle.join().unwrap();
+        out
+    };
+
+    // 1. Live `wayloded` refuses over 2 active Git mutations -> deferred.
+    let busy_reply = serde_json::json!({
+        "protocol": waylode_lib::daemon::PROTOCOL_VERSION,
+        "id": 1,
+        "error": {
+            "code": -32004,
+            "kind": "deferred_busy",
+            "message": "update deferred: 2 git mutation(s) in progress",
+            "data": { "defer_reasons": ["2 git mutation(s) in progress"] }
+        }
+    })
+    .to_string();
+    let busy_out = run_with_mock_daemon("busy.sock", busy_reply);
+    assert!(!busy_out.status.success());
+    let busy_json: serde_json::Value =
+        serde_json::from_slice(&busy_out.stdout).expect("valid busy JSON");
+    assert_eq!(busy_json["ok"], false);
+    assert_eq!(busy_json["deferred_busy"], true);
+    assert!(
+        busy_json["defer_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|r| r.as_str().is_some_and(|s| s.contains("2 git mutation")))),
+        "expected git mutation defer reason: {busy_json}"
+    );
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+
+    // 2. Socket accepts connections but the daemon is too old to answer -> fail closed.
+    let err_reply = serde_json::json!({
+        "protocol": waylode_lib::daemon::PROTOCOL_VERSION,
+        "id": 1,
+        "error": {
+            "code": -32601,
+            "kind": "method_not_found",
+            "message": "unknown RPC method 'updater.apply_staged'"
+        }
+    })
+    .to_string();
+    let err_out = run_with_mock_daemon("unsupported.sock", err_reply);
+    assert!(!err_out.status.success());
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&err_out.stdout).expect("valid fail-closed JSON");
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["applied"], false);
+    assert_eq!(err_json["deferred_busy"], true);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn wl_update_apply_drains_restarts_wayloded_preserves_ptyd_and_rolls_back_on_broken_daemon() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    use std::os::unix::fs::PermissionsExt;
+
+    let wl_bin = env!("CARGO_BIN_EXE_wl");
+    let wayloded_bin = env!("CARGO_BIN_EXE_wayloded");
+    let tmp = tempfile::tempdir().unwrap();
+    let waylode_home = tmp.path().join("home");
+    std::fs::create_dir_all(waylode_home.join("state")).unwrap();
+    std::fs::create_dir_all(waylode_home.join("config")).unwrap();
+    std::fs::create_dir_all(waylode_home.join("runtime")).unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let old_wl = b"#!/bin/sh\necho wl 0.2.0\n";
+    let old_wayloded = b"#!/bin/sh\necho wayloded 0.2.0\n";
+    for (name, content) in [
+        ("wl", old_wl.as_slice()),
+        ("wayloded", old_wayloded.as_slice()),
+    ] {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let sock_path = tmp.path().join("wayloded.sock");
+    let start_real_wayloded = |sock: &std::path::Path| {
+        let child = Command::new(wayloded_bin)
+            .env(
+                waylode_lib::logging::LOG_DIR_ENV,
+                hermetic_env::hermetic::root().join("logs"),
+            )
+            .env("WAYLODE_HOME", &waylode_home)
+            .env("WAYLODE_CONFIG_DIR", waylode_home.join("config"))
+            .env("WAYLODE_STATE_DIR", waylode_home.join("state"))
+            .env("WAYLODE_RUNTIME_DIR", waylode_home.join("runtime"))
+            .args(["--listen", "--socket", sock.to_str().unwrap()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .expect("spawn real wayloded --listen");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waylode_lib::daemon::call_daemon_rpc_with_timeout(
+            "daemon.ping",
+            serde_json::json!({}),
+            Some(sock),
+            std::time::Duration::from_millis(500),
+        )
+        .is_err()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for real wayloded --listen"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        child
+    };
+
+    // Start a separate background process representing a live `waylode-ptyd`
+    // host that must remain untouched and alive across the update.
+    let mut ptyd_standin = Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_locked()
+        .expect("spawn ptyd standin");
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+
+    // 1. Broken upgraded `wayloded` (runs, but never listens) -> rolled back.
+    let mut old_daemon_1 = start_real_wayloded(&sock_path);
+    let broken_archive_name = "waylode-headless-v9.9.5-x86_64-unknown-linux-gnu.tar.gz";
+    let broken_archive = build_tar_gz(&[
+        ("waylode-headless-v9.9.5/wl", b"#!/bin/sh\necho wl 9.9.5\n"),
+        (
+            "waylode-headless-v9.9.5/wayloded",
+            b"#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nexit 1\n",
+        ),
+    ]);
+    let (broken_manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.5",
+        broken_archive_name,
+        &broken_archive,
+    );
+    let broken_manifest_path = tmp.path().join("broken-daemon-manifest.json");
+    let broken_archive_path = tmp.path().join(broken_archive_name);
+    std::fs::write(
+        &broken_manifest_path,
+        serde_json::to_string_pretty(&broken_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&broken_archive_path, &broken_archive).unwrap();
+
+    let rollback_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .env("WAYLODE_HOME", &waylode_home)
+        .env("WAYLODE_CONFIG_DIR", waylode_home.join("config"))
+        .env("WAYLODE_STATE_DIR", waylode_home.join("state"))
+        .env("WAYLODE_RUNTIME_DIR", waylode_home.join("runtime"))
+        .env(waylode_lib::daemon::DAEMON_SOCKET_ENV, &sock_path)
+        .args([
+            "update",
+            "apply",
+            "--yes",
+            "--json",
+            "--manifest",
+            broken_manifest_path.to_str().unwrap(),
+            "--payload",
+            broken_archive_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output_locked()
+        .unwrap();
+    let _ = old_daemon_1.wait();
+    assert!(
+        !rollback_out.status.success(),
+        "broken upgraded wayloded must fail and roll back"
+    );
+    let rollback_json: serde_json::Value =
+        serde_json::from_slice(&rollback_out.stdout).expect("valid rollback JSON");
+    assert_eq!(rollback_json["ok"], false);
+    assert_eq!(rollback_json["rolled_back"], true);
+    assert_eq!(rollback_json["daemon_restarted"], false);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+    assert_eq!(
+        std::fs::read(bin_dir.join("wayloded")).unwrap(),
+        old_wayloded
+    );
+
+    // 2. Healthy upgraded `wayloded`: drains old real `wayloded`, launches upgraded
+    //    `wayloded`, verifies `daemon.ping` reports target version "9.9.6", and
+    //    leaves `ptyd_standin` running.
+    let mut old_daemon_2 = start_real_wayloded(&sock_path);
+    let upgraded_wayloded_script = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sock_path = None
+args = sys.argv[1:]
+if "--version" in args:
+    print("wayloded 9.9.6")
+    sys.exit(0)
+for i, a in enumerate(args):
+    if a == "--socket" and i + 1 < len(args):
+        sock_path = args[i + 1]
+if not sock_path:
+    sys.exit(2)
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(8)
+running = True
+while running:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8").strip())
+        method = req.get("method", "")
+        rid = req.get("id", 1)
+        if method == "daemon.ping":
+            resp = {"protocol": "waylode-daemon/v1", "id": rid, "result": {"ok": True, "protocol": "waylode-daemon/v1", "version": "9.9.6", "uptime_ms": 1, "timestamp_ms": 1}}
+        elif method in ("daemon.shutdown", "daemon.drain_and_shutdown"):
+            resp = {"protocol": "waylode-daemon/v1", "id": rid, "result": {"ok": True, "shutting_down": True}}
+            running = False
+        else:
+            resp = {"protocol": "waylode-daemon/v1", "id": rid, "error": {"code": -32601, "kind": "method_not_found", "message": method}}
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+srv.close()
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+"#;
+    let good_archive_name = "waylode-headless-v9.9.6-x86_64-unknown-linux-gnu.tar.gz";
+    let good_archive = build_tar_gz(&[
+        ("waylode-headless-v9.9.6/wl", b"#!/bin/sh\necho wl 9.9.6\n"),
+        (
+            "waylode-headless-v9.9.6/wayloded",
+            upgraded_wayloded_script.as_bytes(),
+        ),
+    ]);
+    let (good_manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.6",
+        good_archive_name,
+        &good_archive,
+    );
+    let good_manifest_path = tmp.path().join("good-daemon-manifest.json");
+    let good_archive_path = tmp.path().join(good_archive_name);
+    std::fs::write(
+        &good_manifest_path,
+        serde_json::to_string_pretty(&good_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&good_archive_path, &good_archive).unwrap();
+
+    let ok_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .env("WAYLODE_HOME", &waylode_home)
+        .env("WAYLODE_CONFIG_DIR", waylode_home.join("config"))
+        .env("WAYLODE_STATE_DIR", waylode_home.join("state"))
+        .env("WAYLODE_RUNTIME_DIR", waylode_home.join("runtime"))
+        .env(waylode_lib::daemon::DAEMON_SOCKET_ENV, &sock_path)
+        .args([
+            "update",
+            "apply",
+            "--yes",
+            "--json",
+            "--manifest",
+            good_manifest_path.to_str().unwrap(),
+            "--payload",
+            good_archive_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output_locked()
+        .unwrap();
+    // It restarted in place: the same process now runs the new binary.
+    assert!(
+        old_daemon_2.try_wait().unwrap().is_none(),
+        "wayloded must restart in place"
+    );
+    assert!(
+        ok_out.status.success(),
+        "healthy daemon restart apply must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("valid apply JSON");
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["applied"], true);
+    assert_eq!(ok_json["rolled_back"], false);
+    assert_eq!(ok_json["daemon_restarted"], true);
+
+    // Confirm upgraded daemon answers `daemon.ping` with target version "9.9.6".
+    let ping_val = waylode_lib::daemon::call_daemon_rpc_with_timeout(
+        "daemon.ping",
+        serde_json::json!({}),
+        Some(&sock_path),
+        std::time::Duration::from_secs(3),
+    )
+    .expect("upgraded daemon must answer daemon.ping");
+    assert_eq!(ping_val["version"], "9.9.6");
+
+    // Confirm `waylode-ptyd` stand-in stayed alive throughout the entire update.
+    assert!(
+        ptyd_standin.try_wait().unwrap().is_none(),
+        "waylode-ptyd must remain alive across wayloded update"
+    );
+
+    assert_eq!(ok_json["daemon_version"], "9.9.6");
+    assert_eq!(ok_json["delegated_to_daemon"], true);
+
+    // Clean up test processes.
+    let _ = waylode_lib::daemon::call_daemon_rpc_with_timeout(
+        "daemon.shutdown",
+        serde_json::json!({}),
+        Some(&sock_path),
+        std::time::Duration::from_secs(2),
+    );
+    assert!(
+        old_daemon_2.wait().unwrap().success(),
+        "the upgraded wayloded must exit cleanly when asked"
+    );
+    let _ = ptyd_standin.kill();
+    let _ = ptyd_standin.wait();
+}

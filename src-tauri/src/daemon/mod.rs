@@ -17,18 +17,19 @@ pub mod ptyd_handoff;
 mod tests;
 
 pub use client::{
-    call_daemon_rpc, call_daemon_rpc_structured, default_socket_path, resolve_socket_path,
-    DaemonRpcError, DAEMON_SOCKET_ENV,
+    call_daemon_rpc, call_daemon_rpc_structured, call_daemon_rpc_with_timeout, default_socket_path,
+    resolve_socket_path, DaemonRpcError, DAEMON_SOCKET_ENV,
 };
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     BestOfNRaceParams, CampaignCancelParams, CampaignCreateParams, CampaignLandParams,
     CampaignStartParams, CampaignStatusParams, CodeintelImpactParams, CodeintelSearchParams,
-    DaemonCapabilities, DaemonLifecyclePhase, DaemonWorkloadStatusResult, HandshakeParams,
-    HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    UpdaterApplyStagedParams, UpdaterApplyStagedResult, WorktreesResult, DEFAULT_TIMEOUT_MS,
-    MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    DaemonCapabilities, DaemonLifecyclePhase, DaemonWorkloadStatusResult, DrainAndShutdownParams,
+    DrainAndShutdownResult, HandshakeParams, HandshakeResult, HostPressureSummary,
+    LegacyPtydSummary, PingResult, PtydAvailability, PtydSessionsResult, RepoParams, RpcError,
+    RpcRequest, RpcResponse, ToolAvailability, UpdaterApplyStagedParams, UpdaterApplyStagedResult,
+    WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 
 use crate::ndjson::{read_frame, FrameError};
@@ -167,7 +168,7 @@ impl DaemonLifecycle {
         }
         if guard.phase != DaemonLifecyclePhase::Running {
             return Err(RpcError::daemon_draining(format!(
-                "wayloded is {:?} for a staged update; refusing '{method}'",
+                "wayloded is {:?} before it stops or restarts; refusing '{method}'",
                 guard.phase
             )));
         }
@@ -184,7 +185,7 @@ impl DaemonLifecycle {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.phase != DaemonLifecyclePhase::Running {
             return Err(RpcError::daemon_draining(format!(
-                "wayloded is already {:?}; refusing concurrent update apply",
+                "wayloded is already {:?}; refusing to drain it twice",
                 guard.phase
             )));
         }
@@ -253,6 +254,12 @@ impl DrainGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.phase = DaemonLifecyclePhase::ApplyingUpdate;
+    }
+
+    /// Keeps refusing new work until the process is gone.
+    pub fn commit_shutdown(&mut self) {
+        self.lifecycle.request_shutdown();
+        self.committed = true;
     }
 
     pub fn commit_restart(&mut self, pending: PendingRestart) {

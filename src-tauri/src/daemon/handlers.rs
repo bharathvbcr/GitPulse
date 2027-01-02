@@ -10,10 +10,10 @@ use super::protocol::{
     clamp_timeout_ms, BestOfNRaceParams, CampaignCancelParams, CampaignCreateParams,
     CampaignLandParams, CampaignStartParams, CampaignStatusParams, CodeintelImpactParams,
     CodeintelSearchParams, DaemonCapabilities, DaemonLifecyclePhase, DaemonWorkloadStatusResult,
-    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    UpdaterApplyStagedParams, UpdaterApplyStagedResult, WorktreesResult, PROTOCOL_VERSION,
-    SUPPORTED_METHODS,
+    DrainAndShutdownParams, DrainAndShutdownResult, HandshakeParams, HandshakeResult,
+    HostPressureSummary, PingResult, PtydAvailability, PtydSessionsResult, RepoParams, RpcError,
+    RpcRequest, RpcResponse, ToolAvailability, UpdaterApplyStagedParams, UpdaterApplyStagedResult,
+    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::{
     is_systemd_supervised, ActiveRpcGuard, DaemonConfig, DaemonLifecycle, DaemonTransport,
@@ -102,8 +102,16 @@ pub(crate) fn dispatch_request(
         };
     }
 
-    if req.method == "updater.apply_staged" {
-        let result = handle_updater_apply_staged(req.params, config, lifecycle, transport);
+    // These two wait for every other request, so neither counts as one.
+    if matches!(
+        req.method.as_str(),
+        "updater.apply_staged" | "daemon.drain_and_shutdown"
+    ) {
+        let result = if req.method == "updater.apply_staged" {
+            handle_updater_apply_staged(req.params, config, lifecycle, transport)
+        } else {
+            handle_drain_and_shutdown(req.params, config, lifecycle)
+        };
         let response = match result {
             Ok(value) => {
                 should_exit = true;
@@ -263,11 +271,51 @@ fn handle_workload_status(
         ));
     }
     let reply = DaemonWorkloadStatusResult {
+        version: CURRENT_VERSION.to_string(),
+        pid: std::process::id(),
         phase,
         active_rpcs,
         workload,
         ready_for_update: defer_reasons.is_empty(),
         defer_reasons,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+/// Takes no new work, waits up to the limit for what runs, and stops the daemon.
+fn handle_drain_and_shutdown(
+    params: Value,
+    config: &DaemonConfig,
+    lifecycle: &Arc<DaemonLifecycle>,
+) -> Result<Value, RpcError> {
+    let req: DrainAndShutdownParams = parse_params(params, true)?;
+    let limit = Duration::from_millis(
+        req.timeout_ms
+            .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS)
+            .clamp(MIN_DRAIN_TIMEOUT_MS, MAX_DRAIN_TIMEOUT_MS),
+    );
+    let deadline = Instant::now() + limit;
+    let mut drain_guard = lifecycle.begin_drain()?;
+    let remaining_active_rpcs = lifecycle.wait_for_idle(limit).err().unwrap_or(0);
+    let git_mutations = crate::engine::git_writer::active_git_mutation_count;
+    while git_mutations() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let campaigns = campaign_runner_for(config);
+    campaigns.shut_down_and_wait(deadline.saturating_duration_since(Instant::now()));
+    drain_guard.commit_shutdown();
+
+    let remaining_git_mutations = git_mutations();
+    let remaining_campaigns = campaigns.live_count();
+    let reply = DrainAndShutdownResult {
+        ok: true,
+        drained: remaining_active_rpcs == 0
+            && remaining_git_mutations == 0
+            && remaining_campaigns == 0,
+        shutting_down: true,
+        remaining_active_rpcs,
+        remaining_git_mutations,
+        remaining_campaigns,
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
 }
@@ -511,6 +559,7 @@ fn handle_updater_apply_staged(
     });
 
     let reply = UpdaterApplyStagedResult {
+        pid: std::process::id(),
         outcome,
         restarting: true,
         restart_mode: restart_mode.to_string(),

@@ -696,3 +696,5 @@ site | tests/provenance_notes_sync_and_wrapper.rs | cmd_pull_hydrates_waylode_se
 # tests/wayloded_update_restart.rs
 site | tests/wayloded_update_restart.rs | wait_for_socket | 0 | bounded-poll
 site | tests/wayloded_update_restart.rs | wayloded_serializes_apply_against_concurrent_rpcs_and_active_git_mutations | 0 | bounded-poll
+site | tests/headless_suite_updater.rs | wl_update_apply_drains_restarts_wayloded_preserves_ptyd_and_rolls_back_on_broken_daemon | 0 | bounded-poll
+site | src/daemon/tests.rs | serve_unix_socket_drains_and_removes_socket_on_drain_and_shutdown | 0 | bounded-poll

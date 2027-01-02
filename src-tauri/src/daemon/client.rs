@@ -7,6 +7,10 @@
 use super::protocol::RpcError;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long one call may wait for the daemon unless it says otherwise.
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Environment variable overriding the `wayloded` local RPC socket path.
 pub const DAEMON_SOCKET_ENV: &str = "WAYLODE_DAEMON_SOCKET";
@@ -56,18 +60,19 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// Sends a single JSON-RPC request to the running `wayloded` daemon over its
-/// local socket and returns the `result` payload or a structured [`DaemonRpcError`].
+/// local socket, waiting up to `timeout` for the reply, and returns the
+/// `result` payload or a structured [`DaemonRpcError`].
 #[cfg(unix)]
-pub fn call_daemon_rpc_structured(
+pub fn call_daemon_rpc_with_timeout(
     method: &str,
     params: Value,
     socket_override: Option<&Path>,
+    timeout: Duration,
 ) -> Result<Value, DaemonRpcError> {
     use super::protocol::{RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
     use crate::ndjson::read_frame;
     use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
     let socket_path = resolve_socket_path(socket_override).map_err(DaemonRpcError::Unavailable)?;
     let mut stream = UnixStream::connect(&socket_path).map_err(|err| {
@@ -77,7 +82,6 @@ pub fn call_daemon_rpc_structured(
         ))
     })?;
 
-    let timeout = Duration::from_secs(60);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -126,10 +130,11 @@ pub fn call_daemon_rpc_structured(
 }
 
 #[cfg(not(unix))]
-pub fn call_daemon_rpc_structured(
+pub fn call_daemon_rpc_with_timeout(
     method: &str,
     _params: Value,
     socket_override: Option<&Path>,
+    _timeout: Duration,
 ) -> Result<Value, DaemonRpcError> {
     let target = resolve_socket_path(socket_override)
         .map(|p| p.display().to_string())
@@ -137,6 +142,15 @@ pub fn call_daemon_rpc_structured(
     Err(DaemonRpcError::Unavailable(format!(
         "wayloded daemon RPC socket ({target}) for `{method}` is not supported on this platform; use `wayloded --serve-stdio`."
     )))
+}
+
+/// [`call_daemon_rpc_with_timeout`] with the default limit.
+pub fn call_daemon_rpc_structured(
+    method: &str,
+    params: Value,
+    socket_override: Option<&Path>,
+) -> Result<Value, DaemonRpcError> {
+    call_daemon_rpc_with_timeout(method, params, socket_override, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Sends a single JSON-RPC request to the running `wayloded` daemon over its

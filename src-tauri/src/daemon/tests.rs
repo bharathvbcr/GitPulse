@@ -538,6 +538,8 @@ fn daemon_workload_status_and_stdio_refusal_of_apply_staged() {
         serde_json::from_value(responses[0].result.clone().unwrap()).unwrap();
     assert_eq!(status.phase, DaemonLifecyclePhase::Running);
     assert_eq!(status.active_rpcs, 0);
+    assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.pid, std::process::id());
 
     let err = responses[1]
         .error
@@ -632,4 +634,135 @@ fn updater_apply_staged_enforces_disabled_enterprise_policy_even_with_force() {
         .expect("disabled enterprise policy must fail closed even with force=true");
     assert_eq!(err.kind, "disabled_by_policy");
     assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+}
+
+#[test]
+fn drain_and_shutdown_waits_for_running_requests_and_takes_no_new_ones() {
+    let cfg = DaemonConfig::default();
+    let call = |lc: &Arc<DaemonLifecycle>, method: &str, params: serde_json::Value| {
+        handlers::dispatch_request(
+            RpcRequest {
+                protocol: Some(PROTOCOL_VERSION.to_string()),
+                id: serde_json::json!(1),
+                method: method.to_string(),
+                params,
+                timeout_ms: None,
+            },
+            &cfg,
+            Instant::now(),
+            lc,
+            DaemonTransport::UnixSocket,
+        )
+    };
+
+    // A request that outlasts the limit is reported, and the daemon stops.
+    let lc = Arc::new(DaemonLifecycle::new());
+    let running = lc.try_enter_rpc("workspace.worktrees").unwrap();
+    let stopped = call(
+        &lc,
+        "daemon.drain_and_shutdown",
+        serde_json::json!({ "timeout_ms": 50 }),
+    );
+    assert!(stopped.should_exit);
+    let drain: DrainAndShutdownResult =
+        serde_json::from_value(stopped.response.result.clone().unwrap()).unwrap();
+    assert!(drain.ok && drain.shutting_down);
+    assert!(!drain.drained);
+    assert_eq!(drain.remaining_active_rpcs, 1);
+    drop(running);
+
+    // Nothing new starts on the way out, while status probes still answer.
+    let refused = call(&lc, "workspace.worktrees", serde_json::json!({}));
+    assert_eq!(refused.response.error.unwrap().kind, "daemon_draining");
+    let probed = call(&lc, "daemon.workload_status", serde_json::json!({}));
+    let status: DaemonWorkloadStatusResult =
+        serde_json::from_value(probed.response.result.unwrap()).unwrap();
+    assert_eq!(status.phase, DaemonLifecyclePhase::Draining);
+    assert!(!status.ready_for_update);
+
+    // With nothing running, all of it drained.
+    let idle = call(
+        &Arc::new(DaemonLifecycle::new()),
+        "daemon.drain_and_shutdown",
+        serde_json::json!({}),
+    );
+    let drain: DrainAndShutdownResult =
+        serde_json::from_value(idle.response.result.unwrap()).unwrap();
+    assert_eq!(drain.remaining_active_rpcs, 0);
+    assert_eq!(drain.remaining_campaigns, 0);
+}
+
+#[test]
+fn a_request_counts_as_running_until_its_reply_is_written() {
+    let lc = Arc::new(DaemonLifecycle::new());
+    let outcome = handlers::dispatch_request(
+        RpcRequest {
+            protocol: None,
+            id: serde_json::json!(1),
+            method: "no.such_method".to_string(),
+            params: serde_json::json!({}),
+            timeout_ms: None,
+        },
+        &DaemonConfig::default(),
+        Instant::now(),
+        &lc,
+        DaemonTransport::UnixSocket,
+    );
+    assert_eq!(
+        outcome.response.error.as_ref().unwrap().kind,
+        "method_not_found"
+    );
+    assert_eq!(lc.active_rpcs(), 1);
+    drop(outcome);
+    assert_eq!(lc.active_rpcs(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_unix_socket_drains_and_removes_socket_on_drain_and_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("wayloded-drain.sock");
+    let sock_for_server = sock_path.clone();
+
+    let server =
+        std::thread::spawn(move || serve_unix_socket(&sock_for_server, DaemonConfig::default()));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for test unix socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let status_val = call_daemon_rpc_with_timeout(
+        "daemon.workload_status",
+        serde_json::json!({}),
+        Some(&sock_path),
+        Duration::from_secs(3),
+    )
+    .expect("daemon.workload_status over unix socket");
+    let status: DaemonWorkloadStatusResult = serde_json::from_value(status_val).unwrap();
+    assert_eq!(status.pid, std::process::id());
+    assert_eq!(status.active_rpcs, 0);
+
+    let drain_val = call_daemon_rpc_with_timeout(
+        "daemon.drain_and_shutdown",
+        serde_json::json!({ "timeout_ms": 1000 }),
+        Some(&sock_path),
+        Duration::from_secs(3),
+    )
+    .expect("daemon.drain_and_shutdown over unix socket");
+    let drain: DrainAndShutdownResult = serde_json::from_value(drain_val).unwrap();
+    assert!(drain.ok && drain.shutting_down);
+
+    server
+        .join()
+        .expect("server thread panicked")
+        .expect("server exit ok");
+    assert!(
+        !sock_path.exists(),
+        "serve_unix_socket must remove socket file on clean exit"
+    );
 }
