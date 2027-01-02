@@ -1,0 +1,10 @@
+# Bun reads only the bunfig.toml of the folder it runs in, so this repeats the
+# root's rules: no .env loading, tools run on Bun whatever their shebang says,
+# and a missing package is an error instead of a download outside bun.lock.
+env = false
+
+[run]
+bun = true
+
+[install]
+auto = "disable"

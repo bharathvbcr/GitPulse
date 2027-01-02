@@ -11,7 +11,7 @@ Newest first. Each re-check adds an entry, including one that changed nothing.
 
 ## 2026-12-29: automated parity verification, owners manifest, and main reconciliation
 
-- Added `docs/parity/owners.json` mapping all 11 areas in `criteria.json` to their owning loop name, loop ID, and handoff status, validated offline during `node scripts/parity-matrix.mjs --check`.
+- Added `docs/parity/owners.json` mapping all 11 areas in `criteria.json` to their owning loop name, loop ID, and handoff status, validated offline during `bun scripts/parity-matrix.mjs --check`.
 - Extended `scripts/parity-matrix.mjs` with `--coverage` to report total, per-area, and per-group verified/unverified cell counts.
 - Added `.github/workflows/parity-recheck.yml` (monthly cron plus manual `workflow_dispatch`, read-only) to run `--check`, `--stale 31`, `--verify-quotes`, and `--coverage` and publish a job summary without auto-committing claims.
 - Reconciled all six active owning loops in `GAPS.md` and `ADVANTAGES.md` (`KUIsJS5UEhs`, `v9A48K718a4`, `gXtBhZ3eJl8`, `YgeXk1glU_s`, `AbpLxb-GwR4`) and closed P5 (#2417), S1 (multi-vendor Mavi chat in `MaviNewThread.svelte` and `providers.ts`), A1 (`sysload::admit` for local Mavi threads in `e7a35cf19`), and G2 (paginated, rename-following, space-safe file history), updating matching cells in `data/waylode.json` (`agents.load` moves from ◐ to ✅†).

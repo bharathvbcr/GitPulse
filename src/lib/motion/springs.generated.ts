@@ -3,8 +3,8 @@
 
 // GENERATED FILE - do not edit by hand.
 // Source: scripts/bake-springs.mjs (damped harmonic oscillator, unit mass, step response).
-// Regenerate: node scripts/bake-springs.mjs
-// Verify:     node scripts/bake-springs.mjs --check
+// Regenerate: bun scripts/bake-springs.mjs
+// Verify:     bun scripts/bake-springs.mjs --check
 
 export type SpringName = "spatialFast" | "spatial" | "spatialSlow" | "effect" | "standard";
 

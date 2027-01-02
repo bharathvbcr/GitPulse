@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Optional open-source competitor-parity benchmark runner.
  *
@@ -15,7 +15,7 @@
  * table.
  *
  * Usage:
- *   node scripts/bench-competitor-parity.mjs [--repo <path>] [--rounds 5]
+ *   bun scripts/bench-competitor-parity.mjs [--repo <path>] [--rounds 5]
  *     [--smoke] [--json <path>] [--markdown <path>]
  */
 

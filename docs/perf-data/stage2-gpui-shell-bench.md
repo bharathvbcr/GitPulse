@@ -44,5 +44,5 @@
 ## Reproducing
 
 ```bash
-node scripts/stage2-bridge-bench.mjs --runs 9 --iterations 5000
+bun scripts/stage2-bridge-bench.mjs --runs 9 --iterations 5000
 ```

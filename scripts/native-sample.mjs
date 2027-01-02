@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -6,7 +6,7 @@
  * Samples the installed GitPulse app's resident memory and CPU over time, for
  * the idle and soak rows of docs/QUALIFICATION.md.
  *
- *   node scripts/native-sample.mjs --duration 8h --interval 60 --out soak.jsonl
+ *   bun scripts/native-sample.mjs --duration 8h --interval 60 --out soak.jsonl
  *
  * Each line of `--out` is one sample; the summary on stdout is computed from
  * them. Three groups are kept apart, because adding them up would be wrong:

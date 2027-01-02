@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -885,7 +885,7 @@ async function probeReleaseDesktopApp(binary, refreshHz, captureBox, keysPerRoun
 
 function usageText() {
   return [
-    "Usage: node scripts/bench-terminal-e2e.mjs [options]",
+    "Usage: bun scripts/bench-terminal-e2e.mjs [options]",
     "",
     "Options:",
     "  --binary <path>               Release waylode binary (default: src-tauri/target/release/waylode)",

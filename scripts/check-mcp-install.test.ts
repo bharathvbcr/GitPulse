@@ -55,7 +55,7 @@ async function scratchDir(prefix: string) {
 async function fakeServer(prefix: string, body: string) {
   const dir = await scratchDir(prefix);
   const file = path.join(dir, "fake-server.mjs");
-  await writeFile(file, `#!/usr/bin/env node\n${body}\n`);
+  await writeFile(file, `#!/usr/bin/env bun\n${body}\n`);
   await chmod(file, 0o755);
   return file;
 }
@@ -364,7 +364,7 @@ describe("parseArgs", () => {
 async function fakeHook(prefix: string, stdout: string) {
   const dir = await scratchDir(prefix);
   const file = path.join(dir, "fake-hook.mjs");
-  await writeFile(file, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(stdout)});\n`);
+  await writeFile(file, `#!/usr/bin/env bun\nprocess.stdout.write(${JSON.stringify(stdout)});\n`);
   await chmod(file, 0o755);
   return file;
 }
@@ -503,7 +503,7 @@ describe("probeHook", () => {
     // hang this probe forever without the deadline.
     const dir = await scratchDir("hang");
     const file = path.join(dir, "hang.mjs");
-    await writeFile(file, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n");
+    await writeFile(file, "#!/usr/bin/env bun\nsetInterval(() => {}, 1000);\n");
     await chmod(file, 0o755);
     const started = Date.now();
     const result = await probeHook(file, 400);
@@ -667,7 +667,7 @@ describe("the installed plugin cache", () => {
       ),
     );
     expect(after).toBe(before);
-    expect(await readdir(path.join(config, "plugins"))).toEqual(["cache", "installed_plugins.json"]);
+    expect((await readdir(path.join(config, "plugins"))).sort()).toEqual(["cache", "installed_plugins.json"]);
 
     // No registry at all, and a registry that is not JSON.
     const empty = await scratchDir("claude-empty");

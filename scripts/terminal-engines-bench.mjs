@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -6,7 +6,7 @@
  * The Rust terminal engine against xterm.js as the app sets it up (WebGL, glides, part rows), on
  * this machine, in one command:
  *
- *   node scripts/terminal-engines-bench.mjs [webkit|chrome|both] [rounds] [--json <path>]
+ *   bun scripts/terminal-engines-bench.mjs [webkit|chrome|both] [rounds] [--json <path>]
  *
  * Both engines run in every round, in an order that turns, and are compared within the round. Per
  * scenario it prints each engine's median over the rounds, the median of the differences with their

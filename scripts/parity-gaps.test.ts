@@ -96,9 +96,9 @@ describe("docs/parity/GAPS.md and owners.json integrity", () => {
     const workflow = readFileSync(WORKFLOW_PATH, "utf8");
     expect(workflow).toContain("schedule:");
     expect(workflow).toContain("workflow_dispatch:");
-    expect(workflow).toContain("node scripts/parity-matrix.mjs --stale 31");
-    expect(workflow).toContain("node scripts/parity-matrix.mjs --verify-quotes");
-    expect(workflow).toContain("node scripts/parity-matrix.mjs --coverage");
+    expect(workflow).toContain("bun scripts/parity-matrix.mjs --stale 31");
+    expect(workflow).toContain("bun scripts/parity-matrix.mjs --verify-quotes");
+    expect(workflow).toContain("bun scripts/parity-matrix.mjs --coverage");
     expect(workflow).toContain("GITHUB_STEP_SUMMARY");
     expect(workflow).not.toContain("contents: write");
   });

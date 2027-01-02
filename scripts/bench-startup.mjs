@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Startup-time benchmark for the built Waylode desktop binary.
  *
@@ -22,7 +22,7 @@
  * `spread_ns`, and `noise_floor_ns`.
  *
  * Usage:
- *   node scripts/bench-startup.mjs [--binary <path>] [--rounds 5] [--warmup 1]
+ *   bun scripts/bench-startup.mjs [--binary <path>] [--rounds 5] [--warmup 1]
  *     [--mode auto|gui|smoke] [--smoke] [--json <path>]
  */
 

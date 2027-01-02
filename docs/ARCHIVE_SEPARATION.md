@@ -18,7 +18,7 @@ the crate's origin commit; it is deliberately not repeated here, so a re-vendor
 cannot leave this record naming a commit that is no longer the vendored one). The schema 11 change was made upstream on DevCouncil's
 `feat/workbench-schema-11` branch, corrected on `fix/workbench-schema-11-audit`
 (below), and re-vendored with
-`node scripts/vendor-crates.mjs --crate=dc-store`, never edited here.
+`bun scripts/vendor-crates.mjs --crate=dc-store`, never edited here.
 
 Schema version is **20**. The 11 → 12 rung only adds refinement proposals
 (`kind`, and an `acceptance_criteria` lock) and moves the version; the 12 → 13

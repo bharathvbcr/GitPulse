@@ -730,7 +730,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
   // ---------------------------------------------------------------------------
   describe("Feature 14: Boundary & Corner Cases", () => {
     it("14.1-B: Running test runner with zero matching test files reports exit code 1", () => {
-      const res = runCommand("node", ["-e", "process.exit(1)"]);
+      const res = runCommand(process.execPath, ["-e", "process.exit(1)"]);
       expect(res.status).toBe(1);
     });
 
@@ -752,7 +752,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
     });
 
     it("14.4-B: Test command timeout handles immediate termination safely", () => {
-      const res = runCommand("node", ["-e", "while(true){} "], { timeout: 100 });
+      const res = runCommand(process.execPath, ["-e", "while(true){} "], { timeout: 100 });
       expect(res.status).toBeNull(); // terminated by signal/timeout
     });
 

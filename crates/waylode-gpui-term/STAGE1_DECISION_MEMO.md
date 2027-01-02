@@ -46,10 +46,10 @@ Executed via `./target/debug/waylode-gpui-term --local-pty-bench --bench-runs 7 
 # 1. Run 7 interleaved ABBA rounds across redraw, flood, and idle on a verified hardware GPU
 #    (builds release waylode-gpui-term outside src-tauri/ unless --skip-build is passed;
 #     exits 0=pass, 1=fail, 2=undecided/fail-closed)
-node scripts/stage1-ab-bench.mjs --runs 7
+bun scripts/stage1-ab-bench.mjs --runs 7
 
 # 2. Re-summarize a saved report or JSONL log with fail-closed GPU & cadence-parity gating
-node scripts/stage1-ab-bench.mjs --summarize docs/perf-data/stage1-ab-gpui-vs-xterm.json \
+bun scripts/stage1-ab-bench.mjs --summarize docs/perf-data/stage1-ab-gpui-vs-xterm.json \
   --json-out docs/perf-data/stage1-ab-gpui-vs-xterm.json \
   --md-out docs/perf-data/stage1-ab-gpui-vs-xterm.md
 ```
@@ -105,7 +105,7 @@ node scripts/stage1-ab-bench.mjs --summarize docs/perf-data/stage1-ab-gpui-vs-xt
 ## 5. Stage 2 Exit Criteria (Before Any `src-tauri` Integration)
 
 Before promoting GPUI beyond this isolated crate:
-1. Execute the `N >= 7` interleaved live-window hardware-GPU A/B runs (`redraw`, `flood`, and `idle`) via `node scripts/stage1-ab-bench.mjs --runs 7` on an attended macOS Metal or hardware-accelerated Linux GPU host, verify `live_display_verified: true` with matched idle cadences (ratio <= `1.25`), and confirm an exit-0 (`PASS`) verdict.
+1. Execute the `N >= 7` interleaved live-window hardware-GPU A/B runs (`redraw`, `flood`, and `idle`) via `bun scripts/stage1-ab-bench.mjs --runs 7` on an attended macOS Metal or hardware-accelerated Linux GPU host, verify `live_display_verified: true` with matched idle cadences (ratio <= `1.25`), and confirm an exit-0 (`PASS`) verdict.
 2. Validate macOS Japanese/Chinese/Korean IME composition (`EntityInputHandler`) and VoiceOver AccessKit navigation in a live window.
 3. Resolve the Windows `waylode-ptyd` transport story (named pipes + ConPTY) or explicitly scope GPUI terminal hosting to Unix first.
 4. Keep non-terminal workbench panes (Markdown/Mermaid/Code/Diff/Tasks) in the existing Svelte + `packages/waylode-core` architecture unless a separate Stage 3 cost/benefit review justifies replacing them.

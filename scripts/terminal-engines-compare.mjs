@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -20,10 +20,10 @@
  * Exit codes: 0 pass · 1 regression or parity failure · 2 missing/invalid report or baseline.
  *
  * Usage:
- *   node scripts/terminal-engines-compare.mjs --report <file> --baseline <file>
+ *   bun scripts/terminal-engines-compare.mjs --report <file> --baseline <file>
  *     [--ratio 1.35] [--floor-ms 2.0] [--floor-px 1.0]
  *     [--parity-margin-ms 2.0] [--parity-margin-px 1.0]
- *   node scripts/terminal-engines-compare.mjs --report <file> --write-baseline <file>
+ *   bun scripts/terminal-engines-compare.mjs --report <file> --write-baseline <file>
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

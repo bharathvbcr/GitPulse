@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -6,7 +6,7 @@
  * Canonical CLI runner for GitPulse R1–R4 opaque-box E2E tests.
  *
  * Usage:
- *   node tests/e2e-r1-r4/run.mjs [--tier 1|2|3|4] [--req R1|R2|R3|R4] [--json] [--list]
+ *   bun tests/e2e-r1-r4/run.mjs [--tier 1|2|3|4] [--req R1|R2|R3|R4] [--json] [--list]
  */
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -158,7 +158,7 @@ function printHelp() {
   console.log(`GitPulse R1–R4 E2E Runner
 
 Usage:
-  node tests/e2e-r1-r4/run.mjs [options] [-- <vitest args>]
+  bun tests/e2e-r1-r4/run.mjs [options] [-- <vitest args>]
 
 Options:
   --tier 1|2|3|4     Filter to tier<N>-*.test.ts files

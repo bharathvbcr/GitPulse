@@ -3,7 +3,7 @@
 # Pinned to Ubuntu 22.04 deliberately to match `.github/workflows/release.yml`
 # (`ubuntu-22.04` and `ubuntu-22.04-arm`): glibc 2.35, GTK 3, WebKitGTK 4.1,
 # WebKitWebDriver (`webkit2gtk-driver`), Xvfb (X11), headless Weston (Wayland),
-# D-Bus session bus, software Mesa GL/EGL, Node 22, Bun 1.4.2, Rust stable,
+# D-Bus session bus, software Mesa GL/EGL, Bun 1.5.0, Rust stable,
 # `cargo-nextest` 0.9.150 (matching `ci.yml`), `tauri-driver`, and pinned
 # `devmap` + `manvi` CLIs matching `ci.yml`/`release.yml`.
 #
@@ -13,8 +13,7 @@
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG NODE_VERSION=22.14.0
-ARG BUN_VERSION=1.4.2
+ARG BUN_VERSION=1.5.0
 ARG NEXTEST_VERSION=0.9.150
 ARG TAURI_DRIVER_VERSION=2.0.5
 ARG GO_VERSION=1.27.4
@@ -72,19 +71,6 @@ RUN set -eux; \
     git init -q "$tmp_repo"; \
     git -C "$tmp_repo" worktree list --porcelain -z >/dev/null; \
     rm -rf "$tmp_repo"
-
-# Install Node.js 22 matching architecture (x64 or arm64).
-RUN set -eux; \
-    arch="$(dpkg --print-architecture)"; \
-    case "$arch" in \
-      amd64) node_arch="x64" ;; \
-      arm64) node_arch="arm64" ;; \
-      *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
-    rm -f /tmp/node.tar.xz; \
-    node --version
 
 # Install Bun matching package.json's pinned version and architecture.
 RUN set -eux; \

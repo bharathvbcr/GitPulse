@@ -42,28 +42,17 @@ const repoRoot = defaultRepoRoot();
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 
 describe("localBinPath", () => {
-  const bin = (name: string) => path.join("/repo", "node_modules", ".bin", name);
-
-  it("uses the bare shim off Windows", () => {
-    expect(localBinPath("/repo", "tauri", "darwin", () => false)).toBe(bin("tauri"));
-    expect(localBinPath("/repo", "vite", "linux", () => true)).toBe(bin("vite"));
+  it("names the entry each installed package declares as its bin", () => {
+    for (const [name, pkg] of [["vite", "vite"], ["tauri", "@tauri-apps/cli"]]) {
+      const dir = path.join(repoRoot, "node_modules", ...pkg.split("/"));
+      const { bin } = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")) as { bin: string | Record<string, string> };
+      const entry = typeof bin === "string" ? bin : bin[name];
+      expect(localBinPath(repoRoot, name)).toBe(path.join(dir, entry));
+    }
   });
 
-  it("finds Bun's .exe shim on Windows, where no .cmd is written", () => {
-    // bun install links node_modules/.bin/<name>.exe (+ .bunx); npm wrote
-    // <name>.cmd. Spawning a .cmd that does not exist fails the Windows
-    // release leg at `bun tauri build`.
-    const present = new Set([bin("tauri.exe")]);
-    expect(localBinPath("/repo", "tauri", "win32", (p) => present.has(p))).toBe(bin("tauri.exe"));
-  });
-
-  it("keeps an npm-style .cmd shim on Windows when that is what is installed", () => {
-    const present = new Set([bin("vite.cmd"), bin("vite.exe")]);
-    expect(localBinPath("/repo", "vite", "win32", (p) => present.has(p))).toBe(bin("vite.cmd"));
-  });
-
-  it("names the .exe shim when neither exists, so the spawn error points at Bun's path", () => {
-    expect(localBinPath("/repo", "tauri", "win32", () => false)).toBe(bin("tauri.exe"));
+  it("refuses a tool it does not know", () => {
+    expect(() => localBinPath("/repo", "nope")).toThrow(/no local tool named nope/);
   });
 });
 const liveChildren: ChildProcess[] = [];
@@ -120,7 +109,7 @@ describe("isDevServerCommand", () => {
   it("matches Vite listeners", () => {
     expect(
       isDevServerCommand(
-        "node /Users/acme/gitpulse/node_modules/vite/bin/vite.js --port 5173",
+        "bun /Users/acme/gitpulse/node_modules/vite/bin/vite.js --port 5173",
       ),
     ).toBe(true);
     expect(isDevServerCommand("node ./node_modules/.bin/vite")).toBe(true);
@@ -142,7 +131,7 @@ describe("shouldReclaimListener", () => {
   function repoVite(overrides: Record<string, unknown> = {}) {
     return {
       pid: 42,
-      command: "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
+      command: "bun /tmp/gitpulse/node_modules/vite/bin/vite.js",
       cwd: "/tmp/gitpulse",
       repoRoot: "/tmp/gitpulse",
       selfPids,
@@ -205,7 +194,7 @@ describe("shouldReclaimListener", () => {
     expect(
       shouldReclaimListener(
         repoVite({
-          command: "node scripts/fixtures/hold-port.mjs",
+          command: "bun scripts/fixtures/hold-port.mjs",
           startedAgoMs: oldEnough,
         }),
       ),

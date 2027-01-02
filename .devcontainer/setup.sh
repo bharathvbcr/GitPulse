@@ -12,7 +12,7 @@
 set -euo pipefail
 
 ACTIONLINT_VERSION=1.7.12
-BUN_VERSION=1.4.2 # same version as packageManager in package.json
+BUN_VERSION=1.5.0 # same version as packageManager in package.json
 
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
@@ -41,13 +41,13 @@ case "$(uname -m)" in
     ACTIONLINT_ARCH=amd64
     ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
     BUN_ARCH=x64
-    BUN_SHA256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+    BUN_SHA256=a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
     ;;
   aarch64 | arm64)
     ACTIONLINT_ARCH=arm64
     ACTIONLINT_SHA256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
     BUN_ARCH=aarch64
-    BUN_SHA256=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+    BUN_SHA256=24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159
     ;;
   *)
     echo "unsupported architecture: $(uname -m)" >&2
@@ -71,7 +71,8 @@ sudo tar -xzf "$DOWNLOAD_DIR/$ACTIONLINT_ARCHIVE" -C /usr/local/bin actionlint
 
 cargo install cargo-llvm-cov --locked
 
-# Bun installs and runs the package scripts (packageManager in package.json).
+# Bun installs, runs the package scripts and executes every tool they start
+# (packageManager in package.json); no Node is installed.
 # The release zip is pinned by sha256 (an npm global install cannot be).
 BUN_ARCHIVE="bun-linux-${BUN_ARCH}.zip"
 fetch_pinned "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ARCHIVE}" \

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Runs one harness/stress.html query in headless Chrome and prints the probe
-// result it records: `node scripts/stress-probe.mjs "<query>" [seconds]`.
+// result it records: `bun scripts/stress-probe.mjs "<query>" [seconds]`.
 //
 // The browser runner (scripts/browser-regressions.mjs) loads a fixed page URL
 // and expects a `results[]` verdict, so it cannot select a stress.html scenario.
 // This is the same server-and-browser setup, for the scenarios that report a
 // measurement rather than pass/fail checks:
 //
-//   node scripts/stress-probe.mjs "c=FileTreePanel&scenario=treebuilds&paths=20000&dirty=20&tabs=1&cycles=8"
+//   bun scripts/stress-probe.mjs "c=FileTreePanel&scenario=treebuilds&paths=20000&dirty=20&tabs=1&cycles=8"
 //
 // Prints one JSON line with `treebuilds` and the 1-minute load average before and after (a count is not
 // affected by load).
@@ -22,7 +22,7 @@ import { chromeBinary, startChrome } from "./browser-regressions.mjs";
 
 const query = process.argv[2];
 if (!query) {
-  console.error('usage: node scripts/stress-probe.mjs "<stress.html query>" [seconds]');
+  console.error('usage: bun scripts/stress-probe.mjs "<stress.html query>" [seconds]');
   process.exit(2);
 }
 const seconds = Number(process.argv[3] ?? 240);

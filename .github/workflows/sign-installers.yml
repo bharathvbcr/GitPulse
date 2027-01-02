@@ -111,10 +111,11 @@ jobs:
           ref: ${{ inputs.commit }}
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Download Built macOS Installers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -208,7 +209,7 @@ jobs:
               result=$(xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout "$NOTARY_WAIT" --output-format json) || code=$?
             fi
             printf '%s\n' "$result"
-            status=$(printf '%s' "$result" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).status' 2>/dev/null) || status=""
+            status=$(printf '%s' "$result" | bun -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).status' 2>/dev/null) || status=""
             case "$status" in
               Accepted) if [ "$code" -eq 0 ]; then return 0; fi ;;
               Invalid | Rejected)
@@ -288,7 +289,7 @@ jobs:
       - name: Verify Signed macOS Installers
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/macos-signed" --tag "$RELEASE_TAG" --scope macos
+        run: bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/macos-signed" --tag "$RELEASE_TAG" --scope macos
 
       - name: Upload Signed macOS Installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -314,10 +315,11 @@ jobs:
           ref: ${{ inputs.commit }}
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       # The release-signing environment variable WINDOWS_AUTHENTICODE: unset signs with
       # the pfx and requires Authenticode; "unsigned" is the owner's explicit declaration
@@ -394,7 +396,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         shell: bash
-        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/windows-signed" --tag "$RELEASE_TAG" --scope windows --windows-declared-unsigned
+        run: bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/windows-signed" --tag "$RELEASE_TAG" --scope windows --windows-declared-unsigned
 
       - name: Verify Signed Windows Installers
         if: ${{ steps.mode.outputs.mode != 'unsigned' }}
@@ -405,7 +407,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $signtoolDir = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1).DirectoryName
           $env:PATH = "$signtoolDir;$env:PATH"
-          node scripts/check-release-assets.mjs --verify-signatures "$env:RUNNER_TEMP\windows-signed" --tag "$env:RELEASE_TAG" --scope windows
+          bun scripts/check-release-assets.mjs --verify-signatures "$env:RUNNER_TEMP\windows-signed" --tag "$env:RELEASE_TAG" --scope windows
 
       - name: Upload Signed Windows Installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -432,11 +434,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       # no-cache: this job holds the signing key, so it restores no cache an
       # earlier, less trusted job could have poisoned.
@@ -524,7 +521,7 @@ jobs:
               gpg --batch --yes --armor --detach-sign --output "${f}.asc" "$f"
             fi
           done
-          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" --scope linux --gpg-verify
+          bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" --scope linux --gpg-verify
 
       - name: Sign The Updater Payloads
         env:
@@ -536,7 +533,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: node scripts/sign-updater-assets.mjs --dir "$RUNNER_TEMP/release-assets" --version "$RELEASE_VERSION" --tag "$RELEASE_TAG"
+        run: bun scripts/sign-updater-assets.mjs --dir "$RUNNER_TEMP/release-assets" --version "$RELEASE_VERSION" --tag "$RELEASE_TAG"
 
       - name: Verify All Staged OS Signatures
         env:
@@ -549,7 +546,7 @@ jobs:
             unsigned) windows_flag=--windows-declared-unsigned ;;
             *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
           esac
-          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
+          bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
 
       - name: Upload Signatures And Update Metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

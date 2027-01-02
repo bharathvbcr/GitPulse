@@ -40,7 +40,7 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
 | `owners.json` | Yes. Maps every area ID in `criteria.json` to its owning loop name, loop ID, and handoff status |
 | `data/<product>.json` | Yes. One product's cells and sources |
-| `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
+| `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `bun scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
 | `runs/` | The `.md` pages. The `.json` results are written by the harness |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
@@ -57,19 +57,19 @@ To run the same audit locally:
 1. List the sources that are due:
 
    ```sh
-   node scripts/parity-matrix.mjs --stale 31
+   bun scripts/parity-matrix.mjs --stale 31
    ```
 
 2. Fetch each cited page (one request at a time per host) and look for the quote a cell rests on. A quote that is gone means the cell has to be read again:
 
    ```sh
-   node scripts/parity-matrix.mjs --verify-quotes
+   bun scripts/parity-matrix.mjs --verify-quotes
    ```
 
 3. Print total, per-area, and per-product-group verified/unverified coverage counts:
 
    ```sh
-   node scripts/parity-matrix.mjs --coverage
+   bun scripts/parity-matrix.mjs --coverage
    ```
 
 4. Read each vendor's changelog since the last check, and change the cells it affects. Move a source's `checked` date only after opening it.

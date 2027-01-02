@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -25,7 +25,7 @@
  * `schema: 1` summary convention (`n`, `min`, `median`, `max`, `spread`).
  *
  * Usage:
- *   node scripts/bench-pr-workflow.mjs --json <file> [--md <file>]
+ *   bun scripts/bench-pr-workflow.mjs --json <file> [--md <file>]
  *     [--rounds 5] [--shots <dir>] [--app <id>] [--config <file>]
  */
 

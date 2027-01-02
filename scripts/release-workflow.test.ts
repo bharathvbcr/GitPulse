@@ -371,10 +371,10 @@ it("pins all build and verification jobs to the preflight commit", () => {
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {
-  expect(workflow).toContain("node scripts/release-state.mjs prepare");
+  expect(workflow).toContain("bun scripts/release-state.mjs prepare");
   expect(stateScript).toContain("releases?per_page=100");
-  expect(workflow).toContain("node scripts/release-state.mjs check");
-  expect(workflow).toContain("node scripts/release-state.mjs finalize");
+  expect(workflow).toContain("bun scripts/release-state.mjs check");
+  expect(workflow).toContain("bun scripts/release-state.mjs finalize");
 });
 
 it("keeps compile jobs contents:read without tauri-action upload tokens and uploads into the prepared release id in publish", () => {
@@ -391,7 +391,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
-  expect(publish).toContain("node scripts/release-state.mjs check");
+  expect(publish).toContain("bun scripts/release-state.mjs check");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
@@ -403,7 +403,7 @@ it("runs the macOS build through the package tauri script so the codesign shim i
   expect(workflow).not.toMatch(/^\s*tauriScript:/m);
   expect(buildWorkflow).not.toMatch(/^\s*tauriScript:/m);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  expect(pkg.scripts.tauri).toBe("node scripts/tauri.mjs");
+  expect(pkg.scripts.tauri).toBe("bun scripts/tauri.mjs");
 });
 
 
@@ -430,7 +430,6 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     // to stable, so the pin freezes the action's code and keeps its behaviour.
     "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable",
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
-    "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7",
     "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2",
     "tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1",
@@ -491,7 +490,7 @@ it("builds Linux aarch64 and Windows arm64 on native runners with the Linux depe
 
 it("opens the bundled installers in verify, with the tools the runner image already has", () => {
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  const finalize = verify.indexOf("node scripts/release-state.mjs finalize");
+  const finalize = verify.indexOf("bun scripts/release-state.mjs finalize");
   expect(finalize).toBeGreaterThan(0);
   // finalize refuses to run without a download directory, so it must be set
   // in the same step; and ten minutes was sized before seven downloads.
@@ -570,7 +569,7 @@ it("sizes the bundle-check budget so it and the rest of the verify job fit insid
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   const limit = Number(/timeout-minutes:\s*(\d+)/.exec(verify)?.[1]);
   expect(limit).toBeGreaterThan(0);
-  // The job spends, besides the budget: 3 min of checkout, setup-node and the
+  // The job spends, besides the budget: 3 min of checkout, setup-bun and the
   // tool check (an allowance, not measured), and COMMAND_TIMEOUT_MS for each
   // bounded call finalize makes. The call count is measured, so a new call
   // fails this until the budget or the allowance is revisited.
@@ -610,7 +609,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
   expect(attest).toContain("RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256");
-  expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).toContain("run: bun scripts/release-state.mjs attest");
   expect(attest).toContain("uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2");
   expect(attest).toContain("subject-checksums: ${{ runner.temp }}/attest-subjects.sha256");
   // sign-installers.yml stays focused on Tauri updater payloads without OIDC tokens.
@@ -627,10 +626,10 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(sign).toContain("no-cache: true");
   expect(sign).toContain("TAURI_SIGNING_PRIVATE_KEY");
   expect(sign).toContain("GPG_PRIVATE_KEY");
-  expect(sign).toContain("node scripts/sign-manifest.mjs");
+  expect(sign).toContain("bun scripts/sign-manifest.mjs");
   expect(sign).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
   expect(sign).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
-  expect(verify).toContain("node scripts/sign-manifest.mjs --verify");
+  expect(verify).toContain("bun scripts/sign-manifest.mjs --verify");
   expect(verify).toContain("gpg --batch --verify \"$asc\" \"$sums\"");
 });
 
@@ -650,8 +649,12 @@ it("makes the SBOMs in a read-only job and checks their digests before attest si
   // The SBOMs are made with this Bun: never one restored from a shared cache.
   expect(sbom.match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(1);
   expect(sbom).toMatch(/^ {10}no-cache: true$/m);
-  // The job that can write the release and sign runs none of those tools.
-  expect(attest).not.toMatch(/bun install|setup-bun|rust-toolchain|install-action|cyclonedx|sbom-action/);
+  // The job that can write the release and sign runs none of those tools. It has
+  // Bun, the runtime of release-state.mjs, and runs nothing else with it.
+  const bunCalls = attest.replace(/^\s*#.*$/gm, "").match(/(?<![\w./:-])bun .*/g) ?? [];
+  expect(bunCalls.length).toBeGreaterThan(0);
+  for (const call of bunCalls) expect(call).toMatch(/^bun scripts\/release-state\.mjs /);
+  expect(attest).not.toMatch(/bunx|rust-toolchain|install-action|cyclonedx|sbom-action/);
 
   // Handed over as an artifact publish cannot mistake for an installer, by exact name and digest.
   const uploaded = /uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/.exec(sbom)?.[1] ?? "";
@@ -665,7 +668,7 @@ it("makes the SBOMs in a read-only job and checks their digests before attest si
   const at = (text: string) => attest.indexOf(text);
   expect(at("- name: Download Staged SBOMs")).toBeGreaterThan(-1);
   expect(at("- name: Verify Staged SBOM Digests")).toBeGreaterThan(at("- name: Download Staged SBOMs"));
-  expect(at("run: node scripts/release-state.mjs attest")).toBeGreaterThan(at("- name: Verify Staged SBOM Digests"));
+  expect(at("run: bun scripts/release-state.mjs attest")).toBeGreaterThan(at("- name: Verify Staged SBOM Digests"));
 });
 
 it.skipIf(process.platform !== "linux")("refuses an SBOM whose digest is missing or is not the one the sbom job reported", () => {
@@ -802,8 +805,8 @@ it("builds macOS for Apple silicon as one frontend, a compile that embeds it, an
   expect(bundle).toContain('if [ "$archs" != arm64 ]; then');
   expect(bundle).toContain("bun tauri bundle --target aarch64-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
-  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd");
+  expect(bundle).toContain("bun scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
+  expect(bundle).toContain("bun scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. sign and publish fetch the installers through
   // the download-release-assets action, each artifact by its exact name, and
@@ -829,7 +832,7 @@ it("builds macOS for Apple silicon as one frontend, a compile that embeds it, an
 describe("publish recovers from a partial upload", () => {
   const version = "1.2.3-beta.1";
   const uploads = expectedUploadNames(version);
-  const inline = /node --input-type=module - <<'NODE'\n([\s\S]*?)\n {10}NODE\n/.exec(job("publish"))?.[1].replace(/^ {10}/gm, "") ?? "";
+  const inline = /bun - <<'JS'\n([\s\S]*?)\n {10}JS\n/.exec(job("publish"))?.[1].replace(/^ {10}/gm, "") ?? "";
 
   type Reply = { status?: number; body?: string; signal?: boolean; leaves?: boolean };
   type Scenario = { assets?: { id: number; name: string }[]; posts?: Record<string, Reply[]>; deletes?: Record<string, Reply>; draft?: boolean };
@@ -1027,7 +1030,7 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
  */
 function cacheRestoreProblems(yaml: string, jobs = jobNamesOf(yaml)): string[] {
   const noCacheActions = new Set([
-    "actions/checkout", "actions/setup-node", "actions/upload-artifact", "actions/download-artifact",
+    "actions/checkout", "actions/upload-artifact", "actions/download-artifact",
     "dtolnay/rust-toolchain", "tauri-apps/tauri-action", "./.github/actions/download-release-assets",
     "taiki-e/install-action", "sigstore/cosign-installer", "anchore/sbom-action", "actions/attest-build-provenance",
     "docker/login-action", "docker/metadata-action",
@@ -1071,7 +1074,6 @@ it("restores no cache into an installer build", () => {
   expect(buildJobNames).toEqual(["build", "macos-frontend", "macos-arch", "macos-bundle"]);
   expect(cacheRestoreProblems(buildWorkflow)).toEqual([]);
   expect(buildWorkflow.match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(4);
-  // setup-node caches on its own only when package.json names npm as the package manager.
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { packageManager?: string; devEngines?: unknown };
   expect(manifest.packageManager).toMatch(/^bun@/);
   expect(manifest.devEngines).toBeUndefined();
@@ -1084,8 +1086,8 @@ it("restores no cache into an installer build", () => {
     .toEqual(["build / unnamed step: actions/cache/restore is not known to restore no cache"]);
   expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", ""))).toEqual(["build / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
   expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", "          no-cache: false\n"))).toEqual(["build / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
-  expect(cacheRestoreProblems(buildWorkflow.replace("          node-version: 22\n", "          node-version: 22\n          cache: npm\n")))
-    .toEqual(["build / Setup Node.js: turns a cache on"]);
+  expect(cacheRestoreProblems(withStep("      - name: Setup Node.js\n        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7\n        with:\n          cache: npm\n")))
+    .toEqual(["build / Setup Node.js: actions/setup-node is not known to restore no cache", "build / Setup Node.js: turns a cache on"]);
 });
 
 it("restores no cache into any job that builds, attests or publishes what is released", () => {
@@ -1126,7 +1128,7 @@ it("restores no cache into any job that builds, attests or publishes what is rel
   expect(problemsAfter(headless, "          cache-binary: false\n", ""))
     .toEqual(["oci-image / Set up Docker Buildx: docker/setup-buildx-action without cache-binary: false"]);
   expect(problemsAfter(read("workflows/sign-installers.yml"), "          no-cache: true\n", ""))
-    .toEqual(["sign / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
+    .toEqual(["sign-macos / Setup Bun: oven-sh/setup-bun without no-cache: true"]);
   const suite = jobIn(workflow, "headless-suite");
   expect(cacheRestoreProblems(workflow.replace(suite, suite.replace("cache: false", "cache: true")), releaseJobs))
     .toEqual(expect.arrayContaining([expect.stringMatching(/^headless-suite \/ .*actions\/setup-go without cache: false$/)]));
@@ -1141,9 +1143,9 @@ it("verifies per-leg installer names, macOS app bundle integrity, and release wa
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = buildJob("build");
-  expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
-  expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
+  expect(release).toContain("bun scripts/check-release-assets.mjs --bundles");
+  expect(buildJob("macos-bundle")).toContain("bun scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64");
+  expect(release).toContain("bun scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs.preflight.result");
   expect(verify).toContain("needs.prepare.result");
@@ -1234,7 +1236,7 @@ describe("the public keys for signed helper downloads", () => {
     // Both callers of build-installers.yml, each in a job its builds wait for.
     for (const [text, job] of [[workflow, "preflight"], [nightlyWorkflow, "tag"]] as const) {
       expect(stepsOf(text).filter((step) => step.run.includes("sidecar-verifying-keys.mjs"))).toEqual([
-        expect.objectContaining({ job, run: "node scripts/sidecar-verifying-keys.mjs", env: VARIABLE }),
+        expect.objectContaining({ job, run: "bun scripts/sidecar-verifying-keys.mjs", env: VARIABLE }),
       ]);
     }
     expect(needsIn(jobIn(nightlyWorkflow, "build"))).toContain("tag");
@@ -1274,18 +1276,18 @@ describe("the public keys for signed helper downloads", () => {
     const [sync] = stepsOf(readFileSync(new URL("../.github/workflows/sync-release-train.yml", import.meta.url), "utf8"))
       .filter((step) => step.run.includes("sync-sidecar-manifest.mjs"));
     expect(sync.env).toBe(VARIABLE);
-    const block = sync.run.slice(sync.run.indexOf('if [[ "$UPSTREAM_REPO" == "DevCouncil"'), sync.run.indexOf("node scripts/gen-docs.mjs\n"));
+    const block = sync.run.slice(sync.run.indexOf('if [[ "$UPSTREAM_REPO" == "DevCouncil"'), sync.run.indexOf("bun scripts/gen-docs.mjs\n"));
     const run = (repo: string, keys: string, exit = 0) =>
-      spawnSync("bash", ["-c", `set -euo pipefail\nnode() { echo "node $*"; return ${exit}; }\n${block}\necho went on`], {
+      spawnSync("bash", ["-c", `set -euo pipefail\nbun() { echo "bun $*"; return ${exit}; }\n${block}\necho went on`], {
         encoding: "utf8",
         env: { PATH: process.env.PATH, UPSTREAM_REPO: repo, UPSTREAM_TAG: "v1.2.3", WAYLODE_SIDECAR_VERIFYING_KEYS: keys },
       });
     const without = run("DevCouncil", " ");
     expect(without.stdout).toMatch(/^::warning::.*were not checked and are not pinned/);
-    expect(without.stdout).not.toContain("node ");
+    expect(without.stdout).not.toContain("bun ");
     expect(without.stdout).toContain("went on");
-    expect(run("DevCouncil", "a=b").stdout).toContain("node scripts/sync-sidecar-manifest.mjs --devmap-tag v1.2.3\nnode scripts/sync-sidecar-manifest.mjs --check\n");
-    expect(run("Manvi", "a=b").stdout).toContain("node scripts/sync-sidecar-manifest.mjs --manvi-tag v1.2.3\nnode scripts/sync-sidecar-manifest.mjs --check\n");
+    expect(run("DevCouncil", "a=b").stdout).toContain("bun scripts/sync-sidecar-manifest.mjs --devmap-tag v1.2.3\nbun scripts/sync-sidecar-manifest.mjs --check\n");
+    expect(run("Manvi", "a=b").stdout).toContain("bun scripts/sync-sidecar-manifest.mjs --manvi-tag v1.2.3\nbun scripts/sync-sidecar-manifest.mjs --check\n");
     expect(run("Jarvis", "a=b").stdout).toBe("went on\n");
     const refused = run("Manvi", "a=b", 1);
     expect(refused.status).toBe(1);

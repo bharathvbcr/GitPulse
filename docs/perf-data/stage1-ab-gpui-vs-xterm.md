@@ -101,5 +101,5 @@
 ## Reproducing
 
 ```bash
-node scripts/stage1-ab-bench.mjs --runs 7
+bun scripts/stage1-ab-bench.mjs --runs 7
 ```

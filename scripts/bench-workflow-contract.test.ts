@@ -130,7 +130,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
   it("enforces Cargo.toml manifest parity across all 36 src-tauri benchmarks and 4 waylode-term headless benchmarks with zero hardcoded BENCHES list", () => {
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
-    expect(workflow).toContain("node scripts/bench-manifest.mjs");
+    expect(workflow).toContain("bun scripts/bench-manifest.mjs");
 
     const manifest = parseBenchManifest(CARGO_TOML_PATH);
     expect(manifest.length).toBe(36);
@@ -160,7 +160,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
   it("enables --strict-new in Tier 1 and covers 38 Linux benches + 39 counter-only macOS benches", () => {
     const tier1Block = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
-    expect(tier1Block).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--strict-new/);
+    expect(tier1Block).toMatch(/bun scripts\/bench-compare\.mjs[^\n]*--strict-new/);
 
     const linuxBaseline = JSON.parse(
       readFileSync(path.join(REPO_ROOT, "src-tauri/benches/baselines/linux-x86_64.json"), "utf8"),
@@ -203,21 +203,21 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier2).toMatch(/GITPULSE_BENCH_RUNNER_CLASS:\s*dedicated-macos-aarch64/);
 
     // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + per-metric resource gates + --strict-new.
-    expect(tier2).toMatch(/node scripts\/bench-manifest\.mjs --group standard --platform macos/);
+    expect(tier2).toMatch(/bun scripts\/bench-manifest\.mjs --group standard --platform macos/);
     expect(tier2).toMatch(
-      /node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--cpu-ratio [0-9.]+[^\n]*--rss-ratio [0-9.]+[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/,
+      /bun scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--cpu-ratio [0-9.]+[^\n]*--rss-ratio [0-9.]+[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/,
     );
 
     // Live footprint soak + reproducible competitor parity, startup, and terminal E2E release capture harnesses.
-    expect(tier2).toMatch(/node scripts\/bench-idle-soak\.mjs --live-footprint/);
-    expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs[^\n]*--require-waylode/);
-    expect(tier2).toMatch(/node scripts\/bench-startup\.mjs/);
-    expect(tier2).toMatch(/node scripts\/bench-terminal-e2e\.mjs[^\n]*--rounds 7[^\n]*--refresh 60/);
+    expect(tier2).toMatch(/bun scripts\/bench-idle-soak\.mjs --live-footprint/);
+    expect(tier2).toMatch(/bun scripts\/bench-competitor-parity\.mjs[^\n]*--require-waylode/);
+    expect(tier2).toMatch(/bun scripts\/bench-startup\.mjs/);
+    expect(tier2).toMatch(/bun scripts\/bench-terminal-e2e\.mjs[^\n]*--rounds 7[^\n]*--refresh 60/);
     const tier1Job = workflow.slice(workflow.indexOf("\njobs:"), tier2Start);
     expect(tier1Job).not.toMatch(/bench-terminal-e2e\.mjs/);
 
-    expect(tier2).toMatch(/node scripts\/perf-snapshot\.mjs[\s\S]*?--require-parity/);
-    expect(tier1).toMatch(/node scripts\/perf-snapshot\.mjs/);
+    expect(tier2).toMatch(/bun scripts\/perf-snapshot\.mjs[\s\S]*?--require-parity/);
+    expect(tier1).toMatch(/bun scripts\/perf-snapshot\.mjs/);
 
     // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and native Rust interleaved runner env vars.
     expect(tier2).toMatch(/git-town_macos_arm_64\.tar\.gz/);
@@ -231,7 +231,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 
     // Dedicated baseline exists, covers all 39 Tier 1/2 macOS benches, has time_gated: true rows, and is gated by --check-baseline.
-    expect(tier2).toMatch(/node scripts\/bench-compare\.mjs --check-baseline "\$baseline"/);
+    expect(tier2).toMatch(/bun scripts\/bench-compare\.mjs --check-baseline "\$baseline"/);
     expect(tier2).toMatch(/--require-complete-metrics/);
     const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");
     expect(existsSync(dedicatedPath), "dedicated-macos-aarch64.json must be committed").toBe(true);
@@ -275,8 +275,8 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
     // Runs fleet_coordination per competitor, production bench via manifest, and bench-competitor-parity.mjs.
     expect(parity).toMatch(/for tool in git-town wt gtr/);
-    expect(parity).toMatch(/node scripts\/bench-manifest\.mjs --group production --platform linux/);
-    expect(parity).toMatch(/node scripts\/bench-competitor-parity\.mjs/);
+    expect(parity).toMatch(/bun scripts\/bench-manifest\.mjs --group production --platform linux/);
+    expect(parity).toMatch(/bun scripts\/bench-competitor-parity\.mjs/);
     expect(parity).toMatch(/name:\s*bench-competitor-parity-linux/);
 
     // Production bench source never bypasses SpawnGate and keeps verify_in_scratch enabled.

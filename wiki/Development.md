@@ -8,7 +8,7 @@ Canonical guide: [CONTRIBUTING.md](https://github.com/bharathvbcr/GitPulse/blob/
 
 | Tool | Version | Why |
 | --- | --- | --- |
-| Node.js | 22.x, at least 22.12 | CI major, with the locked Vite/Vitest engine floor |
+| Bun | 1.5.0 | The only JavaScript runtime: packages, scripts, Vite and Vitest. Node.js is not needed |
 | Rust | stable, edition 2021 | `clippy` + `rustfmt` required |
 | cargo-llvm-cov | latest | Rust LCOV for coverage floors |
 | actionlint | latest | Only local gate that reads `release.yml` before a tag |

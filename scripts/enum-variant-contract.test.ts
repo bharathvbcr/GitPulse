@@ -485,9 +485,10 @@ function serializedName(variant: string, rule: string | undefined): string {
   throw new Error(`unsupported rename_all on an enum: ${rule}`);
 }
 
+/** Sorted by name: a name declared twice resolves to the first match, and Bun lists a folder in disk order. */
 function walk(dir: string, exts: string[]): string[] {
   const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walk(full, exts));
     else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e)) && !/\.(test|spec)\./.test(entry.name)) {

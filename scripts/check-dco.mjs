@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -7,7 +7,7 @@
  * on every non-merge commit in a git revision range (`BASE..TIP`).
  *
  * Usage:
- *   node scripts/check-dco.mjs [<tip> [<base>]]
+ *   bun scripts/check-dco.mjs [<tip> [<base>]]
  *
  * Defaults:
  *   <tip>  HEAD

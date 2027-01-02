@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -13,7 +13,7 @@
  * `noise_floor_ns`, and optional/required Waylode + OSS competitor parity rows.
  *
  * Usage:
- *   node scripts/perf-snapshot.mjs --results <dir> --out <file>
+ *   bun scripts/perf-snapshot.mjs --results <dir> --out <file>
  *     [--parity <file>] [--require-parity] [--counter-only]
  *     [--github-run-id <id>] [--github-sha <sha>] [--runner-name <name>]
  */

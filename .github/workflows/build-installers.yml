@@ -93,12 +93,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 
       # tauri-action finds bun.lock and runs `bun tauri`, i.e. the package.json
-      # tauri script; that script and the tauri CLI it starts run on Node.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
+      # tauri script; that script and the tauri CLI it starts run on Bun.
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -124,7 +119,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          args="$(node scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
+          args="$(bun scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
@@ -162,14 +157,14 @@ jobs:
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
-        run: node scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
+        run: bun scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary on the Linux legs.
       - name: Verify waylode-ptyd Release Symbols
         if: ${{ startsWith(matrix.platform, 'ubuntu-') }}
         shell: bash
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+        run: bun scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
 
       # Build the four headless Linux binaries without GUI/WebKitGTK features
       # into a separate target directory so the desktop release outputs remain
@@ -186,7 +181,7 @@ jobs:
           cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
             --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-rustc \
             --target-dir src-tauri/target-headless
-          node --input-type=module - <<'NODE'
+          bun - <<'JS'
           import { execFileSync } from "node:child_process";
           import { mkdirSync, readFileSync } from "node:fs";
           import path from "node:path";
@@ -200,7 +195,7 @@ jobs:
           const archivePath = path.join(outDir, bundleName);
           execFileSync("tar", ["-czf", archivePath, "-C", "src-tauri/target-headless/release", ...HEADLESS_BINARIES], { stdio: "inherit" });
           execFileSync(process.execPath, ["scripts/check-release-assets.mjs", "--headless-bundle", archivePath, "--platform", platform], { stdio: "inherit" });
-          NODE
+          JS
 
       - name: Stage Release Installers
         shell: bash
@@ -208,7 +203,7 @@ jobs:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
-          node --input-type=commonjs - <<'NODE'
+          bun - <<'JS'
           const fs = require("node:fs");
           const path = require("node:path");
           const platform = process.env.MATRIX_PLATFORM;
@@ -228,7 +223,7 @@ jobs:
             fs.copyFileSync(path.join(headlessDir, bundles[0]), path.join(outDir, bundles[0]));
           }
           console.log("Staged release assets:", fs.readdirSync(outDir).sort().join(", "));
-          NODE
+          JS
 
       - name: Upload Built Installers Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -263,11 +258,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -323,11 +313,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -399,7 +384,7 @@ jobs:
         env:
           TRIPLE: ${{ matrix.triple }}
         run: |
-          node --input-type=module - <<'NODE'
+          bun - <<'JS'
           import { execFileSync } from "node:child_process";
           import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
           import path from "node:path";
@@ -424,7 +409,7 @@ jobs:
             stdio: "inherit",
             env: { ...process.env, COPYFILE_DISABLE: "1" },
           });
-          NODE
+          JS
 
       - name: Upload The Binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -455,11 +440,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -504,21 +484,21 @@ jobs:
       - name: Bundle Without Compiling
         run: |
           set -euo pipefail
-          read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
+          read -r -a extra <<< "$(bun scripts/check-release-assets.mjs --bundle-args macos-latest)"
           echo "Extra tauri bundle args: ${extra[*]:-(none)}"
           bun tauri bundle --target aarch64-apple-darwin ${extra[@]+"${extra[@]}"}
 
       - name: Inspect macOS App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64
+        run: bun scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
       - name: Verify waylode-ptyd Release Symbols
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd
+        run: bun scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd
 
       - name: Stage Release Installers
         run: |
-          node --input-type=commonjs - <<'NODE'
+          bun - <<'JS'
           const fs = require("node:fs");
           const path = require("node:path");
           const { execFileSync } = require("node:child_process");
@@ -535,7 +515,7 @@ jobs:
             env: { ...process.env, COPYFILE_DISABLE: "1" },
           });
           console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
-          NODE
+          JS
 
       # Named like a matrix leg's artifact: the download-release-assets action
       # fetches each installer artifact by its exact name, this one included.

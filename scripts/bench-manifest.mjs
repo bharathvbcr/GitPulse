@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -13,7 +13,7 @@
  * (`linux` omits macOS-only `adv_w4b_fork_aftermath`; `macos` runs all).
  *
  * Usage:
- *   node scripts/bench-manifest.mjs [--group all|standard|extended|production|terminal]
+ *   bun scripts/bench-manifest.mjs [--group all|standard|extended|production|terminal]
  *     [--platform all|linux|macos] [--json]
  */
 

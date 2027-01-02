@@ -904,7 +904,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
 
       let rawJson = "";
       try {
-        rawJson = execFileSync("node", ["scripts/design-lint.mjs", "--strict", "--json"], {
+        rawJson = execFileSync(process.execPath, ["scripts/design-lint.mjs", "--strict", "--json"], {
           cwd: repoPath("."),
           encoding: "utf8",
         });

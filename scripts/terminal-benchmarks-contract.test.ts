@@ -330,9 +330,9 @@ describe("benches.yml Tier 1 headless and Tier 2 browser parity workflow contrac
   const tier2 = workflow.slice(tier2Start);
 
   it("runs waylode-term headless benchmarks in both Tier 1 and Tier 2 with disk-ratio gating", () => {
-    expect(tier1).toContain("node scripts/bench-waylode-term.mjs --smoke");
-    expect(tier1).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/);
-    expect(tier2).toContain("node scripts/bench-waylode-term.mjs --out-dir");
+    expect(tier1).toContain("bun scripts/bench-waylode-term.mjs --smoke");
+    expect(tier1).toMatch(/bun scripts\/bench-compare\.mjs[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/);
+    expect(tier2).toContain("bun scripts/bench-waylode-term.mjs --out-dir");
   });
 
   it("runs terminal-engines-bench.mjs ONLY on Tier 2 with bounded retry on exit 2 and baseline comparison", () => {
@@ -341,10 +341,10 @@ describe("benches.yml Tier 1 headless and Tier 2 browser parity workflow contrac
     expect(tier1).not.toContain("terminal-motion-bench.swift");
     expect(tier2).not.toContain("terminal-motion-bench.swift");
 
-    expect(tier2).toContain("node scripts/terminal-engines-bench.mjs both 5 --json \"$report\"");
+    expect(tier2).toContain("bun scripts/terminal-engines-bench.mjs both 5 --json \"$report\"");
     expect(tier2).toContain("report=\"$WAYLODE_DEDICATED_REPORTS_DIR/terminal_engines_parity.json\"");
     expect(tier2).toMatch(/if \[\[ "\$status" -eq 2 \]\]; then/);
     expect(tier2).toMatch(/exit "\$status"/);
-    expect(tier2).toContain("node scripts/terminal-engines-compare.mjs --report \"$report\" --baseline \"$baseline\"");
+    expect(tier2).toContain("bun scripts/terminal-engines-compare.mjs --report \"$report\" --baseline \"$baseline\"");
   });
 });

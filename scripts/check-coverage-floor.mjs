@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -469,7 +469,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log("Usage: node scripts/check-coverage-floor.mjs [options]");
+  console.log("Usage: bun scripts/check-coverage-floor.mjs [options]");
   console.log("  --root <dir>                 scratch/report root (default: repository root)");
   console.log("  --frontend <path>            frontend LCOV path");
   console.log("  --rust <path>                Rust LCOV path");

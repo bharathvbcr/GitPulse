@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -20,7 +20,7 @@
  * That 16 GiB covers the whole lib suite in one process, so it is the sum of
  * these per-test figures that must stay under it, not only the largest.
  *
- * Usage: node scripts/test-disk-writes.mjs [--budget-mib N] [--jobs N] [--top N] [--filter TEXT]
+ * Usage: bun scripts/test-disk-writes.mjs [--budget-mib N] [--jobs N] [--top N] [--filter TEXT]
  *   --budget-mib  per-test budget; a test writing more fails the run (default 256)
  *   --jobs        tests run at once (default 4); a test's own bytes do not depend on it
  *   --top         how many of the largest writers to list (default 15)
