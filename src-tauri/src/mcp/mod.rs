@@ -10197,21 +10197,22 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 }
             }
             let offline = a.offline.unwrap_or(false);
-            if !offline {
-                let remote_name = a
-                    .remote
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("origin");
-                let _policy = crate::harness::guard_command(
+            let effective_remote = if offline {
+                a.remote
+            } else {
+                let remote_name = crate::github::orchestrate::resolve_sync_remote(
                     &a.repo_path,
-                    &["git", "fetch", "--no-tags", remote_name],
-                )?;
-            }
+                    a.remote.as_deref(),
+                )
+                .map_err(CommandError::into_message)?;
+                let argv = crate::github::orchestrate::sync_pr_refs_fetch_argv(&remote_name);
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let _policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+                Some(remote_name)
+            };
             let req = crate::github::orchestrate::PrSyncRequest {
                 repo_path: a.repo_path,
-                remote: a.remote,
+                remote: effective_remote,
                 pr_numbers,
                 offline,
             };
