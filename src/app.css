@@ -8,6 +8,8 @@
    serve mode by `gitpulseHarnessCssSource()` in vite.config.ts. */
 @import "tailwindcss" source(none);
 @source "./";
+/* Tests render nothing, and their strings put utilities in the shipped sheet. */
+@source not "./**/*.test.ts";
 @source "../index.html";
 
 /* Dark-mode utilities must match both the themed document element and its

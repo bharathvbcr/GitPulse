@@ -15,7 +15,6 @@ function makeKeyEvent(
 ): KeyboardEvent {
   return {
     type: overrides.type ?? "keydown",
-    key: overrides.key,
     code: overrides.code ?? (overrides.key.length === 1 ? `Key${overrides.key.toUpperCase()}` : overrides.key),
     keyCode: overrides.keyCode ?? 0,
     shiftKey: false,

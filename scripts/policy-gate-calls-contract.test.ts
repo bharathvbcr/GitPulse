@@ -71,6 +71,8 @@ const LIST: Record<string, Row[]> = {
   "commands/forge.rs": [
     ["cmd_github_create_issue", "guard", 1, "either-way", "gh, not git."],
     ["cmd_github_checkout_pr", "guard", 1, "own", "gh pr checkout."],
+    ["cmd_github_pr_create_check", "guard", 1, "either-way", "A GitLab or Bitbucket request sent over HTTPS, named as a forge CLI's line and asked before its branch is pushed; not git."],
+    ["run_non_github_pr_action", "guard", 6, "either-way", "The same, for a confirmed create, approval, note or merge there, one line per request and each asked before it is sent."],
     ["guard_confirmed_pr_line", "guard", 1, "either-way", "gh, not git: a pull request action, and gh pr create asked before its branch is pushed."],
     ["cmd_github_pr_sync_refs", "guard", 1, "own", "git fetch --no-tags."],
     ["cmd_github_trigger_workflow", "guard", 1, "own", "gh workflow run."],
@@ -87,6 +89,8 @@ const LIST: Record<string, Row[]> = {
     ["cmd_revert", "guard", 1, "own", "git revert."],
     ["cmd_bisect_start", "guard", 1, "own", "git bisect start."],
     ["cmd_reset", "guard", 1, "own", "git reset in the mode the person chose."],
+    ["cmd_set_commit_note", "guard", 1, "own", "git notes add, or git notes remove when the text is blank."],
+    ["cmd_remove_commit_note", "guard", 1, "own", "git notes remove."],
   ],
   "commands/intel.rs": [
     ["cmd_forge_post_note", "guard", 1, "either-way", "A note sent over HTTPS, named as a forge CLI's line; not git."],
@@ -153,6 +157,8 @@ const LIST: Record<string, Row[]> = {
   "engine/git_writer.rs": [
     ["judge_notes_command", "guard_command", 1, "own", "git fetch and git push of the provenance notes, asked as the app's fetch and push are."],
     ["change_index_with", "plain_line", 1, "own", "git add, or git reset --quiet with paths."],
+    ["set_executable_mode_with", "plain_line", 1, "own", "git update-index --cacheinfo, one line per file, all judged before the first runs."],
+    ["set_index_flag_with", "plain_line", 1, "own", "git update-index that sets or clears assume-unchanged or skip-worktree, every chunk judged before the first runs."],
     ["rollback_inner", "plain_args", 1, "own", "git merge --abort or git reset --merge."],
     ["merge_branch", "plain_args", 1, "own", "git merge."],
     ["squash_merge_locked", "plain_args", 2, "own", "git merge --squash, then git commit."],

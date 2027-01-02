@@ -570,6 +570,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return true;
   }
 
+  async function readFlaggedFiles(session: RepoSession): Promise<IndexFlaggedFile[]> {
+    const flaggedFiles = await invokeFn<IndexFlaggedFile[]>("cmd_list_index_flagged_files", {
+      repoPath: session.path,
+    });
+    applyToSession(session.id, session.generation, { flaggedFiles });
+    return flaggedFiles;
+  }
+
   function applyToSession(
     id: string,
     generation: number,
@@ -1131,11 +1139,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         ? Object.values(internal.sessions).find((item) => sameRepo(item.path, repoPath, options))
         : activeSession();
       if (!session) return [];
-      const flaggedFiles = await invokeFn<IndexFlaggedFile[]>("cmd_list_index_flagged_files", {
-        repoPath: session.path,
-      });
-      applyToSession(session.id, session.generation, { flaggedFiles });
-      return flaggedFiles;
+      return readFlaggedFiles(session);
     },
     /**
      * Applies an index flag mutation (`--assume-unchanged`, `--skip-worktree`, or
@@ -1162,11 +1166,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
       try {
-        const flaggedFiles = await invokeFn<IndexFlaggedFile[]>(
-          "cmd_list_index_flagged_files",
-          { repoPath: session.path },
-        );
-        applyToSession(session.id, session.generation, { flaggedFiles });
+        await readFlaggedFiles(session);
       } catch {
         // Keep the mutation outcome intact even if the follow-up flag listing fails.
       }

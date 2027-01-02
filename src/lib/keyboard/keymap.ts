@@ -12,6 +12,7 @@ export type KeyActionScope =
   | "view:code"
   | "view:conflicts"
   | "view:github"
+  | "view:history"
   | "view:mavi";
 export type KeyActionCategory =
   | "Navigation"
@@ -110,6 +111,7 @@ export type KeybindingActionId =
   | "git.checkout_branch"
   | "git.graph_next"
   | "git.graph_prev"
+  | "git.graph_pick"
   | "code.toggle_explorer"
   | "code.toggle_dashboard"
   | "code.split_editor"
@@ -244,6 +246,7 @@ export const UNIFIED_ACTION_CATALOG: readonly KeybindingSpec[] = [
   { id: "git.checkout_branch", label: "Checkout branch", description: "Open branch switcher to checkout a branch", category: "Git", scope: "global", defaultMac: "⌥⌘B", defaultOther: "Ctrl+Alt+B", defaultConfig: "CmdOrCtrl+Alt+B" },
   { id: "git.graph_next", label: "Next commit in graph", description: "Select the next commit in the commit graph (]c)", category: "Git", scope: "global", defaultMac: "]c", defaultOther: "]c", defaultConfig: "]c" },
   { id: "git.graph_prev", label: "Previous commit in graph", description: "Select the previous commit in the commit graph ([c)", category: "Git", scope: "global", defaultMac: "[c", defaultOther: "[c", defaultConfig: "[c" },
+  { id: "git.graph_pick", label: "Pick commit or branch to move", description: "Pick up the selected commit or branch in the commit graph, to drop with Enter", category: "Git", scope: "view:history", defaultMac: "g", defaultOther: "g", defaultConfig: "g" },
 
   // Diff & file staging actions
   { id: "diff.find", label: "Find in diff", description: "Find in this diff", category: "Diff", scope: "diff", defaultMac: "⌘F", defaultOther: "Ctrl+F", defaultConfig: "CmdOrCtrl+F", allowInInput: true },

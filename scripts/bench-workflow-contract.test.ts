@@ -128,12 +128,12 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(libSrc).toMatch(/ri_phys_footprint/);
   });
 
-  it("enforces Cargo.toml manifest parity across all 36 src-tauri benchmarks and 4 waylode-term headless benchmarks with zero hardcoded BENCHES list", () => {
+  it("enforces Cargo.toml manifest parity across all 37 src-tauri benchmarks and 4 waylode-term headless benchmarks with zero hardcoded BENCHES list", () => {
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
     expect(workflow).toContain("bun scripts/bench-manifest.mjs");
 
     const manifest = parseBenchManifest(CARGO_TOML_PATH);
-    expect(manifest.length).toBe(36);
+    expect(manifest.length).toBe(37);
 
     const rsFiles = readdirSync(BENCHES_DIR)
       .filter((f) => f.endsWith(".rs"))
@@ -153,12 +153,12 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
       (b) => b.group !== "production",
     );
     const productionBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, group: "production" });
-    expect(linuxTier1Benches.length).toBe(38);
-    expect(macosTier1Benches.length).toBe(39);
+    expect(linuxTier1Benches.length).toBe(39);
+    expect(macosTier1Benches.length).toBe(40);
     expect(productionBenches.map((b) => b.name)).toEqual(["fleet_coordination_production"]);
   });
 
-  it("enables --strict-new in Tier 1 and covers 38 Linux benches + 39 counter-only macOS benches", () => {
+  it("enables --strict-new in Tier 1 and covers 39 Linux benches + 40 counter-only macOS benches", () => {
     const tier1Block = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
     expect(tier1Block).toMatch(/bun scripts\/bench-compare\.mjs[^\n]*--strict-new/);
 
@@ -230,7 +230,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_CMD/);
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 
-    // Dedicated baseline exists, covers all 39 Tier 1/2 macOS benches, has time_gated: true rows, and is gated by --check-baseline.
+    // Dedicated baseline exists, covers all 40 Tier 1/2 macOS benches, has time_gated: true rows, and is gated by --check-baseline.
     expect(tier2).toMatch(/bun scripts\/bench-compare\.mjs --check-baseline "\$baseline"/);
     expect(tier2).toMatch(/--require-complete-metrics/);
     const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");

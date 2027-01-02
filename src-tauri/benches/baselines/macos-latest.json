@@ -403,6 +403,46 @@
         }
       }
     },
+    "browser_reachability": {
+      "commit": "f911beb6c1e6f3526ac6443bb756c0202d61fb01",
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "external https (unreachable_event)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "unreachable": 0
+          }
+        },
+        "external unroutable ip (unreachable_event)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "unreachable": 0
+          }
+        },
+        "loopback closed (unreachable_event)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "unreachable": 1
+          }
+        },
+        "loopback listening (unreachable_event)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "unreachable": 0
+          }
+        }
+      }
+    },
     "churn_spawns": {
       "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
@@ -3719,7 +3759,7 @@
       }
     },
     "waylode_term_wasm_size": {
-      "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+      "commit": "f2bb16f972b2d23186be64717a22035e489d1b9f",
       "smoke": true,
       "cpu_count": 3,
       "load1": null,
@@ -3732,7 +3772,7 @@
             "stale": 0
           },
           "metrics": {
-            "disk_bytes": 318384
+            "disk_bytes": 415129
           }
         }
       }

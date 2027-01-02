@@ -28,6 +28,10 @@ export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.
 export const loadRepoLogoChoices: MountLoader = () => import("./RepoLogoChoices.svelte");
 export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPanel.svelte");
 export const loadWorkspaceActions: MountLoader = () => import("./WorkspaceActions.svelte");
+/** The live AI spend pill: its pricing and summary code is about 13 KB unminified, and it has nothing to say before main is ready. */
+export const loadLiveSpendHud: MountLoader = () => import("./LiveSpendHud.svelte");
+/** Draws only during a file drag, so nothing waits for it at first paint. */
+export const loadFileDropTargets: MountLoader = () => import("./FileDropTargets.svelte");
 export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>

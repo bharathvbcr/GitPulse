@@ -121,6 +121,7 @@ const MANAGED_CATALOG_SCOPES = [
   "view:code",
   "view:conflicts",
   "view:github",
+  "view:history",
   "view:mavi",
 ] as const;
 
@@ -200,7 +201,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     conflicts: buildDefaultScopeMap("view:conflicts"),
     github: buildDefaultScopeMap("view:github"),
     mavi: buildDefaultScopeMap("view:mavi"),
-    history: {},
+    history: buildDefaultScopeMap("view:history"),
   },
   leader: {
     n: "agent.next",
@@ -251,6 +252,7 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
       gd: "code.goto_definition",
     },
     history: {
+      ...DEFAULT_KEYS.views.history,
       j: "git.graph_next",
       k: "git.graph_prev",
     },
@@ -288,6 +290,7 @@ export const GIT_KEYBOARD_KEYS: UserKeysConfig = {
   views: {
     ...DEFAULT_KEYS.views,
     history: {
+      ...DEFAULT_KEYS.views.history,
       j: "git.graph_next",
       k: "git.graph_prev",
     },

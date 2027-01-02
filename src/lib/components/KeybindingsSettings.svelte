@@ -68,6 +68,7 @@
     { value: "tasks", label: "Tasks" },
     { value: "view:conflicts", label: "Conflicts" },
     { value: "view:github", label: "GitHub" },
+    { value: "view:history", label: "History" },
     { value: "view:mavi", label: "Manvi" },
     { value: "terminal", label: "Terminal" },
     { value: "leader", label: "Leader" },

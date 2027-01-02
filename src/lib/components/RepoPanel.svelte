@@ -1928,7 +1928,7 @@
                 class="gp-field min-w-40 flex-1 font-mono text-meta!"
                 bind:value={lfsTrackPattern}
                 aria-label="Git LFS track pattern"
-                placeholder="*.psd or assets/*.bin"
+                placeholder="*.psd or *.zip"
                 disabled={busy !== null}
               />
               <Checkbox

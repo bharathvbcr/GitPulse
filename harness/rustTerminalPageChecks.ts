@@ -10,7 +10,7 @@ import { createCommandBlockTracker } from "../src/lib/terminal/commandBlocks";
 import type { FromWorker, PaneState, ToWorker } from "../src/lib/terminal/rust/protocol";
 import { RustTerminal } from "../src/lib/terminal/rust/rustTerminal";
 
-const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, mouse: 0, lines: 1, evicted: 0, offset: 0 };
+const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, kittyKeyboard: 0, modifyOtherKeys: 0, mouse: 0, lines: 1, evicted: 0, offset: 0 };
 
 function setup(host: HTMLElement, open = true) {
   const sent: ToWorker[] = [];

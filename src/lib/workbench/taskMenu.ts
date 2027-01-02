@@ -4,7 +4,8 @@
 import { PRIORITY_LABELS } from "./taskPriority";
 import { ALREADY_ARCHIVED, archiveState } from "./taskArchive";
 import { STATUSES, STATUS_LABELS, type TaskCard, type TaskStatus } from "./client";
-import { displayTitle, isRevision, isTaskId } from "./taskDelete";
+import { isRevision, isTaskId } from "./taskDelete";
+import { displayTitle } from "./taskTitle";
 import { linkedIssueNumber } from "./issueTask";
 import { MAX_TASK_ISSUE_BATCH } from "./taskIssue";
 import type { AgentProvider, ManagedProvider } from "./vocabulary";

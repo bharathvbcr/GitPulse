@@ -3,7 +3,7 @@
 
 import { priorityLabel } from "./taskPriority";
 import { STATUS_LABELS, type TaskDraft, type TaskStatus } from "./client";
-import { displayTitle } from "./taskDelete";
+import { displayTitle } from "./taskTitle";
 import { formatLogsSection } from "./taskLogs";
 import { LIST_BULLET as BULLET, SUBTASK_PLACEHOLDER as PLACEHOLDER_CRITERIA, stripListMarker } from "./intake";
 import AGENT_GUIDANCE from "../../../src-tauri/vendored/dc-store/src/workbench/agent_guidance.md?raw";

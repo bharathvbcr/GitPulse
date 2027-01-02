@@ -11,7 +11,9 @@ import { readCommandsSource } from "./commands-source";
  * Owner Decision 3: the commit-graph write is a user-clicked, gated, previewed
  * action and nothing else. These pin the reachability, from both sides of the
  * IPC boundary: no background, MCP or read path can run it, and the one
- * command is invoked from the one confirm click.
+ * command is invoked from a confirm click: the Storage panel's, or the one on
+ * the history notice that says the graph is missing or stale. Both build the
+ * same flow, so both preview the command first.
  */
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -48,13 +50,14 @@ const WRITE = /cmd_commit_graph_write(?!_plan|_cancel)\b/;
 describe("the frontend reaches the write from one place", () => {
   const frontend = sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name));
 
-  it("only the write flow invokes cmd_commit_graph_write, and only the component builds the flow", () => {
+  it("only the write flow invokes cmd_commit_graph_write, and only its two previews build the flow", () => {
     const code = (file: string) => read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");
     const invokers = frontend.filter((file) => WRITE.test(code(file)));
     expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual(["lib/health/commitGraphWrite.ts"]);
     const builders = frontend.filter((file) => read(file).includes("createCommitGraphWriteFlow("));
     expect(builders.map((file) => relative("src", file).split(sep).join("/")).sort()).toEqual([
       "lib/components/CommitGraphWrite.svelte",
+      "lib/components/GraphNotices.svelte",
       "lib/health/commitGraphWrite.ts",
     ]);
   });
@@ -87,14 +90,33 @@ describe("the frontend reaches the write from one place", () => {
     expect(effects[0][1].trim()).toBe("flow.syncInFlight(!!report?.write_in_flight);");
   });
 
-  it("the preview shows no speedup figure and says what the click leaves behind", () => {
+  it("the history notice confirms from exactly one click handler too, and starts nothing by itself", () => {
+    const notice = read("src/lib/components/GraphNotices.svelte");
+    for (const [call, button] of [
+      ["writeFlow.open()", "graph-notice-write-commit-graph"],
+      ["writeFlow.confirm()", "graph-notice-commit-graph-confirm-btn"],
+    ]) {
+      expect(notice.split(call)).toHaveLength(2);
+      const at = notice.indexOf(call);
+      const tag = notice.slice(notice.lastIndexOf("<button", at), at);
+      expect(tag).toContain(`data-testid="${button}"`);
+      expect(tag).toMatch(/onclick=\{\(\) => void $/);
+    }
+    expect(notice).toContain("writeStep.plan.argv.join");
+    expect(notice).not.toMatch(/onMount|setTimeout|setInterval|\$effect/);
+  });
+
+  it("each preview shows no speedup figure and says what the click leaves behind", () => {
     const component = read("src/lib/components/CommitGraphWrite.svelte");
+    const notice = read("src/lib/components/GraphNotices.svelte");
     const flow = read("src/lib/health/commitGraphWrite.ts");
-    for (const ui of [component, flow]) {
+    for (const ui of [component, notice, flow]) {
       expect(ui).not.toMatch(/\b\d+(\.\d+)?\s?[x×]\b|times faster|speed-?up|faster than/i);
     }
-    expect(component).toContain("future commit-graph writes will");
-    expect(component).toContain("--no-changed-paths");
+    for (const preview of [component, notice]) {
+      expect(preview).toContain("future commit-graph writes will");
+      expect(preview).toContain("--no-changed-paths");
+    }
   });
 
   it("the panel mounts the component and never invokes the command itself", () => {

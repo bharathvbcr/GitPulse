@@ -2421,6 +2421,38 @@ impl GitWriter {
         crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
     }
 
+    /// Git's argv for `notes add -f -F - <oid>`, or for the removal when `note`
+    /// is blank. Shared by the command gate and [`Self::set_commit_note`], so
+    /// the judged line is always the line that executes.
+    pub fn set_commit_note_argv(commit_id: &str, note: &str) -> Result<Vec<String>, CommandError> {
+        if note.trim().is_empty() {
+            return Self::remove_commit_note_argv(commit_id);
+        }
+        validate_oid(commit_id)?;
+        Ok(vec![
+            "git".into(),
+            "notes".into(),
+            "add".into(),
+            "-f".into(),
+            "-F".into(),
+            "-".into(),
+            commit_id.into(),
+        ])
+    }
+
+    /// Git's argv for `notes remove --ignore-missing <oid>`, validated like
+    /// [`Self::set_commit_note_argv`].
+    pub fn remove_commit_note_argv(commit_id: &str) -> Result<Vec<String>, CommandError> {
+        validate_oid(commit_id)?;
+        Ok(vec![
+            "git".into(),
+            "notes".into(),
+            "remove".into(),
+            "--ignore-missing".into(),
+            commit_id.into(),
+        ])
+    }
+
     /// Writes or replaces a plain Git commit note on `commit_id` in the default
     /// notes ref (`refs/notes/commits`, or `core.notesRef` when configured).
     ///
@@ -2438,8 +2470,10 @@ impl GitWriter {
         validate_oid(commit_id)?;
         let repo_lock = repo_mutation_lock(&repo);
         let _repo_guard = repo_lock.lock()?;
+        let argv = Self::set_commit_note_argv(commit_id, note)?;
+        let args = &Self::argv_refs(&argv)[1..];
         if note.trim().is_empty() {
-            let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+            let run = git_captured(&repo, args)?;
             if !run.success {
                 let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
                 return Err(if stderr.is_empty() {
@@ -2451,11 +2485,7 @@ impl GitWriter {
             }
             return Ok(());
         }
-        let run = git_captured_with_stdin(
-            &repo,
-            &["notes", "add", "-f", "-F", "-", commit_id],
-            note.as_bytes(),
-        )?;
+        let run = git_captured_with_stdin(&repo, args, note.as_bytes())?;
         if !run.success {
             let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
@@ -2479,7 +2509,8 @@ impl GitWriter {
         validate_oid(commit_id)?;
         let repo_lock = repo_mutation_lock(&repo);
         let _repo_guard = repo_lock.lock()?;
-        let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+        let argv = Self::remove_commit_note_argv(commit_id)?;
+        let run = git_captured(&repo, &Self::argv_refs(&argv)[1..])?;
         if !run.success {
             let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
             return Err(if stderr.is_empty() {

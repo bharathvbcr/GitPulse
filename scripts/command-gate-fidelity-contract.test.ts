@@ -57,6 +57,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_delete_tag: "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_push_tag: "GitWriter::push_tag_argv builds the line the gate judges and push_tag_with_policy runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_remote_tag: "GitWriter::delete_remote_tag_argv builds the line the gate judges and delete_remote_tag runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_set_commit_note: "GitWriter::set_commit_note_argv builds the line the gate judges and set_commit_note runs, the note going to stdin; commands/parity_tests.rs asserts judged == spawned",
+  cmd_remove_commit_note: "GitWriter::remove_commit_note_argv builds the line the gate judges and remove_commit_note runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_publish_release: "create_tag_argv and push_tag_argv build the two lines the gate judges, and create_tag_with_policy and push_tag_with_policy run them; commands/parity_tests.rs asserts judged == spawned",
   cmd_checkout_detached: "GitWriter::checkout_detached_argv builds the line the gate judges, and checkout_detached runs that same function's argv",
   cmd_hygiene_execute: "hygiene::execute owns the backend plan and gives its exact argv or file boundary to the command gate; native hygiene tests cover denial, changed plans, exact scope and single use",

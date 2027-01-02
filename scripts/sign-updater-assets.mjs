@@ -277,7 +277,7 @@ export function validateUpdateMeta(text, version, options = {}) {
 /**
  * @param {{
  *   dir: string, version: string, pubkey?: string, notes: string, minSupported?: string | null, critical?: boolean,
- *   sign?: Signer, env?: Record<string, string | undefined>,
+ *   repo?: string, sign?: Signer, env?: Record<string, string | undefined>,
  * }} options
  * `pubkey` is plugins.updater.pubkey (see loadUpdaterPubkey). `dir` must hold
  * exactly the release's installers: an extra or missing file is refused before
