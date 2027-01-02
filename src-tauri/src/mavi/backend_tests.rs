@@ -755,13 +755,16 @@ fn codex_delivers_local_and_pasted_image_and_file_attachments_in_turn_start() {
 
 #[test]
 fn codex_live_mode_and_model_switches_apply_to_next_turn_and_enforce_guardrails() {
-    let bench = Bench::new(&codex_script(
+    let bench = Bench::gated(&codex_script(
         r#"say '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"t1","status":"completed"}}'"#,
         ":",
     ));
     let id = bench.open("codex");
-    // Unacknowledged bypass is refused.
-    assert!(person_sets_mode(&bench.state, &id, "bypass", false).is_err());
+    // Unacknowledged bypass is refused, and for that: the gate is there.
+    let refused = person_sets_mode(&bench.state, &id, "bypass", false)
+        .unwrap_err()
+        .into_message();
+    assert!(refused.contains("requires acknowledgment"), "{refused}");
 
     // Live mode switch to edit updates summary and next turn/start policy.
     let updated_mode = person_sets_mode(&bench.state, &id, "edit", false).unwrap();
