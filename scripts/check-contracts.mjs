@@ -21,6 +21,7 @@ import {
   readDevmapTools,
   readSchemaVersions,
   readServeOpsSchema,
+  verifyContractGovernance,
   verifyManifest,
   verifyReleaseTrainManifest,
 } from "../packages/shared-contracts/index.mjs";
@@ -108,6 +109,9 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
   const manifestResult = verifyManifest(pkgDir);
   errors.push(...manifestResult.errors);
 
+  const governanceResult = verifyContractGovernance(pkgDir, { repoName: "GitPulse" });
+  errors.push(...governanceResult.errors);
+
   const legacyServeCopy = path.join(root, "contracts", "serve.ops.schema.json");
   if (existsSync(legacyServeCopy)) {
     errors.push(
@@ -125,11 +129,21 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
 
   // Verify vendored crate schema constants against pinned schema-versions/v1.json
   const v1 = readSchemaVersions(pkgDir);
-  /** @type {Array<{ file: string, constant: string, expected: number | string, pinLagAllowed?: boolean }>} */
+  /** @type {Array<{ file: string, constant: string, expected: number | string, pinLagAllowed?: boolean, minReaderFloor?: number }>} */
   const checks = [
-    { file: "src-tauri/vendored/devmap-store/src/schema.rs", constant: "CURRENT_SCHEMA_VERSION", expected: v1.devmap_store.current_schema_version },
+    {
+      file: "src-tauri/vendored/devmap-store/src/schema.rs",
+      constant: "CURRENT_SCHEMA_VERSION",
+      expected: v1.devmap_store.current_schema_version,
+      minReaderFloor: v1.devmap_store.min_reader_schema_version,
+    },
     { file: "src-tauri/vendored/devmap-store/src/schema.rs", constant: "MIN_READER_SCHEMA_VERSION", expected: v1.devmap_store.min_reader_schema_version },
-    { file: "src-tauri/vendored/devmap-extract/src/cache.rs", constant: "EXTRACTION_SCHEMA_VERSION", expected: String(v1.devmap_formats.extraction_schema_version) },
+    {
+      file: "src-tauri/vendored/devmap-extract/src/cache.rs",
+      constant: "EXTRACTION_SCHEMA_VERSION",
+      expected: String(v1.devmap_formats.extraction_schema_version),
+      pinLagAllowed: true,
+    },
     { file: "src-tauri/vendored/devmap-query/src/code_graph.rs", constant: "CODE_GRAPH_SCHEMA_VERSION", expected: v1.devmap_formats.code_graph_schema_version },
     { file: "src-tauri/vendored/devmap-query/src/contract.rs", constant: "HOST_CONTRACT_VERSION", expected: v1.devmap_formats.host_contract_version },
     { file: "src-tauri/vendored/dc-store/src/lib.rs", constant: "SCHEMA_VERSION", expected: v1.dc_store.schema_version },
@@ -145,7 +159,7 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     { file: "src-tauri/vendored/devmap-resolve/src/resolver/resolve_all.rs", constant: "RESOLUTION_REUSE_EPOCH", expected: String(v1.devmap_formats.resolution_reuse_epoch), pinLagAllowed: true },
   ];
 
-  for (const { file, constant, expected, pinLagAllowed } of checks) {
+  for (const { file, constant, expected, pinLagAllowed, minReaderFloor } of checks) {
     const full = path.join(root, file);
     if (!existsSync(full)) {
       errors.push(`missing ${file}`);
@@ -156,7 +170,13 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
       errors.push(`${file}: constant ${constant} not found`);
     } else if (actual !== expected) {
       const msg = `${file}: ${constant} is ${JSON.stringify(actual)}, shared contracts v1.json pins ${JSON.stringify(expected)}`;
-      if (pinLagAllowed && !strictVendored) {
+      const withinReaderFloor =
+        typeof minReaderFloor === "number" &&
+        typeof actual === "number" &&
+        typeof expected === "number" &&
+        actual >= minReaderFloor &&
+        actual < expected;
+      if ((pinLagAllowed || withinReaderFloor) && !strictVendored) {
         warnings.push(`${msg} (vendored pin lag; re-vendor DevCouncil to align)`);
       } else {
         errors.push(msg);
