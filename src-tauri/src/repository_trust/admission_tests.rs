@@ -1256,6 +1256,12 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // `waylode_best_of_n_list` and `waylode_best_of_n_compare` show races between
     // agents, which only a trusted repository can start. They keep the approval
     // they were merged with.
+    //
+    // `waylode_statements` shows what agents wrote to each other, as `waylode_agent_peek` does, and
+    // `waylode_watchdog_status` starts from the list `waylode_agent_peers` shows: both are that
+    // agent-to-agent surface and need its approval. `waylode_wait_graph` and
+    // `waylode_failure_analysis` are not listed: they show ids, names and digests read from
+    // Waylode's own files, and neither starts a program of the repository's.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
@@ -1267,6 +1273,8 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
         "waylode_pr_order",
         "waylode_pr_view",
         "waylode_stack_restack",
+        "waylode_statements",
+        "waylode_watchdog_status",
     ];
 
     let inert = repo();

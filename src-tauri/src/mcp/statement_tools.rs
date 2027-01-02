@@ -38,8 +38,6 @@ tool_args! {
 }
 
 tool_args! {
-    /// Registered by the integration step.
-    #[allow(dead_code)]
     pub(crate) struct StatementReviewArgs {
         repo_path: String = repo_spec(),
         reviewer: String = Spec::bytes(
@@ -61,8 +59,6 @@ tool_args! {
 }
 
 tool_args! {
-    /// Registered by the integration step.
-    #[allow(dead_code)]
     pub(crate) struct StatementsArgs {
         repo_path: String = repo_spec(),
         handoff_id: Option<String> = Spec::bytes("Only statements made in this handoff", 1, 64),
@@ -117,7 +113,6 @@ pub(super) fn add_tainted(
 }
 
 /// `waylode_statement_review`: another session's verdict on a statement.
-#[allow(dead_code)] // registered by the integration step
 pub(crate) fn handle_statement_review(a: StatementReviewArgs) -> Result<Value, String> {
     gate(&a.repo_path, &a.reviewer)?;
     let verdict = Verdict::parse(a.status.trim())
@@ -161,7 +156,6 @@ pub(crate) fn handle_statement_review(a: StatementReviewArgs) -> Result<Value, S
 }
 
 /// `waylode_statements`: what agents said in handoffs and results, and who checked it.
-#[allow(dead_code)] // registered by the integration step
 pub(crate) fn handle_statements(a: StatementsArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;

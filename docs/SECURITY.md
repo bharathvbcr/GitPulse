@@ -226,10 +226,15 @@ flowchart TD
     terminal, since one cannot be started. Refused with
     `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
     `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
-    screen and run state), the best-of-n reads (`waylode_best_of_n_list`,
-    `waylode_best_of_n_compare`) and the pull request reads (`waylode_pr_list`,
+    screen and run state; `waylode_statements`, what agents wrote in handoffs;
+    `waylode_watchdog_status`, which agents look stuck), the best-of-n reads
+    (`waylode_best_of_n_list`, `waylode_best_of_n_compare`) and the pull request reads (`waylode_pr_list`,
     `waylode_pr_view`, `waylode_pr_checks`, `waylode_pr_order`), which run
-    `gh`. `waylode_stack_info` answers: it is Git reads plus
+    `gh`. `waylode_wait_graph` and `waylode_failure_analysis` answer: they read
+    Waylode's own files in the Git folder and its ledger, create neither, and show names,
+    ids, titles, command lines, the errors a campaign recorded and digests, never a
+    message body or a prompt.
+    `waylode_stack_info` answers: it is Git reads plus
     one bounded plain read of the stack metadata file, and runs no repository
     program (owner decision, 2026-11-30); `waylode_stack_restack` is
     read-only too, since it only proposes a restack, but still needs the approval, so

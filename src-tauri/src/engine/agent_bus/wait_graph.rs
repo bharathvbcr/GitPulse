@@ -902,7 +902,6 @@ fn why_potential(graph: &Graph, cycle: &Cycle) -> String {
 /// Who waits for whom in this clone: running waits, open asks and open handoffs, and the circles
 /// they make. Reads only. `ok` is false when a file it is built from could not be read, which
 /// `gaps` then names.
-#[allow(dead_code)] // registered by the integration step
 pub(crate) fn handle_wait_graph(repo_path: &str) -> Result<Value, String> {
     wait_graph(repo_path).map_err(CommandError::into_message)
 }

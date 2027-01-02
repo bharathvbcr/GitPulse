@@ -25,7 +25,6 @@ fn collision_push_enabled() -> bool {
 /// Answers `waylode_watchdog_status`. Writes nothing, posts nothing and pauses nobody. The bus and
 /// the ledger fail apart: what one of them could not say is in `error`, with `ok: false`, and its
 /// detectors say `no_data`.
-#[allow(dead_code)] // registered by the integration step
 pub(crate) fn handle_watchdog_status(repo_path: &str) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(repo_path)).map_err(CommandError::into_message)?;
     let now_ms = crate::ledger::ids::now_millis();

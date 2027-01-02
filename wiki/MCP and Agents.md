@@ -123,7 +123,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/WayLo
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tools** on `main` (`100 waylode_*` + `13 devmap_*`, or 100 with `WAYLODE_MCP_NO_DEVMAP=1`); all 100 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **119 tools** on `main` (`106 waylode_*` + `13 devmap_*`, or 106 with `WAYLODE_MCP_NO_DEVMAP=1`); all 106 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -158,6 +158,10 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tool
 | `waylode_kickoff_agent`, `waylode_agent_register` / `waylode_agent_deregister` / `_peers` / `_send` / `_inbox` / `_wait`, `waylode_session_teardown` | Orchestrate supervised agent sessions (`waylode_kickoff_agent`), manage peer registrations and bounded peer-to-peer A2A messaging across worktrees (including idempotent wrap-up deregistration via `waylode_agent_deregister`), and safely tear down idle/kickoff terminal sessions or managed runs on wrap-up (`waylode_session_teardown`) |
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
 | `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |
+| `waylode_wait_graph` | An answer does not come: who waits for whom, and which agents wait only for each other (`deadlocks`, and who should write first) |
+| `waylode_statements`, `waylode_statement_review` | Before building on what another agent stated in a handoff or result: who checked it, and whether it rests on something refuted (`tainted`). A different session records `verified` or `refuted` with evidence; nobody can review their own |
+| `waylode_failure_analysis`, `waylode_replay_outcome` | A step failed and the reason is not plain: ranked suspects with evidence and a list of what was not recorded. A suspect is not a proven cause until replays that change one input support it, and the second tool records those |
+| `waylode_watchdog_status` | An agent has gone quiet or repeats itself: stalls and retry loops, read-only. `no_data` means there was nothing to judge |
 
 Prompts: `waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief` (legacy `gitpulse_*` prompt names also resolve).
 

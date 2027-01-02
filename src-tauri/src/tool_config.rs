@@ -5113,6 +5113,9 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_provenance", &[Insights]),
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
+    ("waylode_watchdog_status", &[Insights]),
+    ("waylode_failure_analysis", &[Insights]),
+    ("waylode_replay_outcome", &[Insights]),
     ("waylode_landed", &[Insights]),
     ("waylode_pr_list", &[Insights]),
     ("waylode_pr_view", &[Insights]),
@@ -5189,6 +5192,18 @@ const UNGATED_TOOLS: &[(&str, &str)] = &[
     (
         "waylode_agent_status",
         "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_wait_graph",
+        "agent-to-agent messaging: an agent must always be able to see why an answer does not come",
+    ),
+    (
+        "waylode_statements",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_statement_review",
+        "agent-to-agent messaging: it records a verdict, it starts nothing",
     ),
     (
         "waylode_inbox_post",

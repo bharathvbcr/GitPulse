@@ -2322,6 +2322,51 @@
     ],
     "type": "object"
   },
+  "waylode_failure_analysis": {
+    "additionalProperties": false,
+    "properties": {
+      "campaign_id": {
+        "description": "Examine this campaign: its first failed step, or the one node_id names (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "event_ulid": {
+        "description": "Examine this ledger event (the ulid of a waylode_ledger_events row). Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "handoff_id": {
+        "description": "Examine this handoff (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "node_id": {
+        "description": "The campaign step to examine; needs campaign_id (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Examine the newest failed step of this agent session (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_get_task": {
     "additionalProperties": false,
     "properties": {
@@ -4643,6 +4688,75 @@
     ],
     "type": "object"
   },
+  "waylode_replay_outcome": {
+    "additionalProperties": false,
+    "properties": {
+      "baseline": {
+        "description": "True for a replay with nothing changed, which shows how often the step fails anyway (default false)",
+        "type": "boolean"
+      },
+      "changed": {
+        "description": "The category of the suspect whose input was changed. For a baseline, the suspect it was run for; it counts as a control for every suspect of the failure",
+        "enum": [
+          "prompt",
+          "tool_schema",
+          "tool_call",
+          "memory",
+          "model",
+          "permission",
+          "handoff",
+          "statement",
+          "code",
+          "environment"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "failure": {
+        "description": "The failure that was replayed: failure.step of waylode_failure_analysis, or the ulid of the failed ledger event (at most 176 bytes, UTF-8)",
+        "maxLength": 176,
+        "minLength": 1,
+        "type": "string"
+      },
+      "passed": {
+        "description": "Whether the step passed this time",
+        "type": "boolean"
+      },
+      "recorded_by": {
+        "description": "Who reports the replay: the caller's own peer_id, callsign or role (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "run": {
+        "description": "A name of your own for this run, such as its session id, in one line. Each run is recorded once (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "step": {
+        "description": "The suspect's step, as waylode_failure_analysis gives it. Needed when its category has more than one suspect (at most 176 bytes, UTF-8)",
+        "maxLength": 176,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "recorded_by",
+      "failure",
+      "changed",
+      "passed",
+      "run"
+    ],
+    "type": "object"
+  },
   "waylode_resolve_conflicts": {
     "additionalProperties": false,
     "properties": {
@@ -4867,6 +4981,93 @@
       "repo_path",
       "branch",
       "onto"
+    ],
+    "type": "object"
+  },
+  "waylode_statement_review": {
+    "additionalProperties": false,
+    "properties": {
+      "evidence": {
+        "description": "What you ran or read that shows it, in one line (required for 'verified' and 'refuted') (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "reviewer": {
+        "description": "The peer that checked the statement: the caller's own peer_id, callsign or role. Its session must not be the author's (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "statement_id": {
+        "description": "The statement, by its id (at most 96 bytes, UTF-8)",
+        "maxLength": 96,
+        "minLength": 1,
+        "type": "string"
+      },
+      "status": {
+        "description": "What the check found. 'unverified' takes an earlier verdict back",
+        "enum": [
+          "unverified",
+          "verified",
+          "refuted"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "reviewer",
+      "statement_id",
+      "status"
+    ],
+    "type": "object"
+  },
+  "waylode_statements": {
+    "additionalProperties": false,
+    "properties": {
+      "handoff_id": {
+        "description": "Only statements made in this handoff (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Most statements to return, newest first (default 50)",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "status": {
+        "description": "Only statements with this verdict",
+        "enum": [
+          "unverified",
+          "verified",
+          "refuted"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "tainted_only": {
+        "description": "Only statements that rest on a refuted one, through any number of steps (default false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
@@ -5777,6 +5978,36 @@
         "minimum": 1,
         "type": "integer"
       },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_wait_graph": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_watchdog_status": {
+    "additionalProperties": false,
+    "properties": {
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,

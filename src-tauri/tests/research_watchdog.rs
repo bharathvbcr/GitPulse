@@ -680,37 +680,37 @@ fn wayloded_once_runs_opt_in_watchdog_only_when_env_flag_is_set() {
 }
 
 #[test]
-fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
+fn waylode_mcp_lists_the_watchdog_tool_always_and_gates_claim_push_on_env_flag() {
     common::unmetered_spawns();
     let serial = common::env::env_serial();
     let tmp = TempDir::new().expect("tempdir");
     init_git_repo(tmp.path());
     let repo_str = tmp.path().to_str().unwrap();
 
-    // 1. Flag unset: waylode_watchdog_status is NOT advertised in mcp::tools()
+    // 1. Flag unset: waylode_watchdog_status is advertised, once, in mcp::tools()
     let env_off = common::env::bind_env(&serial)
         .remove(ENV_FLAG)
         .remove(PUSH_DISABLE_ENV_FLAG);
-    let tools_off = waylode_lib::mcp::tools();
-    assert!(
-        tools_off
+    let listed = |tools: &[serde_json::Value]| {
+        tools
             .iter()
-            .all(|t| t["name"].as_str() != Some("waylode_watchdog_status")),
-        "waylode_watchdog_status must not be advertised when WAYLODE_RESEARCH_WATCHDOG is unset"
+            .filter(|t| t["name"].as_str() == Some("waylode_watchdog_status"))
+            .count()
+    };
+    let tools_off = waylode_lib::mcp::tools();
+    assert_eq!(
+        listed(&tools_off),
+        1,
+        "waylode_watchdog_status only reads, so it needs no flag"
     );
 
-    // 2. Flag set: waylode_watchdog_status IS advertised
+    // 2. Flag set: the same list
     drop(env_off);
     let _env_on = common::env::bind_env(&serial)
         .set(ENV_FLAG, "1")
         .remove(PUSH_DISABLE_ENV_FLAG);
     let tools_on = waylode_lib::mcp::tools();
-    assert!(
-        tools_on
-            .iter()
-            .any(|t| t["name"].as_str() == Some("waylode_watchdog_status")),
-        "waylode_watchdog_status must be advertised when WAYLODE_RESEARCH_WATCHDOG=1"
-    );
+    assert_eq!(tools_on, tools_off, "the flag changes no tool");
 
     // Run waylode-mcp CLI one-shot for waylode_worktree_claim (two overlapping peers)
     // and waylode_watchdog_status.
@@ -807,6 +807,23 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
         serde_json::json!(true)
     );
     assert_eq!(status_json["report"]["lanes_checked"], serde_json::json!(2));
+
+    // Without the flag it answers the same way, and says that nothing is pushed.
+    let out_plain = Command::new(mcp_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
+        .args(["call", "waylode_watchdog_status", "--json", &status_args])
+        .env_remove(ENV_FLAG)
+        .output_locked()
+        .expect("mcp watchdog status without the flag");
+    assert!(
+        out_plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_plain.stderr)
+    );
+    let plain: serde_json::Value =
+        serde_json::from_slice(&out_plain.stdout).expect("parse watchdog status json");
+    assert_eq!(plain["collision_push_enabled"], serde_json::json!(false));
+    assert_eq!(plain["report"]["lanes_checked"], serde_json::json!(2));
 
     // Pull-only waylode_worktree_radar remains available and unaffected
     let radar_args = serde_json::json!({ "repo_path": repo_str }).to_string();
