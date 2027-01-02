@@ -401,3 +401,27 @@ pub(in crate::engine) fn sign(repo: &Repo, branch: &str) -> String {
     repo.git(&["update-ref", &format!("refs/heads/{branch}"), &signed]);
     signed
 }
+
+#[test]
+fn the_commands_that_follow_a_remote_are_quoted_for_a_shell() {
+    let told = |name: &str| {
+        let remote = Remote {
+            name: name.to_string(),
+            follows: Vec::new(),
+            leaves_out: Vec::new(),
+        };
+        remote.cannot_tell("feat").message().to_string()
+    };
+    for command in [
+        "`git config --add remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`",
+        "`git fetch origin`",
+    ] {
+        assert!(told("origin").contains(command), "{}", told("origin"));
+    }
+    for command in [
+        "`git config --add 'remote.a;b.fetch' '+refs/heads/*:refs/remotes/a;b/*'`",
+        "`git fetch 'a;b'`",
+    ] {
+        assert!(told("a;b").contains(command), "{}", told("a;b"));
+    }
+}

@@ -414,12 +414,20 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// Makes the `cargo` and `go` links an agent's PATH starts with
-/// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
-/// executable. A failure is logged and shown by Health ("not gated"); the
-/// builds then run unleased, never blocked.
+/// (`sysload::lease::bin_dir`), each only when that tool is installed, pointing
+/// at the `waylode-hook` beside this executable. A failure is logged and shown
+/// by Health ("not gated"); the builds then run unleased, never blocked.
+///
+/// Waits for `login_path`, the login-shell `PATH` probe: before it answers, a
+/// tool that only the person's profile knows looks as if it was not installed,
+/// and its link would be taken from sessions that outlived the last app run.
 #[cfg(feature = "gui")]
 #[cfg(unix)]
-fn install_lease_links() {
+fn install_lease_links(login_path: Option<std::thread::JoinHandle<()>>) {
+    if let Some(probe) = login_path {
+        // It ends by itself, within seconds, and a panic in it is recorded.
+        let _ = probe.join();
+    }
     let Some(config) = path_layout::state_dir() else {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
@@ -434,7 +442,9 @@ fn install_lease_links() {
             return;
         }
     };
-    if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
+    if let Err(error) =
+        sysload::lease::ensure_links(&config, &hook, &sysload::lease::installed_path())
+    {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
     // Links for more programs are made as an agent is launched; ones left from
@@ -813,18 +823,20 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     app.state::<mavi::MaviState>().inner().clone(),
                 );
             }
-            // Off the setup path: making the links runs the hook beside this
-            // executable to ask whether it is a lease wrapper, bounded at two
-            // seconds a probe, which startup must not wait for.
+            // Off the setup path: it runs the user's shell profile.
+            #[cfg(unix)]
+            let login_path = engine::process::start_login_shell_path_probe();
+            // Also off the setup path: making the links waits for that answer,
+            // then runs the hook beside this executable to ask whether it is a
+            // lease wrapper, bounded at two seconds a probe.
             #[cfg(unix)]
             if let Err(error) =
-                supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
+                supervisor::spawn_once("lease-links", "build lease links", move || {
+                    install_lease_links(login_path)
+                })
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
-            // Also off the setup path: it runs the user's shell profile.
-            #[cfg(unix)]
-            engine::process::start_login_shell_path_probe();
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(e) = desktop::install_menu(app.handle()) {

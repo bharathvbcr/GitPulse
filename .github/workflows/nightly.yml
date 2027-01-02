@@ -54,7 +54,7 @@ jobs:
   plan:
     name: Plan
     # A fork has neither the signing key nor the right to publish: skip it, quietly.
-    if: github.repository == 'bharathvbcr/GitPulse'
+    if: github.repository == 'bharathvbcr/WayLode'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -311,7 +311,7 @@ jobs:
   cleanup:
     name: Remove A Failed Nightly
     needs: [plan, tag, build, sign, publish, manifests]
-    if: ${{ always() && github.repository == 'bharathvbcr/GitPulse' && needs.plan.outputs.skip == 'false' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    if: ${{ always() && github.repository == 'bharathvbcr/WayLode' && needs.plan.outputs.skip == 'false' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

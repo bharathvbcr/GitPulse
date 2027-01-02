@@ -31,6 +31,7 @@ use crate::engine::git_cli::git_text;
 use crate::engine::git_writer::{repo_mutation_lock, BranchReplay, OpAsk};
 use crate::engine::restack_facts::{self, BY_HAND};
 use crate::engine::GitWriter;
+use crate::harness::policy::shell_quote;
 use crate::ipc_error::CommandError;
 use crate::stack::{StackBranchMeta, StackHierarchyPayload, StackedBranchNode};
 
@@ -482,11 +483,13 @@ fn plan_onto(
         return Err(format!(
             "'{branch}' was not restacked: '{holder}' contains the merge commit {}. A restack \
              copies commits one by one, so it would drop the merge and anything resolved or added \
-             in it.{BY_HAND}`git rebase --no-update-refs --rebase-merges --onto {onto} {} \
-             {branch}` keeps the merge and moves '{branch}' alone. Or merge '{onto}' into \
+             in it.{BY_HAND}`git rebase --no-update-refs --rebase-merges --onto {} {} \
+             {}` keeps the merge and moves '{branch}' alone. Or merge '{onto}' into \
              '{holder}' instead.",
             short(merge),
+            shell_quote(onto),
             short(&plan.base),
+            shell_quote(branch),
         )
         .into());
     }
@@ -522,9 +525,10 @@ impl StackRestackPlan {
         let mut commands = Vec::with_capacity(self.moves.len());
         for step in &self.moves {
             commands.push(format!(
-                "`git rebase --no-update-refs --onto {onto} {} {}`",
+                "`git rebase --no-update-refs --onto {} {} {}`",
+                shell_quote(onto),
                 short(below),
-                step.branch
+                shell_quote(&step.branch)
             ));
             (onto, below) = (step.branch.as_str(), &step.old_tip);
         }

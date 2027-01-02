@@ -1126,7 +1126,7 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
 - When Unix domain sockets are unavailable (such as on Windows), `notify` reports `unsupported` once per invocation and exits 0 cleanly.
 
 ### CI & Release Pipeline Integrity
-- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (fat arm64 + x86_64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
+- **Release Bundle Verification**: `release.yml` and `scripts/check-release-assets.mjs` download installer packages by asset ID and inspect archive contents across platforms (arm64 Mach-O in macOS archives, ELF in Debian packages, and PE binaries extracted via 7z in Windows MSIs/NSIS installers) to ensure every declared `[[bin]]` from `Cargo.toml` exists.
 - **Workflow Pipeline Safety**: `check-workflows.mjs` enforces the `no-pipe-to-shell` rule, rejecting any workflow that pipes downloaded scripts directly into a shell. Actionlint installation is pinned by SHA-256 release tarball checksums.
 
 ### Fuzzing
@@ -1143,7 +1143,7 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
   automatically install application updates.
 - When explicitly enabled under **Settings → Updates**, and on **Check now**, Waylode
   makes one HTTPS `GET` for the signed manifest of its update channel:
-  `https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`,
+  `https://github.com/bharathvbcr/WayLode/releases/download/update-channels/<channel>.json`,
   at most once a day for the automatic check. Its signature is verified against
   the public keys built into the app. An enterprise `policy.json` can move this to
   its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).
@@ -1482,7 +1482,9 @@ Turning it on is a grant and asks in a native dialog.
 - **What it does not do:** it is not hidden from the host. Other processes running as that user, or a compromised
   host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
   not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
-  its version is unknown. The token lasts a year and the provider documents no way to revoke it.
+  its version is unknown. A runner session goes by the version the runner check recorded; a chat thread's start also
+  asks the `claude` that is about to run on the host, before it takes the token. The token lasts a year and the
+  provider documents no way to revoke it.
 - **Several accounts:** besides the unnamed token, tokens can be saved under names (lowercase letters, digits and
   `-`, at most 32 accounts), each its own app-owned Keychain item (`dev.vbcr.waylode.claude-setup-token.app.<name>`), created and read
   in-process like the unnamed one and never through `security` (no older `security`-made item ever held a named one).

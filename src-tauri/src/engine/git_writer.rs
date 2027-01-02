@@ -26,6 +26,7 @@ use crate::engine::remotes::PushDestination;
 use crate::engine::repo_op::OperationKind;
 use crate::engine::stash::{Made, PushError};
 use crate::harness::host_command::Allowed;
+use crate::harness::policy::shell_quote;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
@@ -5818,6 +5819,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::push_destination(&repo, &remote)
     }
 
+    /// Where [`Self::plan_push`] sends `branch` when `remote` is named, as a force
+    /// push names it; refused whenever that push is. Read-only.
+    pub fn named_push_destination(
+        repo_path: &str,
+        remote: &str,
+        branch: &str,
+    ) -> Result<PushDestination, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        check_named_push(&repo, remote, branch)?;
+        crate::engine::remotes::push_destination(&repo, remote)
+    }
+
     /// [`Self::plan_push`] of `branch` to the destination a person agreed to,
     /// refused when it goes anywhere else by now.
     pub fn plan_confirmed_push(
@@ -7692,7 +7705,8 @@ fn keep_commit_made_since_landing(
             Err(why) => format!("could not be kept under a name: {}", why.into_message()),
         };
     Some(format!(
-        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {branch} {deleted}"
+        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {} {deleted}",
+        shell_quote(branch)
     ))
 }
 
@@ -8353,7 +8367,7 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
             crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch),
             Ok(None)
         )
-        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(false));
+        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(None));
     (!protected).then(|| {
         HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
             .word_if(track, "-u")
@@ -8362,18 +8376,101 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
     })
 }
 
-/// Whether git's configuration sends `git push <remote> <branch>` to a branch of
-/// another name: a push refspec of the remote's, or `push.default=upstream` on a
-/// branch that tracks one. The command would name one branch and rewrite another.
-fn pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<bool, CommandError> {
-    if config_get_exact(repo, &format!("remote.{remote}.push"))?.is_some() {
-        return Ok(true);
+/// What git's configuration makes of `git push <remote> <branch>` when that is not
+/// the plain push of that branch the words say: a push refspec of the remote's sends
+/// it to another name or forces it, or `push.default=upstream` sends it to the branch
+/// it tracks. `None` when it lands where it says.
+fn pushed_elsewhere(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, CommandError> {
+    let name = format!("refs/heads/{branch}");
+    let key = format!("remote.{remote}.push");
+    let run = git_captured(repo, &["config", "--get-all", &key])?;
+    let refspecs = config_get_outcome(&key, run)?.unwrap_or_default();
+    // None applies to a branch that is excluded, except one with a `*` that renames: some
+    // versions of git (2.43) still apply that one.
+    let excluded = refspecs.lines().any(|spec| {
+        let from = spec.strip_prefix('^');
+        from.is_some_and(|from| wildcard(from, &name).is_some())
+    });
+    let mut mapped = refspecs
+        .lines()
+        .filter_map(|spec| mapped_by(spec, &name).map(|(forced, to)| (spec, forced, to)));
+    // Git takes the first one that applies, and only then looks at `push.default`.
+    if let Some((_, forced, to)) = mapped
+        .next()
+        .filter(|(spec, _, to)| !excluded || (spec.contains('*') && *to != name))
+    {
+        if to == branch {
+            // Git looks a short name up among the refs the remote has.
+            return Ok(Some(format!(
+                "sends it to the short name {to}, which can be another ref there ({key})"
+            )));
+        }
+        if to != name {
+            return Ok(Some(format!("sends it somewhere else, to {to} ({key})")));
+        }
+        if forced {
+            return Ok(Some(format!(
+                "forces it, over commits you may not have seen ({key})"
+            )));
+        }
+        return Ok(None);
     }
     let upstream = config_get_exact(repo, "push.default")?
         .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
-    Ok(upstream
-        && config_get_exact(repo, &format!("branch.{branch}.merge"))?
-            .is_some_and(|merge| merge != format!("refs/heads/{branch}")))
+    if !upstream {
+        return Ok(None);
+    }
+    Ok(config_get_exact(repo, &format!("branch.{branch}.merge"))?
+        .filter(|merge| *merge != name)
+        .map(|merge| format!("sends it somewhere else, to {merge} (push.default)")))
+}
+
+/// Whether the push refspec `spec` applies to a push that names the branch `name`
+/// alone, as git looks it up: by the full name on its left side, which may hold one
+/// `*`. One with a single side (`HEAD`), `:` and an exclusion never do. The answer is
+/// whether it forces, and where it sends the branch.
+fn mapped_by(spec: &str, name: &str) -> Option<(bool, String)> {
+    let (forced, spec) = match spec.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, spec),
+    };
+    let (from, to) = spec.split_once(':').filter(|(_, to)| !to.is_empty())?;
+    let kept = wildcard(from, name)?;
+    Some((forced, to.replacen('*', kept, 1)))
+}
+
+/// What the one `*` of `pattern` stands for in `name`: empty without one, and `None`
+/// when it does not match.
+fn wildcard<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((before, after)) => name.strip_prefix(before)?.strip_suffix(after),
+        None => (pattern == name).then_some(""),
+    }
+}
+
+/// Refuses a push that would not be the one its words say ([`pushed_elsewhere`]):
+/// `git push origin feat` can write `main`.
+fn refuse_pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<(), CommandError> {
+    let Some(what) = pushed_elsewhere(repo, remote, branch)? else {
+        return Ok(());
+    };
+    Err(format!(
+        "Nothing was pushed: when `{branch}` is pushed to {remote}, Git's configuration {what}. \
+         Change that setting, or push the branch yourself in a terminal."
+    )
+    .into())
+}
+
+/// Checks a push of `branch` to the remote `remote` that names both.
+fn check_named_push(repo: &Path, remote: &str, branch: &str) -> Result<(), CommandError> {
+    crate::engine::remotes::require_configured(repo, remote)?;
+    validate_agent_ref_name(remote)?;
+    validate_push_branch(branch)?;
+    refuse_pushed_elsewhere(repo, remote, branch)
 }
 
 /// The remote and branch a bare push would write, when nothing in the
@@ -8421,6 +8518,7 @@ fn plan_push_argv(
                 let remote = implicit_push_remote(repo, &branch)?;
                 validate_agent_ref_name(&remote)?;
                 validate_push_branch(&branch)?;
+                refuse_pushed_elsewhere(repo, &remote, &branch)?;
                 args.push("-u".into());
                 args.push(remote);
                 args.push(branch);
@@ -8438,9 +8536,7 @@ fn plan_push_argv(
             args.push(remote.to_string());
         }
         (Some(remote), Some(branch)) => {
-            crate::engine::remotes::require_configured(repo, remote)?;
-            validate_agent_ref_name(remote)?;
-            validate_push_branch(branch)?;
+            check_named_push(repo, remote, branch)?;
             args.push(remote.to_string());
             args.push(branch.to_string());
         }
@@ -8459,13 +8555,48 @@ fn plan_push_argv(
 /// The remote a push of `branch` goes to when nobody was shown it first. A
 /// branch without a remote of its own is refused when the checked-out branch
 /// pushes to another one than it would: either could be the one meant, and
-/// publishing to the wrong one cannot be taken back.
+/// publishing to the wrong one cannot be taken back. The remote of the branch it
+/// was started from ([`start_point`]) is not its own.
 fn unconfirmed_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
     validate_push_branch(branch)?;
     let remote = implicit_push_remote(repo, branch)?;
     validate_agent_ref_name(&remote)?;
-    if configured_push_remote(repo, branch)?.is_some() {
-        return Ok(remote);
+    refuse_pushed_elsewhere(repo, &remote, branch)?;
+    let choose = |remote: &str| {
+        let key = shell_quote(&format!("branch.{branch}.pushRemote"));
+        format!("`git config {key} {}`", shell_quote(remote))
+    };
+    let mut why = "has no remote of its own".to_string();
+    if let Some((key, _)) = configured_push_remote(repo, branch)? {
+        let started = if key == format!("branch.{branch}.remote") {
+            start_point(repo, &remote, branch)?
+        } else {
+            None
+        };
+        let Some(started) = started else {
+            return Ok(remote);
+        };
+        why = format!("only started from {started}");
+        let refused = match unpublished_push_remote(repo) {
+            Ok(usual) if usual == remote => None,
+            Ok(usual) => Some(format!(
+                "a branch without a remote goes to {usual}. Choose one with {} or {}",
+                choose(&remote),
+                choose(&usual)
+            )),
+            Err(_) => Some(format!(
+                "this repository has other remotes. Choose {remote} with {}, or name another \
+                 one there",
+                choose(&remote)
+            )),
+        };
+        if let Some(refused) = refused {
+            return Err(format!(
+                "Nothing was pushed: `{branch}` {why}. It would go to {remote}, but {refused}, \
+                 then push again."
+            )
+            .into());
+        }
     }
     let Some(head) = read_head_branch(repo)? else {
         return Ok(remote);
@@ -8477,15 +8608,35 @@ fn unconfirmed_push_remote(repo: &Path, branch: &str) -> Result<String, CommandE
             if used != remote && crate::engine::remotes::list_names(repo)?.contains(&used) =>
         {
             Err(format!(
-                "Nothing was pushed: `{branch}` has no remote of its own. It would go to {remote}, \
+                "Nothing was pushed: `{branch}` {why}. It would go to {remote}, \
                  but the checked-out branch `{head}` pushes to {used}. Choose one with \
-                 `git config branch.{branch}.pushRemote {remote}` or \
-                 `git config branch.{branch}.pushRemote {used}`, then push again."
+                 {} or {}, then push again.",
+                choose(&remote),
+                choose(&used)
             )
             .into())
         }
         _ => Ok(remote),
     }
+}
+
+/// The branch of `remote` that `branch` was started from, when that is all its
+/// configured remote stands for: `git switch -c feat upstream/main` sets it, and
+/// says nothing of where `feat` is published. `None` for a branch that tracks
+/// its own name, and for one that is already on `remote`.
+fn start_point(repo: &Path, remote: &str, branch: &str) -> Result<Option<String>, CommandError> {
+    let Some(merge) = config_get_exact(repo, &format!("branch.{branch}.merge"))?
+        .filter(|merge| *merge != format!("refs/heads/{branch}"))
+    else {
+        return Ok(None);
+    };
+    let there = format!("refs/remotes/{remote}/{branch}");
+    let seen = git_text(repo, &["for-each-ref", "--format=%(refname)", &there])?;
+    if seen.lines().any(|line| line.trim() == there) {
+        return Ok(None);
+    }
+    let merge = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+    Ok(Some(format!("{remote}/{merge}")))
 }
 
 /// The setting that says where git pushes `branch`, as (key, value), in git's
@@ -8535,13 +8686,7 @@ fn branch_push_destination(repo: &Path, branch: &str) -> Result<PushDestination,
     validate_push_branch(branch)?;
     let remote = implicit_push_remote(repo, branch)?;
     validate_agent_ref_name(&remote)?;
-    if pushed_elsewhere(repo, &remote, branch)? {
-        return Err(format!(
-            "Git's configuration sends a push of `{branch}` to {remote} \
-             somewhere else (remote.{remote}.push or push.default). Push it yourself first."
-        )
-        .into());
-    }
+    refuse_pushed_elsewhere(repo, &remote, branch)?;
     crate::engine::remotes::push_destination(repo, &remote)
 }
 
@@ -15039,6 +15184,89 @@ mod tests {
         }
     }
 
+    /// `git switch -c feat company/main` makes the company's repository the
+    /// remote of `feat`. That says where it started, not where to publish it.
+    #[test]
+    fn a_branch_only_started_from_a_remote_is_not_pushed_there_unasked() {
+        for own in ["origin", "mine"] {
+            let (fork, company) = (init_bare(), init_bare());
+            let repo = init_repo_with_commit();
+            let path = repo_path(&repo);
+            for (name, bare) in [(own, &fork), ("company", &company)] {
+                let url = bare.path().to_str().unwrap();
+                git_in(repo.path(), &["remote", "add", name, url]);
+            }
+            git_in(repo.path(), &["push", "-q", "company", "main"]);
+            git_in(
+                repo.path(),
+                &["checkout", "-q", "-b", "feat", "--track", "company/main"],
+            );
+
+            let refused = GitWriter::push(&path, None, Some("feat"), false)
+                .unwrap_err()
+                .into_message();
+            for named in [
+                "only started from company/main",
+                "git config branch.feat.pushRemote company",
+            ] {
+                assert!(refused.contains(named), "{refused}");
+            }
+            if own == "origin" {
+                assert!(refused.contains("pushRemote origin"), "{refused}");
+            }
+            let asked = GitWriter::unconfirmed_push_destination(&path, "feat").unwrap_err();
+            assert_eq!(asked.into_message(), refused);
+            assert_eq!(branches_of(&company), "main");
+
+            // Agreed to once, and pushed there: that is its place from then on.
+            assert_eq!(publish(&repo, "feat").remote, "company");
+            let to = GitWriter::unconfirmed_push_destination(&path, "feat").unwrap();
+            assert_eq!(to.remote, "company");
+        }
+    }
+
+    /// The remote it started from is also the usual one, and the checked-out
+    /// branch pushes to another, as for a branch that tracks nothing.
+    #[test]
+    fn a_branch_only_started_from_the_usual_remote_is_asked_about_too() {
+        let (repo, origin, team) = two_remote_repo();
+        let path = repo_path(&repo);
+        git_in(repo.path(), &["push", "-q", "origin", "main"]);
+        git_in(repo.path(), &["branch", "--track", "feat", "origin/main"]);
+        // `main` tracks nothing yet: one place is meant.
+        assert!(GitWriter::plan_push(&path, None, Some("feat"), false).is_ok());
+
+        git_in(repo.path(), &["push", "-q", "-u", "team", "main"]);
+        let refused = GitWriter::push(&path, None, Some("feat"), false)
+            .unwrap_err()
+            .into_message();
+        for named in ["only started from origin/main", "`main` pushes to team."] {
+            assert!(refused.contains(named), "{refused}");
+        }
+        assert_eq!(branches_of(&origin), "main");
+
+        // A setting of its own is an answer.
+        git_in(repo.path(), &["config", "branch.feat.pushRemote", "team"]);
+        GitWriter::push(&path, None, Some("feat"), false).expect("a push");
+        assert_eq!(branches_of(&team), "feat\nmain");
+    }
+
+    /// Git allows `;`, `$`, `(` and `'` in a branch's name, and a person pastes the
+    /// command into a shell.
+    #[test]
+    fn the_commands_a_refusal_gives_are_quoted_for_a_shell() {
+        let (repo, _origin, _team) = two_remote_repo();
+        git_in(repo.path(), &["push", "-q", "-u", "team", "main"]);
+        git_in(repo.path(), &["branch", "--no-track", "x;y$(z)"]);
+        let refused = GitWriter::plan_push(&repo_path(&repo), None, Some("x;y$(z)"), false)
+            .unwrap_err()
+            .into_message();
+        for remote in ["origin", "team"] {
+            let command = format!("`git config 'branch.x;y$(z).pushRemote' {remote}`");
+            assert!(refused.contains(&command), "{refused}");
+        }
+    }
+
     /// The setting the refusal above recommends, and the one for the whole
     /// checkout, decide where the first push of the checked-out branch goes.
     #[test]
@@ -15228,6 +15456,184 @@ mod tests {
             ],
         );
         assert!(refused().contains("somewhere else"), "{}", refused());
+    }
+
+    /// `git push origin feat` writes `main` when git's configuration maps the
+    /// branch to it. No push that names the branch goes there, whichever way it
+    /// is planned.
+    #[test]
+    fn a_push_that_would_land_on_another_branch_is_refused() {
+        let start = || {
+            let origin = init_bare();
+            let repo = init_repo_with_commit();
+            let url = origin.path().to_str().unwrap();
+            git_in(repo.path(), &["remote", "add", "origin", url]);
+            git_in(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+            git_in(repo.path(), &["checkout", "-q", "-b", "feat"]);
+            git_in(repo.path(), &["config", "branch.feat.remote", "origin"]);
+            git_in(
+                repo.path(),
+                &["config", "branch.feat.merge", "refs/heads/main"],
+            );
+            git_in(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "unreviewed"],
+            );
+            (repo, origin)
+        };
+        for (key, value, why) in [
+            (
+                "push.default",
+                "upstream",
+                "to refs/heads/main (push.default)",
+            ),
+            (
+                "remote.origin.push",
+                "refs/heads/feat:refs/heads/main",
+                "to refs/heads/main (remote.origin.push)",
+            ),
+            (
+                "remote.origin.push",
+                "refs/heads/f*t:refs/heads/x*y",
+                "to refs/heads/xeay (remote.origin.push)",
+            ),
+            // Sent by the same name, and forced without a lease.
+            (
+                "remote.origin.push",
+                "+refs/heads/*:refs/heads/*",
+                "forces it",
+            ),
+        ] {
+            let (repo, origin) = start();
+            let path = repo_path(&repo);
+            git_in(repo.path(), &["config", key, value]);
+            for refused in [
+                GitWriter::unconfirmed_push_destination(&path, "feat").map(drop),
+                GitWriter::push_destination(&path, "feat").map(drop),
+                GitWriter::named_push_destination(&path, "origin", "feat").map(drop),
+                GitWriter::plan_push(&path, None, Some("feat"), false).map(drop),
+                GitWriter::plan_push(&path, Some("origin"), Some("feat"), false).map(drop),
+                GitWriter::plan_push(&path, Some("origin"), Some("feat"), true).map(drop),
+                GitWriter::push(&path, None, Some("feat"), false).map(drop),
+            ] {
+                let refused = refused.unwrap_err().into_message();
+                assert!(refused.contains(why), "{value}: {refused}");
+            }
+            assert_eq!(branches_of(&origin), "main");
+            assert_eq!(
+                git_text(origin.path(), &["rev-parse", "main"]).unwrap(),
+                git_text(repo.path(), &["rev-parse", "main"]).unwrap(),
+                "{value}: main did not move"
+            );
+        }
+
+        // The first push of the checked-out branch names it too.
+        let (repo, origin) = start();
+        let path = repo_path(&repo);
+        git_in(repo.path(), &["branch", "--unset-upstream"]);
+        git_in(
+            repo.path(),
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/main",
+            ],
+        );
+        let refused = GitWriter::push(&path, None, None, false).unwrap_err();
+        let refused = refused.into_message();
+        assert!(refused.contains("to refs/heads/main"), "{refused}");
+        assert_eq!(branches_of(&origin), "main");
+
+        // One that keeps the name, or that git does not apply to this branch, sends
+        // it to no other place.
+        let (repo, origin) = start();
+        let path = repo_path(&repo);
+        for refspec in [
+            "HEAD",
+            "HEAD:refs/for/main",
+            "refs/heads/release:refs/heads/prod",
+            "+refs/heads/wip/*:refs/heads/wip/*",
+            "refs/heads/*:refs/heads/*",
+            "refs/heads/feat:refs/heads/main",
+        ] {
+            git_in(
+                repo.path(),
+                &["config", "--add", "remote.origin.push", refspec],
+            );
+        }
+        let to = GitWriter::named_push_destination(&path, "origin", "feat").unwrap();
+        assert_eq!(to.remote, "origin");
+        GitWriter::push(&path, None, Some("feat"), false).expect("a push");
+        assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // Nor does an exclusion of another branch.
+        let (repo, origin) = start();
+        let path = repo_path(&repo);
+        for [key, value] in [
+            ["push.default", "upstream"],
+            ["remote.origin.push", "refs/heads/*:refs/heads/*"],
+            ["remote.origin.push", "^refs/heads/wip/*"],
+        ] {
+            git_in(repo.path(), &["config", "--add", key, value]);
+        }
+        GitWriter::push(&path, Some("origin"), Some("feat"), false).expect("a push");
+        assert_eq!(branches_of(&origin), "feat\nmain");
+
+        // One that renames or forces does not apply to a branch that is excluded.
+        for of_it in [
+            "refs/heads/feat:refs/heads/main",
+            "+refs/heads/*:refs/heads/*",
+        ] {
+            let (repo, origin) = start();
+            let path = repo_path(&repo);
+            for value in [of_it, "^refs/heads/feat"] {
+                git_in(
+                    repo.path(),
+                    &["config", "--add", "remote.origin.push", value],
+                );
+            }
+            GitWriter::push(&path, Some("origin"), Some("feat"), false).expect("a push");
+            assert_eq!(branches_of(&origin), "feat\nmain");
+        }
+
+        // A short name on the right side can be another ref of the remote's, and a branch
+        // that is excluded goes where `push.default` says.
+        for (settings, why) in [
+            (
+                &[["remote.origin.push", "refs/heads/feat:main"]][..],
+                "to main (remote.origin.push)",
+            ),
+            (
+                &[["remote.origin.push", "refs/heads/*:*"]],
+                "to the short name feat",
+            ),
+            (
+                // Git can still apply one with a `*` that renames to an excluded branch.
+                &[
+                    ["remote.origin.push", "refs/heads/*:refs/heads/x/*"],
+                    ["remote.origin.push", "^refs/heads/feat"],
+                ],
+                "to refs/heads/x/feat (remote.origin.push)",
+            ),
+            (
+                &[
+                    ["push.default", "upstream"],
+                    ["remote.origin.push", "refs/heads/*:refs/heads/*"],
+                    ["remote.origin.push", "^refs/heads/fe*"],
+                ],
+                "to refs/heads/main (push.default)",
+            ),
+        ] {
+            let (repo, origin) = start();
+            let path = repo_path(&repo);
+            for [key, value] in settings {
+                git_in(repo.path(), &["config", "--add", key, value]);
+            }
+            let refused = GitWriter::push(&path, Some("origin"), Some("feat"), false).unwrap_err();
+            let refused = refused.into_message();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(branches_of(&origin), "main");
+        }
     }
 
     #[test]
@@ -18146,6 +18552,11 @@ mod bound_to_checked_state {
         )
         .unwrap();
         assert_eq!(kept.trim(), newer);
+
+        // The command is for a shell.
+        let said = keep_commit_made_since_landing(p, "x;y", &landed, &newer).unwrap();
+        let command = format!("run: git branch 'x;y' {newer}");
+        assert!(said.ends_with(&command), "{said}");
     }
 
     /// A refused `symbolic-ref HEAD` read is not "HEAD is detached": the

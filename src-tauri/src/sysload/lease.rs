@@ -504,10 +504,15 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
         .map(LeaseRecord::bounded)
 }
 
-/// The programs the app links into [`bin_dir`]. The wrapper knows more
-/// (`hooks::lease_wrapper::PROGRAMS`); those are linked only while
-/// `host_load_leases.shell_shim` is on, see [`sync_extra_links`].
+/// The programs the app links into [`bin_dir`], each only when it is installed.
+/// The wrapper knows more (`hooks::lease_wrapper::PROGRAMS`); those are linked
+/// only while `host_load_leases.shell_shim` is on, see [`sync_extra_links`].
 pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+
+/// The link in [`bin_dir`] that is always there and that nobody runs. It says
+/// which hook the others point at, so one for a tool that is installed later
+/// can be made where neither `cargo` nor `go` was.
+pub const HOOK_LINK: &str = ".waylode-hook";
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a
@@ -746,14 +751,29 @@ fn link_problem(link: &Path, want: Option<&Path>) -> Option<String> {
     }
 }
 
+/// Of [`HOOK_LINK`] and [`LINKED_PROGRAMS`], the links that are in `bin`.
+fn links_there(bin: &Path) -> Vec<PathBuf> {
+    std::iter::once(HOOK_LINK)
+        .chain(LINKED_PROGRAMS)
+        .map(|name| bin.join(name))
+        .filter(|link| link.symlink_metadata().is_ok())
+        .collect()
+}
+
 /// Why the links in `bin` do not work, or `None` when every one resolves to a
 /// file (a dangling link is not a link) that answers `--version` as a
-/// build-lease wrapper and, where `hook` is known, to that binary.
+/// build-lease wrapper and, where `hook` is known, to that binary. A program
+/// that has no link is not a problem, since one that is not installed gets
+/// none; a folder with no link at all is.
 pub fn links_problem(bin: &Path, hook: Option<&Path>) -> Option<String> {
     let want = hook.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-    LINKED_PROGRAMS
+    let links = links_there(bin);
+    if links.is_empty() {
+        return link_problem(&bin.join(HOOK_LINK), want.as_deref());
+    }
+    links
         .iter()
-        .find_map(|name| link_problem(&bin.join(name), want.as_deref()))
+        .find_map(|link| link_problem(link, want.as_deref()))
 }
 
 /// `PATH` with `bin` first, once: an entry already there is moved to the
@@ -770,7 +790,7 @@ pub fn path_with_bin_first(bin: &Path, existing: Option<&std::ffi::OsStr>) -> st
 /// wrapper: `PATH` led by [`bin_dir`] and `GITPULSE_LEASE_BIN`. `None` for a
 /// value means "remove it": a stale one inherited from a parent GitPulse must
 /// not claim a gate this session does not have. Nothing is added unless the
-/// links exist, so a session is never pointed at a folder with nothing in it.
+/// app has made its links and they work.
 pub fn launch_env(
     config_dir: Option<&Path>,
     existing_path: Option<&std::ffi::OsStr>,
@@ -840,6 +860,9 @@ pub fn agent_launch_env(
             .iter()
             .any(|(name, value)| *name == "PATH" && value.is_some());
         let shim = usable && crate::tool_config::lease_shell_shim_enabled();
+        if let (true, Some(path)) = (usable, &existing_path) {
+            link_installed(&bin_dir(config), path);
+        }
         sync_extra_links(&bin_dir(config), existing_path.as_deref(), shim);
         vars.extend(crate::hooks::lease_shim::launch_env(
             config,
@@ -876,6 +899,10 @@ pub fn apply_agent_launch_env(command: &mut std::process::Command) {
 /// wrong or missing one by rename so a build never finds the folder half made.
 /// `Err` says what could not be done; links already right are left alone.
 ///
+/// Only a program that is on `path` is linked, and the link of one that is not
+/// is taken away: `command -v go` would find it, and running it is exit 127.
+/// One installed later gets its link from [`link_installed`].
+///
 /// `hook` must answer `--version` as a build-lease wrapper ([`check_hook`]).
 /// When it does not, nothing is linked to it, and every link already in the
 /// folder that certainly does not reach a wrapper is removed: a session whose
@@ -886,7 +913,7 @@ pub fn apply_agent_launch_env(command: &mut std::process::Command) {
 /// nothing: a probe that did not run is not grounds to take a working link
 /// away, nor to make one.
 #[cfg(unix)]
-pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
+pub fn ensure_links(config_dir: &Path, hook: &Path, path: &std::ffi::OsStr) -> Result<(), String> {
     let bin = bin_dir(config_dir);
     std::fs::create_dir_all(config_dir)
         .map_err(|e| format!("cannot create {}: {e}", config_dir.display()))?;
@@ -911,7 +938,10 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
     if let Some(why) = why {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
-        for name in LINKED_PROGRAMS.into_iter().chain(extra_programs()) {
+        for name in std::iter::once(HOOK_LINK)
+            .chain(LINKED_PROGRAMS)
+            .chain(extra_programs())
+        {
             let link = bin.join(name);
             if link.symlink_metadata().is_err()
                 || !matches!(link_state(&link, None), LinkState::Broken(_))
@@ -919,6 +949,8 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
                 continue;
             }
             match std::fs::remove_file(&link) {
+                // No build runs through it, so it is not worth a word.
+                Ok(()) if name == HOOK_LINK => {}
                 Ok(()) => removed.push(name),
                 Err(error) => kept.push(format!("{}: {error}", link.display())),
             }
@@ -938,10 +970,82 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         }
         return Err(message);
     }
+    put_link(&bin, HOOK_LINK, hook)?;
     for name in LINKED_PROGRAMS {
-        put_link(&bin, name, hook)?;
+        if installed_on(name, path, &bin, hook) {
+            put_link(&bin, name, hook)?;
+        } else {
+            drop_link(&bin, name)?;
+        }
     }
     Ok(())
+}
+
+/// Whether `path` has a program called `name` besides the wrapper's own links.
+#[cfg(unix)]
+fn installed_on(name: &str, path: &std::ffi::OsStr, bin: &Path, hook: &Path) -> bool {
+    let skip = [bin.to_path_buf()];
+    crate::hooks::lease_wrapper::resolve_program(name, path, &skip, hook).is_some()
+}
+
+/// The `PATH` that says whether a build tool is installed when no agent's own
+/// is at hand: this process's, with the login shell's and the usual folders an
+/// app started from the desktop does not have.
+#[cfg(unix)]
+pub fn installed_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    crate::engine::process::extended_child_path(path.as_deref(), home.as_deref())
+        .or(path)
+        .unwrap_or_default()
+}
+
+/// The hook the links in `bin` point at. A folder made by an app from before
+/// [`HOOK_LINK`] has only the others.
+#[cfg(unix)]
+fn linked_hook(bin: &Path) -> Option<PathBuf> {
+    links_there(bin)
+        .iter()
+        .find_map(|link| std::fs::read_link(link).ok())
+}
+
+/// Links `cargo` or `go` when it is on `path` and has no link yet, which is how
+/// one installed after the app started takes slots from the next agent on. Adds
+/// nothing unless every link in `bin` works ([`links_problem`]): sessions that
+/// already run have the folder on `PATH`, and a build through a hook that is
+/// not verified may exit 0 without having run. Takes nothing away: the folder
+/// is shared, and another session's `PATH` may have what this one lacks.
+///
+/// Best effort: a failure is logged, and that program then runs unleased.
+#[cfg(unix)]
+pub fn link_installed(bin: &Path, path: &std::ffi::OsStr) {
+    let Some(hook) = linked_hook(bin) else {
+        return;
+    };
+    if let Some(why) = links_problem(bin, None) {
+        log::warn!(target: "leases", "no lease link was added: {why}");
+        return;
+    }
+    for name in LINKED_PROGRAMS {
+        if bin.join(name).symlink_metadata().is_ok() || !installed_on(name, path, bin, &hook) {
+            continue;
+        }
+        if let Err(why) = put_link(bin, name, &hook) {
+            log::warn!(target: "leases", "{name} has no lease link: {why}");
+        }
+    }
+}
+
+/// Takes `bin/name` away, if it is there.
+#[cfg(unix)]
+fn drop_link(bin: &Path, name: &str) -> Result<(), String> {
+    let link = bin.join(name);
+    match std::fs::remove_file(&link) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {error}", link.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Points `bin/name` at `hook` by rename. Two agents may launch at once, so no
@@ -976,8 +1080,8 @@ fn extra_programs() -> impl Iterator<Item = &'static str> {
         .filter(|name| !LINKED_PROGRAMS.contains(name))
 }
 
-/// Links the rest of what the wrapper knows, beside the `cargo` link and to the
-/// same hook, for an agent whose PATH is `path`; with `on` false, takes every
+/// Links the rest of what the wrapper knows, to the hook the other links point
+/// at, for an agent whose PATH is `path`; with `on` false, takes every
 /// such link away.
 ///
 /// Only a program that is on `path` is linked. A link to one that is not
@@ -988,24 +1092,15 @@ fn extra_programs() -> impl Iterator<Item = &'static str> {
 /// keeps the link it had. The agent is launched either way.
 #[cfg(unix)]
 pub fn sync_extra_links(bin: &Path, path: Option<&std::ffi::OsStr>, on: bool) {
-    let hook = std::fs::read_link(bin.join(LINKED_PROGRAMS[0])).ok();
-    let skip = [bin.to_path_buf()];
+    let hook = linked_hook(bin);
     for name in extra_programs() {
         let wanted = match (&hook, path) {
-            (Some(hook), Some(path)) if on => {
-                crate::hooks::lease_wrapper::resolve_program(name, path, &skip, hook).map(|_| hook)
-            }
+            (Some(hook), Some(path)) if on => installed_on(name, path, bin, hook).then_some(hook),
             _ => None,
         };
-        let link = bin.join(name);
         let done = match wanted {
             Some(hook) => put_link(bin, name, hook),
-            None if std::fs::read_link(&link).is_ok() => match std::fs::remove_file(&link) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    Err(format!("cannot remove {}: {error}", link.display()))
-                }
-                _ => Ok(()),
-            },
+            None if std::fs::read_link(bin.join(name)).is_ok() => drop_link(bin, name),
             None => Ok(()),
         };
         if let Err(why) = done {
@@ -1049,7 +1144,7 @@ pub fn install_headless_links() {
     }
     let started = crate::supervisor::spawn_once("lease-links", "build lease links", || {
         let done = match (crate::path_layout::state_dir(), std::env::current_exe()) {
-            (Some(config), Ok(exe)) => fill_missing_links(&config, &exe),
+            (Some(config), Ok(exe)) => fill_missing_links(&config, &exe, &installed_path()),
             (None, _) => Err("no per-user config directory".into()),
             (_, Err(error)) => Err(format!("cannot locate this executable: {error}")),
         };
@@ -1062,18 +1157,29 @@ pub fn install_headless_links() {
     }
 }
 
-/// [`ensure_links`] to the hook beside `exe`, only where a link is missing or
-/// certainly broken: links another install made and that work are its own.
+/// [`ensure_links`] to the hook beside `exe`, only where there are no links or
+/// one is certainly broken: links another install made and that work are its
+/// own, and get only what [`link_installed`] adds. Links that could not be
+/// verified stay as they are.
+///
+/// Links to that same hook without [`HOOK_LINK`] are from a version that linked
+/// `cargo` and `go` whether or not they were installed. They are made anew
+/// once, which takes away the one that is not.
 #[cfg(unix)]
-fn fill_missing_links(config_dir: &Path, exe: &Path) -> Result<(), String> {
+fn fill_missing_links(config_dir: &Path, exe: &Path, path: &std::ffi::OsStr) -> Result<(), String> {
     let bin = bin_dir(config_dir);
-    let broken = LINKED_PROGRAMS
+    let links = links_there(&bin);
+    let broken = links
         .iter()
-        .any(|name| matches!(link_state(&bin.join(name), None), LinkState::Broken(_)));
-    if !broken {
+        .any(|link| matches!(link_state(link, None), LinkState::Broken(_)));
+    let hook = hook_beside(exe);
+    let from_before = bin.join(HOOK_LINK).symlink_metadata().is_err()
+        && linked_hook(&bin).is_some_and(|linked| hook.as_ref() == Ok(&linked));
+    if !broken && !links.is_empty() && !from_before {
+        link_installed(&bin, path);
         return Ok(());
     }
-    ensure_links(config_dir, &hook_beside(exe)?)
+    ensure_links(config_dir, &hook?, path)
 }
 
 #[cfg(unix)]

@@ -181,6 +181,15 @@ function structCount(): number {
 }
 
 describe("documented counts match the code", () => {
+  // `claimPattern` needs a space after the number, so "658-handler" would go stale unseen.
+  it("states no count in a form these checks do not read", () => {
+    const hyphenated = /(?<![\d.])\d[\d,]*-(?:handler|command|view|field|contract|struct)s?\b/gi;
+    const unread = TRACKED_DOCS.flatMap((doc) =>
+      [...read(doc).matchAll(hyphenated)].map((match) => `${doc}: ${match[0]}`),
+    );
+    expect(unread, "write the count as a number, a space and the noun").toEqual([]);
+  });
+
   /**
    * A document that stops being read is indistinguishable from one whose
    * numbers are all correct, and that is how PROMO.md's absence turned into a

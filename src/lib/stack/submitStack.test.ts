@@ -13,7 +13,8 @@ import {
   STACK_NAV_END,
   STACK_NAV_START,
   stackCreateAction,
-  stackPushRemotes,
+  stackPushDestinations,
+  stackRetargetAction,
   stackReadNote,
   stackSyncRefusal,
   upsertStackNavigationBody,
@@ -261,6 +262,7 @@ describe("stack sync of rewritten branches", () => {
     suggestedTitle: branch,
   });
   const plain = { rootBranch: "main", items: [item("feat/a", null)] };
+  const at = (remote: string) => ({ remote, url: `https://example.test/${remote}/app.git` });
   const rewritten = {
     rootBranch: "main",
     items: [item("feat/a", null), item("feat/b", { remote: "team", dropped: 1 }), item("feat/c", { remote: "origin", dropped: 3 })],
@@ -286,12 +288,18 @@ describe("stack sync of rewritten branches", () => {
   it("opens each pull request from the remote its branch is pushed to", async () => {
     const published = { ...item("feat/d", null), needsPush: false };
     const plan = { rootBranch: "main", items: [...rewritten.items, published] };
-    const asked = vi.fn(async (_branch: string) => ({ remote: "fork" }));
-    const remotes = await stackPushRemotes(plan, asked);
-    // A force push goes to the remote it rewrites, and is not asked about.
-    expect(asked.mock.calls).toEqual([["feat/a"]]);
+    const asked = vi.fn(async (_branch: string, remote?: string) => at(remote ?? "fork"));
+    const destinations = await stackPushDestinations(plan, asked);
+    // With the URL, so that the push is refused once it would go anywhere else.
+    expect(destinations.get("feat/a")).toEqual(at("fork"));
+    // A force push goes to the remote it rewrites; the host can refuse it too.
+    expect(asked.mock.calls).toEqual([
+      ["feat/a", undefined],
+      ["feat/b", "team"],
+      ["feat/c", "origin"],
+    ]);
     const actions = plan.items.map((each) =>
-      stackCreateAction(plan, each, new Map(), { draft: false, pushedTo: remotes.get(each.branch) }),
+      stackCreateAction(plan, each, new Map(), { draft: false, pushedTo: destinations.get(each.branch)?.remote }),
     );
     expect(actions.map(({ head, head_remote }) => [head, head_remote])).toEqual([
       ["feat/a", "fork"],
@@ -303,10 +311,21 @@ describe("stack sync of rewritten branches", () => {
     expect(actions[0].body).toContain(STACK_NAV_START);
   });
 
+  it("moves an open pull request to its new base, and no other", () => {
+    const existingPr = { number: 7, base_ref: "old" } as StackPrPlanItem["existingPr"];
+    expect(stackRetargetAction({ ...item("feat/a", null), action: "update_base", existingPr })).toEqual({
+      kind: "edit",
+      number: 7,
+      base: "main",
+    });
+    expect(stackRetargetAction({ ...item("feat/a", null), action: "in_sync", existingPr })).toBeNull();
+    expect(stackRetargetAction(item("feat/a", null))).toBeNull();
+  });
+
   it("tells every branch that would be refused at once, and the same refusal once", async () => {
     const plan = { rootBranch: "main", items: ["feat/a", "feat/b", "feat/c", "feat/d"].map((branch) => item(branch, null)) };
-    const running = stackPushRemotes(plan, async (branch) => {
-      if (branch === "feat/b") return { remote: "origin" };
+    const running = stackPushDestinations(plan, async (branch) => {
+      if (branch === "feat/b") return at("origin");
       throw new Error(branch === "feat/a" ? "choose for feat/a" : "no remotes");
     });
     await expect(running).rejects.toThrow(/^choose for feat\/a\n\nno remotes$/);

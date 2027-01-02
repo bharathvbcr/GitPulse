@@ -38,7 +38,7 @@ describe("the cask", () => {
   });
 
   it("refuses a release without the DMG, a channel with no cask, and a bad version", () => {
-    expect(() => renderCask(template, "0.3.0", sums("0.2.9"))).toThrow(/no digest for Waylode_0\.3\.0_universal\.dmg/);
+    expect(() => renderCask(template, "0.3.0", sums("0.2.9"))).toThrow(/no digest for Waylode_0\.3\.0_aarch64\.dmg/);
     expect(() => renderCask(template, "0.3.0-nightly.20261221", sums("0.3.0"))).toThrow(/stable and beta/);
     expect(() => renderCask(template, "latest", sums("0.3.0"))).toThrow(/not a release version/);
   });

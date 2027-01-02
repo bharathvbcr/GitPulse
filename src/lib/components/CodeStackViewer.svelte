@@ -58,9 +58,10 @@
     planStackPrChain,
     describeStackForcePush,
     stackCreateAction,
-    stackPushRemotes,
+    stackPushDestinations,
     stackSyncRefusal,
     stackReadNote,
+    stackRetargetAction,
     type StackPrPlan,
     type StackPrPlanItem,
   } from "../stack/submitStack";
@@ -68,6 +69,7 @@
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
   import { checkPullRequestCreate, elsewhereNotice, readPushDestination, readWriteTarget, repositoryRef } from "../github/prActions";
+  import type { PushDestination } from "../repos/remotes";
   import { localBranchPullRequests } from "../github/branchPullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import PullRequestChip from "./github/PullRequestChip.svelte";
@@ -266,32 +268,39 @@
     try {
       // One branch that would be refused refuses the sync, before any is pushed.
       const pushedTo = push
-        ? await stackPushRemotes(plan, (branch) => readPushDestination(repoPath, branch, true))
-        : new Map<string, string>();
+        ? await stackPushDestinations(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))
+        : new Map<string, PushDestination>();
       const createAction = (item: StackPrPlanItem) =>
         stackCreateAction(plan, item, created, {
           title: stackPrTitles[item.branch],
           draft: stackPrDraft,
-          pushedTo: pushedTo.get(item.branch),
+          pushedTo: pushedTo.get(item.branch)?.remote,
         });
       const forcePush = push ? describeStackForcePush(plan) : null;
       if (forcePush && !(await askConfirm(forcePush))) return;
       // Every pull request is checked before the first push, so a refusal
-      // leaves none of the stack published.
+      // leaves none of the stack published. One that is moved to another base
+      // needs that base in the same repository, as a new one does.
       for (const item of plan.items) {
-        if (item.action !== "create" || created.has(item.branch)) continue;
+        const action = item.action === "create" && !created.has(item.branch) ? createAction(item) : stackRetargetAction(item);
+        if (!action) continue;
         submitProgress = `Checking ${item.branch} → ${item.baseBranch}…`;
-        await checkPullRequestCreate(repoPath, repository, createAction(item), pushedTo.has(item.baseBranch));
+        await checkPullRequestCreate(repoPath, repository, action, {
+          remote: pushedTo.get(item.baseBranch)?.remote,
+          inStack: plan.items.some((each) => each.branch === item.baseBranch),
+        });
       }
       for (const item of plan.items) {
-        if (push && item.needsPush) {
+        const to = pushedTo.get(item.branch);
+        if (to) {
           submitProgress = `Pushing ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal. A
-          // force push names the remote it rewrites, as the person agreed to.
+          // force push names the remote it rewrites, as the person agreed to. A
+          // plain one goes where it was going when it was checked, or nowhere.
           const pushed = item.rewrites
             ? await repoStore.push(item.rewrites.remote, item.branch, true, target)
-            : await repoStore.push(undefined, item.branch, false, target);
+            : await repoStore.push(to.remote, item.branch, false, target, to);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
@@ -302,15 +311,11 @@
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;
-        } else if (item.action === "update_base" && item.existingPr) {
-          const { number } = item.existingPr;
-          submitProgress = `Retargeting #${number} to ${item.baseBranch}…`;
-          await sendPrAction(
-            repoPath,
-            repository,
-            { kind: "edit", number, base: item.baseBranch },
-            `pr edit #${number} base ${item.baseBranch}`,
-          );
+        }
+        const retarget = stackRetargetAction(item);
+        if (retarget) {
+          submitProgress = `Retargeting #${retarget.number} to ${item.baseBranch}…`;
+          await sendPrAction(repoPath, repository, retarget, `pr edit #${retarget.number} base ${item.baseBranch}`);
           retargetedCount += 1;
         }
       }

@@ -164,6 +164,7 @@
   import DeliveryTimeline from "./DeliveryTimeline.svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
+  import { popoverTakesEscape } from "../ui/popover";
   import { liquidSelection } from "../ui/transitions";
   import { runTimelineRow, runTimelineRows } from "../github/runLifecycle";
   import { anyInFlight } from "../delivery/transitions";
@@ -492,6 +493,8 @@
       Boolean(target?.isContentEditable);
 
     if (e.key === "Escape") {
+      // One press closes one thing, and a popover stands in front of this list.
+      if (popoverTakesEscape()) return;
       if (isEditable) {
         target?.blur();
         e.preventDefault();

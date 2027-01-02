@@ -1030,6 +1030,28 @@ async fn exit_after_output(
         .unwrap_or_else(|_| ("closed its output while still running".into(), false))
 }
 
+/// Passes on what an agent's ssh prints on stderr: the host's own words, such as
+/// why it refused the start. The answer comes once all of it was read.
+fn relay_stderr(
+    stderr: Option<std::process::ChildStderr>,
+    msg_tx: &std::sync::mpsc::Sender<super::session::Msg>,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    if let Some(stderr) = stderr {
+        let msg_tx = msg_tx.clone();
+        let started = crate::supervisor::spawn_one_of_many("mavi-stderr", "mavi", move || {
+            super::session::read_lines(stderr, |line| {
+                let _ = msg_tx.send(super::session::Msg::Stderr(line));
+            });
+            let _ = done_tx.send(());
+        });
+        if let Err(why) = started {
+            log::warn!(target: "mavi", "what the host says cannot be read: {why}");
+        }
+    }
+    done_rx
+}
+
 /// Spawns a background driver thread running a `CodexAppServerClient` session
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_codex_driver(
@@ -1069,9 +1091,12 @@ pub(crate) fn spawn_codex_driver(
                     return;
                 }
             };
+            let mut said = relay_stderr(client.take_stderr(), &msg_tx);
             if let Err(err) = client.initialize().await {
                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                 client.shutdown().await;
+                // It goes ahead of the end, which nothing is read after.
+                let _ = tokio::time::timeout(EXIT_DRAIN, &mut said).await;
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
@@ -1088,6 +1113,7 @@ pub(crate) fn spawn_codex_driver(
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                     client.shutdown().await;
+                    let _ = tokio::time::timeout(EXIT_DRAIN, &mut said).await;
                     let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                     return;
                 }
@@ -1260,6 +1286,7 @@ pub(crate) fn spawn_codex_driver(
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
+            let _ = tokio::time::timeout(EXIT_DRAIN, &mut said).await;
             let _ = msg_tx.send(super::session::Msg::Exit(exit));
         });
     })
@@ -1267,6 +1294,23 @@ pub(crate) fn spawn_codex_driver(
     ready_rx
         .recv()
         .map_err(|_| "Codex driver exited before reporting startup status.".to_string())?
+}
+
+/// Passes on what an ACP agent that did not start printed on stderr, such as why
+/// its host refused it. Its queue stays open after the end, so this always takes
+/// [`EXIT_DRAIN`].
+async fn relay_failed_start(
+    client: &AcpClient,
+    msg_tx: &std::sync::mpsc::Sender<super::session::Msg>,
+) {
+    let _ = tokio::time::timeout(EXIT_DRAIN, async {
+        while let Some(event) = client.next_event().await {
+            if let AcpEvent::StderrLine(line) = event {
+                let _ = msg_tx.send(super::session::Msg::Stderr(line));
+            }
+        }
+    })
+    .await;
 }
 
 /// Spawns a background driver thread running an [`AcpClient`] session and
@@ -1314,6 +1358,7 @@ pub(crate) fn spawn_acp_driver(
             if let Err(err) = client.initialize().await {
                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                 client.shutdown().await;
+                relay_failed_start(&client, &msg_tx).await;
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
@@ -1322,6 +1367,7 @@ pub(crate) fn spawn_acp_driver(
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                     client.shutdown().await;
+                    relay_failed_start(&client, &msg_tx).await;
                     let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                     return;
                 }

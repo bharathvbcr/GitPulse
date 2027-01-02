@@ -35,10 +35,21 @@ describe("checking an ssh host", () => {
     expect(offersSaveHost("staging", true, true)).toBe(false);
     expect(offersSaveHost("  ", false, true)).toBe(false);
     const form = readFileSync(fileURLToPath(new URL("../components/mavi/MaviNewThread.svelte", import.meta.url)), "utf8");
-    expect(form).toContain("offersSaveHost(host, !!matchedRunner, runnersSupported)");
+    expect(form).toContain(
+      "offersSaveHost(host, !!matchedRunner || containerAliases.includes(host.trim()), runnersSupported)",
+    );
     expect(form).toContain("{#if canSaveHost && savingHost !== host.trim()}");
     expect(form).toContain("{:else if canSaveHost}");
     expect(form).not.toContain('probe?.kind === "host_key"');
+  });
+
+  it("counts an alias saved as a container as saved, and does not list it to run a thread on", () => {
+    const form = readFileSync(fileURLToPath(new URL("../components/mavi/MaviNewThread.svelte", import.meta.url)), "utf8");
+    const read = form.match(/listRunners\(\)\s*\.then\(\(list\) => \{([^}]*)\}\)/)?.[1];
+    expect(read, "how the form takes in the saved runners").toBeDefined();
+    const list = [{ alias: "staging" }, { alias: "sandbox", container: { image: "ubuntu" } }];
+    const held = new Function("list", `let runners, containerAliases; ${read}; return { runners, containerAliases };`)(list);
+    expect(held).toEqual({ runners: [{ alias: "staging" }], containerAliases: ["sandbox"] });
   });
 
   it("does not offer to save a host where that is always refused", () => {

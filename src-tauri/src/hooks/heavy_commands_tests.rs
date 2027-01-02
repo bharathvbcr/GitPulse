@@ -566,3 +566,75 @@ fn llvm_cov_report_clean_and_show_env_and_help_only_calls_are_never_leased() {
         assert!(leased(program, &args), "{program} {args:?} must lease");
     }
 }
+
+#[test]
+fn a_call_that_may_never_end_is_never_leased_and_one_with_a_limit_is() {
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+    for line in [
+        "cargo miri run",
+        "cargo +nightly miri r --bin server",
+        "cargo llvm-cov run",
+        "cargo llvm-cov --no-report r",
+        "cargo fuzz run parse",
+        "cargo +nightly fuzz run parse corpus -- -max_len=64",
+        // libFuzzer's own way to write "no limit".
+        "cargo fuzz run parse -- -max_total_time=0 -runs=-1",
+        "go test -fuzz=FuzzParse",
+        "go test -fuzz FuzzParse ./parse",
+        "go test -v -run NONE -fuzz=FuzzParse",
+        "go test -c=false -fuzz=FuzzParse",
+        "go test -run -c -fuzz=FuzzParse",
+        "go test -fuzz=FuzzParse -args -c",
+        "go test -fuzz=FuzzParse -run -fuzztime=10s",
+        "go test ./parse --fuzz=. -run NONE",
+        "go test -test.fuzz=FuzzParse",
+        "go test -fuzz=FuzzParse -fuzztime=0s",
+        // After -args the words are the test binary's.
+        "go test -fuzz=FuzzParse -args -fuzztime=10s",
+        "go test -fuzz=FuzzParse -- -test.fuzztime=10s",
+        "go test -fuzz=FuzzParse -args corpus -test.fuzztime=10s",
+        // The last of a repeated flag counts.
+        "go test -fuzz= -fuzz=FuzzParse",
+        "go test -fuzz=FuzzParse -fuzztime=10s -fuzztime=0s",
+        "go test -fuzz=FuzzParse -fuzztime=10s -args -test.fuzztime=0x",
+    ] {
+        let argv = words(line);
+        assert!(!leased(&argv[0], &argv[1..]), "{line} must not lease");
+        // It is as heavy as it was: only the slot is not taken.
+        assert_eq!(
+            classify(line).heavy.map(|hit| hit.leased),
+            Some(false),
+            "{line}"
+        );
+    }
+    for line in [
+        "cargo miri test",
+        "cargo llvm-cov --bin run",
+        "cargo llvm-cov nextest",
+        "cargo fuzz build",
+        "cargo fuzz cmin parse",
+        "cargo fuzz run parse -- -max_total_time=60",
+        "cargo fuzz run parse -- -runs=1000",
+        "go test -run=FuzzParse ./...",
+        "go test -run -fuzz=FuzzParse",
+        "go test -c -fuzz=FuzzParse",
+        "go test -fuzz FuzzParse -c=true ./parse",
+        "go test -fuzz=FuzzParse -run -fuzztime=0s -fuzztime 10s",
+        "go test -fuzz= ./...",
+        "go test -fuzz=FuzzParse -fuzztime=30s",
+        "go test -fuzz FuzzParse -fuzztime 1000x",
+        "go test ./... -args -fuzz=x",
+        "go test -fuzz=FuzzParse -args -test.fuzztime=1x",
+        "go test -fuzz=FuzzParse -args --test.fuzztime 1x",
+        "go test -fuzz=FuzzParse -fuzz=",
+        "go test -fuzz=FuzzParse -fuzztime=0s -fuzztime=10s",
+    ] {
+        let argv = words(line);
+        assert!(leased(&argv[0], &argv[1..]), "{line} must lease");
+        assert_eq!(
+            classify(line).heavy.map(|hit| hit.leased),
+            Some(true),
+            "{line}"
+        );
+    }
+}

@@ -165,7 +165,7 @@ export function buildUpdateMeta({
   version,
   channel,
   checksumsPath,
-  repo = "bharathvbcr/GitPulse",
+  repo = "bharathvbcr/WayLode",
   pubDate = new Date().toISOString(),
 }) {
   const cleanVersion = version.replace(/^v/, "");
@@ -285,7 +285,7 @@ export function main(argv = process.argv.slice(2)) {
   const version = typeof args.version === "string" ? args.version.replace(/^v/, "") : "";
   const checksumsPath = typeof args.checksums === "string" ? path.resolve(args.checksums) : "";
   const outDir = typeof args["out-dir"] === "string" ? path.resolve(args["out-dir"]) : "";
-  const repo = typeof args.repo === "string" ? args.repo : "bharathvbcr/GitPulse";
+  const repo = typeof args.repo === "string" ? args.repo : "bharathvbcr/WayLode";
   if (!version || !checksumsPath || !outDir) {
     throw new Error(
       "Usage: sign-manifest.mjs --version <v> --checksums <path> --out-dir <dir> [--channel stable|preview] [--repo owner/repo] [--tauri-conf path] | --verify --manifest <path> [--sig <path>] | --check-config",

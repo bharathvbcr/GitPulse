@@ -58,9 +58,14 @@ describe("overflow arrows on chrome scrollers", () => {
 });
 
 describe("the bars a virtual list draws on macOS", () => {
-  it("measures the sideways one again when other rows are drawn", () => {
+  // Both run in harness/scroll-cue.html, which this suite does not load.
+  it("measures the sideways one again when the drawn rows change width, whatever changed it", () => {
     const list = read("lib/components/VirtualList.svelte");
-    expect(list).toContain("contentWidth ? { rowSlots, items } : null");
-    expect(list).toContain('axis="x" revision={drawnWidth}');
+    expect(list).toMatch(/const el = band;\s*if \(!el \|\| !contentWidth\) return;\s*return observeResize\(el, /);
+    expect(list).toContain('axis="x" revision={bandWidth}');
+  });
+
+  it("gives rows laid out in normal flow a wrapper whose height can be observed", () => {
+    expect(read("lib/components/VirtualList.svelte")).toContain('class={contentWidth ? "w-max min-w-full" : "w-full"}');
   });
 });

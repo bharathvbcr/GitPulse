@@ -5,6 +5,7 @@ import { planForcePush } from "../branches/forcePush";
 import type { BranchInfo } from "../branches/types";
 import type { GitHubContext, PrAction, PullRequestDetail, PullRequestInfo } from "../github/types";
 import { pullRequestsByHead } from "../github/pullRequestMatch";
+import type { PushDestination } from "../repos/remotes";
 import { formatError } from "../ui/formatError";
 import type { StackedBranchNode } from "./types";
 
@@ -272,27 +273,28 @@ export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; fo
 }
 
 /**
- * The remote each branch of the plan is pushed to, by branch, asked before the
- * first push. `destination` rejects for a branch the host would not push; those
- * refusals are told together, so that one round of settings answers them all.
+ * Where each branch of the plan is pushed to, by branch, asked before the
+ * first push; the pushes are then held to it. A force push names the remote it rewrites, and is asked about too.
+ * `destination` rejects for a branch the host would not push; those refusals are
+ * told together, so that one round of settings answers them all.
  */
-export async function stackPushRemotes(
+export async function stackPushDestinations(
   plan: StackPrPlan,
-  destination: (branch: string) => Promise<{ remote: string }>,
-): Promise<Map<string, string>> {
-  const remotes = new Map<string, string>();
+  destination: (branch: string, remote?: string) => Promise<PushDestination>,
+): Promise<Map<string, PushDestination>> {
+  const destinations = new Map<string, PushDestination>();
   const refused = new Map<string, unknown>();
   for (const { branch, needsPush, rewrites } of plan.items) {
     if (!needsPush) continue;
     try {
-      remotes.set(branch, rewrites ? rewrites.remote : (await destination(branch)).remote);
+      destinations.set(branch, await destination(branch, rewrites?.remote));
     } catch (error) {
       refused.set(formatError(error, "stack"), error);
     }
   }
   if (refused.size === 1) throw [...refused.values()][0];
   if (refused.size > 1) throw new Error([...refused.keys()].join("\n\n"));
-  return remotes;
+  return destinations;
 }
 
 /**
@@ -314,6 +316,12 @@ export function stackCreateAction(
     ...(choices.pushedTo ? { head_remote: choices.pushedTo } : {}),
     draft: choices.draft,
   };
+}
+
+/** The edit that moves an item's open pull request to its new base, or null when it stays. */
+export function stackRetargetAction(item: StackPrPlanItem): Extract<PrAction, { kind: "edit" }> | null {
+  if (item.action !== "update_base" || !item.existingPr) return null;
+  return { kind: "edit", number: item.existingPr.number, base: item.baseBranch };
 }
 
 /** The confirmation for the plan's force pushes, or null when it has none. */

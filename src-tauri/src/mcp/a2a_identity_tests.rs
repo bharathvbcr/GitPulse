@@ -1509,10 +1509,10 @@ fn a_reply_from_the_app_names_every_agent_it_did_not_reach() {
     assert_eq!(worker.pending(), 2);
 }
 
-/// The mailbox of a session that is over takes the message, and nobody reads it until the session is
-/// resumed. The app says so of each such agent, whether it is the first recipient or a later one.
+/// The mailbox of a session that is not running takes the message, and nobody reads it until the
+/// session is resumed. The app says so of each such agent, the first recipient or a later one.
 #[test]
-fn a_reply_from_the_app_says_which_agents_session_is_over() {
+fn a_reply_from_the_app_says_which_agents_were_not_seen_running() {
     let (_dir, repo) = trusted_git_repo();
     let worker = Agent::join(&repo, "1d000014-0000-4000-8000-000000000001", json!({}));
     let gone = Agent::join(&repo, "1d000014-0000-4000-8000-000000000002", json!({}));
@@ -1531,7 +1531,7 @@ fn a_reply_from_the_app_says_which_agents_session_is_over() {
         ))
         .expect("reply")
     };
-    let over = format!("The session of {gone_id} is over");
+    let over = format!("No session of {gone_id} was seen running");
     let alone = reply("t-over", &gone_id);
     assert_eq!(alone.delivery_outcome.as_deref(), Some("requires_resume"));
     assert!(alone.note.is_some_and(|note| note.contains(&over)));

@@ -1,8 +1,8 @@
 # Builds and stages the installers of one commit: a four-runner matrix for
-# Linux and Windows, and three jobs for macOS (one frontend build, the two
-# architectures compiled side by side, one bundle). Called by release.yml (a v*
-# tag) and nightly.yml (a dated nightly), so the two ship the same bundles
-# built the same way.
+# Linux and Windows, and three jobs for macOS on Apple silicon (one frontend
+# build, one compile, one bundle). Called by release.yml (a v* tag) and
+# nightly.yml (a dated nightly), so the two ship the same bundles built the
+# same way.
 #
 # Nothing here can write to GitHub or read a secret: every job holds a read-only
 # token, tauri-action gets no release inputs, and the installers leave as
@@ -238,26 +238,16 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 
-  # macOS is built as three jobs, not as a leg of the matrix above. One job
-  # building `--target universal-apple-darwin` compiles the two architectures
-  # one after the other: 189m05s in release run 47635513607 of the core
-  # repository, where these jobs were first written and measured. Compiled side
-  # by side they cost the slower of the two instead of the sum. Two probe runs
-  # on 2026-12-06 (macos-latest, Apple M1 (Virtual), 3 CPUs, cold): in
-  # 47675613703 the two compile jobs took 116.6 and 98.2 minutes, and in
-  # 47702893706, which ran these three jobs as the core release.yml has them,
-  # 88.9 and 94.8 minutes, with 0.8 for the frontend job before them and 1.7 for
-  # the bundle job after. Runner speed varies that much between runs, so read it
-  # as "the slower architecture, not both", not as a number of minutes. Three
-  # jobs also wait for a macOS runner three times: in the second probe the
-  # compile jobs started 12 and 19 minutes after the frontend job ended, while
-  # other macOS jobs of that repository ran.
+  # macOS ships for Apple silicon only. It is built as three jobs, not as a leg
+  # of the matrix above: the frontend, the compile, and the bundle, so a failed
+  # bundle is repeated in minutes instead of after another compile. Two probe
+  # runs on 2026-12-06 (macos-latest, Apple M1 (Virtual), 3 CPUs, cold) took
+  # 88.9 and 116.6 minutes for the slower compile. Runner speed varies that much
+  # between runs.
   #
-  # The frontend is built once and handed to both compiles. Every `vite build`
-  # stamps its output with a fresh random build id (scripts/app-version.mjs), so
-  # two builds give two sets of file names, and each architecture would embed
-  # its own frontend: the first probe did exactly that, and 254 of the 303
-  # embedded asset names differed between the two halves of one app.
+  # The compile gets the frontend as an artifact and proves it did not rebuild
+  # it: every `vite build` stamps its output with a fresh random build id
+  # (scripts/app-version.mjs).
   macos-frontend:
     name: Build Frontend (macOS)
     permissions:
@@ -320,7 +310,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        triple: [aarch64-apple-darwin, x86_64-apple-darwin]
+        triple: [aarch64-apple-darwin]
     runs-on: macos-latest
     # Cold, with the release profile's single codegen unit. The slowest of the
     # four compile jobs in the two probe runs took 116.6 minutes on 2026-12-06,
@@ -416,7 +406,7 @@ jobs:
           import { declaredBinaryNames } from "./scripts/check-release-assets.mjs";
 
           const triple = process.env.TRIPLE;
-          const expected = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64" }[triple];
+          const expected = { "aarch64-apple-darwin": "arm64" }[triple];
           if (!expected) throw new Error(`Unknown macOS target: ${triple}`);
           const dir = path.join("src-tauri", "target", triple, "release");
           const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
@@ -488,31 +478,24 @@ jobs:
       - name: Download The Binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: macos-bins-*
+          name: macos-bins-aarch64-apple-darwin
           path: ${{ runner.temp }}/bins
 
-      # The call Tauri makes for the main binary in a universal build, made
-      # through the repository's lipo wrapper (scripts/bin/lipo), which stitches
-      # every other [[bin]] from it and fails when one was not built.
-      - name: Stitch The Universal Binaries
+      # A tar restores the executable bit, which an artifact upload drops.
+      - name: Unpack The Binaries
         run: |
           set -euo pipefail
-          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-            mkdir -p "src-tauri/target/$triple/release"
-            tar -xf "$RUNNER_TEMP/bins/macos-bins-$triple/bins.tar" -C "src-tauri/target/$triple/release"
-          done
-          main=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).mainBinaryName')
-          out=src-tauri/target/universal-apple-darwin/release
+          out=src-tauri/target/aarch64-apple-darwin/release
           mkdir -p "$out"
-          scripts/bin/lipo -create -output "$out/$main" "src-tauri/target/aarch64-apple-darwin/release/$main" "src-tauri/target/x86_64-apple-darwin/release/$main"
+          tar -xf "$RUNNER_TEMP/bins/bins.tar" -C "$out"
           for file in "$out"/*; do
             [ -f "$file" ] || continue
             archs=$(lipo -archs "$file")
             echo "$(basename "$file"): $archs"
-            case "$archs" in
-              "x86_64 arm64"|"arm64 x86_64") ;;
-              *) echo "::error::$file is not universal ($archs)."; exit 1 ;;
-            esac
+            if [ "$archs" != arm64 ]; then
+              echo "::error::$file is $archs, expected arm64."
+              exit 1
+            fi
           done
 
       # `tauri bundle` packages what is already in the target directory: it
@@ -523,15 +506,15 @@ jobs:
           set -euo pipefail
           read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
           echo "Extra tauri bundle args: ${extra[*]:-(none)}"
-          bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
+          bun tauri bundle --target aarch64-apple-darwin ${extra[@]+"${extra[@]}"}
 
-      - name: Inspect macOS Universal App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+      - name: Inspect macOS App Bundle
+        run: node scripts/check-release-assets.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waylode.app --arm64
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
       - name: Verify waylode-ptyd Release Symbols
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd
+        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/aarch64-apple-darwin/release/waylode-ptyd
 
       - name: Stage Release Installers
         run: |
@@ -542,11 +525,11 @@ jobs:
           const outDir = path.join(process.env.RUNNER_TEMP, "release-assets");
           fs.mkdirSync(outDir, { recursive: true });
           const version = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
-          const dmg = path.join("src-tauri/target/universal-apple-darwin/release/bundle/dmg", `Waylode_${version}_universal.dmg`);
+          const dmg = path.join("src-tauri/target/aarch64-apple-darwin/release/bundle/dmg", `Waylode_${version}_aarch64.dmg`);
           if (!fs.existsSync(dmg)) throw new Error(`Missing macOS DMG: ${dmg}`);
           fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
-          const macosBundleDir = "src-tauri/target/universal-apple-darwin/release/bundle/macos";
-          const appTar = path.join(outDir, `Waylode_${version}_universal.app.tar.gz`);
+          const macosBundleDir = "src-tauri/target/aarch64-apple-darwin/release/bundle/macos";
+          const appTar = path.join(outDir, `Waylode_${version}_aarch64.app.tar.gz`);
           execFileSync("tar", ["-czf", appTar, "-C", macosBundleDir, "Waylode.app"], {
             stdio: "inherit",
             env: { ...process.env, COPYFILE_DISABLE: "1" },

@@ -10,6 +10,7 @@ import {
   maviNewThreadDraftKey,
   MAX_PERSISTED_ATTACHMENTS,
   prCreateDraftKey,
+  prEditDraftKey,
   prReplyDraftKey,
   prReviewDraftKey,
   resolveSessionStorage,
@@ -18,6 +19,7 @@ import {
   type DiffCommentDraft,
   type MaviNewThreadDraft,
   type PullRequestCreateDraft,
+  type PullRequestEditDraft,
   type PullRequestReplyDraft,
   type PullRequestReviewDraft,
 } from "./composerDraftStore";
@@ -105,6 +107,22 @@ describe("composerDraftStore", () => {
     // Empty key is ignored safely.
     store.set("", { kind: "pr-review", body: "ignored" });
     expect(store.has("")).toBe(false);
+  });
+
+  it("keeps an unsaved pull request edit across a reload, apart for each GitHub repository", () => {
+    const storage = memoryStorage();
+    const key = prEditDraftKey("/repo", "acme/app", 12);
+    expect(prEditDraftKey("/repo", "fork/app", 12)).not.toBe(key);
+    const draft: PullRequestEditDraft = {
+      kind: "pr-edit", title: "New", base: "main", body: "Typed", before: { title: "Old", base: "main", body: "" },
+    };
+    const first = createComposerDraftStore({ storage });
+    first.set(key, draft);
+    first.flush();
+    const restored = createComposerDraftStore({ storage });
+    expect(restored.get<PullRequestEditDraft>(key)).toEqual(draft);
+    restored.follow("/repo", "/moved");
+    expect(restored.get(prEditDraftKey("/moved", "acme/app", 12))).toEqual(draft);
   });
 
   it("persists drafts via deferred write, flushes on demand / pagehide, and hydrates across reloads", () => {
@@ -311,6 +329,7 @@ describe("composerDraftStore", () => {
         badKind: { kind: "unknown", body: "nope" },
         badMavi: { kind: "mavi-new-thread", message: 123 },
         badPrCreate: { kind: "pr-create", title: "x" },
+        badPrEdit: { kind: "pr-edit", title: "x", base: "main", body: "y", before: { title: "x" } },
         emptyReview: { kind: "pr-review", body: "" },
         emptyReply: { kind: "pr-reply", body: "" },
         emptyDiff: { kind: "diff-comment", note: "" },
