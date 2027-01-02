@@ -41,7 +41,7 @@ export const ACCENTS: readonly Accent[] = [
   {
     id: "blue",
     label: "Blue",
-    rgb: { dark: [128, 158, 255], light: [48, 64, 175] },
+    rgb: { dark: [56, 189, 248], light: [48, 64, 175] },
   },
   {
     id: "violet",
@@ -81,7 +81,7 @@ export function accentFor(id: string): Accent {
   return ACCENTS.find((accent) => accent.id === id) ?? ACCENTS[0];
 }
 
-/** `"128 158 255"` — the channel form `rgb(var(--c-accent) / …)` expects. */
+/** `"56 189 248"` — the channel form `rgb(var(--c-accent) / …)` expects. */
 export function accentChannels(id: string, theme: Theme): string {
   return accentFor(id).rgb[theme].join(" ");
 }

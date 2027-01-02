@@ -240,7 +240,7 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
 describe("derive: accent and overrides", () => {
   it("leaves a legible accent exactly as given, and reports it as not adjusted", () => {
     const result = derive("dark");
-    expect(result.tokens["--c-accent"]).toBe("128 158 255");
+    expect(result.tokens["--c-accent"]).toBe("56 189 248");
     expect(result.report.find((entry) => entry.key === "--c-accent")?.adjusted).toBe(false);
   });
 
