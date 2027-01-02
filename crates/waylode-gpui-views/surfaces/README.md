@@ -40,6 +40,8 @@ Each folder is one part of the app as a crate of native views. They are members 
 
 **Controls.** Every control comes from `kit::widgets`, or has a role, a name, a Tab stop, a focus ring and a `debug_selector` of its own. Lists of unknown length are virtual (`uniform_list` or `list`). A whole view works from the keyboard.
 
+An element takes one tooltip: a second `.tooltip(...)` panics in GPUI, and so does a second hover style. `icon_button` already has one; use `icon_button_with_tip` for other words. Keep the keyboard alive when a focused control goes away with `kit::drag::keep_focus`. Panes are resized with `kit::drag::{splitter, on_split}`, lists of choices are `widgets::select` with `menu::OpenMenu`.
+
 **Going elsewhere.** A view emits `kit::SurfaceEvent` and does not know the other views.
 
 **Tests.** Drive the view through `kit::testing` (real clicks and keys) as well as testing the model. Test what a person would notice: what a press sends to the backend, that a failure is shown, that a stale answer is dropped.

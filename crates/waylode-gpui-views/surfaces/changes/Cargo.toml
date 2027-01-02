@@ -17,6 +17,7 @@ waylode-gpui-views = { workspace = true }
 waylode = { workspace = true, optional = true }
 waylode-explorer = { workspace = true }
 gpui = { workspace = true }
+regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 

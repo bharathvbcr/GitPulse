@@ -109,6 +109,23 @@ impl<V: 'static, E: Clone + 'static> Ui<'_, V, E> {
         self.settle();
     }
 
+    /// Drags an element by its middle, in a few moves as a hand does.
+    pub fn drag(&mut self, selector: &str, x: f32, y: f32) {
+        let bounds = self.cx.debug_bounds(leak(selector));
+        let from = bounds.unwrap_or_else(|| panic!("{selector} is not drawn"));
+        let (from, by) = (from.center(), point(px(x), px(y)));
+        let none = Modifiers::default();
+        self.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        for step in [0.3, 0.7, 1.] {
+            let at = from + by * step;
+            self.cx.simulate_mouse_move(at, MouseButton::Left, none);
+            self.settle();
+        }
+        self.cx
+            .simulate_mouse_up(from + by, MouseButton::Left, none);
+        self.settle();
+    }
+
     pub fn update<R>(&mut self, f: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R) -> R {
         let view = self.view.clone();
         let out = self

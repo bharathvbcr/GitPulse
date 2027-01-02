@@ -9,9 +9,9 @@
 //! was before the menu opened.
 
 use gpui::{
-    actions, anchored, deferred, div, prelude::*, px, App, Context, EventEmitter, FocusHandle,
-    Focusable, MouseDownEvent, Pixels, Point, Role, ScrollHandle, SharedString, Subscription,
-    Toggled, Window,
+    actions, anchored, deferred, div, prelude::*, px, App, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, MouseDownEvent, Pixels, Point, Role, ScrollHandle, SharedString,
+    Subscription, Toggled, Window,
 };
 
 use super::icon::{icon, Icon};
@@ -151,6 +151,8 @@ impl<T: Clone + 'static> Menu<T> {
         cx: &mut Context<Self>,
     ) -> Self {
         let before = window.focused(cx);
+        // A right click would go on to focus what is under the menu.
+        window.prevent_default();
         let focus = cx.focus_handle();
         let blur = cx.on_focus_out(&focus, window, |this, _, _, cx| {
             // Focus went elsewhere by itself: do not take it back.
@@ -354,5 +356,54 @@ impl<T: Clone + 'static> Render for Menu<T> {
                 .child(list),
         )
         .with_priority(2)
+    }
+}
+
+/// A menu that is open, if one is.
+pub struct OpenMenu<T: Clone + 'static> {
+    menu: Option<(Entity<Menu<T>>, Subscription)>,
+}
+
+impl<T: Clone + 'static> Default for OpenMenu<T> {
+    fn default() -> Self {
+        Self { menu: None }
+    }
+}
+
+impl<T: Clone + 'static> OpenMenu<T> {
+    /// Opens a menu of `V`, which hears what was chosen from it. `field` finds
+    /// this menu in `V`.
+    pub fn open<V: 'static>(
+        &mut self,
+        (label, entries): (impl Into<SharedString>, Vec<MenuEntry<T>>),
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        field: fn(&mut V) -> &mut Self,
+        chosen: fn(&mut V, T, &mut Window, &mut Context<V>),
+    ) {
+        let label = label.into();
+        let menu = cx.new(|cx| Menu::open(label, entries, at, window, cx));
+        let listen = cx.subscribe_in(&menu, window, move |this, menu, event, window, cx| {
+            let open = field(this);
+            // A menu that was replaced closes after the new one opened.
+            if open.menu.as_ref().is_some_and(|(open, _)| open == menu) {
+                open.menu = None;
+            }
+            cx.notify();
+            if let MenuEvent::Chose(value) = event {
+                chosen(this, value.clone(), window, cx);
+            }
+        });
+        self.menu = Some((menu, listen));
+        cx.notify();
+    }
+
+    pub fn close(&mut self) {
+        self.menu = None;
+    }
+
+    pub fn draw(&self) -> Option<Entity<Menu<T>>> {
+        self.menu.as_ref().map(|(menu, _)| menu.clone())
     }
 }

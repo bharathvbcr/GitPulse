@@ -48,6 +48,7 @@ pub struct DialogSpec {
     alternate: Option<SharedString>,
     destructive: bool,
     text: Option<(SharedString, String, Option<Check>)>,
+    placeholder: SharedString,
 }
 
 impl DialogSpec {
@@ -65,6 +66,7 @@ impl DialogSpec {
             alternate: None,
             destructive: false,
             text: None,
+            placeholder: SharedString::default(),
         }
     }
 
@@ -87,6 +89,18 @@ impl DialogSpec {
 
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    /// Other words for the answer that does nothing, such as "Keep editing".
+    pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.cancel = label.into();
+        self
+    }
+
+    /// What an empty text field shows.
+    pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
+        self.placeholder = text.into();
         self
     }
 
@@ -132,7 +146,11 @@ impl Dialog {
     pub fn open(spec: DialogSpec, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let before = window.focused(cx);
         let field = spec.text.as_ref().map(|(label, initial, _)| {
-            cx.new(|cx| TextField::new("dialog-field", label.clone(), cx).with_text(initial))
+            cx.new(|cx| {
+                TextField::new("dialog-field", label.clone(), cx)
+                    .placeholder(spec.placeholder.clone())
+                    .with_text(initial)
+            })
         });
         let listen = field.as_ref().map(|field| {
             cx.subscribe_in(
@@ -177,6 +195,21 @@ impl Dialog {
         self.problem = Some(problem.into());
         self.answered = false;
         cx.notify();
+    }
+
+    /// [`Self::refuse`], and the keyboard goes back to what was being answered.
+    pub fn refuse_in(
+        &mut self,
+        problem: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refuse(problem, cx);
+        let back = match &self.field {
+            Some(field) => field.focus_handle(cx),
+            None => self.cancel.clone(),
+        };
+        window.focus(&back, cx);
     }
 
     fn answer(&mut self, answer: DialogAnswer, window: &mut Window, cx: &mut Context<Self>) {
