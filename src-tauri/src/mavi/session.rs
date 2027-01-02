@@ -163,6 +163,50 @@ pub enum MaviPhase {
     Ended,
 }
 
+/// Runtime capabilities supported by a Mavi thread's backend.
+///
+/// For Claude and Codex threads these are statically known. For custom ACP
+/// agents, the driver updates them once `initialize` and `session/new` (or
+/// `session/load`) report the agent's advertised capabilities.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviCapabilities {
+    pub attachments: bool,
+    pub image_attachments: bool,
+    pub live_mode: bool,
+    pub live_model: bool,
+    pub resume: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_modes: Vec<String>,
+}
+
+impl MaviCapabilities {
+    pub(crate) fn default_for(backend: MaviBackend) -> Self {
+        match backend {
+            MaviBackend::Claude | MaviBackend::Codex => Self {
+                attachments: true,
+                image_attachments: true,
+                live_mode: true,
+                live_model: true,
+                resume: true,
+                available_models: Vec::new(),
+                available_modes: Vec::new(),
+            },
+            MaviBackend::Acp => Self {
+                attachments: true,
+                image_attachments: false,
+                live_mode: false,
+                live_model: false,
+                resume: false,
+                available_models: Vec::new(),
+                available_modes: Vec::new(),
+            },
+            MaviBackend::Manvi => Self::default(),
+        }
+    }
+}
+
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +248,8 @@ pub struct MaviSummary {
     /// The turn the thread will send itself after that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<MaviResume>,
+    /// Capabilities advertised by this thread's backend.
+    pub capabilities: MaviCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -472,6 +518,7 @@ struct Core {
     /// `turn_ends`): the phase stays `Idle`, but it is not between turns.
     own_turn: bool,
     limit: usage_limit::Limit,
+    capabilities: MaviCapabilities,
 }
 
 /// How long a turn of the agent's own may be silent before it is taken for
@@ -903,6 +950,8 @@ pub(crate) enum Msg {
     },
     /// The process group a backend driver started its agent in.
     Group(u32),
+    /// Updated runtime capabilities reported by an ACP backend driver.
+    Capabilities(MaviCapabilities),
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
     Drained(mpsc::Sender<()>),
@@ -1372,6 +1421,7 @@ impl Session {
                 reply: ReplyTracker::default(),
                 own_turn: false,
                 limit: usage_limit::Limit::default(),
+                capabilities: MaviCapabilities::default_for(MaviBackend::Claude),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
@@ -1466,6 +1516,7 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         _permit: Option<&crate::launch_guard::LaunchPermit>,
         cwd: String,
+        resume: Option<String>,
         guidance: Option<String>,
         emit: Emit,
         ties: ThreadTies,
@@ -1479,11 +1530,11 @@ impl Session {
             mode,
             model.clone(),
             emit,
-            None,
+            resume.clone(),
             ctrl_tx,
             ties,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, guidance, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, cwd, model, resume, guidance, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -1563,6 +1614,7 @@ impl Session {
                 reply: ReplyTracker::default(),
                 own_turn: false,
                 limit: usage_limit::Limit::default(),
+                capabilities: MaviCapabilities::default_for(backend),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
@@ -1890,6 +1942,7 @@ impl Session {
             launcher_id: self.ties.launcher_id.clone(),
             limit_resets_at_ms: core.limit.resets_at_ms(),
             resume: core.limit.shown(),
+            capabilities: core.capabilities.clone(),
         }
     }
 
@@ -2204,37 +2257,92 @@ impl Session {
             Some(aside) => format!("{}\n\n{aside}", text.trim_end()),
             None => text.to_owned(),
         };
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
-            return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
-            );
-        }
         self.hold_to_spend_caps(host.is_none())?;
-        let (line, timeline_attachments) = match &self.target {
-            MaviTarget::Local { root } => {
-                wire::user_message_with_attachments(&to_agent, attachments, Some(root.as_str()))?
-            }
-            MaviTarget::Ssh {
-                host, runner_id, ..
-            } => {
-                if !attachments.is_empty() {
-                    // Before anything is copied for a turn that cannot start.
-                    Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
+        let (claude_line, backend_prompt, backend_attachments, timeline_attachments) = if self
+            .has_backend_ctrl()
+        {
+            let prepared = match &self.target {
+                MaviTarget::Local { root } => wire::prepare_user_message_with_attachments(
+                    &to_agent,
+                    attachments,
+                    Some(root.as_str()),
+                )?,
+                MaviTarget::Ssh {
+                    host, runner_id, ..
+                } => {
+                    if !attachments.is_empty() {
+                        // Before anything is copied for a turn that cannot start.
+                        Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
+                    }
+                    let mut sent = 0;
+                    wire::prepare_user_message_for_host(&to_agent, attachments, &mut |att| {
+                        self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
+                            host,
+                            runner_id.as_deref(),
+                            att.path.as_deref(),
+                            &att.name,
+                            &mut sent,
+                        )
+                    })?
                 }
-                let mut sent = 0;
-                wire::user_message_for_host(&to_agent, attachments, &mut |att| {
-                    self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
-                        host,
-                        runner_id.as_deref(),
-                        att.path.as_deref(),
-                        &att.name,
-                        &mut sent,
-                    )
-                })?
+            };
+            if self.backend == MaviBackend::Acp {
+                let supports_images = self
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .capabilities
+                    .image_attachments;
+                if !supports_images
+                    && prepared.attachments.iter().any(|att| {
+                        matches!(
+                            att,
+                            wire::PreparedAttachment::Image {
+                                local_path: None,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    return Err(
+                            "This ACP agent does not advertise image attachment support; save the image as a file or switch agents."
+                                .into(),
+                        );
+                }
             }
+            (
+                None,
+                Some(prepared.prompt_text),
+                prepared.attachments,
+                prepared.timeline,
+            )
+        } else {
+            let (line, timeline) = match &self.target {
+                MaviTarget::Local { root } => wire::user_message_with_attachments(
+                    &to_agent,
+                    attachments,
+                    Some(root.as_str()),
+                )?,
+                MaviTarget::Ssh {
+                    host, runner_id, ..
+                } => {
+                    if !attachments.is_empty() {
+                        // Before anything is copied for a turn that cannot start.
+                        Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
+                    }
+                    let mut sent = 0;
+                    wire::user_message_for_host(&to_agent, attachments, &mut |att| {
+                        self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
+                            host,
+                            runner_id.as_deref(),
+                            att.path.as_deref(),
+                            &att.name,
+                            &mut sent,
+                        )
+                    })?
+                }
+            };
+            (Some(line), None, Vec::new(), timeline)
         };
         let started = std::time::Instant::now();
         loop {
@@ -2273,11 +2381,12 @@ impl Session {
                 tx
             });
             self.send_backend(super::codex::BackendControl::SendTurn {
-                text: to_agent.trim_end().to_owned(),
+                text: backend_prompt.unwrap_or_else(|| to_agent.trim_end().to_owned()),
+                attachments: backend_attachments,
                 taken,
             })
         } else {
-            self.write(line)
+            self.write(claude_line.unwrap_or_default())
         };
         if let Err(e) = deliver {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -2942,15 +3051,29 @@ impl Session {
         Ok(())
     }
 
-    /// Changes the running agent's permission mode via `control_request`
-    /// `set_permission_mode`, waiting for the processor thread to apply Claude
-    /// Code's `control_response` before returning the updated `MaviSummary`.
+    /// Changes the running agent's permission mode, waiting for the backend to
+    /// confirm before returning the updated `MaviSummary`.
+    #[cfg(test)]
     pub(crate) fn set_mode(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
     ) -> Result<MaviSummary, String> {
-        self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT)
+        self.set_mode_with_ack_timeout(
+            mavi_mode,
+            wire_mode,
+            wire_mode == "bypassPermissions",
+            CONTROL_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn set_mode_acknowledged(
+        &self,
+        mavi_mode: String,
+        wire_mode: &'static str,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        self.set_mode_with_ack_timeout(mavi_mode, wire_mode, acknowledged, CONTROL_TIMEOUT)
     }
 
     pub(super) fn set_mode_with_timeout(
@@ -2959,13 +3082,70 @@ impl Session {
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
+        self.set_mode_with_ack_timeout(
+            mavi_mode,
+            wire_mode,
+            wire_mode == "bypassPermissions",
+            timeout,
+        )
+    }
+
+    fn set_mode_with_ack_timeout(
+        &self,
+        mavi_mode: String,
+        wire_mode: &'static str,
+        acknowledged: bool,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
         if self.has_backend_ctrl() {
-            return Err(
-                "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
-                    .into(),
-            );
+            {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core.phase == MaviPhase::Ended {
+                    return Err("The agent has ended. Resume the thread in the new mode.".into());
+                }
+                if core.mode == mavi_mode {
+                    return Ok(self.summary_of(&core));
+                }
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send_backend(super::codex::BackendControl::SetMode {
+                mode: mavi_mode.clone(),
+                acknowledged,
+                reply: tx,
+            })?;
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(confirmed_mode)) => {
+                    let now = now_ms();
+                    let summary = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase != MaviPhase::Ended {
+                            core.mode = confirmed_mode.clone();
+                            core.chosen_mode = Some(confirmed_mode.clone());
+                            if let Ok(db) = DelegateBackend::try_from(self.backend) {
+                                if allows_more(db, &confirmed_mode, &core.widest_mode) {
+                                    core.widest_mode = confirmed_mode.clone();
+                                }
+                            }
+                            core.last_activity_ms = now;
+                        }
+                        self.summary_of(&core)
+                    };
+                    self.note("mavi_mode", json!({"mode": confirmed_mode, "at": now}));
+                    self.emit_status();
+                    return Ok(summary);
+                }
+                Ok(Err(reason)) => return Err(reason),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(
+                        "The agent did not confirm the permission mode change in time.".into(),
+                    );
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        "The agent ended before confirming the permission mode change.".into(),
+                    );
+                }
+            }
         }
         self.switch(
             Change::Mode {
@@ -2976,9 +3156,8 @@ impl Session {
         )
     }
 
-    /// Changes the running agent's model via `control_request` `set_model`,
-    /// with the same reply handling as [`Self::set_mode`]. `None` is the
-    /// agent's own default.
+    /// Changes the running agent's model, with the same reply handling as
+    /// [`Self::set_mode`]. `None` is the agent's own default.
     pub(crate) fn set_model(&self, model: Option<String>) -> Result<MaviSummary, String> {
         self.set_model_with_timeout(model, CONTROL_TIMEOUT)
     }
@@ -2988,9 +3167,44 @@ impl Session {
         model: Option<String>,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_model` is a Claude Code control request too.
         if self.has_backend_ctrl() {
-            return Err("This thread's agent cannot change model while running.".into());
+            {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core.phase == MaviPhase::Ended {
+                    return Err("The agent has ended. Resume the thread in the new model.".into());
+                }
+                if core.model == model {
+                    return Ok(self.summary_of(&core));
+                }
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send_backend(super::codex::BackendControl::SetModel {
+                model: model.clone(),
+                reply: tx,
+            })?;
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(confirmed_model)) => {
+                    let now = now_ms();
+                    let summary = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase != MaviPhase::Ended {
+                            core.model = confirmed_model.clone();
+                            core.last_activity_ms = now;
+                        }
+                        self.summary_of(&core)
+                    };
+                    self.note("mavi_model", json!({"model": confirmed_model, "at": now}));
+                    self.emit_status();
+                    return Ok(summary);
+                }
+                Ok(Err(reason)) => return Err(reason),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err("The agent did not confirm the model change in time.".into());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("The agent ended before confirming the model change.".into());
+                }
+            }
         }
         self.switch(Change::Model(model), timeout)
     }
@@ -3764,6 +3978,14 @@ impl Session {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(group);
+                }
+                Some(Msg::Capabilities(caps)) => {
+                    {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.capabilities = caps;
+                    }
+                    status_dirty = true;
+                    self.flush(&mut batch, &mut status_dirty);
                 }
                 Some(Msg::Drained(taken)) => {
                     let _ = taken.send(());

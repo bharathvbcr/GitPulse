@@ -303,6 +303,7 @@ mod tests {
             launcher_id: None,
             limit_resets_at_ms: None,
             resume: None,
+            capabilities: crate::mavi::session::MaviCapabilities::default(),
         }
     }
 

@@ -252,7 +252,13 @@ describe("MaviNewThread attachments", () => {
 });
 
 describe("MaviComposer model menu", () => {
-  const html = (props: { model?: string | null; onChangeModel?: (model: string | null) => Promise<void> }) =>
+  const html = (props: {
+    backend?: "claude" | "codex" | "acp" | "manvi";
+    model?: string | null;
+    availableModels?: readonly string[];
+    onChangeMode?: (mode: "ask" | "edit" | "inspect" | "bypass", acknowledged: boolean) => Promise<void>;
+    onChangeModel?: (model: string | null) => Promise<void>;
+  }) =>
     render(MaviComposer, {
       props: {
         working: false,
@@ -273,8 +279,18 @@ describe("MaviComposer model menu", () => {
     expect(typed).toMatch(/<option value="claude-opus-4-1@20250805" selected/);
     expect(typed).toContain('<option value="opus"');
     expect(html({ model: null, onChangeModel })).toMatch(/<option value="" selected[^>]*>Default model/);
-    // Codex and ACP threads have no live switch.
-    expect(paneSource).toContain("onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}");
+    // ACP-advertised models render when availableModels is passed; mode/model pickers hide when callbacks are omitted.
+    const acpHtml = html({
+      backend: "acp",
+      model: "acp-fast",
+      availableModels: ["acp-fast", "acp-deep"],
+      onChangeModel,
+    });
+    expect(acpHtml).toContain('<option value="acp-deep"');
+    expect(acpHtml).not.toContain("mavi-composer-mode-pill");
+    // Live switches in MaviPane are capability-gated.
+    expect(paneSource).toContain("onChangeMode={canLiveMode ? (next, ack) => maviStore.setMode(record.key, next, ack) : undefined}");
+    expect(paneSource).toContain("onChangeModel={canLiveModel ? (next) => maviStore.setModel(record.key, next) : undefined}");
   });
 });
 
@@ -346,10 +362,10 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toMatch(/catch \(e\) \{\n\s+refusedByPressure[^\n]*\n\s+error = e instanceof Error/);
   });
 
-  it("holds the others to what the host accepts: where it runs them, text only, and no Manvi mode for ACP", () => {
+  it("holds the others to what the host accepts: where it runs them, attachments via takesAttachments, and no Manvi mode for ACP", () => {
     expect((["claude", "codex", "acp", "manvi", "agy"] as const).filter(runsOverSsh)).toEqual(["claude", "codex", "acp"]);
     expect(newThreadSource).toContain("let supportsSsh = $derived(runsOverSsh(agent));");
-    expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
+    expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "agy" || takesAttachments(agent));');
     expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
     expect(newThreadSource).toContain('if (!runsOverSsh(nextAgent)) where = "local";');
     // Chosen from the & menu, an agent stays on the host in the same cases.

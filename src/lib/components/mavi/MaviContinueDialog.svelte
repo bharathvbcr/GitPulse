@@ -134,7 +134,7 @@
         />
       </div>
     {/if}
-    {#if record && !canResumeConversation(record.backend ?? "claude")}
+    {#if record && !canResumeConversation(record.backend ?? "claude", summary?.capabilities ?? record.capabilities)}
       <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">{noResumeNote(fromLabel)}</p>
     {/if}
     {#if summary && running && summary.background_tasks > 0}

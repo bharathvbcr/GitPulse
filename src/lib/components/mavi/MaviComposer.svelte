@@ -79,6 +79,7 @@
     backend = "claude",
     onChangeMode,
     model = null,
+    availableModels = [],
     onChangeModel,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -126,6 +127,8 @@
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     /** The thread's model; `null` is the agent's own default. */
     model?: string | null;
+    /** Models advertised by the running backend (e.g. an ACP agent). */
+    availableModels?: readonly string[];
     /** Given only for an agent that can change model while running. */
     onChangeModel?: (model: string | null) => Promise<void>;
     placeholder?: string;
@@ -180,7 +183,16 @@
   // svelte-ignore state_referenced_locally
   const startModel = model;
   let modelChoices = $derived([
-    ...new Set([...(HANDOFF_MODEL_CHOICES.claude?.model ?? []), ...[startModel, model].filter((m) => m !== null)]),
+    ...new Set([
+      ...(availableModels.length > 0
+        ? availableModels
+        : backend === "claude"
+          ? (HANDOFF_MODEL_CHOICES.claude?.model ?? [])
+          : backend === "codex"
+            ? (HANDOFF_MODEL_CHOICES.codex?.model ?? [])
+            : []),
+      ...[startModel, model].filter((m) => m !== null),
+    ]),
   ]);
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();

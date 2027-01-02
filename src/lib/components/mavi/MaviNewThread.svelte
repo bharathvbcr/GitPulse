@@ -70,7 +70,7 @@
   } from "../../runners/client";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { MANVI_MODE_NOTE, confirmManviStart, describeManviTarget, isManviMode } from "../../mavi/manviThread";
-  import { attachmentsNote, newThreadProviders, providerLabel, runsOverSsh } from "../../mavi/providers";
+  import { attachmentsNote, newThreadProviders, providerLabel, runsOverSsh, takesAttachments } from "../../mavi/providers";
   import { isTauri } from "../../platform";
   import { ipcErrorKind } from "../../ipc/invoke";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../../stores/hostLoadStore";
@@ -188,7 +188,7 @@
   // Codex and ACP threads take text alone; an ACP launcher also brings its own
   // model and its own permission prompts.
   let supportsSsh = $derived(runsOverSsh(agent));
-  let supportsAttachments = $derived(agent === "claude" || agent === "agy");
+  let supportsAttachments = $derived(agent === "agy" || takesAttachments(agent));
   let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");
   /** Whether Manvi can run a thread; read when the agent menu opens. */
   let manvi = $state<MaviManviStatus | null>(null);

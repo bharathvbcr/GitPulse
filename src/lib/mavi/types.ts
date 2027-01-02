@@ -30,6 +30,17 @@ export interface MaviManviStatus {
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** `MaviCapabilities` in session.rs: runtime capabilities advertised by a thread's backend. */
+export interface MaviCapabilities {
+  readonly attachments: boolean;
+  readonly image_attachments: boolean;
+  readonly live_mode: boolean;
+  readonly live_model: boolean;
+  readonly resume: boolean;
+  readonly available_models?: readonly string[];
+  readonly available_modes?: readonly string[];
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -61,6 +72,8 @@ export interface MaviSummary {
   readonly limit_resets_at_ms?: number;
   /** The turn it will send itself after that. */
   readonly resume?: MaviResume;
+  /** Runtime capabilities advertised by this thread's backend. */
+  readonly capabilities?: MaviCapabilities;
 }
 
 /** `MaviResume` in usage_limit.rs. */

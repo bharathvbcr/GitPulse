@@ -4,7 +4,15 @@
 /** Which agent a stored thread runs, and which records survive the bound. */
 import { describe, expect, it } from "vitest";
 import { backendOf, boundedRecords, readThreadRecords, THREADS_STORAGE_KEY, writeThreadRecords, type ThreadRecord } from "./threads";
-import { conversationKeptBy, providerLabel } from "./providers";
+import {
+  canResumeConversation,
+  canSwitchModeLive,
+  canSwitchModelLive,
+  conversationKeptBy,
+  providerLabel,
+  takesAttachments,
+} from "./providers";
+import type { MaviCapabilities } from "./types";
 
 function box(raw?: unknown) {
   const map = new Map<string, string>();
@@ -42,7 +50,70 @@ describe("a record's agent", () => {
     expect(providerLabel("acp", "removed", [])).toBe("removed");
     expect(conversationKeptBy({ backend: "codex", conversationId: "t-1" })).not.toContain("Claude");
     expect(conversationKeptBy({ backend: "acp", conversationId: null })).toContain("no conversation");
+    expect(
+      conversationKeptBy({
+        backend: "acp",
+        conversationId: "acp-sess-1",
+        capabilities: {
+          attachments: true,
+          image_attachments: true,
+          live_mode: true,
+          live_model: true,
+          resume: true,
+        },
+      }),
+    ).toContain("acp-sess-1");
     expect(conversationKeptBy({ conversationId: "u" })).toContain("terminal with its id u");
+  });
+
+  it("gates attachments, resume, and live switches by backend defaults and advertised capabilities", () => {
+    expect(takesAttachments("claude")).toBe(true);
+    expect(takesAttachments("codex")).toBe(true);
+    expect(takesAttachments("acp")).toBe(true);
+    expect(takesAttachments("manvi")).toBe(false);
+
+    expect(canResumeConversation("claude")).toBe(true);
+    expect(canResumeConversation("codex")).toBe(true);
+    expect(canResumeConversation("acp")).toBe(false);
+    expect(canResumeConversation("manvi")).toBe(false);
+
+    expect(canSwitchModeLive("claude")).toBe(true);
+    expect(canSwitchModeLive("codex")).toBe(true);
+    expect(canSwitchModeLive("acp")).toBe(false);
+    expect(canSwitchModelLive("codex")).toBe(true);
+    expect(canSwitchModelLive("acp")).toBe(false);
+
+    const capableAcp: MaviCapabilities = {
+      attachments: true,
+      image_attachments: true,
+      live_mode: true,
+      live_model: true,
+      resume: true,
+      available_models: ["acp-pro"],
+      available_modes: ["code", "ask"],
+    };
+    expect(canResumeConversation("acp", capableAcp)).toBe(true);
+    expect(canSwitchModeLive("acp", capableAcp)).toBe(true);
+    expect(canSwitchModelLive("acp", capableAcp)).toBe(true);
+    expect(takesAttachments("acp", capableAcp)).toBe(true);
+
+    const limitedAcp: MaviCapabilities = {
+      attachments: false,
+      image_attachments: false,
+      live_mode: false,
+      live_model: false,
+      resume: false,
+    };
+    expect(canResumeConversation("acp", limitedAcp)).toBe(false);
+    expect(canSwitchModeLive("acp", limitedAcp)).toBe(false);
+    expect(canSwitchModelLive("acp", limitedAcp)).toBe(false);
+    expect(takesAttachments("acp", limitedAcp)).toBe(false);
+
+    // Persists ACP capabilities across reload so stopped threads remember loadSession support.
+    const storage = box();
+    const stored = [rec("acp-cap", 5, { backend: "acp", launcherId: "goose", conversationId: "sess-42", capabilities: capableAcp })];
+    writeThreadRecords(storage, stored);
+    expect(readThreadRecords(storage)).toEqual(stored);
   });
 });
 

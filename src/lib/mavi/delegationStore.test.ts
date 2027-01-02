@@ -233,9 +233,9 @@ describe("the agent of a thread", () => {
 
   it("refuses files before they are queued for an agent that takes none", async () => {
     const store = await fresh();
-    const key = await store.create({ ...parentStart, backend: "codex" });
+    const key = await store.create({ ...parentStart, backend: "manvi" });
     const file = { id: "f", kind: "file", name: "a.txt", path: "/a.txt" } as never;
-    await expect(store.send(key, "look", [file])).rejects.toThrow("Codex threads can't take attached files");
+    await expect(store.send(key, "look", [file])).rejects.toThrow("Manvi threads can't take attached files");
     expect(store.queuedAttachments[key] ?? []).toEqual([]);
   });
 
@@ -260,6 +260,8 @@ describe("continuing with another agent", () => {
   it("ends the source, starts in the same worktree, and holds the recap instead of sending it", async () => {
     const { store, key, continueWithAgent, canContinueInTerminal } = await talked();
     store.setDraft(key, "half a thought");
+    const attachment = { id: "img-1", kind: "image" as const, name: "shot.png", path: "/shot.png" };
+    store.setDraftAttachments(key, [attachment]);
     const result = await continueWithAgent(key, codex);
     expect(result.ok).toBe(true);
     const next = result.key!;
@@ -274,7 +276,20 @@ describe("continuing with another agent", () => {
     expect(held.text).toContain("Fix the parser");
     expect(store.drafts[next]).toBe("half a thought");
     expect(store.drafts[key] ?? "").toBe("");
+    expect(store.draftAttachments[next]).toEqual([attachment]);
+    expect(store.draftAttachments[key] ?? []).toEqual([]);
     expect(canContinueInTerminal(store.record(next)!)).toMatchObject({ ok: false });
+  });
+
+  it("preserves draft attachments when continuing with an ACP agent", async () => {
+    const { store, key, continueWithAgent } = await talked();
+    const attachment = { id: "log-1", kind: "file" as const, name: "trace.log", path: "/trace.log" };
+    store.setDraftAttachments(key, [attachment]);
+    const result = await continueWithAgent(key, { backend: "acp", launcherId: "goose", mode: "ask" });
+    expect(result.ok).toBe(true);
+    const next = result.key!;
+    expect(store.draftAttachments[next]).toEqual([attachment]);
+    expect(store.draftAttachments[key] ?? []).toEqual([]);
   });
 
   it("starts nothing while the source is still running", async () => {

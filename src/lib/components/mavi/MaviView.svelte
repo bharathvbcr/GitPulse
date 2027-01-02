@@ -588,7 +588,7 @@
     hasActivity={endDialogTarget?.hasActivity ?? false}
     delegated={endDialogTarget ? maviStore.unfinishedDelegations(endDialogTarget.key).length : 0}
     delegatedUnknown={!!endDialogTarget && maviStore.delegationsUnknown(endDialogTarget.key)}
-    canResume={endRecord ? canResumeConversation(backendOf(endRecord)) : true}
+    canResume={endRecord ? canResumeConversation(backendOf(endRecord), maviStore.summaryOf(endRecord)?.capabilities ?? endRecord.capabilities) : true}
     onConfirm={(opts) => {
       const target = endDialogTarget;
       endDialogTarget = null;

@@ -417,7 +417,7 @@ export async function continueWithAgent(key: string, options: ContinueWithOption
   if (!hasConversation(timeline) && !summary?.trim()) {
     return {
       ok: false,
-      reason: canResumeConversation(backendOf(record)) && record.conversationId
+      reason: canResumeConversation(backendOf(record), record.capabilities) && record.conversationId
         ? "This thread's messages are not loaded, so there is nothing to hand over. Resume it first; nothing was ended."
         : "This thread has no messages to hand over. Start a new thread instead; nothing was ended.",
     };
@@ -470,7 +470,7 @@ export async function continueWithAgent(key: string, options: ContinueWithOption
     });
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error);
-    const back = canResumeConversation(backendOf(record))
+    const back = canResumeConversation(backendOf(record), record.capabilities)
       ? "This conversation is intact: resume it here, or try another agent."
       : `Its messages are still here, but ${fromAgent} cannot resume them. Try another agent.`;
     return { ok: false, reason: `Couldn't start ${toAgent}: ${why} ${back}` };

@@ -9,14 +9,16 @@
 //! standard NDJSON timeline and `wire::Pending` approval model.
 
 use crate::acp::protocol::{
-    AcpPermissionDecision, ContentBlock, SessionUpdate, SessionUpdateNotification, StopReason,
+    AcpPermissionDecision, AcpPromptCapabilities, ContentBlock, SessionUpdate,
+    SessionUpdateNotification, StopReason,
 };
-use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
+use crate::acp::{AcpClient, AcpError, AcpEvent, AcpLaunchConfig};
 use crate::remote::codex_app_server::{
     CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexError, CodexLaunchConfig,
-    CodexNotification, CodexSandboxMode,
+    CodexNotification, CodexSandboxMode, CodexTurnInput, CodexTurnOverrides,
 };
 use serde_json::{json, Value};
+use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use waylode_protocol::wire::ApprovalDecisionKind;
@@ -972,13 +974,23 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
     out
 }
 
-/// Control messages sent from synchronous `Session` methods (`send`, `answer`,
-/// `interrupt`, `stop`) to a Codex or ACP async driver task.
+/// Control messages sent from synchronous `Session` methods (`send`, `set_mode`,
+/// `set_model`, `answer`, `interrupt`, `stop`) to a Codex or ACP async driver task.
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
+        attachments: Vec<super::wire::PreparedAttachment>,
         /// Told whether the agent took the turn, when someone waits to know.
         taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    },
+    SetMode {
+        mode: String,
+        acknowledged: bool,
+        reply: std::sync::mpsc::SyncSender<Result<String, String>>,
+    },
+    SetModel {
+        model: Option<String>,
+        reply: std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
     },
     Answer {
         request_id: String,
@@ -1054,6 +1066,11 @@ pub(crate) fn spawn_codex_driver(
             return;
         };
         rt.block_on(async move {
+            let is_ssh = config.confine_ssh_env;
+            let mut active_approval_policy = config.approval_policy;
+            let mut active_sandbox_mode = config.sandbox_mode;
+            let mut active_person_reviews = config.person_reviews;
+            let mut active_model = model.clone();
             let client = match CodexAppServerClient::spawn(config) {
                 Ok(c) => {
                     if let Some(group) = c.pid() {
@@ -1196,8 +1213,22 @@ pub(crate) fn spawn_codex_driver(
                     break ("ended".to_owned(), false);
                 };
                 match cmd {
-                    BackendControl::SendTurn { text, taken } => {
-                        match client.turn_start(&thread_id, &text, None).await {
+                    BackendControl::SendTurn {
+                        text,
+                        attachments,
+                        taken,
+                    } => {
+                        let inputs = build_codex_turn_inputs(text, &attachments);
+                        let overrides = CodexTurnOverrides {
+                            model: active_model.clone(),
+                            approval_policy: Some(active_approval_policy),
+                            sandbox_mode: Some(active_sandbox_mode),
+                            person_reviews: Some(active_person_reviews),
+                        };
+                        match client
+                            .turn_start_with_inputs(&thread_id, &inputs, Some(&overrides), None)
+                            .await
+                        {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
@@ -1223,6 +1254,32 @@ pub(crate) fn spawn_codex_driver(
                                 tell_taken(taken, outcome);
                             }
                         }
+                    }
+                    BackendControl::SetMode {
+                        mode,
+                        acknowledged,
+                        reply,
+                    } => {
+                        let policy = if is_ssh {
+                            codex_policy_over_ssh(&mode, acknowledged)
+                        } else {
+                            codex_policy_for_mode(&mode, acknowledged)
+                        };
+                        match policy {
+                            Ok((approval, sandbox)) => {
+                                active_approval_policy = approval;
+                                active_sandbox_mode = sandbox;
+                                active_person_reviews = !is_ssh && mode != "auto_review";
+                                let _ = reply.send(Ok(mode));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    BackendControl::SetModel { model, reply } => {
+                        active_model = model.clone();
+                        let _ = reply.send(Ok(model));
                     }
                     BackendControl::Answer {
                         request_id,
@@ -1271,10 +1328,12 @@ pub(crate) fn spawn_codex_driver(
 
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    resume_session_id: Option<String>,
     guidance: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
@@ -1293,7 +1352,7 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
-            // ACP has no field for it, so it goes ahead of the first message.
+            // ACP has no field for it, so it goes ahead of the first message on new sessions.
             let mut guidance = guidance;
             let client = match AcpClient::spawn(config, None) {
                 Ok(c) => {
@@ -1311,14 +1370,8 @@ pub(crate) fn spawn_acp_driver(
                     return;
                 }
             };
-            if let Err(err) = client.initialize().await {
-                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                client.shutdown().await;
-                let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
-                return;
-            }
-            let sess = match client.new_session(cwd, Vec::new()).await {
-                Ok(s) => s,
+            let init = match client.initialize().await {
+                Ok(res) => res,
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                     client.shutdown().await;
@@ -1326,14 +1379,66 @@ pub(crate) fn spawn_acp_driver(
                     return;
                 }
             };
-            let session_id = sess.session_id;
+            let agent_caps = init.parsed_capabilities();
+            let (session_id, raw_modes, raw_models, raw_config_options) =
+                if let Some(resume_id) = resume_session_id.as_deref() {
+                    if !agent_caps.load_session {
+                        let msg = "This ACP agent does not advertise loadSession and cannot resume conversations.".to_owned();
+                        let _ = msg_tx.send(super::session::Msg::Stderr(msg.clone()));
+                        client.shutdown().await;
+                        let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
+                        return;
+                    }
+                    match client.load_session(resume_id, cwd.clone(), Vec::new()).await {
+                        Ok(loaded) => {
+                            guidance = None;
+                            (
+                                resume_id.to_owned(),
+                                loaded.modes,
+                                loaded.models,
+                                loaded.config_options,
+                            )
+                        }
+                        Err(err) => {
+                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                            client.shutdown().await;
+                            let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
+                            return;
+                        }
+                    }
+                } else {
+                    match client.new_session(cwd.clone(), Vec::new()).await {
+                        Ok(s) => (s.session_id, s.modes, s.models, s.config_options),
+                        Err(err) => {
+                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                            client.shutdown().await;
+                            let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
+                            return;
+                        }
+                    }
+                };
+
+            let (available_modes, _current_mode) = extract_acp_modes(raw_modes.as_ref());
+            let (available_models, current_model, model_config_id) =
+                extract_acp_models(raw_models.as_ref(), raw_config_options.as_ref());
+            let effective_model = model.clone().or(current_model);
+            let mavi_caps = super::session::MaviCapabilities {
+                attachments: true,
+                image_attachments: agent_caps.prompt_capabilities.image,
+                live_mode: raw_modes.is_some(),
+                live_model: raw_models.is_some() || model_config_id.is_some(),
+                resume: agent_caps.load_session,
+                available_models,
+                available_modes,
+            };
+            let _ = msg_tx.send(super::session::Msg::Capabilities(mavi_caps));
             let _ = msg_tx.send(super::session::Msg::Line(
                 json!({
                     "type": "system",
                     "subtype": "init",
                     "session_id": session_id,
                     "backend": "acp",
-                    "model": model,
+                    "model": effective_model,
                 })
                 .to_string(),
             ));
@@ -1378,19 +1483,39 @@ pub(crate) fn spawn_acp_driver(
                     break ("ended".to_owned(), false);
                 };
                 match cmd {
-                    BackendControl::SendTurn { text, taken } => {
+                    BackendControl::SendTurn {
+                        text,
+                        attachments,
+                        taken,
+                    } => {
+                        let prompt = match build_acp_prompt_blocks(
+                            guidance.take(),
+                            text,
+                            &attachments,
+                            &agent_caps.prompt_capabilities,
+                        ) {
+                            Ok(blocks) => blocks,
+                            Err(why) => {
+                                let _ = msg_tx.send(super::session::Msg::Stderr(why.clone()));
+                                let _ = msg_tx.send(super::session::Msg::Line(
+                                    json!({
+                                        "type": "result",
+                                        "subtype": "failed",
+                                        "is_error": true,
+                                        "backend": "acp",
+                                    })
+                                    .to_string(),
+                                ));
+                                tell_taken(taken, Err(why));
+                                continue;
+                            }
+                        };
                         // Its answer comes only when the turn is over.
                         tell_taken(taken, Ok(()));
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
                         let turn_tracker = Arc::clone(&stream_tracker);
-                        let prompt: Vec<ContentBlock> = guidance
-                            .take()
-                            .into_iter()
-                            .chain([text])
-                            .map(ContentBlock::text)
-                            .collect();
                         tokio::spawn(async move {
                             let answer = c.prompt(sid, prompt).await;
                             // The turn is over once its last text is in the
@@ -1444,6 +1569,54 @@ pub(crate) fn spawn_acp_driver(
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
                     }
+                    BackendControl::SetMode {
+                        mode,
+                        acknowledged: _,
+                        reply,
+                    } => match client.set_mode(&session_id, &mode).await {
+                        Ok(_) => {
+                            let _ = reply.send(Ok(mode));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err.to_string()));
+                        }
+                    },
+                    BackendControl::SetModel { model, reply } => {
+                        let Some(model_id) = model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                        else {
+                            let _ = reply.send(Err(
+                                "This ACP agent requires selecting a specific model.".into(),
+                            ));
+                            continue;
+                        };
+                        let outcome = if let Some(cfg_id) = model_config_id.as_deref() {
+                            client
+                                .set_config_option(&session_id, cfg_id, &model_id)
+                                .await
+                        } else {
+                            match client.set_model(&session_id, &model_id).await {
+                                Ok(v) => Ok(v),
+                                Err(AcpError::RpcError { code: -32601, .. }) => {
+                                    client
+                                        .set_config_option(&session_id, "model", &model_id)
+                                        .await
+                                }
+                                Err(err) => Err(err),
+                            }
+                        };
+                        match outcome {
+                            Ok(_) => {
+                                let _ = reply.send(Ok(Some(model_id)));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err.to_string()));
+                            }
+                        }
+                    }
                     BackendControl::Answer {
                         request_id,
                         serial,
@@ -1496,6 +1669,225 @@ pub(crate) fn spawn_acp_driver(
     ready_rx
         .recv()
         .map_err(|_| "ACP driver exited before reporting startup status.".to_string())?
+}
+
+/// Builds Codex `turn/start` structured `input` items from normalized text and
+/// validated attachments (`localImage` for local image files, inline base64
+/// `image` data URLs for pasted or SSH images).
+fn build_codex_turn_inputs(
+    text: String,
+    attachments: &[super::wire::PreparedAttachment],
+) -> Vec<CodexTurnInput> {
+    let mut inputs = Vec::with_capacity(1 + attachments.len());
+    inputs.push(CodexTurnInput::Text { text });
+    for att in attachments {
+        if let super::wire::PreparedAttachment::Image {
+            mime_type,
+            data_base64,
+            local_path,
+            ..
+        } = att
+        {
+            if let Some(path) = local_path {
+                inputs.push(CodexTurnInput::LocalImage { path: path.clone() });
+            } else {
+                inputs.push(CodexTurnInput::ImageUrl {
+                    url: format!("data:{mime_type};base64,{data_base64}"),
+                });
+            }
+        }
+    }
+    inputs
+}
+
+/// Converts a filesystem path into a `file://` URI for ACP blocks.
+fn path_to_file_uri(path: &str) -> String {
+    if path.starts_with("file://") {
+        return path.to_owned();
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+/// Builds ACP `session/prompt` `ContentBlock` items gated by `promptCapabilities`.
+///
+/// Images are sent as `ContentBlock::Image` only when `prompt_caps.image` is true.
+/// When `prompt_caps.image` is false, file-backed images degrade to the text path
+/// reference already in `text`, while pasted-only images return a clear error.
+/// Local text files up to `MAX_TEXT_BYTES` are embedded as `ContentBlock::Resource`
+/// when `prompt_caps.embedded_context` is true.
+fn build_acp_prompt_blocks(
+    guidance: Option<String>,
+    text: String,
+    attachments: &[super::wire::PreparedAttachment],
+    prompt_caps: &AcpPromptCapabilities,
+) -> Result<Vec<ContentBlock>, String> {
+    let mut blocks = Vec::with_capacity(2 + attachments.len());
+    if let Some(g) = guidance {
+        blocks.push(ContentBlock::text(g));
+    }
+    blocks.push(ContentBlock::text(text));
+    for att in attachments {
+        match att {
+            super::wire::PreparedAttachment::Image {
+                name,
+                mime_type,
+                data_base64,
+                local_path,
+            } => {
+                if prompt_caps.image {
+                    blocks.push(ContentBlock::Image {
+                        data: Some(data_base64.clone()),
+                        mime_type: Some(mime_type.clone()),
+                        uri: local_path.as_deref().map(path_to_file_uri),
+                    });
+                } else if local_path.is_none() {
+                    return Err(format!(
+                        "This ACP agent does not advertise image attachment support ({name})."
+                    ));
+                }
+            }
+            super::wire::PreparedAttachment::File {
+                path: Some(path),
+                is_local: true,
+                is_directory: false,
+                mime_type,
+                ..
+            } if prompt_caps.embedded_context => {
+                if let Ok(file) = std::fs::File::open(path) {
+                    let max_bytes = 256 * 1024;
+                    let mut buf = Vec::new();
+                    if file
+                        .take(max_bytes as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                        && buf.len() <= max_bytes
+                    {
+                        if let Ok(content) = String::from_utf8(buf) {
+                            blocks.push(ContentBlock::Resource {
+                                resource: json!({
+                                    "uri": path_to_file_uri(path),
+                                    "mimeType": mime_type.as_deref().unwrap_or("text/plain"),
+                                    "text": content,
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+            super::wire::PreparedAttachment::File { .. } => {}
+        }
+    }
+    Ok(blocks)
+}
+
+/// Extracts available mode IDs and current mode ID from ACP `modes` payload.
+fn extract_acp_modes(modes: Option<&Value>) -> (Vec<String>, Option<String>) {
+    let Some(modes) = modes else {
+        return (Vec::new(), None);
+    };
+    let current = modes
+        .get("currentModeId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut available = Vec::new();
+    let list = modes
+        .get("availableModes")
+        .and_then(Value::as_array)
+        .or_else(|| modes.as_array());
+    if let Some(items) = list {
+        for item in items {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("modeId").and_then(Value::as_str))
+            {
+                if !id.is_empty() && !available.iter().any(|existing| existing == id) {
+                    available.push(id.to_owned());
+                }
+            }
+        }
+    }
+    (available, current)
+}
+
+/// Extracts available model IDs, current model ID, and optional `configOptions`
+/// ID (for `session/set_config_option`) from ACP `models` and `configOptions`.
+fn extract_acp_models(
+    models: Option<&Value>,
+    config_options: Option<&Value>,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let mut available = Vec::new();
+    let mut current = None;
+    let mut model_config_id = None;
+
+    if let Some(models) = models {
+        current = models
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let list = models
+            .get("availableModels")
+            .and_then(Value::as_array)
+            .or_else(|| models.as_array());
+        if let Some(items) = list {
+            for item in items {
+                if let Some(id) = item
+                    .as_str()
+                    .or_else(|| item.get("modelId").and_then(Value::as_str))
+                    .or_else(|| item.get("id").and_then(Value::as_str))
+                {
+                    if !id.is_empty() && !available.iter().any(|existing| existing == id) {
+                        available.push(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(options) = config_options.and_then(Value::as_array) {
+        for opt in options {
+            let is_model = opt
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c == "model")
+                || opt
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == "model");
+            if !is_model {
+                continue;
+            }
+            if let Some(cfg_id) = opt.get("id").and_then(Value::as_str) {
+                model_config_id = Some(cfg_id.to_owned());
+            }
+            if current.is_none() {
+                current = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                for choice in choices {
+                    if let Some(val) = choice
+                        .as_str()
+                        .or_else(|| choice.get("value").and_then(Value::as_str))
+                        .or_else(|| choice.get("id").and_then(Value::as_str))
+                    {
+                        if !val.is_empty() && !available.iter().any(|existing| existing == val) {
+                            available.push(val.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (available, current, model_config_id)
 }
 
 fn extract_delta_text(params: &Value) -> Option<&str> {

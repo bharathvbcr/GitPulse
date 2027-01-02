@@ -530,8 +530,6 @@ fn an_acp_thread_takes_only_the_modes_of_the_shared_table() {
         json!({ "mode": "ask", "acknowledged": true }),
         json!({ "mode": "yolo" }),
         json!({ "mode": "" }),
-        // It would start a new conversation and call it the old one.
-        json!({ "resume": "s-1" }),
     ] {
         let refused = bench.start(bench.page_request("acp", more.clone()));
         assert!(refused.is_err(), "{more}");
@@ -622,4 +620,343 @@ fn delegate_backends_are_named_as_mavi_names_them() {
             serde_json::to_value(MaviBackend::from(backend)).unwrap()
         );
     }
+}
+
+/// A configurable fake ACP agent script supporting custom `initialize`
+/// capabilities, `session/new` & `session/load` payloads, `session/set_mode`,
+/// `session/set_model`, and `session/set_config_option`.
+fn acp_capable_script(init_result: &str, session_result: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+env > "$(dirname "$0")/env"
+n=0
+say() {{ printf '%s\n' "$1"; }}
+done_turn() {{ say "{{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{{\"stopReason\":\"end_turn\"}}}}"; }}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/asked"
+  case "$line" in
+    *'"id":'*) n=$((n+1)) ;;
+  esac
+  case "$line" in
+    *'"method":"initialize"'*) say '{{"jsonrpc":"2.0","id":1,"result":{init_result}}}' ;;
+    *'"method":"session/new"'*) say '{{"jsonrpc":"2.0","id":2,"result":{session_result}}}' ;;
+    *'"method":"session/load"'*) say '{{"jsonrpc":"2.0","id":2,"result":{session_result}}}' ;;
+    *'"method":"session/set_mode"'*) say "{{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{{}}}}" ;;
+    *'"method":"session/set_model"'*) say "{{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{{}}}}" ;;
+    *'"method":"session/set_config_option"'*) say "{{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{{\"configOptions\":[]}}}}" ;;
+    *'"method":"session/prompt"'*) done_turn ;;
+  esac
+done
+"#
+    )
+}
+
+/// Minimal valid 1x1 PNG (67 bytes), base64-encoded.
+const TINY_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK3cAAAAASUVORK5CYII=";
+
+#[test]
+fn codex_delivers_local_and_pasted_image_and_file_attachments_in_turn_start() {
+    let bench = Bench::new(&codex_script(
+        r#"say '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"t1","status":"completed"}}'"#,
+        ":",
+    ));
+    let id = bench.open("codex");
+    let img_path = bench.repo.join("shot.png");
+    let png_bytes =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, TINY_PNG_B64).unwrap();
+    std::fs::write(&img_path, &png_bytes).unwrap();
+    let note_path = bench.repo.join("notes.txt");
+    std::fs::write(&note_path, "hello from notes").unwrap();
+
+    let attachments = vec![
+        wire::MaviAttachmentInput {
+            kind: "image".into(),
+            name: "shot.png".into(),
+            path: Some(img_path.to_string_lossy().into_owned()),
+            mime_type: Some("image/png".into()),
+            size_bytes: None,
+            data_base64: None,
+        },
+        wire::MaviAttachmentInput {
+            kind: "image".into(),
+            name: "pasted.png".into(),
+            path: None,
+            mime_type: Some("image/png".into()),
+            size_bytes: None,
+            data_base64: Some(TINY_PNG_B64.into()),
+        },
+        wire::MaviAttachmentInput {
+            kind: "file".into(),
+            name: "notes.txt".into(),
+            path: Some(note_path.to_string_lossy().into_owned()),
+            mime_type: Some("text/plain".into()),
+            size_bytes: None,
+            data_base64: None,
+        },
+    ];
+    let turn = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .send_with_attachments("Inspect these", &attachments)
+        .unwrap();
+    bench.wait(&id, |s| {
+        s.phase == MaviPhase::Idle && u64::from(s.turns) == turn
+    });
+
+    let req = bench.asked("turn/start");
+    let inputs = req["params"]["input"].as_array().unwrap();
+    assert!(
+        inputs.iter().any(|item| item["type"] == "localImage"
+            && item["path"] == img_path.to_string_lossy().as_ref()),
+        "expected localImage input in {inputs:?}"
+    );
+    assert!(
+        inputs.iter().any(|item| item["type"] == "image"
+            && item["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))),
+        "expected inline image data URL in {inputs:?}"
+    );
+    assert!(
+        inputs.iter().any(|item| item["type"] == "text"
+            && item["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Inspect these") && t.contains("notes.txt"))),
+        "expected prompt text with file reference in {inputs:?}"
+    );
+}
+
+#[test]
+fn codex_live_mode_and_model_switches_apply_to_next_turn_and_enforce_guardrails() {
+    let bench = Bench::new(&codex_script(
+        r#"say '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"t1","status":"completed"}}'"#,
+        ":",
+    ));
+    let id = bench.open("codex");
+    // Unacknowledged bypass is refused.
+    assert!(person_sets_mode(&bench.state, &id, "bypass", false).is_err());
+
+    // Live mode switch to edit updates summary and next turn/start policy.
+    let updated_mode = person_sets_mode(&bench.state, &id, "edit", false).unwrap();
+    assert_eq!(updated_mode.mode, "edit");
+    // Live model switch updates summary and next turn/start model.
+    let updated_model = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .set_model(Some("gpt-5.4-codex".into()))
+        .unwrap();
+    assert_eq!(updated_model.model.as_deref(), Some("gpt-5.4-codex"));
+
+    bench.turn(&id, "apply patch");
+    let turn_req = bench.asked("turn/start");
+    assert_eq!(turn_req["params"]["model"], "gpt-5.4-codex");
+    assert_eq!(turn_req["params"]["approvalPolicy"], "never");
+    assert_eq!(turn_req["params"]["sandbox"], "workspace-write");
+
+    // Live switch to inspect tightens sandbox to read-only.
+    let inspected = person_sets_mode(&bench.state, &id, "inspect", false).unwrap();
+    assert_eq!(inspected.mode, "inspect");
+    bench.turn(&id, "read only check");
+    let all_turns: Vec<Value> = bench
+        .file("asked")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|msg| msg["method"] == "turn/start")
+        .collect();
+    assert_eq!(all_turns.len(), 2);
+    assert_eq!(all_turns[1]["params"]["sandbox"], "read-only");
+    assert_eq!(all_turns[1]["params"]["approvalPolicy"], "on-request");
+}
+
+#[test]
+fn acp_capabilities_gate_attachments_live_switches_and_session_load_resume() {
+    let init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true}}}"#;
+    let session = r#"{"sessionId":"s-cap","modes":{"availableModes":[{"id":"ask"},{"id":"edit"}],"currentModeId":"ask"},"models":{"availableModels":[{"modelId":"acp-fast"},{"modelId":"acp-deep"}],"currentModelId":"acp-fast"}}"#;
+    let bench = Bench::new(&acp_capable_script(init, session));
+    let id = bench.open("acp");
+    let summary = bench.wait(&id, |s| s.capabilities.resume && s.capabilities.live_model);
+    assert!(summary.capabilities.attachments);
+    assert!(summary.capabilities.image_attachments);
+    assert!(summary.capabilities.live_mode);
+    assert!(summary.capabilities.live_model);
+    assert!(summary.capabilities.resume);
+    assert_eq!(
+        summary.capabilities.available_models,
+        vec!["acp-fast".to_owned(), "acp-deep".to_owned()]
+    );
+
+    // Live mode & model switch over ACP JSON-RPC.
+    let after_mode = person_sets_mode(&bench.state, &id, "edit", false).unwrap();
+    assert_eq!(after_mode.mode, "edit");
+    let after_model = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .set_model(Some("acp-deep".into()))
+        .unwrap();
+    assert_eq!(after_model.model.as_deref(), Some("acp-deep"));
+    assert_eq!(bench.asked("session/set_mode")["params"]["modeId"], "edit");
+    assert_eq!(
+        bench.asked("session/set_model")["params"]["modelId"],
+        "acp-deep"
+    );
+
+    // Send image + file attachments -> native ContentBlock::Image and ContentBlock::Resource.
+    let file_path = bench.repo.join("doc.txt");
+    std::fs::write(&file_path, "acp resource body").unwrap();
+    let attachments = vec![
+        wire::MaviAttachmentInput {
+            kind: "image".into(),
+            name: "clip.png".into(),
+            path: None,
+            mime_type: Some("image/png".into()),
+            size_bytes: None,
+            data_base64: Some(TINY_PNG_B64.into()),
+        },
+        wire::MaviAttachmentInput {
+            kind: "file".into(),
+            name: "doc.txt".into(),
+            path: Some(file_path.to_string_lossy().into_owned()),
+            mime_type: Some("text/plain".into()),
+            size_bytes: None,
+            data_base64: None,
+        },
+    ];
+    let turn = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .send_with_attachments("check these", &attachments)
+        .unwrap();
+    bench.wait(&id, |s| {
+        s.phase == MaviPhase::Idle && u64::from(s.turns) == turn
+    });
+    let prompt_blocks = bench.asked("session/prompt")["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        prompt_blocks.iter().any(|b| b["type"] == "image"
+            && b["mimeType"] == "image/png"
+            && b["data"] == TINY_PNG_B64),
+        "expected ACP ContentBlock::Image in {prompt_blocks:?}"
+    );
+    assert!(
+        prompt_blocks.iter().any(|b| b["type"] == "resource"
+            && b["resource"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("acp resource body"))),
+        "expected ACP ContentBlock::Resource in {prompt_blocks:?}"
+    );
+
+    // Stop and resume via ACP `session/load`.
+    bench.state.stop_session(&id);
+    bench.wait(&id, |s| s.phase == MaviPhase::Ended);
+    let resumed = bench
+        .start(bench.page_request("acp", json!({ "resume": "s-cap" })))
+        .unwrap();
+    bench.wait(&resumed.id, |s| {
+        s.conversation_id.as_deref() == Some("s-cap")
+    });
+    let load_req = bench.asked("session/load");
+    assert_eq!(load_req["params"]["sessionId"], "s-cap");
+}
+
+#[test]
+fn acp_limited_agent_degrades_file_images_rejects_pasted_images_and_refuses_resume() {
+    let init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false,"embeddedContext":false}}}"#;
+    let session = r#"{"sessionId":"s-lim"}"#;
+    let bench = Bench::new(&acp_capable_script(init, session));
+    let id = bench.open("acp");
+    let summary = bench.wait(&id, |s| s.conversation_id.is_some());
+    assert!(!summary.capabilities.image_attachments);
+    assert!(!summary.capabilities.live_mode);
+    assert!(!summary.capabilities.live_model);
+    assert!(!summary.capabilities.resume);
+
+    // Pasted-only image is refused when agent does not advertise image support.
+    let pasted = vec![wire::MaviAttachmentInput {
+        kind: "image".into(),
+        name: "clip.png".into(),
+        path: None,
+        mime_type: Some("image/png".into()),
+        size_bytes: None,
+        data_base64: Some(TINY_PNG_B64.into()),
+    }];
+    assert!(bench
+        .state
+        .get(&id)
+        .unwrap()
+        .send_with_attachments("see clip", &pasted)
+        .is_err());
+
+    // File-backed image degrades to a text reference without failing.
+    let img_path = bench.repo.join("local.png");
+    let png_bytes =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, TINY_PNG_B64).unwrap();
+    std::fs::write(&img_path, &png_bytes).unwrap();
+    let file_img = vec![wire::MaviAttachmentInput {
+        kind: "image".into(),
+        name: "local.png".into(),
+        path: Some(img_path.to_string_lossy().into_owned()),
+        mime_type: Some("image/png".into()),
+        size_bytes: None,
+        data_base64: None,
+    }];
+    let turn = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .send_with_attachments("see file", &file_img)
+        .unwrap();
+    bench.wait(&id, |s| {
+        s.phase == MaviPhase::Idle && u64::from(s.turns) == turn
+    });
+    let prompt_blocks = bench.asked("session/prompt")["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!prompt_blocks.iter().any(|b| b["type"] == "image"));
+    assert!(prompt_blocks.iter().any(
+        |b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.contains("local.png"))
+    ));
+
+    // Attempting to resume a non-loadSession ACP agent exits cleanly with an error.
+    bench.state.stop_session(&id);
+    bench.wait(&id, |s| s.phase == MaviPhase::Ended);
+    let resumed = bench
+        .start(bench.page_request("acp", json!({ "resume": "s-lim" })))
+        .unwrap();
+    let ended = bench.wait(&resumed.id, |s| s.phase == MaviPhase::Ended);
+    assert!(!ended.exit_ok);
+    assert!(ended
+        .exit
+        .as_deref()
+        .is_some_and(|msg| msg.contains("loadSession") || msg.contains("resume")));
+}
+
+#[test]
+fn acp_set_model_falls_back_to_session_set_config_option() {
+    let init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}"#;
+    let session = r#"{"sessionId":"s-cfg","configOptions":[{"id":"model_choice","category":"model","currentValue":"m1","options":[{"value":"m1"},{"value":"m2"}]}]}"#;
+    let bench = Bench::new(&acp_capable_script(init, session));
+    let id = bench.open("acp");
+    let summary = bench.wait(&id, |s| s.capabilities.live_model);
+    assert_eq!(
+        summary.capabilities.available_models,
+        vec!["m1".to_owned(), "m2".to_owned()]
+    );
+    let updated = bench
+        .state
+        .get(&id)
+        .unwrap()
+        .set_model(Some("m2".into()))
+        .unwrap();
+    assert_eq!(updated.model.as_deref(), Some("m2"));
+    let req = bench.asked("session/set_config_option");
+    assert_eq!(req["params"]["configId"], "model_choice");
+    assert_eq!(req["params"]["value"], "m2");
 }
