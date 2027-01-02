@@ -446,7 +446,7 @@ jobs:
   # waits for the tests.
   sign:
     name: Sign Updater Payloads
-    needs: [preflight, tests, prepare, release]
+    needs: [preflight, tests, prepare, release, headless-suite]
     if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     permissions:
       contents: read

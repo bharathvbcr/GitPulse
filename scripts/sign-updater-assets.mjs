@@ -42,7 +42,7 @@ import { writeFileSync } from "node:fs";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { expectedGpgSignatureNames, expectedSignatureNames, expectedStagedNames, platformAssets, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
+import { expectedGpgSignatureNames, expectedSignatureNames, expectedSigningStageNames, platformAssets, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
 import { CHANNELS_WRITTEN, channelOf, parseReleaseVersion } from "./check-release-version.mjs";
 import { notesFor, readTagAnnotation } from "./release-inputs.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
@@ -233,7 +233,7 @@ export function signUpdaterAssets({ dir, version, pubkey, notes, minSupported = 
   const present = new Set(readdirSync(dir));
   const stale = [...present].filter((name) => name.endsWith(".sig"));
   if (stale.length > 0) throw new Error(`${dir} already holds signatures (${stale.join(", ")}); refusing to trust or overwrite them`);
-  const staged = expectedStagedNames(version);
+  const staged = expectedSigningStageNames(version);
   const allowedGpg = new Set(expectedGpgSignatureNames(version));
   const missing = staged.filter((name) => !present.has(name));
   if (missing.length > 0) throw new Error(`cannot sign: missing ${missing.join(", ")}`);

@@ -1584,3 +1584,275 @@ fn custom_prefix_detection_uses_absolute_waylode_bin_dir_or_colocated_companions
         "unknown"
     );
 }
+
+/// Proves that a non-nightly channel manifest carrying both desktop keys and
+/// `linux-{arch}-headless-suite` pointing to `waylode-suite-<ver>-<arch>-unknown-linux-musl.tar.gz`
+/// is verified and applied end-to-end by `wl update check` and `wl update apply`
+/// using only the built-in minisign keyring, with `cosign` and `gh` absent from `PATH`.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn wl_update_verifies_and_swaps_minisigned_musl_suite_without_cosign_or_gh() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    use std::os::unix::fs::PermissionsExt;
+
+    let wl_bin = env!("CARGO_BIN_EXE_wl");
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_path = tmp.path().join("empty-path");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let old_wl = b"#!/bin/sh\necho wl 0.2.0\n";
+    let old_wayloded = b"#!/bin/sh\necho wayloded 0.2.0\n";
+    let unrelated = b"#!/bin/sh\necho keep-me\n";
+    for (name, content) in [
+        ("wl", old_wl.as_slice()),
+        ("wayloded", old_wayloded.as_slice()),
+        ("keep-me", unrelated.as_slice()),
+    ] {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let arch = std::env::consts::ARCH;
+    let version = "9.9.3";
+    let archive_name = format!("waylode-suite-{version}-{arch}-unknown-linux-musl.tar.gz");
+    let new_wl = b"#!/bin/sh\necho wl 9.9.3\n";
+    let new_wayloded = b"#!/bin/sh\necho wayloded 9.9.3\n";
+    let new_mcp = b"#!/bin/sh\necho waylode-mcp 9.9.3\n";
+    let archive_bytes = build_tar_gz(&[
+        ("waylode-suite-9.9.3/wl", new_wl.as_slice()),
+        ("waylode-suite-9.9.3/wayloded", new_wayloded.as_slice()),
+        ("waylode-suite-9.9.3/waylode-mcp", new_mcp.as_slice()),
+    ]);
+
+    // Build a full channel manifest containing both a desktop installer key and
+    // the minisign-signed `linux-{arch}-headless-suite` entry, mirroring `stable.json`.
+    let platform_key = format!("linux-{arch}-headless-suite");
+    let appimage_file = format!("Waylode_{version}_amd64.AppImage");
+    let appimage_bytes = b"fake-appimage-bytes";
+    let notes = format!("Waylode {version} with minisign headless suite");
+    let mut meta_platforms = BTreeMap::new();
+    meta_platforms.insert(
+        "linux-x86_64-appimage".to_string(),
+        SignedPlatformHash {
+            file: appimage_file.clone(),
+            sha256: sha256_hex(appimage_bytes),
+        },
+    );
+    meta_platforms.insert(
+        platform_key.clone(),
+        SignedPlatformHash {
+            file: archive_name.clone(),
+            sha256: sha256_hex(&archive_bytes),
+        },
+    );
+    let meta = SignedUpdateMeta {
+        schema: 1,
+        version: version.to_string(),
+        channels: vec!["oss-stable".to_string()],
+        min_supported: None,
+        critical: false,
+        notes_sha256: sha256_hex(notes.as_bytes()),
+        platforms: meta_platforms,
+    };
+    let meta_json = serde_json::to_string_pretty(&meta).unwrap();
+    let meta_sig = minisign_ed(
+        &sk,
+        &key_id,
+        &format!("Waylode_{version}_update-meta.json"),
+        version,
+        meta_json.as_bytes(),
+    );
+
+    let base_url = "https://github.com/bharathvbcr/WayLode";
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        "linux-x86_64-appimage".to_string(),
+        PlatformTarget {
+            url: format!("{base_url}/releases/download/v{version}/{appimage_file}"),
+            signature: minisign_ed(&sk, &key_id, &appimage_file, version, appimage_bytes),
+        },
+    );
+    platforms.insert(
+        platform_key,
+        PlatformTarget {
+            url: format!("{base_url}/releases/download/v{version}/{archive_name}"),
+            signature: minisign_ed(&sk, &key_id, &archive_name, version, &archive_bytes),
+        },
+    );
+    let manifest = ChannelManifest {
+        version: version.to_string(),
+        notes,
+        pub_date: "2026-12-20T00:00:00Z".to_string(),
+        platforms,
+        waylode: WaylodeManifestBlock {
+            schema: 1,
+            channel: "oss-stable".to_string(),
+            halted: false,
+            halt_reason: String::new(),
+            rollout: RolloutConfig { percent: 100 },
+            notes_url: format!("{base_url}/releases/tag/v{version}"),
+            meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
+            meta_sig,
+        },
+    };
+
+    let manifest_path = tmp.path().join("stable.json");
+    let archive_path = tmp.path().join(&archive_name);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&archive_path, &archive_bytes).unwrap();
+
+    // 1. `wl update check` resolves the minisigned musl suite archive with empty PATH (no cosign/gh).
+    let check_out = Command::new(wl_bin)
+        .env("PATH", &empty_path)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .args([
+            "update",
+            "check",
+            "--json",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+        ])
+        .output_locked()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "wl update check failed with empty PATH: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_out.stdout),
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_json: serde_json::Value =
+        serde_json::from_slice(&check_out.stdout).expect("valid check JSON");
+    assert_eq!(check_json["ok"], true);
+    assert_eq!(check_json["update_available"], true);
+    assert_eq!(check_json["latest_version"], version);
+    assert_eq!(check_json["recommended_asset"], archive_name);
+
+    // 2. Tampered archive payload fails closed before touching `bin_dir`.
+    let mut tampered_bytes = archive_bytes.clone();
+    tampered_bytes[0] ^= 0xff;
+    let tampered_path = tmp.path().join("tampered-suite.tar.gz");
+    std::fs::write(&tampered_path, &tampered_bytes).unwrap();
+    let tampered_out = Command::new(wl_bin)
+        .env("PATH", &empty_path)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .args([
+            "update",
+            "apply",
+            "--yes",
+            "--json",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--payload",
+            tampered_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output_locked()
+        .unwrap();
+    assert!(
+        !tampered_out.status.success(),
+        "tampered archive must fail closed"
+    );
+    let tampered_json: serde_json::Value =
+        serde_json::from_slice(&tampered_out.stdout).expect("valid error JSON");
+    assert_eq!(tampered_json["ok"], false);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+    assert!(!bin_dir.join("waylode-mcp").exists());
+
+    // 3. Valid minisigned archive verifies and swaps atomically with empty PATH (no cosign/gh).
+    let apply_out = Command::new(wl_bin)
+        .env("PATH", &empty_path)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .args([
+            "update",
+            "apply",
+            "--yes",
+            "--json",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--payload",
+            archive_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output_locked()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "wl update apply failed with empty PATH: stdout={} stderr={}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_out.stdout).expect("valid apply JSON");
+    assert_eq!(apply_json["ok"], true);
+    assert_eq!(apply_json["applied"], true);
+    assert_eq!(apply_json["rolled_back"], false);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), new_wl);
+    assert_eq!(
+        std::fs::read(bin_dir.join("wayloded")).unwrap(),
+        new_wayloded
+    );
+    assert_eq!(std::fs::read(bin_dir.join("waylode-mcp")).unwrap(), new_mcp);
+    assert_eq!(std::fs::read(bin_dir.join("keep-me")).unwrap(), unrelated);
+
+    // 4. Legacy desktop-only manifest (omitting headless-suite keys) still checks cleanly
+    //    and recommends the published musl suite archive name.
+    let (_, legacy_raw) = build_desktop_only_manifest(&sk, &key_id, "9.9.4", false, 100);
+    let legacy_path = tmp.path().join("legacy-desktop-only.json");
+    std::fs::write(&legacy_path, legacy_raw).unwrap();
+    let legacy_check = Command::new(wl_bin)
+        .env("PATH", &empty_path)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .args([
+            "update",
+            "check",
+            "--json",
+            "--manifest",
+            legacy_path.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+        ])
+        .output_locked()
+        .unwrap();
+    assert!(
+        legacy_check.status.success(),
+        "legacy desktop-only check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&legacy_check.stdout),
+        String::from_utf8_lossy(&legacy_check.stderr)
+    );
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&legacy_check.stdout).expect("valid legacy check JSON");
+    assert_eq!(legacy_json["ok"], true);
+    assert_eq!(legacy_json["update_available"], true);
+    assert_eq!(
+        legacy_json["recommended_asset"],
+        format!("waylode-suite-9.9.4-{arch}-unknown-linux-musl.tar.gz")
+    );
+}
