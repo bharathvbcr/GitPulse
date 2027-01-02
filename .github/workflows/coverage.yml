@@ -3,14 +3,16 @@ name: Code Coverage
 on:
   push:
     branches: [main, master, develop, "release/**"]
-  pull_request:
-    branches: [main, master, develop]
+  # Not on pull requests: 101 min of instrumented tests that ci.yml also runs
+  # plain. A floor that a merge broke shows on main's next run.
   # Run by hand on a branch, so a fix is verified before its PR exists.
   workflow_dispatch:
 
+# A run on a branch finishes; of the pushes that arrive meanwhile only the newest
+# waits, and its run covers them all. See ci.yml and docs/CI.md.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Fail closed: the job builds third-party code and only reads the repository.
 # upload-artifact and cache store files with the runner's own runtime token, so
@@ -91,10 +93,10 @@ jobs:
             src-tauri
             crates/waylode-worktree
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # Saved after a red or cancelled run too: the cache is written only
-          # by a green job otherwise, and an instrumented build is the
-          # expensive one to lose.
-          cache-on-failure: true
+          # Never saved. This one took 2.8 GB of the repository's 10 for a job no
+          # pull request runs, and pushed out caches that every pull request reads
+          # (docs/CI.md). Without it the build is about 8 min longer.
+          save-if: false
 
       # Bun installs and runs the package scripts; Vitest still executes on
       # Node through its own shebang.
@@ -154,13 +156,18 @@ jobs:
       # real `devmap` CLI, which no runner has: without it they fail with
       # "devmap is not installed". Built and cached exactly as ci.yml does
       # (restore and save are separate steps so a red suite still keeps it).
+      # From here on a step also runs after a failure above, so that one red Vitest
+      # test does not hide the Rust result for a whole run. The two that save a cache
+      # do not: a build that failed must not be kept.
       - name: Cache devmap
+        if: ${{ !cancelled() }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
       - name: Install devmap
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -172,9 +179,11 @@ jobs:
           "$root/bin/devmap" --version
 
       - name: Installed devmap matches the vendored schema
+        if: ${{ !cancelled() }}
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -190,6 +199,7 @@ jobs:
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
       - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -198,18 +208,21 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ !cancelled() }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
 
       - name: Cache manvi
+        if: ${{ !cancelled() }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -225,6 +238,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -236,6 +250,7 @@ jobs:
         run: bash scripts/ci-linux-rust-build.sh
 
       - name: Generate Rust Coverage (LCOV + summary)
+        if: ${{ !cancelled() }}
         env:
           # The counters do not need debug info. Without it the build leaves
           # 55 GB of disk free instead of 12, with the swap file above in place.

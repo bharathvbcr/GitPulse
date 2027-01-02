@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { ciStateFor, nightlyChannelVersion, parseArgs, planNightly } from "./nightly-plan.mjs";
+import { ciStateFor, newestTested, nightlyChannelVersion, parseArgs, planNightly } from "./nightly-plan.mjs";
 import { ROLLING_TAG } from "./publish-channel-manifests.mjs";
 import { addSignedRelease, fakeGitHub, makeKey } from "./release-fakes";
 import { publishChannelManifests } from "./publish-channel-manifests.mjs";
@@ -22,7 +22,7 @@ describe("planNightly", () => {
     const tags = [{ tag: "nightly-20261201", parent: head }];
     const result = planNightly({ ...input, tags });
     expect(result.skip).toBe(true);
-    expect(result.reason).toMatch(/unchanged since nightly-20261201/);
+    expect(result.reason).toMatch(/tested since nightly-20261201/);
     // A tag whose commit itself equalled HEAD could never match: it is the bump commit, not main.
     expect(planNightly({ ...input, tags: [{ tag: "nightly-20261201", parent: other }] }).skip).toBe(false);
   });
@@ -52,7 +52,7 @@ describe("planNightly", () => {
     // The last PUBLISHED nightly is the comparison point, not the newer orphan.
     const older = planNightly({ ...input, tags: [{ tag: "nightly-20261130", parent: head }], unpublished: ["nightly-20261201"] });
     expect(older.skip).toBe(true);
-    expect(older.reason).toMatch(/unchanged since nightly-20261130/);
+    expect(older.reason).toMatch(/tested since nightly-20261130/);
   });
 
   it("fails loudly, not green, when today's tag exists with no published release", () => {
@@ -107,6 +107,32 @@ describe("ciStateFor", () => {
     const down: Gh = () => ({ status: 500, body: "" });
     expect(() => ciStateFor("o/r", head, down)).toThrow(/still failing/);
     expect(() => ciStateFor("o/r", head, () => ({ status: 200, body: "{}" }))).toThrow(/malformed/);
+  });
+});
+
+describe("newestTested", () => {
+  const [newest, tested, older] = ["1", "2", "3"].map((c) => c.repeat(40));
+  const green = (sha: string, over = {}) => ({ head_sha: sha, head_branch: "main", event: "push", status: "completed", conclusion: "success", ...over });
+  /** The list of green runs, then HEAD's own newest run. */
+  const api = (runs: unknown[], own: unknown[] = []): Gh => (_method, url) => ({ status: 200, body: JSON.stringify({ workflow_runs: url.includes("head_sha=") ? own : runs }) });
+
+  it("takes the newest commit CI finished green while HEAD's run is still waiting", () => {
+    const waiting = [{ head_sha: newest, event: "push", status: "queued", conclusion: null }];
+    expect(newestTested("o/r", [newest, tested, older], null, api([green(older), green(tested)], waiting))).toEqual({ head: tested, ci: "success" });
+    expect(newestTested("o/r", [newest, tested], null, api([green(newest), green(tested)]))).toEqual({ head: newest, ci: "success" });
+  });
+
+  it("never goes back past the commit of the last nightly", () => {
+    expect(newestTested("o/r", [newest, tested, older], tested, api([green(older)]))).toEqual({ head: newest, ci: "missing" });
+    // That commit itself is found, and planNightly then says nothing is new.
+    const same = newestTested("o/r", [newest, tested, older], tested, api([green(tested)]));
+    expect(planNightly({ ...input, ...same, tags: [{ tag: "nightly-20261201", parent: tested }] }).skip).toBe(true);
+  });
+
+  it("counts only a green push run of main, and fails loud when the list cannot be read", () => {
+    const runs = [green(newest, { event: "workflow_dispatch" }), green(newest, { head_branch: "x" }), green(newest, { conclusion: "failure" })];
+    expect(newestTested("o/r", [newest], null, api(runs)).ci).toBe("missing");
+    expect(() => newestTested("o/r", [newest], null, () => ({ status: 200, body: "{}" }))).toThrow(/malformed/);
   });
 });
 
