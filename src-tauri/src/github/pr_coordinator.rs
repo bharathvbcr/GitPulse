@@ -512,13 +512,14 @@ pub fn evaluate_preflight_gate(
                 .filter(|b| b.contains(REQUIRED_CHECKS_UNMET))
                 .cloned(),
         );
-        // `gh pr merge --auto` merges on the spot in these states, as it finds
-        // nothing to wait for. What this gate would only wait on blocks then.
-        let merges_at_once = matches!(
+        // GitHub is known to wait in these states only. In any other, or while
+        // it has not worked one out, `gh pr merge --auto` may merge on the spot,
+        // and what this gate would only wait on blocks.
+        let github_waits = matches!(
             report.merge_state.trim().to_ascii_uppercase().as_str(),
-            "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+            "BLOCKED" | "BEHIND"
         );
-        if is_auto_merge && !merges_at_once {
+        if is_auto_merge && github_waits {
             for msg in waiting_issues {
                 downgraded_to_advisory = true;
                 warnings.push(format!("Advisory auto-merge wait: {msg}"));
@@ -994,8 +995,8 @@ impl PrCoordinator {
 
     /// Evaluates [`PrGateAction::AutoMerge`] against [`PrGatePolicy`] before
     /// `gh pr merge --auto`, where the repository's policy allows auto-merge.
-    /// Waiting states (branch protection, pending reviews/checks) are advisory,
-    /// unless GitHub reports a state that gh merges on the spot,
+    /// Waiting states (branch protection, pending reviews/checks) are advisory
+    /// where GitHub reports that it waits for them (`BLOCKED`, `BEHIND`),
     /// while hard blockers (draft, conflicts, failing checks, stale head,
     /// requested changes) and the merge review gate are still enforced.
     pub fn enforce_auto_merge_gate(
@@ -2053,12 +2054,13 @@ mod tests {
         assert!(eval.warnings.iter().any(|w| w.contains("BEHIND")));
 
         // In a state that gh merges on the spot, there is no wait: it refuses.
-        for merge_state in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+        // One that says nothing may turn out to be such a state by then.
+        for merge_state in ["CLEAN", "HAS_HOOKS", "UNSTABLE", "UNKNOWN", "", "NEW_STATE"] {
             let mut at_once = waiting.clone();
             at_once.merge_state = merge_state.into();
             assert!(
                 evaluate_preflight_gate(&at_once, &policy, &auto_action, false, None).is_err(),
-                "{merge_state}"
+                "{merge_state:?}"
             );
         }
 
