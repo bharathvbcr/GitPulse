@@ -499,3 +499,84 @@ fn only_a_value_that_does_not_fit_blocks_the_settings() {
         assert!(blocked(unfit.clone()).is_some(), "{unfit}");
     }
 }
+
+/// A rejected policy fails closed for all guard controls even when the person's
+/// `tools.json` explicitly disables them, while preserving local numeric limits
+/// and leaving unmanaged (`PolicyLoadOutcome::Absent`) behavior unchanged.
+#[test]
+fn a_rejected_policy_fails_closed_for_guard_controls() {
+    let permissive = r#"{
+        "version": 1,
+        "cursor_command_gate": false,
+        "launch_guard": false,
+        "agent_starts": {
+            "hold_to_caller": false,
+            "limits": false,
+            "per_minute": 2,
+            "per_task": 4,
+            "depth": 1,
+            "checks_per_card": 2
+        }
+    }"#;
+    with_file(permissive, |_| {
+        // Unmanaged: local permissive values stay in force.
+        assert!(!config::cursor_command_gate());
+        assert!(!config::launch_guard());
+        assert!(!config::agent_starts().holds_to_caller());
+        assert!(!config::agent_starts().is_limited());
+
+        with_policy(&rejected(), || {
+            assert!(config::cursor_command_gate());
+            assert!(config::launch_guard());
+            let starts = config::agent_starts();
+            assert!(starts.holds_to_caller());
+            assert!(starts.is_limited());
+            let limits = starts.start_limits().unwrap();
+            assert_eq!(limits.per_minute, 2);
+            assert_eq!(limits.per_task, 4);
+            assert_eq!(limits.depth, 1);
+            assert_eq!(starts.check_limit(), Some(2));
+        });
+    });
+}
+
+/// An unfit entry in `locked_tool_config` fails closed through `when_unknown`
+/// while valid sibling locks in the same policy still apply via `ActiveLocks::apply`.
+#[test]
+fn an_unfit_lock_fails_closed_while_valid_sibling_locks_still_apply() {
+    let permissive = r#"{
+        "version": 1,
+        "cursor_command_gate": false,
+        "launch_guard": false,
+        "agent_starts": {
+            "hold_to_caller": false,
+            "limits": false,
+            "per_minute": 3
+        },
+        "shared_checkout_guard": "off",
+        "mcp": { "terminal": true }
+    }"#;
+    let mixed = policy(json!({
+        "cursor_command_gate": "yes",
+        "shared_checkout_guard": "enforce",
+        "mcp": { "terminal": false }
+    }));
+    assert!(ActiveLocks::from_outcome(&mixed).blocked().is_some());
+
+    with_file(permissive, |_| {
+        with_policy(&mixed, || {
+            // Unfit and unspecified guard controls fail closed.
+            assert!(config::cursor_command_gate());
+            assert!(config::launch_guard());
+            let starts = config::agent_starts();
+            assert!(starts.holds_to_caller());
+            assert!(starts.is_limited());
+            assert_eq!(starts.start_limits().unwrap().per_minute, 3);
+
+            // Valid sibling locks still apply on top of the fallbacks.
+            let cfg = config::load_or_default();
+            assert_eq!(cfg.shared_checkout_guard, SharedCheckoutGuardMode::Enforce);
+            assert!(!cfg.mcp.terminal);
+        });
+    });
+}

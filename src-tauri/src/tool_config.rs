@@ -4966,37 +4966,14 @@ fn under_policy(own: ToolConfig) -> ToolConfig {
 /// The settings while the policy cannot be applied: the safe defaults, never
 /// looser than what the person chose, and the locks that could be read.
 fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
-    let stricter = |own: SharedCheckoutGuardMode| match own {
-        SharedCheckoutGuardMode::Enforce => SharedCheckoutGuardMode::Enforce,
-        SharedCheckoutGuardMode::Off | SharedCheckoutGuardMode::Ask => SharedCheckoutGuardMode::Ask,
-    };
     let mut cfg = ToolConfig {
-        shared_checkout_guard: stricter(own.shared_checkout_guard),
-        cross_worktree_claim_guard: stricter(own.cross_worktree_claim_guard),
-        browser: BrowserSettings { local_only: true },
-        review_gate: own.review_gate,
-        features: own.features,
-        turn_checkpoints: own.turn_checkpoints,
-        cursor_command_gate: own.cursor_command_gate,
-        launch_guard: own.launch_guard,
-        agent_starts: own.agent_starts,
         agent_launch: StoredAgentLaunch {
-            command_deny_rules: own.agent_launch.command_deny_rules,
+            command_deny_rules: own.agent_launch.command_deny_rules.clone(),
             ..StoredAgentLaunch::default()
         },
         ..ToolConfig::default()
     };
-    cfg.mcp.devmap &= own.mcp.devmap;
-    cfg.mcp.tasks &= own.mcp.tasks;
-    cfg.mcp.terminal &= own.mcp.terminal;
-    cfg.mcp.worktrees &= own.mcp.worktrees;
-    cfg.mcp.insights &= own.mcp.insights;
-    cfg.mcp.browser &= own.mcp.browser;
-    cfg.land_queue.post_land_restack = cfg
-        .land_queue
-        .post_land_restack
-        .min(own.land_queue.post_land_restack);
-    policy_locks::active().apply(&mut cfg);
+    policy_locks::active().apply_unknown(&mut cfg, &own);
     cfg
 }
 
@@ -10650,6 +10627,72 @@ mod model_setting_tests {
         let held = while_policy_unknown(own).agent_launch;
         assert_eq!(held.command_deny_rules, [serde_json::json!("rm -rf /")]);
         assert_eq!(held.max_live_runs, None);
+    }
+
+    #[test]
+    fn while_policy_unknown_fails_closed_for_guards_and_preserves_safe_fallbacks() {
+        let mut own = ToolConfig::default();
+        own.cursor_command_gate = false;
+        own.launch_guard = false;
+        own.agent_starts.hold_to_caller = false;
+        own.agent_starts.limits = false;
+        own.agent_starts.per_minute = Some(2);
+        own.agent_starts.per_task = Some(4);
+        own.agent_starts.depth = Some(1);
+        own.agent_starts.checks_per_card = Some(2);
+        own.shared_checkout_guard = SharedCheckoutGuardMode::Off;
+        own.cross_worktree_claim_guard = SharedCheckoutGuardMode::Enforce;
+        own.browser.local_only = false;
+        own.mcp.terminal = false;
+        own.mcp.awake = true;
+        own.mcp.delegation = true;
+        own.land_queue.post_land_restack = crate::engine::land_queue::PostLandRestackMode::Auto;
+        own.features.disabled = vec!["view:health".into()];
+        own.review_gate.default_on = true;
+        own.turn_checkpoints.enabled = true;
+        own.turn_checkpoints.hook_writes = true;
+        own.manvi_pr_review = true;
+        own.commit_trailers.assisted_by = true;
+        own.lappi.record_caller_data = true;
+        own.agent_launch.command_deny_rules = vec![serde_json::json!("rm -rf /")];
+
+        let held = while_policy_unknown(own);
+
+        assert!(held.cursor_command_gate);
+        assert!(held.launch_guard);
+        assert!(held.agent_starts.holds_to_caller());
+        assert!(held.agent_starts.is_limited());
+        let limits = held.agent_starts.start_limits().unwrap();
+        assert_eq!(limits.per_minute, 2);
+        assert_eq!(limits.per_task, 4);
+        assert_eq!(limits.depth, 1);
+        assert_eq!(held.agent_starts.check_limit(), Some(2));
+
+        assert_eq!(held.shared_checkout_guard, SharedCheckoutGuardMode::Ask);
+        assert_eq!(
+            held.cross_worktree_claim_guard,
+            SharedCheckoutGuardMode::Enforce
+        );
+        assert!(held.browser.local_only);
+        assert!(!held.mcp.terminal);
+        assert!(held.mcp.devmap);
+        assert!(!held.mcp.awake);
+        assert!(!held.mcp.delegation);
+        assert_eq!(
+            held.land_queue.post_land_restack,
+            crate::engine::land_queue::PostLandRestackMode::Suggest
+        );
+        assert_eq!(held.features.disabled, ["view:health"]);
+        assert!(held.review_gate.default_on);
+        assert!(held.turn_checkpoints.enabled);
+        assert!(held.turn_checkpoints.hook_writes);
+        assert!(!held.manvi_pr_review);
+        assert!(!held.commit_trailers.assisted_by);
+        assert!(!held.lappi.record_caller_data);
+        assert_eq!(
+            held.agent_launch.command_deny_rules,
+            [serde_json::json!("rm -rf /")]
+        );
     }
 
     /// An empty choice is "the CLI's own model", which is no entry at all.
