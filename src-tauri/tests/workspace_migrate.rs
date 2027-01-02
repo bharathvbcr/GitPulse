@@ -624,6 +624,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         old_root: canon_a.clone(),
         new_root: canon_b.clone(),
         config_dir: vm_b_cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect("rebind should succeed");
     assert!(rebind_rep.ok);
@@ -852,6 +853,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect("same-path rebind must succeed");
     assert!(rep.ok);
@@ -936,6 +938,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("corrupt ledger.sqlite must abort rebind");
     assert!(
@@ -959,6 +962,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("future ledger writer version must fail closed");
     assert!(
@@ -980,6 +984,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("future workbench.sqlite schema version must fail closed");
     assert!(
@@ -1100,6 +1105,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
             old_root: old_root.clone(),
             new_root: new_root.clone(),
             config_dir: cfg.clone(),
+            old_common_git_dir: None,
         })
         .unwrap();
         assert!(report.ok);
@@ -1202,6 +1208,7 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg,
+        old_common_git_dir: None,
     })
     .expect_err("base.sqlite sha256 mismatch must abort rebind");
     assert!(err.contains("sha256 mismatch"), "{err}");
@@ -1246,6 +1253,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
         old_root: canon_a,
         new_root: canon_b.clone(),
         config_dir: cfg_b,
+        old_common_git_dir: None,
     })
     .expect("a format-2 lane must still rebind");
 
@@ -1297,6 +1305,7 @@ fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
         old_root,
         new_root: moved,
         config_dir: cfg,
+        old_common_git_dir: None,
     })
     .expect_err("a link in the way");
     assert!(err.contains("symbolic link"), "{err}");
@@ -1670,6 +1679,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b.clone(),
+            old_common_git_dir: None,
         })
         .expect_err("a bad format-3 stack lease must refuse the rebind");
         assert!(
@@ -1687,6 +1697,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b,
+            old_common_git_dir: None,
         })
         .expect("the unbroken destination rebinds");
         assert!(rep.stack_lease_rebound);
@@ -1815,6 +1826,7 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
         old_root: canon_a,
         new_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
     })
     .unwrap();
     assert_eq!(rebind_rep.terminal_rows_updated, 1);
@@ -1897,4 +1909,268 @@ fn an_export_can_leave_out_the_index() {
     with_index.retain(|store| store != "devmap.sqlite");
     assert_eq!(export(false), with_index);
     assert!(with_index.contains(&"workbench.sqlite".to_string()));
+}
+
+fn create_linked_worktree(common_git_dir: &Path, worktree_dir: &Path, name: &str) {
+    let admin_dir = common_git_dir.join("worktrees").join(name);
+    fs::create_dir_all(&admin_dir).unwrap();
+    fs::write(admin_dir.join("HEAD"), "ref: refs/heads/lane\n").unwrap();
+    fs::write(admin_dir.join("commondir"), "../..\n").unwrap();
+    fs::create_dir_all(worktree_dir).unwrap();
+    let canon_admin = admin_dir.canonicalize().unwrap();
+    fs::write(
+        worktree_dir.join(".git"),
+        format!("gitdir: {}\n", canon_admin.display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn linked_worktree_export_includes_primary_ledger_and_rebinds_workbench_and_ledger() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let primary_a = tmp.path().join("vm-a/primary");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(&primary_a).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&primary_a);
+    let canon_primary_a = primary_a.canonicalize().unwrap();
+    let canon_common_a = canon_primary_a.join(".git").canonicalize().unwrap();
+
+    // Linked worktree nested inside the primary checkout (Waylode's default layout).
+    let lane_a = canon_primary_a.join(".gitpulse/worktrees/lane-1");
+    create_linked_worktree(&canon_common_a, &lane_a, "lane-1");
+    let canon_lane_a = lane_a.canonicalize().unwrap();
+
+    // Workbench registers repositories under `local:<common_git_dir>`.
+    seed_workbench_db(&cfg_a, &canon_primary_a);
+    // Family ledger lives only in the primary checkout, with rows for both primary and lane-1.
+    let (_primary_str, _lane_str) = seed_ledger_db(&canon_primary_a);
+    assert!(!canon_lane_a.join(".devcouncil/ledger.sqlite").exists());
+
+    // Export from the linked worktree.
+    let archive = tmp.path().join("linked-worktree.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_lane_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from linked worktree should succeed");
+    assert!(
+        export_rep
+            .included_stores
+            .contains(&"ledger.sqlite".to_string()),
+        "linked worktree export must include primary checkout's family ledger: {:?}",
+        export_rep.included_stores
+    );
+
+    // Verify ArchiveManifest records source_common_git_dir.
+    let entries = read_archive(&archive);
+    let (_, manifest_bytes) = entries
+        .iter()
+        .find(|(name, _)| name == "manifest.json")
+        .expect("manifest.json must exist in archive");
+    let manifest: ArchiveManifest = serde_json::from_slice(manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.source_common_git_dir.as_deref(),
+        Some(canon_common_a.to_str().unwrap())
+    );
+
+    // Import into a standalone checkout on VM B and rebind with --old-common-git-dir.
+    let repo_b = tmp.path().join("vm-b/restored");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let canon_b_git = canon_b.join(".git").canonicalize().unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .expect("import should succeed");
+    assert!(import_rep
+        .restored_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_lane_a.clone(),
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(canon_common_a.clone()),
+    })
+    .expect("rebind with old_common_git_dir should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+    assert!(rebind_rep.ledger_event_rows_updated >= 1);
+    assert!(rebind_rep.ledger_snapshot_rows_updated >= 1);
+    assert!(rebind_rep.ledger_worktree_keys_updated >= 1);
+
+    // Workbench identity_key must point to VM B's common .git dir.
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let identity_key: String = wb_conn
+        .query_row(
+            "SELECT json_extract(body, '$.identity_key') FROM work_repositories WHERE id = 'repo-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(identity_key, format!("local:{}", canon_b_git.display()));
+
+    // Ledger events, snapshots, and cursor/watermark keys must all be rebound to VM B.
+    let ledger_conn = Connection::open(canon_b.join(".devcouncil/ledger.sqlite")).unwrap();
+    let canon_b_str = canon_b.to_string_lossy().into_owned();
+    let mut stmt = ledger_conn
+        .prepare("SELECT repo_path, worktree_path FROM events ORDER BY id")
+        .unwrap();
+    let events: Vec<(String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!events.is_empty());
+    for (repo_p, wt_p) in &events {
+        assert_eq!(repo_p, &canon_b_str);
+        if let Some(wt) = wt_p {
+            assert_eq!(wt, &canon_b_str);
+        }
+    }
+
+    let snap_repo: String = ledger_conn
+        .query_row("SELECT repo_path FROM pulse_snapshots LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(snap_repo, canon_b_str);
+
+    let expected_key = worktree_key_hex(&canon_b);
+    for table in [
+        "transcript_cursors",
+        "reflog_watermarks",
+        "catch_up_state",
+        "transcript_baselines",
+    ] {
+        let keys: Vec<String> = ledger_conn
+            .prepare(&format!("SELECT DISTINCT worktree_key FROM {table}"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(keys, vec![expected_key.clone()], "table {table}");
+    }
+}
+
+#[test]
+fn bare_repo_linked_worktree_rebinds_workbench_without_primary_root() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let bare_a = tmp.path().join("vm-a/bare-repo.git");
+    let wt_a = tmp.path().join("vm-a/wt-1");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(bare_a.join("objects")).unwrap();
+    fs::create_dir_all(bare_a.join("refs/heads")).unwrap();
+    fs::write(bare_a.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    let canon_bare_a = bare_a.canonicalize().unwrap();
+    create_linked_worktree(&canon_bare_a, &wt_a, "wt-1");
+    let canon_wt_a = wt_a.canonicalize().unwrap();
+
+    // Seed workbench with `local:<bare-repo.git>` (does not end in `.git`).
+    let db_path = board_in(&cfg_a);
+    let store = dc_store::Store::open(&db_path).unwrap();
+    let put_repo = serde_json::json!({
+        "id": "repo-bare",
+        "request_id": "req-repo-bare",
+        "expected_revision": 0,
+        "name": "bare-demo",
+        "identity_key": format!("local:{}", canon_bare_a.display()),
+    });
+    store
+        .workbench_request("repositories.put", &put_repo.to_string())
+        .unwrap();
+    drop(store);
+
+    // Seed a local ledger in the linked worktree itself (fallback path).
+    let _ = seed_ledger_db(&canon_wt_a);
+
+    let archive = tmp.path().join("bare-wt.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_wt_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from bare-repo worktree should succeed");
+    assert!(export_rep
+        .included_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let repo_b = tmp.path().join("vm-b/restored");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let canon_b_git = canon_b.join(".git").canonicalize().unwrap();
+
+    import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .expect("import should succeed");
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_wt_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(canon_bare_a),
+    })
+    .expect("rebind from bare-repo worktree should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let identity_key: String = wb_conn
+        .query_row(
+            "SELECT json_extract(body, '$.identity_key') FROM work_repositories WHERE id = 'repo-bare'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(identity_key, format!("local:{}", canon_b_git.display()));
+}
+
+#[test]
+fn rebind_rejects_invalid_old_common_git_dir() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_b = tmp.path().join("vm-b/repo");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+
+    let rel_err = rebind_workspace(&RebindOptions {
+        old_root: PathBuf::from("/vm-a/wt"),
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(PathBuf::from("relative/.git")),
+    })
+    .expect_err("relative --old-common-git-dir must be rejected");
+    assert!(rel_err.contains("--old-common-git-dir"), "{rel_err}");
+
+    let nl_err = rebind_workspace(&RebindOptions {
+        old_root: PathBuf::from("/vm-a/wt"),
+        new_root: canon_b,
+        config_dir: cfg_b,
+        old_common_git_dir: Some(PathBuf::from("/vm-a/repo\n/.git")),
+    })
+    .expect_err("--old-common-git-dir with line break must be rejected");
+    assert!(nl_err.contains("line breaks"), "{nl_err}");
 }

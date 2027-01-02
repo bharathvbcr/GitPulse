@@ -108,6 +108,7 @@ pub struct RebindOptions {
     pub old_root: PathBuf,
     pub new_root: PathBuf,
     pub config_dir: PathBuf,
+    pub old_common_git_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +175,8 @@ pub struct ArchiveManifest {
     pub exported_at_unix: u64,
     pub source_repo_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_common_git_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devmap_rel_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_lease_rel_path: Option<String>,
@@ -228,6 +231,8 @@ impl Drop for StagingDir {
 pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     let repo_root = canonicalize_git_repo(&opts.repo_root)?;
     let repo_root_str = path_to_utf8(&repo_root, "repository root")?;
+    let common_git_dir = resolve_common_git_dir_offline(&repo_root)?;
+    let common_git_dir_str = path_to_utf8(&common_git_dir, "common git dir")?;
 
     let archive_parent = opts
         .output_archive
@@ -240,6 +245,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         format_version: ARCHIVE_FORMAT_VERSION,
         exported_at_unix: now_unix_secs(),
         source_repo_root: repo_root_str.clone(),
+        source_common_git_dir: Some(common_git_dir_str),
         devmap_rel_path: None,
         stack_lease_rel_path: None,
         schema_versions: SchemaVersions::default(),
@@ -270,7 +276,13 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     }
 
     // 2. ledger.sqlite
-    let ledger_src = repo_root.join(".devcouncil").join("ledger.sqlite");
+    // The family ledger is anchored at the primary checkout; fall back to
+    // `repo_root` when exporting a bare-repo worktree or a worktree with its
+    // own local ledger.
+    let ledger_src = primary_root_from_common_git_dir(&common_git_dir)
+        .map(|primary_root| primary_root.join(".devcouncil").join("ledger.sqlite"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| repo_root.join(".devcouncil").join("ledger.sqlite"));
     if ledger_src.is_file() {
         let staged = staging.path().join("ledger.sqlite");
         snapshot_sqlite(&ledger_src, &staged)?;
@@ -803,6 +815,30 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
     let new_root = canonicalize_git_repo(&opts.new_root)?;
     let old_root = normalize_lexical_path(&opts.old_root);
     let old_root_str = path_to_utf8(&old_root, "old root")?;
+    let old_common_git_dir = match &opts.old_common_git_dir {
+        Some(path) => {
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                return Err(format!(
+                    "`--old-common-git-dir` must be an absolute path, got {}",
+                    path.display()
+                ));
+            }
+            let normalized = normalize_lexical_path(path);
+            let common_str = path_to_utf8(&normalized, "old common git dir")?;
+            if common_str.contains('\n') || common_str.contains('\r') {
+                return Err(format!(
+                    "`--old-common-git-dir` must not contain line breaks, got {}",
+                    path.display()
+                ));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    let old_primary_root = old_common_git_dir
+        .as_deref()
+        .and_then(primary_root_from_common_git_dir)
+        .filter(|primary| primary != &old_root);
     let new_root_str = path_to_utf8(&new_root, "new root")?;
     let new_common_git_dir = resolve_common_git_dir_offline(&new_root)?;
 
@@ -841,7 +877,13 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_live, &staged)?;
         verify_sqlite_integrity(&staged)?;
-        let updated = rebind_workbench_staged(&staged, &old_root, &new_root, &new_common_git_dir)?;
+        let updated = rebind_workbench_staged(
+            &staged,
+            &old_root,
+            old_common_git_dir.as_deref(),
+            &new_root,
+            &new_common_git_dir,
+        )?;
         verify_sqlite_integrity(&staged)?;
         report.workbench_rows_updated = updated;
         staged_swaps.push((staged, workbench_live, Some(0o600), true));
@@ -853,7 +895,8 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
         let staged = staging.path().join("ledger.sqlite");
         snapshot_sqlite(&ledger_live, &staged)?;
         verify_sqlite_integrity(&staged)?;
-        let counts = rebind_ledger_staged(&staged, &old_root, &new_root)?;
+        let counts =
+            rebind_ledger_staged(&staged, &old_root, old_primary_root.as_deref(), &new_root)?;
         verify_sqlite_integrity(&staged)?;
         report.ledger_event_rows_updated = counts.events_updated;
         report.ledger_snapshot_rows_updated = counts.snapshots_updated;
@@ -979,6 +1022,7 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
 fn rebind_workbench_staged(
     staged_db: &Path,
     old_root: &Path,
+    old_common_git_dir: Option<&Path>,
     new_root: &Path,
     new_common_git_dir: &Path,
 ) -> Result<usize, String> {
@@ -1040,7 +1084,11 @@ fn rebind_workbench_staged(
         let next_identity = if let Some(ref ident) = current_identity {
             if let Some(raw_path) = ident.strip_prefix("local:") {
                 let p = Path::new(raw_path);
-                if p == old_git_default {
+                let p_norm = normalize_lexical_path(p);
+                if p == old_git_default
+                    || p_norm == old_git_default
+                    || old_common_git_dir.is_some_and(|common| p == common || p_norm == common)
+                {
                     Some(format!("local:{new_common_str}"))
                 } else if let Some(rewritten) = rewrite_path_prefix(p, old_root, new_root) {
                     let s = path_to_utf8(&rewritten, "rewritten identity_key path")?;
@@ -1106,6 +1154,7 @@ struct LedgerRebindCounts {
 fn rebind_ledger_staged(
     staged_db: &Path,
     old_root: &Path,
+    old_primary_root: Option<&Path>,
     new_root: &Path,
 ) -> Result<LedgerRebindCounts, String> {
     let writer_ver = read_sqlite_user_version(staged_db)?;
@@ -1157,9 +1206,15 @@ fn rebind_ledger_staged(
     // Collect every distinct old -> new path pair to recompute fnv1a64 worktree_keys.
     let mut key_map: BTreeMap<String, String> = BTreeMap::new();
     let old_root_key = crate::ledger::transcript_key(old_root);
+    let old_primary_key = old_primary_root.map(crate::ledger::transcript_key);
     let new_root_key = crate::ledger::transcript_key(new_root);
     if old_root_key != new_root_key {
-        key_map.insert(old_root_key, new_root_key);
+        key_map.insert(old_root_key.clone(), new_root_key.clone());
+    }
+    if let Some(ref primary_key) = old_primary_key {
+        if *primary_key != new_root_key {
+            key_map.insert(primary_key.clone(), new_root_key.clone());
+        }
     }
 
     let mut counts = LedgerRebindCounts {
@@ -1184,7 +1239,9 @@ fn rebind_ledger_staged(
     for (id, repo_path, worktree_path) in event_rows {
         let mut new_repo = repo_path.clone();
         let mut changed = false;
-        if let Some(rewritten) = rewrite_path_prefix(Path::new(&repo_path), old_root, new_root) {
+        if let Some(rewritten) =
+            rewrite_path_prefix_any(Path::new(&repo_path), old_root, old_primary_root, new_root)
+        {
             let s = path_to_utf8(&rewritten, "rewritten event repo_path")?;
             if s != repo_path {
                 record_key_mapping(&mut key_map, Path::new(&repo_path), &rewritten);
@@ -1194,7 +1251,9 @@ fn rebind_ledger_staged(
         }
         let mut new_wt = worktree_path.clone();
         if let Some(ref wt) = worktree_path {
-            if let Some(rewritten) = rewrite_path_prefix(Path::new(wt), old_root, new_root) {
+            if let Some(rewritten) =
+                rewrite_path_prefix_any(Path::new(wt), old_root, old_primary_root, new_root)
+            {
                 let s = path_to_utf8(&rewritten, "rewritten event worktree_path")?;
                 if s != *wt {
                     record_key_mapping(&mut key_map, Path::new(wt), &rewritten);
@@ -1214,8 +1273,14 @@ fn rebind_ledger_staged(
     }
 
     // Rewrite pulse_snapshots.repo_path (and fleet / land_identities tables if present)
-    counts.snapshots_updated +=
-        rewrite_repo_path_column(&tx, "pulse_snapshots", old_root, new_root, &mut key_map)?;
+    counts.snapshots_updated += rewrite_repo_path_column(
+        &tx,
+        "pulse_snapshots",
+        old_root,
+        old_primary_root,
+        new_root,
+        &mut key_map,
+    )?;
     for table in [
         "fleet_metrics",
         "fleet_history",
@@ -1223,11 +1288,21 @@ fn rebind_ledger_staged(
         "land_identities",
     ] {
         if table_exists(&tx, table)? {
-            let _ = rewrite_repo_path_column(&tx, table, old_root, new_root, &mut key_map)?;
+            let _ = rewrite_repo_path_column(
+                &tx,
+                table,
+                old_root,
+                old_primary_root,
+                new_root,
+                &mut key_map,
+            )?;
         }
     }
 
     // Recompute fnv1a64 worktree_key values across all four cursor/watermark tables.
+    // Apply `old_root_key` first so the packed worktree's own cursor/watermark takes
+    // precedence when both the linked worktree and primary checkout have rows in the
+    // family ledger; colliding `old_primary_key` rows are then ignored and cleaned up.
     for table in [
         "transcript_cursors",
         "reflog_watermarks",
@@ -1235,12 +1310,50 @@ fn rebind_ledger_staged(
         "transcript_baselines",
     ] {
         if table_exists(&tx, table)? {
-            for (old_key, new_key) in &key_map {
+            if let Some(new_key) = key_map.get(&old_root_key) {
                 let sql = format!("UPDATE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
+                let changed = tx
+                    .execute(&sql, rusqlite::params![new_key, &old_root_key])
+                    .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
+                counts.worktree_keys_updated += changed;
+            }
+            if let Some(ref primary_key) = old_primary_key {
+                if *primary_key != old_root_key {
+                    if let Some(new_key) = key_map.get(primary_key) {
+                        let sql = format!(
+                            "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
+                        );
+                        let changed = tx
+                            .execute(&sql, rusqlite::params![new_key, primary_key])
+                            .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
+                        counts.worktree_keys_updated += changed;
+                        let del = format!("DELETE FROM {table} WHERE worktree_key = ?1");
+                        tx.execute(&del, rusqlite::params![primary_key])
+                            .map_err(|e| format!("failed to clean up {table}.worktree_key: {e}"))?;
+                    }
+                }
+            }
+            for (old_key, new_key) in &key_map {
+                if *old_key == old_root_key || old_primary_key.as_deref() == Some(old_key.as_str())
+                {
+                    continue;
+                }
+                let sql = if old_primary_root.is_some() {
+                    format!(
+                        "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
+                    )
+                } else {
+                    format!("UPDATE {table} SET worktree_key = ?1 WHERE worktree_key = ?2")
+                };
                 let changed = tx
                     .execute(&sql, rusqlite::params![new_key, old_key])
                     .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
                 counts.worktree_keys_updated += changed;
+                if old_primary_root.is_some() {
+                    let del = format!("DELETE FROM {table} WHERE worktree_key = ?1");
+                    tx.execute(&del, rusqlite::params![old_key])
+                        .map_err(|e| format!("failed to clean up {table}.worktree_key: {e}"))?;
+                }
             }
         }
     }
@@ -1264,6 +1377,7 @@ fn rewrite_repo_path_column(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
     old_root: &Path,
+    old_primary_root: Option<&Path>,
     new_root: &Path,
     key_map: &mut BTreeMap<String, String>,
 ) -> Result<usize, String> {
@@ -1282,18 +1396,41 @@ fn rewrite_repo_path_column(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("cannot collect {table}.repo_path: {e}"))?
     };
-    let mut total = 0usize;
+    let mut from_old_root: Vec<(String, String)> = Vec::new();
+    let mut from_old_primary: Vec<(String, String)> = Vec::new();
     for old_val in distinct {
-        if let Some(rewritten) = rewrite_path_prefix(Path::new(&old_val), old_root, new_root) {
+        let old_path = Path::new(&old_val);
+        if let Some(rewritten) = rewrite_path_prefix(old_path, old_root, new_root) {
             let new_val = path_to_utf8(&rewritten, "rewritten repo_path")?;
             if new_val != old_val {
-                record_key_mapping(key_map, Path::new(&old_val), &rewritten);
-                let sql = format!("UPDATE {table} SET repo_path = ?1 WHERE repo_path = ?2");
-                total += tx
-                    .execute(&sql, rusqlite::params![new_val, old_val])
-                    .map_err(|e| format!("failed to update {table}.repo_path: {e}"))?;
+                record_key_mapping(key_map, old_path, &rewritten);
+                from_old_root.push((old_val, new_val));
+            }
+        } else if let Some(rewritten) =
+            old_primary_root.and_then(|primary| rewrite_path_prefix(old_path, primary, new_root))
+        {
+            let new_val = path_to_utf8(&rewritten, "rewritten repo_path")?;
+            if new_val != old_val {
+                record_key_mapping(key_map, old_path, &rewritten);
+                from_old_primary.push((old_val, new_val));
             }
         }
+    }
+    let mut total = 0usize;
+    for (old_val, new_val) in from_old_root {
+        let sql = format!("UPDATE {table} SET repo_path = ?1 WHERE repo_path = ?2");
+        total += tx
+            .execute(&sql, rusqlite::params![new_val, old_val])
+            .map_err(|e| format!("failed to update {table}.repo_path: {e}"))?;
+    }
+    for (old_val, new_val) in from_old_primary {
+        let sql = format!("UPDATE OR IGNORE {table} SET repo_path = ?1 WHERE repo_path = ?2");
+        total += tx
+            .execute(&sql, rusqlite::params![new_val, old_val])
+            .map_err(|e| format!("failed to update {table}.repo_path: {e}"))?;
+        let del = format!("DELETE FROM {table} WHERE repo_path = ?1");
+        tx.execute(&del, rusqlite::params![old_val])
+            .map_err(|e| format!("failed to clean up {table}.repo_path: {e}"))?;
     }
     Ok(total)
 }
@@ -2583,6 +2720,28 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn primary_root_from_common_git_dir(common_git_dir: &Path) -> Option<PathBuf> {
+    if common_git_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        common_git_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+fn rewrite_path_prefix_any(
+    path: &Path,
+    old_root: &Path,
+    old_primary_root: Option<&Path>,
+    new_root: &Path,
+) -> Option<PathBuf> {
+    rewrite_path_prefix(path, old_root, new_root).or_else(|| {
+        old_primary_root.and_then(|primary| rewrite_path_prefix(path, primary, new_root))
+    })
 }
 
 fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
