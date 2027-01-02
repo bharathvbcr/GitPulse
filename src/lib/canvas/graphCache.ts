@@ -44,6 +44,14 @@ export interface GraphCacheInputs {
    * already wider than the avatar slot would not change size).
    */
   showAvatars?: boolean;
+  /** Timestamp formatting style ("relative" | "absolute") baked into row text strips. */
+  timestampStyle?: string;
+  /** Horizontal graph-gutter pan offset (CSS px) when painting unified full-width strips. */
+  graphScrollLeft?: number;
+  /** Width of the graph gutter viewport (CSS px) when painting unified full-width strips. */
+  graphViewportWidth?: number;
+  /** Bumped when ref chips or suspect marks change without replacing the row array. */
+  decorationsVersion?: number;
 }
 
 /** Structural equality; a changed field means "drop every strip". */
@@ -58,7 +66,11 @@ export function sameCacheInputs(a: GraphCacheInputs | null, b: GraphCacheInputs)
     a.backgroundCssColor === b.backgroundCssColor &&
     // Normalized so optional-boolean call sites (absent = off) compare equal
     // to explicit `false`; only an actual toggle may drop strips.
-    (a.showAvatars ?? false) === (b.showAvatars ?? false)
+    (a.showAvatars ?? false) === (b.showAvatars ?? false) &&
+    (a.timestampStyle ?? "") === (b.timestampStyle ?? "") &&
+    (a.graphScrollLeft ?? 0) === (b.graphScrollLeft ?? 0) &&
+    (a.graphViewportWidth ?? 0) === (b.graphViewportWidth ?? 0) &&
+    (a.decorationsVersion ?? 0) === (b.decorationsVersion ?? 0)
   );
 }
 
@@ -67,12 +79,37 @@ export function computeCacheKey(inputs: GraphCacheInputs): string {
   const dpr = Number(inputs.dpr.toFixed(4));
   const bg = inputs.backgroundCssColor ?? "none";
   const av = inputs.showAvatars ? "avatars" : "noav";
-  return `${inputs.dataVersion}:${inputs.cssWidth}:${inputs.densitySignature}:${inputs.themeSignature}:${dpr}:${bg}:${av}`;
+  const base = `${inputs.dataVersion}:${inputs.cssWidth}:${inputs.densitySignature}:${inputs.themeSignature}:${dpr}:${bg}:${av}`;
+  if (
+    inputs.timestampStyle === undefined &&
+    inputs.graphScrollLeft === undefined &&
+    inputs.graphViewportWidth === undefined &&
+    inputs.decorationsVersion === undefined
+  ) {
+    return base;
+  }
+  const ts = inputs.timestampStyle ?? "";
+  const sx = Math.round(inputs.graphScrollLeft ?? 0);
+  const gw = Math.round(inputs.graphViewportWidth ?? 0);
+  const dv = inputs.decorationsVersion ?? 0;
+  return `${base}:${ts}:${sx}:${gw}:${dv}`;
 }
 
 /** One stable signature string for a resolved theme. */
 export function themeSignatureOf(theme: GraphTheme): string {
-  return [theme.background, theme.nodeStroke, theme.selection, theme.head, theme.muted].join("|");
+  const base = [theme.background, theme.nodeStroke, theme.selection, theme.head, theme.muted];
+  if (theme.ok || theme.warn || theme.danger || theme.info || theme.surfaceHover) {
+    base.push(
+      theme.appearance ?? "",
+      theme.surfaceHover ?? "",
+      theme.border ?? "",
+      theme.ok ?? "",
+      theme.warn ?? "",
+      theme.danger ?? "",
+      theme.info ?? "",
+    );
+  }
+  return base.join("|");
 }
 
 export interface StripPaintRequest {

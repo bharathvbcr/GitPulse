@@ -121,6 +121,21 @@ export interface GraphTheme {
   appearance?: Appearance;
   /** Resolved UI font stack from `--font-sans` / `--gp-font-ui`. */
   fontFamily?: string;
+  /** Resolved monospace font stack from `--font-mono` / `--gp-font-mono`. */
+  fontMono?: string;
+  /** Primary commit summary & chip text colour (`--text-primary`). */
+  textPrimary?: string;
+  /** Surface fill for neutral chips (`--bg-surface`). */
+  surface?: string;
+  /** Hover fill for hovered commit rows (`--bg-surface-hover`). */
+  surfaceHover?: string;
+  /** Border stroke for neutral chips (`--border-subtle` / `--c-border`). */
+  border?: string;
+  /** Semantic role tones for conventional-commit, suspect, remote and tag chips. */
+  ok?: string;
+  warn?: string;
+  danger?: string;
+  info?: string;
 }
 
 export type DensityMode = "spacious" | "compact";
@@ -210,16 +225,35 @@ export function themeFromCss(element?: Element | null): GraphTheme {
     Boolean(root.classList?.contains("light")) || Boolean(docRoot?.classList?.contains("light"));
   const appearance: Appearance = isLight ? "light" : "dark";
   const fontFamily = read("--gp-font-ui", read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"));
+  const fontMono = read(
+    "--gp-font-mono",
+    read("--font-mono", 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace'),
+  );
+  const readRgbVar = (name: string, fallback: string) => {
+    const raw = styles.getPropertyValue(name).trim();
+    return raw.length > 0 ? `rgb(${raw})` : fallback;
+  };
+  const head = read("--text-primary", DEFAULT_THEME.head);
+  const nodeStroke = read("--bg-surface", DEFAULT_THEME.nodeStroke);
   return {
     // `transparent` is how the stylesheet says "the page shows through here",
     // which is the macOS glass case; every other value is a real colour.
     background: readBackground(read),
-    nodeStroke: read("--bg-surface", DEFAULT_THEME.nodeStroke),
+    nodeStroke,
     selection: read("--accent-color", DEFAULT_THEME.selection),
-    head: read("--text-primary", DEFAULT_THEME.head),
+    head,
     muted: read("--text-muted", DEFAULT_THEME.muted),
     appearance,
     fontFamily,
+    fontMono,
+    textPrimary: head,
+    surface: nodeStroke,
+    surfaceHover: read("--bg-surface-hover", isLight ? "rgba(0,0,0,0.04)" : "rgba(255,255,255,0.05)"),
+    border: readRgbVar("--c-border", isLight ? "rgb(208 215 222)" : "rgb(48 54 61)"),
+    ok: readRgbVar("--c-ok", isLight ? "rgb(0 113 49)" : "rgb(103 210 131)"),
+    warn: readRgbVar("--c-warn", isLight ? "rgb(126 84 0)" : "rgb(239 168 49)"),
+    danger: readRgbVar("--c-danger", isLight ? "rgb(157 52 59)" : "rgb(255 148 149)"),
+    info: readRgbVar("--c-info", isLight ? "rgb(0 100 149)" : "rgb(100 193 255)"),
   };
 }
 

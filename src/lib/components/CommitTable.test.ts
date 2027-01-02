@@ -48,8 +48,8 @@ describe("CommitTable graph node hover", () => {
 
 describe("CommitTable keyboard parity for graph context", () => {
   it("shows the same tooltip card on keyboard row focus, not only on pointer hover", () => {
-    expect(source).toContain("onFocusRow");
-    expect(source).toContain("onBlurRow");
+    expect(source).toContain("handleListboxFocus");
+    expect(source).toContain("handleListboxBlur");
     expect(source).toContain("handleRowFocus");
     expect(source).toContain('tooltipSource = "focus"');
   });
@@ -66,9 +66,10 @@ describe("CommitTable keyboard parity for graph context", () => {
     expect(source).toMatch(/aria-hidden=\{tooltipSource/);
   });
 
-  it("hands each row its merge destination so the relationship is in the accessible path", () => {
+  it("exposes the active row's merge destination in the accessible path", () => {
     expect(source).toContain("closeTargetById");
-    expect(source).toMatch(/mergeTarget=\{closeTargetById\.get\(row\.id\)/);
+    expect(source).toContain("closeTargetById.get(activeRow.id)");
+    expect(source).toContain("Merges into {activeMergeTarget.id.slice(0, 7)}");
   });
 
   it("names the pinned mainline and explains fading stubs in both the card and the announcement", () => {
@@ -235,9 +236,9 @@ describe("CommitTable scroll on a new filter", () => {
 describe("CommitTable single current commit", () => {
   it("highlights the row from the shared resolver, not from the repo store's id alone", () => {
     expect(source).toContain("resolveCurrentCommitId");
-    expect(source).toContain("isSelected={currentId === row.id}");
+    expect(source).toContain("aria-selected={currentId === activeRow.id");
     expect(source).not.toContain("isSelected={$repoStore.selectedCommitId === row.id}");
-    const selectedIdFn = source.slice(source.indexOf("function selectedId()"), source.indexOf("function paintNow()"));
+    const selectedIdFn = source.slice(source.indexOf("function selectedId()"), source.indexOf("function paintLiveRowsOverlay"));
     expect(selectedIdFn).toContain("return currentId;");
   });
 
@@ -322,12 +323,12 @@ describe("CommitTable keyboard navigation inside scrolled slices", () => {
 
 describe("CommitTable multi-commit selection and batch replay", () => {
   it("tracks multi-selection state while preserving single-commit isSelected highlighting", () => {
-    expect(source).toContain("isSelected={currentId === row.id}");
+    expect(source).toContain("const isSelected = curSel === row.id;");
     expect(source).toContain("applyCommitSelection");
     expect(source).toContain("orderedReplayCommitIds");
     expect(source).toContain("pruneCommitSelection");
-    expect(source).toContain("isMultiSelected={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)}");
-    expect(source).toContain("batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id) ? orderedSelectedCommitIds : []}");
+    expect(source).toContain("const isMultiSelected = multiCount > 1 && selectedCommitIds.has(row.id);");
+    expect(source).toContain("batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(contextMenuState.row.id) ? orderedSelectedCommitIds : []}");
   });
 
   it("clears multi-selection on Escape and when the repository or filter changes", () => {
@@ -348,11 +349,32 @@ describe("CommitTable store publishes", () => {
     return source.slice(start, source.indexOf("\n  });\n", at));
   }
 
-  it("repaints the canvas only when a painted input changes", () => {
-    const effect = effectAround("    graphCrossingEdges;\n");
-    expect(effect).toContain("schedulePaint();");
-    expect(effect).not.toMatch(/\$(graphStore|interfaceStore|repoStore)\b/);
-    expect(effect).toContain("renderer.setGlobalDensity(uiDensity);");
+  it("repaints the canvas only when a painted input changes and decouples scroll from effects", () => {
+    const dataEffect = effectAround("    graphCrossingEdges;\n");
+    expect(dataEffect).toContain("schedulePaint();");
+    expect(dataEffect).not.toMatch(/\$(graphStore|interfaceStore|repoStore)\b/);
+    expect(dataEffect).not.toContain("startIndex");
+    expect(dataEffect).not.toContain("endIndex");
+    expect(dataEffect).not.toContain("scrollTop");
+
+    const densityEffect = effectAround("renderer.setGlobalDensity(uiDensity);");
+    expect(densityEffect).toContain("schedulePaint();");
+    expect(densityEffect).not.toContain("startIndex");
+    expect(densityEffect).not.toContain("endIndex");
+    expect(densityEffect).not.toContain("scrollTop");
+  });
+
+  it("renders commit rows on the unified canvas with zero CommitRow mounts and an ARIA listbox overlay", () => {
+    expect(source).not.toContain("<CommitRow");
+    expect(source).not.toContain("./CommitRow.svelte");
+    expect(source).not.toContain("wrappedChildren");
+    expect(source).toContain("resolveGraphRowAt");
+    expect(source).toContain("paintCommitRowStatic");
+    expect(source).toContain("paintCommitRowOverlay");
+    expect(source).toContain("paintCommitSkeletonRow");
+    expect(source).toContain('role="listbox"');
+    expect(source).toContain("aria-activedescendant");
+    expect(source).toContain('data-commit-row-dom-count="0"');
   });
 
   it("asks for a viewport slice only when the handle, repository or window moves", () => {
