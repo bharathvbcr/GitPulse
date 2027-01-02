@@ -414,8 +414,9 @@ pub(crate) fn remote_agent_command(
 /// bounded sequence-numbered log relay under
 /// `$HOME/.waylode-mavi/sessions/<conversation_id>/`.
 ///
-/// - If a live relay already exists for `agent.conversation`, this atomically
-///   takes over the client bridge without calling `mavi_sweep`, preserving the
+/// - On a first start (`announce` unset) a relay that an earlier thread left for
+///   `agent.conversation` is ended, and a fresh one started.
+/// - If a live relay already exists for a reconnect, this atomically takes over the client bridge without calling `mavi_sweep`, preserving the
 ///   running `program` process, and replays buffered NDJSON lines with
 ///   `seq > relay.after_seq`.
 /// - If the relay already exited, remaining lines after `relay.after_seq` are
@@ -459,6 +460,19 @@ pub(crate) fn remote_relay_command(
         String::new()
     };
     let respawn_state = if announce { "respawned" } else { "started" };
+    // A first start never takes up a relay an earlier thread left: that agent
+    // keeps the mode, model and arguments it was started with, whatever this
+    // start asked for. The supervisor ends before the directory is made anew,
+    // since it removes the directory as it goes.
+    let end_earlier = if announce {
+        ""
+    } else {
+        concat!(
+            r#"if [ "$mavi_state" != none ]; then mavi_takeover; "#,
+            r#"if [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_p=$mavi_rp; mavi_i=$mavi_ri; kill -TERM "$mavi_p" 2>/dev/null; mavi_wait 15 || { kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10; }; fi; "#,
+            r#"mkdir -p "$mavi_lock" && chmod 700 "$mavi_sdir" || exit 98; printf '%s %s\n' "$$" "$(mavi_id "$$")" >"$mavi_lock/pid"; mavi_state=none; fi; "#,
+        )
+    };
 
     // Single-line POSIX sh script (safe under in_sh for csh/fish login shells).
     let script = format!(
@@ -478,6 +492,7 @@ pub(crate) fn remote_relay_command(
             // Check whether an existing relay for this conversation is live or exited.
             r#"mavi_state=none; mavi_exit_code=; "#,
             r#"if [ -f "$mavi_sdir/meta" ]; then read -r mavi_ap mavi_ai mavi_rp mavi_ri mavi_mo mavi_mn 2>/dev/null <"$mavi_sdir/meta"; if [ "$mavi_mn" = "$mavi_node" ] && [ -n "$mavi_ap" ] && [ "$(mavi_id "$mavi_ap")" = "$mavi_ai" ] && [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_state=live; elif [ -f "$mavi_sdir/exit.code" ]; then read -r mavi_exit_code 2>/dev/null <"$mavi_sdir/exit.code"; mavi_state=exited; fi; fi; "#,
+            r#"{end_earlier}"#,
             // Case B: relay already exited -> drain remaining output, clean up, exit with code.
             r#"if [ "$mavi_state" = exited ]; then mavi_unlock; {drain_signin}printf '{att_pfx}exited %s\n' "${{mavi_exit_code:-1}}"; {up}mavi_last=$mavi_after; mavi_replay_file "$mavi_sdir/out.0.log"; mavi_replay_file "$mavi_sdir/out.1.log"; rm -rf "$mavi_sdir" 2>/dev/null; exit "${{mavi_exit_code:-1}}"; fi; "#,
             // Case C: no live relay -> sweep stale records, wait for signin if any, start detached relay supervisor.
@@ -534,6 +549,7 @@ pub(crate) fn remote_relay_command(
         poll = poll,
         seq_pfx = RELAY_SEQ_PREFIX,
         att_pfx = RELAY_ATTACHED_PREFIX,
+        end_earlier = end_earlier,
         drain_signin = drain_signin,
         wait_signin = wait_signin,
         up = up,
