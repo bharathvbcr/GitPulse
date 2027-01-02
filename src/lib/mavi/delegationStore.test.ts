@@ -260,7 +260,7 @@ describe("continuing with another agent", () => {
   it("ends the source, starts in the same worktree, and holds the recap instead of sending it", async () => {
     const { store, key, continueWithAgent, canContinueInTerminal } = await talked();
     store.setDraft(key, "half a thought");
-    const attachment = { id: "img-1", kind: "image" as const, name: "shot.png", path: "/shot.png" };
+    const attachment = { id: "img-1", kind: "image" as const, name: "shot.png", path: "/shot.png", relativePath: null, mimeType: null, sizeBytes: null };
     store.setDraftAttachments(key, [attachment]);
     const result = await continueWithAgent(key, codex);
     expect(result.ok).toBe(true);
@@ -283,7 +283,7 @@ describe("continuing with another agent", () => {
 
   it("preserves draft attachments when continuing with an ACP agent", async () => {
     const { store, key, continueWithAgent } = await talked();
-    const attachment = { id: "log-1", kind: "file" as const, name: "trace.log", path: "/trace.log" };
+    const attachment = { id: "log-1", kind: "file" as const, name: "trace.log", path: "/trace.log", relativePath: null, mimeType: null, sizeBytes: null };
     store.setDraftAttachments(key, [attachment]);
     const result = await continueWithAgent(key, { backend: "acp", launcherId: "goose", mode: "ask" });
     expect(result.ok).toBe(true);

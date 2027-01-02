@@ -1825,7 +1825,7 @@ describe("saved sessions", () => {
 describe("maviStore mid-turn steering", () => {
   it("steers a working Codex thread via maviClient.steer and handles shared context and failures", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex" });
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex", firstMessage: "" });
     const sessionId = store.record(key)!.sessionId!;
     host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
 
@@ -1852,12 +1852,12 @@ describe("maviStore mid-turn steering", () => {
     host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
     await expect(
       store.steer(key, "With file", [
-        { id: "a1", name: "a.txt", kind: "file", path: "/repo/a.txt", sizeBytes: 10, mimeType: "text/plain" },
+        { id: "a1", name: "a.txt", kind: "file", path: "/repo/a.txt", relativePath: "a.txt", sizeBytes: 10, mimeType: "text/plain" },
       ]),
     ).rejects.toThrow("can't take attached files");
 
     // Rejects Claude and ACP backends.
-    const claudeKey = await store.create({ target: { kind: "local", repoPath: "/repo-claude" }, mode: "ask" });
+    const claudeKey = await store.create({ target: { kind: "local", repoPath: "/repo-claude" }, mode: "ask", firstMessage: "" });
     const claudeId = store.record(claudeKey)!.sessionId!;
     host.status!(summary(claudeId, { backend: "claude", phase: "working", turns: 1 }));
     await expect(store.steer(claudeKey, "Redirect Claude")).rejects.toThrow("between turns");
@@ -1865,7 +1865,7 @@ describe("maviStore mid-turn steering", () => {
 
   it("promotes a queued Codex message via steerQueued and restores it in place on failure", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex" });
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex", firstMessage: "" });
     const sessionId = store.record(key)!.sessionId!;
     host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
 

@@ -47,8 +47,8 @@ describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () 
   it("documents Codex and custom agents on SSH hosts as something that works", () => {
     const docs = (name: string) => read("..", "..", "..", "docs", name).replace(/\s+/g, " ");
     const notYet = docs("MANVI_CHAT.md").split("## Not yet")[1].split("## ")[0];
-    expect(notYet).toContain("Attachments in Codex or ACP threads");
-    expect(notYet).not.toMatch(/SSH host|`&` menu/);
+    expect(notYet).toContain("Restoring files to a turn from the conversation");
+    expect(notYet).not.toMatch(/SSH host|`&` menu|Attachments in Codex/);
     expect(docs("FEATURES.md")).toContain("Codex or a custom ACP agent (both local, and on your SSH hosts once you turn that on in Settings)");
   });
 

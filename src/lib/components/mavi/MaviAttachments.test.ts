@@ -9,6 +9,7 @@ import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
 import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
 import MaviTimeline from "./MaviTimeline.svelte";
+import type { MaviModeId } from "../../mavi/client";
 import { runsOverSsh } from "../../mavi/providers";
 import { emptyThread } from "../../mavi/reduce";
 import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../../stores/composerDraftStore";
@@ -256,7 +257,7 @@ describe("MaviComposer model menu", () => {
     backend?: "claude" | "codex" | "acp" | "manvi";
     model?: string | null;
     availableModels?: readonly string[];
-    onChangeMode?: (mode: "ask" | "edit" | "inspect" | "bypass", acknowledged: boolean) => Promise<void>;
+    onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     onChangeModel?: (model: string | null) => Promise<void>;
   }) =>
     render(MaviComposer, {
