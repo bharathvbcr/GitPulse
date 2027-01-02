@@ -130,6 +130,21 @@ describe("FailureAnswer", () => {
     expect(text).not.toContain("Next experiment");
   });
 
+  it("says when the transcripts were read, and that later steps may be missing when that is long ago", () => {
+    const { ledger } = analysis();
+    const fresh = ready();
+    expect(fresh.body).toContain('<time datetime="2026-09-21T14:19:00.000Z">');
+    expect(fresh.text).toContain("Waylode last read the agents' transcripts on");
+    expect(fresh.text).not.toContain("may be missing here");
+    const old = ready({ ledger: { ...ledger, stale: true, stale_reason: "old" } }).text;
+    expect(old).toContain("What an agent did after that may be missing here.");
+    // The time of the newest row is not when the transcripts were read.
+    const never = ready({ ledger: { ...ledger, stale: true, last_catch_up_basis: "newest_row" } });
+    expect(never.text).toContain("No finished read of the agents' transcripts is recorded");
+    expect(never.body).not.toContain("2026-09-21T14:19:00.000Z");
+    expect(ready({ available: false, failure: null }).body).not.toContain("failure-answer-age");
+  });
+
   it("says what was cut, and by how much", () => {
     const { body, text } = ready({
       truncated: true,

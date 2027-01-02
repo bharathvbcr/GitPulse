@@ -99,6 +99,10 @@ Use when **you run in a Manvi thread**. Anywhere else these tools answer that th
   - When a child finishes (`"ended"` or `"herdr_status": "idle"`/`"done"`), read its summary with `waylode_terminal_read`, verify its commits, and release its slot with `waylode_terminal_close`.
 - **Delegated Manvi threads:** end your turn; results arrive as messages. Check `outcome` (`impact_available: false` means unknown, not none; run the full suite when `run_full_suite` is true) before you land a branch.
 - **External / kickoff peers:** use bounded `<= 45s` `waylode_agent_wait` or read-only `waylode_agent_peek` loops (`since_seq`), checking `waylode_sessions` and `waylode_inbox_read` between iterations (see `waylode:a2a`).
+- **When a worker fails or goes quiet:** do not start it again unchanged.
+  - For a result with status `failed` or `blocked`, or a worker that ended without one, call `waylode_failure_analysis` with its `handoff_id` (of a handoff or a kickoff) or `session_id`, plus `subagent_id` for one subagent of a session. Read `gaps` and `note` first: when `ledger.stale` is true, the failure may not be recorded yet, and a suspect is not a proven cause.
+  - For a quiet worker, call `waylode_watchdog_status`, then `waylode_wait_graph`. A `retry_loop` finding names failed rows as `event=<ulid>`, which `waylode_failure_analysis` takes as `event_ulid`.
+  - Then change only what `swap` names, run the step again, and record each run with `waylode_replay_outcome`.
 - **Interface changes:** broadcast breaking signatures or shared-contract updates with `waylode_agent_send` (`to_peer: "all"` or `to_peers`) and `waylode_worktree_send_message`.
 
 ## 6. Verify, bridge to DevCouncil, and complete cards

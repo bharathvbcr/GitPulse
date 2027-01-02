@@ -21,8 +21,18 @@ fn members(value: &Value) -> Vec<&str> {
     members
 }
 
-/// An agent whose memory changes at step 31 and whose step 50 fails. Returns the repository, the
-/// row that shows the change, and the failed step.
+/// Records that the transcripts were read `ago_ms` ago.
+fn transcripts_read(repo: &Repo, ago_ms: u64) {
+    let pass = ledger::CatchUpRecord {
+        completed: true,
+        ..ledger::CatchUpRecord::default()
+    };
+    let at = ledger::ids::now_millis() - ago_ms;
+    ledger::record_catch_up(&repo.path, &repo.path, &pass, at).expect("a pass");
+}
+
+/// An agent whose memory changes at step 31 and whose step 50 fails, read just now. Returns the
+/// repository, the row that shows the change, and the failed step.
 fn fifty_steps() -> (Repo, String, String) {
     let repo = Repo::new();
     let all = InputKind::ALL.map(|kind| (kind, "first"));
@@ -37,6 +47,7 @@ fn fifty_steps() -> (Repo, String, String) {
     }
     let failed = repo.command(500, "A", "step 50", false);
     repo.error(500, "A", "command_failed");
+    transcripts_read(&repo, 0);
     (repo, format!("event:{change}"), format!("event:{failed}"))
 }
 
@@ -67,6 +78,7 @@ fn step_fifty_fails_because_the_memory_changed_at_step_thirty_one() {
             "first_divergence",
             "gaps",
             "gaps_total",
+            "ledger",
             "note",
             "ok",
             "repo_path",
@@ -76,6 +88,149 @@ fn step_fifty_fails_because_the_memory_changed_at_step_thirty_one() {
             "truncated"
         ]
     );
+    assert_eq!(answer["ledger"]["stale"], false);
+    assert_eq!(answer["ledger"]["stale_reason"], "");
+}
+
+fn of_session(repo: &Repo, session: &str, subagent: Option<&str>) -> Value {
+    let selectors = Selectors {
+        session_id: Some(session.into()),
+        subagent_id: subagent.map(str::to_string),
+        ..Selectors::default()
+    };
+    failure_analysis(&repo.path, selectors).expect("an answer")
+}
+
+/// The ledger's own rows are new here, as they are where agents write to each other all the time.
+#[test]
+fn an_answer_says_when_the_transcripts_were_last_read() {
+    let (repo, _, failed) = fifty_steps();
+    transcripts_read(&repo, 2 * 60 * 60 * 1000);
+    let answer = newest(&repo);
+    assert_eq!(answer["failure"]["step"], *failed);
+    let record = &answer["ledger"];
+    assert_eq!(record["stale"], true, "{answer:#}");
+    assert_eq!(record["last_catch_up_basis"], "catch_up_state");
+    let read_at = record["last_catch_up"].as_str().expect("a time");
+    let said = answer["gaps"][0].as_str().expect("a gap");
+    assert!(said.contains("were last read into the ledger at"), "{said}");
+    assert!(said.contains(read_at), "{said}");
+    assert_eq!(answer["gaps_total"], 1);
+    assert_eq!(record["stale_reason"], said);
+
+    // With nothing to show it matters as much.
+    let nothing = of_session(&repo, "nobody", None);
+    assert_eq!(nothing["failure"], Value::Null);
+    assert_eq!(nothing["gaps"], answer["gaps"]);
+    assert_eq!(nothing["gaps_total"], 1);
+
+    transcripts_read(&repo, 0);
+    assert_eq!(newest(&repo)["gaps"], json!([]));
+    assert_eq!(of_session(&repo, "nobody", None)["gaps"], json!([]));
+}
+
+#[test]
+fn a_ledger_whose_transcripts_were_never_read_says_so_but_not_of_a_campaign() {
+    let repo = Repo::new();
+    let detail = json!({
+        "campaign_id": "camp-1", "node_id": "impl", "failure_stage": "timeout",
+    });
+    repo.row(2, None, "campaign.step", "camp-1/impl", true, detail);
+    let unread = "no finished read of the agents' transcripts";
+    let answer = newest(&repo);
+    assert!(answer["gaps"].to_string().contains(unread), "{answer:#}");
+    assert_eq!(answer["ledger"]["stale"], true);
+    // What a campaign did is in its own record.
+    let asked = Selectors {
+        campaign_id: Some("camp-1".into()),
+        ..Selectors::default()
+    };
+    let answer = failure_analysis(&repo.path, asked).expect("an answer");
+    assert_eq!(answer["failure"]["step"], "campaign:camp-1/impl");
+    assert!(!answer["gaps"].to_string().contains(unread), "{answer:#}");
+}
+
+#[test]
+fn the_age_of_the_record_comes_first_in_a_list_that_is_full() {
+    let id = Link::parse("event:e1").expect("a link");
+    let found = Collected::Failure {
+        trace: super::super::analyze::Trace {
+            steps: vec![Step::new(id.clone(), 1)],
+            failure: id,
+            gaps: (0..30).map(|n| format!("a gap {n}")).collect(),
+        },
+        trials: Vec::new(),
+        trials_cut: false,
+        cut: false,
+        passed_since: None,
+    };
+    let answer = answer("/repo", found, &json!({}), Some("old".into()));
+    let gaps = answer["gaps"].as_array().expect("a list");
+    assert_eq!(gaps.len(), MAX_GAPS);
+    assert_eq!(gaps[0], "old");
+    assert!(answer["gaps_total"].as_u64().is_some_and(|n| n > 30));
+    assert_eq!(answer["truncated"], true);
+}
+
+/// Subagents have their parent's session id, and go on after most failed calls.
+#[test]
+fn one_subagent_can_be_asked_about_and_one_that_went_on_is_said_to_have() {
+    let repo = Repo::new();
+    let command = |second: u64, subagent: Option<&str>, ok: bool| {
+        let mut detail = json!({ "tool": "Bash", "result": if ok { "ok" } else { "error" } });
+        if let Some(subagent) = subagent {
+            detail["subagent_id"] = subagent.into();
+        }
+        let object = format!("step {second}");
+        repo.row(second, Some("S"), "session.command", &object, !ok, detail)
+    };
+    let died = command(10, Some("a7"), false);
+    let harmless = command(40, Some("a3"), false);
+    for second in 41..50 {
+        command(second, Some("a3"), true);
+    }
+    command(50, None, true);
+
+    for answer in [newest(&repo), of_session(&repo, "S", None)] {
+        assert_eq!(answer["failure"]["step"], format!("event:{harmless}"));
+        assert_eq!(answer["failure"]["passed_since"], 9);
+        let note = "this agent went on: 9 later commands or edits of it passed";
+        assert_eq!(answer["note"], note);
+    }
+    let answer = of_session(&repo, "S", Some("a7"));
+    assert_eq!(answer["failure"]["step"], format!("event:{died}"));
+    assert_eq!(answer["failure"]["subagent_id"], "a7");
+    assert_eq!(answer["failure"]["passed_since"], 0);
+    assert_eq!(answer["note"], Value::Null);
+
+    let unknown = of_session(&repo, "S", Some("a9"));
+    assert_eq!(unknown["failure"], Value::Null);
+    let note = unknown["note"].as_str().expect("a note");
+    assert!(note.contains("no step of this subagent"), "{note}");
+}
+
+#[test]
+fn a_session_without_steps_is_not_said_to_be_without_a_failure() {
+    let repo = Repo::new();
+    repo.command(1, "A", "make", true);
+    // It wrote to another agent, and its transcript was not read.
+    let detail = json!({ "from_session": "B", "to_session": "A" });
+    repo.row(2, Some("B"), "agent.message", "m1", false, detail);
+    let answer = of_session(&repo, "A", None);
+    let note = answer["note"].as_str().expect("a note");
+    assert!(
+        note.starts_with("no step of this session is recorded as failed"),
+        "{note}"
+    );
+    assert!(note.contains("waylode_wait_graph") && note.contains("waylode_watchdog_status"));
+    for session in ["B", "nobody"] {
+        let answer = of_session(&repo, session, None);
+        assert_eq!(answer["available"], true);
+        assert_eq!(answer["failure"], Value::Null);
+        let note = answer["note"].as_str().expect("a note");
+        assert!(note.contains("has no step of this session"), "{note}");
+        assert!(!note.contains("is recorded as failed"), "{note}");
+    }
 }
 
 #[test]

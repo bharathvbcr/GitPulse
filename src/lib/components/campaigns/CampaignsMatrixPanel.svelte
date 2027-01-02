@@ -454,7 +454,7 @@
       const exported = await exportCampaignReplayBundle(repo, campaignId, nodeId);
       if ($currentRepoPath !== repo) return;
       replayExport = exported;
-      notice = `Exported redacted replay bundle ${exported.bundle_id} (${exported.redacted_secrets_count} secret(s) scrubbed).`;
+      notice = `Exported replay bundle ${exported.bundle_id}. It holds the prompt, the reply, the tool calls and the diff. ${exported.redacted_secrets_count} known secret(s) were removed; read it before you share it.`;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);

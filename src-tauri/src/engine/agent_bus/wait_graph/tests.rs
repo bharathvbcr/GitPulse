@@ -549,7 +549,6 @@ fn a_file_that_cannot_be_read_makes_the_graph_unavailable_and_is_left_alone() {
     drop(clone.wait("a", "b"));
     let path = clone.waits.join(WAITS_FILE);
     for content in [
-        "not json",
         r#"{"version":2,"waits":[]}"#,
         r#"{"version":1,"waits":"none"}"#,
     ] {
@@ -565,6 +564,27 @@ fn a_file_that_cannot_be_read_makes_the_graph_unavailable_and_is_left_alone() {
         assert_eq!(graph["ok"], false, "{graph}");
         assert_eq!(graph["gaps"][0]["kind"], "waits_unreadable", "{graph}");
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+}
+
+/// The file is written without a sync, so a power loss may leave it cut or full of zeros.
+#[test]
+fn a_damaged_file_is_replaced_by_the_next_wait() {
+    let clone = Fixture::with(&["a", "b"]);
+    drop(clone.wait("a", "b"));
+    let path = clone.waits.join(WAITS_FILE);
+    for content in ["not json", r#"{"version":1,"waits":[{"#, "\0\0\0\0"] {
+        fs::write(&path, content).unwrap();
+        let graph = clone.graph();
+        assert_eq!(graph["ok"], false, "{graph}");
+        assert_eq!(graph["gaps"][0]["kind"], "waits_unreadable", "{graph}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), content, "only read");
+
+        let mut watch = clone.wait("a", "b");
+        assert_eq!(clone.rows().len(), 1, "{content:?}");
+        assert_eq!(clone.graph()["ok"], true, "{content:?}");
+        let answer = watch.answer(json!({ "ok": true }), WaitEnd::TimedOut);
+        assert_eq!(answer, json!({ "ok": true }), "{content:?}");
     }
 }
 

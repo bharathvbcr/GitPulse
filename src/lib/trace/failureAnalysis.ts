@@ -30,6 +30,19 @@ export interface FailedStep extends TraceStep {
   error_class: string | null;
   /** Another step stopped it, so there is nothing of it to replay. */
   never_ran: boolean;
+  /** Later commands and edits of the same agent that passed; null when they were not counted. */
+  passed_since: number | null;
+}
+
+/** How current the ledger was that the answer was read from. */
+export interface RecordAge {
+  as_of: string | null;
+  /** When the agents' transcripts were last read into it, if the basis is `catch_up_state`. */
+  last_catch_up: string | null;
+  last_catch_up_basis: string;
+  /** What the agents did a moment ago may not be in it. */
+  stale: boolean;
+  stale_reason: string;
 }
 
 export interface Suspect extends TraceStep {
@@ -54,6 +67,7 @@ export interface FailureAnalysis {
   /** False when there was no ledger to look in. */
   available: boolean;
   note: string | null;
+  ledger: RecordAge;
   failure: FailedStep | null;
   suspects: Suspect[];
   suspects_total: number;
@@ -147,16 +161,25 @@ function replayCounts(value: unknown, where: string): ReplayCounts {
 /** Reads the command's answer; throws when it is not one. */
 export function parseFailureAnalysis(value: unknown): FailureAnalysis {
   const raw = record(value, "answer");
+  const ledger = record(raw.ledger, "ledger");
   const failure = raw.failure === null ? null : record(raw.failure, "failure");
   const divergence = raw.first_divergence === null ? null : record(raw.first_divergence, "first_divergence");
   return {
     available: flag(raw.available, "available"),
     note: textOrNull(raw.note, "note"),
+    ledger: {
+      as_of: textOrNull(ledger.as_of, "ledger.as_of"),
+      last_catch_up: textOrNull(ledger.last_catch_up, "ledger.last_catch_up"),
+      last_catch_up_basis: text(ledger.last_catch_up_basis, "ledger.last_catch_up_basis"),
+      stale: flag(ledger.stale, "ledger.stale"),
+      stale_reason: text(ledger.stale_reason, "ledger.stale_reason"),
+    },
     failure: failure && {
       ...traceStep(failure, "failure"),
       outcome: text(failure.outcome, "failure.outcome"),
       error_class: textOrNull(failure.error_class, "failure.error_class"),
       never_ran: flag(failure.never_ran, "failure.never_ran"),
+      passed_since: failure.passed_since === null ? null : count(failure.passed_since, "failure.passed_since"),
     },
     suspects: list(raw.suspects, "suspects", suspect),
     suspects_total: count(raw.suspects_total, "suspects_total"),
@@ -178,6 +201,12 @@ export async function getFailureAnalysis(
   return parseFailureAnalysis(
     await invoke<unknown>("cmd_failure_analysis", { repoPath, ...selector }),
   );
+}
+
+/** When the agents' transcripts were last read into the ledger; null when no finished read is known. */
+export function transcriptsReadAt(analysis: FailureAnalysis): string | null {
+  const { last_catch_up, last_catch_up_basis } = analysis.ledger;
+  return last_catch_up_basis === "catch_up_state" ? last_catch_up : null;
 }
 
 const CATEGORIES: Readonly<Record<string, string>> = {

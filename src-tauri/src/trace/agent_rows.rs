@@ -180,6 +180,8 @@ pub(crate) fn record_handoff(
         "to_peer": handoff.to_peer,
         "from_session": from_session,
         "to_session": to_session,
+        // The sessions its receiver went on in: one that wrote nothing is named nowhere else.
+        "later_sessions": handoff.later_sessions,
         "closed_by": handoff.closed_by,
         "closer_proven": handoff.closed_by_proven,
         "verified": handoff.verified,

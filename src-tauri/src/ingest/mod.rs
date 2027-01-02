@@ -595,7 +595,9 @@ fn transcript_draft(
                 detail["unread"] = unread.into();
             }
         }
-        Some(context::TraceRow::Failed(class)) => detail["error_class"] = class.as_str().into(),
+        Some(context::TraceRow::Failed(class) | context::TraceRow::TurnFailed { class, .. }) => {
+            detail["error_class"] = class.as_str().into()
+        }
         None => {}
     }
     if let Some(usage) = call.usage {
@@ -644,7 +646,10 @@ fn transcript_draft(
         }
     }
     let failed = call.result == transcript::CallResult::Errored
-        || matches!(call.trace, Some(context::TraceRow::Failed(_)));
+        || matches!(
+            call.trace,
+            Some(context::TraceRow::Failed(_) | context::TraceRow::TurnFailed { .. })
+        );
     let outcome = if failed { Outcome::Failed } else { Outcome::Ok };
     Draft {
         repo_path: ledger_repo.to_string(),

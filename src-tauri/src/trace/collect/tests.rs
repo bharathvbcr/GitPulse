@@ -156,6 +156,110 @@ fn one_selector_at_most_and_a_step_needs_its_campaign() {
     );
     assert!(Target::parse("session:s").is_err());
     assert!(Target::parse("no such").is_err());
+    assert!(Target::of(Selectors {
+        subagent_id: some(),
+        ..Selectors::default()
+    })
+    .is_err());
+}
+
+fn of_session(name: &str) -> Selectors {
+    Selectors {
+        session_id: Some(name.into()),
+        ..Selectors::default()
+    }
+}
+
+fn of_handoff(id: &str) -> Selectors {
+    Selectors {
+        handoff_id: Some(id.into()),
+        ..Selectors::default()
+    }
+}
+
+fn of_campaign(campaign: &str, node: Option<&str>) -> Selectors {
+    Selectors {
+        campaign_id: Some(campaign.into()),
+        node_id: node.map(str::to_string),
+        ..Selectors::default()
+    }
+}
+
+#[test]
+fn a_selector_takes_its_own_links_and_names_the_one_that_takes_another() {
+    let step = || Target::Campaign("c".into(), Some("n".into()));
+    for (selectors, target) in [
+        (of_event("event:e"), Target::Event("e".into())),
+        (of_event("e"), Target::Event("e".into())),
+        (of_handoff("handoff:h"), Target::HandoffStep("h".into())),
+        (of_handoff("h"), Target::Handoff("h".into())),
+        (of_campaign("campaign:c/n", None), step()),
+        (of_campaign("c/n", None), step()),
+        (of_campaign("c/n", Some("n")), step()),
+        (of_campaign("c", Some("n")), step()),
+        (of_campaign("c", None), Target::Campaign("c".into(), None)),
+        (of_session("session:s"), Target::Session("s".into(), None)),
+        // The id of a peer, which has a colon too.
+        (
+            of_session("claude:worker"),
+            Target::Session("claude:worker".into(), None),
+        ),
+    ] {
+        assert_eq!(Target::of(selectors.clone()), Ok(target), "{selectors:?}");
+    }
+    for (selectors, said) in [
+        (of_event("handoff:h"), "give it as handoff_id"),
+        (of_handoff("campaign:c/n"), "give it as campaign_id"),
+        (of_campaign("event:e", None), "give it as event_ulid"),
+        (of_event("session:s"), "give it as session_id"),
+        (of_session("event:e"), "give it as event_ulid"),
+        (of_event("statement:s"), "no step that can be examined"),
+        (of_event("claude:worker"), "is no event_ulid"),
+        (of_campaign("c/n", Some("other")), "give one"),
+    ] {
+        let refused = Target::of(selectors.clone()).expect_err("refused");
+        assert!(refused.contains(said), "{selectors:?}: {refused}");
+    }
+}
+
+/// What an answer names can be asked about as it is written there.
+#[test]
+fn a_step_that_was_answered_selects_itself() {
+    let repo = Repo::new();
+    let moved = |second, status: &str| {
+        let detail = json!({ "status": status, "from_session": "B", "to_session": "A" });
+        let failed = status == "failed";
+        repo.row(second, Some("A"), HANDOFF, "ho-1", failed, detail)
+    };
+    moved(1, "accepted");
+    let failed = repo.command(2, "A", "make", false);
+    repo.error(2, "A", "timeout");
+    let ended = moved(3, "failed");
+    let mut supervisor = two_steps(&repo);
+    supervisor.dag.nodes[0].status = NodeStatus::Failed;
+    supervisor.dag.nodes[1].status = NodeStatus::Blocked;
+    save_supervisor(&supervisor).expect("save");
+
+    for first in [
+        of_event(&failed),
+        of_event(&ended),
+        of_campaign("camp-1", None),
+    ] {
+        let link = repo.read(first).0.failure;
+        let again = match link.kind {
+            LinkKind::Event => of_event(&link.to_string()),
+            LinkKind::Handoff => of_handoff(&link.to_string()),
+            _ => of_campaign(&link.to_string(), None),
+        };
+        assert_eq!(repo.read(again).0.failure, link);
+    }
+
+    // The answer about a step that never ran says which one to ask about.
+    let (trace, _, _) = repo.read(of_campaign("camp-1", Some("verify")));
+    let swap = analyze::analyze(&trace, &[]).suspects.remove(0).swap;
+    let named = swap.split(' ').find(|word| word.starts_with("campaign:"));
+    let (trace, _, _) = repo.read(of_campaign(named.expect("a step"), None));
+    assert_eq!(trace.failure.to_string(), "campaign:camp-1/impl");
 }
 
 #[test]
@@ -347,6 +451,191 @@ fn a_terminals_session_and_its_agents_are_one() {
     });
     assert_eq!(trace.failure.to_string(), format!("event:{failed}"));
     assert!(find(&trace, "handoff:ho-1").is_some());
+}
+
+/// Why there is nothing to examine.
+fn note(repo: &Repo, selectors: Selectors) -> String {
+    match collect(&repo.path, Target::of(selectors).expect("a target")).expect("a read") {
+        Collected::Nothing { note, .. } => note,
+        Collected::Failure { trace, .. } => panic!("a failure: {}", trace.failure),
+    }
+}
+
+#[test]
+fn a_session_is_found_by_any_name_of_the_peer_that_runs_it() {
+    let repo = Repo::new();
+    for (id, callsign, role, session) in [
+        ("claude:worker", "digger", "builder", "own-id"),
+        ("claude:one", "badger", "judge", "one-id"),
+        ("claude:two", "otter", "judge", "two-id"),
+    ] {
+        crate::engine::agent_bus::upsert_peer(
+            &repo.path,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some(id.into()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                callsign: Some(callsign.into()),
+                role: Some(role.into()),
+                provider_session_id: Some(session.into()),
+                worktree_path: repo.path.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("a peer");
+    }
+    let failed = repo.command(1, "own-id", "make", false);
+    repo.command(1, "one-id", "make", true);
+    for name in ["own-id", "claude:worker", "digger", "builder"] {
+        let (trace, _, _) = repo.read(of_session(name));
+        assert_eq!(trace.failure.to_string(), format!("event:{failed}"));
+    }
+    let passed = note(&repo, of_session("claude:one"));
+    assert!(passed.contains("is recorded as failed"), "{passed}");
+    // A role that two peers hold names neither.
+    for name in ["judge", "nobody", "claude:two"] {
+        let said = note(&repo, of_session(name));
+        assert!(said.contains("has no step of this session"), "{said}");
+    }
+}
+
+#[test]
+fn a_turn_that_died_on_a_rate_limit_is_the_failure_and_not_the_error_it_recovered_from() {
+    let repo = Repo::new();
+    let of_h = |mut detail: Value| {
+        detail["subagent_id"] = "h".into();
+        detail
+    };
+    let error = of_h(json!({ "tool": "Read", "error_class": "not_found" }));
+    repo.row(1, Some("A"), TOOL_ERROR, "t1", true, error);
+    for second in 2..7 {
+        let passed = of_h(json!({ "tool": "Bash", "result": "ok" }));
+        let object = format!("step {second}");
+        repo.row(second, Some("A"), COMMAND, &object, false, passed);
+    }
+    let limit = of_h(json!({ "error_class": "rate_limited" }));
+    let died = repo.row(9, Some("A"), TURN_ERROR, "line-9", true, limit);
+    let (trace, trials, _) = repo.read(of_session("A"));
+    assert_eq!(trace.failure.to_string(), format!("event:{died}"));
+    let analysis = analyze::analyze(&trace, &trials);
+    let failure = analysis.failure.expect("the failed step");
+    assert_eq!(failure.error_class, Some(ErrorClass::RateLimited));
+    assert_eq!(failure.label, "a request to the model failed");
+    assert_eq!(failure.subagent.as_deref(), Some("h"));
+    let first = &analysis.suspects[0];
+    assert_eq!(first.category, analyze::Category::Environment);
+
+    // Two of them are no one call that failed twice.
+    let limit = of_h(json!({ "error_class": "rate_limited" }));
+    repo.row(20, Some("A"), TURN_ERROR, "line-20", true, limit);
+    let (trace, _, _) = repo.read(of_session("A"));
+    let analysis = analyze::analyze(&trace, &[]);
+    let mut evidence = analysis.suspects.iter().flat_map(|s| &s.evidence);
+    assert!(!evidence.any(|e| e.contains("times in a row")));
+}
+
+/// A kickoff leaves the two messages and no record of a handoff.
+#[test]
+fn a_kickoff_is_examined_by_what_its_receiver_failed_at_before_the_result() {
+    let repo = Repo::new();
+    let message = |second, id: &str, kind: &str, from: (&str, &str), to: &str| {
+        let detail = json!({
+            "kind": kind, "handoff_id": "k1", "from_session": from.1, "to_session": null,
+            "from_peer": from.0, "to_peer": to,
+        });
+        repo.row(second, Some(from.1), MESSAGE, id, false, detail);
+    };
+    message(1, "m1", "ask", ("claude:master", "M"), "w1");
+    let said = note(&repo, of_handoff("k1"));
+    assert!(said.contains("ask by its session_id"), "{said}");
+
+    repo.command(2, "S3", "cargo build", true);
+    let failed = repo.command(3, "S3", "cargo test", false);
+    message(5, "m2", "result", ("claude:w1", "S3"), "claude:master");
+    repo.command(9, "S3", "other work", false);
+    let (trace, _, _) = repo.read(of_handoff("k1"));
+    assert_eq!(trace.failure.to_string(), format!("event:{failed}"));
+
+    let unknown = Target::of(of_handoff("k2")).expect("a target");
+    let refused = collect(&repo.path, unknown).err().expect("no such handoff");
+    assert!(refused.contains("no record of handoff k2"), "{refused}");
+}
+
+/// `/clear` gives an agent another session, and it goes on with the work it had.
+#[test]
+fn a_handoff_keeps_every_session_its_receiver_had() {
+    let moved = |repo: &Repo, second, status: &str, to: &str, later: &[&str]| {
+        let detail = json!({
+            "status": status, "from_session": "B", "to_session": to, "later_sessions": later,
+        });
+        let failed = status == "failed";
+        repo.row(second, Some("B"), HANDOFF, "ho-1", failed, detail);
+    };
+    let failure = |repo: &Repo| repo.read(of_handoff("ho-1")).0.failure.to_string();
+
+    // What the first session failed at is found although the later rows name the second.
+    let repo = Repo::new();
+    moved(&repo, 2, "accepted", "A1", &[]);
+    let first = repo.command(5, "A1", "cargo test", false);
+    moved(&repo, 20, "in_progress", "A2", &[]);
+    moved(&repo, 30, "failed", "A2", &[]);
+    assert_eq!(failure(&repo), format!("event:{first}"));
+
+    // What the second one failed at is found although only the result names it.
+    let repo = Repo::new();
+    moved(&repo, 2, "accepted", "A1", &[]);
+    repo.command(5, "A1", "cargo test", false);
+    let second = repo.command(25, "A2", "npm test", false);
+    moved(&repo, 30, "failed", "A2", &[]);
+    assert_eq!(failure(&repo), format!("event:{second}"));
+    let (trace, _, _) = repo.read(of_event(&second));
+    assert!(find(&trace, "handoff:ho-1").is_some());
+
+    // Who builds on the result builds on the work of both.
+    let repo = Repo::new();
+    moved(&repo, 2, "accepted", "A1", &[]);
+    repo.command(5, "A1", "in the first", true);
+    repo.command(25, "A2", "in the second", true);
+    moved(&repo, 30, "completed", "A2", &[]);
+    let built = repo.command(40, "B", "make", false);
+    let (trace, _, _) = repo.read(of_event(&built));
+    for label in ["in the first", "in the second"] {
+        assert!(
+            trace.steps.iter().any(|s| s.label.ends_with(label)),
+            "{label}"
+        );
+    }
+
+    // One between the others that reported nothing is named in the list alone.
+    let repo = Repo::new();
+    moved(&repo, 2, "accepted", "A1", &[]);
+    let between = repo.command(10, "A2", "cargo test", false);
+    moved(&repo, 30, "failed", "A3", &["A2", "A3"]);
+    assert_eq!(failure(&repo), format!("event:{between}"));
+}
+
+#[test]
+fn a_peer_that_handed_over_work_and_wrote_later_is_read_once() {
+    let repo = Repo::new();
+    for n in 0..15 {
+        let peer = format!("P{n}");
+        let (from, to) = (Some(peer.as_str()), "A");
+        let handoff = json!({ "status": "accepted", "from_session": from, "to_session": to });
+        repo.row(n + 1, from, HANDOFF, &format!("ho-{n}"), false, handoff);
+        repo.command(100 + n, &peer, &format!("work of {peer}"), true);
+        let message = json!({ "from_session": from, "to_session": to });
+        repo.row(200 + n, from, MESSAGE, &format!("m-{n}"), false, message);
+    }
+    let failed = repo.command(500, "A", "make", false);
+    let (trace, _, cut) = repo.read(of_event(&failed));
+    assert!(!cut, "{:#?}", trace.gaps);
+    for n in 0..15 {
+        let label = format!("work of P{n}");
+        assert!(
+            trace.steps.iter().any(|s| s.label.ends_with(&label)),
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -802,6 +1091,15 @@ fn the_nearest_is_visited_first_and_then_links_and_the_session_needed_longest() 
         "msg:far",
     ];
     assert_eq!(order, expected);
+
+    // A session is read up to the latest time anything needs it, and keeps its place.
+    let mut queue = VecDeque::from([
+        (Visit::Session("peer".into(), 1), 2),
+        (Visit::Session("peer".into(), 9), 3),
+    ]);
+    let (visit, hop) = next_visit(&mut queue).expect("a visit");
+    assert_eq!(hop, 2);
+    assert!(matches!(visit, Visit::Session(name, 9) if name == "peer"));
 }
 
 /// The usage of a Codex response repeats the model of its turn, and comes after the calls.

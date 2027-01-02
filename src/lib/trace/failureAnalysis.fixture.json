@@ -3,6 +3,13 @@
   "repo_path": "/repo",
   "available": true,
   "note": null,
+  "ledger": {
+    "as_of": "2026-09-21T14:20:00.000Z",
+    "last_catch_up": "2026-09-21T14:19:00.000Z",
+    "last_catch_up_basis": "catch_up_state",
+    "stale": false,
+    "stale_reason": ""
+  },
   "failure": {
     "step": "event:01K5JZ0000000000000000FA11",
     "at": "2026-09-21T14:13:24.000Z",
@@ -12,6 +19,7 @@
     "outcome": "failed",
     "error_class": "schema_validation",
     "never_ran": false,
+    "passed_since": 0,
     "inputs": { "seen": {}, "missing": ["prompt"], "key_id": "k1" }
   },
   "suspects": [

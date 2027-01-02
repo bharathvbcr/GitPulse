@@ -34,6 +34,12 @@ pub enum TraceRow {
     },
     /// A tool result flagged as an error.
     Failed(ErrorClass),
+    /// A turn that ended because the host's request to the model failed.
+    TurnFailed {
+        /// The host's id of the line.
+        line_id: String,
+        class: ErrorClass,
+    },
 }
 
 /// The value of one input as the parser carries it.
@@ -374,6 +380,18 @@ impl ErrorClass {
     }
 }
 
+/// The kind of failure that ended a turn, from the host's own word for it and the
+/// HTTP status. Of the words only `rate_limit` has been seen in a transcript; the
+/// rest goes by the status. It is never a context limit, which is said of a tool's
+/// result.
+pub(super) fn turn_error_class(error: &str, status: Option<u64>) -> ErrorClass {
+    match (error, status) {
+        ("rate_limit" | "overloaded", _) | (_, Some(429 | 529)) => ErrorClass::RateLimited,
+        (_, Some(408 | 504)) => ErrorClass::Timeout,
+        _ => ErrorClass::Other,
+    }
+}
+
 /// How much of an error's text is read. A host's own message comes first.
 pub(super) const ERROR_HEAD_BYTES: usize = 2048;
 
@@ -541,6 +559,21 @@ mod tests {
             ("", E::Other),
         ] {
             assert_eq!(classify_error(text), class, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_turn_is_named_by_the_hosts_word_or_the_status() {
+        use ErrorClass as E;
+        for (error, status, class) in [
+            ("rate_limit", Some(429), E::RateLimited),
+            ("rate_limit", None, E::RateLimited),
+            ("", Some(529), E::RateLimited),
+            ("", Some(504), E::Timeout),
+            ("prompt is too long", Some(400), E::Other),
+            ("", None, E::Other),
+        ] {
+            assert_eq!(turn_error_class(error, status), class, "{error} {status:?}");
         }
     }
 

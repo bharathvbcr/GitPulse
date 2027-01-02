@@ -14,6 +14,7 @@
 //!   `agent-mailbox` when no desktop owner is reachable).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
+use crate::engine::agent_bus::authority::Limit;
 use crate::engine::agent_bus::identity::{
     answers_to_callsign, answers_to_name, provider_session_key,
 };
@@ -3041,34 +3042,31 @@ pub(super) fn caller_process() -> Option<String> {
     Some(format!("{pid}:{start}"))
 }
 
-/// Refuses a tool that writes files of `checkout` for its caller where a limited handoff the caller
-/// works under does not allow it, as the edit guard does for its own edits. `file` is the one it
-/// writes, relative to the checkout; `None` is whichever it finds to write. Limits that cannot be
-/// read refuse nothing, here as there.
+/// The limits of handoffs each agent that the caller may be works under, in the repository of
+/// `checkout`. Empty when there are none or they cannot be read.
 ///
-/// The sessions of a Claude Code process are one agent, which may do what any of its limits allows.
-/// Those of another host's process are several agents, and which of them calls is not known: each
-/// one's limits have to allow the write.
-pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result<(), String> {
-    use agent_bus::authority::{allows_edit, has_limits, limits_on_session, refusal, Limit};
+/// The sessions of a Claude Code process are one agent. Those of another host's process are several
+/// agents, and which of them calls is not known.
+fn limits_on_caller(checkout: &str) -> Vec<Vec<Limit>> {
+    use agent_bus::authority::{has_limits, limits_on_session};
     let Ok(common) = crate::engine::git_cli::resolve_git_common_dir(Path::new(checkout)) else {
-        return Ok(());
+        return Vec::new();
     };
     let now = agent_bus::now_epoch_ms();
     if !has_limits(&common, now) {
-        return Ok(());
+        return Vec::new();
     }
     let Ok(reconciled) = agent_bus::list_reconciled_peers(checkout) else {
         log::warn!(
             target: "agent_bus",
-            "a tool wrote files without a check against the limits of handoffs: the registered peers could not be read"
+            "a tool ran without a check against the limits of handoffs: the registered peers could not be read"
         );
-        return Ok(());
+        return Vec::new();
     };
     let caller = resolve_caller_identity();
     let limits_on = |session: &String| limits_on_session(&common, session, now).unwrap_or_default();
     let own = own_claude_sessions(&caller, &reconciled);
-    let agents: Vec<Vec<Limit>> = if own.is_empty() {
+    if own.is_empty() {
         reconciled
             .iter()
             .filter(|p| p.liveness == "live" && caller_is_peer_process(&caller, p))
@@ -3083,7 +3081,19 @@ pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result
             }
         }
         vec![limits]
-    };
+    }
+}
+
+/// Refuses a tool that writes files of `checkout` for its caller where a limited handoff the caller
+/// works under does not allow it, as the edit guard does for its own edits. `file` is the one it
+/// writes, relative to the checkout; `None` is whichever it finds to write. Limits that cannot be
+/// read refuse nothing, here as there.
+///
+/// One agent may do what any of its limits allows. Where the caller may be one of several, each
+/// one's limits have to allow the write.
+pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result<(), String> {
+    use agent_bus::authority::{allows_edit, refusal};
+    let agents = limits_on_caller(checkout);
     let allows = |limits: &Vec<Limit>| limits.is_empty() || allows_edit(limits, file);
     let Some(refusing) = agents.iter().find(|&limits| !allows(limits)) else {
         return Ok(());
@@ -3093,6 +3103,38 @@ pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result
         why.push_str(" This process runs several sessions, and which of them called can't be told, so the limits of each one count here. A session that did not accept that work can edit the files with its host's own tools.");
     }
     Err(why)
+}
+
+/// What a kickoff says to a caller that works under limited handoffs: a kickoff passes no limits on,
+/// and an offer does.
+pub(super) fn limited_kickoff_warning(repo_path: &str) -> Option<String> {
+    const MAX_SHOWN: usize = 4;
+    let agents = limits_on_caller(repo_path);
+    let ids: BTreeSet<&str> = agents
+        .iter()
+        .flatten()
+        .map(|limit| limit.handoff_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut named = ids
+        .iter()
+        .take(MAX_SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.len() > MAX_SHOWN {
+        named.push_str(&format!(" and {} more", ids.len() - MAX_SHOWN));
+    }
+    let who = if agents.len() > 1 {
+        "A session of this process"
+    } else {
+        "This session"
+    };
+    Some(format!(
+        "{who} works under limits of handoff {named}, and the worker started here is not held to them. To pass them on, offer it the work with waylode_agent_handoff: an offer without limits of its own carries yours."
+    ))
 }
 
 /// [`require_caller_is`] for a call that makes, moves or drops claims.

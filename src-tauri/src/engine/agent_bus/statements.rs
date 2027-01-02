@@ -87,7 +87,7 @@ pub(crate) enum Side {
 }
 
 impl Side {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Offer => "offer",
             Self::Result => "result",
@@ -688,6 +688,18 @@ impl<'a> Graph<'a> {
         add_taint(&mut view, &ground);
         view
     }
+
+    /// The statement by its id and verdict alone, when it was refuted or rests on one that was.
+    fn warning(&self, row: usize) -> Option<Value> {
+        let s = &self.rows[row];
+        let ground = self.ground(row);
+        if s.verdict() != Verdict::Refuted && ground.refuted.is_empty() {
+            return None;
+        }
+        let mut warning = json!({ "statement_id": s.id, "status": s.verdict().as_str() });
+        add_taint(&mut warning, &ground);
+        Some(warning)
+    }
 }
 
 fn add_taint(view: &mut Value, ground: &Ground<'_>) {
@@ -781,20 +793,31 @@ pub(crate) fn tainted_behind_offer(
         if !declares && !sent_to_it {
             continue;
         }
-        let ground = graph.ground(i);
-        if s.verdict() != Verdict::Refuted && ground.refuted.is_empty() {
-            continue;
+        if let Some(mut row) = graph.warning(i) {
+            row["declared"] = json!(declares);
+            found.push(row);
         }
-        let mut row = json!({
-            "statement_id": s.id,
-            "status": s.verdict().as_str(),
-            "declared": declares,
-        });
-        add_taint(&mut row, &ground);
-        found.push(row);
     }
     let total = found.len();
     found.sort_by_key(|row| row["declared"] == false);
+    found.truncate(MAX_NAMED);
+    Ok((found, total))
+}
+
+/// The statements `wanted` picks that were refuted or rest on one that was: at most [`MAX_NAMED`],
+/// and how many there are. By id only, since the text is another agent's.
+pub(crate) fn tainted_among(
+    repo_path: &str,
+    wanted: impl Fn(&Statement) -> bool,
+) -> Result<(Vec<Value>, usize), CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let state = read(&lanes_dir)?;
+    let graph = Graph::of(&state.statements);
+    let mut found: Vec<Value> = (0..graph.rows.len())
+        .filter(|&i| wanted(&graph.rows[i]))
+        .filter_map(|i| graph.warning(i))
+        .collect();
+    let total = found.len();
     found.truncate(MAX_NAMED);
     Ok((found, total))
 }

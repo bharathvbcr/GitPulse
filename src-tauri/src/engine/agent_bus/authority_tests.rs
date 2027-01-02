@@ -759,6 +759,70 @@ fn a_limit_follows_its_agent_through_a_clear_and_a_restart() {
     }
 }
 
+/// The session between the two clears ran in another process. How it ended there is no matter here.
+#[test]
+fn a_limit_survives_a_second_clear_after_the_session_between_ended_elsewhere() {
+    let idle = ("idle", None);
+    let (second, third) = (format!("claude:{OTHER_SID}"), format!("claude:{THIRD_SID}"));
+    // It was quit, or it crashed and nothing recorded an end.
+    for end in [("exited", Some("prompt_input_exit")), idle] {
+        let repo = Repo::new();
+        repo.seen(WORKER, SID, 7, idle);
+        repo.offer("h-1", WORKER, on_src());
+        repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+        repo.seen(WORKER, SID, 7, ("exited", Some("clear")));
+        repo.seen(&second, OTHER_SID, 7, idle);
+        repo.seen(&second, OTHER_SID, 7, end);
+        // The first one is resumed in a new process.
+        repo.seen(WORKER, SID, 10, idle);
+        repo.seen(&third, THIRD_SID, 10, idle);
+        assert!(repo.limits_of(THIRD_SID).is_empty(), "the first still runs");
+        repo.seen(WORKER, SID, 10, ("exited", Some("clear")));
+        assert_eq!(repo.limits_of(THIRD_SID), ["h-1"], "{end:?}");
+        repo.seen(&third, THIRD_SID, 10, ("working", None));
+        let later = repo.record("h-1").later_sessions;
+        assert_eq!(later, [OTHER_SID, THIRD_SID], "{end:?}");
+    }
+}
+
+/// `/resume` opens a conversation that was there before. It is the agent's only where it does that.
+#[test]
+fn a_conversation_opened_with_resume_is_bound_only_in_that_process() {
+    let idle = ("idle", None);
+    let resumed = ("exited", Some("resume"));
+    let opened = format!("claude:{OTHER_SID}");
+    let repo = Repo::new();
+    repo.seen(WORKER, SID, 7, idle);
+    repo.offer("h-1", WORKER, on_src());
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    repo.seen(WORKER, SID, 7, resumed);
+    repo.seen(&opened, OTHER_SID, 7, idle);
+    assert_eq!(repo.limits_of(OTHER_SID), ["h-1"]);
+    assert!(repo.record("h-1").later_sessions.is_empty());
+
+    repo.seen(&opened, OTHER_SID, 7, ("exited", Some("prompt_input_exit")));
+    repo.seen(WORKER, SID, 10, idle);
+    repo.seen(&opened, OTHER_SID, 9, idle);
+    assert!(repo.limits_of(OTHER_SID).is_empty());
+    let who = HandoffActor {
+        peer_id: opened.clone(),
+        session_id: Some(OTHER_SID.into()),
+        proven: true,
+    };
+    let why = repo.end(&who, "h-1", HandoffStatus::Completed).unwrap_err();
+    assert!(why.starts_with("only the addressee"), "{why}");
+    assert_eq!(repo.limits_of(SID), ["h-1"]);
+
+    // The last session that ended there decides: a clear before the resume changes nothing.
+    let cleared = format!("claude:{THIRD_SID}");
+    repo.seen(WORKER, SID, 10, ("exited", Some("clear")));
+    repo.seen(&cleared, THIRD_SID, 10, idle);
+    repo.seen(&cleared, THIRD_SID, 10, resumed);
+    repo.seen(&opened, OTHER_SID, 10, idle);
+    assert_eq!(repo.limits_of(OTHER_SID), ["h-1"]);
+    assert_eq!(repo.record("h-1").later_sessions, [THIRD_SID]);
+}
+
 /// A handoff to a role can be taken by whoever holds it, and after that only by who took it.
 #[test]
 fn what_one_holder_of_a_role_accepted_another_cannot_end() {

@@ -454,9 +454,13 @@ fn taken_by(
             || took.is_empty()
             || runs.is_none_or(|process| took.contains(&process));
     }
-    let over = own.iter().all(|peer| {
-        peer.turn_state == "exited" && peer.end_reason.as_deref().is_some_and(goes_on_after)
-    });
+    // How a session ended in another process says nothing about this one.
+    let over = own
+        .iter()
+        .filter(|peer| process_of(peer).is_none_or(|process| Some(process) == runs))
+        .all(|peer| {
+            peer.turn_state == "exited" && peer.end_reason.as_deref().is_some_and(goes_on_after)
+        });
     handoff.accepted_session.is_some()
         && over
         && runs.is_some_and(|process| took.contains(&process))
@@ -490,9 +494,20 @@ fn accepter_has_ended(handoff: &AgentWorkHandoff, peers: &[PeerRecord]) -> bool 
         })
 }
 
+/// Whether the last session of the accepter that ended in `process` ended with `/clear`, so that the
+/// next one there is new. True when none is on record.
+fn came_by_clear(handoff: &AgentWorkHandoff, peers: &[PeerRecord], process: (u32, u64)) -> bool {
+    accepter_sessions(handoff)
+        .filter_map(|session| peer_of_session(peers, session))
+        .filter(|peer| process_of(peer) == Some(process) && peer.turn_state == "exited")
+        .max_by_key(|peer| peer.updated_at_ms)
+        .is_none_or(|peer| peer.end_reason.as_deref() == Some("clear"))
+}
+
 /// Adds the session and the process `peer` has now to the open handoffs it accepted in an earlier
-/// one. Once that process ends too, nothing else would show that it is the same agent. True when a
-/// handoff changed.
+/// one. Once that process ends too, nothing else would show that it is the same agent. `/resume`
+/// opens a conversation that existed before, so that one counts only while it runs in the process.
+/// True when a handoff changed.
 pub(super) fn follow_session(
     handoffs: &mut [AgentWorkHandoff],
     peers: &[PeerRecord],
@@ -517,6 +532,13 @@ pub(super) fn follow_session(
             continue;
         }
         if !known {
+            let named = handoff
+                .accepted_by
+                .as_deref()
+                .is_some_and(|name| is_sender(peers, name, &peer.peer_id));
+            if !named && !came_by_clear(handoff, peers, (pid, start)) {
+                continue;
+            }
             if handoff.later_sessions.len() == MAX_ACCEPTER_SESSIONS {
                 handoff.later_sessions.remove(0);
             }

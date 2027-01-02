@@ -165,6 +165,7 @@ describe("mergeEvents", () => {
         event({ id: 2, action: "session.state", object: "working" }),
         event({ id: 6, action: "session.context", object: "line-uuid" }),
         event({ id: 7, action: "session.tool_error", object: "toolu_1", outcome: "failed" }),
+        event({ id: 10, action: "session.turn_error", object: "line-uuid", outcome: "failed" }),
         event({ id: 8, action: "trace.replay", object: "event:01J", outcome: "failed" }),
         event({ id: 3, action: "session.command", object: "cargo test" }),
         event({ id: 9, action: "campaign.step", object: "camp-1/verify", outcome: "failed" }),

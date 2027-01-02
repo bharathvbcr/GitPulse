@@ -24,6 +24,7 @@ use crate::engine::agent_bus::{
     WorkHandoffOffer, DEFAULT_MAX_HOPS,
 };
 use crate::ledger::ids::{iso8601_utc, now_millis};
+use crate::ledger::{record_catch_up, CatchUpRecord};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -294,6 +295,11 @@ impl World {
             ("", 0),
             "{read:?}"
         );
+        let pass = CatchUpRecord {
+            completed: true,
+            ..CatchUpRecord::default()
+        };
+        record_catch_up(&self.repo, &self.repo, &pass, now_millis()).expect("a pass");
     }
 
     fn ask(&self, selectors: Selectors) -> Value {

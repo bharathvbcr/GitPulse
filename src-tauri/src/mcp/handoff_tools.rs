@@ -356,7 +356,10 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
 /// Where the limits of an offer hold, for the agent that relies on them.
 fn authority_enforcement() -> Value {
     json!({
-        "holds_from": "the receiver accepts, until the handoff ends or its authority's expires_at_ms; a blocked handoff allows no edits",
+        "holds_from": format!(
+            "the receiver accepts, until the handoff ends or its authority's expires_at_ms, whichever is first; an offer that names no time gets {} hours from the offer, and after that nothing limits the receiver even if the work is still open; a blocked handoff allows no edits",
+            agent_bus::authority::DEFAULT_TTL_MINUTES / 60
+        ),
         "enforced": [
             "file edits with the host's own tools in Claude Code, Codex and Cursor sessions that have Waylode's edit guard on (the collision-guard hook)",
             "waylode_checkpoint_restore and waylode_resolve_conflicts",
@@ -365,6 +368,7 @@ fn authority_enforcement() -> Value {
             "shell commands: what one will write can't be known from its text",
             "Cursor's own Delete tool, which the edit guard does not see",
             "Antigravity sessions, and any session whose Waylode hooks are off or not trusted",
+            "Waylode's tools that commit, merge or land: waylode_worktree_commit, waylode_worktree_merge, waylode_worktree_merge_batch and waylode_land_proposals",
             "agents the receiver starts, unless it hands them work with waylode_agent_handoff",
             "sessions guarded by an older Waylode build",
         ],
@@ -571,7 +575,7 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
     } else {
         None
     };
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "repo_path": a.repo_path,
         "action": action,
@@ -582,7 +586,18 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         "delivery_outcome": delivery["delivery_outcome"],
         "mailbox": delivery["mailbox"],
         "claim_transfer": claim_transfer,
-    }))
+    });
+    // The envelope has the status each statement had when it was sent, and a refutation from before
+    // the offer was told to nobody who got it.
+    if next == HandoffStatus::Accepted {
+        statement_tools::add_tainted_among(
+            &mut out,
+            &a.repo_path,
+            |s| s.handoff_id == record.handoff_id && s.side == statements::Side::Offer.as_str(),
+            "Statements of this offer were refuted, or rest on one that was. Check them with waylode_statements before you build on them",
+        );
+    }
+    Ok(out)
 }
 
 /// complete, fail, block, cancel are results: they go through [`report_result`] like
@@ -661,6 +676,10 @@ struct Answered {
     base: Option<String>,
     /// Whether the offer came with a snapshot of uncommitted work.
     shared_work: bool,
+    /// The commit of that snapshot, where the record says it.
+    work_oid: Option<String>,
+    /// Whether the handoff allows its receiver no edits, as for a review.
+    read_only: bool,
     /// What the result replies to, while the bus still has it.
     reply_id: Option<String>,
 }
@@ -678,6 +697,8 @@ impl Answered {
                 to: Some(record.to_peer.clone()),
                 base: record.base_commit.clone(),
                 shared_work: record.work_ref.is_some(),
+                work_oid: record.work_oid.clone(),
+                read_only: record.authority.as_ref().is_some_and(|a| a.read_only),
                 reply_id: offer.and_then(|row| row.msg_id),
                 record: Some(record),
             }));
@@ -695,6 +716,8 @@ impl Answered {
             to: ask.to_agent.clone(),
             base: handoff::base_oid_from_body(&ask.body),
             shared_work: handoff::had_work_ref(&ask.body),
+            work_oid: None,
+            read_only: false,
             reply_id: Some(
                 OpenHandoff {
                     thread_key: handoff::thread_key(handoff_id),
@@ -790,12 +813,28 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
             let mut reasons = check.reasons.clone();
             let mut verified = check.verified;
             if status == ResultStatus::Done {
-                if let Err(reason) = handoff::done_gate(
-                    &check,
-                    shared_work,
-                    envelope.evidence.iter().any(|e| !e.trim().is_empty()),
-                ) {
+                let read_only = answered.read_only;
+                let has_evidence = envelope.evidence.iter().any(|e| !e.trim().is_empty());
+                if let Err(reason) =
+                    handoff::done_gate(&check, shared_work, read_only, has_evidence)
+                {
                     return Err(format!("done is refused: {reason}"));
+                }
+                // Waylode made the snapshot, so naming it shows no commit of the receiver's.
+                let at_snapshot = answered
+                    .work_oid
+                    .as_deref()
+                    .is_some_and(|oid| oid.eq_ignore_ascii_case(head));
+                if read_only && at_snapshot && !has_evidence {
+                    return Err("done is refused: head_oid is the handoff's own snapshot, so done needs evidence (a test run, a review note) for work that left no commit".into());
+                }
+                if read_only && (at_snapshot || check.commits_ahead == Some(0)) {
+                    reasons.push("no commit was made: the handoff is read-only".into());
+                } else if at_snapshot {
+                    reasons.push(
+                        "head_oid is the handoff's own snapshot: the receiver added no commit to it"
+                            .into(),
+                    );
                 }
             } else if check.commits_ahead == Some(0) {
                 reasons.push("head_oid is the handoff's base_oid: no work is claimed".into());
@@ -871,6 +910,14 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     out["commits_ahead"] = json!(commits_ahead);
     out["verified"] = json!(verified);
     out["reasons"] = json!(reasons);
+    if !made.is_empty() {
+        statement_tools::add_tainted_among(
+            &mut out,
+            &p.repo_path,
+            |s| made.iter().any(|own| own.id == s.id),
+            "Statements of your result rest on one that was refuted",
+        );
+    }
     match recorded {
         Ok(Some(done)) => {
             out["handoff"] = serde_json::to_value(&done.handoff).map_err(|e| e.to_string())?;

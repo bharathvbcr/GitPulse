@@ -141,7 +141,7 @@ A2A peer bus (*Whale Song*) for Claude Code, Antigravity, Codex, Cursor and Manv
 | `waylode_agent_peers` | List live and resumable peers across the repository's worktrees. The default list leaves out exited peers, `dormant` Antigravity IDE conversations (idle for over 2 hours, no presence lock of their own) and resumable sessions idle for over 24 hours; `include_exited: true` lists them, and the `discovery` object counts what was hidden (`exited_hidden`, `dormant_hidden`, `stale_resumable_hidden`). `ok` is false when `git worktree list` failed (`worktrees_ok`, `worktrees_source`, `error`); a peer whose kind the live scan could not observe (`scan_ok: false`, `scan_error`) is `unknown`, never `exited`, unless a saved transcript keeps it `resumable` |
 | `waylode_agent_send` | Send a message to one peer, several (`to_peers`), all live peers (`to_peer: "all"`) or a provider class (`provider:<name>`, at most 32), up to 16 KiB on the bus (a session mailbox keeps up to 6 KiB inline, then a preview and a pointer to the bus copy); handoffs go to exactly one peer; `in_reply_to` answers an earlier message. An ambiguous target is refused rather than guessed; a selector matching both a live and a dormant peer picks the live one (live, then dormant, then resumable). `to_peer: "provider:<name>"` (a prefix only) fans out to every live peer of that provider. `include_change_brief: true` has the server read your checkout and send what it finds beside the text (see below) |
 | `waylode_agent_handoff` | Hand work to a peer as a typed envelope with your HEAD as `base_oid`; `include_uncommitted` shares your tracked changes plus the named `files` as a commit under `refs/waylode/handoffs/<handoff_id>`. Secret-like names are always refused, and ignored files are refused unless `force_ignored` is true (which never overrides a secret-like name). `base_on_remote` is false when no remote branch held your HEAD at the last fetch: push it before anyone in another clone starts from it. An offer takes `include_change_brief` too |
-| `waylode_agent_result` | Report a handoff's outcome. `from_peer` is self-asserted, so this guards against mistakes, not impersonation: only the addressee may report any status and only the delegator may report `cancelled`. `done` needs a `head_oid` that descends from the stored base with `commits_ahead` > 0, or evidence when the handoff shared no snapshot. A verified `done` or a `cancelled` result deletes the snapshot ref; an offer that only ran out of its 24 hours keeps the ref for 14 days after it was closed and still takes a result; refs unanswered for 14 days are swept when a new handoff is created |
+| `waylode_agent_result` | Report a handoff's outcome. `from_peer` is self-asserted, so this guards against mistakes, not impersonation; a handoff with limits also needs the caller's own process to prove who it is. Only the addressee may report any status and, once a session has accepted the handoff, only that session (`handoff_accepted_by_another` otherwise). When that session has ended, another session of the addressee may, unless the handoff carries limits. The delegator may only report `cancelled`, while the handoff is open. `done` needs a `head_oid` that descends from the stored base with `commits_ahead` > 0, or evidence when the handoff shared no snapshot or is read-only. A verified `done` or a `cancelled` result deletes the snapshot ref; an offer that only ran out of its 24 hours keeps the ref for 14 days after it was closed and still takes a result; refs unanswered for 14 days are swept when a new handoff is created |
 | `waylode_agent_inbox` | Read unread messages, deduplicated. A read only peeks; pass `ack: true` to acknowledge what it returns. A `for_peer` that matches several peers is refused with their `peer_id`s; a failed acknowledgement is reported in `ack_error` and `acked_count` counts only what succeeded |
 | `waylode_agent_wait` | Block for up to 45 seconds for a reply, with at most 8 waiters at a time per server process. It acknowledges what it returns (`ack` defaults to true); pass `ack: false` with `since_seq` and `since_mailbox_ms` to wait without consuming (see below). Like the inbox, it returns `has_more` and `dropped_before_seq`. It resolves the peer once, then polls only the bus file and the mailbox, so a peer that registers after the wait starts is not picked up until the next call. When the agents it waits for are waiting for it, the one that began to wait last returns early with `deadlock`: the cycle, and what to do |
 | `waylode_wait_graph` | Show who waits for whom: running waits, open asks and open handoffs. `deadlocks` are cycles in which everyone is waiting now and nobody outside can help; `potential` ones can still end by themselves. Only waits that name somebody, by a caller whose process proves who it is, are recorded, so an empty list is not proof that nobody is stuck; `gaps` says what could not be placed |
@@ -223,19 +223,33 @@ On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is dam
 
 `waylode_failure_analysis` reads the ledger, the agent bus and campaign records for the steps behind a failure, and
 ranks what may have caused it, each suspect with its evidence. Give it a ledger event, session, handoff or campaign
-step; with none it takes the newest recorded failure, leaving out steps a person cancelled. A suspect is not a proven cause: reading alone never gets past
-`suspected`. Run the step again with the one input named in `swap` changed, and again with nothing changed, and report
-each run with `waylode_replay_outcome`; enough of both make the suspect `supported` or `refuted`. Who reported a replay is
-kept as a claim. `gaps` names the inputs nobody recorded, and `available: false` means that there is no ledger to look in,
-not that nothing failed.
+step; with none it takes the newest recorded failure, leaving out steps a person cancelled. A session can also be named by
+the `peer_id`, callsign or role of a registered agent, a `handoff_id` can be that of a kickoff, and a step can be given the
+way the tool returns it, such as `event:<ulid>`. The subagents of a Claude Code session share its session id: add
+`subagent_id` to ask about one of them. A turn that ended at a rate limit or another API error is a failure too. When the
+agent went on after the failure, the answer says so: that step may not be why it stopped.
+
+The answer knows only what was read into the ledger, and this tool reads no transcripts itself. That happens when the
+repository is opened in Waylode, or with `wayloded --once <repo>` (see "Headless catch-up" in the wiki's
+[MCP and Agents](../wiki/MCP%20and%20Agents.md)). When the last read is more than 10 minutes old, `ledger.stale` is true
+and `gaps` says so: a step that failed since may be missing. `gaps` also names the inputs nobody recorded, and
+`available: false` means that there is no ledger to look in, not that nothing failed.
+
+A suspect is not a proven cause: reading alone never gets past `suspected`. Run the step again with the one input named in
+`swap` changed, and again with nothing changed, and report each run with `waylode_replay_outcome`. `supported` takes at
+least 3 runs with the change and 3 without, and with so few only 3 passes against 0 settles it. `refuted` takes at least 5
+of each and no higher pass rate with the change. Until then `trials` says how many more are needed. Who reported a replay
+is kept as a claim.
 
 Prompt, tool schema, memory, system prompt and permission mode, and the kind of error of a failed call, are read from
 Claude Code transcripts. A Codex transcript gives the model and whether a command failed. Other hosts' sessions have no
 transcript Waylode reads, so their inputs are listed as not observed. A campaign step's own evidence is separate. A step
 that never ran, because another one stopped it, has nothing to replay: the answer names the step to ask about.
 
-`waylode_watchdog_status` shows agents that look stuck: one that says it is working but has done nothing for 15 minutes,
-and a command that keeps failing with nothing changed in between. It is in every build, reads only, and tells nobody. A
+`waylode_watchdog_status` shows agents that look stuck: one whose host says it is working and whose last tool call ended
+15 minutes ago or more, and a command that keeps failing with nothing changed in between. One long command, such as a slow
+test run, looks the same as the first, so look before you act. A finding of the second kind names the failed rows as
+`event=<ulid>`, which `waylode_failure_analysis` takes as `event_ulid`. It is in every build, reads only, and tells nobody. A
 detector without data says `no_data`, which is not the same as `ok`. In published builds a stall is reported only for
 Claude Code agents, because other hosts do not say whether an agent is waiting for a person. The detector's `reason`
 counts the agents it could not judge, so read it even when the status is `ok`. A failing command of a session that no
@@ -248,18 +262,32 @@ prototype that published builds do not have.
 `authority_paths` (the files it may edit, as globs), `authority_read_only` and `authority_ttl_minutes`. They are limits
 and not a grant: nothing your host refuses becomes allowed. An agent that works under limits can only hand on narrower
 ones. In Claude Code they stay in force when the session goes on after `/clear` or `/resume`. They end when the handoff
-closes or the time passes. File claims that moved with the handoff go back to the offerer when it closes or, after the time
+closes or the time passes. If you name no time, they end 24 hours after the offer (not after the acceptance), even if the
+work is still open; from then on the agent may edit anything its host allows. The longest time is 7 days. File claims that
+moved with the handoff go back to the offerer when it closes or, after the time
 has passed, at the next change to any handoff in the repository; cancelling the handoff does it at once. What the receiver
 had claimed itself stays with it, as does a file that another open handoff to it still covers. If the offerer has ended, the
 claims are released, or go back to the agent that had handed them to it. A limited handoff can be accepted and closed only by an agent whose process proves who it is.
 
-Read `authority_enforcement` in the answer to an offer. The limits are checked on file edits in Claude Code, Codex and Cursor sessions
-and by the Waylode tools that write files for an agent. They are not checked on shell commands, in
-Antigravity, or by a Waylode build older than 0.2.0-beta.3.
+Read `authority_enforcement` in the answer to an offer. The limits are checked when an agent edits a file with its host's
+own edit tool, in Claude Code, Codex and Cursor sessions where Waylode's edit hook runs (in Codex only after you trust the
+hooks with `/hooks`). Two Waylode tools check them too: `waylode_checkpoint_restore` and `waylode_resolve_conflicts`. Not
+held to them: shell commands, commits, merges and landings through Waylode, Cursor's own Delete tool, agents the receiver
+starts some other way, Antigravity, and a Waylode build older than 0.2.0-beta.3. Treat a limit as a guard against mistakes,
+not as a sandbox. When a limited agent uses `waylode_kickoff_agent`, the answer warns that the new worker is not held to the
+limits; an offer with `waylode_agent_handoff` passes them on.
+
+A review can be read-only and still share uncommitted work: it is finished with `evidence` and no commit, and the result
+says that none was made.
+
+The app shows a handoff's limits in the Agent Inbox, where a limited offer can't be accepted for the agent. Statements and
+who waits for whom are listed only by the agent tools for now.
 
 An offer or a result can also carry up to 16 `statements`, each with its evidence and the ids of the statements it was derived
 from. Write down what the next agent will build on, and check what you were given with `waylode_statements`
-before you build on it. Only the session that refuted a statement can take that back. Another session can verify it with
+before you build on it. The answer to an accept names the offer's statements that were refuted or rest on one that was, and
+the answer to a result does the same for its own. Only the session that refuted a statement can take that back. Another
+session can verify it with
 evidence, unless it wrote something that was built on it, and the agents that were told of the refutation are told of that.
 
 `waylode_agent_wait` can return `deadlock` before its time is up: the agents it lists wait only for each other, and you

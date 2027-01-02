@@ -151,6 +151,17 @@ describe("AgentInbox", () => {
     expect(source.match(/void sendResponse\(.*, true\);/g)).toHaveLength(4);
   });
 
+  it("shows a handoff's limits and offers Accept only for one without limits", () => {
+    const source = readFileSync(new URL("./AgentInbox.svelte", import.meta.url), "utf8");
+    const row = source.slice(source.indexOf('data-testid="handoff-row"'), source.indexOf('aria-label="Hand off to peer"'));
+    expect(source).toContain("{@const limits = handoffLimitText(h, Date.now())}");
+    expect(row).toMatch(/\{#if limits\}\s*<p[^>]*data-testid="handoff-limits"[^>]*>\s*\{limits\}/);
+    expect(row).toMatch(
+      /\{#if !h\.authority\}\s*<button[^\n]*"accept"\)\}>Accept<\/button>\s*\{:else\}\s*<span[^>]*>Its agent has to accept it<\/span>\s*\{\/if\}/,
+    );
+    expect(row.match(/"accept"\)/g)).toHaveLength(1);
+  });
+
   it("renders the inbox root element with data-testid", () => {
     const html = render(AgentInbox, { props: { initialThreads: [] } }).body;
     expect(html).toContain('data-testid="agent-inbox"');

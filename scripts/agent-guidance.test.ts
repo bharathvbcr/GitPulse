@@ -95,6 +95,53 @@ it.each(
   expect(bytes, `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`).toBeLessThan(SKILL_BYTE_BUDGET);
 });
 
+const pluginSkillText = (skill: string) =>
+  readFileSync(path.join(ROOT, "plugins", "waylode", "skills", skill, "SKILL.md"), "utf8");
+
+it("the fan-out skill says what to call when a worker fails or goes quiet", () => {
+  const section = /\*\*When a worker fails or goes quiet:\*\*[\s\S]*?\n- \*\*/.exec(pluginSkillText("parallel-tasks"))?.[0] ?? "";
+  for (const name of [
+    "waylode_failure_analysis",
+    "waylode_watchdog_status",
+    "waylode_wait_graph",
+    "waylode_replay_outcome",
+    "event_ulid",
+  ]) {
+    expect(section, `parallel-tasks omits ${name}`).toContain(name);
+  }
+});
+
+it("the a2a skill names the limits an offer can carry and who may report a result", () => {
+  const skill = pluginSkillText("a2a");
+  for (const name of ["authority_paths", "authority_read_only", "authority_ttl_minutes", "authority_enforcement"]) {
+    expect(skill, `a2a omits ${name}`).toContain(name);
+  }
+  expect(skill).toContain("only the session that accepted may report");
+  expect(skill).not.toContain("Only the handoff's addressee may report any status");
+});
+
+it("the documents give the limits' real end, what checks them and the replay counts of the code", () => {
+  const text = (file: string) => readFileSync(path.join(ROOT, file), "utf8").replace(/\s+/g, " ");
+  const rule = text("src-tauri/src/engine/agent_bus/authority.rs");
+  expect(rule).toMatch(/DEFAULT_TTL_MINUTES: u64 = 24 \* 60;/);
+  expect(rule).toMatch(/MAX_TTL_MINUTES: u64 = 7 \* 24 \* 60;/);
+  const guide = text("docs/AGENTS_GUIDE.md");
+  expect(guide).toContain("24 hours after the offer (not after the acceptance)");
+  expect(guide).toContain("The longest time is 7 days");
+  expect(text("docs/FEATURES.md")).toContain("24 hours after the offer unless you say otherwise");
+  const spec = "specs/007-causal-trace-and-safe-handoffs/spec.md";
+  for (const file of ["docs/AGENTS_GUIDE.md", "docs/SECURITY.md", spec]) {
+    for (const tool of ["waylode_checkpoint_restore", "waylode_resolve_conflicts"]) expect(text(file), file).toContain(tool);
+    expect(text(file), file).not.toContain("Waylode tools that write files for an agent");
+  }
+  expect(text("docs/SECURITY.md")).toContain("Limits on a handoff are not a sandbox");
+  const trials = text("src-tauri/src/trace/trials.rs");
+  expect(trials).toMatch(/MIN_RUNS: u\d+ = 3;/);
+  expect(trials).toMatch(/MIN_RUNS_TO_REFUTE: u\d+ = 5;/);
+  expect(guide).toContain("at least 3 runs with the change and 3 without");
+  expect(guide).toContain("`refuted` takes at least 5 of each");
+});
+
 it("does not ship GitNexus skills under .claude/skills", () => {
   const result = spawnSync("test", ["!", "-e", ".claude/skills/gitnexus"], {
     cwd: new URL("..", import.meta.url),

@@ -18,6 +18,10 @@ use crate::campaigns::dag::{
 };
 use crate::campaigns::evidence::STEP_ACTION;
 use crate::campaigns::{FailureStage, NodeEvidence, NodeToolCall, ToolCallOutcome};
+use crate::engine::agent_bus::identity::peer_of_its_own_name;
+use crate::engine::agent_bus::{list_stored_peers, PeerRecord};
+use crate::engine::handoff::RESULT_KIND;
+use crate::ingest::transcript;
 use crate::ledger::{self, EventQuery, LedgerEvent};
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -39,6 +43,7 @@ const MAX_LABEL_BYTES: usize = 200;
 
 const CONTEXT: &str = "session.context";
 const TOOL_ERROR: &str = "session.tool_error";
+const TURN_ERROR: &str = "session.turn_error";
 const COMMAND: &str = "session.command";
 const EDIT: &str = "session.edit";
 const USAGE: &str = "session.usage";
@@ -47,13 +52,20 @@ const MESSAGE: &str = "agent.message";
 const HANDOFF: &str = "agent.handoff";
 const STATEMENT: &str = "agent.statement";
 /// The actions that are a session's own steps. Tool errors are read after the calls they belong to.
-const SESSION_ACTIONS: [&str; 5] = [CONTEXT, COMMAND, EDIT, USAGE, STATE];
+const SESSION_ACTIONS: [&str; 6] = [CONTEXT, COMMAND, EDIT, USAGE, STATE, TURN_ERROR];
 
-/// Which failure is meant. At most one may be given; none is the newest failure.
+/// The steps that can be named, for a text that names none.
+const STEP_FORMS: &str = "event:<ulid>, handoff:<id> or campaign:<campaign>/<step>";
+
+/// Which failure is meant. At most one may be given; none is the newest failure. Each may also be a
+/// step as an analysis names it, such as `event:<ulid>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selectors {
     pub event_ulid: Option<String>,
+    /// A session's id, or a name of the registered peer that runs it.
     pub session_id: Option<String>,
+    /// Needs `session_id`, which alone means any agent of the session.
+    pub subagent_id: Option<String>,
     pub handoff_id: Option<String>,
     pub campaign_id: Option<String>,
     /// Needs `campaign_id`, which alone means the campaign's first failed step.
@@ -65,7 +77,8 @@ pub struct Selectors {
 pub(crate) enum Target {
     Newest,
     Event(String),
-    Session(String),
+    /// A session, or one subagent of it.
+    Session(String, Option<String>),
     /// The work that was handed over: what its receiver failed at, or else the handoff.
     Handoff(String),
     /// The handoff itself.
@@ -78,6 +91,7 @@ impl Target {
         let Selectors {
             event_ulid,
             session_id,
+            subagent_id,
             handoff_id,
             campaign_id,
             node_id,
@@ -85,18 +99,39 @@ impl Target {
         if node_id.is_some() && campaign_id.is_none() {
             return Err("node_id needs campaign_id".into());
         }
-        let mut given = [
-            event_ulid.map(Self::Event),
-            session_id.map(Self::Session),
-            handoff_id.map(Self::Handoff),
-            campaign_id.map(|campaign| Self::Campaign(campaign, node_id)),
-        ]
-        .into_iter()
-        .flatten();
-        match (given.next(), given.next()) {
-            (None, _) => Ok(Self::Newest),
-            (Some(target), None) => Ok(target),
+        if subagent_id.is_some() && session_id.is_none() {
+            return Err("subagent_id needs session_id".into());
+        }
+        match (event_ulid, session_id, handoff_id, campaign_id) {
+            (None, None, None, None) => Ok(Self::Newest),
+            (Some(text), None, None, None) => Ok(Self::Event(
+                linked("event_ulid", LinkKind::Event, &text)?.unwrap_or(text),
+            )),
+            (None, Some(text), None, None) => Ok(Self::Session(session_of(text)?, subagent_id)),
+            (None, None, Some(text), None) => {
+                Ok(match linked("handoff_id", LinkKind::Handoff, &text)? {
+                    // The handoff itself, as an analysis of it named it.
+                    Some(id) => Self::HandoffStep(id),
+                    None => Self::Handoff(text),
+                })
+            }
+            (None, None, None, Some(text)) => Self::campaign(&text, node_id),
             _ => Err("give one of event_ulid, session_id, handoff_id or campaign_id".into()),
+        }
+    }
+
+    /// A campaign, or its step `node`, which `text` may name too: `<campaign>/<step>`.
+    fn campaign(text: &str, node: Option<String>) -> Result<Self, String> {
+        let id = linked("campaign_id", LinkKind::CampaignNode, text)?;
+        let id = id.unwrap_or_else(|| text.to_string());
+        let Some((campaign, step)) = id.split_once('/') else {
+            return Ok(Self::Campaign(id, node));
+        };
+        match node {
+            Some(node) if node != step => Err(format!(
+                "campaign_id names the step {step:?} and node_id {node:?}: give one"
+            )),
+            _ => Ok(Self::Campaign(campaign.into(), Some(step.into()))),
         }
     }
 
@@ -125,9 +160,56 @@ impl Target {
                 Ok(Self::Campaign(campaign.into(), Some(node.into())))
             }
             _ => Err(format!(
-                "{text:?} names no failure: give a ledger event's ulid, event:<ulid>, handoff:<id> or campaign:<campaign>/<step>"
+                "{text:?} names no failure: give a ledger event's ulid, {STEP_FORMS}"
             )),
         }
+    }
+}
+
+/// The id in `text` when it is a link of `kind`, which is what the selector `argument` takes, and
+/// `None` when it is no link. One of another kind is refused with the selector it belongs to.
+fn linked(argument: &str, kind: LinkKind, text: &str) -> Result<Option<String>, String> {
+    let text = text.trim();
+    if !text.contains(':') {
+        return Ok(None);
+    }
+    match Link::parse(text) {
+        Some(link) if link.kind == kind => Ok(Some(link.id)),
+        Some(link) => Err(misplaced(&link)),
+        None => Err(format!(
+            "{text:?} is no {argument}: give the id alone, or a step as an analysis names it ({STEP_FORMS})"
+        )),
+    }
+}
+
+/// Why `link`, given to a selector of another kind, was refused.
+fn misplaced(link: &Link) -> String {
+    let (what, argument) = match link.kind {
+        LinkKind::Event => ("a ledger event", "event_ulid"),
+        LinkKind::Handoff => ("a handoff", "handoff_id"),
+        LinkKind::CampaignNode => ("a campaign step", "campaign_id"),
+        LinkKind::Session => ("a session", "session_id"),
+        LinkKind::Message | LinkKind::Statement | LinkKind::Prompt | LinkKind::ToolCall => {
+            return format!("{link} is no step that can be examined; one is {STEP_FORMS}")
+        }
+    };
+    format!("{link} is {what}: give it as {argument}")
+}
+
+/// The session `text` names: what follows `session:`, or else `text`. The id of a peer has a colon
+/// too, so only a link that another selector takes is refused.
+fn session_of(text: String) -> Result<String, String> {
+    match Link::parse(text.trim()) {
+        Some(link) if link.kind == LinkKind::Session => Ok(link.id),
+        Some(link)
+            if matches!(
+                link.kind,
+                LinkKind::Event | LinkKind::Handoff | LinkKind::CampaignNode
+            ) =>
+        {
+            Err(misplaced(&link))
+        }
+        _ => Ok(text),
     }
 }
 
@@ -142,6 +224,9 @@ pub(crate) enum Collected {
         trials_cut: bool,
         /// Whether a read was cut.
         cut: bool,
+        /// How many later commands and edits of the same agent passed; `None` when that was not
+        /// counted.
+        passed_since: Option<u64>,
     },
 }
 
@@ -159,6 +244,10 @@ pub(crate) fn collect(repo: &str, target: Target) -> Result<Collected, String> {
             })
         }
     };
+    let passed_since = match &failure {
+        Failure::Row(row) => reader.passed_since(row)?,
+        Failure::Step(_) => None,
+    };
     let mut trace = reader.trace(failure)?;
     let (trials, all_trials) = reader.trials(&trace)?;
     if reader.dated_after > 0 {
@@ -173,6 +262,7 @@ pub(crate) fn collect(repo: &str, target: Target) -> Result<Collected, String> {
         trials,
         trials_cut: !all_trials,
         cut: reader.cut,
+        passed_since,
     })
 }
 
@@ -247,6 +337,8 @@ struct Reader {
     reserved: usize,
     cut: bool,
     gaps: BTreeSet<String>,
+    /// The agents the bus knows; `None` when their list could not be read.
+    peers: Option<Vec<PeerRecord>>,
     /// For a terminal's session id, the id its agent's own rows are filed under.
     sessions: HashMap<String, String>,
     /// Every `agent.*` row that was read.
@@ -267,6 +359,7 @@ impl Reader {
             reserved: 2 * PAGES_PER_READ,
             cut: false,
             gaps: caveat.map(str::to_string).into_iter().collect(),
+            peers: None,
             sessions: HashMap::new(),
             agent_rows: Vec::new(),
             dated_after: 0,
@@ -286,22 +379,22 @@ impl Reader {
     /// Hooks and the bus know a session by its terminal, its transcript by the agent's own id. The
     /// bus keeps both of each agent it lists.
     fn session_names(&mut self) -> HashMap<String, String> {
-        let peers = match crate::engine::agent_bus::list_stored_peers(&self.repo) {
-            Ok(peers) => peers,
-            Err(_) => {
-                self.gaps.insert(
-                    "the list of agents could not be read, so a terminal's session and its agent's may be shown apart"
-                        .into(),
-                );
-                return HashMap::new();
-            }
-        };
+        self.peers = list_stored_peers(&self.repo).ok();
+        if self.peers.is_none() {
+            self.gaps.insert(
+                "the list of agents could not be read, so a terminal's session and its agent's may be shown apart"
+                    .into(),
+            );
+        }
         let mut names: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for peer in peers {
+        for peer in self.peers.iter().flatten() {
             if let (Some(terminal), Some(own)) =
-                (peer.terminal_session_id, peer.provider_session_id)
+                (&peer.terminal_session_id, &peer.provider_session_id)
             {
-                names.entry(terminal).or_default().insert(own);
+                names
+                    .entry(terminal.clone())
+                    .or_default()
+                    .insert(own.clone());
             }
         }
         names
@@ -316,6 +409,31 @@ impl Reader {
         self.sessions
             .get(name)
             .map_or_else(|| name.to_string(), Clone::clone)
+    }
+
+    /// The session a caller means by `name`: a session's id, or what a registered peer is called. A
+    /// role that several peers hold names none of them.
+    fn session_named(&self, name: &str) -> String {
+        let peers = self.peers.as_deref().unwrap_or_default();
+        // An id stays what it is: one terminal can have run several agents.
+        let is_id = peers.iter().any(|peer| {
+            [&peer.provider_session_id, &peer.terminal_session_id]
+                .into_iter()
+                .any(|id| id.as_deref() == Some(name))
+        });
+        if is_id {
+            return self.session(name);
+        }
+        let peer = peer_of_its_own_name(peers, name).or_else(|| {
+            let role = Some(name.trim());
+            let mut holders = peers.iter().filter(|peer| peer.role.as_deref() == role);
+            holders.next().filter(|_| holders.next().is_none())
+        });
+        let id = peer.and_then(|peer| {
+            let own = peer.provider_session_id.as_deref();
+            own.or(peer.terminal_session_id.as_deref())
+        });
+        self.session(id.unwrap_or(name))
     }
 
     /// The newest rows that `query` selects and `keep` wants, newest first and at most `most`. Rows
@@ -433,16 +551,17 @@ impl Reader {
                     "the ledger has no event {ulid}; old events are pruned"
                 )),
             },
-            Target::Session(session) => {
-                let session = self.session(&session);
-                match self.newest_failure(&session, 0, u64::MAX)? {
+            Target::Session(name, subagent) => {
+                let session = self.session_named(&name);
+                let subagent = subagent.as_deref();
+                match self.newest_failure(&session, subagent, 0, u64::MAX)? {
                     Some(row) => Ok(Ok(Failure::Row(Box::new(row)))),
-                    None => no_failure("no step of this session is recorded as failed"),
+                    None => Ok(Err(self.nothing_failed(&session, subagent)?)),
                 }
             }
             Target::Handoff(id) => self.find_handoff(&id),
             Target::HandoffStep(id) => {
-                let handoff = self.recorded_handoff(&id)?;
+                let handoff = self.recorded_handoff(&id)?.ok_or_else(|| no_record(&id))?;
                 Ok(Ok(Failure::Step(Box::new(handoff))))
             }
             Target::Newest => {
@@ -482,15 +601,88 @@ impl Reader {
         Ok(Failure::Row(Box::new(row)))
     }
 
-    /// The newest failed tool call of `session` within the times given.
+    /// Why there is no failure of `session`, or of its subagent, to examine: none of its steps
+    /// failed, or none was read, which says nothing of whether one did.
+    fn nothing_failed(&mut self, session: &str, subagent: Option<&str>) -> Result<String, String> {
+        let mut read = false;
+        for id in self.ids_of(session) {
+            let query = EventQuery {
+                session_id: Some(id),
+                ..EventQuery::default()
+            };
+            // A message or a state is no step: the bus and the hooks write those themselves.
+            let (rows, all) = self.scan(&query, 1, |row| {
+                transcript::ACTIONS.contains(&row.event.action.as_str()) && is_of(row, subagent)
+            })?;
+            // Where older rows were not read, it is not known that there is none.
+            read |= !rows.is_empty() || !all;
+        }
+        let (whose, wrong) = match subagent {
+            None => (
+                "this session",
+                "this names no session. Give the session_id of a waylode_ledger_events row, or a registered peer's peer_id, callsign or role",
+            ),
+            Some(_) => (
+                "this subagent of the session",
+                "subagent_id or session_id names another one",
+            ),
+        };
+        if read {
+            return Ok(format!(
+                "no step of {whose} is recorded as failed; if its agent went quiet, waylode_wait_graph shows who waits for whom and waylode_watchdog_status shows stalls and loops"
+            ));
+        }
+        let unknown_peers = match self.peers {
+            Some(_) => "",
+            None => {
+                "; the list of agents could not be read, so a peer's name could not be looked up"
+            }
+        };
+        Ok(format!(
+            "the ledger has no step of {whose}, so whether one failed is not known: its transcript may not have been read yet, or {wrong}{unknown_peers}"
+        ))
+    }
+
+    /// How many commands and edits passed after the step `row` of the same agent, or `None` when not
+    /// all could be read. Agents go on after most failed calls.
+    fn passed_since(&mut self, row: &Row) -> Result<Option<u64>, String> {
+        let Some(session) = &row.event.session_id else {
+            return Ok(None);
+        };
+        let session = self.session(session);
+        let mut passed = 0;
+        for action in [COMMAND, EDIT] {
+            for id in self.ids_of(&session) {
+                let query = EventQuery {
+                    session_id: Some(id),
+                    // A row is written after what it records.
+                    since_ts: Some(ledger::ids::iso8601_utc(row.at_ms)),
+                    ..action_query(action)
+                };
+                let (later, all) = self.scan(&query, ROWS_PER_ACTION, |later| {
+                    later.at_ms > row.at_ms
+                        && later.text("result") == Some("ok")
+                        && later.text("subagent_id") == row.text("subagent_id")
+                })?;
+                if !all {
+                    return Ok(None);
+                }
+                passed += later.len() as u64;
+            }
+        }
+        Ok(Some(passed))
+    }
+
+    /// The newest failed step of `session`, or of its subagent, within the times given.
     fn newest_failure(
         &mut self,
         session: &str,
+        subagent: Option<&str>,
         from: u64,
         until: u64,
     ) -> Result<Option<Row>, String> {
         let mut newest: Option<Row> = None;
-        for action in [COMMAND, EDIT, TOOL_ERROR] {
+        for action in [COMMAND, EDIT, TOOL_ERROR, TURN_ERROR] {
             let query = action_query(action);
             for id in self.ids_of(session) {
                 let query = EventQuery {
@@ -498,7 +690,7 @@ impl Reader {
                     ..query.clone()
                 };
                 let (rows, _) = self.scan(&query, 1, |row| {
-                    row.failed() && (from..=until).contains(&row.at_ms)
+                    row.failed() && (from..=until).contains(&row.at_ms) && is_of(row, subagent)
                 })?;
                 newest = rows.into_iter().chain(newest).max_by_key(Row::order);
             }
@@ -540,20 +732,24 @@ impl Reader {
     }
 
     /// The failure of the work that was handed over: the receiver's newest failed step while it had
-    /// the work, or else the handoff itself.
+    /// the work, in any session it had, or else the handoff itself.
     fn find_handoff(&mut self, id: &str) -> Result<Result<Failure, String>, String> {
-        let handoff = self.recorded_handoff(id)?;
+        let Some(handoff) = self.recorded_handoff(id)? else {
+            return self.find_kickoff(id);
+        };
         let declined = handoff.outcome == Outcome::Failed && handoff.standing.is_none();
-        let receiver = handoff.delivered.first().filter(|_| !declined).cloned();
-        if let Some((receiver, from)) = receiver {
+        let mut newest: Option<Row> = None;
+        for (receiver, from) in receivers(&handoff).into_iter().filter(|_| !declined) {
             let until = handoff
                 .made_by
                 .iter()
                 .find(|(session, _)| *session == receiver)
                 .map_or(u64::MAX, |(_, at)| *at);
-            if let Some(row) = self.newest_failure(&receiver, from, until)? {
-                return Ok(Ok(Failure::Row(Box::new(row))));
-            }
+            let found = self.newest_failure(&receiver, None, from, until)?;
+            newest = found.into_iter().chain(newest).max_by_key(Row::order);
+        }
+        if let Some(row) = newest {
+            return Ok(Ok(Failure::Row(Box::new(row))));
         }
         if handoff.outcome == Outcome::Failed {
             return Ok(Ok(Failure::Step(Box::new(handoff))));
@@ -563,10 +759,47 @@ impl Reader {
         ))
     }
 
-    fn recorded_handoff(&mut self, id: &str) -> Result<Step, String> {
+    fn recorded_handoff(&mut self, id: &str) -> Result<Option<Step>, String> {
         let link = Link::new(LinkKind::Handoff, id).ok_or("handoff_id is not an id")?;
-        self.agent_step(&link, u64::MAX)?
-            .ok_or_else(|| format!("the ledger has no record of handoff {id}"))
+        self.agent_step(&link, u64::MAX)
+    }
+
+    /// The failure of work that was handed over without a record of the handoff, as a kickoff does:
+    /// the messages about it say who took it and when its result came.
+    fn find_kickoff(&mut self, id: &str) -> Result<Result<Failure, String>, String> {
+        let mut about: Vec<Row> = self
+            .agent_rows
+            .iter()
+            .filter(|row| row.event.action == MESSAGE && row.text("handoff_id") == Some(id))
+            .cloned()
+            .collect();
+        about.sort_by_key(Row::order);
+        let Some((asked, later)) = about.split_first() else {
+            return Err(no_record(id));
+        };
+        let result = later.iter().rev().find(|row| {
+            row.text("kind") == Some(RESULT_KIND)
+                && row.text("from_peer") != asked.text("from_peer")
+        });
+        let worker = asked.text("to_peer");
+        let wrote = later.iter().rev().find(|row| {
+            worker.is_some()
+                && row.text("from_peer") == worker
+                && row.text("from_session").is_some()
+        });
+        let receiver = result
+            .and_then(|row| row.text("from_session"))
+            .or_else(|| wrote.and_then(|row| row.text("from_session")))
+            .or_else(|| asked.text("to_session"));
+        let Some(receiver) = receiver else {
+            return no_failure("this work was handed over by a kickoff, and no message says which session took it; ask by its session_id");
+        };
+        let receiver = self.session(receiver);
+        let until = result.map_or(u64::MAX, |row| row.at_ms);
+        match self.newest_failure(&receiver, None, asked.at_ms, until)? {
+            Some(row) => Ok(Ok(Failure::Row(Box::new(row)))),
+            None => no_failure("this work was handed over by a kickoff, and no step of its receiver is recorded as failed"),
+        }
     }
 
     fn find_campaign(
@@ -1095,6 +1328,25 @@ fn no_failure(why: &str) -> Result<Result<Failure, String>, String> {
     Ok(Err(why.to_string()))
 }
 
+fn no_record(handoff: &str) -> String {
+    format!("the ledger has no record of handoff {handoff}")
+}
+
+/// Whether `row` is of `subagent`; without one, every row of the session counts.
+fn is_of(row: &Row, subagent: Option<&str>) -> bool {
+    subagent.is_none_or(|id| row.text("subagent_id") == Some(id))
+}
+
+/// The sessions its receiver had while it held the handoff `step`, each with the time the work was
+/// taken. A result also goes back to the offerer, who is no receiver.
+fn receivers(step: &Step) -> Vec<(String, u64)> {
+    let mut receivers = step.delivered.clone();
+    let first = receivers.first().cloned();
+    receivers
+        .retain(|entry| Some(entry) == first.as_ref() || Some(&entry.0) != step.session.as_ref());
+    receivers
+}
+
 /// What the walk looks at next.
 enum Visit {
     /// A session's steps, up to a time.
@@ -1105,12 +1357,23 @@ enum Visit {
 /// The nearest first, so that what is directly behind the failure is read before the limits of a walk
 /// are reached. Of what is as near: links, messages after the others, and then the session that is
 /// needed up to the latest time, so that one is read once and not again for each message it sent.
+/// It is read at once up to the latest time it is waited for, also by something farther away.
 fn next_visit(queue: &mut VecDeque<(Visit, u32)>) -> Option<(Visit, u32)> {
     let next = (0..queue.len()).min_by_key(|i| match &queue[*i] {
         (Visit::Link(link), hop) => (*hop, u8::from(link.kind == LinkKind::Message), Reverse(0)),
         (Visit::Session(_, at), hop) => (*hop, 2, Reverse(*at)),
     });
-    queue.remove(next?)
+    let (mut visit, hop) = queue.remove(next?)?;
+    if let Visit::Session(name, at) = &mut visit {
+        for (other, _) in queue.iter() {
+            if let Visit::Session(same, later) = other {
+                if *same == *name {
+                    *at = (*at).max(*later);
+                }
+            }
+        }
+    }
+    Some((visit, hop))
 }
 
 /// What is directly behind a step that is not read with its session.
@@ -1203,10 +1466,11 @@ fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
     step.label = one_line(&match row.event.action.as_str() {
         COMMAND | EDIT => format!("{tool}{object}"),
         TOOL_ERROR => format!("{tool}call failed"),
+        TURN_ERROR => "a request to the model failed".to_string(),
         action => format!("{action} {object}"),
     });
-    // An error's own row says which tool failed and not at what.
-    step.names_call = row.event.action != TOOL_ERROR;
+    // An error's own row says which tool failed and not at what; a failed turn's, neither.
+    step.names_call = !matches!(row.event.action.as_str(), TOOL_ERROR | TURN_ERROR);
     // An edit that failed or was refused changed nothing; one whose result is not known may have.
     step.changes_code = row.event.action == EDIT && step.outcome != Outcome::Failed;
     step.only_inputs = matches!(row.event.action.as_str(), CONTEXT | USAGE | STATE);
@@ -1322,6 +1586,8 @@ fn agent_steps(
     let mut steps: BTreeMap<Link, Step> = BTreeMap::new();
     // Statements of which only a review was read, and whether a result made them.
     let mut undated: Vec<(Link, bool)> = Vec::new();
+    // Handoffs that were accepted by `until`.
+    let mut accepted: HashSet<Link> = HashSet::new();
     for row in sorted {
         let (kind, key) = match row.event.action.as_str() {
             HANDOFF => (LinkKind::Handoff, "handoff_id"),
@@ -1336,13 +1602,12 @@ fn agent_steps(
             ));
             continue;
         };
-        let session = |key: &str| {
-            row.text(key).map(|name| {
-                sessions
-                    .get(name)
-                    .map_or_else(|| name.to_string(), Clone::clone)
-            })
+        let own = |name: &str| {
+            sessions
+                .get(name)
+                .map_or_else(|| name.to_string(), Clone::clone)
         };
+        let session = |key: &str| row.text(key).map(own);
         let (from, to) = (session("from_session"), session("to_session"));
         let status = row.text("status").or(row.text("kind")).unwrap_or("");
         let is_new = !steps.contains_key(&link);
@@ -1367,12 +1632,29 @@ fn agent_steps(
                         .extend(from.map(|session| (session, step.at_ms)));
                 }
                 let offerer = step.session.clone();
-                let known = step.delivered.first().map(|(session, _)| session);
-                if let Some(receiver) = to.filter(|to| known != Some(to)) {
-                    if known.is_none() {
-                        step.delivered.push((receiver, step.at_ms));
-                    } else if row.at_ms <= until && matches!(status, "accepted" | "in_progress") {
-                        step.delivered = vec![(receiver, row.at_ms)];
+                let in_time = row.at_ms <= until;
+                let accepts = status == "accepted" && in_time;
+                if accepts {
+                    accepted.insert(step.id.clone());
+                }
+                // A receiver can go on in another session, and the rows after that name that one.
+                // It took the work when the first one did: a later row that names it says only
+                // that the work was still its own.
+                let goes_on = matches!(status, "in_progress" | "blocked" | "completed" | "failed")
+                    && (in_time || accepted.contains(&step.id));
+                let later = row.detail.get("later_sessions").and_then(Value::as_array);
+                let later = later.into_iter().flatten().filter_map(Value::as_str);
+                let named = to.map(|to| (to, accepts)).into_iter();
+                for (receiver, accepts) in named.chain(later.map(|name| (own(name), false))) {
+                    if step.delivered.iter().any(|(known, _)| *known == receiver) {
+                        continue;
+                    }
+                    match step.delivered.first().map(|(_, at)| *at) {
+                        None => step.delivered.push((receiver, step.at_ms)),
+                        // Not always the one the offer was sent to.
+                        Some(_) if accepts => step.delivered = vec![(receiver, row.at_ms)],
+                        Some(at) if goes_on => step.delivered.push((receiver, at)),
+                        Some(_) => {}
                     }
                 }
                 if row.at_ms > until {
@@ -1402,11 +1684,11 @@ fn agent_steps(
                     Standing::Unverified
                 });
                 // Its result goes back: the receiver's work is now behind what the offerer does.
-                let receiver = step.delivered.first().map(|(session, _)| session.clone());
+                step.delivered = receivers(step);
                 step.made_by.truncate(1);
+                let received = step.delivered.iter();
                 step.made_by
-                    .extend(receiver.map(|session| (session, row.at_ms)));
-                step.delivered.truncate(1);
+                    .extend(received.map(|(session, _)| (session.clone(), row.at_ms)));
                 step.delivered
                     .extend(offerer.map(|session| (session, row.at_ms)));
             }

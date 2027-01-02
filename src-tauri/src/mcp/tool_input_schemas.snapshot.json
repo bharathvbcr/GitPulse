@@ -2326,19 +2326,19 @@
     "additionalProperties": false,
     "properties": {
       "campaign_id": {
-        "description": "Examine this campaign: its first failed step, or the one node_id names (at most 160 bytes, UTF-8)",
+        "description": "Examine this campaign: its first failed step, or the one that node_id or campaign:<campaign>/<step>, as this tool names it, means (at most 160 bytes, UTF-8)",
         "maxLength": 160,
         "minLength": 1,
         "type": "string"
       },
       "event_ulid": {
-        "description": "Examine this ledger event (the ulid of a waylode_ledger_events row). Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure (at most 160 bytes, UTF-8)",
+        "description": "Examine this ledger event (the ulid of a waylode_ledger_events row, or a step as this tool names it: event:<ulid>). Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure (at most 160 bytes, UTF-8)",
         "maxLength": 160,
         "minLength": 1,
         "type": "string"
       },
       "handoff_id": {
-        "description": "Examine this handoff (at most 160 bytes, UTF-8)",
+        "description": "Examine the work of this handoff or kickoff: what its receiver failed at, or else the handoff. The step handoff:<id>, as this tool names it, is the handoff itself (at most 160 bytes, UTF-8)",
         "maxLength": 160,
         "minLength": 1,
         "type": "string"
@@ -2356,7 +2356,13 @@
         "type": "string"
       },
       "session_id": {
-        "description": "Examine the newest failed step of this agent session (at most 160 bytes, UTF-8)",
+        "description": "Examine the newest failed step of this agent session: its id, or a registered peer's peer_id, callsign or role (at most 160 bytes, UTF-8)",
+        "maxLength": 160,
+        "minLength": 1,
+        "type": "string"
+      },
+      "subagent_id": {
+        "description": "Examine only this subagent of the session; needs session_id. The subagents of a Claude Code session share its session id (at most 160 bytes, UTF-8)",
         "maxLength": 160,
         "minLength": 1,
         "type": "string"

@@ -151,6 +151,7 @@ fn two_selectors_or_a_step_without_its_campaign_are_refused() {
     for args in [
         json!({ "repo_path": repo, "session_id": "a", "handoff_id": "b" }),
         json!({ "repo_path": repo, "node_id": "a" }),
+        json!({ "repo_path": repo, "subagent_id": "a" }),
     ] {
         assert!(
             ask("waylode_failure_analysis", args.clone()).is_err(),

@@ -940,11 +940,12 @@ pub fn verify_descends(repo: &Path, base: &str, head: &str) -> Result<Verificati
 /// Whether a done result may close the handoff. Descent from the base is necessary and, with
 /// no commits ahead, not enough: a head equal to the base is the work not done. The one
 /// usable exception is a handoff that shared no snapshot (a review or a question, where no
-/// commit is the honest outcome) answered with evidence. A handoff that shared uncommitted work
-/// never closes at its own base.
+/// commit is the honest outcome), or that is read-only, so that its receiver may make none, answered
+/// with evidence. Any other handoff that shared uncommitted work never closes at its own base.
 pub fn done_gate(
     check: &Verification,
     had_work_ref: bool,
+    read_only: bool,
     has_evidence: bool,
 ) -> Result<(), String> {
     if !check.verified {
@@ -953,7 +954,7 @@ pub fn done_gate(
     if check.commits_ahead != Some(0) {
         return Ok(());
     }
-    if had_work_ref {
+    if had_work_ref && !read_only {
         return Err(
             "commits_ahead is 0: head_oid is the handoff's base_oid, but the handoff shared uncommitted work, so done needs a commit that carries it"
                 .into(),

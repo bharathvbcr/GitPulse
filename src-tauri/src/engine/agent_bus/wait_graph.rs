@@ -185,8 +185,19 @@ fn read_waits(waits_dir: &Path) -> Result<WaitsState, CommandError> {
     read_json_bounded(&waits_dir.join(WAITS_FILE), STATE_FILE_CAP)
 }
 
-/// Changes the rows under their own lock, then drops those that are over. A file that cannot be
-/// read, or was written by a newer build, is an error and stays as it is.
+/// Whether the file at `path` could be read whole and is no JSON at all.
+fn is_not_json(path: &Path) -> bool {
+    let mut bytes = Vec::new();
+    let read =
+        fs::File::open(path).and_then(|file| file.take(STATE_FILE_CAP + 1).read_to_end(&mut bytes));
+    read.is_ok()
+        && bytes.len() as u64 <= STATE_FILE_CAP
+        && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+}
+
+/// Changes the rows under their own lock, then drops those that are over. A file that is no JSON, as
+/// a power loss may leave it, is replaced: nobody can read a row in it. One that cannot be read for
+/// another reason, or was written by a newer build, is an error and stays as it is.
 fn change_waits<T>(
     waits_dir: &Path,
     wait: Duration,
@@ -194,7 +205,13 @@ fn change_waits<T>(
 ) -> Result<T, CommandError> {
     waiting_for_bus_until(Instant::now() + wait, || {
         with_bus_lock(waits_dir, true, || {
-            let mut state = read_waits(waits_dir)?;
+            let mut state = match read_waits(waits_dir) {
+                Err(error) if is_not_json(&waits_dir.join(WAITS_FILE)) => {
+                    log::warn!(target: "wait_graph", "starting the waits anew: {}", error.message());
+                    WaitsState::default()
+                }
+                read => read?,
+            };
             let out = change(&mut state.waits)?;
             state.waits = current(state.waits, now_epoch_ms());
             let bytes = serde_json::to_vec(&state)

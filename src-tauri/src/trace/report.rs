@@ -8,10 +8,15 @@
 //! - `ok`, `repo_path`;
 //! - `available`: false when there is no ledger to look in, so the answer is no evidence that
 //!   nothing failed;
-//! - `note`: why there is nothing to show, or that the step is not recorded as failed; else null;
+//! - `note`: why there is nothing to show, that the step is not recorded as failed, or that its agent
+//!   went on after it; else null;
+//! - `ledger`: how current the record is, `{as_of, last_catch_up, last_catch_up_basis, stale,
+//!   stale_reason}`. `stale` is also true when rows were written just now and the agents' transcripts
+//!   were not read for a while;
 //! - `failure`: `{step, at, session_id, subagent_id, label, outcome, error_class, never_ran,
-//!   inputs}` or null; `never_ran` is a campaign step that another one stopped, of which there is
-//!   nothing to replay;
+//!   passed_since, inputs}` or null; `never_ran` is a campaign step that another one stopped, of which
+//!   there is nothing to replay; `passed_since` counts the later commands and edits of the same agent
+//!   that passed, and is null when that was not counted;
 //! - `suspects`: best first, each `{category, step, at, session_id, label, confidence, status,
 //!   evidence, evidence_total, swap}`, and `suspects_total`;
 //! - `first_divergence`: `{step, at, session_id, label, reason}` or null;
@@ -21,7 +26,9 @@
 //!
 //! `step` is a link, such as `event:01J...` or `statement:s-1`, and is what [`record_replay`] takes.
 
-use super::analyze::{analyze, suspected_steps, Category, ErrorClass, Outcome, Step, MAX_SUSPECTS};
+use super::analyze::{
+    analyze, suspected_steps, Category, ErrorClass, Outcome, Step, MAX_GAPS, MAX_SUSPECTS,
+};
 use super::collect::{collect, Collected, Target};
 use super::links::{self, Link};
 use super::trials::{self, is_label, Summary, Trial, Verdict};
@@ -58,45 +65,108 @@ pub fn failure_analysis(repo_path: &str, sel: Selectors) -> Result<Value, String
     let target = Target::of(sel)?;
     let repo = validate_repo_git_safe(repo_path).map_err(CommandError::into_message)?;
     let repo = repo.to_string_lossy();
-    Ok(answer(&repo, collect(&repo, target)?))
+    // Before the steps are read, so that the answer is never older than it says.
+    let (ledger, unseen) = ledger_age(&repo);
+    // A campaign writes its own record, which is as new as the campaign.
+    let unseen = unseen.filter(|_| !matches!(target, Target::Campaign(..)));
+    Ok(answer(&repo, collect(&repo, target)?, &ledger, unseen))
 }
 
-fn answer(repo: &str, collected: Collected) -> Value {
-    let (trace, trials, cut) = match collected {
+/// How current the ledger is, and what an answer from it may lack for that. Messages and handoffs are
+/// written when they are sent and an agent's steps only when its transcript is read, so new rows
+/// alone don't show that the steps are there.
+fn ledger_age(repo: &str) -> (Value, Option<String>) {
+    let fresh = crate::insights::ledger_freshness(repo);
+    let read_at = fresh
+        .last_catch_up
+        .as_deref()
+        .filter(|_| fresh.last_catch_up_basis == "catch_up_state");
+    let is_recent = |at: &str| {
+        ledger::ids::parse_event_time(at).is_some_and(|at| {
+            ledger::ids::now_millis().saturating_sub(at) <= fresh.stale_after_secs * 1000
+        })
+    };
+    let how = "open this repository in Waylode or run wayloded to read them";
+    let unseen = match read_at {
+        _ if !fresh.freshness_ok => Some(
+            "how current the ledger is could not be read, so the newest steps may be missing"
+                .to_string(),
+        ),
+        None => Some(format!(
+            "no finished read of the agents' transcripts is recorded, so their steps may be missing; {how}"
+        )),
+        Some(at) if !is_recent(at) => Some(format!(
+            "the agents' transcripts were last read into the ledger at {at}, so steps they took after that may be missing; {how}"
+        )),
+        Some(_) => None,
+    };
+    let stale_reason = if fresh.stale {
+        fresh.stale_reason.as_str()
+    } else {
+        unseen.as_deref().unwrap_or_default()
+    };
+    let ledger = json!({
+        "as_of": fresh.as_of,
+        "last_catch_up": fresh.last_catch_up,
+        "last_catch_up_basis": fresh.last_catch_up_basis,
+        "stale": fresh.stale || unseen.is_some(),
+        "stale_reason": stale_reason,
+    });
+    (ledger, unseen)
+}
+
+fn answer(repo: &str, collected: Collected, ledger: &Value, unseen: Option<String>) -> Value {
+    let (trace, trials, cut, passed_since) = match collected {
         Collected::Nothing { available, note } => {
+            // Without a ledger the note says it all.
+            let gaps: Vec<String> = unseen.into_iter().filter(|_| available).collect();
             return json!({
                 "ok": true,
                 "repo_path": repo,
                 "available": available,
                 "note": note,
+                "ledger": ledger,
                 "failure": null,
                 "suspects": [],
                 "suspects_total": 0,
                 "first_divergence": null,
-                "gaps": [],
-                "gaps_total": 0,
+                "gaps": gaps,
+                "gaps_total": gaps.len(),
                 "trials": [],
                 "truncated": false,
-            })
+            });
         }
         Collected::Failure {
-            trace, trials, cut, ..
-        } => (trace, trials, cut),
+            trace,
+            trials,
+            cut,
+            passed_since,
+            ..
+        } => (trace, trials, cut, passed_since),
     };
-    let analysis = analyze(&trace, &trials);
+    let mut analysis = analyze(&trace, &trials);
+    if let Some(unseen) = unseen {
+        // First, so that the limit of the list never takes it.
+        analysis.gaps.insert(0, unseen);
+        analysis.gaps.truncate(MAX_GAPS);
+        analysis.gaps_total += 1;
+        analysis.truncated |= analysis.gaps.len() < analysis.gaps_total;
+    }
     let cancelled = Some(ErrorClass::Stage(FailureStage::Cancelled));
     let note = match analysis
         .failure
         .as_ref()
         .map(|step| (step.outcome, step.error_class))
     {
-        Some((Outcome::Failed, _)) => None,
-        Some((Outcome::Ok, _)) => Some("this step is recorded as passed"),
+        Some((Outcome::Failed, _)) => passed_since.filter(|passed| *passed > 0).map(|passed| {
+            format!("this agent went on: {passed} later commands or edits of it passed")
+        }),
+        Some((Outcome::Ok, _)) => Some("this step is recorded as passed".to_string()),
         Some((Outcome::Unknown, class)) if class == cancelled => {
-            Some("this step was cancelled, so it has no result")
+            Some("this step was cancelled, so it has no result".to_string())
         }
-        Some((Outcome::Unknown, _)) => Some("no result is recorded for this step"),
-        None => Some("the steps behind this failure could not be read"),
+        Some((Outcome::Unknown, _)) => Some("no result is recorded for this step".to_string()),
+        None => Some("the steps behind this failure could not be read".to_string()),
     };
     let failure = analysis.failure.as_ref().map(|step| {
         let mut shown = shown(step);
@@ -104,6 +174,7 @@ fn answer(repo: &str, collected: Collected) -> Value {
         shown["outcome"] = step.outcome.as_str().into();
         shown["error_class"] = json!(step.error_class.map(|class| class.as_str()));
         shown["never_ran"] = step.never_ran.into();
+        shown["passed_since"] = json!(passed_since);
         shown["inputs"] = step.inputs.to_json();
         shown
     });
@@ -131,6 +202,7 @@ fn answer(repo: &str, collected: Collected) -> Value {
         "repo_path": repo,
         "available": true,
         "note": note,
+        "ledger": ledger,
         "failure": failure,
         "suspects": suspects,
         "suspects_total": analysis.suspects_total,
@@ -205,6 +277,7 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
             trials,
             trials_cut,
             cut,
+            ..
         } => (trace, trials, trials_cut, cut),
         Collected::Nothing { note, .. } => return Err(note),
     };

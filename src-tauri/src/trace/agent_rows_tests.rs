@@ -241,6 +241,21 @@ fn a_message_names_what_it_answers_and_the_handoff_its_sender_works_under() {
     assert_eq!(detail(offered.unwrap())["handoff_id"], "ho-1");
 }
 
+/// A receiver that used `/clear` twice: the session between the two is named nowhere else.
+#[test]
+fn a_handoffs_row_names_every_session_its_receiver_went_on_in() {
+    let repo = Repo::new();
+    repo.offer("ho-1", None);
+    repo.to("ho-1", HandoffStatus::Accepted);
+    let stored = crate::engine::agent_bus::get_work_handoff(repo.path(), "ho-1").unwrap();
+    let mut handoff = stored.unwrap();
+    handoff.later_sessions = vec!["second".into(), "third".into()];
+    record_handoff(repo.path(), MessageOrigin::Agent, None, &handoff, &[]);
+    let said = detail(repo.rows(HANDOFF_ACTION).last().unwrap());
+    assert_eq!(said["later_sessions"], json!(["second", "third"]));
+    assert_eq!(said["to_session"], "third");
+}
+
 /// Every way of not being able to write the row leaves the message and the handoff as they are.
 #[test]
 fn a_ledger_that_cannot_be_written_costs_the_sender_nothing() {

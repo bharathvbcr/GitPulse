@@ -28,6 +28,8 @@ pub async fn cmd_failure_analysis(
         let selectors = Selectors {
             event_ulid,
             session_id,
+            // The app asks about no single subagent.
+            subagent_id: None,
             handoff_id,
             campaign_id,
             node_id,

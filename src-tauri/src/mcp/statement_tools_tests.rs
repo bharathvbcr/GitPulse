@@ -146,6 +146,40 @@ fn a_refuted_statement_is_followed_from_an_offer_through_a_result_to_the_next_of
     assert_eq!(team.list(json!({"tainted_only": true}))["total"], 0);
 }
 
+/// The refutation came before the offer, so no note of it reaches the one the offer goes to.
+#[test]
+fn who_accepts_or_reports_on_a_refuted_statement_is_told_in_the_answer() {
+    no_named_session!();
+    let team = Team::new();
+    let (lead, worker, judge) = (&team.lead, &team.worker, &team.judge);
+    let claims = json!([{"text": "the parser accepts tabs"}]);
+    team.offer(lead, worker, "ho-1", claims).unwrap();
+    let clean = team.act(worker, "accept", "ho-1", Value::Null).unwrap();
+    assert_eq!(clean["tainted_statements"], json!([]), "{clean}");
+    assert_eq!(clean["tainted_statements_total"], 0);
+    assert!(clean.get("tainted_statements_note").is_none(), "{clean}");
+    team.review(Some(judge), "judge", "ho-1.o1", "refuted")
+        .unwrap();
+
+    let built = json!([{"text": "so the lexer is done", "derived_from": ["ho-1.o1"]}]);
+    team.offer(worker, judge, "ho-2", built.clone()).unwrap();
+    let taken = team.act(judge, "accept", "ho-2", Value::Null).unwrap();
+    assert_eq!(taken["tainted_statements_total"], 1, "{taken}");
+    let told = &taken["tainted_statements"][0];
+    assert_eq!(told["statement_id"], "ho-2.o1");
+    assert_eq!(told["tainted_by"], json!(["ho-1.o1"]));
+    let note = taken["tainted_statements_note"].as_str().unwrap();
+    assert!(note.contains("waylode_statements"), "{note}");
+    let list = taken["tainted_statements"].to_string();
+    assert!(!list.contains("lexer"), "no text of another agent: {list}");
+
+    let blocked = team.act(worker, "block", "ho-1", built).unwrap();
+    assert_eq!(blocked["tainted_statements_total"], 1, "{blocked}");
+    let told = &blocked["tainted_statements"][0];
+    assert_eq!(told["statement_id"], "ho-1.r1");
+    assert_eq!(told["tainted_by"], json!(["ho-1.o1"]));
+}
+
 #[test]
 fn neither_its_author_nor_somebody_unproven_reviews_a_statement() {
     no_named_session!();

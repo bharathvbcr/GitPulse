@@ -129,6 +129,14 @@ fn a_command_that_fails_three_times_in_a_row_is_a_loop() {
     assert_eq!(finding.severity, WatchdogSeverity::Warning);
     assert!(finding.evidence.contains(&"command=cargo test".to_string()));
     assert!(finding.evidence.contains(&"event=ulid-3".to_string()));
+    // The failed rows can be asked about, and the finding says where.
+    assert!(
+        finding.detail.ends_with(
+            "an event= in evidence is the event_ulid that waylode_failure_analysis takes"
+        ),
+        "{}",
+        finding.detail
+    );
 
     // One loop keeps its fingerprint while it grows.
     let more: Vec<LedgerEvent> = (1..=6).map(|id| just_failed(id, "cargo test")).collect();

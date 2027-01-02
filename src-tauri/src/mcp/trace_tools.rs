@@ -31,18 +31,27 @@ tool_args! {
     pub(crate) struct FailureAnalysisArgs {
         repo_path: String = repo_spec(),
         event_ulid: Option<String> = Spec::bytes(
-            "Examine this ledger event (the ulid of a waylode_ledger_events row). Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure",
+            "Examine this ledger event (the ulid of a waylode_ledger_events row, or a step as this tool names it: event:<ulid>). Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure",
             1,
             MAX_ID_BYTES,
         ),
         session_id: Option<String> = Spec::bytes(
-            "Examine the newest failed step of this agent session",
+            "Examine the newest failed step of this agent session: its id, or a registered peer's peer_id, callsign or role",
             1,
             MAX_ID_BYTES,
         ),
-        handoff_id: Option<String> = Spec::bytes("Examine this handoff", 1, MAX_ID_BYTES),
+        subagent_id: Option<String> = Spec::bytes(
+            "Examine only this subagent of the session; needs session_id. The subagents of a Claude Code session share its session id",
+            1,
+            MAX_ID_BYTES,
+        ),
+        handoff_id: Option<String> = Spec::bytes(
+            "Examine the work of this handoff or kickoff: what its receiver failed at, or else the handoff. The step handoff:<id>, as this tool names it, is the handoff itself",
+            1,
+            MAX_ID_BYTES,
+        ),
         campaign_id: Option<String> = Spec::bytes(
-            "Examine this campaign: its first failed step, or the one node_id names",
+            "Examine this campaign: its first failed step, or the one that node_id or campaign:<campaign>/<step>, as this tool names it, means",
             1,
             MAX_ID_BYTES,
         ),
@@ -95,6 +104,7 @@ pub(super) fn handle_failure_analysis(a: FailureAnalysisArgs) -> Result<Value, S
         Selectors {
             event_ulid: a.event_ulid,
             session_id: a.session_id,
+            subagent_id: a.subagent_id,
             handoff_id: a.handoff_id,
             campaign_id: a.campaign_id,
             node_id: a.node_id,

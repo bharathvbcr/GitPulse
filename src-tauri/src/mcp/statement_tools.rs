@@ -7,8 +7,8 @@
 use super::handoff_tools::gate;
 use super::{a2a, repo_spec, tool_args, Spec};
 use crate::engine::agent_bus::statements::{
-    self, StatementFilter, Verdict, MAX_DERIVED_FROM, MAX_EVIDENCE_BYTES, MAX_ID_BYTES, MAX_NAMED,
-    MAX_TEXT_BYTES,
+    self, Statement, StatementFilter, Verdict, MAX_DERIVED_FROM, MAX_EVIDENCE_BYTES, MAX_ID_BYTES,
+    MAX_NAMED, MAX_TEXT_BYTES,
 };
 use crate::engine::agent_bus::{HandoffActor, NewStatement};
 use crate::engine::handoff::validate_handoff_id;
@@ -94,20 +94,47 @@ pub(super) fn add_tainted(
     handoff_id: &str,
     offerer: &HandoffActor,
 ) {
-    match statements::tainted_behind_offer(repo_path, handoff_id, offerer) {
+    put_tainted(
+        out,
+        statements::tainted_behind_offer(repo_path, handoff_id, offerer),
+        "These were refuted, or rest on a statement that was. This offer's own statements derive from the ones with declared true; the others were sent to you, so check whether the offer relies on them",
+        "whether this offer rests on a refuted statement is not known",
+    );
+}
+
+/// Adds to the answer of a call that is already done which of the statements `wanted` picks were
+/// refuted or rest on one that was, with `note` when there are any.
+pub(super) fn add_tainted_among(
+    out: &mut Value,
+    repo_path: &str,
+    wanted: impl Fn(&Statement) -> bool,
+    note: &str,
+) {
+    put_tainted(
+        out,
+        statements::tainted_among(repo_path, wanted),
+        note,
+        "whether these statements rest on a refuted one is not known",
+    );
+}
+
+fn put_tainted(
+    out: &mut Value,
+    found: Result<(Vec<Value>, usize), CommandError>,
+    note: &str,
+    unknown: &str,
+) {
+    match found {
         Ok((found, total)) => {
             out["tainted_statements"] = json!(found);
             out["tainted_statements_total"] = json!(total);
             if total > 0 {
-                out["tainted_statements_note"] = json!("These were refuted, or rest on a statement that was. This offer's own statements derive from the ones with declared true; the others were sent to you, so check whether the offer relies on them");
+                out["tainted_statements_note"] = json!(note);
             }
         }
         Err(error) => {
             out["tainted_statements"] = Value::Null;
-            out["tainted_statements_note"] = json!(format!(
-                "whether this offer rests on a refuted statement is not known: {}",
-                error.into_message()
-            ));
+            out["tainted_statements_note"] = json!(format!("{unknown}: {}", error.into_message()));
         }
     }
 }

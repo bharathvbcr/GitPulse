@@ -83,6 +83,7 @@
     threadIdentity,
     threadJobs,
   } from "../agents/identity";
+  import { handoffLimitText } from "../agents/handoffLimits";
   import { formatRelativeTime } from "../format";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -1508,6 +1509,7 @@
               {#each shownHandoffs as h (h.handoff_id)}
                 {@const giver = agentIdentity(h.from_peer, peers)}
                 {@const taker = agentIdentity(h.to_peer, peers)}
+                {@const limits = handoffLimitText(h, Date.now())}
                 <li class="rounded border border-edgeSoft px-2 py-1 space-y-1" data-testid="handoff-row">
                   <div class="flex items-center justify-between gap-2">
                     <span class="font-medium truncate">{h.title}</span>
@@ -1521,10 +1523,24 @@
                     </span>
                     {@render jobChip(h.job_id ?? "", true)}
                   </div>
+                  {#if limits}
+                    <p
+                      class="text-micro text-textMuted break-words"
+                      data-testid="handoff-limits"
+                      title="Checked on file edits in Claude Code, Codex and Cursor. Shell commands are not checked."
+                    >
+                      {limits}
+                    </p>
+                  {/if}
                   <div class="flex flex-wrap gap-1">
                     <!-- A lapsed offer can no longer be taken: the bus closes it on its next write. -->
                     {#if h.status === "offered" && !h.lapsed}
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}>Accept</button>
+                      <!-- Limits hold for a session, so the bus refuses a person's accept. -->
+                      {#if !h.authority}
+                        <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}>Accept</button>
+                      {:else}
+                        <span class="text-micro text-textMuted self-center">Its agent has to accept it</span>
+                      {/if}
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "decline")}>Decline</button>
                     {:else if h.status === "accepted"}
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "progress")}>Start</button>

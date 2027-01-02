@@ -219,6 +219,14 @@ fn each_filter_returns_exactly_the_matching_rows_in_either_order() {
         (
             EventQuery {
                 action: Some("session.command".into()),
+                session_id: Some("S2".into()),
+                ..EventQuery::default()
+            },
+            |e| e.action == "session.command" && e.session_id.as_deref() == Some("S2"),
+        ),
+        (
+            EventQuery {
+                action: Some("session.command".into()),
                 task_id: Some("T4".into()),
                 session_id: Some("S2".into()),
                 ..EventQuery::default()
@@ -313,6 +321,16 @@ fn every_indexed_filter_is_served_by_its_index_and_the_rest_walk_the_key_to_thei
             },
             "idx_events_session",
         ),
+        // One session's rows of an action are found by the session: the other
+        // index would be walked through every row of that action.
+        (
+            EventQuery {
+                action: Some("session.command".into()),
+                session_id: Some("S2".into()),
+                ..EventQuery::default()
+            },
+            "idx_events_session",
+        ),
         (
             EventQuery {
                 ulid: Some(format!("{:026}", 77)),
@@ -341,6 +359,12 @@ fn every_indexed_filter_is_served_by_its_index_and_the_rest_walk_the_key_to_thei
                     plan.iter().all(|step| !step.starts_with("SCAN")),
                     "{index} descending={descending} scans: {text}"
                 );
+                if query.session_id.is_some() {
+                    assert!(
+                        !text.contains("TEMP B-TREE"),
+                        "{index} descending={descending} sorts: {text}"
+                    );
+                }
             }
         }
         // `object`, `worktree_path` and `after_ref` have no index of their own

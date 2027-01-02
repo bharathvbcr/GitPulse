@@ -327,6 +327,42 @@ fn a_subagents_inputs_and_failures_name_it() {
 }
 
 #[test]
+fn a_subagent_that_died_on_a_rate_limit_is_one_failed_row_however_often_it_is_read() {
+    let f = Fixture::new();
+    let mut died = f.line(
+        "u9",
+        3,
+        json!({
+            "type": "assistant", "isApiErrorMessage": true, "error": "rate_limit",
+            "apiErrorStatus": 429,
+        }),
+    );
+    died["message"] = json!({
+        "id": "m9", "model": "<synthetic>", "content": [{ "type": "text", "text": CANARY }],
+    });
+    let path = f.write(
+        "slug/S1/subagents/agent-a7.jsonl",
+        &[
+            f.call(1, "t1", "Bash", json!({ "command": "make" })),
+            f.result(2, "t1", "fine", false),
+            died,
+        ],
+    );
+    f.pass();
+    f.forget(&path);
+    assert_eq!(f.pass().recorded, 0);
+    let rows = f.rows("session.turn_error");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].object.as_deref(), Some("u9"));
+    assert_eq!(rows[0].session_id.as_deref(), Some("S1"));
+    let detail = detail(&rows[0]);
+    assert_eq!(detail["error_class"], "rate_limited");
+    assert_eq!(detail["subagent_id"], "a7");
+    assert!(!detail.to_string().contains(CANARY), "{detail}");
+}
+
+#[test]
 fn a_failure_read_after_its_call_was_consumed_leaves_its_tool_out() {
     let f = Fixture::new();
     let mut lines = vec![f.call(1, "t1", "Read", json!({}))];

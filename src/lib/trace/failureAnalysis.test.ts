@@ -18,6 +18,7 @@ import {
   nextExperiment,
   parseFailureAnalysis,
   replayLabel,
+  transcriptsReadAt,
   type FailureQuestion,
   type Suspect,
 } from "./failureAnalysis";
@@ -65,6 +66,9 @@ describe("cmd_failure_analysis", () => {
       [{ ...fixture, gaps: [1] }, "gaps[0]"],
       [{ ...fixture, truncated: undefined }, "truncated"],
       [{ ...fixture, failure: { ...fixture.failure, never_ran: undefined } }, "failure.never_ran"],
+      [{ ...fixture, failure: { ...fixture.failure, passed_since: "9" } }, "failure.passed_since"],
+      [{ ...fixture, ledger: undefined }, "ledger"],
+      [{ ...fixture, ledger: { ...fixture.ledger, stale: "no" } }, "ledger.stale"],
       [{ ...fixture, suspects_total: -1 }, "suspects_total"],
       // A status this build does not know must not be shown as if it were understood.
       [{ ...fixture, suspects: [{ ...fixture.suspects[0], status: "proven" }] }, "suspects[0].status"],
@@ -78,6 +82,14 @@ describe("cmd_failure_analysis", () => {
 });
 
 describe("what the answer says", () => {
+  it("takes the time of the newest row for no read of the transcripts", () => {
+    const answer = parsed();
+    expect(answer.failure).toMatchObject({ passed_since: 0 });
+    expect(transcriptsReadAt(answer)).toBe("2026-09-21T14:19:00.000Z");
+    answer.ledger.last_catch_up_basis = "newest_row";
+    expect(transcriptsReadAt(answer)).toBeNull();
+  });
+
   it("never calls a suspect proven", () => {
     const answer = parsed();
     const [first] = answer.suspects;

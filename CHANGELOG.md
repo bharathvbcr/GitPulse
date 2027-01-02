@@ -14,52 +14,54 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Added
 
 - **Ask why a step failed.** A failed, blocked or cancelled campaign step has a **Why did
-  this fail?** button, and agents have `waylode_failure_analysis`. The answer follows a
-  failure back through the steps, handoffs, messages and campaign steps that led to it and
-  ranks the suspects: the prompt, the tool schema, a tool call, memory, the model, a
-  permission, a handoff, a statement, the code or the environment. Each suspect comes with its evidence
-  and the one input to change in a replay, and the answer names what nobody recorded. A
-  suspect is never called the cause. `waylode_replay_outcome` records how replays went,
-  and enough of them support or refute a suspect. Waylode runs no replays itself.
-- **Waylode records what a step ran on.** The ledger gets keyed digests of the prompt,
-  tool schemas, memory files and system prompt a session shows, its model and permission
-  mode, and every failed tool call with its kind of error. The text of none of these is
-  stored in the ledger, and each repository has its own key. Steps from before this
-  version have no digests, and the answer says so. All of this is read from Claude Code
-  transcripts. A Codex transcript gives the model and whether a command failed, and other
-  hosts' sessions have none that Waylode reads, so their inputs are listed as not observed.
+  this fail?** button, and agents have `waylode_failure_analysis`. It takes a step, a
+  session or one subagent of it, a handoff, a kickoff or a campaign step, follows the
+  failure back through what led to it, and ranks the suspects, such as the prompt, memory,
+  a handoff, the code or a rate limit. Each comes with its evidence and the one input to
+  change in a replay. The answer names what nobody recorded, and says when the agents'
+  transcripts were last read too long ago to know of a recent failure. A suspect is never
+  called the cause. `waylode_replay_outcome` records how replays went, and enough of them
+  support or refute a suspect. Waylode runs no replays itself.
+- **Waylode records what a step ran on.** The ledger gets fingerprints (keyed digests) of
+  the prompt, tool schemas, memory files and system prompt a session shows, its model and
+  permission mode, and every failed tool call or request to the model with its kind of
+  error. The text of none of these is stored in the ledger; a campaign's own record does
+  keep its prompt, reply and tool calls. All of this is read from Claude Code transcripts.
+  A Codex transcript gives the model and whether a command failed. For other hosts, and for
+  steps from before this version, the answer lists the inputs as not observed.
 - **Agents that wait only for each other are told.** `waylode_agent_wait` ends early, for
   one of them, when a group of agents can only be released by each other.
   `waylode_wait_graph` shows who waits for whom. Only waits that name somebody, by an
-  agent whose process proves who it is, are seen. A wait for answers to a message sent to
-  everyone names nobody.
+  agent whose process proves who it is, are seen.
 - **A handoff can carry limits**: the paths the receiver may edit, read-only, and an end
-  time. They end when the work closes or the time passes, can only get narrower when the
-  work is handed on, and stay in force when a Claude Code session goes on after `/clear`.
-  File claims that moved with the handoff go back to the offerer when it closes or, after
-  the time has passed, at the next change to any handoff; if the offerer has ended, they
-  are released. Limits never grant an agent anything. They hold for file edits in Claude
-  Code, Codex and Cursor and for the Waylode tools that write files, not for shell
-  commands or in Antigravity, and the offer's answer says so.
+  time. They end when the work closes or the time passes (24 hours after the offer unless
+  you name a time, 7 days at most), can only get narrower when the work is handed on, and
+  stay in force when a Claude Code session goes on after `/clear`. File claims that moved
+  with the handoff go back to the offerer. Limits never grant an agent anything. They hold
+  for file edits in Claude Code, Codex and Cursor where Waylode's edit hook runs, and for
+  `waylode_checkpoint_restore` and `waylode_resolve_conflicts`; not for shell commands, for
+  commits and merges through Waylode, or in Antigravity. A kickoff by a limited agent warns
+  that its worker is not held to them. A read-only review can be finished without a commit.
 - **Statements can be checked before others build on them.** A handoff or a result can
   carry up to 16 statements. Each is `unverified` until another session marks it with
-  `waylode_statement_review`, and when one is refuted, everything derived from it reads
-  as tainted and the agents that received it get a note. Only the session that refuted one
-  can take that back; another needs evidence to verify it, and the agents are told of
-  that too. `waylode_statements` lists them.
+  `waylode_statement_review`. When one is refuted, everything derived from it reads as
+  tainted, the agents that received it get a note, and whoever accepts a later offer that
+  rests on it is told. `waylode_statements` lists them. The app shows a handoff's limits in
+  the Agent Inbox; statements and who waits for whom are listed only by the agent tools for
+  now.
 - **See which agents look stuck**, in every build, with `waylode_watchdog_status`: an agent
-  that says it is working but has done nothing for 15 minutes, and a command that keeps
-  failing. In published builds only Claude Code agents are judged for the first, because
-  other hosts do not say whether an agent waits for a person; the answer's `reason` counts
-  the agents it could not judge. It only reads. Advisories sent to agents stay a research
-  prototype.
+  whose host says it is working and whose last tool call ended 15 minutes ago or more (one
+  long command, such as a slow test run, looks the same), and a command that keeps failing.
+  In published builds only Claude Code agents are judged for the first; the answer's
+  `reason` counts the others. It only reads.
 
 ### Changed
 
 - **A replay bundle holds what really happened.** It now has the prompt that was sent, the
   reply, the tool calls with their measured times, the inputs and the stage that failed,
   with secrets redacted, and names what is missing. Before, the title stood in for the
-  prompt and the campaign's log for the tool calls. The format is now
+  prompt and the campaign's log for the tool calls. Read it before you share it: redaction
+  removes known shapes of secrets, not private text. The format is now
   `waylode-replay-bundle/v2`.
 - **Only the agent that accepted a handoff can move it or send its result**, apart from
   the offerer cancelling it, or you. Once that agent has ended, another session of the

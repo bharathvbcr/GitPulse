@@ -182,7 +182,7 @@ pub struct ToolCall {
 /// `session.spawn` shares the prefix but is GitPulse opening a terminal; a
 /// reader asking "what came from transcripts" must match this list, not the
 /// prefix.
-pub const ACTIONS: [&str; 5] = [EDIT, COMMAND, USAGE, CONTEXT, TOOL_ERROR];
+pub const ACTIONS: [&str; 6] = [EDIT, COMMAND, USAGE, CONTEXT, TOOL_ERROR, TURN_ERROR];
 const EDIT: &str = "session.edit";
 const COMMAND: &str = "session.command";
 /// One model response's token counts: numbers only, never what was said.
@@ -191,6 +191,9 @@ pub const USAGE: &str = "session.usage";
 pub const CONTEXT: &str = "session.context";
 /// One failed tool result, of any tool: the kind of failure, never its text.
 pub const TOOL_ERROR: &str = "session.tool_error";
+/// One turn that ended because the request to the model failed (a rate limit,
+/// say): the kind of failure, never the host's message.
+pub const TURN_ERROR: &str = "session.turn_error";
 
 /// The `tool` of a record that is a model response's token counts and not a
 /// call. It shares [`ToolCall`] so it is attributed, owned and written by the
@@ -203,6 +206,12 @@ const USAGE_ORDINAL: usize = 1 << 20;
 pub(super) const CONTEXT_ORDINAL: usize = 1 << 21;
 /// The ordinal of a line's first failed result; the rest follow it.
 const TOOL_ERROR_ORDINAL: usize = 1 << 22;
+/// The ordinal of the failed turn a line reports.
+const TURN_ERROR_ORDINAL: usize = 1 << 23;
+
+/// The mark of an assistant line that the host wrote itself, in place of the
+/// response it did not get.
+const TURN_ERROR_TAG: &str = "\"isApiErrorMessage\":true";
 
 impl ToolCall {
     /// The ledger action this call becomes.
@@ -210,6 +219,7 @@ impl ToolCall {
         match (&self.trace, self.tool.as_str()) {
             (Some(TraceRow::Inputs { .. }), _) => CONTEXT,
             (Some(TraceRow::Failed(_)), _) => TOOL_ERROR,
+            (Some(TraceRow::TurnFailed { .. }), _) => TURN_ERROR,
             (None, "Bash") => COMMAND,
             (None, USAGE_TOOL) => USAGE,
             (None, _) => EDIT,
@@ -220,7 +230,9 @@ impl ToolCall {
     pub fn object(&self) -> String {
         // A function of the line alone: a digest here would change with its key.
         match &self.trace {
-            Some(TraceRow::Inputs { line_id, .. }) => return line_id.clone(),
+            Some(TraceRow::Inputs { line_id, .. } | TraceRow::TurnFailed { line_id, .. }) => {
+                return line_id.clone()
+            }
             Some(TraceRow::Failed(_)) => return self.tool_use_id.clone().unwrap_or_default(),
             None => {}
         }
@@ -1007,8 +1019,36 @@ impl Reader {
                 );
             }
         }
+        out.extend(self.turn_error(line));
         out.extend(self.expire());
         Self::outcome(out)
+    }
+
+    /// The record of a turn that ended on a failed request to the model. Its
+    /// fields are read here and not with the usage above, where one of another
+    /// type would cost the line its token counts.
+    fn turn_error(&self, line: &str) -> Option<ToolCall> {
+        if !line.contains(TURN_ERROR_TAG) {
+            return None;
+        }
+        #[cfg(test)]
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+        let record = serde_json::from_str::<serde_json::Value>(line).ok()?;
+        if record["type"] != "assistant" || record["isApiErrorMessage"] != true {
+            return None;
+        }
+        let base = base_call(&record)?;
+        let line_id = record["uuid"].as_str().and_then(context::id_text)?;
+        let class = context::turn_error_class(
+            record["error"].as_str().unwrap_or_default(),
+            record["apiErrorStatus"].as_u64(),
+        );
+        Some(ToolCall {
+            subagent_id: self.subagent_id.clone(),
+            origin: self.private_origin(TURN_ERROR_ORDINAL, &[&line_id, &base.ts_utc]),
+            trace: Some(TraceRow::TurnFailed { line_id, class }),
+            ..base
+        })
     }
 
     /// The inputs a prompt or attachment line shows, as one record. `None` when
@@ -3237,6 +3277,54 @@ mod reader_tests {
         assert_eq!(done.len(), 1, "a failure with no session has no place");
         assert_eq!(done[0].result, CallResult::Errored);
         assert_eq!(done[0].prompt_id, None);
+    }
+
+    /// What Claude Code writes when a request to the model failed for good.
+    fn api_error(rest: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","sessionId":"S1","timestamp":"{T0}","cwd":"/repo",{rest},"message":{{"id":"m9","model":"<synthetic>","content":[{{"type":"text","text":"SYNTHETIC-MESSAGE"}}],"usage":{{"input_tokens":0,"output_tokens":0}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_turn_that_ended_on_a_failed_request_is_one_row_without_its_message() {
+        let mut reader = Reader::new(Some("a7".into()));
+        let limit =
+            r#""uuid":"u9","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429"#;
+        let rows = feed(&mut reader, 40, &api_error(limit));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!((row.action(), row.object()), (TURN_ERROR, "u9".to_string()));
+        assert!(ACTIONS.contains(&row.action()));
+        assert_eq!(row.subagent_id.as_deref(), Some("a7"));
+        let class = context::ErrorClass::RateLimited;
+        let line_id = "u9".to_string();
+        assert_eq!(row.trace, Some(TraceRow::TurnFailed { line_id, class }));
+        assert_eq!(row.origin.map(|o| o.offset), Some(40));
+        assert!(!format!("{row:?}").contains("SYNTHETIC-MESSAGE"));
+    }
+
+    #[test]
+    fn an_ordinary_response_and_a_line_without_an_id_are_no_failed_turn() {
+        for rest in [
+            r#""uuid":"u9","isApiErrorMessage":false"#,
+            r#""isApiErrorMessage":true,"error":"rate_limit""#,
+        ] {
+            let mut reader = Reader::new(None);
+            assert!(feed(&mut reader, 0, &api_error(rest)).is_empty(), "{rest}");
+        }
+        // An error in another shape costs neither the failure nor the counts.
+        let odd =
+            r#""uuid":"u9","isApiErrorMessage":true,"error":{"type":"x"},"apiErrorStatus":504"#;
+        let mut reader = Reader::new(None);
+        let mut rows = feed(&mut reader, 0, &api_error(odd));
+        rows.extend(reader.finish(true));
+        let actions: Vec<&str> = rows.iter().map(ToolCall::action).collect();
+        assert_eq!(actions, [TURN_ERROR, USAGE]);
+        assert!(matches!(
+            &rows[0].trace,
+            Some(TraceRow::TurnFailed { class, .. }) if *class == context::ErrorClass::Timeout
+        ));
     }
 
     #[test]

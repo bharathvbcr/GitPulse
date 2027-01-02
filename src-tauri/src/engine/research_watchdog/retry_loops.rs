@@ -233,7 +233,7 @@ fn finding(
             WatchdogSeverity::Warning
         },
         detail: format!(
-            "the same command failed {} times with no success, edit or new prompt in between, last {} min ago (threshold {threshold})",
+            "the same command failed {} times with no success, edit or new prompt in between, last {} min ago (threshold {threshold}); an event= in evidence is the event_ulid that waylode_failure_analysis takes",
             failing.count,
             now_ms.saturating_sub(failing.last_ms) / 60_000
         ),
@@ -283,9 +283,15 @@ pub(crate) fn scan(
     config: &WatchdogConfig,
     peers: &[ReconciledPeer],
 ) -> RetryScan {
-    scan_with(now_ms, config, peers, &|query| {
+    let mut scan = scan_with(now_ms, config, peers, &|query| {
         ledger::query_readonly_page(repo_path, query, ledger::PAGE_MAX_BYTES)
-    })
+    });
+    if scan.error.is_none() && ledger::freshness_readonly(repo_path).stale {
+        let note =
+            "; the ledger has not been written for a while, so newer commands may be missing";
+        scan.detector.reason.push_str(note);
+    }
+    scan
 }
 
 fn scan_with(

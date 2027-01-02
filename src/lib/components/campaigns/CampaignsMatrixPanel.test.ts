@@ -180,6 +180,10 @@ describe("CampaignsMatrixPanel", () => {
   it("wires replay bundle export, Best-of-N verify/compare matrix, and winner promotion", () => {
     expect(source).toContain("exportCampaignReplayBundle");
     expect(source).toContain("redacted_secrets_count");
+    // Redaction takes out known secrets, not private text, so the notice says what is in the file.
+    expect(source).toContain("It holds the prompt, the reply, the tool calls and the diff.");
+    expect(source).toContain("read it before you share it");
+    expect(source).not.toContain("Exported redacted replay bundle");
     expect(source).toContain("promoteBestOfNWinner");
     expect(source).toContain("formatPromotionOutcome");
     expect(source).toContain("promotion-removal-warning");

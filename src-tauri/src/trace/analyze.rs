@@ -114,7 +114,7 @@ impl Outcome {
     }
 }
 
-/// The `error_class` of a `session.tool_error` row, or the stage a campaign step failed at.
+/// The `error_class` of a `session.tool_error` or `session.turn_error` row, or the stage a campaign step failed at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
     SchemaValidation,
@@ -159,7 +159,7 @@ impl ErrorClass {
         }
     }
 
-    /// The class a `session.tool_error` row names.
+    /// The class such a row names.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.as_str() == text)

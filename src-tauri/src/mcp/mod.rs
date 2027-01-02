@@ -3965,7 +3965,19 @@ fn failure_analysis_output() -> Value {
             "ok": { "type": "boolean" },
             "repo_path": { "type": "string" },
             "available": { "type": "boolean", "description": "False when the repository has no ledger, so the answer says nothing about whether a step failed" },
-            "note": { "type": ["string", "null"] },
+            "note": { "type": ["string", "null"], "description": "Why there is nothing to show and where to look next, or what to know of the step that is shown" },
+            "ledger": {
+                "type": "object",
+                "description": "How current the record is that the answer was read from. Nothing here reads a transcript",
+                "properties": {
+                    "as_of": freshness_field("as_of"),
+                    "last_catch_up": freshness_field("last_catch_up"),
+                    "last_catch_up_basis": freshness_field("last_catch_up_basis"),
+                    "stale": { "type": "boolean", "description": "True when no recorder was seen lately, or when the agents' transcripts were not read lately even though other rows are new: a step that failed a moment ago may not be in the ledger" },
+                    "stale_reason": freshness_field("stale_reason")
+                },
+                "required": ["as_of", "last_catch_up", "last_catch_up_basis", "stale", "stale_reason"]
+            },
             "failure": traced_step_output(
                 true,
                 json!({
@@ -3973,6 +3985,7 @@ fn failure_analysis_output() -> Value {
                     "outcome": { "type": "string", "enum": ["ok", "failed", "unknown"] },
                     "error_class": { "type": ["string", "null"] },
                     "never_ran": { "type": "boolean", "description": "True for a campaign step that another step stopped; there is nothing of it to replay" },
+                    "passed_since": { "type": ["integer", "null"], "minimum": 0, "description": "Later commands and edits of the same agent that passed. Above 0 the agent went on, so this may not be why it stopped. Other calls have no row when they pass, so 0 is no proof that it stopped; null when it was not counted" },
                     "inputs": {
                         "type": "object",
                         "description": "What the step ran on: seen (a digest, or the value for model, permission mode and commit) and missing",
@@ -3984,7 +3997,7 @@ fn failure_analysis_output() -> Value {
                         "required": ["seen", "missing"]
                     }
                 }),
-                &["subagent_id", "outcome", "error_class", "never_ran", "inputs"],
+                &["subagent_id", "outcome", "error_class", "never_ran", "passed_since", "inputs"],
             ),
             "suspects": {
                 "type": "array",
@@ -4013,7 +4026,7 @@ fn failure_analysis_output() -> Value {
             "truncated": { "type": "boolean" }
         },
         "required": [
-            "ok", "repo_path", "available", "note", "failure", "suspects", "suspects_total",
+            "ok", "repo_path", "available", "note", "ledger", "failure", "suspects", "suspects_total",
             "first_divergence", "gaps", "gaps_total", "trials", "truncated"
         ]
     })
@@ -5985,7 +5998,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "tainted_statements": {
                         "type": ["array", "null"],
-                        "description": "On an offer: statements behind it that were refuted or rest on a refuted one. declared is true when this offer's own statements derive from it, false when it was only sent to you. Null when that could not be worked out, which tainted_statements_note then says",
+                        "description": "On an offer: statements behind it that were refuted or rest on a refuted one. declared is true when this offer's own statements derive from it, false when it was only sent to you. On an accept or a result with statements: those of the offer, or of the result, that were refuted or rest on a refuted one. Null when that could not be worked out, which tainted_statements_note then says",
                         "items": { "type": "object" }
                     },
                     "tainted_statements_total": { "type": "integer", "minimum": 0 },
@@ -6022,7 +6035,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_result",
             "Report the outcome of a handoff, verified against its base commit",
-            "Answer a handoff with a typed result (done, blocked, failed or cancelled) posted as kind 'result' in reply to the handoff message, so hop and thread carry through. from_peer is self-asserted on this bus, so the authority check guards against mistakes, not impersonation: only the handoff's addressee may report any status, and only the delegator (the handoff's sender) may report cancelled; anyone else is refused. A 'done' result is refused unless head_oid is a full commit id that exists in this repository and descends from the base_oid stored on the handoff row, with commits_ahead > 0; when the handoff shared no snapshot (a review or a question), a head equal to the base is accepted only with evidence. The response reports verified, commits_ahead and the reasons. A verified done or a cancelled result deletes the handoff's snapshot ref; blocked and failed keep it so the handoff can be retried. A result never closes a board task or grants anything",
+            "Answer a handoff with a typed result (done, blocked, failed or cancelled) posted as kind 'result' in reply to the handoff message, so hop and thread carry through. from_peer is self-asserted on this bus, so the authority check guards against mistakes, not impersonation; a handoff that carries limits also needs the caller's own process to prove who it is. Only the handoff's addressee may report any status and, once a session has accepted it, only that session (handoff_accepted_by_another otherwise); when that session has ended, another session of the addressee may, unless the handoff carries limits. The delegator (the handoff's sender) may only report cancelled, while the handoff is open. Anyone else is refused. A 'done' result is refused unless head_oid is a full commit id that exists in this repository and descends from the base_oid stored on the handoff row, with commits_ahead > 0; when the handoff shared no snapshot (a review or a question) or is read-only, a head equal to the base is accepted only with evidence. The response reports verified, commits_ahead and the reasons. A verified done or a cancelled result deletes the handoff's snapshot ref; blocked and failed keep it so the handoff can be retried. After one of those, the delegator can call waylode_failure_analysis with the same handoff_id. A result never closes a board task or grants anything",
             AgentResultArgs::properties(),
             &AgentResultArgs::required(),
             json!({
@@ -6033,6 +6046,13 @@ fn build_tools() -> Vec<Value> {
                     "verified": { "type": "boolean" },
                     "commits_ahead": { "type": ["integer", "null"], "minimum": 0, "description": "How many commits head_oid is ahead of the handoff's stored base_oid; null when no head_oid was given or the base is unknown" },
                     "reasons": { "type": "array", "items": { "type": "string" } },
+                    "tainted_statements": {
+                        "type": ["array", "null"],
+                        "description": "On a result with statements: those of them that rest on a refuted one. Null when that could not be worked out, which tainted_statements_note then says",
+                        "items": { "type": "object" }
+                    },
+                    "tainted_statements_total": { "type": "integer", "minimum": 0 },
+                    "tainted_statements_note": { "type": "string" },
                     "repo_path": { "type": "string" },
                     "liveness": { "type": "string" },
                     "auto_wake_suppressed": { "type": "boolean", "description": "True when the message is at or past its hop limit, so it never auto-wakes anyone" },
@@ -6577,7 +6597,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_watchdog_status",
             "Stuck agents (read-only)",
-            "Which agents look stuck, from records only: it reads and changes nothing. Call it when an agent has gone quiet or seems to repeat itself. report.detectors has one entry for each detector ({detector, status, reason}): status ok means it had data and found nothing, findings that it found something, and no_data that it had nothing to judge, which is not the same as ok. stale_heartbeat judges an agent with a recorded heartbeat, and one whose host says that it is working and whose last tool call ended 15 minutes ago or more; an agent between turns or waiting for a person is never reported, and a file claim alone is no heartbeat. retry_loop finds a command of an agent session that failed 3 times or more in the last day, by the ledger, with no success, edit or new prompt in between. edit_oscillation and scope_drift need telemetry that only a research build records. source of a finding is peer_record or ledger; without one it rests on recorded telemetry. A finding is a reason to look, not proof: one long command looks like a stall. No findings does not mean that every agent is well: only agents with a record to judge are judged, and reason says how many were not. collision_push_enabled is about the advisories of a research build, which this tool neither sends nor needs. truncated says that findings, sessions or rows were left out, and a non-empty error that a source could not be read.",
+            "Which agents look stuck, from records only: it reads and changes nothing. Call it when an agent has gone quiet or seems to repeat itself. report.detectors has one entry for each detector ({detector, status, reason}): status ok means it had data and found nothing, findings that it found something, and no_data that it had nothing to judge, which is not the same as ok. stale_heartbeat judges an agent with a recorded heartbeat, and one whose host says that it is working and whose last tool call ended 15 minutes ago or more; an agent between turns or waiting for a person is never reported, and a file claim alone is no heartbeat. retry_loop finds a command of an agent session that failed 3 times or more in the last day, by the ledger, with no success, edit or new prompt in between; its evidence names the failed rows as event=<ulid>, which waylode_failure_analysis takes as event_ulid. edit_oscillation and scope_drift need telemetry that only a research build records. source of a finding is peer_record or ledger; without one it rests on recorded telemetry. A finding is a reason to look, not proof: one long command looks like a stall. No findings does not mean that every agent is well: only agents with a record to judge are judged, and reason says how many were not. collision_push_enabled is about the advisories of a research build, which this tool neither sends nor needs. truncated says that findings, sessions or rows were left out, and a non-empty error that a source could not be read.",
             RepoArgs::properties(),
             &RepoArgs::required(),
             ok_error_output(
@@ -6619,7 +6639,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_failure_analysis",
             "Why a step failed: ranked suspects",
-            "Rank what may have made an agent's step fail, most likely first and each with its evidence, from the ledger, the agent bus and the campaign records. Reads only. Call it when a step, session, handoff or campaign step failed and the reason is not plain, before you try the same again. Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure. A suspect is not a proven cause: its status is suspected until replays that change only what its swap names support or refute it, and waylode_replay_outcome records those. first_divergence is the earliest step where a tracked input changed or an error began. gaps names the inputs nobody recorded and the reads that were cut; such an input is not known to be unchanged. No suspects, or a null failure, does not mean that nothing went wrong: note says why there is nothing to show, and available is false when the repository has no ledger. Prompts, memory and tool schemas are shown as digests, never as text",
+            "Rank what may have made an agent's step fail, most likely first and each with its evidence, from the ledger, the agent bus and the campaign records. Reads only. Call it when a step, session, handoff or campaign step failed and the reason is not plain, before you try the same again. Give at most one of event_ulid, session_id, handoff_id and campaign_id; none means the newest recorded failure. A suspect is not a proven cause: its status is suspected until replays that change only what its swap names support or refute it, and waylode_replay_outcome records those. first_divergence is the earliest step where a tracked input changed or an error began. gaps names the inputs nobody recorded and the reads that were cut; such an input is not known to be unchanged. No suspects, or a null failure, does not mean that nothing went wrong: note says why there is nothing to show and where to look next, and available is false when the repository has no ledger. The answer knows only what was recorded: agents' transcripts are read when the repository is opened in Waylode or by wayloded, never by this tool. ledger says how current the record is; when its stale is true, a step that failed a moment ago may not be in it. Prompts, memory and tool schemas are shown as digests, never as text",
             trace_tools::FailureAnalysisArgs::properties(),
             &trace_tools::FailureAnalysisArgs::required(),
             failure_analysis_output(),
@@ -9926,6 +9946,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
 
             let mut warnings = kickoff.warnings;
             warnings.extend(lowered);
+            warnings.extend(a2a::limited_kickoff_warning(&a.repo_path));
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
                 let kickoff_prompt =
                     handoff_tools::kickoff_prompt(&parts, a.role.as_deref(), &job_id);
@@ -20416,6 +20437,9 @@ mod tests {
             "delegator",
             "commits_ahead > 0",
             "evidence",
+            "handoff_accepted_by_another",
+            "carries limits",
+            "read-only",
         ] {
             assert!(result_text.contains(phrase), "{phrase}: {result_text}");
         }

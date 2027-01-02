@@ -690,7 +690,8 @@ pub struct AgentWorkHandoff {
     pub accepted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_session: Option<String>,
-    /// The sessions that agent went on as, after `/clear` or `/resume`, oldest first. At most 16.
+    /// The sessions that agent went on as, after `/clear` or registered under the accepting name,
+    /// oldest first. At most 16.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later_sessions: Vec<String>,
     /// The process that session was recorded in, its pid and when it started: after `/clear` the

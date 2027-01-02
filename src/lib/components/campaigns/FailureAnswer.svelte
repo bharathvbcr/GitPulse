@@ -14,6 +14,7 @@
     categoryLabel,
     nextExperiment,
     replayLabel,
+    transcriptsReadAt,
     type FailureQuestion,
     type NextExperiment,
     type SuspectStatus,
@@ -34,6 +35,7 @@
   const answer = $derived(question.answer);
   const analysis = $derived(answer.phase === "ready" ? answer.analysis : null);
   const next = $derived(analysis && nextExperiment(analysis));
+  const readAt = $derived(analysis && transcriptsReadAt(analysis));
   const title = $derived(withUnseenShown(question.title));
   const heard = $derived.by(() => {
     if (answer.phase === "loading") return "Reading what was recorded about this step…";
@@ -44,9 +46,9 @@
 
   const TONES: Record<SuspectStatus, string> = { suspected: "neutral", supported: "warn", refuted: "unknown" };
 
-  /** When a step ended, or "" for one without a readable time. */
-  function when(step: TraceStep): string {
-    const ms = Date.parse(step.at);
+  /** A time of the record, or "" for one that can't be read. */
+  function when(at: string): string {
+    const ms = Date.parse(at);
     return ms > 0 ? formatDate(Math.floor(ms / 1000)) : "";
   }
 
@@ -73,7 +75,7 @@
 {#snippet stepLine(step: TraceStep)}
   <p class="min-w-0 wrap-anywhere">{withUnseenShown(step.label)}</p>
   <p class="text-micro text-textMuted font-mono break-all">
-    {step.step}{#if when(step)}<span class="font-sans">{" · "}<time datetime={step.at}>{when(step)}</time></span>{/if}
+    {step.step}{#if when(step.at)}<span class="font-sans">{" · "}<time datetime={step.at}>{when(step.at)}</time></span>{/if}
   </p>
 {/snippet}
 
@@ -111,6 +113,16 @@
     {#if analysis.truncated}
       <p class="gp-notice text-meta" data-tone="warn" data-testid="failure-answer-cut">
         This answer is incomplete: part of the record was not read, or a list below was cut. An earlier cause may be missing.
+      </p>
+    {/if}
+
+    {#if analysis.available}
+      <p class="text-textMuted" data-testid="failure-answer-age" data-stale={analysis.ledger.stale}>
+        {#if readAt}
+          Waylode last read the agents' transcripts on <time datetime={readAt}>{when(readAt)}</time>.{#if analysis.ledger.stale}{" "}What an agent did after that may be missing here.{/if}
+        {:else}
+          No finished read of the agents' transcripts is recorded, so what an agent did may be missing here.
+        {/if}
       </p>
     {/if}
 

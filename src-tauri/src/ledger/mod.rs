@@ -4600,9 +4600,17 @@ impl EventQuery {
         } else {
             "ts_utc >= ?"
         };
+        // Without statistics the planner prefers the index on action, and walks
+        // every row of that action in the ledger to find one session's. The
+        // session is the narrower filter, so the plus leaves only its index.
+        let action_clause = if self.session_id.is_some() {
+            "+action = ?"
+        } else {
+            "action = ?"
+        };
         let filters = [
             (since_clause, &self.since_ts),
-            ("action = ?", &self.action),
+            (action_clause, &self.action),
             ("object = ?", &self.object),
             ("worktree_path = ?", &self.worktree_path),
             ("task_id = ?", &self.task_id),
