@@ -303,6 +303,41 @@
       for (let i = 0; i < 40 && review(); i++) await settle();
       check("closing acknowledges it once and the activation is consumed", () => acknowledged === 1 && !review() && !queued);
       await unmount(bridge); await settle(); delete window.__TAURI_INTERNALS__; delete window.__TAURI_EVENT_PLUGIN_INTERNALS__; bridgeHost.remove();
+      // The welcome screen's repository search, over a canned answer.
+      {
+        const scan = { roots: ["/h/code"], repositories: [{ name: "app", path: "/h/code/app" }], max_depth: 3, repository_limit_reached: false, entry_limit_reached: false, timed_out: false, unreadable: 0, skipped_protected: 0, skipped_links: [] };
+        const asked = [], openedPaths = [];
+        let answer = scan;
+        window.__TAURI_INTERNALS__ = { transformCallback: cb => cb, invoke: async (cmd, args) => {
+          if (cmd !== "cmd_find_local_repositories") throw Error(`Unconfigured command: ${cmd}`);
+          asked.push(args.chooseFolder);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        } };
+        const { repoStore } = await import("../src/lib/stores/repoStore");
+        const openRepo = repoStore.openRepo;
+        repoStore.openRepo = async path => { openedPaths.push(path); };
+        const WelcomeRepositoryScan = (await import("../src/lib/components/WelcomeRepositoryScan.svelte")).default;
+        const scanHost = document.body.appendChild(document.createElement("div"));
+        scanHost.style.width = "384px";
+        const scanner = mount(WelcomeRepositoryScan, { target: scanHost });
+        await settle();
+        const rows = () => [...scanHost.querySelectorAll('[aria-label="Repositories found"] button')];
+        const press = async id => { scanHost.querySelector(`[data-testid="${id}"]`).click(); await settle(); };
+        check("the welcome screen searches nothing until asked", () => asked.length === 0 && rows().length === 0);
+        await press("welcome-search-common");
+        check("Find repositories lists what was found and says where it looked", () => asked.join() === "false" && rows().length === 1 && scanHost.querySelector('[role="status"]').textContent.includes("/h/code"));
+        check("the found list fits its column", () => scanHost.scrollWidth <= scanHost.clientWidth + 1);
+        rows()[0].click(); await settle();
+        check("a found repository is opened by its own path", () => openedPaths.join() === "/h/code/app");
+        answer = null;
+        await press("welcome-search-folder");
+        check("closing the folder dialog keeps the list", () => asked.join() === "false,true" && rows().length === 1);
+        answer = Error("disk went away");
+        await press("welcome-search-common");
+        check("a failed search is an alert, not an empty list", () => Boolean(scanHost.querySelector('[role="alert"]')) && !scanHost.querySelector('[role="status"]'));
+        await unmount(scanner); await settle(); repoStore.openRepo = openRepo; delete window.__TAURI_INTERNALS__; scanHost.remove();
+      }
       check("no runtime errors", () => errors.length === 0);
       document.getElementById("result").textContent = `${results.length}/${results.length} passed`;
     } catch (error) {

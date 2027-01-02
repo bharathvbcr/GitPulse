@@ -52,6 +52,7 @@
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
+  import WelcomeRepositoryScan from "./lib/components/WelcomeRepositoryScan.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
   import {
@@ -1952,14 +1953,15 @@
     </svelte:boundary>
   {:else if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
+    <!-- Centred by the card's own margins, so a window too short for it scrolls instead of cutting off its top. -->
+    <div class="gp-welcome flex-1 flex flex-col items-center p-8 bg-background select-none relative overflow-x-hidden overflow-y-auto">
       <!-- Ambient brand glow behind the hero card. -->
       <div
         aria-hidden="true"
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
+      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full my-auto shrink-0 flex flex-col items-center text-center space-y-6 relative">
         <Logo size={68} variant="badge" animated />
 
         <div>
@@ -1984,6 +1986,8 @@
           <FolderOpen size={15} />
           <span>Open folder…</span>
         </button>
+
+        <WelcomeRepositoryScan />
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">

@@ -8,6 +8,7 @@ use crate::engine::commit_signature::{
     verify_commit_signature, verify_tag_signature, CommitSignatureCheck,
 };
 use crate::ipc_error::CommandError;
+use crate::workspace::discovery::{self, LocalRepositoryScan};
 
 /// The dialog is synchronous: it holds its thread until the person answers.
 /// It always ran off the GUI thread on an async runtime worker, where it also
@@ -34,6 +35,40 @@ pub async fn cmd_pick_folder(any_folder: Option<bool>) -> Result<Option<String>,
     })
     .await
     .map_err(|error| format!("The folder picker stopped unexpectedly: {error}"))
+}
+
+/// Finds repositories for the welcome screen. The page names no path: either
+/// the person picks a folder in this command's own dialog, or the common code
+/// folders in the home folder are read. `Ok(None)` is the dialog closed without
+/// a folder. See [`crate::workspace::discovery`] for what the walk reads.
+#[tauri::command(async)]
+pub async fn cmd_find_local_repositories(
+    choose_folder: bool,
+) -> Result<Option<LocalRepositoryScan>, IpcError> {
+    let folder = if choose_folder {
+        match cmd_pick_folder(Some(true)).await? {
+            Some(folder) => Some(folder),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    let scan = off_thread(move || {
+        match folder {
+            Some(folder) => discovery::scan_folder(std::path::Path::new(&folder)),
+            None => discovery::scan_common_folders(),
+        }
+        .map(Some)
+        .map_err(CommandError::plain)
+    });
+    // The walk checks its own deadline between entries; this answers the page
+    // when one read of a stalled network drive never returns.
+    tokio::time::timeout(
+        discovery::SCAN_TIMEOUT + std::time::Duration::from_secs(5),
+        scan,
+    )
+    .await
+    .map_err(|_| IpcError::from("The search took too long. A drive may not be answering."))?
 }
 
 /// Long-running commands are `async fn`, but that alone only moves them off

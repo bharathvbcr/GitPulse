@@ -11,6 +11,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **The welcome screen finds repositories on this computer.** "Find repositories" looks
+  in the common code folders in your home folder, and "Search a folder…" looks in one
+  you pick, up to three folders deep. Nothing is searched until you ask, no program is
+  run in the folders it finds, links are not followed, and on macOS the folders the
+  system protects, such as Desktop, Documents and Downloads, are left out. A found
+  repository opens like any other, with the usual trust question.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
