@@ -586,18 +586,8 @@ pub async fn cmd_set_commit_note(
     note: String,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
-        crate::engine::git_writer::validate_oid(&commit_id)?;
-        let policy = if note.trim().is_empty() {
-            guard(
-                &repo_path,
-                &["git", "notes", "remove", "--ignore-missing", &commit_id],
-            )?
-        } else {
-            guard(
-                &repo_path,
-                &["git", "notes", "add", "-f", "-F", "-", &commit_id],
-            )?
-        };
+        let argv = GitWriter::set_commit_note_argv(&commit_id, &note)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         GitWriter::set_commit_note(&repo_path, &commit_id, &note)?;
         Ok(Guarded { policy, output: () })
     })
@@ -613,11 +603,8 @@ pub async fn cmd_remove_commit_note(
     commit_id: String,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
-        crate::engine::git_writer::validate_oid(&commit_id)?;
-        let policy = guard(
-            &repo_path,
-            &["git", "notes", "remove", "--ignore-missing", &commit_id],
-        )?;
+        let argv = GitWriter::remove_commit_note_argv(&commit_id)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         GitWriter::remove_commit_note(&repo_path, &commit_id)?;
         Ok(Guarded { policy, output: () })
     })

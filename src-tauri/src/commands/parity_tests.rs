@@ -342,6 +342,16 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("delete tag");
     seen.assert_run_as_judged("delete tag", 1);
 
+    for (label, note) in [("write note", "first\nsecond"), ("blank note", " \n")] {
+        let (result, seen) =
+            fx.observe(cmd_set_commit_note(repo.clone(), head.clone(), note.into()));
+        result.expect(label);
+        seen.assert_run_as_judged(label, 1);
+    }
+    let (result, seen) = fx.observe(cmd_remove_commit_note(repo.clone(), head.clone()));
+    result.expect("remove note");
+    seen.assert_run_as_judged("remove note", 1);
+
     let (result, seen) = fx.observe(cmd_push_tag(
         repo.clone(),
         "origin".into(),

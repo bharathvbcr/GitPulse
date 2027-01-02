@@ -50,6 +50,8 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_delete_tag", ["delete_tag_argv"], "delete_tag", ["delete_tag_argv"]],
   ["cmd_push_tag", ["push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
   ["cmd_delete_remote_tag", ["delete_remote_tag_argv"], "delete_remote_tag", ["delete_remote_tag_argv"]],
+  ["cmd_set_commit_note", ["set_commit_note_argv"], "set_commit_note", ["set_commit_note_argv"]],
+  ["cmd_remove_commit_note", ["remove_commit_note_argv"], "remove_commit_note", ["remove_commit_note_argv"]],
   ["cmd_commit_graph_write", ["commit_graph_write_argv"], "commit_graph_write_checked", ["commit_graph_write_argv"]],
   ["cmd_publish_release",["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
   ["cmd_stage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
