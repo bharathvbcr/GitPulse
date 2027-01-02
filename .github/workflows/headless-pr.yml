@@ -111,4 +111,4 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: false
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # A pull request reads the layer cache and never fills it (docs/CI.md).
