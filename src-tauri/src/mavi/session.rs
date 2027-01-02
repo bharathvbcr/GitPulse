@@ -4720,6 +4720,86 @@ mod signing_tests {
     }
 }
 
+/// Minimal harness for `src-tauri/benches/mavi_ttft.rs` to drive
+/// [`Session::process`] in-process without widening internal session types.
+#[doc(hidden)]
+pub mod bench_support {
+    use super::*;
+    use std::time::Instant;
+
+    pub struct BenchSession {
+        _session: Arc<Session>,
+        tx: Option<mpsc::Sender<Msg>>,
+        _ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<super::super::codex::BackendControl>,
+    }
+
+    impl BenchSession {
+        pub fn new(
+            on_event: impl Fn(Vec<Value>, Instant) + Send + Sync + 'static,
+        ) -> Result<Self, String> {
+            let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let emit: Emit = Arc::new(move |name, payload| {
+                if name == EVENT {
+                    let at = Instant::now();
+                    let entries = payload
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !entries.is_empty() {
+                        on_event(entries, at);
+                    }
+                }
+            });
+            let (session, tx) = Session::new_backend_session(
+                "mavi-ttft-bench".into(),
+                MaviBackend::Claude,
+                MaviTarget::Local {
+                    root: "/tmp/mavi-ttft-bench".into(),
+                },
+                "ask".into(),
+                None,
+                emit,
+                None,
+                ctrl_tx,
+                ThreadTies::default(),
+            )?;
+            Ok(Self {
+                _session: session,
+                tx: Some(tx),
+                _ctrl_rx: ctrl_rx,
+            })
+        }
+
+        pub fn send_note(&self, line: String) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(Msg::Note(line));
+            }
+        }
+
+        pub fn send_line(&self, line: String) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(Msg::Line(line));
+            }
+        }
+
+        pub fn drain(&self) {
+            if let Some(tx) = &self.tx {
+                let (done_tx, done_rx) = mpsc::channel();
+                if tx.send(Msg::Drained(done_tx)).is_ok() {
+                    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    impl Drop for BenchSession {
+        fn drop(&mut self) {
+            self.tx.take();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
