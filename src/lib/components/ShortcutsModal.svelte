@@ -52,7 +52,7 @@
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
 
-  function scopeFor(spec: KeybindingSpec): KeyActionScope {
+  function scopeFor(spec: KeybindingSpec): Exclude<KeyActionScope, "leader"> {
     return spec.scope === "leader" ? "global" : spec.scope;
   }
 

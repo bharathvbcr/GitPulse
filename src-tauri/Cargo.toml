@@ -505,6 +505,18 @@ required-features = ["gui"]
 name = "rebase_range"
 required-features = ["gui"]
 
+[[test]]
+name = "cross_agent_collision_guard"
+required-features = ["gui"]
+
+[[test]]
+name = "mavi_first_token_flush"
+required-features = ["gui"]
+
+[[test]]
+name = "mavi_ssh_relay"
+required-features = ["gui"]
+
 [[example]]
 name = "waylode-semantic-collision"
 path = "examples/waylode-semantic-collision.rs"
@@ -636,6 +648,7 @@ test = false
 name = "command_timings"
 harness = false
 test = false
+required-features = ["gui"]
 
 [[bench]]
 name = "terminal_pty"
@@ -835,6 +848,7 @@ test = false
 name = "mavi_ttft"
 harness = false
 test = false
+required-features = ["gui"]
 
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]

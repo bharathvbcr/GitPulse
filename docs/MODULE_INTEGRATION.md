@@ -64,7 +64,7 @@ flowchart TD
     subgraph WaylodeHost["Waylode Desktop Host"]
         direction TB
         UIHost["Svelte 5 UI (Work · Manvi · Code · History · Insights)"]
-        RustIPC["Rust Core (659 Handlers, Tauri 2 IPC)"]
+        RustIPC["Rust Core (662 Handlers, Tauri 2 IPC)"]
         InProcessReaders["In-process Vendored Readers (20 crates)<br/>(<code>src-tauri/vendored/</code>)"]
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
