@@ -1054,12 +1054,11 @@ fn build_tail_patch(
         if c.parent_ids.len() > 1 {
             return None;
         }
-        if idx + 1 < t_out {
-            if c.parent_ids.first().map(String::as_str)
+        if idx + 1 < t_out
+            && c.parent_ids.first().map(String::as_str)
                 != Some(new_tail_commits[idx + 1].id.as_str())
-            {
-                return None;
-            }
+        {
+            return None;
         }
     }
 

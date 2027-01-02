@@ -732,9 +732,7 @@ pub(crate) fn coarsen_history_bounded(
             }
         }
     }
-    for idx in local_n..total_n {
-        has_external_or_bad_parent[idx] = true;
-    }
+    has_external_or_bad_parent[local_n..total_n].fill(true);
 
     // 3. Identify protected commits and the pinned mainline chain.
     let mut protected = vec![false; total_n];
@@ -743,9 +741,7 @@ pub(crate) fn coarsen_history_bounded(
             protected[i] = true;
         }
     }
-    for idx in local_n..total_n {
-        protected[idx] = true;
-    }
+    protected[local_n..total_n].fill(true);
     if let Some(h) = head_id {
         if let Some(&idx) = row_of.get(h) {
             protected[idx] = true;
