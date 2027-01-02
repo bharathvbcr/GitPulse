@@ -198,11 +198,14 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
     // Live footprint soak + reproducible competitor parity, startup, and terminal E2E release capture harnesses.
     expect(tier2).toMatch(/node scripts\/bench-idle-soak\.mjs --live-footprint/);
-    expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs/);
+    expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs[^\n]*--require-waylode/);
     expect(tier2).toMatch(/node scripts\/bench-startup\.mjs/);
     expect(tier2).toMatch(/node scripts\/bench-terminal-e2e\.mjs[^\n]*--rounds 7[^\n]*--refresh 60/);
     const tier1Job = workflow.slice(workflow.indexOf("\njobs:"), tier2Start);
     expect(tier1Job).not.toMatch(/bench-terminal-e2e\.mjs/);
+
+    expect(tier2).toMatch(/node scripts\/perf-snapshot\.mjs[\s\S]*?--require-parity/);
+    expect(tier1).toMatch(/node scripts\/perf-snapshot\.mjs/);
 
     // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and native Rust interleaved runner env vars.
     expect(tier2).toMatch(/git-town_macos_arm_64\.tar\.gz/);

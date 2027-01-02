@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `campaign`, `workspace`, `pr`, `policy`, `update`, `a2a`).
+//! Unified `waylode` CLI dispatch (`status`, `commit-graph`, `doctor`, `open`, `worktree`, `daemon`, `campaign`, `workspace`, `pr`, `policy`, `update`, `a2a`).
 
 pub mod a2a;
 pub mod best_of_n;
 pub mod campaign;
+pub mod commit_graph;
 pub mod conflict;
 pub mod daemon;
 pub mod doctor;
@@ -26,6 +27,11 @@ use std::io::Write;
 pub enum CliCommand {
     Status {
         repo: Option<String>,
+        json: bool,
+    },
+    CommitGraph {
+        repo: Option<String>,
+        limit: usize,
         json: bool,
     },
     Doctor {
@@ -68,6 +74,19 @@ USAGE:
 OPTIONS:
     --repo <path>    Repository path (defaults to current git checkout if any)
     --json           Emit machine-readable JSON
+    -h, --help       Print this help message
+";
+
+const COMMIT_GRAPH_USAGE: &str = "\
+waylode commit-graph — Walk history, solve commit-graph lanes, and encode wire payload
+
+USAGE:
+    waylode commit-graph [--repo <path>] [--limit <n>] [--json]
+
+OPTIONS:
+    --repo <path>    Repository path (defaults to current git checkout if any)
+    --limit <n>      Maximum commits to walk and solve (default: 2000)
+    --json           Emit machine-readable JSON summary
     -h, --help       Print this help message
 ";
 
@@ -135,6 +154,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
     let rest = &args[1..];
     match first {
         "status" => Some(parse_status(rest)),
+        "commit-graph" => Some(parse_commit_graph(rest)),
         "doctor" => Some(parse_doctor(rest)),
         "open" => Some(parse_open(rest)),
         "worktree" => Some(Ok(CliCommand::Worktree {
@@ -192,6 +212,68 @@ fn parse_status(args: &[OsString]) -> Result<CliCommand, String> {
         i += 1;
     }
     Ok(CliCommand::Status { repo, json })
+}
+
+fn parse_commit_graph(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut repo: Option<String> = None;
+    let mut limit = commit_graph::DEFAULT_LIMIT;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode commit-graph`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(COMMIT_GRAPH_USAGE)),
+            "--json" => json = true,
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = &arg["--repo=".len()..];
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            "--limit" => {
+                let raw = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--limit` requires a positive integer".to_string())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--limit` value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("`--limit` must be greater than zero".to_string());
+                }
+                limit = parsed;
+                i += 1;
+            }
+            _ if arg.starts_with("--limit=") => {
+                let raw = &arg["--limit=".len()..];
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--limit=` value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("`--limit` must be greater than zero".to_string());
+                }
+                limit = parsed;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option `{other}` for `waylode commit-graph`"
+                ))
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::CommitGraph { repo, limit, json })
 }
 
 fn parse_doctor(args: &[OsString]) -> Result<CliCommand, String> {
@@ -402,6 +484,9 @@ fn run(cmd: CliCommand) -> i32 {
             0
         }
         CliCommand::Status { repo, json } => status::run(repo.as_deref(), json),
+        CliCommand::CommitGraph { repo, limit, json } => {
+            commit_graph::run(repo.as_deref(), limit, json)
+        }
         CliCommand::Doctor { fix, json } => doctor::run(fix, json),
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
@@ -487,6 +572,41 @@ mod tests {
         );
         assert!(matches!(
             parse_args(&os(&["status", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_commit_graph_options() {
+        assert_eq!(
+            parse_args(&os(&[
+                "commit-graph",
+                "--repo",
+                "/tmp/r",
+                "--limit",
+                "2000",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::CommitGraph {
+                repo: Some("/tmp/r".into()),
+                limit: 2000,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["commit-graph", "--repo=/tmp/r2", "--limit=500"])),
+            Some(Ok(CliCommand::CommitGraph {
+                repo: Some("/tmp/r2".into()),
+                limit: 500,
+                json: false,
+            }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["commit-graph", "--limit", "0"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["commit-graph", "--bogus"])),
             Some(Err(_))
         ));
     }

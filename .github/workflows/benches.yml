@@ -234,6 +234,31 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
 
+      - name: Build schema-2 CI-attested telemetry snapshot
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bench-snapshots
+          if [[ "${{ matrix.runner_class }}" == "macos-latest" ]]; then
+            node scripts/perf-snapshot.mjs \
+              --results "$GITPULSE_BENCH_JSON_DIR" \
+              --out "bench-snapshots/${{ matrix.runner_class }}.json" \
+              --counter-only \
+              --github-run-id "${{ github.run_id }}" \
+              --github-sha "${{ github.sha }}" \
+              --runner-name "${{ runner.name }}" \
+              --runner-class "${{ matrix.runner_class }}"
+          else
+            node scripts/perf-snapshot.mjs \
+              --results "$GITPULSE_BENCH_JSON_DIR" \
+              --out "bench-snapshots/${{ matrix.runner_class }}.json" \
+              --github-run-id "${{ github.run_id }}" \
+              --github-sha "${{ github.sha }}" \
+              --runner-name "${{ runner.name }}" \
+              --runner-class "${{ matrix.runner_class }}"
+          fi
+
       - name: Upload bench reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,6 +266,14 @@ jobs:
           name: bench-${{ matrix.os }}
           path: bench-results/**/*.json
           if-no-files-found: error
+
+      - name: Upload schema-2 telemetry snapshot
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-snapshot-${{ matrix.runner_class }}
+          path: bench-snapshots/*.json
+          if-no-files-found: ignore
 
       # Every matrix entry maps to a committed baseline. A missing baseline
       # fails the job unless an explicit workflow_dispatch run enables
@@ -414,7 +447,7 @@ jobs:
           mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
           failed=0
           echo "::group::bench-competitor-parity"
-          node scripts/bench-competitor-parity.mjs --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          node scripts/bench-competitor-parity.mjs --require-waylode --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
           echo "::endgroup::"
           echo "::group::bench-startup"
           node scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
@@ -423,6 +456,21 @@ jobs:
           node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 60 --json "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.md" --compare docs/perf-data/waylode-term-e2e-release-60hz.json || failed=1
           echo "::endgroup::"
           exit "$failed"
+
+      - name: Build schema-2 CI-attested telemetry snapshot (dedicated-macos-aarch64)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/perf-snapshot.mjs \
+            --results "$GITPULSE_BENCH_JSON_DIR" \
+            --parity "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" \
+            --require-parity \
+            --out "$WAYLODE_DEDICATED_REPORTS_DIR/dedicated-macos-aarch64.json" \
+            --github-run-id "${{ github.run_id }}" \
+            --github-sha "${{ github.sha }}" \
+            --runner-name "${{ runner.name }}" \
+            --runner-class "dedicated-macos-aarch64"
 
       - name: Upload dedicated macOS bench and parity reports
         if: always()
