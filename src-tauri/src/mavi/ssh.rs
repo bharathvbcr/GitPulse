@@ -228,7 +228,7 @@ pub(crate) fn remote_script(dir: &str, before: &str, program: &str, args: &[Stri
 pub(crate) const REMOTE_UP_MARK: &str = "MAVI_UP";
 
 /// Handshake line printed by the detachable remote session relay when a client
-/// bridge attaches: `MAVI_RELAY_ATTACHED started`, `MAVI_RELAY_ATTACHED live`,
+/// bridge attaches: `MAVI_RELAY_ATTACHED started`, `MAVI_RELAY_ATTACHED live <input lines received>`,
 /// `MAVI_RELAY_ATTACHED respawned`, or `MAVI_RELAY_ATTACHED exited <code>`.
 pub(crate) const RELAY_ATTACHED_PREFIX: &str = "MAVI_RELAY_ATTACHED ";
 
@@ -285,8 +285,9 @@ pub(crate) fn parse_relay_seq_line(line: &str) -> Option<(u64, &str)> {
 pub(crate) enum RelayAttachState {
     /// A brand-new relay was created on initial start.
     Started,
-    /// Reattached to an existing live relay without killing the agent.
-    Live,
+    /// Reattached to an existing live relay without killing the agent. With how
+    /// many lines of input that relay passed to it so far, when it says so.
+    Live(Option<u64>),
     /// Previous relay was gone; a fresh relay was spawned with `--resume`.
     Respawned,
     /// Remote agent had already exited; remaining lines will replay then exit.
@@ -299,7 +300,9 @@ pub(crate) fn parse_relay_attached(line: &str) -> Option<RelayAttachState> {
     if rest == "started" {
         Some(RelayAttachState::Started)
     } else if rest == "live" {
-        Some(RelayAttachState::Live)
+        Some(RelayAttachState::Live(None))
+    } else if let Some(received) = rest.strip_prefix("live ") {
+        Some(RelayAttachState::Live(received.trim().parse().ok()))
     } else if rest == "respawned" {
         Some(RelayAttachState::Respawned)
     } else if let Some(code_str) = rest.strip_prefix("exited ") {
@@ -374,6 +377,13 @@ const AGENT_RECORDS: &str = concat!(
 /// is still running and could not be stopped.
 pub(crate) const EXIT_AGENT_LEFT: i32 = 93;
 
+/// The exit code of a reconnect that found the relay of another thread in its
+/// place. Not 255, so that the thread ends instead of trying again.
+pub(crate) const EXIT_TAKEN_OVER: i32 = 92;
+
+/// How much of an ended agent's stderr a relay hands to the client.
+const ERR_TAIL_BYTES: u32 = 16 * 1024;
+
 /// The remote command that starts `agent`. A dropped connection does not end
 /// the agent it carried (there is no terminal to hang up, and the host may not
 /// notice for hours), so an earlier agent of the same conversation is ended
@@ -433,11 +443,14 @@ pub(crate) fn remote_agent_command_with_hook(
 ///
 /// - On a first start (`announce` unset) a relay that an earlier thread left for
 ///   `agent.conversation` is ended, and a fresh one started.
+/// - A reconnect that finds the relay of another thread there leaves it alone and
+///   ends with [`EXIT_TAKEN_OVER`].
 /// - If a live relay already exists for a reconnect, this atomically takes over the client bridge without calling `mavi_sweep`, preserving the
 ///   running `program` process, and replays buffered NDJSON lines with
 ///   `seq > relay.after_seq`.
 /// - If the relay already exited, remaining lines after `relay.after_seq` are
-///   replayed, the session directory is cleaned up, and the bridge exits with
+///   replayed, then the end of its stderr, the session directory is cleaned up,
+///   and the bridge exits with
 ///   the agent's exit code.
 /// - Otherwise a fresh detached relay supervisor is started with `umask 077`
 ///   (`0700` dirs, `0600` files/FIFOs), holding `in.fifo` open read-write so an
@@ -482,16 +495,15 @@ pub(crate) fn remote_relay_command(
     let respawn_state = if announce { "respawned" } else { "started" };
     // A first start never takes up a relay an earlier thread left: that agent
     // keeps the mode, model and arguments it was started with, whatever this
-    // start asked for. The supervisor ends before the directory is made anew,
-    // since it removes the directory as it goes.
-    let end_earlier = if announce {
-        ""
-    } else {
-        concat!(
-            r#"if [ "$mavi_state" != none ]; then mavi_takeover; "#,
-            r#"if [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_p=$mavi_rp; mavi_i=$mavi_ri; kill -TERM "$mavi_p" 2>/dev/null; mavi_wait 15 || { kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10; }; fi; "#,
-            r#"mkdir -p "$mavi_lock" && chmod 700 "$mavi_sdir" || exit 98; printf '%s %s\n' "$$" "$(mavi_id "$$")" >"$mavi_lock/pid"; mavi_state=none; fi; "#,
+    // start asked for. A reconnect takes up only its own thread's: with another
+    // thread's, the agent would run in that one's mode, and its lines would be
+    // numbered from that one's start.
+    let earlier_relay = if announce {
+        format!(
+            r#"if {{ [ "$mavi_state" != none ] || [ -n "$mavi_sup" ]; }} && [ "$mavi_mo" != "$mavi_owner" ]; then mavi_unlock; {drain_signin}echo "Another Waylode thread took this conversation over on this host, so this one was not connected to it again." >&2; exit {EXIT_TAKEN_OVER}; fi; "#
         )
+    } else {
+        "mavi_state=none; ".to_owned()
     };
 
     // Single-line POSIX sh script (safe under in_sh for csh/fish login shells).
@@ -509,18 +521,25 @@ pub(crate) fn remote_relay_command(
             r#"mavi_takeover() {{ if [ -f "$mavi_sdir/bridge.pid" ]; then read -r mavi_obp mavi_obi mavi_oip mavi_oii 2>/dev/null <"$mavi_sdir/bridge.pid"; if [ -n "$mavi_oip" ] && [ "$(mavi_id "$mavi_oip")" = "$mavi_oii" ]; then kill -TERM "$mavi_oip" 2>/dev/null; fi; if [ -n "$mavi_obp" ] && [ "$mavi_obp" != "$$" ] && [ "$(mavi_id "$mavi_obp")" = "$mavi_obi" ]; then kill -TERM "$mavi_obp" 2>/dev/null; fi; fi; }}; "#,
             // Helper to emit buffered lines with seq > mavi_last from a log file.
             r#"mavi_replay_file() {{ [ -f "$1" ] || return 0; while IFS= read -r mavi_rl; do mavi_rs=${{mavi_rl%%"$mavi_tab"*}}; if [ "$mavi_rs" -gt "$mavi_last" ] 2>/dev/null; then mavi_last=$mavi_rs; printf '{seq_pfx}%s:%s\n' "$mavi_rs" "${{mavi_rl#*"$mavi_tab"}}"; fi; done <"$1"; }}; "#,
+            // Helper to hand the end of what the agent said on stderr to the client, before it is deleted.
+            r#"mavi_errors() {{ tail -c {err_tail} "$mavi_sdir/err.log" >&2 2>/dev/null; }}; "#,
             // Check whether an existing relay for this conversation is live or exited.
-            r#"mavi_state=none; mavi_exit_code=; "#,
-            r#"if [ -f "$mavi_sdir/meta" ]; then read -r mavi_ap mavi_ai mavi_rp mavi_ri mavi_mo mavi_mn 2>/dev/null <"$mavi_sdir/meta"; if [ "$mavi_mn" = "$mavi_node" ] && [ -n "$mavi_ap" ] && [ "$(mavi_id "$mavi_ap")" = "$mavi_ai" ] && [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_state=live; elif [ -f "$mavi_sdir/exit.code" ]; then read -r mavi_exit_code 2>/dev/null <"$mavi_sdir/exit.code"; mavi_state=exited; fi; fi; "#,
-            r#"{end_earlier}"#,
+            r#"mavi_state=none; mavi_exit_code=; mavi_sup=; "#,
+            r#"if [ -f "$mavi_sdir/meta" ]; then read -r mavi_ap mavi_ai mavi_rp mavi_ri mavi_mo mavi_mn 2>/dev/null <"$mavi_sdir/meta"; if [ "$mavi_mn" = "$mavi_node" ] && [ -n "$mavi_ap" ] && [ "$(mavi_id "$mavi_ap")" = "$mavi_ai" ] && [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_state=live; elif [ -f "$mavi_sdir/exit.code" ]; then read -r mavi_exit_code 2>/dev/null <"$mavi_sdir/exit.code"; mavi_state=exited; fi; if [ "$mavi_mn" = "$mavi_node" ] && [ -n "$mavi_rp" ] && [ "$(mavi_id "$mavi_rp")" = "$mavi_ri" ]; then mavi_sup=1; fi; fi; "#,
+            r#"{earlier_relay}"#,
+            // A supervisor whose relay is not taken up ends before the directory is made
+            // anew, since it removes the directory as it goes. It can outlive its agent:
+            // until it has written exit.code, the state is none.
+            r#"if [ "$mavi_state" = none ] && [ -n "$mavi_sup" ]; then mavi_takeover; mavi_p=$mavi_rp; mavi_i=$mavi_ri; kill -TERM "$mavi_p" 2>/dev/null; mavi_wait 15 || {{ kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10; }}; "#,
+            r#"mkdir -p "$mavi_lock" && chmod 700 "$mavi_sdir" || exit 98; printf '%s %s\n' "$$" "$(mavi_id "$$")" >"$mavi_lock/pid"; fi; "#,
             // Case B: relay already exited -> drain remaining output, clean up, exit with code.
-            r#"if [ "$mavi_state" = exited ]; then mavi_unlock; {drain_signin}printf '{att_pfx}exited %s\n' "${{mavi_exit_code:-1}}"; {up}mavi_last=$mavi_after; mavi_replay_file "$mavi_sdir/out.0.log"; mavi_replay_file "$mavi_sdir/out.1.log"; rm -rf "$mavi_sdir" 2>/dev/null; exit "${{mavi_exit_code:-1}}"; fi; "#,
+            r#"if [ "$mavi_state" = exited ]; then mavi_unlock; {drain_signin}printf '{att_pfx}exited %s\n' "${{mavi_exit_code:-1}}"; {up}mavi_last=$mavi_after; mavi_replay_file "$mavi_sdir/out.0.log"; mavi_replay_file "$mavi_sdir/out.1.log"; mavi_errors; rm -rf "$mavi_sdir" 2>/dev/null; exit "${{mavi_exit_code:-1}}"; fi; "#,
             // Case C: no live relay -> sweep stale records, wait for signin if any, start detached relay supervisor.
-            r#"if [ "$mavi_state" = none ]; then mavi_takeover; rm -f "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" "$mavi_sdir/out.0.log" "$mavi_sdir/out.1.log" "$mavi_sdir/err.log" "$mavi_sdir/meta" "$mavi_sdir/exit.code" "$mavi_sdir/bridge.pid" "$mavi_sdir/gen"; "#,
+            r#"if [ "$mavi_state" = none ]; then mavi_takeover; rm -f "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" "$mavi_sdir/out.0.log" "$mavi_sdir/out.1.log" "$mavi_sdir/err.log" "$mavi_sdir/meta" "$mavi_sdir/exit.code" "$mavi_sdir/bridge.pid" "$mavi_sdir/gen" "$mavi_sdir/in.count"; "#,
             r#"mavi_sweep; [ -z "$mavi_left" ] || {{ mavi_unlock; echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {exit_left}; }}; "#,
             // Exported here, so that the detached agent below inherits it.
             r#"{push_gate}{wait_signin}"#,
-            r#"mkfifo "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" || {{ mavi_unlock; exit 98; }}; : >"$mavi_sdir/out.1.log"; : >"$mavi_sdir/err.log"; printf '0\n' >"$mavi_sdir/gen"; "#,
+            r#"mkfifo "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" || {{ mavi_unlock; exit 98; }}; : >"$mavi_sdir/out.1.log"; : >"$mavi_sdir/err.log"; : >"$mavi_sdir/in.count"; printf '0\n' >"$mavi_sdir/gen"; "#,
             // Start detached relay supervisor (no SSH FDs inherited; ignores HUP/PIPE).
             r#"( trap '' HUP PIPE; exec </dev/null >/dev/null 2>/dev/null; exec 3<>"$mavi_sdir/in.fifo"; "#,
             // Bounded sequence-numbered log writer reading out.fifo. A relay that replaces a
@@ -528,13 +547,14 @@ pub(crate) fn remote_relay_command(
             r#"( trap '' HUP PIPE; exec 3<&-; mavi_seq=$mavi_after; mavi_bytes=0; mavi_gen=0; while IFS= read -r mavi_line; do mavi_seq=$((mavi_seq+1)); printf '%s\t%s\n' "$mavi_seq" "$mavi_line" >>"$mavi_sdir/out.1.log"; mavi_bytes=$((mavi_bytes+${{#mavi_line}}+16)); if [ "$mavi_bytes" -ge "$mavi_half" ]; then mv -f "$mavi_sdir/out.1.log" "$mavi_sdir/out.0.log"; : >"$mavi_sdir/out.1.log"; mavi_gen=$((mavi_gen+1)); printf '%s\n' "$mavi_gen" >"$mavi_sdir/gen.tmp" && mv -f "$mavi_sdir/gen.tmp" "$mavi_sdir/gen"; mavi_bytes=0; fi; done <"$mavi_sdir/out.fifo" ) & mavi_lpid=$!; "#,
             // Start the agent reading in.fifo and writing out.fifo.
             r#"( trap '' HUP; exec 3<&-; exec {cmd} <"$mavi_sdir/in.fifo" >"$mavi_sdir/out.fifo" 2>>"$mavi_sdir/err.log" ) & mavi_apid=$!; "#,
-            r#"mavi_aid=$(mavi_id "$mavi_apid"); mavi_rpid=$(sh -c 'echo $PPID'); mavi_rid=$(mavi_id "$mavi_rpid"); "#,
+            r#"mavi_aid=$(mavi_id "$mavi_apid"); [ "$mavi_aid" != gone ] || mavi_aid=; mavi_rpid=$(sh -c 'echo $PPID'); mavi_rid=$(mavi_id "$mavi_rpid"); "#,
             r#"printf '%s %s %s %s\n' "$mavi_apid" "$mavi_owner" "$mavi_node" "${{mavi_aid:-unknown}}" >"$mavi_d/.a.$$" && mv -f "$mavi_d/.a.$$" "$mavi_d/$mavi_conv.agent"; "#,
             r#"printf '%s %s %s %s\n' "$mavi_rpid" "$mavi_owner" "$mavi_node" "${{mavi_rid:-unknown}}" >"$mavi_d/.r.$$" && mv -f "$mavi_d/.r.$$" "$mavi_d/$mavi_conv.relay.agent"; "#,
             r#"printf '%s %s %s %s %s %s\n' "$mavi_apid" "${{mavi_aid:-unknown}}" "$mavi_rpid" "${{mavi_rid:-unknown}}" "$mavi_owner" "$mavi_node" >"$mavi_sdir/meta.tmp" && mv -f "$mavi_sdir/meta.tmp" "$mavi_sdir/meta"; "#,
             r#"trap 'kill -TERM "$mavi_apid" "$mavi_lpid" 2>/dev/null; sleep 0.2 2>/dev/null || sleep 1; kill -KILL "$mavi_apid" "$mavi_lpid" 2>/dev/null; rm -f "$mavi_d/$mavi_conv.agent" "$mavi_d/$mavi_conv.relay.agent"; rm -rf "$mavi_sdir" 2>/dev/null; exit 0' TERM INT; "#,
             // Supervisor loop: watch agent liveness and idle detach grace timeout.
-            r#"mavi_det=; while [ "$(mavi_id "$mavi_apid")" = "$mavi_aid" ]; do mavi_att=0; if [ -f "$mavi_sdir/bridge.pid" ]; then read -r mavi_bp mavi_bi mavi_ip mavi_ii 2>/dev/null <"$mavi_sdir/bridge.pid"; [ -n "$mavi_bp" ] && [ "$(mavi_id "$mavi_bp")" = "$mavi_bi" ] && mavi_att=1; fi; if [ "$mavi_att" = 1 ]; then mavi_det=; else mavi_now=$(date +%s 2>/dev/null || echo 0); [ -n "$mavi_det" ] || mavi_det=$mavi_now; if [ $((mavi_now - mavi_det)) -ge "$mavi_grace" ]; then kill -TERM "$mavi_apid" 2>/dev/null; sleep 0.5 2>/dev/null || sleep 1; kill -KILL "$mavi_apid" "$mavi_lpid" 2>/dev/null; rm -f "$mavi_d/$mavi_conv.agent" "$mavi_d/$mavi_conv.relay.agent"; rm -rf "$mavi_sdir" 2>/dev/null; exit 0; fi; fi; sleep "$mavi_poll" 2>/dev/null || sleep 1; done; "#,
+            // An agent that ended at once has no identity left to compare.
+            r#"mavi_det=; while [ -n "$mavi_aid" ] && [ "$(mavi_id "$mavi_apid")" = "$mavi_aid" ]; do mavi_att=0; if [ -f "$mavi_sdir/bridge.pid" ]; then read -r mavi_bp mavi_bi mavi_ip mavi_ii 2>/dev/null <"$mavi_sdir/bridge.pid"; [ -n "$mavi_bp" ] && [ "$(mavi_id "$mavi_bp")" = "$mavi_bi" ] && mavi_att=1; fi; if [ "$mavi_att" = 1 ]; then mavi_det=; else mavi_now=$(date +%s 2>/dev/null || echo 0); [ -n "$mavi_det" ] || mavi_det=$mavi_now; if [ $((mavi_now - mavi_det)) -ge "$mavi_grace" ]; then kill -TERM "$mavi_apid" 2>/dev/null; sleep 0.5 2>/dev/null || sleep 1; kill -KILL "$mavi_apid" "$mavi_lpid" 2>/dev/null; rm -f "$mavi_d/$mavi_conv.agent" "$mavi_d/$mavi_conv.relay.agent"; rm -rf "$mavi_sdir" 2>/dev/null; exit 0; fi; fi; sleep "$mavi_poll" 2>/dev/null || sleep 1; done; "#,
             r#"wait "$mavi_apid"; mavi_ec=$?; wait "$mavi_lpid" 2>/dev/null; printf '%s\n' "$mavi_ec" >"$mavi_sdir/exit.code.tmp" && mv -f "$mavi_sdir/exit.code.tmp" "$mavi_sdir/exit.code"; rm -f "$mavi_d/$mavi_conv.agent" "$mavi_d/$mavi_conv.relay.agent"; "#,
             // Keep exited session dir around up to grace_secs so a reattaching client can drain output and exit.code.
             r#"mavi_det=$(date +%s 2>/dev/null || echo 0); while [ -d "$mavi_sdir" ]; do mavi_now=$(date +%s 2>/dev/null || echo 0); [ $((mavi_now - mavi_det)) -ge "$mavi_grace" ] && {{ rm -rf "$mavi_sdir" 2>/dev/null; break; }}; sleep "$mavi_poll" 2>/dev/null || sleep 1; done ) & "#,
@@ -547,15 +567,17 @@ pub(crate) fn remote_relay_command(
             r#"mavi_unlock; "#,
             r#"mavi_bye() {{ [ -n "$mavi_ipid" ] && kill -TERM "$mavi_ipid" 2>/dev/null; if [ -f "$mavi_sdir/bridge.pid" ]; then read -r mavi_cb mavi_cbi mavi_ci mavi_cii 2>/dev/null <"$mavi_sdir/bridge.pid"; [ "$mavi_cb" = "$mavi_bp" ] && rm -f "$mavi_sdir/bridge.pid"; fi; }}; "#,
             r#"trap 'mavi_bye; exit 0' TERM INT HUP PIPE; "#,
-            r#"printf '{att_pfx}%s\n' "$mavi_state"; {up}"#,
-            // Background stdin forwarder: dup SSH stdin to FD 5 (POSIX & redirects FD 0 to /dev/null), copy to in.fifo, signal bridge on EOF.
-            r#"exec 5<&0; ( while IFS= read -r mavi_il <&5; do printf '%s\n' "$mavi_il" >>"$mavi_sdir/in.fifo"; done; kill -TERM "$mavi_bp" 2>/dev/null ) & mavi_ipid=$!; exec 5<&-; "#,
+            // A live relay says how many input lines reached the agent, so that the client
+            // sends the rest again.
+            r#"mavi_got=; [ "$mavi_state" != live ] || mavi_got=" $(wc -c <"$mavi_sdir/in.count" | tr -d " ")"; printf '{att_pfx}%s%s\n' "$mavi_state" "$mavi_got"; {up}"#,
+            // Background stdin forwarder: dup SSH stdin to FD 5 (POSIX & redirects FD 0 to /dev/null), copy to in.fifo (one byte in in.count for each line), signal bridge on EOF.
+            r#"exec 5<&0; ( while IFS= read -r mavi_il <&5; do printf '%s\n' "$mavi_il" >>"$mavi_sdir/in.fifo" && printf . >>"$mavi_sdir/in.count"; done; kill -TERM "$mavi_bp" 2>/dev/null ) & mavi_ipid=$!; exec 5<&-; "#,
             r#"mavi_ii=$(mavi_id "$mavi_ipid"); printf '%s %s %s %s\n' "$mavi_bp" "$mavi_bi" "$mavi_ipid" "$mavi_ii" >"$mavi_sdir/bridge.pid.tmp" && mv -f "$mavi_sdir/bridge.pid.tmp" "$mavi_sdir/bridge.pid"; "#,
             // Foreground output tailer: replay out.0.log then tail out.1.log via FD 4 with rotation + exit detection.
             r#"mavi_last=$mavi_after; read -r mavi_cgen 2>/dev/null <"$mavi_sdir/gen"; exec 4<"$mavi_sdir/out.1.log"; mavi_replay_file "$mavi_sdir/out.0.log"; mavi_part=; "#,
             r#"while :; do while IFS= read -r mavi_rl <&4; do if [ -n "$mavi_part" ]; then mavi_rl="$mavi_part$mavi_rl"; mavi_part=; fi; mavi_rs=${{mavi_rl%%"$mavi_tab"*}}; if [ "$mavi_rs" -gt "$mavi_last" ] 2>/dev/null; then mavi_last=$mavi_rs; printf '{seq_pfx}%s:%s\n' "$mavi_rs" "${{mavi_rl#*"$mavi_tab"}}"; fi; done; [ -n "$mavi_rl" ] && mavi_part="$mavi_part$mavi_rl"; "#,
             r#"read -r mavi_ngen 2>/dev/null <"$mavi_sdir/gen"; if [ "$mavi_ngen" != "$mavi_cgen" ]; then while IFS= read -r mavi_rl <&4; do if [ -n "$mavi_part" ]; then mavi_rl="$mavi_part$mavi_rl"; mavi_part=; fi; mavi_rs=${{mavi_rl%%"$mavi_tab"*}}; if [ "$mavi_rs" -gt "$mavi_last" ] 2>/dev/null; then mavi_last=$mavi_rs; printf '{seq_pfx}%s:%s\n' "$mavi_rs" "${{mavi_rl#*"$mavi_tab"}}"; fi; done; exec 4<"$mavi_sdir/out.1.log"; mavi_cgen=$mavi_ngen; continue; fi; "#,
-            r#"if [ -f "$mavi_sdir/exit.code" ]; then while IFS= read -r mavi_rl <&4; do if [ -n "$mavi_part" ]; then mavi_rl="$mavi_part$mavi_rl"; mavi_part=; fi; mavi_rs=${{mavi_rl%%"$mavi_tab"*}}; if [ "$mavi_rs" -gt "$mavi_last" ] 2>/dev/null; then mavi_last=$mavi_rs; printf '{seq_pfx}%s:%s\n' "$mavi_rs" "${{mavi_rl#*"$mavi_tab"}}"; fi; done; read -r mavi_ec 2>/dev/null <"$mavi_sdir/exit.code"; mavi_bye; rm -rf "$mavi_sdir" 2>/dev/null; exit "${{mavi_ec:-0}}"; fi; "#,
+            r#"if [ -f "$mavi_sdir/exit.code" ]; then while IFS= read -r mavi_rl <&4; do if [ -n "$mavi_part" ]; then mavi_rl="$mavi_part$mavi_rl"; mavi_part=; fi; mavi_rs=${{mavi_rl%%"$mavi_tab"*}}; if [ "$mavi_rs" -gt "$mavi_last" ] 2>/dev/null; then mavi_last=$mavi_rs; printf '{seq_pfx}%s:%s\n' "$mavi_rs" "${{mavi_rl#*"$mavi_tab"}}"; fi; done; read -r mavi_ec 2>/dev/null <"$mavi_sdir/exit.code"; mavi_bye; mavi_errors; rm -rf "$mavi_sdir" 2>/dev/null; exit "${{mavi_ec:-0}}"; fi; "#,
             r#"if [ -f "$mavi_sdir/bridge.pid" ]; then read -r mavi_cb mavi_cbi mavi_ci mavi_cii 2>/dev/null <"$mavi_sdir/bridge.pid"; [ "$mavi_cb" = "$mavi_bp" ] || {{ kill -TERM "$mavi_ipid" 2>/dev/null; exit 0; }}; fi; "#,
             r#"sleep 0.03 2>/dev/null || sleep 1; done"#
         ),
@@ -570,12 +592,13 @@ pub(crate) fn remote_relay_command(
         poll = poll,
         seq_pfx = RELAY_SEQ_PREFIX,
         att_pfx = RELAY_ATTACHED_PREFIX,
-        end_earlier = end_earlier,
+        earlier_relay = earlier_relay,
         drain_signin = drain_signin,
         push_gate = push_gate,
         wait_signin = wait_signin,
         up = up,
         exit_left = EXIT_AGENT_LEFT,
+        err_tail = ERR_TAIL_BYTES,
         cmd = cmd_words,
         respawn_state = respawn_state,
     );
@@ -2789,6 +2812,273 @@ mod tests {
                 format!("{pid} {} {node} {identity}\n", AGENT.owner),
             )
             .unwrap();
+        }
+    }
+
+    /// [`shells`], and bash as `sh`, as it is on Fedora, Arch and macOS.
+    #[cfg(unix)]
+    fn relay_shells() -> Vec<Vec<&'static str>> {
+        let mut shells = shells();
+        let runs = Command::new("bash")
+            .args(["--posix", "-c", "exit 0"])
+            .output_locked()
+            .is_ok_and(|out| out.status.success());
+        if runs {
+            shells.push(vec!["bash", "--posix"]);
+        }
+        shells
+    }
+
+    /// A client of a relay on a [`FakeHost`].
+    #[cfg(unix)]
+    struct Attached {
+        child: std::process::Child,
+        stdin: Option<std::process::ChildStdin>,
+        out: std::path::PathBuf,
+        err: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Attached {
+        fn said(&self) -> String {
+            std::fs::read_to_string(&self.out).unwrap()
+        }
+
+        fn errors(&self) -> String {
+            std::fs::read_to_string(&self.err).unwrap()
+        }
+
+        fn wait_for(&self, text: &str) {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(20), || self
+                    .said()
+                    .contains(text)),
+                "no {text:?} in {:?}, {:?}",
+                self.said(),
+                self.errors()
+            );
+        }
+
+        fn send(&mut self, line: &str) {
+            use std::io::Write as _;
+            writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
+        }
+
+        fn code(&mut self) -> Option<i32> {
+            let child = &mut self.child;
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(20), || {
+                    child.try_wait().unwrap().is_some()
+                }),
+                "the relay's client does not end"
+            );
+            self.child.wait().unwrap().code()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    impl FakeHost {
+        /// A program for the relay to run, beside `agent`.
+        fn install(&self, name: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.base.path().join(".local/bin").join(name);
+            crate::procguard::with_inheritance_lock(|| {
+                std::fs::write(&path, body)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            })
+            .unwrap();
+        }
+
+        /// Starts `program` in a relay, or with `after` reconnects to the one that
+        /// is there, having seen so many of its lines.
+        fn relay(&self, program: &str, agent: &RemoteAgent<'_>, after: Option<u64>) -> Attached {
+            let remote = remote_relay_command(
+                self.base.path().to_str().unwrap(),
+                program,
+                &[],
+                agent,
+                None,
+                after.is_some(),
+                RelayConfig {
+                    after_seq: after.unwrap_or_default(),
+                    // Ends what a failed test leaves running soon after.
+                    grace_secs: 10,
+                    ..RelayConfig::default()
+                },
+                None,
+            );
+            let named = |what: &str| {
+                self.base
+                    .path()
+                    .join(format!("{what}-{}", new_uuid().unwrap()))
+            };
+            let (out, err) = (named("out"), named("err"));
+            let mut child = self
+                .command(&remote)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::fs::File::create(&out).unwrap())
+                .stderr(std::fs::File::create(&err).unwrap())
+                .spawn_locked()
+                .unwrap();
+            Attached {
+                stdin: child.stdin.take(),
+                child,
+                out,
+                err,
+            }
+        }
+    }
+
+    /// Repeats its input, and fails with a reason on `quit`.
+    #[cfg(unix)]
+    const ECHO_AGENT: &str = "#!/bin/sh\necho \"up $$\"\nwhile IFS= read -r line; do echo \"got $line\"; [ \"$line\" = quit ] && { echo 'the reason' >&2; exit 3; }; done\n";
+
+    #[cfg(unix)]
+    const OTHER_THREAD: RemoteAgent<'static> = RemoteAgent {
+        owner: "22222222-2222-4222-8222-222222222222",
+        ..AGENT
+    };
+
+    /// An agent that ended before the relay could tell which process it was ends
+    /// the relay's client too, under every shell.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_whose_agent_ends_at_once_ends_with_its_exit_code() {
+        for shell in relay_shells() {
+            let host = FakeHost::new(&shell);
+            // Slow, so that the agent is gone when its identity is read.
+            host.install(
+                "cat",
+                "#!/bin/sh\nsleep 0.1\nPATH=/usr/bin:/bin\nexec cat \"$@\"\n",
+            );
+            let mut client = host.relay("no-such-agent", &AGENT, None);
+            assert_eq!(client.code(), Some(127), "{shell:?}");
+            assert!(
+                client.errors().contains("no-such-agent"),
+                "{shell:?}: {:?}",
+                client.errors()
+            );
+        }
+    }
+
+    /// What the agent said on stderr before it ended reaches the client that was
+    /// there, and one that reconnects afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_hands_over_the_reason_its_agent_ended() {
+        for shell in relay_shells() {
+            let host = FakeHost::new(&shell);
+            host.install("echoer", ECHO_AGENT);
+            let mut client = host.relay("echoer", &AGENT, None);
+            client.wait_for("up ");
+            client.send("quit");
+            assert_eq!(client.code(), Some(3), "{shell:?}");
+            assert_eq!(client.errors(), "the reason\n", "{shell:?}");
+
+            host.install(
+                "later",
+                "#!/bin/sh\necho up\nwhile [ ! -e \"$HOME/end\" ]; do sleep 0.1; done\necho 'the reason' >&2\nexit 3\n",
+            );
+            let client = host.relay("later", &AGENT, None);
+            client.wait_for("up");
+            drop(client);
+            std::fs::write(host.base.path().join("end"), "").unwrap();
+            let code = host
+                .base
+                .path()
+                .join(".waylode-mavi/sessions")
+                .join(AGENT.conversation)
+                .join("exit.code");
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(8),
+                || code.exists()
+            ));
+            let mut again = host.relay("later", &AGENT, Some(1));
+            assert_eq!(again.code(), Some(3), "{shell:?}");
+            assert_eq!(again.errors(), "the reason\n", "{shell:?}");
+        }
+    }
+
+    /// A relay's supervisor can outlive its agent, here because something the
+    /// agent started still holds its output. It is ended before the next start or
+    /// reconnect makes the directory anew, which it would remove.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_left_without_its_agent_does_not_spoil_the_next_start() {
+        for shell in relay_shells() {
+            for after in [None, Some(1)] {
+                let host = FakeHost::new(&shell);
+                host.install(
+                    "leaver",
+                    "#!/bin/sh\n[ -e \"$HOME/left\" ] && { echo second; read line; exit 0; }\n: >\"$HOME/left\"\nsleep 8 &\necho \"first $$\"\nexit 0\n",
+                );
+                let first = host.relay("leaver", &AGENT, None);
+                first.wait_for("first ");
+                let said = first.said();
+                let pid: i32 = said.trim().rsplit(' ').next().unwrap().parse().unwrap();
+                // SAFETY: signal 0 delivers nothing.
+                let gone = || unsafe { libc::kill(pid, 0) } != 0;
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(5), gone),
+                    "{shell:?}"
+                );
+                host.relay("leaver", &AGENT, after).wait_for("second");
+            }
+        }
+    }
+
+    /// A reconnect leaves the relay another thread started in the conversation
+    /// alone, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_does_not_take_over_another_threads_relay() {
+        for shell in relay_shells() {
+            let host = FakeHost::new(&shell);
+            host.install("echoer", ECHO_AGENT);
+            let mut theirs = host.relay("echoer", &OTHER_THREAD, None);
+            theirs.wait_for("up ");
+            let mut stale = host.relay("echoer", &AGENT, Some(500));
+            assert_eq!(stale.code(), Some(EXIT_TAKEN_OVER), "{shell:?}");
+            assert_eq!(stale.said(), "", "{shell:?}");
+            assert!(stale.errors().contains("took this conversation over"));
+            theirs.send("hello");
+            theirs.wait_for("got hello");
+        }
+    }
+
+    /// A live relay says how many lines of input its agent was handed, over every
+    /// connection so far.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_relay_says_how_much_input_it_received() {
+        for shell in relay_shells() {
+            let host = FakeHost::new(&shell);
+            host.install("echoer", ECHO_AGENT);
+            let mut client = host.relay("echoer", &AGENT, None);
+            client.wait_for("up ");
+            client.send("one");
+            client.send("two");
+            client.wait_for("got two");
+            let mut second = host.relay("echoer", &AGENT, Some(3));
+            second.send("three");
+            second.wait_for("got three");
+            let third = host.relay("echoer", &AGENT, Some(4));
+            third.wait_for(REMOTE_UP_MARK);
+            let attached = |client: &Attached| {
+                let said = client.said();
+                parse_relay_attached(said.lines().next().unwrap())
+            };
+            assert_eq!(attached(&client), Some(RelayAttachState::Started));
+            assert_eq!(attached(&second), Some(RelayAttachState::Live(Some(2))));
+            assert_eq!(attached(&third), Some(RelayAttachState::Live(Some(3))));
         }
     }
 

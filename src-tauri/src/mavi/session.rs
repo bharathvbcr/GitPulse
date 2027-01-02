@@ -874,6 +874,58 @@ struct RemoteEnd {
     uploads: Option<String>,
 }
 
+/// The input lines a remote relay was sent. ssh takes them for as long as it has
+/// not noticed that its connection is gone, so a relay that is reached again says
+/// how many it received, and the rest are sent again.
+#[derive(Default)]
+struct RelayInput {
+    /// Every line sent since the relay started.
+    sent: u64,
+    /// The latest of them.
+    kept: VecDeque<String>,
+    kept_bytes: usize,
+    /// The connection dropped, and no relay has answered yet. A line sent now
+    /// would overtake the ones to send again.
+    held: bool,
+}
+
+/// How much of a relay's input is kept: far more than is sent in the minute ssh
+/// takes to notice a lost connection. The last line is kept whatever its size.
+const MAX_KEPT_INPUT_LINES: usize = 256;
+const MAX_KEPT_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+impl RelayInput {
+    fn push(&mut self, line: String) {
+        self.sent += 1;
+        self.kept_bytes += line.len();
+        self.kept.push_back(line);
+        while self.kept.len() > MAX_KEPT_INPUT_LINES
+            || (self.kept.len() > 1 && self.kept_bytes > MAX_KEPT_INPUT_BYTES)
+        {
+            self.forget_first();
+        }
+    }
+
+    fn forget_first(&mut self) {
+        if let Some(line) = self.kept.pop_front() {
+            self.kept_bytes -= line.len();
+        }
+    }
+
+    /// The lines after the first `received`, which alone stay kept. None when
+    /// some of them no longer are.
+    fn missing(&mut self, received: u64) -> Option<Vec<String>> {
+        let missing = usize::try_from(self.sent.saturating_sub(received)).ok()?;
+        if missing > self.kept.len() {
+            return None;
+        }
+        while self.kept.len() > missing {
+            self.forget_first();
+        }
+        Some(self.kept.iter().cloned().collect())
+    }
+}
+
 /// Refuses what a thread cannot do while its connection is being brought back.
 const RECONNECTING: &str = "Reconnecting SSH session; try again in a moment.";
 /// Refuses what a thread cannot do while parked in [`MaviPhase::Disconnected`].
@@ -922,6 +974,9 @@ pub struct Session {
     wake_reconnect: (Mutex<bool>, Condvar),
     /// Highest remote relay sequence number acknowledged by this session.
     last_relay_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// What was written to a remote relay, for the next connection to it. Taken
+    /// after `stdin`. None without a relay.
+    relay_input: Mutex<Option<RelayInput>>,
     #[cfg(test)]
     judge: Mutex<Option<Judge>>,
     #[cfg(test)]
@@ -1147,6 +1202,8 @@ pub(crate) enum Msg {
     Reconnected {
         attempt: usize,
         live_relay: bool,
+        /// How many input lines a live relay has received.
+        received: Option<u64>,
     },
     /// The process group a backend driver started its agent in.
     Group(u32),
@@ -1661,6 +1718,7 @@ impl Session {
             gated: Condvar::new(),
             wake_reconnect: (Mutex::new(false), Condvar::new()),
             last_relay_seq: Arc::clone(&last_relay_seq),
+            relay_input: Mutex::new(relay_backed.then(RelayInput::default)),
             #[cfg(test)]
             judge: Mutex::new(None),
             #[cfg(test)]
@@ -1896,6 +1954,7 @@ impl Session {
             gated: Condvar::new(),
             wake_reconnect: (Mutex::new(false), Condvar::new()),
             last_relay_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            relay_input: Mutex::new(None),
             #[cfg(test)]
             judge: Mutex::new(None),
             #[cfg(test)]
@@ -1957,12 +2016,17 @@ impl Session {
                         up.store(true, std::sync::atomic::Ordering::Release);
                         let live_relay = matches!(
                             state,
-                            super::ssh::RelayAttachState::Live
+                            super::ssh::RelayAttachState::Live(_)
                                 | super::ssh::RelayAttachState::Exited(_)
                         );
+                        let received = match state {
+                            super::ssh::RelayAttachState::Live(received) => received,
+                            _ => None,
+                        };
                         let _ = out_tx.send(Msg::Reconnected {
                             attempt,
                             live_relay,
+                            received,
                         });
                     }
                     return;
@@ -1973,6 +2037,7 @@ impl Session {
                         let _ = out_tx.send(Msg::Reconnected {
                             attempt,
                             live_relay: false,
+                            received: None,
                         });
                         return;
                     }
@@ -2106,7 +2171,14 @@ impl Session {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .reconnecting = true;
-            self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+            {
+                let mut stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+                stdin.take();
+                let mut input = self.relay_input.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(input) = input.as_mut() {
+                    input.held = true;
+                }
+            }
 
             let policy = reconnect.as_ref().expect("checked");
             let mut immediate_after_wake = false;
@@ -2426,9 +2498,19 @@ impl Session {
     fn write(&self, line: String) -> Result<(), String> {
         let guard = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
-            Some(tx) => tx
-                .send(line)
-                .map_err(|_| "The agent is no longer reading input.".to_string()),
+            Some(tx) => {
+                let mut input = self.relay_input.lock().unwrap_or_else(|p| p.into_inner());
+                if input.as_ref().is_some_and(|input| input.held) {
+                    return Err(RECONNECTING.into());
+                }
+                let kept = input.is_some().then(|| line.clone());
+                tx.send(line)
+                    .map_err(|_| "The agent is no longer reading input.".to_string())?;
+                if let (Some(input), Some(kept)) = (input.as_mut(), kept) {
+                    input.push(kept);
+                }
+                Ok(())
+            }
             None => {
                 drop(guard);
                 let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -2441,6 +2523,45 @@ impl Session {
                 })
             }
         }
+    }
+
+    /// Lets input through again once a reconnect has reached the host. To a relay
+    /// that is still `live` and `received` so many lines, the ones after those are
+    /// sent again. Answers whether the running turn goes on: not when its agent is
+    /// gone, nor when what the agent never got is no longer known here.
+    fn resume_input(&self, live: bool, received: Option<u64>) -> bool {
+        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        let mut input = self.relay_input.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(input) = input.as_mut() else {
+            return live;
+        };
+        if !live {
+            *input = RelayInput {
+                held: stdin.is_none(),
+                ..RelayInput::default()
+            };
+            return false;
+        }
+        // Dropped again meanwhile: the next connection is told a new count.
+        let Some(tx) = stdin.as_ref() else {
+            return true;
+        };
+        input.held = false;
+        let Some(received) = received else {
+            return true;
+        };
+        let Some(missing) = input.missing(received) else {
+            log::warn!(target: "mavi", "input an ssh host never received is no longer kept");
+            *input = RelayInput {
+                sent: received,
+                ..RelayInput::default()
+            };
+            return false;
+        };
+        for line in missing {
+            let _ = tx.send(line);
+        }
+        true
     }
 
     fn has_backend_ctrl(&self) -> bool {
@@ -4445,10 +4566,12 @@ impl Session {
                 Some(Msg::Reconnected {
                     attempt,
                     live_relay,
+                    received,
                 }) => {
                     // For a live remote relay, the underlying agent kept
                     // running: preserve in-flight turns and restore the
                     // pre-disconnect phase. Otherwise settle any lost turn.
+                    let live_relay = self.resume_input(live_relay, received);
                     let lost = if live_relay {
                         None
                     } else {
@@ -4457,6 +4580,18 @@ impl Session {
                             if let Some(prev) = core.pre_disconnect_phase.take() {
                                 core.phase = prev;
                             }
+                        }
+                        // What a relay's agent had open was kept until now, in
+                        // case it was still there.
+                        core.cached_baseline = None;
+                        core.close_requests();
+                        core.background.clear();
+                        core.own_turn = false;
+                        if let Some(pending) = core.pending_switch.take() {
+                            pending.agent_ended();
+                        }
+                        if let Some(pending) = core.pending_mcp.take() {
+                            pending.agent_ended();
                         }
                         Self::drop_turn(&mut core)
                     };
@@ -7660,6 +7795,18 @@ exit 255
         later: &str,
         delay: Duration,
     ) -> (Arc<Session>, Seen) {
+        flapping_over(dir, first, later, delay, false)
+    }
+
+    /// [`flapping`], with the agent in a remote relay when `relay_backed`.
+    #[cfg(unix)]
+    fn flapping_over(
+        dir: &std::path::Path,
+        first: &str,
+        later: &str,
+        delay: Duration,
+        relay_backed: bool,
+    ) -> (Arc<Session>, Seen) {
         let child = {
             let root = dir.to_path_buf();
             move |script: &str| {
@@ -7671,7 +7818,7 @@ exit 255
         let initial = child(first);
         let later = later.to_owned();
         let (emit, seen) = collector();
-        let session = Session::spawn_with_reconnect(
+        let session = Session::spawn_with_reconnect_options(
             "ssh-flapping".into(),
             MaviTarget::Ssh {
                 host: "devbox".into(),
@@ -7679,6 +7826,7 @@ exit 255
                 runner_id: None,
             },
             "edit".into(),
+            None,
             None,
             initial,
             emit,
@@ -7689,6 +7837,9 @@ exit 255
                 factory: Arc::new(move |_, _, _, _| Ok(child(&later))),
             }),
             ThreadTies::default(),
+            relay_backed,
+            false,
+            None,
         )
         .unwrap();
         (session, seen)
@@ -7830,6 +7981,100 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
         });
+        session.stop();
+    }
+
+    /// ssh takes a message until it notices that its connection is gone. A relay
+    /// that is reached again says it never got that one, and it is sent again: once,
+    /// and none that it did get.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_a_live_relay_never_received_is_sent_to_it_again() {
+        // (input lines the relay received, what reaches the agent next)
+        for (received, next) in [(1, "message two"), (2, "interrupt")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, seen) = flapping_over(
+                dir.path(),
+                r#"echo 'MAVI_RELAY_ATTACHED started'; read one
+echo 'MAVI_RELAY_SEQ:1:{"type":"result","subtype":"success"}'
+read two; echo 'Connection closed by remote host' >&2; exit 255"#,
+                &format!(
+                    r#"echo 'MAVI_RELAY_ATTACHED live {received}'
+read -r next; echo "$next" > got
+echo 'MAVI_RELAY_SEQ:2:{{"type":"result","subtype":"success"}}'; read hold"#
+                ),
+                Duration::from_millis(10),
+                true,
+            );
+            session.send("message one").unwrap();
+            wait_for(&seen, |_| session.summary().phase == MaviPhase::Idle);
+            session.send("message two").unwrap();
+            wait_for(&seen, |s| {
+                lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+            });
+            if received == 2 {
+                assert_eq!(session.summary().phase, MaviPhase::Working);
+                session.interrupt().unwrap();
+            }
+            wait_for(&seen, |_| session.summary().phase == MaviPhase::Idle);
+            let got = std::fs::read_to_string(dir.path().join("got")).unwrap();
+            assert!(got.contains(next), "{received}: {got}");
+            assert!(!got.contains("message one"), "{received}: {got}");
+            assert_eq!(session.summary().turns, 2);
+            session.stop();
+        }
+    }
+
+    #[test]
+    fn the_input_kept_for_a_relay_is_bounded_and_counted() {
+        let mut input = RelayInput::default();
+        for n in 1..=MAX_KEPT_INPUT_LINES + 2 {
+            input.push(n.to_string());
+        }
+        let sent = input.sent;
+        // The first two are kept no longer.
+        assert_eq!(input.missing(1), None);
+        let last = vec![(sent - 1).to_string(), sent.to_string()];
+        assert_eq!(input.missing(sent - 2), Some(last));
+        assert_eq!(input.kept.len(), 2);
+        assert_eq!(input.missing(sent), Some(Vec::new()));
+        assert_eq!(input.kept_bytes, 0);
+        // One line is kept whatever its size, and only the last.
+        input.push("x".repeat(MAX_KEPT_INPUT_BYTES + 1));
+        assert_eq!(input.kept.len(), 1);
+        input.push("y".into());
+        assert_eq!(input.missing(sent + 1), Some(vec!["y".into()]));
+    }
+
+    /// A relay keeps its agent's requests and background tasks over a drop. They
+    /// go once it turns out that the agent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_respawned_relay_agent_leaves_no_request_or_background_task_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping_over(
+            dir.path(),
+            r#"echo 'MAVI_RELAY_ATTACHED started'
+echo 'MAVI_RELAY_SEQ:1:{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1"}]}'
+read one
+echo 'MAVI_RELAY_SEQ:2:{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t1","input":{"command":"ls"}}}'
+while [ ! -e drop ]; do sleep 0.05; done
+echo 'Connection closed by remote host' >&2; exit 255"#,
+            "echo 'MAVI_RELAY_ATTACHED respawned'; echo MAVI_UP; read hold",
+            Duration::from_millis(10),
+            true,
+        );
+        session.send("go").unwrap();
+        wait_for(&seen, |_| session.summary().pending == 1);
+        assert_eq!(session.summary().background_tasks, 1);
+        std::fs::write(dir.path().join("drop"), "").unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        let summary = session.summary();
+        assert_eq!(summary.phase, MaviPhase::Idle);
+        assert_eq!(summary.pending, 0);
+        assert_eq!(summary.background_tasks, 0);
         session.stop();
     }
 

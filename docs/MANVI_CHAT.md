@@ -720,7 +720,9 @@ link is tracked by its resolved path, as Claude Code names its files.
 A Claude Code thread outlives a dropped connection where the host has `mkfifo`: a
 relay under `~/.waylode-mavi/sessions/` keeps the agent running for up to 3 hours
 without a connection, holds its output (16 MiB at most), and hands it over when
-Waylode reconnects. After the quick retries the thread waits, and reconnects when the
+Waylode reconnects. What you sent into a connection that was already gone is sent
+again then. If another thread took the conversation over meanwhile, this one ends and
+says so. After the quick retries the thread waits, and reconnects when the
 window is shown again, the network returns, or you press **Reconnect**. Ending the
 thread ends the relay.
 
