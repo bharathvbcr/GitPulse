@@ -9,9 +9,10 @@
 //! - Manual IME composition state & baseline AccessKit accessibility metadata
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthChar;
-use waylode_vt::alacritty_terminal::grid::Dimensions;
+use waylode_vt::alacritty_terminal::grid::{Dimensions, Row};
 use waylode_vt::alacritty_terminal::index::{Column, Line};
 use waylode_vt::alacritty_terminal::term::cell::{Cell, Flags};
 use waylode_vt::alacritty_terminal::term::TermMode;
@@ -536,6 +537,9 @@ pub struct BackgroundRun {
 pub struct StyledRow {
     pub cells: Vec<StyledCell>,
     pub bg_runs: Vec<BackgroundRun>,
+    /// Deterministic 64-bit hash of the row's occupied cells, columns, wide flags,
+    /// UTF-8 grapheme text, and foreground/decoration styles.
+    pub content_hash: u64,
 }
 
 /// Semantic kind of a highlight overlay rectangle.
@@ -558,7 +562,10 @@ pub struct HighlightRect {
     pub kind: HighlightKind,
 }
 
-/// Unified single-pass viewport snapshot read once per frame from `VtCore::term().grid()`.
+/// Unified single-pass viewport snapshot read from `VtCore::term().grid()`.
+///
+/// AccessKit text is intentionally omitted here to avoid per-frame string allocations;
+/// accessibility queries use [`TerminalPaneState::a11y_snapshot`] on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledViewportSnapshot {
     pub rows: Vec<StyledRow>,
@@ -568,7 +575,266 @@ pub struct StyledViewportSnapshot {
     pub screen_rows: usize,
     pub screen_cols: usize,
     pub display_offset: usize,
-    pub a11y: A11yTerminalSnapshot,
+}
+
+/// Dirty-tracked viewport snapshot sharing immutable [`Arc<StyledRow>`] buffers for
+/// unchanged rows so incremental frames incur zero per-cell string allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedViewportSnapshot {
+    pub rows: Vec<Arc<StyledRow>>,
+    /// Per-visible-row monotonic revision counter (bumped only when that row's content changes).
+    pub row_revisions: Vec<u64>,
+    /// Per-visible-row flag indicating whether the row changed since the previous sync.
+    pub dirty_rows: Vec<bool>,
+    /// Total number of visible rows that changed since the previous sync.
+    pub dirty_row_count: usize,
+    pub highlights: Vec<HighlightRect>,
+    pub cursor: (usize, usize),
+    pub cursor_visible: bool,
+    pub screen_rows: usize,
+    pub screen_cols: usize,
+    pub display_offset: usize,
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_mix_u64(mut hash: u64, value: u64) -> u64 {
+    hash ^= value;
+    hash.wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn fnv_mix_style(hash: u64, style: CellStyle) -> u64 {
+    let packed: u64 = ((style.fg.r as u64) << 24)
+        | ((style.fg.g as u64) << 16)
+        | ((style.fg.b as u64) << 8)
+        | (u64::from(style.bold) << 6)
+        | (u64::from(style.italic) << 5)
+        | (u64::from(style.dim) << 4)
+        | (u64::from(style.underline) << 3)
+        | (u64::from(style.undercurl) << 2)
+        | (u64::from(style.strikeout) << 1);
+    fnv_mix_u64(hash, packed)
+}
+
+/// Computes allocation-free `(content_hash, bg_hash)` for a single grid row.
+fn hash_grid_row_content_and_bg(row: &Row<Cell>, screen_cols: usize) -> (u64, u64) {
+    let mut content_hash = FNV_OFFSET_BASIS;
+    let mut bg_hash = FNV_OFFSET_BASIS;
+    let mut prev_wide_bg: Option<RgbColor> = None;
+
+    for col in 0..screen_cols {
+        let cell = &row[Column(col)];
+        let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+            && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+        let margin_blank =
+            cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
+
+        let (style, effective_bg) = if second_half {
+            let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
+            (
+                CellStyle {
+                    fg: DEFAULT_FG,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    undercurl: false,
+                    strikeout: false,
+                },
+                bg,
+            )
+        } else {
+            let resolved = resolve_cell_colors_and_style(cell);
+            prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
+                Some(resolved.1)
+            } else {
+                None
+            };
+            resolved
+        };
+
+        if effective_bg != DEFAULT_BG {
+            let bg_packed = ((col as u64) << 24)
+                | ((effective_bg.r as u64) << 16)
+                | ((effective_bg.g as u64) << 8)
+                | (effective_bg.b as u64);
+            bg_hash = fnv_mix_u64(bg_hash, bg_packed);
+        }
+
+        if !second_half && !margin_blank {
+            let base_ch = if cell.c == '\t' || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
+            let has_glyph = base_ch != ' ';
+            let has_zw = cell.zerowidth().is_some();
+            let has_decor = style.underline || style.strikeout;
+            if has_glyph || has_zw || has_decor {
+                let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                content_hash = fnv_mix_u64(content_hash, ((col as u64) << 1) | u64::from(is_wide));
+                content_hash = fnv_mix_u64(content_hash, base_ch as u64);
+                if let Some(extra) = cell.zerowidth() {
+                    content_hash = fnv_mix_u64(content_hash, extra.len() as u64);
+                    for &zw in extra {
+                        content_hash = fnv_mix_u64(content_hash, zw as u64);
+                    }
+                }
+                content_hash = fnv_mix_style(content_hash, style);
+            }
+        }
+    }
+
+    (content_hash, bg_hash)
+}
+
+/// Builds a [`StyledRow`] (cells, coalesced non-default backgrounds, and content hash)
+/// from a single `alacritty_terminal` grid row.
+fn build_styled_row(row: &Row<Cell>, screen_cols: usize) -> StyledRow {
+    let mut bg_runs: Vec<BackgroundRun> = Vec::new();
+    let mut cells: Vec<StyledCell> = Vec::new();
+    let mut prev_wide_bg: Option<RgbColor> = None;
+    let mut content_hash = FNV_OFFSET_BASIS;
+
+    for col in 0..screen_cols {
+        let cell = &row[Column(col)];
+        let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+            && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+        let margin_blank =
+            cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
+
+        let (style, effective_bg) = if second_half {
+            let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
+            (
+                CellStyle {
+                    fg: DEFAULT_FG,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    undercurl: false,
+                    strikeout: false,
+                },
+                bg,
+            )
+        } else {
+            let resolved = resolve_cell_colors_and_style(cell);
+            prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
+                Some(resolved.1)
+            } else {
+                None
+            };
+            resolved
+        };
+
+        if effective_bg != DEFAULT_BG {
+            if let Some(last) = bg_runs.last_mut() {
+                if last.start_col + last.col_len == col && last.color == effective_bg {
+                    last.col_len += 1;
+                } else {
+                    bg_runs.push(BackgroundRun {
+                        start_col: col,
+                        col_len: 1,
+                        color: effective_bg,
+                    });
+                }
+            } else {
+                bg_runs.push(BackgroundRun {
+                    start_col: col,
+                    col_len: 1,
+                    color: effective_bg,
+                });
+            }
+        }
+
+        if !second_half && !margin_blank {
+            let base_ch = if cell.c == '\t' || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
+
+            let has_glyph = base_ch != ' ';
+            let has_zw = cell.zerowidth().is_some();
+            let has_decor = style.underline || style.strikeout;
+            if has_glyph || has_zw || has_decor {
+                let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                content_hash = fnv_mix_u64(content_hash, ((col as u64) << 1) | u64::from(is_wide));
+                content_hash = fnv_mix_u64(content_hash, base_ch as u64);
+                let mut text = String::new();
+                text.push(base_ch);
+                if let Some(extra) = cell.zerowidth() {
+                    content_hash = fnv_mix_u64(content_hash, extra.len() as u64);
+                    for &zw in extra {
+                        content_hash = fnv_mix_u64(content_hash, zw as u64);
+                        text.push(zw);
+                    }
+                }
+                content_hash = fnv_mix_style(content_hash, style);
+                cells.push(StyledCell {
+                    col,
+                    is_wide,
+                    text,
+                    style,
+                });
+            }
+        }
+    }
+
+    StyledRow {
+        cells,
+        bg_runs,
+        content_hash,
+    }
+}
+
+/// Per-visible-row dirty tracker and immutable row cache for [`TerminalPaneState`].
+struct RowDirtyTracker {
+    viewport_dirty: bool,
+    synced_rows: usize,
+    synced_cols: usize,
+    synced_display_offset: usize,
+    synced_alt_screen: bool,
+    row_content_hashes: Vec<u64>,
+    row_bg_hashes: Vec<u64>,
+    row_revisions: Vec<u64>,
+    cached_rows: Vec<Arc<StyledRow>>,
+    last_dirty_rows: Vec<bool>,
+    next_revision: u64,
+}
+
+impl RowDirtyTracker {
+    fn new() -> Self {
+        Self {
+            viewport_dirty: true,
+            synced_rows: 0,
+            synced_cols: 0,
+            synced_display_offset: 0,
+            synced_alt_screen: false,
+            row_content_hashes: Vec::new(),
+            row_bg_hashes: Vec::new(),
+            row_revisions: Vec::new(),
+            cached_rows: Vec::new(),
+            last_dirty_rows: Vec::new(),
+            next_revision: 1,
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.viewport_dirty = true;
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        rev
+    }
 }
 
 /// Single-scalar Unicode 11 display width fallback aligned with `@xterm/addon-unicode11`
@@ -614,6 +880,7 @@ pub struct TerminalPaneState {
     pub session_status: Option<String>,
     /// True once the attached daemon session has ended or disconnected.
     pub session_ended: bool,
+    row_tracker: RowDirtyTracker,
 }
 
 impl TerminalPaneState {
@@ -639,6 +906,7 @@ impl TerminalPaneState {
             cell_height_px: DEFAULT_CELL_HEIGHT_PX,
             session_status: None,
             session_ended: false,
+            row_tracker: RowDirtyTracker::new(),
         }
     }
 
@@ -779,6 +1047,10 @@ impl TerminalPaneState {
             }
         }
 
+        if !bytes.is_empty() {
+            self.row_tracker.mark_dirty();
+        }
+
         replies
     }
 
@@ -803,25 +1075,32 @@ impl TerminalPaneState {
                 self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
             }
         }
+        if !bytes.is_empty() {
+            self.row_tracker.mark_dirty();
+        }
     }
 
     /// Scrolls the viewport by `delta_lines` (positive = scroll up into history,
     /// negative = scroll down toward live output).
     pub fn scroll_lines(&mut self, delta_lines: isize) {
+        let prev = self.display_offset;
         if self.is_alt_screen() {
             self.display_offset = 0;
-            return;
-        }
-        let max_offset = self.history_size();
-        if delta_lines >= 0 {
-            self.display_offset = self
-                .display_offset
-                .saturating_add(delta_lines as usize)
-                .min(max_offset);
         } else {
-            self.display_offset = self
-                .display_offset
-                .saturating_sub(delta_lines.unsigned_abs());
+            let max_offset = self.history_size();
+            if delta_lines >= 0 {
+                self.display_offset = self
+                    .display_offset
+                    .saturating_add(delta_lines as usize)
+                    .min(max_offset);
+            } else {
+                self.display_offset = self
+                    .display_offset
+                    .saturating_sub(delta_lines.unsigned_abs());
+            }
+        }
+        if self.display_offset != prev {
+            self.row_tracker.mark_dirty();
         }
     }
 
@@ -829,7 +1108,10 @@ impl TerminalPaneState {
     /// negative = down toward live output). Leaves the alternate screen untouched.
     pub fn scroll_page(&mut self, delta_pages: isize) {
         if self.is_alt_screen() {
-            self.display_offset = 0;
+            if self.display_offset != 0 {
+                self.display_offset = 0;
+                self.row_tracker.mark_dirty();
+            }
             return;
         }
         let page = self.rows().max(1) as isize;
@@ -838,29 +1120,36 @@ impl TerminalPaneState {
 
     /// Snaps the viewport back to the bottom (live output).
     pub fn scroll_to_bottom(&mut self) {
-        self.display_offset = 0;
+        if self.display_offset != 0 {
+            self.display_offset = 0;
+            self.row_tracker.mark_dirty();
+        }
     }
 
     /// Adjusts `display_offset` so `grid_line` (negative in scrollback, `0..rows` on screen)
     /// is visible inside the viewport. Leaves `display_offset` unchanged if already visible.
     pub fn scroll_to_grid_line(&mut self, grid_line: i32) {
+        let prev = self.display_offset;
         if self.is_alt_screen() {
             self.display_offset = 0;
-            return;
+        } else {
+            let rows = self.rows() as i32;
+            if rows <= 0 {
+                return;
+            }
+            let history = self.history_size();
+            let offset = self.display_offset.min(history) as i32;
+            let vis_top = -offset;
+            let vis_bottom = rows - 1 - offset;
+            if grid_line >= vis_top && grid_line <= vis_bottom {
+                return;
+            }
+            let target_offset = (rows / 2) - grid_line;
+            self.display_offset = target_offset.clamp(0, history as i32) as usize;
         }
-        let rows = self.rows() as i32;
-        if rows <= 0 {
-            return;
+        if self.display_offset != prev {
+            self.row_tracker.mark_dirty();
         }
-        let history = self.history_size();
-        let offset = self.display_offset.min(history) as i32;
-        let vis_top = -offset;
-        let vis_bottom = rows - 1 - offset;
-        if grid_line >= vis_top && grid_line <= vis_bottom {
-            return;
-        }
-        let target_offset = (rows / 2) - grid_line;
-        self.display_offset = target_offset.clamp(0, history as i32) as usize;
     }
 
     /// Scrolls the viewport if needed so the active find-bar match is visible.
@@ -893,6 +1182,7 @@ impl TerminalPaneState {
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.core.resize(rows, cols);
         self.display_offset = self.display_offset.min(self.history_size());
+        self.row_tracker.mark_dirty();
     }
 
     /// Returns the 1-based cursor, dimensions, and theme colors for PTY query replies.
@@ -1320,122 +1610,17 @@ impl TerminalPaneState {
         out
     }
 
-    /// Builds a unified styled snapshot of the visible viewport in a single pass
-    /// over `VtCore::term().grid()`, including contiguous same-style UTF-8 spans,
-    /// non-default background quads, selection & search-match highlight rectangles,
-    /// cursor coordinates, and AccessKit accessibility metadata.
-    pub fn styled_viewport_snapshot(&self) -> StyledViewportSnapshot {
-        let term = self.core.term();
-        let grid = term.grid();
-        let screen_rows = term.screen_lines();
-        let screen_cols = term.columns();
-        let offset = self.display_offset.min(term.history_size());
-        let offset_i32 = offset as i32;
+    /// Collects visible selection and find-bar highlight rectangles clamped to viewport
+    /// rows and wide-glyph boundaries.
+    fn collect_visible_highlights(
+        &self,
+        screen_rows: usize,
+        screen_cols: usize,
+        offset_i32: i32,
+    ) -> Vec<HighlightRect> {
+        let grid = self.core.term().grid();
         let vis_top = -offset_i32;
         let vis_bottom = (screen_rows as i32) - 1 - offset_i32;
-
-        let mut styled_rows = Vec::with_capacity(screen_rows);
-        let mut a11y_lines = Vec::with_capacity(screen_rows);
-
-        for r in 0..screen_rows {
-            let grid_line = (r as i32) - offset_i32;
-            let row = &grid[Line(grid_line)];
-
-            // 1. Collect contiguous non-default background quads, occupied per-cell
-            //    glyph entries, and clean AccessKit text in a single pass across all
-            //    columns, keeping wide-glyph spacer columns aligned with their leading cell.
-            let mut bg_runs: Vec<BackgroundRun> = Vec::new();
-            let mut cells: Vec<StyledCell> = Vec::new();
-            let mut a11y_row = String::new();
-            let mut prev_wide_bg: Option<RgbColor> = None;
-
-            for col in 0..screen_cols {
-                let cell = &row[Column(col)];
-                let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    && col > 0
-                    && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
-                let margin_blank =
-                    cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
-
-                let (style, effective_bg) = if second_half {
-                    let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
-                    (
-                        CellStyle {
-                            fg: DEFAULT_FG,
-                            bold: false,
-                            italic: false,
-                            dim: false,
-                            underline: false,
-                            undercurl: false,
-                            strikeout: false,
-                        },
-                        bg,
-                    )
-                } else {
-                    let resolved = resolve_cell_colors_and_style(cell);
-                    prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
-                        Some(resolved.1)
-                    } else {
-                        None
-                    };
-                    resolved
-                };
-
-                if effective_bg != DEFAULT_BG {
-                    if let Some(last) = bg_runs.last_mut() {
-                        if last.start_col + last.col_len == col && last.color == effective_bg {
-                            last.col_len += 1;
-                        } else {
-                            bg_runs.push(BackgroundRun {
-                                start_col: col,
-                                col_len: 1,
-                                color: effective_bg,
-                            });
-                        }
-                    } else {
-                        bg_runs.push(BackgroundRun {
-                            start_col: col,
-                            col_len: 1,
-                            color: effective_bg,
-                        });
-                    }
-                }
-
-                if !second_half && !margin_blank {
-                    let base_ch = if cell.c == '\t' || cell.c == '\0' {
-                        ' '
-                    } else {
-                        cell.c
-                    };
-                    a11y_row.push(base_ch);
-                    if let Some(extra) = cell.zerowidth() {
-                        a11y_row.extend(extra.iter());
-                    }
-
-                    let has_glyph = base_ch != ' ';
-                    let has_zw = cell.zerowidth().is_some();
-                    let has_decor = style.underline || style.strikeout;
-                    if has_glyph || has_zw || has_decor {
-                        let mut text = String::new();
-                        text.push(base_ch);
-                        if let Some(extra) = cell.zerowidth() {
-                            text.extend(extra.iter());
-                        }
-                        cells.push(StyledCell {
-                            col,
-                            is_wide: cell.flags.contains(Flags::WIDE_CHAR),
-                            text,
-                            style,
-                        });
-                    }
-                }
-            }
-
-            a11y_lines.push(a11y_row.trim_end_matches(' ').to_owned());
-            styled_rows.push(StyledRow { cells, bg_runs });
-        }
-
-        // 3. Collect highlight rectangles clamped to visible rows and wide-glyph boundaries.
         let mut highlights = Vec::new();
         let push_range_highlights = |highlights: &mut Vec<HighlightRect>,
                                      start: GridPoint,
@@ -1510,20 +1695,151 @@ impl TerminalPaneState {
             );
         }
 
+        highlights
+    }
+
+    /// Synchronizes per-row content/background hashes and cached [`Arc<StyledRow>`]
+    /// entries for all visible rows, rebuilding only rows whose content or background
+    /// changed since the previous sync.
+    ///
+    /// Returns the number of visible rows that changed.
+    pub fn sync_dirty_rows(&mut self) -> usize {
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let offset_i32 = offset as i32;
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+
+        let geometry_changed = screen_rows != self.row_tracker.synced_rows
+            || screen_cols != self.row_tracker.synced_cols
+            || self.row_tracker.cached_rows.len() != screen_rows;
+        let viewport_shifted = offset != self.row_tracker.synced_display_offset
+            || alt_screen != self.row_tracker.synced_alt_screen;
+
+        if !self.row_tracker.viewport_dirty && !geometry_changed && !viewport_shifted {
+            self.row_tracker.last_dirty_rows.fill(false);
+            return 0;
+        }
+
+        if geometry_changed {
+            self.row_tracker.row_content_hashes.clear();
+            self.row_tracker.row_bg_hashes.clear();
+            self.row_tracker.row_revisions.clear();
+            self.row_tracker.cached_rows.clear();
+            self.row_tracker.last_dirty_rows.clear();
+            self.row_tracker.row_content_hashes.reserve(screen_rows);
+            self.row_tracker.row_bg_hashes.reserve(screen_rows);
+            self.row_tracker.row_revisions.reserve(screen_rows);
+            self.row_tracker.cached_rows.reserve(screen_rows);
+            self.row_tracker.last_dirty_rows.reserve(screen_rows);
+
+            for r in 0..screen_rows {
+                let grid_line = (r as i32) - offset_i32;
+                let row = &grid[Line(grid_line)];
+                let (content_hash, bg_hash) = hash_grid_row_content_and_bg(row, screen_cols);
+                let styled = Arc::new(build_styled_row(row, screen_cols));
+                debug_assert_eq!(styled.content_hash, content_hash);
+                let rev = self.row_tracker.bump_revision();
+                self.row_tracker.row_content_hashes.push(content_hash);
+                self.row_tracker.row_bg_hashes.push(bg_hash);
+                self.row_tracker.row_revisions.push(rev);
+                self.row_tracker.cached_rows.push(styled);
+                self.row_tracker.last_dirty_rows.push(true);
+            }
+
+            self.row_tracker.synced_rows = screen_rows;
+            self.row_tracker.synced_cols = screen_cols;
+            self.row_tracker.synced_display_offset = offset;
+            self.row_tracker.synced_alt_screen = alt_screen;
+            self.row_tracker.viewport_dirty = false;
+            return screen_rows;
+        }
+
+        let mut dirty_count = 0usize;
+        for r in 0..screen_rows {
+            let grid_line = (r as i32) - offset_i32;
+            let row = &grid[Line(grid_line)];
+            let (content_hash, bg_hash) = hash_grid_row_content_and_bg(row, screen_cols);
+            let changed = content_hash != self.row_tracker.row_content_hashes[r]
+                || bg_hash != self.row_tracker.row_bg_hashes[r];
+            self.row_tracker.last_dirty_rows[r] = changed;
+            if changed {
+                let styled = Arc::new(build_styled_row(row, screen_cols));
+                debug_assert_eq!(styled.content_hash, content_hash);
+                let rev = self.row_tracker.bump_revision();
+                self.row_tracker.row_content_hashes[r] = content_hash;
+                self.row_tracker.row_bg_hashes[r] = bg_hash;
+                self.row_tracker.row_revisions[r] = rev;
+                self.row_tracker.cached_rows[r] = styled;
+                dirty_count += 1;
+            }
+        }
+
+        self.row_tracker.synced_display_offset = offset;
+        self.row_tracker.synced_alt_screen = alt_screen;
+        self.row_tracker.viewport_dirty = false;
+        dirty_count
+    }
+
+    /// Returns the current per-visible-row revision numbers after syncing dirty rows.
+    pub fn row_revisions(&mut self) -> &[u64] {
+        let _ = self.sync_dirty_rows();
+        &self.row_tracker.row_revisions
+    }
+
+    /// Builds a dirty-tracked viewport snapshot that reuses immutable [`Arc<StyledRow>`]
+    /// buffers for unchanged rows (zero per-cell string allocations on static rows) and
+    /// omits eager AccessKit text construction.
+    pub fn cached_viewport_snapshot(&mut self) -> CachedViewportSnapshot {
+        let dirty_row_count = self.sync_dirty_rows();
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let highlights = self.collect_visible_highlights(screen_rows, screen_cols, offset as i32);
         let cursor_pt = grid.cursor.point;
         let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
         let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR);
-        let a11y = A11yTerminalSnapshot {
-            label: format!("Waylode GPUI Terminal ({screen_cols}x{screen_rows})"),
-            rows: screen_rows,
-            cols: screen_cols,
-            cursor_row_1based: cursor.0 + 1,
-            cursor_col_1based: cursor.1 + 1,
-            scrolled_back: offset > 0,
-            visible_text: a11y_lines.join("\n"),
-            find_bar_open: self.find_bar.open,
-            find_match_count: self.find_bar.matches.len(),
-        };
+
+        CachedViewportSnapshot {
+            rows: self.row_tracker.cached_rows.clone(),
+            row_revisions: self.row_tracker.row_revisions.clone(),
+            dirty_rows: self.row_tracker.last_dirty_rows.clone(),
+            dirty_row_count,
+            highlights,
+            cursor,
+            cursor_visible,
+            screen_rows,
+            screen_cols,
+            display_offset: offset,
+        }
+    }
+
+    /// Builds a unified styled snapshot of the visible viewport in a single pass
+    /// over `VtCore::term().grid()`, including occupied cells, non-default background
+    /// quads, selection & search-match highlight rectangles, and cursor coordinates.
+    pub fn styled_viewport_snapshot(&self) -> StyledViewportSnapshot {
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let offset_i32 = offset as i32;
+
+        let mut styled_rows = Vec::with_capacity(screen_rows);
+        for r in 0..screen_rows {
+            let grid_line = (r as i32) - offset_i32;
+            let row = &grid[Line(grid_line)];
+            styled_rows.push(build_styled_row(row, screen_cols));
+        }
+
+        let highlights = self.collect_visible_highlights(screen_rows, screen_cols, offset_i32);
+        let cursor_pt = grid.cursor.point;
+        let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
+        let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR);
 
         StyledViewportSnapshot {
             rows: styled_rows,
@@ -1533,7 +1849,6 @@ impl TerminalPaneState {
             screen_rows,
             screen_cols,
             display_offset: offset,
-            a11y,
         }
     }
 
@@ -1772,8 +2087,9 @@ mod tests {
         assert_eq!(r2.cells[3].text, "z");
         assert_eq!(r2.cells[3].style.fg, ANSI_16_PALETTE[2]);
 
-        // Clean a11y_lines preserved across all rows.
-        let a11y_rows: Vec<&str> = snap.a11y.visible_text.lines().collect();
+        // Clean AccessKit visible text is served on demand via a11y_snapshot().
+        let a11y = pane.a11y_snapshot();
+        let a11y_rows: Vec<&str> = a11y.visible_text.lines().collect();
         assert_eq!(a11y_rows[0], "REDC256RGB");
         assert_eq!(a11y_rows[1], "BOITDMULSTIV");
         assert_eq!(a11y_rows[2], "a🚀é\u{0301}z");
@@ -1804,9 +2120,9 @@ mod tests {
             ]
         );
         assert!(r0.cells[4].style.underline);
-        // Clean a11y_lines retains interior spaces.
+        // Clean AccessKit visible text retains interior spaces.
         assert_eq!(
-            snap.a11y.visible_text.lines().next(),
+            pane.a11y_snapshot().visible_text.lines().next(),
             Some("A  世界  e\u{0301}   Z")
         );
     }
@@ -2076,10 +2392,87 @@ mod tests {
         );
 
         // AccessKit snapshot carries the exact UTF-8 text.
-        let snap = pane.styled_viewport_snapshot();
+        let a11y = pane.a11y_snapshot();
         assert_eq!(
-            snap.a11y.visible_text.lines().next(),
+            a11y.visible_text.lines().next(),
             Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
         );
+    }
+
+    #[test]
+    fn dirty_row_tracking_reuses_unchanged_rows_and_tracks_feed_scroll_resize_and_alt_screen() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        for i in 0..6 {
+            pane.feed(format!("\x1b[{};1Hrow-{i:02} static", i + 1).as_bytes());
+        }
+
+        // First cached snapshot marks all 6 rows dirty.
+        let snap1 = pane.cached_viewport_snapshot();
+        assert_eq!(snap1.dirty_row_count, 6);
+        assert_eq!(snap1.rows.len(), 6);
+
+        // Consecutive snapshot without terminal mutations is a zero-dirty fast path
+        // reusing identical Arc<StyledRow> buffers.
+        let snap2 = pane.cached_viewport_snapshot();
+        assert_eq!(snap2.dirty_row_count, 0);
+        for r in 0..6 {
+            assert!(!snap2.dirty_rows[r]);
+            assert_eq!(snap2.row_revisions[r], snap1.row_revisions[r]);
+            assert!(Arc::ptr_eq(&snap2.rows[r], &snap1.rows[r]));
+        }
+
+        // Selection and search highlight updates do not dirty any row buffers.
+        pane.set_selection(Some(SelectionRange::ordered(
+            GridPoint { line: 0, col: 0 },
+            GridPoint { line: 0, col: 5 },
+        )));
+        pane.find_bar.open();
+        pane.find_bar.set_query("row-00");
+        assert!(pane.run_search() >= 1);
+        let snap_hl = pane.cached_viewport_snapshot();
+        assert_eq!(snap_hl.dirty_row_count, 0);
+        assert!(!snap_hl.highlights.is_empty());
+        assert!(Arc::ptr_eq(&snap_hl.rows[0], &snap1.rows[0]));
+
+        // Updating only row 5 marks only row 5 dirty; rows 0..5 reuse Arc<StyledRow>.
+        pane.feed(b"\x1b[6;1Hrow-05 UPDATED");
+        let snap3 = pane.cached_viewport_snapshot();
+        assert_eq!(snap3.dirty_row_count, 1);
+        for r in 0..5 {
+            assert!(!snap3.dirty_rows[r]);
+            assert_eq!(snap3.row_revisions[r], snap1.row_revisions[r]);
+            assert!(Arc::ptr_eq(&snap3.rows[r], &snap1.rows[r]));
+        }
+        assert!(snap3.dirty_rows[5]);
+        assert_ne!(snap3.row_revisions[5], snap1.row_revisions[5]);
+        assert!(!Arc::ptr_eq(&snap3.rows[5], &snap1.rows[5]));
+        assert_ne!(snap3.rows[5].content_hash, snap1.rows[5].content_hash);
+
+        // Push scrollback history and verify scroll_lines / scroll_to_bottom dirty visible rows.
+        for i in 0..10 {
+            pane.feed(format!("\x1b[6;1H\r\nhist-{i:02}").as_bytes());
+        }
+        let _ = pane.cached_viewport_snapshot();
+        pane.scroll_lines(3);
+        let snap_scrolled = pane.cached_viewport_snapshot();
+        assert!(snap_scrolled.dirty_row_count > 0);
+        pane.scroll_to_bottom();
+        let snap_bottom = pane.cached_viewport_snapshot();
+        assert!(snap_bottom.dirty_row_count > 0);
+
+        // Alternate screen swap marks changed rows dirty.
+        pane.feed(b"\x1b[?1049h\x1b[1;1Halt-screen-line");
+        let snap_alt = pane.cached_viewport_snapshot();
+        assert!(snap_alt.dirty_row_count > 0);
+        pane.feed(b"\x1b[?1049l");
+        let snap_primary = pane.cached_viewport_snapshot();
+        assert!(snap_primary.dirty_row_count > 0);
+
+        // Resize invalidates all rows for the new geometry.
+        pane.resize(8, 50);
+        let snap_resized = pane.cached_viewport_snapshot();
+        assert_eq!(snap_resized.screen_rows, 8);
+        assert_eq!(snap_resized.screen_cols, 50);
+        assert_eq!(snap_resized.dirty_row_count, 8);
     }
 }
