@@ -1790,6 +1790,132 @@
     ],
     "type": "object"
   },
+  "waylode_campaign_create": {
+    "additionalProperties": false,
+    "properties": {
+      "max_parallel": {
+        "description": "Maximum concurrent nodes to execute (defaults to 2, max 16)",
+        "maximum": 16,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "nodes": {
+        "description": "Campaign DAG nodes (at least one author -> verifier branch; diamond fan-in is rejected)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "depends_on": {
+              "description": "Upstream node IDs this node depends on (at most 1; diamond fan-in is rejected) (each item at most 128 characters)",
+              "items": {
+                "maxLength": 128,
+                "type": "string"
+              },
+              "maxItems": 1,
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique node identifier within the campaign DAG (at most 128 characters)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "launcher": {
+              "description": "Agent launcher identifier (e.g. 'claude', 'codex', 'custom:...') (at most 256 characters)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "role": {
+              "description": "Node role: 'author' produces commits, 'verifier' checks an upstream author",
+              "enum": [
+                "author",
+                "verifier"
+              ],
+              "maxLength": 64,
+              "type": "string"
+            },
+            "task_id": {
+              "description": "Optional linked Waylode task identifier (at most 128 characters)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": {
+              "description": "Human-readable node title (at most 256 characters)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "role",
+            "launcher"
+          ],
+          "type": "object"
+        },
+        "maxItems": 64,
+        "minItems": 2,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Campaign title (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "title",
+      "nodes"
+    ],
+    "type": "object"
+  },
+  "waylode_campaign_list": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_campaign_status": {
+    "additionalProperties": false,
+    "properties": {
+      "campaign_id": {
+        "description": "Campaign identifier returned by waylode_campaign_list or waylode_campaign_create (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "campaign_id"
+    ],
+    "type": "object"
+  },
   "waylode_change_context": {
     "additionalProperties": false,
     "properties": {

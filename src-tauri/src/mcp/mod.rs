@@ -1927,6 +1927,63 @@ tool_args! {
 }
 
 tool_args! {
+    struct CampaignListArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct CampaignStatusArgs {
+        repo_path: String = repo_spec(),
+        campaign_id: String = Spec::chars(
+            "Campaign identifier returned by waylode_campaign_list or waylode_campaign_create",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct CampaignNodeArg {
+        id: String = Spec::chars("Unique node identifier within the campaign DAG", 1, 128),
+        title: String = Spec::chars("Human-readable node title", 1, 256),
+        role: String = Spec::one_of(
+            "Node role: 'author' produces commits, 'verifier' checks an upstream author",
+            &["author", "verifier"],
+        ),
+        launcher: String = Spec::chars(
+            "Agent launcher identifier (e.g. 'claude', 'codex', 'custom:...')",
+            1,
+            256,
+        ),
+        depends_on: Option<Vec<String>> = Spec::chars_array(
+            "Upstream node IDs this node depends on (at most 1; diamond fan-in is rejected)",
+            1,
+            128,
+        ),
+        task_id: Option<String> = Spec::chars("Optional linked Waylode task identifier", 1, 128),
+    }
+}
+
+tool_args! {
+    struct CampaignCreateArgs {
+        repo_path: String = repo_spec(),
+        title: String = Spec::chars("Campaign title", 1, 256),
+        max_parallel: Option<u32> = Spec::int(
+            "Maximum concurrent nodes to execute (defaults to 2, max 16)",
+            1,
+            16,
+        ),
+        nodes: Vec<CampaignNodeArg> = Spec::ObjArray {
+            desc: "Campaign DAG nodes (at least one author -> verifier branch; diamond fan-in is rejected)",
+            min_items: 2,
+            max_items: 64,
+            item: CampaignNodeArg::object_schema,
+        },
+    }
+}
+
+tool_args! {
     pub(crate) struct AgentRegisterArgs {
         repo_path: String = repo_spec(),
         peer_id: Option<String> = Spec::bytes(
@@ -6188,6 +6245,57 @@ fn build_tools() -> Vec<Value> {
                 })
             },
         ),
+        tool(
+            "waylode_campaign_list",
+            "List persisted Campaign DAGs",
+            "List persisted Campaign DAGs under <git-common-dir>/gitpulse/campaigns/ in read-only mode. Returns each campaign's status, nodes, target branch, and notes. Starting, resuming, and landing campaigns remain human-invoked actions.",
+            CampaignListArgs::properties(),
+            &CampaignListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "campaigns": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["ok", "repo_path", "total", "campaigns"]
+            }),
+        ),
+        tool(
+            "waylode_campaign_status",
+            "Inspect a Campaign DAG",
+            "Read the current state, node statuses, worktree paths, target branch, and notes of a single persisted Campaign DAG in read-only mode.",
+            CampaignStatusArgs::properties(),
+            &CampaignStatusArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "campaign": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "campaign"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_campaign_create",
+            "Create a draft Campaign DAG",
+            "Validate and persist a new draft Campaign DAG without starting or landing it. Requires repository trust. Every Author branch must reach a terminal Verifier and diamond fan-in is rejected. A person starts, resumes, and lands the campaign in Waylode desktop or via `wl campaign` with explicit consent.",
+            CampaignCreateArgs::properties(),
+            &CampaignCreateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "campaign": { "type": "object" },
+                    "next_step": { "type": "string" }
+                },
+                "required": ["ok", "repo_path", "campaign", "next_step"]
+            }),
+            false,
+        ),
         mutating_tool(
             "waylode_worktree_overlay_sync",
             "Synchronize ephemeral worktree DevMap overlay",
@@ -7043,7 +7151,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (108 canonical tools listed by default: 95 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_resolve_conflicts, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_terminal_adopt_pool, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_resolve_conflicts, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (111 canonical tools listed by default: 98 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_campaign_list, waylode_campaign_status, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board & campaign drafts (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks, waylode_campaign_create — starting, resuming, and landing campaigns remain human-invoked), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_resolve_conflicts, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_terminal_adopt_pool, waylode_session_teardown), and work a Manvi thread hands to other Manvi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Manvi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_resolve_conflicts, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7626,11 +7734,25 @@ pub fn canonical_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The refusal for a name that would start, verify, decide or record a
-/// Best-of-N race. No such tool is listed; a caller that names one is told whose
-/// step it is instead of "unknown tool". `name` is canonical.
+/// Best-of-N race or execute/land a Campaign DAG. No such tool is listed; a
+/// caller that names one is told whose step it is instead of "unknown tool".
+/// `name` is canonical.
 pub fn person_only_refusal(name: &str) -> Option<String> {
-    name.strip_prefix("waylode_best_of_n_")
-        .and_then(crate::engine::best_of_n::person_only_race_refusal)
+    if let Some(rest) = name.strip_prefix("waylode_best_of_n_") {
+        return crate::engine::best_of_n::person_only_race_refusal(rest);
+    }
+    match name {
+        "waylode_campaign_start"
+        | "waylode_campaign_resume"
+        | "waylode_campaign_land"
+        | "waylode_campaign_run" => Some(format!(
+            "{name} is a person-only campaign control action and cannot be invoked over MCP. \
+             Agents may inspect campaigns with waylode_campaign_list / waylode_campaign_status / \
+             waylode_campaign_audit or draft one with waylode_campaign_create; a person starts, \
+             resumes, and lands campaigns in the Waylode app or via `wl campaign` with explicit consent."
+        )),
+        _ => None,
+    }
 }
 
 /// The refusal for an argument that only a person may set, or `None`. `name` is
@@ -9631,6 +9753,64 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             )
             .map_err(CommandError::into_message)?;
             Ok(json!(report))
+        }
+        "waylode_campaign_list" => {
+            let a: CampaignListArgs = parse(name, arguments)?;
+            let sups = crate::campaigns::dag::list_supervisor_records(&a.repo_path)
+                .map_err(|e| e.to_string())?;
+            let campaigns: Vec<_> = sups
+                .iter()
+                .map(|sup| crate::campaigns::commands::to_dag_view(sup, false))
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "total": campaigns.len(),
+                "campaigns": campaigns,
+            }))
+        }
+        "waylode_campaign_status" => {
+            let a: CampaignStatusArgs = parse(name, arguments)?;
+            let sup = crate::campaigns::dag::load_supervisor(&a.repo_path, &a.campaign_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("campaign {} not found", a.campaign_id))?;
+            let view = crate::campaigns::commands::to_dag_view(&sup, false);
+            Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "campaign": view,
+            }))
+        }
+        "waylode_campaign_create" => {
+            let a: CampaignCreateArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let specs: Vec<crate::campaigns::commands::CampaignNodeSpec> = a
+                .nodes
+                .into_iter()
+                .map(|n| crate::campaigns::commands::CampaignNodeSpec {
+                    id: n.id,
+                    title: n.title,
+                    task_id: n.task_id,
+                    depends_on: n.depends_on.unwrap_or_default(),
+                    launcher: n.launcher,
+                    role: n.role,
+                })
+                .collect();
+            let sup = crate::campaigns::commands::create_campaign_draft(
+                &a.repo_path,
+                a.title,
+                a.max_parallel.unwrap_or(2) as usize,
+                specs,
+            )
+            .map_err(CommandError::into_message)?;
+            let view = crate::campaigns::commands::to_dag_view(&sup, false);
+            Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "campaign": view,
+                "next_step": "Draft created. A person must start, resume, or land this campaign from Waylode desktop or `wl campaign start --consent-unattended`.",
+            }))
         }
         "waylode_worktree_overlay_sync" => {
             let a: WorktreeOverlaySyncArgs = parse(name, arguments)?;
@@ -20197,6 +20377,9 @@ mod tests {
             ("waylode_plan_wave_batch", PlanWaveBatchArgs),
             ("waylode_worktree_radar", RepoArgs),
             ("waylode_campaign_audit", CampaignAuditArgs),
+            ("waylode_campaign_list", CampaignListArgs),
+            ("waylode_campaign_status", CampaignStatusArgs),
+            ("waylode_campaign_create", CampaignCreateArgs),
             ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
             ("waylode_host_load", HostLoadArgs),
             ("waylode_session_teardown", SessionTeardownArgs),
@@ -20378,6 +20561,9 @@ mod tests {
                 ("waylode_plan_wave_batch", PlanWaveBatchArgs),
                 ("waylode_worktree_radar", RepoArgs),
                 ("waylode_campaign_audit", CampaignAuditArgs),
+                ("waylode_campaign_list", CampaignListArgs),
+                ("waylode_campaign_status", CampaignStatusArgs),
+                ("waylode_campaign_create", CampaignCreateArgs),
                 ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
                 ("waylode_host_load", HostLoadArgs),
                 ("waylode_session_teardown", SessionTeardownArgs),
