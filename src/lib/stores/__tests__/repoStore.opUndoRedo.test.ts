@@ -8,6 +8,7 @@ import { toastStore } from "../toastStore";
 import { buildMenuState } from "../../desktop/menuState";
 import { DEFAULT_INTERFACE_PREFS } from "../interfaceStore";
 import { dispatchGitShortcutAction, type GitShortcutRepoApi } from "../../keyboard/gitShortcutActions";
+import { IpcError } from "../../ipc/invoke";
 import type { LatestOpSnapshot, OpUndoOutcome, OpUndoPlan } from "../../ops/model";
 
 const { askConfirmMock } = vi.hoisted(() => ({ askConfirmMock: vi.fn() }));
@@ -194,7 +195,8 @@ describe("repoStore unified pre-op snapshots, Undo/Redo toasts, and entry points
           const plan = args?.plan as OpUndoPlan;
           undoPlans.push(plan);
           if (!plan.confirm_dirty) {
-            throw new Error(
+            throw new IpcError(
+              "restore_would_overwrite",
               "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op.",
             );
           }

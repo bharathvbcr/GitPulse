@@ -142,8 +142,7 @@ function commitOptionArgs(options: CommitOptions | null | undefined): CommitOpti
 }
 
 function isDirtyWorktreeUndoRefusal(cause: unknown): boolean {
-  const msg = formatErrorRaw(cause).toLowerCase();
-  return msg.includes("uncommitted changes") && msg.includes("confirm dirty-worktree");
+  return ipcErrorKind(cause) === "restore_would_overwrite";
 }
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {

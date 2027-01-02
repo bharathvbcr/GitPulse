@@ -335,10 +335,10 @@ impl GitWriter {
         check_review(plan, &payload, &live)?;
 
         if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
-            return Err(
-                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
-                    .into(),
-            );
+            return Err(CommandError::typed(
+                crate::ipc_error::IpcErrorKind::RestoreWouldOverwrite,
+                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op.",
+            ));
         }
 
         let changes = RefChanges::plan(&repo, plan.seq, &payload, &live, elsewhere)?;

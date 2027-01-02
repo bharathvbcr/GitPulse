@@ -6077,25 +6077,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         if mode == MergeMode::Squash {
-            return Self::squash_merge_locked_with_snapshot(
-                &repo,
-                Some(repo_path),
-                branch_name,
-                gate,
-            )
-            .map(|committed| {
-                if committed {
-                    return format!("Squashed {branch_name} into one commit");
-                }
-                // Git keeps an autostash for a commit that will not come.
-                let nothing = format!("Nothing to squash: {branch_name} is already merged");
-                match crate::engine::stash::autostash_note(&repo) {
-                    Some(note) => format!("{note}\n\n{nothing}"),
-                    None => nothing,
-                }
-            })
-            .map_err(SquashFailure::into_error)
-            .map_err(|e| crate::engine::stash::keep_autostash(&repo, e));
+            return Self::squash_merge_locked(&repo, Some(repo_path), branch_name, gate)
+                .map(|committed| {
+                    if committed {
+                        return format!("Squashed {branch_name} into one commit");
+                    }
+                    // Git keeps an autostash for a commit that will not come.
+                    let nothing = format!("Nothing to squash: {branch_name} is already merged");
+                    match crate::engine::stash::autostash_note(&repo) {
+                        Some(note) => format!("{note}\n\n{nothing}"),
+                        None => nothing,
+                    }
+                })
+                .map_err(SquashFailure::into_error)
+                .map_err(|e| crate::engine::stash::keep_autostash(&repo, e));
         }
         // Only a fast-forward-only merge is guaranteed to write no commit.
         if mode != MergeMode::FfOnly {
@@ -6125,14 +6120,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// already there, which is not a failure. Caller MUST hold the repository
     /// mutation lock. The one squash path: worktree teardown uses it too.
     pub(crate) fn squash_merge_locked(
-        repo: &Path,
-        branch: &str,
-        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-    ) -> Result<bool, SquashFailure> {
-        Self::squash_merge_locked_with_snapshot(repo, None, branch, gate)
-    }
-
-    fn squash_merge_locked_with_snapshot(
         repo: &Path,
         snapshot_repo_path: Option<&str>,
         branch: &str,
