@@ -16,7 +16,8 @@
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 use super::{MainlineHint, RawCommitNode};
 
@@ -147,6 +148,93 @@ pub fn reorder_mainline_first(
             }
         }
         // A cycle never becomes ready.
+        order.extend((0..n).filter(|&row| !listed[row]));
+        order
+    };
+
+    let mut slots: Vec<Option<RawCommitNode>> = commits.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|row| slots[row].take())
+        .collect()
+}
+
+/// Ensures every in-window parent sits at a strictly greater row index than
+/// its child, while preserving the incoming date order as closely as possible.
+///
+/// Provisional first-window walks omit `--topo-order` so Git can stream the
+/// newest commits immediately without walking all of history. Under committer
+/// clock skew, Git's default date priority queue can emit a parent before its
+/// child; [`crate::graph::LaneSolver`] treats any parent at `row <= current`
+/// as a dangling stub. Running this deterministic O((V + E) log V) Kahn pass
+/// (with an O(V + E) no-op fast path when already ordered) guarantees every
+/// in-window parent edge is live before lanes are solved.
+///
+/// The result is always a permutation of `commits`: nothing is dropped or
+/// duplicated. Any cycle (corrupt input) is appended in original order.
+pub fn topo_sort_in_window(commits: Vec<RawCommitNode>) -> Vec<RawCommitNode> {
+    let n = commits.len();
+    if n <= 1 {
+        return commits;
+    }
+
+    let order = {
+        let mut row_of: FxHashMap<&str, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (row, commit) in commits.iter().enumerate() {
+            if !commit.id.is_empty() {
+                row_of.entry(commit.id.as_str()).or_insert(row);
+            }
+        }
+
+        let mut has_inversion = false;
+        let mut parents_of: Vec<Vec<usize>> = Vec::with_capacity(n);
+        // Number of in-window children not yet emitted; a commit is ready at 0.
+        let mut waiting: Vec<usize> = vec![0; n];
+        for (row, commit) in commits.iter().enumerate() {
+            let mut parents: Vec<usize> = Vec::with_capacity(commit.parent_ids.len());
+            for parent_id in &commit.parent_ids {
+                let Some(&parent) = row_of.get(parent_id.as_str()) else {
+                    continue;
+                };
+                if parent == row || parents.contains(&parent) {
+                    continue;
+                }
+                if parent < row {
+                    has_inversion = true;
+                }
+                parents.push(parent);
+                waiting[parent] += 1;
+            }
+            parents_of.push(parents);
+        }
+
+        // Fast path: when no clock skew inverted a parent above its child,
+        // keep the exact incoming order with zero allocation.
+        if !has_inversion {
+            return commits;
+        }
+
+        let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        for (row, &deg) in waiting.iter().enumerate() {
+            if deg == 0 {
+                ready.push(Reverse(row));
+            }
+        }
+
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        let mut listed: Vec<bool> = vec![false; n];
+        while let Some(Reverse(row)) = ready.pop() {
+            listed[row] = true;
+            order.push(row);
+            for &parent in &parents_of[row] {
+                waiting[parent] -= 1;
+                if waiting[parent] == 0 {
+                    ready.push(Reverse(parent));
+                }
+            }
+        }
+        // Append any unreached cycle nodes in original order.
         order.extend((0..n).filter(|&row| !listed[row]));
         order
     };
@@ -333,5 +421,49 @@ mod tests {
             }
             assert_eq!(at(&tip) + 1, above.len(), "case {case}: {tip} is not first");
         }
+    }
+
+    #[test]
+    fn topo_sort_in_window_preserves_already_ordered_input() {
+        let commits = vec![
+            node("c3", &["c2"]),
+            node("c2", &["c1"]),
+            node("c1", &["c0"]),
+            node("c0", &[]),
+        ];
+        let ids: Vec<String> = topo_sort_in_window(commits)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["c3", "c2", "c1", "c0"]);
+    }
+
+    #[test]
+    fn topo_sort_in_window_fixes_clock_skew_parent_before_child() {
+        // Parent `p` has a newer committer timestamp than child `c`, so Git's
+        // default date walk emitted `p` before `c`.
+        let commits = vec![
+            node("p", &["root"]),
+            node("side", &["root"]),
+            node("c", &["p"]),
+            node("root", &[]),
+        ];
+        let out = topo_sort_in_window(commits);
+        let ids: Vec<&str> = out.iter().map(|c| c.id.as_str()).collect();
+        let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+        assert!(pos("c") < pos("p"), "child must precede parent: {ids:?}");
+        assert!(pos("p") < pos("root"), "p must precede root: {ids:?}");
+        assert!(pos("side") < pos("root"), "side must precede root: {ids:?}");
+        // Deterministic across repeated runs.
+        let out2 = topo_sort_in_window(vec![
+            node("p", &["root"]),
+            node("side", &["root"]),
+            node("c", &["p"]),
+            node("root", &[]),
+        ]);
+        assert_eq!(
+            out.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            out2.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
     }
 }

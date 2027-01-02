@@ -26,6 +26,7 @@ import type {
   CrossingEdge,
   RefDecoration,
 } from "../stores/graphStore";
+import type { CommitGraphState } from "../storage/types";
 
 const MAGIC = 0x47425047; // "GPBG" in little-endian
 const VERSION = 1;
@@ -333,6 +334,8 @@ interface BinaryMetaTail {
   crossing_edges?: CrossingEdge[];
   supernodes?: Array<[number, SupernodeMetadata]>;
   collapsed_runs?: Array<[number, CollapsedLinearRun]>;
+  provisional?: boolean;
+  commit_graph_state?: CommitGraphState | null;
 }
 
 interface DecodedGpbgFrame {
@@ -793,6 +796,12 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
   }
   if (meta.max_lane != null) {
     payload.max_lane = meta.max_lane;
+  }
+  if (meta.provisional === true) {
+    payload.provisional = true;
+  }
+  if (meta.commit_graph_state != null) {
+    payload.commit_graph_state = meta.commit_graph_state;
   }
   return payload;
 }

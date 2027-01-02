@@ -7,11 +7,13 @@ use super::*;
 use crate::graph::{
     assemble_commit_graph_full_solved_with_row_hints, encode_commit_graph_slice,
     global_graph_cache, next_session_handle, reorder_mainline_first, resolve_lane_policy,
-    CommitGraphSlice, GraphOrder, LaneLayout, LanePolicy, LaneSolver, MainlineHint, SessionKey,
-    SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
+    topo_sort_in_window, CommitGraphSlice, GraphOrder, LaneLayout, LanePolicy, LaneSolver,
+    MainlineHint, SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
+    DEFAULT_VIEWPORT_SLICE_ROWS,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
 use crate::ipc_error::{CommandError, IpcErrorKind};
+use crate::storage::commit_graph::CommitGraphState;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -116,6 +118,7 @@ pub async fn cmd_get_commit_graph(
     viewport_rows: Option<usize>,
     graph_order: Option<GraphOrder>,
     lane_layout: Option<LaneLayout>,
+    allow_provisional: Option<bool>,
 ) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -142,6 +145,7 @@ pub async fn cmd_get_commit_graph(
             viewport_rows,
             graph_order,
             lane_layout,
+            allow_provisional,
         )?;
         Ok(payload.encode_binary())
     })
@@ -230,13 +234,14 @@ pub(super) fn view_key(
         &crate::graph::LinearRunCollapseOptions::auto(),
         GraphOrder::default(),
         LaneLayout::default(),
+        false,
     )
 }
 
 /// The hash of the full page request arguments, including coarsening mode,
 /// expanded spans, bounded ref-scope settings, linear-run collapse/expansion
-/// options, the commit order and the lane layout, so `graph_token` caching stays
-/// exact across all toggles.
+/// options, the commit order, the lane layout, and provisional walk mode, so
+/// `graph_token` and `global_graph_cache` caching stays exact across all toggles.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn view_key_with_options(
     repo_path: &str,
@@ -249,6 +254,7 @@ pub(super) fn view_key_with_options(
     collapse: &crate::graph::LinearRunCollapseOptions,
     graph_order: GraphOrder,
     lane_layout: LaneLayout,
+    provisional: bool,
 ) -> u64 {
     let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
     canonical_spans.sort_unstable();
@@ -266,6 +272,7 @@ pub(super) fn view_key_with_options(
         &collapse.expanded_runs,
         graph_order,
         lane_layout,
+        provisional,
     ))
 }
 
@@ -668,6 +675,7 @@ pub(super) fn commit_graph_page_full(
         viewport_rows,
         None,
         None,
+        None,
     )
     .map(CommitGraphWirePayload::into_payload)
 }
@@ -700,8 +708,50 @@ pub(super) fn commit_graph_page_arranged(
         None,
         graph_order,
         lane_layout,
+        None,
     )
     .map(CommitGraphWirePayload::into_payload)
+}
+
+/// The first page with explicit provisional ordering opt-in, on the calling
+/// thread (for integration tests and benchmarks).
+#[cfg(test)]
+pub(super) fn commit_graph_page_provisional(
+    repo_path: &str,
+    max_commits: usize,
+    viewport_rows: Option<usize>,
+    allow_provisional: bool,
+) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full_wire(
+        repo_path.to_string(),
+        max_commits,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        viewport_rows,
+        None,
+        None,
+        Some(allow_provisional),
+    )
+    .map(CommitGraphWirePayload::into_payload)
+}
+
+/// Zero-spawn commit-graph state inspection for choosing between fast Phase 1
+/// provisional date-order walks and direct single-phase `--topo-order` walks.
+fn inspect_commit_graph_state(repo_path: &str) -> CommitGraphState {
+    let repo = Path::new(repo_path);
+    let Ok((private, common)) = crate::repository_trust::git_directories(repo) else {
+        return CommitGraphState::Unknown;
+    };
+    crate::storage::commit_graph::inspect(repo, &private, &common).state
 }
 
 /// Says that the mainline is not on a page asked to lead with it: the walk
@@ -742,15 +792,9 @@ fn commit_graph_page_full_wire(
     viewport_rows: Option<usize>,
     graph_order: Option<GraphOrder>,
     lane_layout: Option<LaneLayout>,
+    allow_provisional: Option<bool>,
 ) -> Result<CommitGraphWirePayload, CommandError> {
     {
-        // One row over the cap: the extra row is the has_more probe and is
-        // dropped before lanes are solved. This arithmetic and the reader's
-        // page_count_limit clamp must stay in lockstep — if the clamp swallows
-        // the extra row, has_more dies at exactly MAX_HISTORY_COMMITS and a
-        // ceiling-scale repository truncates silently (both helpers carry
-        // tests pinning their side of the contract).
-        let fetch_limit = graph_fetch_limit(max_commits);
         // Absent, or from a client built before the field existed: the named
         // set. A MALFORMED value never reaches here — serde refuses the whole
         // argument struct, which is the right answer at an IPC boundary and is
@@ -784,20 +828,6 @@ fn commit_graph_page_full_wire(
         filter.validate().map_err(CommandError::from)?;
         let mut walk_filter = crate::engine::HistoryWalkFilter::from_commit_filter(&filter);
         let post_filter = filter.for_post_filter();
-        // History is the long pole; HEAD and ref decorations are independent of
-        // it, so they run concurrently instead of serializing three walks behind
-        // one another on a large repository.
-        // A named-scope walk deliberately leaves some refs out. Probing what
-        // it left out only makes sense when the scope is what chose the tips:
-        // an explicit `revision` already narrows the walk on the caller's
-        // orders, and RefScope::All leaves nothing out to report.
-        //
-        // Paging is excluded too. What a scope hides is a property of the
-        // repository's refs, not of the page being read, so re-probing on
-        // every "load more" would spend a subprocess to recompute a warning
-        // the first page already carries.
-        let probe_hidden =
-            revision.is_none() && ref_scope == RefScope::Named && skip.unwrap_or(0) == 0;
         // A token is only vouched for on the plain first page of a view: a
         // named revision may start anywhere in the ref store, and a paged read
         // is a different window. The stamp is read BEFORE anything is walked,
@@ -811,17 +841,60 @@ fn commit_graph_page_full_wire(
             GraphOrder::MainlineFirst if !tokenable => GraphOrder::Topo,
             order => order,
         };
+        // Zero-spawn commit-graph check: when the caller opts into two-phase
+        // loading on an unfiltered first page in default Topo order and the
+        // repository lacks a fresh commit-graph covering HEAD, run a fast
+        // Phase 1 date-ordered viewport walk (omitting `--topo-order`) so the
+        // first rows render immediately while Phase 2 refines in the background.
+        let provisional_eligible = allow_provisional == Some(true)
+            && graph_order == GraphOrder::Topo
+            && tokenable
+            && filter.is_empty();
+        let detected_cg_state =
+            provisional_eligible.then(|| inspect_commit_graph_state(&repo_path));
+        let is_provisional = matches!(
+            detected_cg_state,
+            Some(CommitGraphState::Missing | CommitGraphState::Stale | CommitGraphState::Unknown)
+        );
+        // One row over the cap: the extra row is the has_more probe and is
+        // dropped before lanes are solved. Phase 1 sizes the walk to the
+        // initial viewport so Git streams the first screenful immediately.
+        let effective_max_commits = if is_provisional {
+            viewport_rows
+                .unwrap_or(DEFAULT_VIEWPORT_SLICE_ROWS)
+                .max(1)
+                .min(max_commits.max(1))
+        } else {
+            max_commits
+        };
+        let fetch_limit = graph_fetch_limit(effective_max_commits);
         walk_filter.order = graph_order;
+        walk_filter.omit_topo_order = is_provisional;
+        // History is the long pole; HEAD and ref decorations are independent of
+        // it, so they run concurrently instead of serializing three walks behind
+        // one another on a large repository.
+        // A named-scope walk deliberately leaves some refs out. Probing what
+        // it left out only makes sense when the scope is what chose the tips:
+        // an explicit `revision` already narrows the walk on the caller's
+        // orders, and RefScope::All leaves nothing out to report.
+        //
+        // Paging and provisional Phase 1 walks are excluded too: Phase 2 probes
+        // hidden history when refining to the full `--topo-order` window so the
+        // probe never delays the first viewport rows.
+        let probe_hidden = !is_provisional
+            && revision.is_none()
+            && ref_scope == RefScope::Named
+            && skip.unwrap_or(0) == 0;
         let lane_layout = lane_layout.unwrap_or_default();
         let issued = issue_seconds();
-        let stamp_before = if tokenable {
+        let stamp_before = if tokenable && !is_provisional {
             graph_stamp(&repo_path, ref_scope)
         } else {
             None
         };
         let view = view_key_with_options(
             &repo_path,
-            max_commits,
+            effective_max_commits,
             query.as_deref(),
             ref_scope,
             coarsen_mode,
@@ -830,8 +903,9 @@ fn commit_graph_page_full_wire(
             &collapse_opts,
             graph_order,
             lane_layout,
+            is_provisional,
         );
-        let mut cached_session = if tokenable && filter.is_empty() {
+        let mut cached_session = if tokenable && !is_provisional && filter.is_empty() {
             known_token
                 .as_deref()
                 .filter(|known| {
@@ -847,7 +921,7 @@ fn commit_graph_page_full_wire(
         } else {
             None
         };
-        let rewrite_stamp_before = if tokenable && filter.is_empty() {
+        let rewrite_stamp_before = if tokenable && !is_provisional && filter.is_empty() {
             crate::engine::ref_cache::history_rewrite_fingerprint(Path::new(&repo_path))
         } else {
             None
@@ -855,7 +929,9 @@ fn commit_graph_page_full_wire(
         // Splicing puts the new commits on top of the page held, which is only
         // where the topological order would list them, and keeps its lanes, which
         // a layout that follows HEAD and the refs may not.
-        let spliceable_view = graph_order == GraphOrder::Topo && lane_layout == LaneLayout::Compact;
+        let spliceable_view = !is_provisional
+            && graph_order == GraphOrder::Topo
+            && lane_layout == LaneLayout::Compact;
         let can_try_splice = spliceable_view
             && cached_session.as_ref().is_some_and(|cached| {
                 rewrite_stamp_before.is_some()
@@ -866,17 +942,22 @@ fn commit_graph_page_full_wire(
         // for incremental `old-tips..new-tips` splicing. Any other request,
         // including one whose token is stale/unknown, starts the full walk at
         // once beside the probes.
-        let probe_first = known_token
-            .as_deref()
-            .zip(stamp_before)
-            .is_some_and(|(known, stamp)| token_may_hold(known, view, stamp))
-            || can_try_splice;
+        let probe_first = !is_provisional
+            && (known_token
+                .as_deref()
+                .zip(stamp_before)
+                .is_some_and(|(known, stamp)| token_may_hold(known, view, stamp))
+                || can_try_splice);
         // When bounded ref-scope mode may apply (`RefScope::Named`, no explicit
         // revision, not explicitly Unlimited), resolve the bounded decoration
         // listing before launching the history walk so walk set and decoration
-        // set are derived from ONE resolved ref list.
-        let may_bound_refs =
-            revision.is_none() && ref_scope == RefScope::Named && bounds.max_refs != Some(0);
+        // set are derived from ONE resolved ref list. For provisional Phase 1
+        // walks we overlap the fast date-ordered walk with ref decorations so
+        // probes never serialize ahead of the first viewport rows.
+        let may_bound_refs = !is_provisional
+            && revision.is_none()
+            && ref_scope == RefScope::Named
+            && bounds.max_refs != Some(0);
         // A test's governor injection is thread-local, so the helper that walks
         // history takes the command's, as `off_thread` does for the pool thread.
         #[cfg(test)]
@@ -900,7 +981,7 @@ fn commit_graph_page_full_wire(
         };
         let (history, head, refs, default_branch, hidden) = std::thread::scope(|scope| {
             let overlap_walk = !probe_first && !may_bound_refs;
-            let history = overlap_walk.then(|| scope.spawn(|| run_walk(None)));
+            let mut history = overlap_walk.then(|| scope.spawn(|| run_walk(None)));
             let repo2 = repo_path.clone();
             let head = scope.spawn(move || GitReader::head_id(&repo2));
             let repo4 = repo_path.clone();
@@ -917,13 +998,25 @@ fn commit_graph_page_full_wire(
                     Ok(Ok(name)) => name.as_deref(),
                     _ => None,
                 };
-                let refs = Ok(crate::graph::list_ref_decorations_with_bounds(
+                let refs_result = crate::graph::list_ref_decorations_with_bounds(
                     &repo_path,
                     ref_scope,
                     &bounds,
                     default_branch_hint,
-                ));
-                (default_branch, refs)
+                );
+                // Start the history walk as soon as bounded ref resolution
+                // finishes (when not waiting for token/splice short-circuit),
+                // overlapping it with `probe_hidden_history` instead of
+                // serializing behind the hidden probe.
+                if !probe_first && history.is_none() {
+                    let walk_refs_owned = refs_result
+                        .as_ref()
+                        .ok()
+                        .and_then(|listing| listing.walk_refs.clone());
+                    let run_walk_ref = &run_walk;
+                    history = Some(scope.spawn(move || run_walk_ref(walk_refs_owned.as_deref())));
+                }
+                (default_branch, Ok(refs_result))
             } else {
                 let repo3 = repo_path.clone();
                 let bounds_ref = &bounds;
@@ -1084,6 +1177,8 @@ fn commit_graph_page_full_wire(
                     handle: cached_meta.as_ref().map(|s| s.handle.clone()),
                     total_rows: cached_meta.as_ref().map(|s| s.len()),
                     max_lane: cached_meta.as_ref().map(|s| s.max_lane),
+                    provisional: false,
+                    commit_graph_state: None,
                 }));
             }
         }
@@ -1177,6 +1272,8 @@ fn commit_graph_page_full_wire(
                         handle: viewport_rows.and(handle),
                         total_rows: None,
                         max_lane: None,
+                        provisional: false,
+                        commit_graph_state: None,
                     }));
                 }
             }
@@ -1313,6 +1410,8 @@ fn commit_graph_page_full_wire(
                                     handle: Some(session.handle.clone()),
                                     total_rows: Some(total_rows),
                                     max_lane: Some(max_lane),
+                                    provisional: false,
+                                    commit_graph_state: None,
                                 }));
                             }
                             return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
@@ -1330,6 +1429,8 @@ fn commit_graph_page_full_wire(
                                 handle: None,
                                 total_rows: None,
                                 max_lane: None,
+                                provisional: false,
+                                commit_graph_state: None,
                             }));
                         }
                         Err(prior_back) => {
@@ -1409,7 +1510,7 @@ fn commit_graph_page_full_wire(
         if graph_order == GraphOrder::MainlineFirst {
             // The has_more probe is the row the walk stopped at: it stays last,
             // so it is the row dropped before lanes are solved.
-            let probe = raw_commits.split_off(raw_commits.len().min(max_commits));
+            let probe = raw_commits.split_off(raw_commits.len().min(effective_max_commits));
             if filter.is_empty() {
                 notes.notices.extend(mainline_outside_window_notice(
                     &raw_commits,
@@ -1419,13 +1520,34 @@ fn commit_graph_page_full_wire(
             }
             raw_commits = reorder_mainline_first(raw_commits, &resolved_mainline.hint);
             raw_commits.extend(probe);
+        } else if is_provisional || graph_order == GraphOrder::Date {
+            // Date-ordered walks can invert a parent above its child under
+            // committer clock skew. Sort in-window topologically before
+            // LaneSolver while keeping the has_more probe row at the end.
+            let probe = raw_commits.split_off(raw_commits.len().min(effective_max_commits));
+            raw_commits = topo_sort_in_window(raw_commits);
+            raw_commits.extend(probe);
+        }
+        if is_provisional {
+            let provisional_notice = match detected_cg_state {
+                Some(CommitGraphState::Missing) => {
+                    "Showing fast date-ordered history while topological order loads \
+                     (no commit-graph file found)."
+                }
+                Some(CommitGraphState::Stale) => {
+                    "Showing fast date-ordered history while topological order loads \
+                     (commit-graph is stale)."
+                }
+                _ => "Showing fast date-ordered history while topological order loads.",
+            };
+            notes.notices.push(provisional_notice.to_string());
         }
         // What the walk returned, before any lane is solved. Computed for both
         // plain and coarsened/collapsed unfiltered views: coarsened and
         // collapsed views include `pinned_ref_boundary_digest` so ref-only
         // moves that preserve pinned boundaries return `window_unchanged: true`
         // without re-running `coarsen_history` or `LaneSolver`.
-        let effective_rows = raw_commits.len().min(max_commits);
+        let effective_rows = raw_commits.len().min(effective_max_commits);
         let may_coarsen = coarsen_options.should_activate(effective_rows);
         let may_collapse = collapse_opts.should_collapse(effective_rows);
         let is_coarsened_or_collapsed = may_coarsen || may_collapse;
@@ -1501,11 +1623,13 @@ fn commit_graph_page_full_wire(
                     handle: viewport_rows.and(handle),
                     total_rows: None,
                     max_lane: None,
+                    provisional: false,
+                    commit_graph_state: None,
                 }));
             }
         }
-        let probe_tail =
-            (raw_commits.len() > max_commits).then(|| raw_commits[max_commits].clone());
+        let probe_tail = (raw_commits.len() > effective_max_commits)
+            .then(|| raw_commits[effective_max_commits].clone());
         let prior_rows: Vec<&SolvedCommitRow> = cached_session
             .as_deref()
             .map(|s| s.iter_rows().collect())
@@ -1513,7 +1637,7 @@ fn commit_graph_page_full_wire(
         let (mut payload, frontier, assembly_notices) =
             assemble_commit_graph_full_solved_with_row_hints(
                 raw_commits,
-                max_commits,
+                effective_max_commits,
                 &post_filter,
                 refs,
                 default_branch.as_deref(),
@@ -1524,15 +1648,21 @@ fn commit_graph_page_full_wire(
                 &collapse_opts,
                 lane_policy,
             );
+        payload.provisional = is_provisional;
+        payload.commit_graph_state = detected_cg_state;
         // Drop reference to prior session before inserting the replacement.
         drop(cached_session);
 
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties
-        // them to one state.
+        // them to one state. Provisional pages never issue a graph_token so
+        // they can never mask a refined `--topo-order` page.
         let mut settled_rewrite_stamp = None;
-        if tokenable && stamp_before.is_some() && graph_stamp(&repo_path, ref_scope) == stamp_before
+        if tokenable
+            && !is_provisional
+            && stamp_before.is_some()
+            && graph_stamp(&repo_path, ref_scope) == stamp_before
         {
             payload.graph_token = current.map(|(stamp, content)| {
                 issued_token(view, stamp, content, window.unwrap_or(0), issued)

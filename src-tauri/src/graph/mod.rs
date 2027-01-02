@@ -40,7 +40,7 @@ pub use lane_solver::{
     RefPriority, SolvedCommitRow, SolvedGraph, SolverFrontier, VisualCommitRow, HEAD_COLUMN,
     MAINLINE_COLOR, MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
 };
-pub use order::{reorder_mainline_first, GraphOrder};
+pub use order::{reorder_mainline_first, topo_sort_in_window, GraphOrder};
 pub use ref_scope::{
     bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,
     history_rev_args, is_named_ref, HiddenHistory, RefScope, RefScopeBounds,

@@ -796,6 +796,10 @@ pub struct HistoryWalkFilter<'a> {
     pub pickaxe_string: Option<&'a str>,
     pub pickaxe_regex: Option<&'a str>,
     pub order: GraphOrder,
+    /// When true, omits `--topo-order` / `--date-order` from `git log` so Git
+    /// uses its fast default priority-queue committer-date walk for provisional
+    /// first-window loads on repositories without a fresh commit-graph file.
+    pub omit_topo_order: bool,
 }
 
 impl<'a> HistoryWalkFilter<'a> {
@@ -815,6 +819,7 @@ impl<'a> HistoryWalkFilter<'a> {
             pickaxe_string: filter.pickaxe_string.as_deref(),
             pickaxe_regex: filter.pickaxe_regex.as_deref(),
             order: GraphOrder::default(),
+            omit_topo_order: false,
         }
     }
 
@@ -6583,8 +6588,10 @@ fn history_log_args(
         "log".to_string(),
         format!("-n{count}"),
         format!("--skip={skip}"),
-        walk_filter.order.git_log_arg().to_string(),
     ]);
+    if !walk_filter.omit_topo_order {
+        args.push(walk_filter.order.git_log_arg().to_string());
+    }
     if spec.is_some() {
         // Parent rewriting only. `--parents` prepends parent oids to the
         // DEFAULT log line; with a custom `--format` it adds no fields, so
