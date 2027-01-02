@@ -3,6 +3,7 @@
 
 pub mod agent_bus;
 pub mod asset_read;
+pub mod batch_land;
 pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;
@@ -25,6 +26,7 @@ pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
 pub(crate) mod gix_diff_stat;
+pub(crate) mod gix_history;
 pub(crate) mod gix_pool;
 pub(crate) mod gix_refs;
 pub mod gix_status;

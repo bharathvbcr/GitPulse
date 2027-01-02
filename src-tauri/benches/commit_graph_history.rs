@@ -251,8 +251,19 @@ fn operations(size: usize, main_oid: &str) -> Vec<(&'static str, Vec<String>)> {
         }
         argv
     };
+    let provisional_log = {
+        let mut argv: Vec<String> = vec![
+            "log".into(),
+            "-n251".into(),
+            "--skip=0".into(),
+            HISTORY_FORMAT.into(),
+        ];
+        argv.extend(refs.iter().cloned());
+        argv
+    };
     vec![
         ("history_page_first", log(0, false, None)),
+        ("provisional_first_window", provisional_log),
         ("history_page_deep", log(size / 2, false, None)),
         ("path_log", log(0, true, Some(RARE_PATH))),
         (

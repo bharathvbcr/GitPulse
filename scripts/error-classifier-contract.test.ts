@@ -42,6 +42,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/commit/coAuthors.ts", line: "if (!TRAILER_LINE_RE.test(lines[idx].trim())) return false;", why: "endsWithTrailerBlock tests the draft commit message's last lines against git's trailer syntax; data the user wrote, not an error" },
   { file: "lib/commit/coAuthors.ts", line: "const lines = trimmedEnd.split(/\\r?\\n/);", why: "appendCoAuthorTrailer splits the draft commit message to place a Co-authored-by trailer; data the user wrote, not an error" },
   { file: "lib/commit/coAuthors.ts", line: "const nonEmpty = message", why: "isCoAuthorTrailerOnly reads the draft commit message's lines to refuse a trailer-only amend; data the user wrote, not an error" },
+  { file: "lib/canvas/commitRowCanvas.ts", line: "const match = msg.match(/^([a-zA-Z]+)(\\([^)]+\\))?(!)?:\\s/);", why: "the painted row's copy of CommitRow.svelte's conventional-commit prefix parse: commit data, not an error" },
   { file: "lib/components/CommitRow.svelte", line: "const match = msg.match(/^([a-zA-Z]+)(\\([^\\)]+\\))?(!)?:\\s/);", why: "parses a commit subject's conventional-commit prefix, which is data the user wrote" },
   { file: "lib/diagnostics/diagnostics.ts", line: "return /effect_update_depth_exceeded/i.test(message)", why: "recognises the webview's own console noise, not a backend error" },
   { file: "lib/diagnostics/diagnostics.ts", line: "|| /svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message);", why: "recognises the webview's own console noise, not a backend error" },

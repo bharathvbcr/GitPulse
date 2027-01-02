@@ -682,6 +682,191 @@ pub(crate) fn list_branches_payload(
     Ok(GixRead::Value((out, base_id.is_some())))
 }
 
+/// Builds the NUL-delimited text payload for `git_reader::TAG_QUERY`
+/// (`%(refname:short)%00%(objectname)%00%(contents:subject)%00%(*objectname)`
+/// plus optional `%00%(ahead-behind:<base_oid>)`, sorted by `-creatordate`
+/// with full refname ascending as tie-breaker) completely in-process.
+pub(crate) fn list_tags_payload(
+    repo: &Path,
+    base_oid_hex: Option<&str>,
+) -> Result<GixRead<(String, bool)>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("tag")
+        || crate::engine::process::forced_failure_matches_substr("ahead-behind:")
+    {
+        return Ok(GixRead::Fallback("forced_spawn_failure"));
+    }
+
+    let Some(gix_repo) = gix_pool::open_repo(repo, "gix tag")? else {
+        return Ok(GixRead::Fallback("gix_open"));
+    };
+    if gix_pool::has_replacements(&gix_repo) {
+        return Ok(GixRead::Fallback("replace_refs"));
+    }
+    if base_oid_hex.is_some()
+        && (gix_repo.is_shallow().unwrap_or(true)
+            || gix_repo.common_dir().join("info").join("grafts").exists())
+    {
+        return Ok(GixRead::Fallback("altered_history"));
+    }
+    let base_id = match base_oid_hex {
+        Some(hex) => match gix::ObjectId::from_hex(hex.as_bytes()) {
+            Ok(id) => Some(id),
+            Err(_) => return Ok(GixRead::Fallback("invalid_base_oid")),
+        },
+        None => None,
+    };
+
+    let Ok(platform) = gix_repo.references() else {
+        return Ok(GixRead::Fallback("references"));
+    };
+    let Ok(iter) = platform.prefixed("refs/tags/") else {
+        return Ok(GixRead::Fallback("prefixed_iter"));
+    };
+
+    struct TagRow {
+        refname: String,
+        short: String,
+        oid_hex: String,
+        subject: String,
+        peeled_hex: String,
+        commit_oid: gix::ObjectId,
+        creator_secs: i64,
+    }
+
+    let mut rows: Vec<TagRow> = Vec::new();
+    for item in iter {
+        let Ok(mut r) = item else {
+            return Ok(GixRead::Fallback("ref_iter_item"));
+        };
+        let Ok(refname) = r.name().as_bstr().to_str().map(str::to_string) else {
+            return Ok(GixRead::Fallback("non_utf8_ref"));
+        };
+        let Some(short) = refname.strip_prefix("refs/tags/").map(str::to_string) else {
+            continue;
+        };
+        // If another ref shares the short name (e.g. `refs/heads/<short>`),
+        // `%(refname:short)` disambiguates to `tags/<short>`; fall back to
+        // git so disambiguation rules stay exact.
+        for candidate in [
+            format!("refs/heads/{short}"),
+            format!("refs/remotes/{short}"),
+            format!("refs/{short}"),
+        ] {
+            match gix_repo.try_find_reference(candidate.as_str()) {
+                Ok(Some(_)) => return Ok(GixRead::Fallback("ambiguous_short_tag")),
+                Ok(None) => {}
+                Err(_) => return Ok(GixRead::Fallback("ref_lookup")),
+            }
+        }
+        let oid = match r.target() {
+            gix::refs::TargetRef::Object(id) => id.to_owned(),
+            gix::refs::TargetRef::Symbolic(_) => match r.follow_to_object() {
+                Ok(id) => id.detach(),
+                Err(_) => continue,
+            },
+        };
+        let Ok(obj) = gix_repo.find_object(oid) else {
+            return Ok(GixRead::Fallback("object_lookup"));
+        };
+
+        let (subject, peeled_hex, commit_oid, creator_secs) = match obj.kind {
+            gix::object::Kind::Commit => {
+                let commit = obj.into_commit();
+                let Ok(committer) = commit.committer() else {
+                    return Ok(GixRead::Fallback("committer_parse"));
+                };
+                let summary = commit
+                    .message()
+                    .map(|m| String::from_utf8_lossy(m.summary().as_ref()).into_owned())
+                    .unwrap_or_default();
+                (summary, String::new(), oid, committer.seconds())
+            }
+            gix::object::Kind::Tag => {
+                let Ok(tag_ref) = obj.try_to_tag_ref() else {
+                    return Ok(GixRead::Fallback("tag_parse"));
+                };
+                let tagger_secs = match tag_ref.tagger() {
+                    Ok(Some(sig)) => match sig.time() {
+                        Ok(t) => Some(t.seconds),
+                        Err(_) => return Ok(GixRead::Fallback("tagger_time_parse")),
+                    },
+                    Ok(None) => None,
+                    Err(_) => return Ok(GixRead::Fallback("tagger_parse")),
+                };
+                let summary = String::from_utf8_lossy(
+                    gix::objs::commit::MessageRef::from_bytes(tag_ref.message)
+                        .summary()
+                        .as_ref(),
+                )
+                .into_owned();
+                let Ok(peeled) = obj.peel_tags_to_end() else {
+                    return Ok(GixRead::Fallback("tag_peel"));
+                };
+                if peeled.kind != gix::object::Kind::Commit {
+                    return Ok(GixRead::Fallback("non_commit_tag"));
+                }
+                let peeled_oid = peeled.id().detach();
+                let fallback_secs = if tagger_secs.is_none() {
+                    let commit = peeled.into_commit();
+                    let Ok(committer) = commit.committer() else {
+                        return Ok(GixRead::Fallback("committer_parse"));
+                    };
+                    committer.seconds()
+                } else {
+                    0
+                };
+                (
+                    summary,
+                    peeled_oid.to_hex().to_string(),
+                    peeled_oid,
+                    tagger_secs.unwrap_or(fallback_secs),
+                )
+            }
+            _ => return Ok(GixRead::Fallback("non_commit_tag")),
+        };
+
+        rows.push(TagRow {
+            refname,
+            short,
+            oid_hex: oid.to_hex().to_string(),
+            subject: subject.replace(['\0', '\r', '\n'], " "),
+            peeled_hex,
+            commit_oid,
+            creator_secs,
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        b.creator_secs
+            .cmp(&a.creator_secs)
+            .then_with(|| a.refname.cmp(&b.refname))
+    });
+    rows.dedup_by(|a, b| a.refname == b.refname);
+
+    let mut graph = CommitGraphCache::default();
+    let mut out = String::with_capacity(rows.len() * 128);
+    for row in rows {
+        out.push_str(&row.short);
+        out.push('\0');
+        out.push_str(&row.oid_hex);
+        out.push('\0');
+        out.push_str(&row.subject);
+        out.push('\0');
+        out.push_str(&row.peeled_hex);
+        if let Some(base) = base_id {
+            let Some((ahead, behind)) = graph.ahead_behind(&gix_repo, row.commit_oid, base) else {
+                return Ok(GixRead::Fallback("base_ahead_behind"));
+            };
+            out.push('\0');
+            out.push_str(&format!("{ahead} {behind}"));
+        }
+        out.push('\n');
+    }
+
+    Ok(GixRead::Value((out, base_id.is_some())))
+}
+
 /// Builds the `\x01`-delimited record payload for `graph::refs::list_ref_decorations`:
 /// `%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01`
 /// across `patterns` (e.g. `&["refs/heads/", "refs/remotes/", "refs/tags/"]` or `&["refs/"]`).
@@ -980,5 +1165,60 @@ mod tests {
             "expected legacy_remotes fallback to spawn `git remote`, saw {labels:?}"
         );
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn tag_listing_matches_git_tag_byte_for_byte_and_spawns_nothing() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        let main_oid = git_stdout(p, &["rev-parse", "main"]).trim().to_string();
+        git_in(p, &["tag", "light-main", "main"]);
+        git_in(
+            p,
+            &[
+                "tag",
+                "-a",
+                "-m",
+                "release v1\nsecond line\n\nbody",
+                "v1.0",
+                "feature",
+            ],
+        );
+
+        const TAG_FMT: &str =
+            "%(refname:short)%00%(objectname)%00%(contents:subject)%00%(*objectname)";
+        for base in [None, Some(main_oid.as_str())] {
+            let GixRead::Value((text, measured)) = list_tags_payload(p, base).unwrap() else {
+                panic!("in-process tag listing fell back (base {base:?})");
+            };
+            assert_eq!(measured, base.is_some());
+            let format = match base {
+                Some(b) => format!("--format={TAG_FMT}%00%(ahead-behind:{b})"),
+                None => format!("--format={TAG_FMT}"),
+            };
+            let git = git_stdout(p, &["tag", "-l", "--sort=-creatordate", &format]);
+            assert_eq!(
+                text, git,
+                "in-process tag listing differs from git tag -l (base {base:?})"
+            );
+        }
+
+        let (tags, labels) =
+            spawn_labels_during(|| GitReader::list_tags(p.to_str().unwrap()).expect("list_tags"));
+        assert_eq!(tags.tags.len(), 2);
+        assert!(
+            !labels.iter().any(|l| l.contains("tag")),
+            "expected 0 `git tag` spawns, saw {labels:?}"
+        );
+    }
+
+    #[test]
+    fn tag_listing_forced_failure_hook_falls_back() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        crate::engine::process::with_forced_spawn_failure_for_arg("tag", || {
+            let res = list_tags_payload(p, None).expect("list_tags_payload");
+            assert!(matches!(res, GixRead::Fallback("forced_spawn_failure")));
+        });
     }
 }

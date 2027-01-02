@@ -3455,6 +3455,27 @@
     ],
     "type": "object"
   },
+  "waylode_land_queue_status": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Optional target branch to inspect (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_landed": {
     "additionalProperties": false,
     "properties": {

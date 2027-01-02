@@ -441,7 +441,7 @@ fn a_commit_graph_walk_shed_on_its_helper_thread_reaches_the_frontend_as_a_defer
     let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
     let error = tauri::async_runtime::block_on(cmd_get_commit_graph(
         root, 100, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     ))
     .err()
     .expect("the history walk is shed");
@@ -1168,6 +1168,7 @@ fn an_empty_repository_graph_is_a_notice_not_a_fault() {
             None,
             None,
             None,
+            None,
         ))
         .expect("empty repository graph must load"),
     );
@@ -1206,6 +1207,7 @@ fn an_unreadable_head_in_a_repository_with_commits_is_a_warning_not_no_commits()
         tauri::async_runtime::block_on(cmd_get_commit_graph(
             repo.path().to_string_lossy().into_owned(),
             100,
+            None,
             None,
             None,
             None,
@@ -1268,6 +1270,7 @@ fn an_orphan_branch_in_a_repository_with_commits_is_still_unborn() {
             None,
             None,
             None,
+            None,
         ))
         .expect("orphan graph must load"),
     );
@@ -1280,6 +1283,94 @@ fn an_orphan_branch_in_a_repository_with_commits_is_still_unborn() {
         .warnings
         .iter()
         .all(|w| !w.contains("HEAD unavailable")));
+}
+
+#[test]
+fn provisional_phase_one_activates_without_commit_graph_and_never_writes_one() {
+    let repo = crate::test_support::git_repo();
+    for i in 0..8 {
+        crate::test_support::git_in(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", &format!("commit {i}")],
+        );
+    }
+    let root = repo.path().to_string_lossy().into_owned();
+    let cg_single = repo.path().join(".git/objects/info/commit-graph");
+    let cg_chain = repo
+        .path()
+        .join(".git/objects/info/commit-graphs/commit-graph-chain");
+    assert!(!cg_single.exists());
+    assert!(!cg_chain.exists());
+
+    // Phase 1: allow_provisional=true on a repo with CommitGraphState::Missing
+    // returns a fast provisional viewport-sized slice without writing a commit-graph.
+    let phase1 = commit_graph::commit_graph_page_provisional(&root, 100, Some(4), true)
+        .expect("phase 1 provisional page");
+    assert!(phase1.provisional, "expected provisional Phase 1 payload");
+    assert_eq!(
+        phase1.commit_graph_state,
+        Some(crate::storage::commit_graph::CommitGraphState::Missing)
+    );
+    assert_eq!(
+        phase1.rows.len(),
+        4,
+        "phase 1 must be sized to viewport_rows"
+    );
+    assert!(
+        phase1.has_more,
+        "older commits exist beyond the viewport slice"
+    );
+    assert!(
+        phase1.graph_token.is_none(),
+        "provisional payload must never issue a graph_token that could mask Phase 2"
+    );
+    assert!(
+        phase1.notices.iter().any(|n| n.contains("date-ordered")),
+        "expected provisional ordering notice: {:?}",
+        phase1.notices
+    );
+    assert!(
+        !cg_single.exists() && !cg_chain.exists(),
+        "opening a repository must never write a commit-graph file unasked"
+    );
+
+    // Phase 2: allow_provisional=false runs the full --topo-order walk.
+    let phase2 = commit_graph::commit_graph_page_provisional(&root, 100, Some(4), false)
+        .expect("phase 2 refined page");
+    assert!(!phase2.provisional, "phase 2 must not be provisional");
+    assert_eq!(phase2.total_rows, Some(8));
+    assert!(!phase2.has_more);
+    assert!(
+        !cg_single.exists() && !cg_chain.exists(),
+        "phase 2 must also never write a commit-graph file unasked"
+    );
+}
+
+#[test]
+fn provisional_phase_one_skips_when_commit_graph_is_present() {
+    let repo = crate::test_support::git_repo();
+    for i in 0..6 {
+        crate::test_support::git_in(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", &format!("commit {i}")],
+        );
+    }
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    );
+    let root = repo.path().to_string_lossy().into_owned();
+    let payload = commit_graph::commit_graph_page_provisional(&root, 100, Some(4), true)
+        .expect("single-phase page with fresh commit-graph");
+    assert!(
+        !payload.provisional,
+        "fresh commit-graph must run single-phase --topo-order directly"
+    );
+    assert_eq!(
+        payload.commit_graph_state,
+        Some(crate::storage::commit_graph::CommitGraphState::Present)
+    );
+    assert_eq!(payload.total_rows, Some(6));
 }
 
 /// The payload carries assembly warnings through a serde round trip when
@@ -1305,6 +1396,8 @@ fn commit_graph_payload_round_trips_warnings() {
         handle: None,
         total_rows: None,
         max_lane: None,
+        provisional: false,
+        commit_graph_state: None,
     };
     let json = serde_json::to_string(&payload).unwrap();
     assert!(

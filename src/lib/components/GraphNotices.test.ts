@@ -70,4 +70,14 @@ describe("GraphNotices", () => {
     const diagnosticPush = store.slice(store.indexOf("const warningList"));
     expect(diagnosticPush.slice(0, 400)).not.toContain("notices");
   });
+
+  it("wires the provisional commit-graph notice to the preview-and-confirm write flow without auto-writing", () => {
+    expect(source).toContain("createCommitGraphWriteFlow");
+    expect(source).toContain('data-testid="graph-notice-write-commit-graph"');
+    expect(source).toContain('data-testid="graph-notice-commit-graph-confirm-btn"');
+    expect(source).toContain("writeFlow.open()");
+    expect(source).toContain("writeFlow.confirm()");
+    // Never invokes the write command directly from the notice component.
+    expect(source).not.toContain("cmd_commit_graph_write");
+  });
 });

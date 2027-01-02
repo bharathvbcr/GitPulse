@@ -811,84 +811,6 @@ pub struct WorktreeMergeBatchResult {
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
-fn land_error_parts(
-    err: crate::engine::land_queue::LandError,
-) -> (
-    &'static str,
-    String,
-    Vec<String>,
-    Option<crate::engine::merge_tree::HeldReason>,
-) {
-    use crate::engine::land_queue::LandError;
-    match err {
-        LandError::Conflict { message, paths, .. } => ("conflict", message, paths, None),
-        LandError::PermissionDenied { message } => ("permission_denied", message, Vec::new(), None),
-        LandError::InvalidArgument { message } => ("invalid_argument", message, Vec::new(), None),
-        LandError::Held {
-            reason, message, ..
-        } => ("held", message, Vec::new(), Some(reason)),
-        LandError::CommitHooks { hooks } => (
-            "commit_hooks",
-            format!("active commit hooks blocked landing: {}", hooks.join(", ")),
-            Vec::new(),
-            Some(crate::engine::merge_tree::HeldReason::CommitHooks),
-        ),
-        LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
-        LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
-        LandError::Canceled => (
-            "canceled",
-            "land request canceled".to_string(),
-            Vec::new(),
-            None,
-        ),
-        LandError::Failed { message } => ("failed", message, Vec::new(), None),
-    }
-}
-
-fn failed_batch_outcome(
-    lane: &WorktreeMergeBatchLane,
-    before_oid: Option<&str>,
-    source_oid: Option<String>,
-    code: &str,
-    message: String,
-    conflict_paths: Vec<String>,
-    held_reason: Option<crate::engine::merge_tree::HeldReason>,
-) -> WorktreeMergeBatchOutcome {
-    WorktreeMergeBatchOutcome {
-        branch: lane.branch.clone(),
-        worktree_path: lane.worktree_path.clone(),
-        ok: false,
-        already_landed: false,
-        source_oid,
-        landed_oid: None,
-        before_oid: before_oid.map(str::to_string),
-        batch_tip: None,
-        checkout_advanced: false,
-        checkout_note: None,
-        green_ref_note: None,
-        would_refuse: None,
-        scan_note: None,
-        worktree_removed: false,
-        removal_error: None,
-        branch_deleted: false,
-        branch_error: None,
-        error_code: Some(code.to_string()),
-        error: Some(message),
-        conflict_paths,
-        held_reason,
-        plan_batch_index: None,
-        plan_degraded_reason: None,
-        proposal_ref: None,
-        auto_resolved: Vec::new(),
-        speculative_train_hits: 0,
-        train_invalidations: 0,
-        bisection_steps: 0,
-        bisection_depth: 0,
-        tree_verify_cache_hits: 0,
-        cas_attempts: 0,
-    }
-}
-
 /// Returns a read-only snapshot of active speculative merge-train state,
 /// telemetry counters, governor clamp status, and post-land restack mode for
 /// `repo_path`.
@@ -961,6 +883,7 @@ pub async fn cmd_worktree_merge_batch(
 
 /// A landing somebody asked for in the app's own window: the git commands it
 /// leads to are Waylode's own.
+#[cfg(test)]
 pub(crate) fn land_request_from_window(
     repo: &std::path::Path,
     branch: &str,
@@ -1015,6 +938,44 @@ pub(crate) fn worktree_merge_batch_guarded(
     )
 }
 
+impl From<crate::engine::batch_land::BatchLandOutcome> for WorktreeMergeBatchOutcome {
+    fn from(o: crate::engine::batch_land::BatchLandOutcome) -> Self {
+        Self {
+            branch: o.branch,
+            worktree_path: o.worktree_path,
+            ok: o.ok,
+            already_landed: o.already_landed,
+            source_oid: o.source_oid,
+            landed_oid: o.landed_oid,
+            before_oid: o.before_oid,
+            batch_tip: o.batch_tip,
+            checkout_advanced: o.checkout_advanced,
+            checkout_note: o.checkout_note,
+            green_ref_note: o.green_ref_note,
+            would_refuse: o.would_refuse,
+            scan_note: o.scan_note,
+            worktree_removed: o.worktree_removed,
+            removal_error: o.removal_error,
+            branch_deleted: o.branch_deleted,
+            branch_error: o.branch_error,
+            error_code: o.error_code,
+            error: o.error,
+            conflict_paths: o.conflict_paths,
+            held_reason: o.held_reason,
+            plan_batch_index: o.plan_batch_index,
+            plan_degraded_reason: o.plan_degraded_reason,
+            proposal_ref: o.proposal_ref,
+            auto_resolved: o.auto_resolved,
+            speculative_train_hits: o.speculative_train_hits,
+            train_invalidations: o.train_invalidations,
+            bisection_steps: o.bisection_steps,
+            bisection_depth: o.bisection_depth,
+            tree_verify_cache_hits: o.tree_verify_cache_hits,
+            cas_attempts: o.cas_attempts,
+        }
+    }
+}
+
 pub(crate) fn worktree_merge_batch_guarded_with_mode(
     workbench: &crate::workbench::WorkbenchState,
     repo_path: &str,
@@ -1027,418 +988,169 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
     >,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
-    if lanes.is_empty() {
-        return Err("At least one lane is required for batch merge".into());
-    }
-    let repo = crate::engine::validate_repo(repo_path)?;
-    let target = match target_branch.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => {
-            validate_ref_name(name)?;
-            name.to_string()
-        }
-        None => crate::engine::git_reader::compute_default_base(&repo)
-            .checked()
-            .ok()
-            .and_then(|d| d.base.map(|(n, _)| n))
-            .unwrap_or_else(|| "main".to_string()),
-    };
-
-    let target_ref = format!("refs/heads/{target}");
-    let before_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    use crate::engine::batch_land::{coordinate_batch_land, BatchLandHooks, BatchLandLane};
 
     let fold = VerdictFold::default();
-    let mut outcomes: Vec<Option<WorktreeMergeBatchOutcome>> = vec![None; lanes.len()];
-    let mut queued_indices = Vec::new();
-    let mut requests = Vec::new();
+    let coord_lanes: Vec<BatchLandLane> = lanes
+        .iter()
+        .map(|lane| BatchLandLane {
+            worktree_path: lane.worktree_path.clone(),
+            branch: lane.branch.clone(),
+            source_oid: lane.source_oid.clone(),
+            squash: lane.squash.unwrap_or(false),
+            commit_message: lane.commit_message.clone(),
+            hot_files: lane.hot_files.clone().unwrap_or_default(),
+            verify_in_scratch: lane.verify_in_scratch.unwrap_or(true),
+        })
+        .collect();
 
-    for (idx, lane) in lanes.iter().enumerate() {
-        let branch = lane.branch.trim();
-        if branch.is_empty() || validate_ref_name(branch).is_err() {
-            outcomes[idx] = Some(failed_batch_outcome(
-                lane,
-                before_oid.as_deref(),
-                lane.source_oid.clone(),
-                "invalid_argument",
-                format!("Invalid branch name {:?}", lane.branch),
-                Vec::new(),
-                None,
-            ));
-            continue;
+    let pre_queue_check = |wt_path: &str| workbench.refuse_if_in_use(wt_path);
+    let gate_merge = |argv: &GateArgv<'_>| judge(repo_path, argv).map(|v| fold.record(v));
+    let restack_gate = |argv: &GateArgv<'_>| judge(repo_path, argv).map(|v| fold.record(v));
+    let worktree_free = |path: &str| super::restack::worktree_free(workbench, repo_path, path);
+    let teardown = |repo: &std::path::Path,
+                    repo_path: &str,
+                    lane: &BatchLandLane,
+                    outcome: &mut crate::engine::batch_land::BatchLandOutcome,
+                    keep_landed: Option<&str>| {
+        // Asked here, after the restack, which may have taken a while.
+        let kept = crate::harness::branch_protection::lane_hold(
+            std::path::Path::new(repo_path),
+            &outcome.branch,
+        );
+        if kept.is_some() {
+            // Said once: about the worktree when the lane has one.
+            if lane
+                .worktree_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                outcome.removal_error = kept;
+            } else {
+                outcome.branch_error = kept;
+            }
+            return;
         }
-        if branch == target {
-            outcomes[idx] = Some(failed_batch_outcome(
-                lane,
-                before_oid.as_deref(),
-                lane.source_oid.clone(),
-                "invalid_argument",
-                format!("Cannot merge branch {branch:?} into itself"),
-                Vec::new(),
-                None,
-            ));
-            continue;
+        let mut safe_to_delete_branch = true;
+        let landed_oid = outcome.source_oid.clone().unwrap_or_default();
+        if let Err(moved) = GitWriter::landed_branch_unmoved(repo, &outcome.branch, &landed_oid) {
+            outcome.branch_error = Some(moved.into_message());
+            safe_to_delete_branch = false;
         }
         if let Some(wt_path) = lane
             .worktree_path
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| safe_to_delete_branch && !s.is_empty())
         {
-            if let Err(err) = workbench.refuse_if_in_use(wt_path) {
-                outcomes[idx] = Some(failed_batch_outcome(
-                    lane,
-                    before_oid.as_deref(),
-                    lane.source_oid.clone(),
-                    "refused",
-                    err,
-                    Vec::new(),
-                    None,
-                ));
-                continue;
-            }
-        }
-
-        let branch_ref = format!("refs/heads/{branch}");
-        let resolved_oid = match git_text(
-            &repo,
-            &["rev-parse", "--verify", &format!("{branch_ref}^{{commit}}")],
-        ) {
-            Ok(oid) => oid.trim().to_string(),
-            Err(err) => {
-                outcomes[idx] = Some(failed_batch_outcome(
-                    lane,
-                    before_oid.as_deref(),
-                    lane.source_oid.clone(),
-                    "invalid_argument",
-                    format!("Branch {branch:?} could not be resolved: {}", err.message()),
-                    Vec::new(),
-                    None,
-                ));
-                continue;
-            }
-        };
-
-        if let Some(expected) = lane
-            .source_oid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if expected != resolved_oid {
-                outcomes[idx] = Some(failed_batch_outcome(
-                    lane,
-                    before_oid.as_deref(),
-                    Some(resolved_oid.clone()),
-                    "moved",
-                    format!(
-                        "Branch {branch} moved from {} to {} before landing",
-                        &expected[..expected.len().min(12)],
-                        &resolved_oid[..resolved_oid.len().min(12)]
-                    ),
-                    Vec::new(),
-                    None,
-                ));
-                continue;
-            }
-        }
-
-        let squash = lane.squash.unwrap_or(false);
-        let merge_flag = if squash { "--squash" } else { "--no-edit" };
-        fold.record(judge(
-            repo_path,
-            &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
-        )?);
-
-        let mut req = land_request_from_window(&repo, branch, &target, &resolved_oid);
-        req.squash = squash;
-        req.commit_message = lane.commit_message.clone();
-        req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
-        queued_indices.push(idx);
-        requests.push(req);
-    }
-
-    let mut plan_applied = false;
-    let mut plan_degraded_reason: Option<String> = None;
-    let depth_info = crate::engine::land_queue::global_land_queue()
-        .effective_speculative_depth_with_reason(&repo, &target);
-
-    let restack_mode = restack_mode_now()?;
-    // Read before any ref moves, any worktree goes and any branch is deleted.
-    let stack = if restack_mode == crate::engine::land_queue::PostLandRestackMode::Off {
-        Ok(Vec::new())
-    } else {
-        crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
-            .and_then(crate::engine::post_land_restack::complete_stack)
-    };
-
-    let mut landed_branches: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut teardown_indices: Vec<usize> = Vec::new();
-
-    if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
-        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
-            if plan_meta.plan_applied {
-                plan_applied = true;
-            }
-            if plan_degraded_reason.is_none() {
-                plan_degraded_reason = plan_meta.degraded_reason.clone();
-            }
-            let lane = &lanes[idx];
-            let mut outcome = match res {
-                Ok(landed) if landed.reverted_by.is_some() => failed_batch_outcome(
-                    lane,
-                    before_oid.as_deref(),
-                    Some(landed.source_oid),
-                    "refused",
-                    format!(
-                        "{} already landed on {} as {} (AlreadyLanded), but that landing was reverted by {}; worktree and branch were kept.",
-                        landed.branch,
-                        landed.target_branch,
-                        landed.landed_oid,
-                        landed.reverted_by.as_deref().unwrap_or("")
-                    ),
-                    Vec::new(),
-                    None,
-                ),
-                Ok(landed) => {
-                    landed_branches.insert(landed.branch.clone());
-                    if remove_worktrees {
-                        teardown_indices.push(idx);
-                    }
-                    WorktreeMergeBatchOutcome {
-                        branch: landed.branch,
-                        worktree_path: lane.worktree_path.clone(),
-                        ok: true,
-                        already_landed: landed.already_landed,
-                        source_oid: Some(landed.source_oid),
-                        landed_oid: Some(landed.landed_oid),
-                        before_oid: before_oid.clone(),
-                        batch_tip: Some(landed.batch_tip),
-                        checkout_advanced: landed.checkout_advanced,
-                        checkout_note: landed.checkout_note,
-                        green_ref_note: landed.green_ref_note,
-                        would_refuse: landed.would_refuse,
-                        scan_note: landed.scan_note,
-                        worktree_removed: false,
-                        removal_error: None,
-                        branch_deleted: false,
-                        branch_error: None,
-                        error_code: None,
-                        error: None,
-                        conflict_paths: Vec::new(),
-                        held_reason: None,
-                        plan_batch_index: None,
-                        plan_degraded_reason: None,
-                        proposal_ref: None,
-                        auto_resolved: landed.auto_resolved,
-                        speculative_train_hits: landed.telemetry.speculative_train_hits,
-                        train_invalidations: landed.telemetry.train_invalidations,
-                        bisection_steps: landed.telemetry.bisection_steps,
-                        bisection_depth: landed.telemetry.bisection_depth,
-                        tree_verify_cache_hits: landed.telemetry.tree_verify_cache_hits,
-                        cas_attempts: landed.telemetry.cas_attempts,
-                    }
-                }
-                Err(err) => {
-                    let (code, message, conflict_paths, held_reason) = land_error_parts(err);
-                    failed_batch_outcome(
-                        lane,
-                        before_oid.as_deref(),
-                        lane.source_oid.clone(),
-                        code,
-                        message,
-                        conflict_paths,
-                        held_reason,
-                    )
-                }
-            };
-            outcome.plan_batch_index = plan_meta.batch_index;
-            outcome.plan_degraded_reason = plan_meta.degraded_reason;
-            outcome.proposal_ref = plan_meta.proposal_ref;
-            outcomes[idx] = Some(outcome);
-        }
-    }
-
-    // A landing can take long, and somebody may have turned it down meanwhile. Never
-    // up: with "off" the stack was not read. When it cannot be read any more, nothing
-    // is rewritten unasked.
-    let restack_mode = restack_mode
-        .min(restack_mode_now().unwrap_or(crate::engine::land_queue::PostLandRestackMode::Suggest));
-    // Before the landed branches go: they show where the others were cut.
-    let restacked = crate::engine::post_land_restack::after_landing(
-        repo_path,
-        &repo,
-        &target,
-        restack_mode,
-        stack,
-        &landed_branches,
-        &crate::engine::post_land_restack::Checks {
-            gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
-            worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
-            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
-        },
-    );
-
-    if remove_worktrees {
-        for idx in teardown_indices {
-            let lane = &lanes[idx];
-            let Some(outcome) = outcomes[idx].as_mut() else {
-                continue;
-            };
-            // These are asked here, after the restack, which may have taken a while.
-            let kept = crate::harness::branch_protection::lane_hold(
-                std::path::Path::new(repo_path),
-                &outcome.branch,
-            );
-            if kept.is_some() {
-                // Said once: about the worktree when the lane has one.
-                if lane
-                    .worktree_path
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty())
-                {
-                    outcome.removal_error = kept;
-                } else {
-                    outcome.branch_error = kept;
-                }
-                continue;
-            }
-            let mut safe_to_delete_branch = true;
-            let landed_oid = outcome.source_oid.clone().unwrap_or_default();
-            if let Err(moved) =
-                GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
-            {
-                outcome.branch_error = Some(moved.into_message());
+            let clean = crate::engine::worktree::user_changed_paths(wt_path)
+                .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
+                .unwrap_or(false);
+            if let Some(kept) = crate::engine::worktree::not_the_lane_of(wt_path, &outcome.branch) {
+                outcome.removal_error = Some(kept);
                 safe_to_delete_branch = false;
+            } else if !clean {
+                outcome.removal_error = Some(
+                    "The worktree has uncommitted changes or could not be checked, so it was kept."
+                        .to_string(),
+                );
+                safe_to_delete_branch = false;
+            } else {
+                let remove_argv = crate::engine::worktree::remove_worktree_argv(wt_path, false);
+                match judge(repo_path, &remove_argv.line()) {
+                    Ok(v) => {
+                        fold.record(v);
+                        // It was free before the landing. Somebody can have started
+                        // to work in it since, and it may have files git ignores.
+                        match crate::engine::worktree::remove_worktree_after_check(
+                            repo_path,
+                            wt_path,
+                            false,
+                            HookCaller::Person,
+                            &mut |at| workbench.refuse_if_in_use(at).map_err(CommandError::from),
+                        ) {
+                            Ok(_) => outcome.worktree_removed = true,
+                            Err(err) => {
+                                outcome.removal_error = Some(err.message().to_string());
+                                safe_to_delete_branch = false;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        outcome.removal_error = Some(err);
+                        safe_to_delete_branch = false;
+                    }
+                }
             }
-            if let Some(wt_path) = lane
-                .worktree_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| safe_to_delete_branch && !s.is_empty())
-            {
-                let clean = crate::engine::worktree::user_changed_paths(wt_path)
-                    .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                    .unwrap_or(false);
-                if let Some(kept) =
-                    crate::engine::worktree::not_the_lane_of(wt_path, &outcome.branch)
-                {
-                    outcome.removal_error = Some(kept);
-                    safe_to_delete_branch = false;
-                } else if !clean {
-                    outcome.removal_error = Some(
-                        "The worktree has uncommitted changes or could not be checked, so it was kept."
-                            .to_string(),
-                    );
-                    safe_to_delete_branch = false;
-                } else {
-                    let remove_argv = crate::engine::worktree::remove_worktree_argv(wt_path, false);
-                    match judge(repo_path, &remove_argv.line()) {
+        }
+
+        if let Some(why) = keep_landed {
+            outcome.branch_error.get_or_insert_with(|| why.to_string());
+            safe_to_delete_branch = false;
+        }
+        if safe_to_delete_branch {
+            let force_del = lane.squash;
+            match GitWriter::delete_branch_argv(&outcome.branch, force_del) {
+                Ok(del_argv) => {
+                    let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
+                    match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                         Ok(v) => {
                             fold.record(v);
-                            // It was free before the landing. Somebody can have started
-                            // to work in it since, and it may have files git ignores.
-                            match crate::engine::worktree::remove_worktree_after_check(
+                            match GitWriter::delete_landed_branch(
                                 repo_path,
-                                wt_path,
-                                false,
-                                HookCaller::Person,
-                                &mut |at| {
-                                    workbench.refuse_if_in_use(at).map_err(CommandError::from)
-                                },
+                                &outcome.branch,
+                                force_del,
+                                &landed_oid,
                             ) {
-                                Ok(_) => outcome.worktree_removed = true,
+                                Ok(later) => {
+                                    outcome.branch_deleted = true;
+                                    outcome.branch_error = later;
+                                }
                                 Err(err) => {
-                                    outcome.removal_error = Some(err.message().to_string());
-                                    safe_to_delete_branch = false;
+                                    outcome.branch_error = Some(err.message().to_string());
                                 }
                             }
                         }
-                        Err(err) => {
-                            outcome.removal_error = Some(err);
-                            safe_to_delete_branch = false;
-                        }
+                        Err(err) => outcome.branch_error = Some(err),
                     }
                 }
-            }
-
-            if let Some(why) = &restacked.keep_landed {
-                outcome.branch_error.get_or_insert_with(|| why.clone());
-                safe_to_delete_branch = false;
-            }
-            if safe_to_delete_branch {
-                let force_del = lane.squash.unwrap_or(false);
-                match GitWriter::delete_branch_argv(&outcome.branch, force_del) {
-                    Ok(del_argv) => {
-                        let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
-                        match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
-                            Ok(v) => {
-                                fold.record(v);
-                                match GitWriter::delete_landed_branch(
-                                    repo_path,
-                                    &outcome.branch,
-                                    force_del,
-                                    &landed_oid,
-                                ) {
-                                    Ok(later) => {
-                                        outcome.branch_deleted = true;
-                                        outcome.branch_error = later;
-                                    }
-                                    Err(err) => {
-                                        outcome.branch_error = Some(err.message().to_string());
-                                    }
-                                }
-                            }
-                            Err(err) => outcome.branch_error = Some(err),
-                        }
-                    }
-                    Err(err) => outcome.branch_error = Some(err.message().to_string()),
-                }
+                Err(err) => outcome.branch_error = Some(err.message().to_string()),
             }
         }
-    }
+    };
 
-    let after_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut hooks =
+        BatchLandHooks::new(&gate_merge, restack_mode_now, &restack_gate, &worktree_free)
+            .with_route(super::policy::app_route());
+    hooks.pre_queue_worktree_check = Some(&pre_queue_check);
+    hooks.teardown_lane = Some(&teardown);
 
-    let final_outcomes = outcomes
-        .into_iter()
-        .enumerate()
-        .map(|(idx, opt)| {
-            opt.unwrap_or_else(|| {
-                failed_batch_outcome(
-                    &lanes[idx],
-                    before_oid.as_deref(),
-                    lanes[idx].source_oid.clone(),
-                    "failed",
-                    "batch merge produced no outcome".to_string(),
-                    Vec::new(),
-                    None,
-                )
-            })
-        })
-        .collect();
+    let result = coordinate_batch_land(
+        repo_path,
+        target_branch,
+        &coord_lanes,
+        remove_worktrees,
+        &hooks,
+    )?;
 
     Ok(WorktreeMergeBatchResult {
-        target_branch: target,
-        before_oid,
-        after_oid,
+        target_branch: result.target_branch,
+        before_oid: result.before_oid,
+        after_oid: result.after_oid,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
-        plan_applied,
-        plan_degraded_reason,
-        effective_speculative_depth: depth_info.effective_depth,
-        governor_clamp_reason: depth_info.clamp_reason,
-        post_land_restack_mode: restack_mode.as_str().to_string(),
-        restack_steps: restacked.steps,
-        restack_id: restacked.record_id,
-        restack_note: restacked.note,
-        outcomes: final_outcomes,
+        plan_applied: result.plan_applied,
+        plan_degraded_reason: result.plan_degraded_reason,
+        effective_speculative_depth: result.effective_speculative_depth,
+        governor_clamp_reason: result.governor_clamp_reason,
+        post_land_restack_mode: result.post_land_restack_mode,
+        restack_steps: result.restack_steps,
+        restack_id: result.restack_id,
+        restack_note: result.restack_note,
+        outcomes: result
+            .outcomes
+            .into_iter()
+            .map(WorktreeMergeBatchOutcome::from)
+            .collect(),
     })
 }
 

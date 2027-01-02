@@ -18,12 +18,7 @@ pub(super) fn worktree_free(
     path: &str,
 ) -> Result<(), String> {
     workbench.refuse_if_run_uses(path)?;
-    let in_use = crate::engine::worktree::live_process_refusal(std::path::Path::new(path))
-        .or_else(|| crate::engine::worktree::agent_hold(repo_path, path, None, false));
-    match in_use {
-        Some(why) => Err(format!("its worktree is in use: {why}")),
-        None => Ok(()),
-    }
+    crate::engine::batch_land::headless_worktree_free(repo_path, path)
 }
 
 /// The recorded restacks, newest first.

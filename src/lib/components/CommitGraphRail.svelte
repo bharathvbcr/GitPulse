@@ -55,12 +55,17 @@
     onPickWorkingTree: () => void;
   } = $props();
 
-  // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
   // Every store field handed to the graph is read through a strictly-equal
   // derived. A member read passed as a prop (`headId={$graphStore.headId}`) is
   // not memoized: DiffHistoryGraph's paint effect reads it, so the canvas
   // repainted, and the ref map was rebuilt, on every graph or repo publish.
+  const graphHandle = $derived($graphStore.graphHandle);
+  const totalRows = $derived($graphStore.totalRows || rows.length);
+  const sliceStart = $derived($graphStore.sliceStart);
+  const rowWindow = $derived($graphStore.rowWindow);
+  const crossingEdges = $derived($graphStore.crossingEdges);
+  const maxLane = $derived($graphStore.maxLane);
   const graphRefs = $derived($graphStore.refs);
   const repoTags = $derived($repoStore.tags);
   const headId = $derived($graphStore.headId);
@@ -157,10 +162,29 @@
     const repo = $repoStore.currentPath;
     if (repo) void freshness.load(repo, commitIds);
   }
+
+  let requestedRange = $state<{ start: number; count: number }>({ start: 0, count: 1 });
+  function handleViewportRange(start: number, count: number): void {
+    requestedRange = { start, count };
+  }
+
+  $effect(() => {
+    const handle = graphHandle;
+    const path = $currentRepoPath;
+    void rows;
+    void loading;
+    if (!handle || !path) return;
+    void graphStore.requestViewportRange(requestedRange.start, requestedRange.count, path);
+  });
 </script>
 
 <DiffHistoryGraph
   {rows}
+  {totalRows}
+  {sliceStart}
+  {rowWindow}
+  {crossingEdges}
+  {maxLane}
   {refsByCommit}
   {closeTargets}
   {authorCounts}
@@ -181,6 +205,7 @@
   freshness={freshnessByRevision}
   onHover={hoverCommit}
   onVisible={visible}
+  onViewportRange={handleViewportRange}
   onLoadMore={() => void loadOlderHistory()}
   onRetry={retryLoad}
   onClearFilters={() => filterStore.clear()}

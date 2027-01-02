@@ -307,8 +307,9 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
  check("and says the loaded graph leaves it out, not that a reset orphaned it",()=>details().textContent.includes("Not in the loaded graph"));
  option("Commits").click();
  await until(()=>!symptomField()&&preview.querySelector("canvas"),"commits with suspects answered");
- await until(()=>text().includes("suspect #1"),"chip on commit row");
- check("the commit list chips what the ranking found, naming the question",()=>{const chip=[...preview.querySelectorAll("span")].find(s=>s.textContent.trim()==="suspect #1");return chip&&chip.title.includes("parser::parse");});
+ const paintedSuspect=()=>preview.querySelector("[data-canvas-commit-table]")?.__gpCommitTableFrame?.samples?.find(s=>s.suspect?.label==="suspect #1")?.suspect??null;
+ await until(()=>Boolean(paintedSuspect()),"chip on commit row");
+ check("the commit list chips what the ranking found, naming the question",()=>{const chip=paintedSuspect();return Boolean(chip&&chip.label==="suspect #1"&&chip.title.includes("parser::parse"));});
  filterStore.setSearch("");graphHonoursQuery=false;void graphStore.loadGraph(root,"",null);
  option("HEAD moves").click();await until(()=>entry("HEAD@{2}"),"moves with suspects");
  check("a HEAD move that is also a suspect is chipped",()=>entry("HEAD@{2}").textContent.includes("suspect #3")&&!entry("HEAD@{0}").textContent.includes("suspect"));

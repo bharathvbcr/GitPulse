@@ -232,6 +232,8 @@ struct TrainEventQueue {
 struct WaitingTrainEvents {
     events: VecDeque<LandQueueTrainEvent>,
     closed: bool,
+    in_flight: bool,
+    done: bool,
 }
 
 impl WaitingTrainEvents {
@@ -266,9 +268,31 @@ impl QueuedTrainEventSink {
                 if sent.is_err() {
                     log::error!(target: "land_queue", "the receiver of merge-train events panicked");
                 }
+                served.finish_one();
             }
+            served.mark_done();
         })?;
         Ok(Self { queue })
+    }
+
+    /// Closes the queue and blocks until the background worker has emitted every
+    /// already-queued event. Intended for short-lived CLI processes so stderr
+    /// NDJSON streams flush completely before process exit.
+    pub fn close_and_drain(&self) {
+        let mut waiting = self
+            .queue
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.closed = true;
+        self.queue.changed.notify_all();
+        while !waiting.done {
+            waiting = self
+                .queue
+                .changed
+                .wait(waiting)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -281,6 +305,7 @@ impl TrainEventQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(event) = waiting.events.pop_front() {
+                waiting.in_flight = true;
                 return Some(event);
             }
             if waiting.closed {
@@ -293,24 +318,85 @@ impl TrainEventQueue {
         }
     }
 
+    fn finish_one(&self) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.in_flight = false;
+        self.changed.notify_all();
+    }
+
+    fn mark_done(&self) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.in_flight = false;
+        waiting.done = true;
+        self.changed.notify_all();
+    }
+
     fn change(&self, how: impl FnOnce(&mut WaitingTrainEvents)) {
         how(&mut self
             .waiting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner));
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 }
 
 impl TrainEventSink for QueuedTrainEventSink {
     fn emit(&self, event: LandQueueTrainEvent) {
-        self.queue.change(|waiting| waiting.push(event));
+        self.queue.change(|waiting| {
+            if !waiting.closed {
+                waiting.push(event);
+            }
+        });
     }
 }
 
 impl Drop for QueuedTrainEventSink {
     fn drop(&mut self) {
         self.queue.change(|waiting| waiting.closed = true);
+    }
+}
+
+/// Headless [`TrainEventSink`] that writes one newline-delimited JSON (NDJSON)
+/// [`LandQueueTrainEvent`] record per emission without requiring `feature = "gui"`.
+///
+/// Wrap with [`QueuedTrainEventSink`] before attaching to [`LandQueueRegistry`]
+/// so slow or closed pipes never block merge-train execution.
+pub struct NdjsonTrainEventSink {
+    writer: Mutex<Box<dyn std::io::Write + Send>>,
+}
+
+impl NdjsonTrainEventSink {
+    /// Creates an NDJSON sink targeting an arbitrary `Write + Send` destination.
+    pub fn new<W: std::io::Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            writer: Mutex::new(Box::new(writer)),
+        }
+    }
+
+    /// Creates an NDJSON sink that writes one JSON line per event to `stderr`.
+    pub fn stderr() -> Self {
+        Self::new(std::io::stderr())
+    }
+}
+
+impl TrainEventSink for NdjsonTrainEventSink {
+    fn emit(&self, event: LandQueueTrainEvent) {
+        let Ok(line) = serde_json::to_string(&event) else {
+            return;
+        };
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+            log::debug!(target: "land_queue", "ndjson train event write failed: {error}");
+        }
     }
 }
 
@@ -1815,6 +1901,10 @@ pub struct LandQueueRegistry {
     parallel_bisect_runs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     speculative_lookahead_runs: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    ci_config_loads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    depth_probe_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl LandQueueRegistry {
@@ -1869,6 +1959,10 @@ impl LandQueueRegistry {
             parallel_bisect_runs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             speculative_lookahead_runs: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ci_config_loads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            depth_probe_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1896,20 +1990,30 @@ impl LandQueueRegistry {
         self
     }
 
-    /// The person's own [`PostLandRestackMode`], lowered by the repository's.
-    ///
-    /// `.waylode/ci.toml` can turn restacking down, never up: it is written by
-    /// whoever can push. One that cannot be read or is not trusted leaves at most
-    /// [`PostLandRestackMode::Suggest`], and a personal "off" stays off.
-    pub fn resolve_post_land_restack_mode(&self, repo: &Path) -> PostLandRestackMode {
+    fn load_ci_config(
+        &self,
+        repo: &Path,
+    ) -> Result<Option<crate::ci_local::DeclarativeCiConfig>, CommandError> {
+        #[cfg(test)]
+        self.ci_config_loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::ci_local::load_declarative_ci_config(repo)
+    }
+
+    fn resolve_post_land_restack_mode_with_ci_config(
+        &self,
+        repo: &Path,
+        ci_config: &Result<Option<crate::ci_local::DeclarativeCiConfig>, CommandError>,
+    ) -> PostLandRestackMode {
         let personal = if self.use_runtime_config {
             crate::tool_config::personal_post_land_restack()
         } else {
             self.config.post_land_restack
         };
-        let allowed = match crate::ci_local::load_declarative_ci_config(repo) {
+        let allowed = match ci_config {
             Ok(config) => config
-                .and_then(|config| config.land_queue)
+                .as_ref()
+                .and_then(|config| config.land_queue.as_ref())
                 .and_then(|queue| queue.post_land_restack)
                 .unwrap_or(personal),
             Err(error) => {
@@ -1923,6 +2027,16 @@ impl LandQueueRegistry {
             }
         };
         personal.min(allowed)
+    }
+
+    /// The person's own [`PostLandRestackMode`], lowered by the repository's.
+    ///
+    /// `.waylode/ci.toml` can turn restacking down, never up: it is written by
+    /// whoever can push. One that cannot be read or is not trusted leaves at most
+    /// [`PostLandRestackMode::Suggest`], and a personal "off" stays off.
+    pub fn resolve_post_land_restack_mode(&self, repo: &Path) -> PostLandRestackMode {
+        let ci_config = self.load_ci_config(repo);
+        self.resolve_post_land_restack_mode_with_ci_config(repo, &ci_config)
     }
 
     /// Returns a read-only snapshot of the current (or most recent) merge-train
@@ -1942,14 +2056,19 @@ impl LandQueueRegistry {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                crate::engine::git_reader::compute_default_base(repo)
+                crate::engine::git_reader::default_base(repo)
                     .checked()
                     .ok()
                     .and_then(|d| d.base.map(|(n, _)| n))
                     .unwrap_or_else(|| "main".to_string())
             });
-        let depth_info = self.effective_speculative_depth_with_reason(repo, &resolved_target);
-        let restack_mode = self.resolve_post_land_restack_mode(repo);
+        let ci_config = self.load_ci_config(repo);
+        let depth_info = self.effective_speculative_depth_with_reason_and_ci_config(
+            repo,
+            &resolved_target,
+            &ci_config,
+        );
+        let restack_mode = self.resolve_post_land_restack_mode_with_ci_config(repo, &ci_config);
         let repo_key = common_dir.to_string_lossy().to_string();
         let key = LaneKey {
             repo_common_dir: common_dir,
@@ -2013,6 +2132,21 @@ impl LandQueueRegistry {
         }
     }
 
+    fn is_transition_throttled(
+        &self,
+        entry: &LaneTrainState,
+        transition: &str,
+        now: Instant,
+    ) -> bool {
+        entry
+            .last_emitted_transition
+            .as_deref()
+            .is_some_and(|prev| prev == transition)
+            && entry
+                .last_emitted_at
+                .is_some_and(|last| now.saturating_duration_since(last) < self.event_throttle)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_train_transition(
         &self,
@@ -2027,6 +2161,35 @@ impl LandQueueRegistry {
         tree_verify_cache_hits: usize,
         cas_attempts: usize,
     ) {
+        let is_milestone = matches!(
+            transition,
+            "published" | "idle" | "speculative_hit" | "invalidation" | "governor_clamp"
+        );
+        if !is_milestone {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            if let Some(entry) = inner.train_states.get_mut(key) {
+                if self.is_transition_throttled(entry, transition, now) {
+                    entry.last_event.repo_path = repo.to_string_lossy().to_string();
+                    entry.last_event.repo_key = key.repo_common_dir.to_string_lossy().to_string();
+                    entry.last_event.target_branch = key.target_branch.clone();
+                    entry.last_event.transition = transition.to_string();
+                    entry.last_event.active = active;
+                    entry.last_event.speculative_train_hits = speculative_train_hits;
+                    entry.last_event.train_invalidations = train_invalidations;
+                    entry.last_event.bisection_steps = bisection_steps;
+                    entry.last_event.tree_verify_cache_hits = tree_verify_cache_hits;
+                    entry.last_event.cas_attempts = cas_attempts;
+                    entry.last_event.slots = slots;
+                    entry.last_event.timestamp_ms = now_epoch_ms().max(0) as u64;
+                    return;
+                }
+            }
+        }
+
         let depth_info = self.effective_speculative_depth_with_reason(repo, &key.target_branch);
         let event = LandQueueTrainEvent {
             repo_path: repo.to_string_lossy().to_string(),
@@ -2046,10 +2209,6 @@ impl LandQueueRegistry {
             timestamp_ms: now_epoch_ms().max(0) as u64,
         };
 
-        let is_milestone = matches!(
-            transition,
-            "published" | "idle" | "speculative_hit" | "invalidation" | "governor_clamp"
-        );
         let _order = self
             .event_order
             .lock()
@@ -2068,14 +2227,7 @@ impl LandQueueRegistry {
                     last_emitted_at: None,
                     last_emitted_transition: None,
                 });
-            let throttled = !is_milestone
-                && entry
-                    .last_emitted_transition
-                    .as_deref()
-                    .is_some_and(|prev| prev == transition)
-                && entry
-                    .last_emitted_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < self.event_throttle);
+            let throttled = !is_milestone && self.is_transition_throttled(entry, transition, now);
             entry.last_event = event.clone();
             if !throttled {
                 entry.last_emitted_at = Some(now);
@@ -2886,20 +3038,11 @@ impl LandQueueRegistry {
         crate::sysload::free_bytes
     }
 
-    /// Resolves effective speculative merge-train and lookahead settings for
-    /// `(repo, target_branch)`.
-    ///
-    /// For [`LandQueueRegistry::global`], starts from live host settings in
-    /// `tools.json` (`crate::tool_config::land_queue()`) so updates saved via
-    /// IPC apply without restarting the process; for explicit test registries,
-    /// starts from `self.config`. Trusted `.waylode/ci.toml` `[land_queue]`
-    /// overrides apply on top. If `.waylode/ci.toml` exists in an untrusted
-    /// repository or fails to parse, fails closed (`speculative_train_enabled =
-    /// false`, `speculative_train_depth = 1`, `speculative_lookahead = false`).
-    pub fn resolve_speculative_settings(
+    fn resolve_speculative_settings_with_ci_config(
         &self,
         repo: &Path,
         target_branch: &str,
+        ci_config: &Result<Option<crate::ci_local::DeclarativeCiConfig>, CommandError>,
     ) -> ResolvedSpeculativeSettings {
         if !self.speculative_train_active() {
             return ResolvedSpeculativeSettings {
@@ -2928,9 +3071,9 @@ impl LandQueueRegistry {
             }
         };
 
-        match crate::ci_local::load_declarative_ci_config(repo) {
+        match ci_config {
             Ok(Some(ci_cfg)) => {
-                if let Some(lq) = ci_cfg.land_queue {
+                if let Some(lq) = ci_cfg.land_queue.as_ref() {
                     if let Some(enabled) = lq.speculative_train_enabled {
                         resolved.speculative_train_enabled = enabled;
                     }
@@ -2962,6 +3105,32 @@ impl LandQueueRegistry {
             .speculative_train_depth
             .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH);
         resolved
+    }
+
+    /// Resolves effective speculative merge-train and lookahead settings for
+    /// `(repo, target_branch)`.
+    ///
+    /// For [`LandQueueRegistry::global`], starts from live host settings in
+    /// `tools.json` (`crate::tool_config::land_queue()`) so updates saved via
+    /// IPC apply without restarting the process; for explicit test registries,
+    /// starts from `self.config`. Trusted `.waylode/ci.toml` `[land_queue]`
+    /// overrides apply on top. If `.waylode/ci.toml` exists in an untrusted
+    /// repository or fails to parse, fails closed (`speculative_train_enabled =
+    /// false`, `speculative_train_depth = 1`, `speculative_lookahead = false`).
+    pub fn resolve_speculative_settings(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+    ) -> ResolvedSpeculativeSettings {
+        if !self.speculative_train_active() {
+            return ResolvedSpeculativeSettings {
+                speculative_train_enabled: false,
+                speculative_train_depth: 1,
+                speculative_lookahead: false,
+            };
+        }
+        let ci_config = self.load_ci_config(repo);
+        self.resolve_speculative_settings_with_ci_config(repo, target_branch, &ci_config)
     }
 
     fn is_load_shedding(&self) -> bool {
@@ -3404,6 +3573,24 @@ impl LandQueueRegistry {
         drop(attempt.quarantine);
     }
 
+    fn effective_speculative_depth_with_reason_and_ci_config(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        ci_config: &Result<Option<crate::ci_local::DeclarativeCiConfig>, CommandError>,
+    ) -> EffectiveSpeculativeDepth {
+        let resolved =
+            self.resolve_speculative_settings_with_ci_config(repo, target_branch, ci_config);
+        if !resolved.speculative_train_enabled {
+            return EffectiveSpeculativeDepth {
+                configured_depth: 1,
+                effective_depth: 1,
+                clamp_reason: None,
+            };
+        }
+        self.clamped_train_depth(repo, resolved.speculative_train_depth)
+    }
+
     /// Computes the active speculative merge-train depth and any governor or
     /// low-disk clamp reason for `(repo, target_branch)`.
     pub fn effective_speculative_depth_with_reason(
@@ -3411,6 +3598,9 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
     ) -> EffectiveSpeculativeDepth {
+        #[cfg(test)]
+        self.depth_probe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resolved = self.resolve_speculative_settings(repo, target_branch);
         if !resolved.speculative_train_enabled {
             return EffectiveSpeculativeDepth {
@@ -8562,9 +8752,10 @@ fn deliver_batch_outcomes(
     }
 }
 
-/// Queries DevMap (`crate::codeintel::affected_tests`) for a single branch's
-/// change-impact footprint. Returns `None` when DevMap data is unavailable so
-/// batch ordering falls back cleanly to FIFO.
+/// Queries DevMap (`crate::codeintel::affected_tests_on_base`) for a single
+/// branch's change-impact footprint against `tip`. Returns `None` when DevMap
+/// data is unavailable, stale, or fail-closed so batch ordering falls back
+/// cleanly to FIFO.
 fn query_branch_impact_devmap(repo: &Path, tip: &str, source_oid: &str) -> Option<BranchImpact> {
     if !is_full_oid(source_oid) {
         return None;
@@ -8574,13 +8765,17 @@ fn query_branch_impact_devmap(repo: &Path, tip: &str, source_oid: &str) -> Optio
         return None;
     }
     let repo_str = repo.to_string_lossy();
-    let affected = crate::codeintel::affected_tests(
+    let affected = crate::codeintel::affected_tests_on_base(
         &repo_str,
         &seeds,
-        None,
         crate::codeintel::WalkBounds::default(),
+        tip,
     );
-    if !affected.available {
+    if !affected.available
+        || affected.fail_closed
+        || !affected.blast_radius.layers.available
+        || !affected.tests.available
+    {
         return None;
     }
     let changed_files: HashSet<String> = seeds.into_iter().collect();
@@ -16731,6 +16926,148 @@ qa = "require_full_suite"
         }
     }
 
+    /// A stale or out-of-date code map must yield no impact answer so
+    /// `order_batch_by_devmap` preserves exact FIFO order instead of reordering
+    /// branches that share a changed file.
+    #[test]
+    fn a_stale_map_gives_no_impact_and_keeps_queue_order() {
+        fn db(repo: &Path) -> PathBuf {
+            crate::codeintel::devmap_db_path(&repo.canonicalize().unwrap().to_string_lossy())
+        }
+        fn make_entry(id: u64, repo: &Path, branch: &str, oid: String) -> Arc<QueueEntry> {
+            Arc::new(QueueEntry {
+                id,
+                req: app_request(repo, branch, "main", oid),
+                enqueued: Instant::now(),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
+                done_cv: Condvar::new(),
+            })
+        }
+        fn batch_branches(batch: &[Arc<QueueEntry>]) -> Vec<&str> {
+            batch
+                .iter()
+                .map(|entry| entry.req.branch.as_str())
+                .collect()
+        }
+
+        // Control: a fresh map matching `main` returns `Some` impact and
+        // reorders the independent branch ahead of the two branches sharing
+        // `src/callee.rs`.
+        {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let coupled_a = commit_on(repo, &base, "src/callee.rs", CALLEE_CHANGED);
+            let coupled_b = commit_on(
+                repo,
+                &base,
+                "src/callee.rs",
+                "pub fn probe_callee() -> i32 { 99 }\n",
+            );
+            let indep = commit_on(
+                repo,
+                &base,
+                "src/caller.rs",
+                "pub fn probe_caller() -> i32 { 7 }\n",
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &base, &coupled_a).is_some(),
+                "fresh map must report branch impact"
+            );
+            let registry = LandQueueRegistry::new(LandQueueConfig::default());
+            let key = LaneKey {
+                repo_common_dir: repo.to_path_buf(),
+                target_branch: "main".to_string(),
+            };
+            let mut batch = vec![
+                make_entry(1, repo, "coupled-a", coupled_a),
+                make_entry(2, repo, "coupled-b", coupled_b),
+                make_entry(3, repo, "indep", indep),
+            ];
+            registry.order_batch_by_devmap(&key, &mut batch);
+            assert_eq!(
+                batch_branches(&batch),
+                vec!["indep", "coupled-a", "coupled-b"],
+                "fresh map should put independent branch ahead of coupled branches"
+            );
+        }
+
+        // Case 1: pending paths make the local DevMap store stale.
+        // Case 2: `refs/heads/main` moved to a new commit without re-indexing.
+        let stale_cases: [(&str, fn(&Path, &str) -> String); 2] = [
+            ("pending paths queued for reindex", |repo, base| {
+                devmap_store::Store::open(db(repo))
+                    .unwrap()
+                    .enqueue_pending_paths(&["src/caller.rs".to_string()])
+                    .unwrap();
+                base.to_string()
+            }),
+            ("base commit moved past indexed checkout", |repo, base| {
+                let moved = commit_on(
+                    repo,
+                    base,
+                    "src/caller.rs",
+                    "pub fn probe_caller() -> i32 { 11 }\n",
+                );
+                git(repo, &["update-ref", "refs/heads/main", &moved]);
+                moved
+            }),
+        ];
+
+        for (label, stale_map) in stale_cases {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let initial_base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let tip = stale_map(repo, &initial_base);
+            let coupled_a = commit_on(repo, &tip, "src/callee.rs", CALLEE_CHANGED);
+            let coupled_b = commit_on(
+                repo,
+                &tip,
+                "src/callee.rs",
+                "pub fn probe_callee() -> i32 { 99 }\n",
+            );
+            let indep = commit_on(
+                repo,
+                &tip,
+                "src/caller.rs",
+                "pub fn probe_caller() -> i32 { 7 }\n",
+            );
+
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &coupled_a).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &coupled_b).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &indep).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+
+            let registry = LandQueueRegistry::new(LandQueueConfig::default());
+            let key = LaneKey {
+                repo_common_dir: repo.to_path_buf(),
+                target_branch: "main".to_string(),
+            };
+            let mut batch = vec![
+                make_entry(1, repo, "coupled-a", coupled_a),
+                make_entry(2, repo, "coupled-b", coupled_b),
+                make_entry(3, repo, "indep", indep),
+            ];
+            registry.order_batch_by_devmap(&key, &mut batch);
+            assert_eq!(
+                batch_branches(&batch),
+                vec!["coupled-a", "coupled-b", "indep"],
+                "{label}: stale map must preserve exact FIFO queue order"
+            );
+        }
+    }
+
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
     /// and returns for each check, in order, whether it ran a selection. Every lane
     /// but `bad` must land: one refused before its check leaves no check to see.
@@ -22170,6 +22507,267 @@ exit 0
             off_reg.resolve_post_land_restack_mode(repo),
             PostLandRestackMode::Off
         );
+    }
+
+    #[test]
+    fn status_snapshot_reuses_warm_default_base_without_git_spawns() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+
+        // Warm the stamped default_base cache the same way cmd_list_worktrees does.
+        let warm = crate::engine::git_reader::default_base(repo);
+        assert_eq!(
+            warm.checked()
+                .ok()
+                .and_then(|d| d.base.map(|(n, _)| n))
+                .as_deref(),
+            Some("main")
+        );
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let computations_before = crate::engine::git_reader::default_base_computations_in(repo);
+
+        let snap = registry.status_snapshot(repo, None);
+
+        let spawns_after = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let computations_after = crate::engine::git_reader::default_base_computations_in(repo);
+
+        assert_eq!(snap.target_branch, "main");
+        assert_eq!(
+            spawns_after, spawns_before,
+            "warm status_snapshot(repo, None) must spawn 0 git subprocesses"
+        );
+        assert_eq!(
+            computations_after, computations_before,
+            "warm status_snapshot(repo, None) must not recompute default_base"
+        );
+    }
+
+    #[test]
+    fn status_snapshot_loads_ci_config_once_and_fails_closed_on_untrusted_or_malformed() {
+        let has_train = cfg!(feature = "research-speculative-train");
+
+        // 1. Untrusted repository with .waylode/ci.toml fails closed and loads config once.
+        let untrusted_dir = init_repo();
+        let untrusted_repo = untrusted_dir.path();
+        std::fs::create_dir_all(untrusted_repo.join(".waylode")).unwrap();
+        std::fs::write(
+            untrusted_repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 3\npost_land_restack = \"auto\"\n",
+        )
+        .unwrap();
+
+        let reg = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 3,
+            post_land_restack: PostLandRestackMode::Auto,
+            ..LandQueueConfig::default()
+        })
+        .with_speculative_runtime_override(true)
+        .with_free_space(|_| crate::sysload::Reading::Value(u64::MAX));
+
+        let untrusted_snap = reg.status_snapshot(untrusted_repo, Some("main"));
+        assert_eq!(untrusted_snap.effective_depth, 1);
+        assert_eq!(untrusted_snap.configured_depth, 1);
+        assert_eq!(untrusted_snap.governor_clamp_reason, None);
+        assert_eq!(untrusted_snap.post_land_restack_mode, "suggest");
+        assert_eq!(
+            reg.ci_config_loads.load(Ordering::Relaxed),
+            1,
+            "status_snapshot must load .waylode/ci.toml once on untrusted repo"
+        );
+
+        // 2. Trusted repository with malformed .waylode/ci.toml fails closed and loads config once.
+        let malformed_dir = init_repo();
+        let malformed_repo = malformed_dir.path();
+        crate::test_support::trust_repo(malformed_repo);
+        std::fs::create_dir_all(malformed_repo.join(".waylode")).unwrap();
+        std::fs::write(
+            malformed_repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_depth = \"not-a-number\"\n",
+        )
+        .unwrap();
+
+        reg.ci_config_loads.store(0, Ordering::Relaxed);
+        let malformed_snap = reg.status_snapshot(malformed_repo, Some("main"));
+        assert_eq!(malformed_snap.effective_depth, 1);
+        assert_eq!(malformed_snap.configured_depth, 1);
+        assert_eq!(malformed_snap.governor_clamp_reason, None);
+        assert_eq!(malformed_snap.post_land_restack_mode, "suggest");
+        assert_eq!(
+            reg.ci_config_loads.load(Ordering::Relaxed),
+            1,
+            "status_snapshot must load .waylode/ci.toml once on malformed config"
+        );
+
+        // 3. Trusted repository with valid .waylode/ci.toml applies overrides in a single load.
+        std::fs::write(
+            malformed_repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 2\npost_land_restack = \"off\"\n",
+        )
+        .unwrap();
+        reg.ci_config_loads.store(0, Ordering::Relaxed);
+        let valid_snap = reg.status_snapshot(malformed_repo, Some("main"));
+        assert_eq!(valid_snap.post_land_restack_mode, "off");
+        assert_eq!(valid_snap.configured_depth, if has_train { 2 } else { 1 });
+        assert_eq!(valid_snap.effective_depth, if has_train { 2 } else { 1 });
+        assert_eq!(
+            reg.ci_config_loads.load(Ordering::Relaxed),
+            1,
+            "status_snapshot must load .waylode/ci.toml once on valid trusted config"
+        );
+    }
+
+    #[test]
+    fn throttled_emit_train_transition_skips_depth_probes_and_emits_milestones() {
+        struct LocalRecordingSink {
+            events: Mutex<Vec<LandQueueTrainEvent>>,
+        }
+        impl TrainEventSink for LocalRecordingSink {
+            fn emit(&self, event: LandQueueTrainEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        static FREE_SPACE_PROBES: AtomicUsize = AtomicUsize::new(0);
+        fn count_free_space(_: &Path) -> crate::sysload::Reading<u64> {
+            FREE_SPACE_PROBES.fetch_add(1, Ordering::SeqCst);
+            crate::sysload::Reading::Value(u64::MAX)
+        }
+
+        let has_train = cfg!(feature = "research-speculative-train");
+        let dir = init_repo();
+        let repo = dir.path();
+        let recorder = Arc::new(LocalRecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let registry = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 3,
+            ..LandQueueConfig::default()
+        })
+        .with_speculative_runtime_override(true)
+        .with_free_space(count_free_space)
+        .with_event_sink(recorder.clone())
+        .with_event_throttle(Duration::from_secs(60));
+
+        let key = LaneKey {
+            repo_common_dir: repo.to_path_buf(),
+            target_branch: "main".to_string(),
+        };
+        let slot_a = vec![LandQueueTrainSlot {
+            slot_index: 0,
+            branches: vec!["feat/a".to_string()],
+            state: "queued".to_string(),
+            base_tip: Some("aaaa".to_string()),
+            candidate_tip: Some("bbbb".to_string()),
+        }];
+        let slot_b = vec![LandQueueTrainSlot {
+            slot_index: 0,
+            branches: vec!["feat/a".to_string(), "feat/b".to_string()],
+            state: "queued".to_string(),
+            base_tip: Some("aaaa".to_string()),
+            candidate_tip: Some("cccc".to_string()),
+        }];
+
+        let probes_before = FREE_SPACE_PROBES.load(Ordering::SeqCst);
+
+        // 1. First non-milestone transition emits and probes depth.
+        registry.emit_train_transition(&key, repo, "slot_queued", true, slot_a, 1, 0, 0, 2, 1);
+        let probes_after_first = FREE_SPACE_PROBES.load(Ordering::SeqCst) - probes_before;
+        let depth_calls_after_first = registry.depth_probe_calls.load(Ordering::Relaxed);
+        let ci_loads_after_first = registry.ci_config_loads.load(Ordering::Relaxed);
+        assert_eq!(depth_calls_after_first, 1);
+        if has_train {
+            assert_eq!(probes_after_first, 1);
+            assert_eq!(ci_loads_after_first, 1);
+        }
+        assert_eq!(recorder.events.lock().unwrap().len(), 1);
+        let first_depth = {
+            let inner = registry.inner.lock().unwrap();
+            let ev = &inner.train_states.get(&key).unwrap().last_event;
+            (
+                ev.effective_depth,
+                ev.configured_depth,
+                ev.governor_clamp_reason.clone(),
+            )
+        };
+
+        // 2. Repeated same non-milestone within throttle window skips depth/disk probes
+        //    while refreshing slots and counters in last_event and preserving depth fields.
+        registry.emit_train_transition(
+            &key,
+            repo,
+            "slot_queued",
+            true,
+            slot_b.clone(),
+            5,
+            2,
+            1,
+            7,
+            4,
+        );
+        let probes_after_throttled = FREE_SPACE_PROBES.load(Ordering::SeqCst) - probes_before;
+        assert_eq!(
+            probes_after_throttled, probes_after_first,
+            "throttled emit_train_transition must skip free-space probes"
+        );
+        assert_eq!(
+            registry.depth_probe_calls.load(Ordering::Relaxed),
+            depth_calls_after_first,
+            "throttled emit_train_transition must skip effective_speculative_depth_with_reason"
+        );
+        assert_eq!(
+            registry.ci_config_loads.load(Ordering::Relaxed),
+            ci_loads_after_first,
+            "throttled emit_train_transition must skip .waylode/ci.toml loads"
+        );
+        assert_eq!(
+            recorder.events.lock().unwrap().len(),
+            1,
+            "throttled transition must not emit a duplicate event"
+        );
+        {
+            let inner = registry.inner.lock().unwrap();
+            let ev = &inner.train_states.get(&key).unwrap().last_event;
+            assert_eq!(ev.slots.len(), 1);
+            assert_eq!(ev.slots[0].branches, slot_b[0].branches);
+            assert_eq!(ev.slots[0].candidate_tip.as_deref(), Some("cccc"));
+            assert_eq!(ev.speculative_train_hits, 5);
+            assert_eq!(ev.train_invalidations, 2);
+            assert_eq!(ev.bisection_steps, 1);
+            assert_eq!(ev.tree_verify_cache_hits, 7);
+            assert_eq!(ev.cas_attempts, 4);
+            assert_eq!(
+                (
+                    ev.effective_depth,
+                    ev.configured_depth,
+                    ev.governor_clamp_reason.clone(),
+                ),
+                first_depth,
+                "throttled update must preserve cached depth fields"
+            );
+        }
+
+        // 3. Milestone transition within the same throttle window still probes and emits.
+        registry.emit_train_transition(&key, repo, "published", false, Vec::new(), 5, 2, 1, 7, 5);
+        let probes_after_milestone = FREE_SPACE_PROBES.load(Ordering::SeqCst) - probes_before;
+        assert_eq!(
+            registry.depth_probe_calls.load(Ordering::Relaxed),
+            depth_calls_after_first + 1
+        );
+        if has_train {
+            assert_eq!(probes_after_milestone, probes_after_first + 1);
+            assert_eq!(
+                registry.ci_config_loads.load(Ordering::Relaxed),
+                ci_loads_after_first + 1
+            );
+        }
+        let events = recorder.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].transition, "published");
+        assert_eq!(events[1].cas_attempts, 5);
     }
 
     #[test]

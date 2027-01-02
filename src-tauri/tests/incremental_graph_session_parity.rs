@@ -548,6 +548,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 None,
+                None,
             ))
             .expect("initial load"),
         );
@@ -603,6 +604,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 None,
+                None,
             ))
             .expect("incremental multi-tip load"),
         );
@@ -625,6 +627,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
                 None,
                 None,
                 None,
@@ -683,6 +686,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 None,
+                None,
             ))
             .expect("initial coarsened load"),
         );
@@ -715,6 +719,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
                 None,
                 None,
                 None,
@@ -755,6 +760,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
                 None,
                 None,
                 None,
@@ -1277,6 +1283,7 @@ fn coarsened_auto_and_linear_collapse_incremental_splice_match_fresh_load() {
                 None,
                 None,
                 None,
+                None,
             ))
             .expect("cmd_get_commit_graph"),
         )
@@ -1408,6 +1415,7 @@ fn coarsened_auto_and_linear_collapse_incremental_splice_match_fresh_load() {
                 Some(250),
                 None,
                 None,
+                None,
             ))
             .expect("cmd_get_commit_graph windowed"),
         )
@@ -1522,6 +1530,7 @@ fn coarsened_incremental_falls_back_cleanly_on_deep_interior_pin_and_amend() {
                 None,
                 None,
                 Some(false),
+                None,
                 None,
                 None,
                 None,

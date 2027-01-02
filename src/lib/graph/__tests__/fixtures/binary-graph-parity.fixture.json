@@ -1,4 +1,1002 @@
 {
+  "compressed_summaries": {
+    "binary_hex": "475042470100000008010000200000001f0000001f0000000100000002000000000000000000000080020000000c01002800000000000000a9000000d303000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f1536500000000000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000040000000600000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000000000100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f000000100000001100000012000000130000001400000015000000160000001700000018000000190000001a0000001b0000001c0000001d0000001e0000001f0000001f0000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000407000000000000000000000000000000000000040600000000000000000000000000000000000004050000000000000000000000000000000000000404000000000000000000000000000000000000040300000000000000000000000000000000000004020000000000000000000000000000000000000401000000000000000000000000000000000000040000000000000000000000000000000000000003ff00000000000000000000000000000000000003fe00000000000000000000000000000000000003fd00000000000000000000000000000000000003fc00000000000000000000000000000000000003fb00000000000000000000000000000000000003fa00000000000000000000000000000000000003f900000000000000000000000000000000000003f800000000000000000000000000000000000003f700000000000000000000000000000000000003f600000000000000000000000000000000000003f500000000000000000000000000000000000003f400000000000000000000000000000000000003f300000000000000000000000000000000000003f200000000000000000000000000000000000003f100000000000000000000000000000000000003f000000000000000000000000000000000000003ef00000000000000000000000000000000000003ee00000000000000000000000000000000000003ed00000000000000000000000000000000000003ec00000000000000000000000000000000000003eb00000000000000000000000000000000000003ea00000000000000000000000000000000000003e900000000000000000000000000000000000003e80000000060080000c01000002019000080210000e029000040320000a03a000000430000604b0000c0530000205c000080640000e06c000040750000a07d000000860000608e0000c0960000209f000080a70000e0af000040b80000a0c0000000c9000060d10000c0d9000020e2000080ea0000e0f2000040fb0000a0030100000c0100eddd3d4e1c4110c5f1ab8c4402812566f007c699034809e0002bc07660045a7040c61d20b22c71374ec0119c58db23b9d45ea8c5daedfd5de009defc5f55f5cc4ecd97b3c9f5e6d7e9e4f2dbd65e7772717e393dbbbaea0e0e3f1f74573fcecf27d39bee7272f3fd6272da6d6c6f778fb7f7ddf1d1fe9bddeef1d75df7f4f0f3f653478217b89011f542edd44734c4970f077d7ebe2051c6355ef0221ae371810b5cd48fbaeb9291798efdcd7831e4e70b12a576f28217511fc1052e70519f2f64a4c18cece4e70b12850b5ef022ea23b8c0052eeaf3c5bc19a93ced27b16c317b9b9f2f48948bca0b5e447d0417b8c0457dbe90910633f22e3f5f90285cf08217511fc1052e96858bbf7fb48b4e74be129deff3f3058942272f7811251517b8c045fdfe858c3498910ff9f98244e18217bc88fa082edae162f66ebf8beaa20a7b7d68dccdcf17244acc78c18ba8e4e00217b8d08ae65d4bd54cbdf8989f2f4894dac90b5e447d0417850b5ef04246eab3562b19e9f3fb3b499475a8bce045b4261717b8c0457d95b48cb49891fca2b09ec4ec3cc28b514670f13a5cbc78592f3ad1194e39922aa9c11da545d48bfcd2b49e44a19317bc88928a0b5ce0a2fa4c401f194dbfcdd48bfcc6b39e44a99dbc587e2f9efb013f808f0a1fc0011e0d4ab8c045c4457e695a4fa2a0c50b5e8859fd9c2a233222236b9291fceab69e44a917ebe0c59cef58e16274ecc7858c443d1517b8689a8bfcd2b49e44c9082f7811d50b5ce00217f533bb8c349891fc0eba9e44e1621e2ffef19a16097646ad0817b8c0457d44919165cb487e51584fa25c545ef0226a02b8c0052eeac3818c349891fca2b0fe7f4b1c86ef70fb2b0a9dbce045d4cd70810b5cd4a71c1959644686fcfe4e12e5777cbce04534fde20217b8a83f189691463232bd19fd23f9d56d0389d9c4c70b68857d44466424b873a05ea8176dd78bfca2b08144a99dbce045d44770810b5c549f4ce8237f66add36ea31d2ff27bd70612a576f28217511fc1052e70519f2f64a4c18ce497e90d240a17bce045d44770810b5cd4e78b4565a43b3eda7ff1370075b3d15d94055c91fc02b98144a99dbce045d44770810b5cd4e70b19693023f9a5690389c2052f7811f5115ce06255b8b8eb9e1e9efb0d404d6074ec17f612f6fcc6b381043ba3da890b5ce0a27e66971119693a23f9a569038992115ef022aa17b8581f2ece26d79b737e0350ed1c1dfb65a4c18ce4d7950d240a17bce045345fe00217b8a8dfcb9191f632b2b3dd3ddedea77e714ba2cce0bce045b42f0717cfe0626baf3ba9af7a64273bc56c2532925f2cb843623677f26254f870818be0cc2e2332120e07eac56ad48bdf000000000003000000120000001700000028000000416461616461406578616d706c652e636f6d47726163656772616365406578616d706c652e636f6d7b22686561645f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030343037222c2272656673223a5b5d2c227761726e696e6773223a5b5d2c226e6f7469636573223a5b5d2c226d61696e6c696e655f6964223a6e756c6c2c226d61696e6c696e655f6e616d65223a6e756c6c2c2267726170685f746f6b656e223a22746f6b2d7061726974792d636f6d70726573736564227d",
+    "expected": {
+      "graph_token": "tok-parity-compressed",
+      "has_more": false,
+      "head_id": "0000000000000000000000000000000000000407",
+      "mainline_id": null,
+      "mainline_name": null,
+      "notices": [],
+      "refs": [],
+      "rows": [
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000407",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000406"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #00 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000406",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000405"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #01 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000405",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000404"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #02 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000404",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000403"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #03 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000403",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000402"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #04 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000402",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000401"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #05 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000401",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000400"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #06 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000400",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ff"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #07 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ff",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003fe"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #08 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003fe",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003fd"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #09 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003fd",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003fc"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #10 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003fc",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003fb"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #11 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003fb",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003fa"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #12 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003fa",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f9"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #13 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f9",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f8"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #14 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f8",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f7"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #15 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f7",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f6"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #16 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f6",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f5"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #17 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f5",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f4"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #18 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f4",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f3"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #19 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f3",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f2"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #20 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f2",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f1"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #21 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f1",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003f0"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #22 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003f0",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ef"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #23 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ef",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ee"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #24 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ee",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ed"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #25 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ed",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ec"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #26 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ec",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003eb"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #27 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003eb",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003ea"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #28 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003ea",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003e9"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #29 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "00000000000000000000000000000000000003e9",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "00000000000000000000000000000000000003e8"
+          ],
+          "summary": "feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #30 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [],
+          "id": "00000000000000000000000000000000000003e8",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": true,
+          "lane": 0,
+          "parent_ids": [],
+          "summary": "feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; feat(graph): compress GPBG summary payload #31 — UTF-8 ✓ 🚀; ",
+          "timestamp": 1700000000
+        }
+      ],
+      "unchanged": false,
+      "warnings": [],
+      "window_unchanged": false
+    }
+  },
   "multi_branch": {
     "binary_hex": "475042470100000009000000070000000800000008000000030000000300000002000000010000008c0000007b0000003e00000028000000ce0100000000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000000005010001000000000401000100000000050000000401000202000001000000010000000000020000000000000002000000030000000400000005000000070000000800000008000000020000000100004002000000020000000100000001000000010000c0010000800000000001000100010001000000000000000100000000000000000000000000000000000100000006000000060000000400000007000000000000000100000001000000000000000100000002000000000000000000000000000000000000000000000a000000000000000000000000000000000000000900000000000000000000000000000000000000080000000000000000000000000000000000000007000000000000000000000000000000000000000600000000000000000000000000000000000000050000000000000000000000000000000000000004000000001400000027000000340000004600000060000000700000007b0000004d65726765206665617420696e746f206d61696e666561743a207365636f6e6420636f6d6d69746d61696e3a20616476616e6365666561743a20666972737420636f6d6d69744d6572676520776974682064616e676c696e6720706172656e747368616c6c6f7720626f756e64617279726f6f7420636f6d6d69740000000000030000001200000017000000280000002d0000003e000000416461616461406578616d706c652e636f6d47726163656772616365406578616d706c652e636f6d4c696e75736c696e7573406578616d706c652e636f6d00000600000007000000000000002800000028000000303030303030303030303030303030303030303030303030303030303030303030303030303365377b22686561645f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2272656673223a5b7b226e616d65223a226d61696e222c226b696e64223a226c6f63616c222c22636f6d6d69745f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2269735f68656164223a747275657d2c7b226e616d65223a226f726967696e2f66656174222c226b696e64223a2272656d6f7465222c22636f6d6d69745f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303039222c2269735f68656164223a66616c73652c2272656d6f7465223a226f726967696e227d5d2c227761726e696e6773223a5b2270726f6265206465677261646564225d2c226e6f7469636573223a5b22332068696464656e20636f6d6d697473225d2c226d61696e6c696e655f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c226d61696e6c696e655f6e616d65223a226d61696e222c2267726170685f746f6b656e223a22746f6b2d7061726974792d31227d",
     "expected": {
