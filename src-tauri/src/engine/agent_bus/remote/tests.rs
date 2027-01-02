@@ -1277,7 +1277,13 @@ fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
         ("fixtures/Users/alice/app", "fixtures/Users/alice/app"),
         ("./tests/Users/alice/app", "./tests/Users/alice/app"),
         ("/Users/alice2/app", "/Users/alice2/app"),
-        // JSON text, where a line break is two characters and a backslash is doubled.
+        // In JSON text.
+        (r"Look at\n/Users/alice/app", r"Look at\n~/app"),
+        (r"a\u2014/Users/alice/app", r"a\u2014~/app"),
+        (
+            r"at\nfixtures/Users/alice/app",
+            r"at\nfixtures/Users/alice/app",
+        ),
         (r"look\n/Users/alice/x", r"look\n~/x"),
         (r"look\\n/Users/alice/x", r"look\\n/Users/alice/x"),
     ] {
@@ -1306,6 +1312,12 @@ fn a_path_in_another_letter_case_is_rewritten_where_case_is_ignored() {
             "/Users/alice",
             "GET https://api.example.test/users/alice/keys",
             "GET https://api.example.test/users/alice/keys",
+        ),
+        // The line break of JSON text ends a web address.
+        (
+            "/Users/alice",
+            r"see https://a.example/x\n/users/alice/app",
+            r"see https://a.example/x\n~/app",
         ),
         (r"C:\Users\alice", r"c:\users\Alice\app", r"~\app"),
         (r"C:\Users\alice", r"c:\users\alicia", r"c:\users\alicia"),
@@ -1338,32 +1350,82 @@ fn a_windows_path_in_the_json_body_of_an_ask_is_rewritten() {
 /// Whichever way this machine names a Windows checkout, no way to write it leaves in a packet.
 #[test]
 fn a_windows_checkout_is_masked_however_it_is_written() {
+    let on_a_drive = &[r"D:\work\app", "D:/work/app", "/d/work/app"][..];
     for (known, written) in [
-        ("D:/work/app", [r"D:\work\app", "D:/work/app"]),
-        (r"D:\work\app", [r"D:\work\app", "D:/work/app"]),
-        (r"\\?\D:\work\app", [r"D:\work\app", "D:/work/app"]),
+        ("D:/work/app", on_a_drive),
+        (r"D:\work\app", on_a_drive),
+        (r"\\?\D:\work\app", on_a_drive),
         (
             r"\\?\UNC\host\share\app",
-            [r"\\host\share\app", "//host/share/app"],
+            &[r"\\host\share\app", "//host/share/app"],
         ),
     ] {
         let mut paths = spellings(known);
         paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-        // Also as JSON text spells each, as in the body of a structured ask.
-        let plain: Vec<String> = written
-            .into_iter()
-            .chain([known])
-            .map(String::from)
-            .collect();
-        let json = plain.iter().map(|path| path.replace('\\', r"\\"));
-        for path in json.chain(plain.iter().cloned()) {
-            let mut text = format!("see {path} now");
-            for known in &paths {
-                text = replace_path(&text, known, ".", false);
+        let masked = |text: &str| {
+            paths.iter().fold(text.to_string(), |text, known| {
+                replace_path(&text, known, ".", false)
+            })
+        };
+        for path in written.iter().copied().chain([known]) {
+            let text = format!("see {path} now");
+            assert_eq!(masked(&text), "see . now", "{path} of {known}");
+            // The body of a structured ask, and of a post with a title, is JSON.
+            let json = serde_json::to_string(&text).expect("JSON");
+            assert_eq!(masked(&json), "\"see . now\"", "{json} of {known}");
+            for before in [
+                "Look at\n",
+                "a:\r\n",
+                "in\t",
+                "x\u{b}",
+                "cc\n-I",
+                "at\n/mnt",
+            ] {
+                let json = serde_json::to_string(&format!("{before}{path}\nnow")).expect("JSON");
+                let clean = serde_json::to_string(&format!("{before}.\nnow")).expect("JSON");
+                assert_eq!(masked(&json), clean, "{json} of {known}");
             }
-            assert_eq!(text, "see . now", "{path} of {known}");
+        }
+        for other in [
+            "src/d/work/app",
+            "/d/work/app2",
+            r"at\nsrc/d/work/app",
+            r"src\new/d/work/app",
+            "https://example.com/d/work/app/+/123",
+            "see (http://example.com:8080/#/d/work/app)",
+            "https://example.com/a/d/work/app",
+            "HTTPS://example.com/d/work/app/+/123",
+            "[http://[::1]/d/work/app/+/123]",
+            "http://[::1]:8080/#/d/work/app",
+        ] {
+            assert_eq!(masked(other), other, "{known}");
         }
     }
+    let of_git_bash = "/d/work/app";
+    for (text, clean) in [
+        ("https://a.example, /d/work/app", "https://a.example, ."),
+        (r"https://a.example\n/d/work/app", r"https://a.example\n."),
+        (
+            "https://a.example/?at=/d/work/app",
+            "https://a.example/?at=.",
+        ),
+        ("file:///d/work/app", "file://."),
+        ("[https://a.example]/d/work/app", "[https://a.example]."),
+    ] {
+        assert_eq!(replace_path(text, of_git_bash, ".", false), clean, "{text}");
+    }
+    // Each path is looked at from the start of its word, so a run of backslashes is read as often.
+    let began = std::time::Instant::now();
+    for (run, is_line_break) in [(4000, false), (4001, true)] {
+        let run = "\\".repeat(run);
+        let text = format!("a{run}n{}", of_git_bash.repeat(200));
+        let first = if is_line_break { "." } else { of_git_bash };
+        let masked = replace_path(&text, of_git_bash, ".", false);
+        assert!(masked.starts_with(&format!("a{run}n{first}")));
+    }
+    // A tenth of a second, where a run read again from each of its backslashes takes half a minute.
+    let patient = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(8));
+    assert!(began.elapsed() < patient);
     assert_eq!(spellings("/home/me/app"), ["/home/me/app"]);
 }
 

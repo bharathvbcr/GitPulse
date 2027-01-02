@@ -1555,8 +1555,8 @@ fn why_not_delivered(delivery: &serde_json::Value) -> Option<&str> {
 
 /// Hands the rows of a person's post to the agents they name, and says what became of them. The
 /// receipt is the first row's; its note also names every other agent that nothing could be handed
-/// to. A name that reaches nobody is not an error, since the agent may register later, but the
-/// person is told.
+/// to, and every one whose session is over. A name that reaches nobody is not an error, since the
+/// agent may register later, but the person is told.
 fn handed_over(
     repo_path: &str,
     thread_key: Option<String>,
@@ -1580,6 +1580,11 @@ fn handed_over(
                 notes.push(format!("Not delivered to {to}{why}."));
             }
             _ => {}
+        }
+        if let (Some(to), Some("requires_resume")) = (&message.to_agent, outcome) {
+            notes.push(format!(
+                "The session of {to} is over: it reads this once that session is resumed."
+            ));
         }
     }
     notes.extend(note);
