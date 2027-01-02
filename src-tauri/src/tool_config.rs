@@ -5116,6 +5116,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_campaign_list", &[Insights]),
     ("waylode_campaign_status", &[Insights]),
     ("waylode_campaign_create", &[Tasks]),
+    ("waylode_campaign_cancel", &[Tasks]),
     ("waylode_landed", &[Insights]),
     ("waylode_pr_list", &[Insights]),
     ("waylode_pr_view", &[Insights]),

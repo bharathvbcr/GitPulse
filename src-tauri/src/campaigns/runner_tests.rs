@@ -666,10 +666,7 @@ fn a_campaign_cut_off_by_a_quit_reads_as_interrupted() {
         .unwrap()
         .contains("Waylode quit"));
     assert!(f.land().unwrap_err().contains("Nothing was landed"));
-    f.start(honest())
-        .expect("interrupted campaign recovers and resumes");
-    f.wait();
-    assert_eq!(f.view().status, "verified");
+    assert!(f.start(honest()).is_err());
 }
 
 #[test]
@@ -1018,4 +1015,403 @@ fn land_campaign_rejects_mismatched_commit_provenance() {
         "expected provenance mismatch rejection, got: {why}"
     );
     assert_eq!(f.main_tip(), f.base);
+}
+
+#[test]
+fn check_runnable_accepts_diamond_and_rejects_ungated_or_multi_terminal_dags() {
+    let f = Fixture::new();
+    let make_dag = |nodes: Vec<CampaignNode>| CampaignDag {
+        id: "dag-shape".to_string(),
+        title: "Shape".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 2,
+        nodes,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+
+    // Valid diamond fan-out/fan-in: a1, a2 -> verify.
+    let diamond = make_dag(vec![
+        CampaignNode::new("a1", "Alpha", vec![], "claude", NodeRole::Author),
+        CampaignNode::new("a2", "Beta", vec![], "claude", NodeRole::Author),
+        CampaignNode::new(
+            "verify",
+            "Verify both",
+            vec!["a1".to_string(), "a2".to_string()],
+            "codex",
+            NodeRole::Verifier,
+        ),
+    ]);
+    assert!(
+        diamond.check_runnable().is_ok(),
+        "{:?}",
+        diamond.check_runnable()
+    );
+    assert_eq!(
+        diamond.terminal_node().map(|n| n.id.as_str()),
+        Some("verify")
+    );
+
+    // Ungated author (author with no downstream verifier).
+    let ungated = make_dag(vec![
+        CampaignNode::new("a1", "Alpha", vec![], "claude", NodeRole::Author),
+        CampaignNode::new(
+            "verify",
+            "Verify",
+            vec!["a1".to_string()],
+            "codex",
+            NodeRole::Verifier,
+        ),
+        CampaignNode::new(
+            "a2",
+            "Ungated",
+            vec!["verify".to_string()],
+            "claude",
+            NodeRole::Author,
+        ),
+    ]);
+    assert!(ungated.check_runnable().is_err());
+
+    // Multiple terminal verifiers.
+    let multi_term = make_dag(vec![
+        CampaignNode::new("a1", "Alpha", vec![], "claude", NodeRole::Author),
+        CampaignNode::new(
+            "v1",
+            "Verify 1",
+            vec!["a1".to_string()],
+            "codex",
+            NodeRole::Verifier,
+        ),
+        CampaignNode::new(
+            "v2",
+            "Verify 2",
+            vec!["a1".to_string()],
+            "codex",
+            NodeRole::Verifier,
+        ),
+    ]);
+    assert!(multi_term.check_runnable().is_err());
+}
+
+#[test]
+fn diamond_dag_runs_parallel_authors_concurrently_merges_and_lands() {
+    let f = Fixture::new();
+    let dag = CampaignDag {
+        id: ID.to_string(),
+        title: "Diamond".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 2,
+        nodes: vec![
+            CampaignNode::new("a1", "Write alpha", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "Write beta", vec![], "claude", NodeRole::Author),
+            CampaignNode::new(
+                "verify",
+                "Verify merged",
+                vec!["a1".to_string(), "a2".to_string()],
+                "codex",
+                NodeRole::Verifier,
+            ),
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid diamond");
+    sup.run.target_branch = Some("main".to_string());
+    save_supervisor(&sup).expect("save diamond");
+
+    // Barrier(2) proves a1 and a2 are executing concurrently in the same wave.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let barrier_clone = Arc::clone(&barrier);
+    let launcher = stand_in(move |req, _| match req.node_id.as_str() {
+        "a1" => {
+            barrier_clone.wait();
+            std::fs::write(Path::new(&req.worktree_path).join("alpha.txt"), "alpha\n").unwrap();
+            says("Alpha done.")
+        }
+        "a2" => {
+            barrier_clone.wait();
+            std::fs::write(Path::new(&req.worktree_path).join("beta.txt"), "beta\n").unwrap();
+            says("Beta done.")
+        }
+        "verify" => {
+            let wt = Path::new(&req.worktree_path);
+            assert!(
+                wt.join("alpha.txt").exists(),
+                "alpha.txt missing in merged verifier worktree"
+            );
+            assert!(
+                wt.join("beta.txt").exists(),
+                "beta.txt missing in merged verifier worktree"
+            );
+            pass(req)
+        }
+        other => panic!("unexpected node {other}"),
+    });
+
+    f.start(launcher).expect("start diamond");
+    f.wait();
+
+    let view = f.view();
+    assert_eq!(view.status, "verified", "notes: {:?}", view.notes);
+    let sup = f.sup();
+    assert!(
+        sup.run.merged_inputs.contains_key("verify"),
+        "expected merged_inputs recorded for multi-parent verifier"
+    );
+
+    f.land().expect("land diamond");
+    let root = Path::new(&f.repo);
+    assert_eq!(
+        std::fs::read_to_string(root.join("alpha.txt")).unwrap(),
+        "alpha\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("beta.txt")).unwrap(),
+        "beta\n"
+    );
+}
+
+#[test]
+fn diamond_fan_in_conflict_fails_closed() {
+    let f = Fixture::new();
+    let dag = CampaignDag {
+        id: ID.to_string(),
+        title: "Conflict".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 2,
+        nodes: vec![
+            CampaignNode::new("a1", "Edit shared 1", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "Edit shared 2", vec![], "claude", NodeRole::Author),
+            CampaignNode::new(
+                "verify",
+                "Verify merged",
+                vec!["a1".to_string(), "a2".to_string()],
+                "codex",
+                NodeRole::Verifier,
+            ),
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid conflict dag");
+    sup.run.target_branch = Some("main".to_string());
+    save_supervisor(&sup).expect("save conflict dag");
+
+    let launcher = stand_in(|req, _| match req.node_id.as_str() {
+        "a1" => {
+            std::fs::write(
+                Path::new(&req.worktree_path).join("shared.txt"),
+                "from a1\n",
+            )
+            .unwrap();
+            says("a1 done")
+        }
+        "a2" => {
+            std::fs::write(
+                Path::new(&req.worktree_path).join("shared.txt"),
+                "from a2\n",
+            )
+            .unwrap();
+            says("a2 done")
+        }
+        "verify" => panic!("verifier should not run on conflicted fan-in"),
+        other => panic!("unexpected node {other}"),
+    });
+
+    f.start(launcher).expect("start conflict dag");
+    f.wait();
+
+    let view = f.view();
+    assert_eq!(view.status, "failed", "notes: {:?}", view.notes);
+    let verify_node = view.nodes.iter().find(|n| n.id == "verify").unwrap();
+    assert_eq!(verify_node.status, "failed");
+    assert!(
+        verify_node
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("conflict"),
+        "expected conflict error, got: {:?}",
+        verify_node.error
+    );
+    assert_eq!(f.main_tip(), f.base);
+}
+
+#[test]
+fn checkpoint_resume_skips_passed_nodes_and_completes_landing() {
+    let f = Fixture::new();
+    let dag = CampaignDag {
+        id: ID.to_string(),
+        title: "Resume".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 2,
+        nodes: vec![
+            CampaignNode::new("a1", "Alpha", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "Beta", vec![], "claude", NodeRole::Author),
+            CampaignNode::new(
+                "verify",
+                "Verify",
+                vec!["a1".to_string(), "a2".to_string()],
+                "codex",
+                NodeRole::Verifier,
+            ),
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid dag");
+    sup.run.target_branch = Some("main".to_string());
+
+    // Simulate a1 having already passed with a real commit on its worktree branch, while a2 crashed mid-run.
+    let root = Path::new(&f.repo);
+    let a1_branch = format!("campaign/{ID}/a1");
+    let a1_wt = root.parent().unwrap().join("a1-checkpoint-wt");
+    git_in(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &a1_branch,
+            a1_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(a1_wt.join("alpha.txt"), "from checkpoint\n").unwrap();
+    git_in(&a1_wt, &["add", "alpha.txt"]);
+    git_in(&a1_wt, &["commit", "-q", "-m", "a1 checkpoint"]);
+    let a1_oid = head(a1_wt.to_str().unwrap());
+
+    sup.run.started_at_ms = Some(100);
+    sup.run.commits.insert("a1".to_string(), a1_oid);
+    sup.dag.nodes[0].status = NodeStatus::Passed;
+    sup.dag.nodes[0].branch = Some(a1_branch);
+    sup.dag.nodes[0].worktree_path = Some(a1_wt.to_string_lossy().into_owned());
+    sup.dag.nodes[0].started_at_ms = Some(100);
+    sup.dag.nodes[0].finished_at_ms = Some(150);
+
+    sup.dag.nodes[1].status = NodeStatus::Running;
+    sup.dag.nodes[1].started_at_ms = Some(100);
+    save_supervisor(&sup).expect("save interrupted state");
+
+    assert_eq!(f.view().status, "interrupted");
+    // Fresh start still refuses interrupted campaigns.
+    assert!(f.start(honest()).is_err());
+
+    let launcher = stand_in(|req, _| match req.node_id.as_str() {
+        "a1" => panic!("a1 already passed and must not be re-run on resume"),
+        "a2" => {
+            std::fs::write(Path::new(&req.worktree_path).join("beta.txt"), "resumed\n").unwrap();
+            says("Beta resumed.")
+        }
+        "verify" => {
+            let wt = Path::new(&req.worktree_path);
+            assert!(wt.join("alpha.txt").exists());
+            assert!(wt.join("beta.txt").exists());
+            pass(req)
+        }
+        other => panic!("unexpected node {other}"),
+    });
+    let launched_ref = Arc::clone(&launcher);
+
+    let view_before = f.view();
+    f.runner
+        .resume_campaign(
+            &f.repo,
+            ID,
+            &AgreedCampaign::of(&view_before),
+            CampaignLaunch {
+                launcher,
+                consent: CampaignConsent::from_acknowledgement(Some(true)).unwrap(),
+                route: app_route(),
+            },
+        )
+        .expect("resume campaign");
+    f.wait();
+
+    assert_eq!(f.view().status, "verified");
+    let launched_ids: Vec<String> = lock(&launched_ref.launched)
+        .iter()
+        .map(|r| r.node_id.clone())
+        .collect();
+    assert!(
+        !launched_ids.contains(&"a1".to_string()),
+        "a1 should be skipped: {launched_ids:?}"
+    );
+    assert!(
+        launched_ids.contains(&"a2".to_string()),
+        "a2 should run: {launched_ids:?}"
+    );
+    assert!(
+        launched_ids.contains(&"verify".to_string()),
+        "verify should run: {launched_ids:?}"
+    );
+
+    f.land().expect("land resumed campaign");
+    assert_eq!(
+        std::fs::read_to_string(root.join("alpha.txt")).unwrap(),
+        "from checkpoint\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("beta.txt")).unwrap(),
+        "resumed\n"
+    );
+}
+
+#[cfg(feature = "research-task-routing")]
+#[test]
+fn diamond_dag_routes_parallel_authors_through_study_010() {
+    use crate::engine::research_runtime::{read_soak_records, TASK_ROUTING_ENV_FLAG};
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial).set(TASK_ROUTING_ENV_FLAG, "1");
+
+    let f = Fixture::new();
+    let dag = CampaignDag {
+        id: ID.to_string(),
+        title: "Study 010 Diamond".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 2,
+        nodes: vec![
+            CampaignNode::new("a1", "Alpha", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "Beta", vec![], "claude", NodeRole::Author),
+            CampaignNode::new(
+                "verify",
+                "Verify",
+                vec!["a1".to_string(), "a2".to_string()],
+                "codex",
+                NodeRole::Verifier,
+            ),
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid dag");
+    sup.run.target_branch = Some("main".to_string());
+    save_supervisor(&sup).expect("save");
+
+    let launcher = stand_in(|req, _| match req.node_id.as_str() {
+        "a1" => {
+            std::fs::write(Path::new(&req.worktree_path).join("a1.txt"), "1\n").unwrap();
+            says("a1")
+        }
+        "a2" => {
+            std::fs::write(Path::new(&req.worktree_path).join("a2.txt"), "2\n").unwrap();
+            says("a2")
+        }
+        "verify" => pass(req),
+        other => panic!("unexpected {other}"),
+    });
+    f.start(launcher).expect("start");
+    f.wait();
+
+    let records = read_soak_records(Path::new(&f.repo));
+    assert!(
+        records.iter().any(|r| r.hook == "campaign.ready_nodes"),
+        "expected Study 010 campaign.ready_nodes soak record, got: {records:?}"
+    );
 }

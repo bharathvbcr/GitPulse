@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`, `a2a`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `campaign`, `workspace`, `pr`, `policy`, `update`, `a2a`).
 
 pub mod a2a;
 pub mod best_of_n;
@@ -128,8 +128,8 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
-        "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
         "campaign" => Some(campaign::parse(rest).map(CliCommand::Campaign)),
+        "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
         "conflict" => Some(conflict::parse(rest).map(CliCommand::Conflict)),
         "proposals" => Some(proposals::parse(rest).map(CliCommand::Proposals)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),

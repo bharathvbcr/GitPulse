@@ -32,7 +32,7 @@ describe("raceConsentText", () => {
     const rust = (path: string) => readFileSync(`src-tauri/src/${path}`, "utf8");
     expect(rust("mavi/mod.rs")).toMatch(/fn for_best_of_n\([\s\S]*?mode: "preapproved"\.to_owned\(\)/);
     expect(rust("mavi/mod.rs")).toMatch(/fn for_best_of_n\([\s\S]*?let worktree_edits = edit_refusal\(/);
-    const args = rust("mavi/mod.rs").match(/WORKTREE_EDIT_ARGS: \[&str; 11\] = \[([^\]]*)\];/)?.[1];
+    const args = rust("engine/lane_hooks.rs").match(/WORKTREE_EDIT_ARGS: \[&str; 11\] = \[([^\]]*)\];/)?.[1];
     expect([...(args ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1])).toEqual([
       "--allowedTools",
       "Edit(/**)",

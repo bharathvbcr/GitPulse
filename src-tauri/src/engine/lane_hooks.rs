@@ -37,6 +37,44 @@ const ON_INDEX_WRITE: &str = "post-index-change";
 /// `core.sshCommand` count when they name a path into the worktree.
 const PROGRAM_KEYS: &str = r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|gpg\.program|gpg\..*\.program|gpg\.ssh\.defaultkeycommand|lfs\..*\.(clean|smudge|path|args)|core\.(askpass|sshcommand)|credential\..*helper)$";
 
+/// Not given where [`edit_refusal`] says so.
+///
+/// Lets a Claude Code session that a person consented to edit files under its
+/// working directory, its own worktree, without asking; it stays in `dontAsk`,
+/// so commands are judged as before. `acceptEdits` would also approve `rm`,
+/// `mv`, `sed` and other shell commands.
+///
+/// As Claude Code documents its rules (code.claude.com/docs/en/permissions):
+/// `Edit` rules cover every built-in tool that edits files; in a rule given on
+/// the command line `/` anchors at the session's primary working directory
+/// (`./` follows the current one); an allow rule holds only when the path asked for and the
+/// one it resolves to both match; deny rules from any source are judged first.
+/// Claude Code refuses writes to its protected paths in `dontAsk`
+/// (code.claude.com/docs/en/permission-modes, "Protected paths"), among them
+/// `.git`, `.claude` and `.mcp.json`. The deny rules add what that list does
+/// not name:
+/// - `.git` as a bare name, which matches at any depth, file or folder: the
+///   `.git` *file* of a linked worktree. The shared git folder is outside the
+///   worktree, where the allow rule does not reach.
+/// - `.devcouncil`, and the hook, grant and policy files under `.waylode` and
+///   `.gitpulse`: settings a later session or check would act on.
+///   `.waylode/ci.toml` stays editable, as ordinary work changes it; a change to
+///   it is refused where it would be landed by itself
+///   (`ci_local::redefined_checks`).
+pub(crate) const WORKTREE_EDIT_ARGS: [&str; 11] = [
+    "--allowedTools",
+    "Edit(/**)",
+    "--disallowedTools",
+    "Edit(.git)",
+    "Edit(.devcouncil)",
+    "Edit(/.waylode/hooks.*)",
+    "Edit(/.waylode/capability-grants.json)",
+    "Edit(/.waylode/*-policy.json)",
+    "Edit(/.gitpulse/hooks.*)",
+    "Edit(/.gitpulse/capability-grants.json)",
+    "Edit(/.gitpulse/*-policy.json)",
+];
+
 /// Programs and shells that are judged by more than their words.
 const TAKES_CODE: [&str; 31] = [
     "bash",

@@ -167,39 +167,41 @@ fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
     let mut notes = vec!["Nothing has landed.".to_string()];
     if status == "verified" {
         let short = |oid: &str| oid.get(..12).unwrap_or(oid).to_string();
-        let terminals = sup.dag.terminal_verifiers();
-        if let Some(target) = &sup.run.target_branch {
-            let base = short(&sup.dag.base_oid);
-            if terminals.len() <= 1 {
-                let verified = terminals
-                    .first()
-                    .and_then(|n| sup.run.commits.get(&n.id))
-                    .or_else(|| {
-                        sup.dag
-                            .nodes
-                            .last()
-                            .and_then(|n| sup.run.commits.get(&n.id))
-                    });
-                if let Some(commit) = verified {
-                    let commit = short(commit);
-                    notes.push(format!(
-                        "Land fast-forwards {target} from {base} to the verified commit {commit}. The repository's checks run the changed code on this computer."
-                    ));
-                    notes.push(format!(
-                        "To read the change first: git diff {base} {commit}"
-                    ));
-                }
-            } else {
-                let verified_commits: Vec<String> = terminals
-                    .iter()
-                    .filter_map(|n| sup.run.commits.get(&n.id).map(|c| short(c)))
-                    .collect();
+        let ends = sup.dag.terminal_verifiers();
+        let commits: Vec<&String> = ends
+            .iter()
+            .filter_map(|n| sup.run.commits.get(&n.id))
+            .collect();
+        let base = short(&sup.dag.base_oid);
+        match (commits.as_slice(), &sup.run.target_branch) {
+            ([commit], Some(target)) => {
+                let commit = short(commit);
                 notes.push(format!(
-                    "Land submits {} verified branches ({}) to LandQueue onto {target} from {base}. The repository's checks run the combined change on this computer.",
-                    verified_commits.len(),
-                    verified_commits.join(", ")
+                    "Land fast-forwards {target} from {base} to the verified commit {commit}. The repository's checks run the changed code on this computer."
+                ));
+                notes.push(format!(
+                    "To read the change first: git diff {base} {commit}"
                 ));
             }
+            ([_, _, ..], Some(target)) => {
+                let each: Vec<String> = commits.iter().map(|c| short(c)).collect();
+                notes.push(format!(
+                    "Land merges the {} verified commits {} into one and fast-forwards {target} from {base} to it: all of them land or none does. Each verifier read its own branch, not the merge. The repository's checks run the merged code on this computer.",
+                    each.len(),
+                    each.join(", ")
+                ));
+                match &sup.run.joined_commit {
+                    Some(joined) => notes.push(format!(
+                        "To read the change first: git diff {base} {}",
+                        short(joined)
+                    )),
+                    None => notes.extend(
+                        each.iter()
+                            .map(|c| format!("To read a branch first: git diff {base} {c}")),
+                    ),
+                }
+            }
+            _ => {}
         }
     }
     for node in &sup.dag.nodes {
@@ -222,12 +224,7 @@ fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
     if status == "waiting" {
         notes.push(added_since_the_step(sup));
     }
-    if status == "interrupted" {
-        notes.push(
-            "This campaign was interrupted. Start or resume it to adopt clean commits or reset dirty worktrees and continue."
-                .to_string(),
-        );
-    } else if status != "verified" && status != "waiting" {
+    if status != "verified" && status != "waiting" {
         notes.push(
             "A started campaign does not run again. To try again, create a new one.".to_string(),
         );
@@ -269,9 +266,14 @@ fn added_since_the_step(sup: &CampaignDagSupervisor) -> String {
         return UNREADABLE.to_string();
     };
     let node = &sup.dag.nodes[index];
-    let input = match node.depends_on.first() {
-        None => Some(&sup.dag.base_oid),
-        Some(dep) => sup.run.commits.get(dep),
+    let input = if let Some(merged) = sup.run.merged_inputs.get(&node.id) {
+        Some(merged)
+    } else if node.depends_on.is_empty() {
+        Some(&sup.dag.base_oid)
+    } else if node.depends_on.len() == 1 {
+        sup.run.commits.get(&node.depends_on[0])
+    } else {
+        None
     };
     let (Some(input), Some(lane)) = (input, &sup.dag.nodes[index].worktree_path) else {
         return UNREADABLE.to_string();
@@ -382,29 +384,9 @@ fn slug_campaign_id(title: &str, ms: u64) -> String {
     format!("{prefix}-{ms}")
 }
 
-/// Lists persisted Campaign DAGs for `repo_path`.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_list(
-    app: tauri::AppHandle,
-    repo_path: String,
-) -> Result<Vec<CampaignDagView>, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    off_thread(move || {
-        let mut sups =
-            list_supervisor_records(&repo_path).map_err(|e| CommandError::plain(e.to_string()))?;
-        let now_ms = ids::now_millis();
-        for sup in sups.iter_mut().filter(|sup| !sup.run.imported) {
-            crate::engine::research_runtime::on_campaign_supervisor_tick(sup, now_ms);
-        }
-        Ok(sups.iter().map(current_view).collect())
-    })
-    .await
-}
-
-/// Validates, initializes, and persists a new draft Campaign DAG without
-/// starting or landing it. Shared by desktop IPC, direct CLI, and MCP draft creation.
-pub fn create_campaign_draft(
+/// Validates, initializes, and persists a new Campaign DAG for `repo_path`.
+/// Shared by the desktop app, `waylode daemon`, CLI, and MCP draft creation.
+pub fn create_campaign(
     repo_path: &str,
     title: String,
     max_parallel: usize,
@@ -461,6 +443,26 @@ pub fn create_campaign_draft(
     Ok(sup)
 }
 
+/// Lists persisted Campaign DAGs for `repo_path`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_campaign_list(
+    app: tauri::AppHandle,
+    repo_path: String,
+) -> Result<Vec<CampaignDagView>, IpcError> {
+    shared_campaign_runner().ensure_tauri_emitter(&app);
+    off_thread(move || {
+        let mut sups =
+            list_supervisor_records(&repo_path).map_err(|e| CommandError::plain(e.to_string()))?;
+        let now_ms = ids::now_millis();
+        for sup in sups.iter_mut().filter(|sup| !sup.run.imported) {
+            crate::engine::research_runtime::on_campaign_supervisor_tick(sup, now_ms);
+        }
+        Ok(sups.iter().map(current_view).collect())
+    })
+    .await
+}
+
 /// Validates, initializes, and persists a new Campaign DAG on the Task Board.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
@@ -473,7 +475,7 @@ pub async fn cmd_campaign_create(
 ) -> Result<CampaignDagView, IpcError> {
     shared_campaign_runner().ensure_tauri_emitter(&app);
     off_thread(move || {
-        let sup = create_campaign_draft(&repo_path, title, max_parallel, nodes)?;
+        let sup = create_campaign(&repo_path, title, max_parallel, nodes)?;
         Ok(current_view(&sup))
     })
     .await

@@ -690,4 +690,5 @@ site | src/sysload/relief_tests.rs | Sleeper::wait_for | 0 | bounded-poll
 site | src/engine/best_of_n.rs | hanging_candidate_subprocess_times_out_terminates_and_marks_failed | 0 | bounded-poll
 site | src/watcher/common_dir_hub.rs | a_worktrees_folder_made_later_is_planned_watched_and_released | 0 | bounded-poll
 site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable | 0 | bounded-poll
+site | tests/campaign_parallel_dag_e2e.rs | wait_until | 0 | bounded-poll
 site | tests/provenance_notes_sync_and_wrapper.rs | cmd_pull_hydrates_waylode_session_trailers_into_session_notes | 0 | bounded-poll

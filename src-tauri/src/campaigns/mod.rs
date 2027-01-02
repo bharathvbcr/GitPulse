@@ -15,7 +15,7 @@ pub use commands::{
     cmd_campaign_cancel, cmd_campaign_create, cmd_campaign_export_replay, cmd_campaign_list,
 };
 pub use commands::{
-    create_campaign_draft, export_campaign_replay_bundle_for_node, to_dag_view, CampaignDagView,
+    create_campaign, export_campaign_replay_bundle_for_node, to_dag_view, CampaignDagView,
     CampaignNodeSpec, CampaignNodeView, ReplayBundleExport,
 };
 pub use dag::{
@@ -24,7 +24,6 @@ pub use dag::{
     CampaignNode, CampaignRunRecord, NodeRole, NodeStatus, MAX_CAMPAIGN_CONCURRENCY,
     MAX_CAMPAIGN_STEPS,
 };
-pub use lock::CampaignProcessLock;
 pub use replay_bundle::{
     export_replay_bundle, export_replay_bundle_json, write_replay_bundle, PolicyVerdictEntry,
     ReplayBundle, ReplayBundleRequest, ToolTraceEntry, MAX_BUNDLE_FIELD_BYTES,
@@ -33,8 +32,8 @@ pub use replay_bundle::{
 pub use runner::{
     shared_campaign_runner, AgreedCampaign, AgreedNode, CampaignAgentRun, CampaignConsent,
     CampaignNodeConsent, CampaignNodeLaunchRequest, CampaignNodeLauncher, CampaignRunner,
-    CampaignUpdateEmitter, CampaignUpdatedEvent, HeadlessCliCampaignLauncher,
-    CAMPAIGN_UPDATED_EVENT, DEFAULT_NODE_TIMEOUT,
+    CampaignUpdateEmitter, CampaignUpdatedEvent, HeadlessCampaignLauncher, CAMPAIGN_UPDATED_EVENT,
+    DEFAULT_NODE_TIMEOUT,
 };
 
 #[cfg(test)]

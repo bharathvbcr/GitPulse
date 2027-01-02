@@ -15,7 +15,7 @@ const PROGRAM: Record<BestOfNProvider, string> = { claude: "Claude Code", codex:
  * What each program may do unasked. Mirrors how Rust starts Mavi's
  * "preapproved" mode: Claude Code with `--permission-mode dontAsk`, plus, for a
  * race's candidates and a campaign's author steps, a rule that allows edits in
- * the session's own worktree (mavi::WORKTREE_EDIT_ARGS),
+ * the session's own worktree (lane_hooks::WORKTREE_EDIT_ARGS),
  * (workbench::terminal_command::policy), Codex with a workspace-write sandbox
  * and on-request approvals (mavi::codex::codex_policy_for_mode).
  */
@@ -59,12 +59,14 @@ export function raceConsentText(candidates: readonly BestOfNCandidateSpec[]): st
 
 /** What ticking the consent box of one campaign starts. */
 export function campaignConsentText(
-  campaign: Pick<CampaignDagView, "nodes" | "target_branch">,
+  campaign: Pick<CampaignDagView, "nodes" | "target_branch"> &
+    Partial<Pick<CampaignDagView, "max_parallel">>,
 ): string {
+  const together = Math.min(campaign.max_parallel ?? 1, campaign.nodes.length);
   const claudeAuthors = campaign.nodes.some((n) => n.launcher === "claude" && n.role === "author");
   const used = programsStarted(campaign.nodes.map((n) => n.launcher));
   return [
-    `This starts up to ${campaign.nodes.length} agents, one at a time: ${counted(used)}.`,
+    `This starts up to ${campaign.nodes.length} agents, ${together > 1 ? `up to ${together}` : "one"} at a time: ${counted(used)}.`,
     `Each may run for ${CAMPAIGN_STEP_MINUTES} minutes. A step that fails stops the campaign, and nothing is run again.`,
     UNASKED,
     ...used.map((u) => LIMITS[u.provider]),
