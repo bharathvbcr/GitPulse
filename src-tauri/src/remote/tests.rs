@@ -352,3 +352,102 @@ fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversiz
         assert!(sym_err.contains("symlink"), "{sym_err}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_app_server_turn_steer_sends_expected_turn_id_and_rejects_missing_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-codex-steer.sh");
+    let log_path = temp.path().join("steer.jsonl");
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-steer-1"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-steer-1"}}}}\n'
+      ;;
+    *'"method":"turn/steer"'*)
+      printf '%s\n' "$line" >> "$LOG"
+      case "$line" in
+        *'"expectedTurnId":"turn-steer-1"'*)
+          printf '{{"jsonrpc":"2.0","id":4,"result":{{"steered":true}}}}\n'
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","id":5,"error":{{"code":-32000,"message":"no active turn matching expectedTurnId"}}}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        log_path.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = CodexLaunchConfig {
+        program: script_path,
+        args: vec![],
+        cwd: temp.path().to_path_buf(),
+        approval_policy: CodexApprovalPolicy::OnRequest,
+        sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        rpc_timeout: Duration::from_secs(5),
+        ..CodexLaunchConfig::default_for_repo(temp.path())
+    };
+
+    let client = CodexAppServerClient::spawn(cfg).expect("spawn mock codex app-server");
+    client.initialize().await.expect("initialize");
+    let thread_id = client.thread_start().await.expect("thread/start");
+    let turn_id = client
+        .turn_start(&thread_id, "Initial prompt", None)
+        .await
+        .expect("turn/start");
+
+    // Empty expectedTurnId is rejected locally with a clear error.
+    let empty_err = client
+        .turn_steer(&thread_id, "", "Redirect")
+        .await
+        .expect_err("empty expectedTurnId must fail");
+    assert!(
+        empty_err.to_string().contains("active turnId"),
+        "{empty_err}"
+    );
+
+    // Matching expectedTurnId succeeds and sends threadId, expectedTurnId, and input.
+    let res = client
+        .turn_steer(&thread_id, &turn_id, "Use bun instead")
+        .await
+        .expect("turn/steer succeeds");
+    assert_eq!(res["steered"], true);
+
+    // Stale expectedTurnId returns an RPC error cleanly.
+    let stale_err = client
+        .turn_steer(&thread_id, "turn-stale", "Too late")
+        .await
+        .expect_err("stale expectedTurnId must fail");
+    assert!(
+        matches!(stale_err, CodexError::RpcError { .. }),
+        "{stale_err:?}"
+    );
+
+    let logged = std::fs::read_to_string(&log_path).expect("steer log written");
+    let first: serde_json::Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+    assert_eq!(first["method"], "turn/steer");
+    assert_eq!(first["params"]["threadId"], "thr-steer-1");
+    assert_eq!(first["params"]["expectedTurnId"], "turn-steer-1");
+    assert_eq!(
+        first["params"]["input"],
+        json!([{ "type": "text", "text": "Use bun instead" }])
+    );
+
+    client.shutdown().await;
+}

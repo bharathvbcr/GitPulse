@@ -91,7 +91,11 @@
     pendingHandoff = null,
     claude = true,
     attachmentsNote = null,
+    canSteer = false,
+    steerNote = null,
     onSend,
+    onSteer,
+    onSteerQueued,
     onStop,
     onUnqueue,
     onEditQueued,
@@ -145,7 +149,13 @@
     claude?: boolean;
     /** Why this thread's agent takes no files, or null when it does. */
     attachmentsNote?: string | null;
+    /** Whether the running turn accepts mid-turn steering right now (Codex while working). */
+    canSteer?: boolean;
+    /** Why mid-turn steering is unavailable for this agent, or null when it is supported. */
+    steerNote?: string | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
+    onSteer?: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
+    onSteerQueued?: (index: number) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onEditQueued?: (index: number, text: string) => void;
@@ -232,7 +242,14 @@
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
+  let steerChord = $derived(sendKey === "mod_enter" ? shortcutTextLabel("⇧⌘↵", $hostPlatform.os) : modChord);
   let hintText = $derived.by(() => {
+    if (working && canSteer && onSteer) {
+      if (sendKey === "mod_enter") {
+        return `${steerChord} sends now · ${modChord} queues · Esc stops`;
+      }
+      return `${steerChord} sends now · Enter queues · Shift+Enter new line · Esc stops`;
+    }
     if (sendKey === "mod_enter") {
       return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
     }
@@ -242,6 +259,7 @@
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
     return working ? `Queue for when this turn ends (${keyLabel})` : `Send (${keyLabel})`;
   });
+  let steerTitle = $derived(`Send now into the running turn (${steerChord})`);
 
   let rawTrigger = $derived(disabled ? null : detectTrigger(text, caret));
   let activeTrigger = $derived(
@@ -569,6 +587,44 @@
     }
   }
 
+  async function steer() {
+    const value = text.trim();
+    const sentAttachments = [...attachments];
+    if (!onSteer || !canSteer || !working || (!value && sentAttachments.length === 0) || sending || disabled) return;
+    sending = true;
+    error = null;
+    try {
+      await onSteer(value, sentAttachments);
+      if (text.trim() === value) {
+        text = "";
+        caret = 0;
+      }
+      onDraft?.(text);
+      if (sentAttachments.length > 0) {
+        const sentIds = new Set(sentAttachments.map((a) => a.id));
+        onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)));
+      }
+      queueMicrotask(fit);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      sending = false;
+    }
+  }
+
+  async function steerQueued(index: number) {
+    if (!onSteerQueued || !canSteer || !working || sending || disabled) return;
+    sending = true;
+    error = null;
+    try {
+      await onSteerQueued(index);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      sending = false;
+    }
+  }
+
   // The queue can go out while one of its messages is being rewritten. The
   // agent then got the old words, so the new ones move to the composer.
   $effect(() => {
@@ -697,6 +753,17 @@
     }
 
     if (event.key === "Enter") {
+      if (working && canSteer && onSteer) {
+        const isSteerKey =
+          sendKey === "mod_enter"
+            ? (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey
+            : (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey;
+        if (isSteerKey) {
+          event.preventDefault();
+          void steer();
+          return;
+        }
+      }
       if (sendKey === "mod_enter") {
         if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
           event.preventDefault();
@@ -743,7 +810,7 @@
       <div class="mavi-queue gp-card">
         <div class="flex items-center justify-between text-micro text-textMuted mb-1.5">
           <span class="font-medium">Queued ({queue.length})</span>
-          <span>Sends when this turn ends</span>
+          <span>{working && canSteer && onSteerQueued ? "Sends when this turn ends · or Send now" : "Sends when this turn ends"}</span>
         </div>
         <ul bind:this={queueList} class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
@@ -782,6 +849,21 @@
                   <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
                     <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
                   </span>
+                {/if}
+                {#if working && canSteer && onSteerQueued}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-variant="secondary"
+                    data-size="sm"
+                    data-queue-steer={i}
+                    disabled={editing !== null || sending || disabled}
+                    aria-label="Send queued message #{i + 1} now"
+                    title="Send now into the running turn"
+                    onclick={() => void steerQueued(i)}
+                  >
+                    Send now
+                  </button>
                 {/if}
                 {#if onEditQueued}
                   <button
@@ -1026,6 +1108,19 @@
               <Square size={11} aria-hidden="true" /> Stop
             </button>
           {/if}
+          {#if working && canSteer && onSteer}
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-variant="secondary"
+              data-testid="mavi-composer-steer"
+              disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
+              onclick={() => void steer()}
+              title={steerTitle}
+            >
+              <ArrowUp size={12} aria-hidden="true" /> Send now
+            </button>
+          {/if}
           <button
             class="gp-btn shrink-0"
             data-variant="primary"
@@ -1036,6 +1131,9 @@
             <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
           </button>
         </div>
+        {#if working && !canSteer && steerNote}
+          <p class="text-micro text-textMuted pt-1" data-testid="mavi-composer-steer-note">{steerNote}</p>
+        {/if}
         {#if error}
           <p class="text-meta text-danger pt-1.5" role="alert">{error}</p>
         {/if}
