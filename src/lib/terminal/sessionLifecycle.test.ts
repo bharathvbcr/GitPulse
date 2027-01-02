@@ -9,7 +9,7 @@ import { IpcError } from "../ipc/invoke";
 import { createSessionRegistry } from "./sessionRegistry";
 import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
-import { CONTEXT_READ_MS, KILL_HARD_MS } from "./inputQueue";
+import { CONTEXT_READ_MS, CONTROL_QUICK_MS, KILL_HARD_MS, START_HARD_MS } from "./inputQueue";
 import { TASK_TERMINAL_STARTING, TERMINAL_ATTACH_SLOW } from "./sessionMessages";
 import type { EffectiveIsolation } from "../isolation/types";
 import { closeQuestion, readSessionContext } from "./sessionContext";
@@ -141,7 +141,7 @@ describe("restarting a session whose process is still running", () => {
       const f = asking(async () => idle, {}, { spawn: () => pending.promise });
       f.transport.kill.mockRejectedValueOnce(new Error("host busy"));
       const started = f.owner.start(); await flush();
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(START_HARD_MS);
       pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
       expect(f.transport.kill).toHaveBeenCalledTimes(1);
       expect(f.hooks.started).not.toHaveBeenCalled();
@@ -164,7 +164,7 @@ describe("restarting a session whose process is still running", () => {
       const pending = deferred<{ id: string; shell: string; cwd: string }>();
       const f = asking(async () => idle, {}, { spawn: () => pending.promise });
       const started = f.owner.start(); await flush();
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(START_HARD_MS);
       const allowed = get(f.registry)[0].confirmClose?.(); await flush();
       expect(f.asked).toEqual(["Close Shell?"]);
       f.answer(false);
@@ -183,7 +183,7 @@ describe("restarting a session whose process is still running", () => {
       const f = asking(async () => ({ ...idle, busy: true }), { adopting: () => taking }, { spawn: () => { taking = false; return pending.promise; } });
       f.transport.kill.mockRejectedValueOnce(new Error("host busy"));
       const started = f.owner.start(); await flush();
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(CONTROL_QUICK_MS);
       expect(f.hooks.state).toHaveBeenLastCalledWith("error", TERMINAL_ATTACH_SLOW);
       pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
       expect(f.transport.kill).not.toHaveBeenCalled();
@@ -364,7 +364,7 @@ describe("terminal lifecycle races", () => {
       const pending = deferred<{ id: string; shell: string; cwd: string }>();
       const f = fixture({ spawn: () => pending.promise }, createSessionRegistry(), "task", true);
       const started = f.owner.start(); await flush();
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(START_HARD_MS);
       expect(get(f.registry)).toHaveLength(1);
       expect(f.hooks.state).toHaveBeenLastCalledWith("error", TASK_TERMINAL_STARTING);
       pending.resolve({ id: "late", shell: "codex", cwd: "/repo" }); await started;
@@ -415,13 +415,27 @@ describe("terminal lifecycle races", () => {
     pending.resolve({ id: "native-a", shell: "sh", cwd: "/repo" }); await Promise.all(attempts);
     f.owner.dispose(); await flush();
   });
+  it("keeps an agent whose start took as long as the collision check may", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>();
+      const f = fixture({ spawn: () => pending.promise });
+      const started = f.owner.start(); await flush();
+      await vi.advanceTimersByTimeAsync(27_000);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("starting", undefined);
+      pending.resolve({ id: "slow", shell: "claude", cwd: "/repo" }); await started;
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.owner.isCurrent("slow")).toBe(true);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
+  });
   it("retains a timed-out spawn slot and reclaims a late process before retrying", async () => {
     vi.useFakeTimers();
     try {
       const pending = deferred<{ id: string; shell: string; cwd: string }>();
       const f = fixture({ spawn: () => pending.promise });
       const started = f.owner.start(); await flush();
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(START_HARD_MS);
       expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("timed out"));
       expect(get(f.registry)).toHaveLength(1);
       expect(f.owner.start()).toBe(started);

@@ -1131,6 +1131,7 @@ pub(crate) fn enforce_terminal_spawn_preflight(
         override_reason: None,
         caller: "ipc.cmd_terminal_spawn".to_string(),
         target_label: checkout_str,
+        person_waiting: true,
     };
     crate::preflight_policy::LaunchCoordinator::for_repo(&git_root_str)
         .enforce_launch_gate(&trusted, gate_req)
@@ -1221,7 +1222,32 @@ mod custom_launcher_tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::enforce_terminal_spawn_preflight;
+    use crate::engine::agent_bus::{RadarBudget, RADAR_SCANS};
     use crate::ipc_error::IpcErrorKind;
+
+    /// The tab gives up on a start that outlasts it, so the check before the
+    /// start must be the short one, and overriding a refusal must not repeat it.
+    #[test]
+    fn a_tab_start_scans_briefly_and_an_override_does_not_scan() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let path = repo.path().to_str().unwrap();
+        let start = |overridden| {
+            RADAR_SCANS.take();
+            let result = enforce_terminal_spawn_preflight(
+                path,
+                repo.path(),
+                Some("claude"),
+                None,
+                None,
+                None,
+                overridden,
+            );
+            (result.is_ok(), RADAR_SCANS.take())
+        };
+        assert_eq!(start(false), (true, vec![RadarBudget::PERSON_WAITING]));
+        assert_eq!(start(true), (true, vec![]));
+    }
 
     #[test]
     fn terminal_spawn_preflight_gates_agents_but_leaves_plain_shells_ungated() {

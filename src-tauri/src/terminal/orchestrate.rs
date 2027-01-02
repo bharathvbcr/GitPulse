@@ -7415,6 +7415,7 @@ pub(crate) fn execute_with_shell_reads(
                     .clone()
                     .or_else(|| title.clone())
                     .unwrap_or_else(|| canonical_repo.clone()),
+                person_waiting: false,
             };
             if let Err(refusal) =
                 crate::preflight_policy::LaunchCoordinator::for_repo(&canonical_repo)

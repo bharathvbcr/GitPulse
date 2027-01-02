@@ -8715,6 +8715,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .clone()
                     .or_else(|| a.title.clone())
                     .unwrap_or_else(|| repo_path.clone()),
+                person_waiting: false,
             };
             if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
@@ -9286,6 +9287,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 override_reason: None,
                 caller: "mcp.waylode_kickoff_agent".to_string(),
                 target_label: format!("{}:{}", a.task_id, branch),
+                person_waiting: false,
             };
             if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
@@ -9568,6 +9570,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 override_reason: None,
                 caller: "mcp.waylode_launch_preflight".to_string(),
                 target_label,
+                person_waiting: false,
             };
             let verdict = coordinator
                 .evaluate_launch(gate_req)

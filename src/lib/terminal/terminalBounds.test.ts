@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS } from "./inputQueue";
+import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS, START_HARD_MS } from "./inputQueue";
 
 /**
  * The arithmetic written above `KILL_HARD_MS` (inputQueue.ts) is about the
@@ -17,6 +17,7 @@ import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..", "..");
 const rust = readFileSync(join(root, "src-tauri", "src", "terminal", "mod.rs"), "utf8");
+const agentBus = readFileSync(join(root, "src-tauri", "src", "engine", "agent_bus.rs"), "utf8");
 const hostClient = readFileSync(join(root, "src-tauri", "src", "terminal", "host", "client.rs"), "utf8");
 
 /** Text of a Rust item from `start` to the first closing brace in column 0. */
@@ -85,6 +86,17 @@ describe("the terminal command bounds against the backend they wait for", () => 
     expect(KILL_HARD_MS).toBeGreaterThan(hostKillDeadlineMs());
     // Headroom, not just coverage: the worst case is not a measurement.
     expect(KILL_HARD_MS).toBeGreaterThanOrEqual(2.5 * (sleeps + SCANS_ON_KILL_PATH * MEASURED_SCAN_MS) - 1);
+  });
+
+  it("a start is not given up on while the backend may still be checking it or starting its host", () => {
+    const check = /const PERSON_WAITING: Self = Self \{\s*total: Duration::from_secs\((\d+)\)/.exec(agentBus);
+    const host = /const START_DEADLINE: Duration = Duration::from_secs\(if cfg!\(test\) \{ \d+ \} else \{ (\d+) \}\);/.exec(hostClient);
+    expect(check, "RadarBudget::PERSON_WAITING moved or changed shape in agent_bus.rs").not.toBeNull();
+    expect(host, "START_DEADLINE moved or changed shape in host/client.rs").not.toBeNull();
+    const worst = (Number(check![1]) + Number(host![1])) * 1000;
+    expect(START_HARD_MS).toBeGreaterThanOrEqual(2 * worst);
+    const lifecycle = readFileSync(join(here, "sessionLifecycle.ts"), "utf8");
+    expect(lifecycle).not.toMatch(/\}, \d[\d_]*\);/);
   });
 
   it("every other bound clears its measured or computed worst case with room", () => {
