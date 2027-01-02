@@ -10,7 +10,7 @@
 //! the policy gate before execution.
 
 use crate::engine::git_cli::{git_captured, git_text, validate_repo, validate_repo_git_safe};
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_writer::{config_flag, repo_mutation_lock};
 use crate::engine::index_notes::{index_notes, named};
 use crate::engine::worktree::normalize_sparse_rel_path;
 use crate::harness::{GateArgv, HostCommand, PolicyVerdict};
@@ -68,23 +68,13 @@ pub fn normalize_sparse_paths(raw_paths: &[String]) -> Result<Vec<String>, Comma
     Ok(unique.into_iter().collect())
 }
 
-fn read_git_bool(repo: &Path, key: &str) -> Option<bool> {
-    let run = git_captured(repo, &["config", "--bool", "--get", key]).ok()?;
-    if !run.success {
-        return None;
-    }
-    match String::from_utf8_lossy(&run.stdout).trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
 /// Reads sparse-checkout status for a validated repository or linked worktree.
+/// A setting that could not be read is an error and not a full checkout: on that
+/// answer `add` would replace patterns it never saw.
 pub(crate) fn sparse_checkout_status_in_repo(
     repo: &Path,
 ) -> Result<SparseCheckoutStatus, CommandError> {
-    let enabled = read_git_bool(repo, "core.sparseCheckout").unwrap_or(false);
+    let enabled = config_flag(repo, "core.sparseCheckout")?.unwrap_or(false);
     if !enabled {
         return Ok(SparseCheckoutStatus {
             enabled: false,
@@ -95,7 +85,7 @@ pub(crate) fn sparse_checkout_status_in_repo(
 
     // Git defaults `core.sparseCheckoutCone` to true in modern versions when
     // unset, unless explicitly set to false for custom pattern rules.
-    let cone_mode = read_git_bool(repo, "core.sparseCheckoutCone").unwrap_or(true);
+    let cone_mode = config_flag(repo, "core.sparseCheckoutCone")?.unwrap_or(true);
 
     let list_run = git_captured(repo, &["sparse-checkout", "list"])?;
     let mut paths = BTreeSet::new();
@@ -193,8 +183,20 @@ where
     let Err(failed) = git_text(repo, &set_cmd.args()) else {
         return Ok(policy);
     };
-    if was_enabled || read_git_bool(repo, "core.sparseCheckout") != Some(true) {
+    if was_enabled {
         return Err(failed);
+    }
+    match config_flag(repo, "core.sparseCheckout") {
+        Ok(Some(true)) => {}
+        Ok(_) => return Err(failed),
+        Err(why) => {
+            return Err(failed.map_message(|failed| {
+                format!(
+                    "{failed}\nWhether sparse checkout was turned on could not be read: {}",
+                    why.message()
+                )
+            }))
+        }
     }
     let disable_cmd = disable_argv();
     let undone = gate(&disable_cmd.line()).and_then(|_| git_text(repo, &disable_cmd.args()));
@@ -389,7 +391,15 @@ mod tests {
         );
     }
 
+    /// The repository is one a person approved, as for every command that changes
+    /// a cone: Git keeps the cone in `config.worktree`, which inert admission
+    /// does not cover.
     fn init_monorepo(dir: &Path) {
+        init_untrusted_monorepo(dir);
+        crate::test_support::trust_repo(dir);
+    }
+
+    fn init_untrusted_monorepo(dir: &Path) {
         git_in(dir, &["init", "-q", "-b", "main"]);
         fs::create_dir_all(dir.join("apps/web")).unwrap();
         fs::create_dir_all(dir.join("packages/core")).unwrap();
@@ -478,6 +488,45 @@ mod tests {
         assert!(after_disable.paths.is_empty());
         assert!(repo.join("services/api/main.ts").exists());
         assert_eq!(judged, vec!["git sparse-checkout disable"]);
+    }
+
+    #[test]
+    fn the_commands_need_an_approved_repository_and_work_in_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_untrusted_monorepo(dir.path());
+        crate::test_support::name_a_program(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+        let web = ["apps/web".to_string()];
+
+        let mut judged = Vec::new();
+        for refused in [
+            sparse_checkout_set_with(path, &web, allow_gate(&mut judged)).map(|_| ()),
+            sparse_checkout_add_with(path, &web, allow_gate(&mut judged)).map(|_| ()),
+            sparse_checkout_disable_with(path, allow_gate(&mut judged)).map(|_| ()),
+            sparse_checkout_status(path).map(|_| ()),
+            // Also past the check at the entrance: a setting nobody may read is
+            // not "sparse checkout is off".
+            sparse_checkout_status_in_repo(&repo).map(|_| ()),
+        ] {
+            let error = refused.expect_err("nobody approved this repository");
+            assert_eq!(
+                error.kind(),
+                crate::ipc_error::IpcErrorKind::RepositoryTrustRequired,
+                "{}",
+                error.message()
+            );
+        }
+        assert!(judged.is_empty(), "{judged:?}");
+
+        crate::test_support::trust_repo(&repo);
+        let (_, set) = sparse_checkout_set_with(path, &web, allow_gate(&mut judged)).unwrap();
+        assert!(set.enabled && set.cone_mode);
+        assert_eq!(sparse_checkout_status(path).unwrap(), set);
+        assert!(!repo.join("packages/core/lib.ts").exists());
+        let (_, off) = sparse_checkout_disable_with(path, allow_gate(&mut judged)).unwrap();
+        assert!(!off.enabled);
+        assert_full_checkout(&repo);
     }
 
     #[test]
