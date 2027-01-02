@@ -107,7 +107,7 @@ describe("linux-podman harness", () => {
     expect(cf).toContain(`ARG DEVMAP_REV=${devmapRev}`);
     expect(manviRev).toBeTruthy();
     expect(cf).toContain(`ARG MANVI_REV=${manviRev}`);
-    for (const tool of ["libwebkit2gtk-4.1-dev", "webkit2gtk-driver", "xvfb", "weston", "dbus-x11", "tauri-driver", "openssh-client", "lsof", "sqlite3", "git-core/ppa", "worktree list --porcelain -z", "devmap --version", "manvi --version"]) {
+    for (const tool of ["libwebkit2gtk-4.1-dev", "webkit2gtk-driver", "xvfb", "weston", "dbus-x11", "tauri-driver", "openssh-client", "bubblewrap", "bwrap --version", "lsof", "sqlite3", "git-core/ppa", "worktree list --porcelain -z", "devmap --version", "manvi --version"]) {
       expect(cf).toContain(tool);
     }
     expect(cf).not.toMatch(/curl[^|\n]*\|\s*(?:ba)?sh/);

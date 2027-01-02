@@ -87,3 +87,25 @@ jobs:
           # Empty on a tag: the action then passes buildx no cache option.
           cache-from: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}
           cache-to: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}
+
+      - name: Load native linux/amd64 image for containment smoke check
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.headless
+          platforms: linux/amd64
+          load: true
+          tags: waylode-headless:smoke
+          cache-from: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}
+
+      - name: Smoke check containment binaries and wl doctor --json
+        run: |
+          docker run --rm waylode-headless:smoke sh -eu -c '
+            test -x /usr/bin/bwrap
+            test -x /usr/bin/pasta
+            out="$(wl doctor --json || true)"
+            printf "%s\n" "$out"
+            printf "%s\n" "$out" | grep -q "\"sandbox\""
+            printf "%s\n" "$out" | grep -q "\"allowlist_sandbox\""
+            printf "%s\n" "$out" | grep -q "\"landlock_fallback\""
+          '

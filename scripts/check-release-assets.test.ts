@@ -529,24 +529,28 @@ describe("headless suite archives", () => {
       ]);
       writeFileSync(pkg, kept, "utf8");
 
-      // Reintroduce is_default_branch gating and stale Containerfile.headless default.
+      // Reintroduce is_default_branch gating, omit smoke check, and drift Containerfile.headless containment packages.
       writeFileSync(
         path.join(dir, ".github/workflows/headless-release.yml"),
-        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8").replace(
-          "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
-          "type=raw,value=latest,enable={{is_default_branch}}",
-        ),
+        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8")
+          .replace(
+            "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+            "type=raw,value=latest,enable={{is_default_branch}}",
+          )
+          .replace("wl doctor --json", "wl --version"),
         "utf8",
       );
       writeFileSync(
         path.join(dir, "Containerfile.headless"),
-        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8").replace(/\bpasst\b/g, "")}\nARG DEVMAP_VERSION=v0.3.2\n`,
         "utf8",
       );
       const drifted = inspectHeadlessProvisioningContract(dir);
       expect(drifted.ok).toBe(false);
       expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("bubblewrap and passt"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("wl doctor --json"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
