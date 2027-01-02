@@ -12,7 +12,16 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/agentDefaults";
-import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type {
+  MaviBackend,
+  MaviCapabilities,
+  MaviPhase,
+  MaviSummary,
+  MaviTarget,
+  ThreadState,
+  ThreadWorkSummary,
+  TimelineItem,
+} from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 500;
@@ -68,6 +77,8 @@ export interface ThreadRecord {
   /** The other side of "Continue with another agent": where this came from, and where it went on. */
   readonly handedOffFrom?: string | null;
   handedOffTo?: string | null;
+  /** Last reported runtime capabilities for this thread's backend (used to remember ACP resume support after stop). */
+  capabilities?: MaviCapabilities;
 }
 
 /** The agent a record's thread runs. */
@@ -96,6 +107,38 @@ function parseLinks(r: Record<string, unknown>): Partial<ThreadRecord> {
     if (typeof value === "string" && value && value.length <= 200) out[field] = value;
   }
   return out;
+}
+
+function parseCapabilities(value: unknown): MaviCapabilities | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const c = value as Record<string, unknown>;
+  if (
+    typeof c.attachments !== "boolean" ||
+    typeof c.image_attachments !== "boolean" ||
+    typeof c.live_mode !== "boolean" ||
+    typeof c.live_model !== "boolean" ||
+    typeof c.resume !== "boolean"
+  ) {
+    return undefined;
+  }
+  const parseList = (list: unknown): string[] | undefined =>
+    Array.isArray(list)
+      ? list
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .slice(0, 64)
+          .map((item) => item.slice(0, 160))
+      : undefined;
+  const available_models = parseList(c.available_models);
+  const available_modes = parseList(c.available_modes);
+  return {
+    attachments: c.attachments,
+    image_attachments: c.image_attachments,
+    live_mode: c.live_mode,
+    live_model: c.live_model,
+    resume: c.resume,
+    ...(available_models && available_models.length > 0 ? { available_models } : {}),
+    ...(available_modes && available_modes.length > 0 ? { available_modes } : {}),
+  };
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -151,6 +194,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const provider = parseProvider(r);
       if (!provider) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const capabilities = parseCapabilities(r.capabilities);
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -168,6 +212,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(capabilities ? { capabilities } : {}),
         ...provider,
         ...(r.target.kind === "ssh" && typeof r.signinAccount === "string" && r.signinAccount
           ? { signinAccount: r.signinAccount.slice(0, 64) }

@@ -39,7 +39,7 @@ import {
 import { confirmManviStart } from "./manviThread";
 import { maviSummary } from "./summaryFacade.svelte";
 import { buildClientTranscript } from "./transcript";
-import { attachmentsNote, canResumeConversation, canSteerMidTurn, noSteerNote, providerLabel, takesAttachments } from "./providers";
+import { attachmentsNote, canResumeConversation, canSteerMidTurn, noSteerNote, providerLabel, steerAttachmentsNote, takesAttachments } from "./providers";
 import { acpLaunchers } from "./launchers.svelte";
 import {
   childStatus,
@@ -801,8 +801,12 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
-      if (summary.phase !== "ended" && !record.backend && record.model !== summary.model) {
+      if (summary.phase !== "ended" && (!record.backend || summary.model !== null) && record.model !== summary.model) {
         record.model = summary.model;
+        changed = true;
+      }
+      if (summary.capabilities && JSON.stringify(record.capabilities) !== JSON.stringify(summary.capabilities)) {
+        record.capabilities = summary.capabilities;
         changed = true;
       }
       if (this.isShown(record.key)) {
@@ -1167,9 +1171,8 @@ class MaviStore {
       if (!target) return;
       base.manviTarget = target;
     }
-    // An ACP agent's conversation ended with its process; asking for it back
-    // would be refused, so a new start says what it is.
-    const resumes = !!record.conversationId && canResumeConversation(backend);
+    const caps = this.summaryOf(record)?.capabilities ?? record.capabilities;
+    const resumes = !!record.conversationId && canResumeConversation(backend, caps);
     if (resumes) base.resume = record.conversationId!;
     if (record.model) base.model = record.model;
     if (record.effort) base.effort = record.effort;
@@ -1209,7 +1212,7 @@ class MaviStore {
         tone: "info",
         text: resumes
           ? "Resumed this conversation."
-          : timeline.items.length > 0 && !canResumeConversation(backend)
+          : timeline.items.length > 0 && !canResumeConversation(backend, caps)
             ? "Started a new agent for this thread. It has not read the messages above."
             : "Started a new agent for this thread.",
       });
@@ -1305,11 +1308,12 @@ class MaviStore {
     const record = this.record(key);
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
+    const summary = this.summaries[record.sessionId];
+    const caps = summary?.capabilities ?? record.capabilities;
     // Refused here rather than queued: the host would refuse the whole turn later.
-    if (items.length > 0 && !takesAttachments(backendOf(record))) {
+    if (items.length > 0 && !takesAttachments(backendOf(record), caps)) {
       throw new Error(attachmentsNote(providerLabel(backendOf(record), record.launcherId, acpLaunchers.profiles)));
     }
-    const summary = this.summaries[record.sessionId];
     if (summary && (summary.phase === "working" || summary.phase === "approval")) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
@@ -1338,9 +1342,6 @@ class MaviStore {
     const backend = backendOf(record);
     const label = providerLabel(backend, record.launcherId, acpLaunchers.profiles);
     const items = [...(attachments ?? [])];
-    if (items.length > 0 && !takesAttachments(backend)) {
-      throw new Error(attachmentsNote(label));
-    }
     if (!canSteerMidTurn(backend)) {
       throw new Error(noSteerNote(label));
     }
@@ -1352,17 +1353,15 @@ class MaviStore {
       await this.send(key, text, items);
       return;
     }
+    if (items.length > 0) throw new Error(steerAttachmentsNote(label));
     const shared = this.sharedContext[key] ?? [];
     const outgoing = composeWithSharedContext(text, shared);
-    const inputs = toAttachmentInputs(items);
     try {
-      if (inputs.length > 0) await maviClient.steer(record.sessionId, outgoing, inputs);
-      else await maviClient.steer(record.sessionId, outgoing);
+      await maviClient.steer(record.sessionId, outgoing);
     } catch (error) {
       const latest = this.summaries[record.sessionId];
       if (latest && (latest.phase === "idle" || latest.phase === "ready")) {
-        if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
-        else await maviClient.send(record.sessionId, outgoing);
+        await maviClient.send(record.sessionId, outgoing);
       } else {
         throw error;
       }
@@ -1384,12 +1383,10 @@ class MaviStore {
     const atts = this.queuedAttachments[key]?.[index] ?? [];
     const backend = backendOf(record);
     const label = providerLabel(backend, record.launcherId, acpLaunchers.profiles);
-    if (atts.length > 0 && !takesAttachments(backend)) {
-      throw new Error(attachmentsNote(label));
-    }
     if (!canSteerMidTurn(backend)) {
       throw new Error(noSteerNote(label));
     }
+    if (atts.length > 0) throw new Error(steerAttachmentsNote(label));
     this.queues[key] = queue.filter((_, i) => i !== index);
     const queuedAtts = this.queuedAttachments[key];
     if (queuedAtts) {

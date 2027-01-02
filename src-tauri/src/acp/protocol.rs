@@ -71,6 +71,28 @@ pub struct InitializeParams {
     pub client_info: AcpClientInfo,
 }
 
+/// Prompt input capabilities advertised by an ACP agent during `initialize`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
+/// Capabilities advertised by an ACP agent during `initialize`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentCapabilities {
+    #[serde(default)]
+    pub load_session: bool,
+    #[serde(default)]
+    pub prompt_capabilities: AcpPromptCapabilities,
+}
+
 /// Response returned from `initialize`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -85,7 +107,19 @@ pub struct InitializeResult {
     pub auth_methods: Vec<Value>,
 }
 
-/// MCP server declaration passed to `session/new`.
+impl InitializeResult {
+    /// Parses `agent_capabilities` into typed ACP v1 capability flags, defaulting
+    /// conservatively to `false` when omitted or unrecognized.
+    pub fn parsed_capabilities(&self) -> AcpAgentCapabilities {
+        if self.agent_capabilities.is_null() {
+            return AcpAgentCapabilities::default();
+        }
+        serde_json::from_value::<AcpAgentCapabilities>(self.agent_capabilities.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// MCP server declaration passed to `session/new` or `session/load`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpMcpServer {
@@ -121,6 +155,55 @@ pub struct NewSessionResult {
     pub modes: Option<Value>,
     #[serde(default)]
     pub models: Option<Value>,
+    #[serde(default)]
+    pub config_options: Option<Value>,
+}
+
+/// Parameters sent in `session/load`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionParams {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServer>,
+}
+
+/// Response returned from `session/load`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResult {
+    #[serde(default)]
+    pub modes: Option<Value>,
+    #[serde(default)]
+    pub models: Option<Value>,
+    #[serde(default)]
+    pub config_options: Option<Value>,
+}
+
+/// Parameters sent in `session/set_mode`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeParams {
+    pub session_id: String,
+    pub mode_id: String,
+}
+
+/// Parameters sent in `session/set_model`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModelParams {
+    pub session_id: String,
+    pub model_id: String,
+}
+
+/// Parameters sent in `session/set_config_option`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionConfigOptionParams {
+    pub session_id: String,
+    pub config_id: String,
+    pub value: String,
 }
 
 /// Structured content block in ACP prompts and updates.
@@ -132,6 +215,13 @@ pub enum ContentBlock {
     },
     Image {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "mimeType",
+            alias = "mime_type"
+        )]
         mime_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,

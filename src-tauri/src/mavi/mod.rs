@@ -1166,15 +1166,6 @@ fn start_inner(
             &request.mode,
             request.acknowledged,
         )?;
-        if request
-            .resume
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-        {
-            return Err(CommandError::plain(
-                "Waylode cannot resume a custom ACP agent's conversation. Start a new thread.",
-            ));
-        }
     }
     let mut notices: Vec<String> = Vec::new();
     let mut unchecked_commands = false;
@@ -1608,13 +1599,19 @@ fn start_inner(
                 label: profile.label,
             };
             let cwd = remote.resolve_dir(dir, &agent)?;
+            let resume_id = request
+                .resume
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let mut cfg =
                 crate::acp::AcpLaunchConfig::new(remote.program().to_string_lossy(), &cwd);
             cfg.args = remote.args(
                 &cwd,
                 &agent.program,
                 &profile.args,
-                &remote_conversation(None)?,
+                &remote_conversation(resume_id.clone())?,
             )?;
             cfg.confine_ssh_env = true;
             if !profile.env.is_empty() {
@@ -1631,6 +1628,7 @@ fn start_inner(
                 cfg,
                 None,
                 cwd,
+                resume_id,
                 Some(request.guidance()),
                 emit,
                 ties,
@@ -1642,6 +1640,12 @@ fn start_inner(
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
             let cwd = root.clone();
+            let resume_id = request
+                .resume
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
@@ -1670,6 +1674,7 @@ fn start_inner(
                 cfg,
                 Some(permit),
                 cwd,
+                resume_id,
                 Some(request.guidance()),
                 emit,
                 ties,
@@ -2034,7 +2039,7 @@ fn person_sets_mode(
         crate::workbench::terminal_command::claude_control_permission_mode(&mode, acknowledged)?;
     // One the agent confirms after this gave up is seen by the thread that
     // watches the delegations.
-    let now = session.set_mode(mode, wire_mode)?;
+    let now = session.set_mode_acknowledged(mode, wire_mode, acknowledged)?;
     delegate::parent_mode_changed(state, id);
     Ok(now)
 }

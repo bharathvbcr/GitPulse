@@ -1702,7 +1702,10 @@ fn hold_to(state: &MaviState, session: &str, parent: Agent) -> bool {
             by_person: false,
         },
     );
-    if let Ok(mode) = lower {
+    // Only Claude Code takes a lower mode in the middle of a turn. Codex takes one
+    // from its next turn on and an ACP agent's modes are its own, so neither is
+    // held by a switch: the caller stops them.
+    if let (MaviBackend::Claude, Ok(mode)) = (found.backend, lower) {
         if let Ok(wire) =
             crate::workbench::terminal_command::claude_control_permission_mode(&mode, false)
         {
