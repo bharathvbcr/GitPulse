@@ -277,7 +277,7 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
     let is = |part: &String, names: &[&str]| names.iter().any(|n| part.eq_ignore_ascii_case(n));
     let own_state = match parts {
         [.., own, lanes, file] if is(own, &["gitpulse"]) && is(lanes, &["lanes"]) => {
-            is(file, &["handoffs.json", "peers.json"])
+            is(file, &["handoffs.json", "peers.json", "statements.json"])
         }
         [.., own, file] if is(own, &["gitpulse"]) => is(file, &["trace.key", "campaign.key"]),
         _ => false,
@@ -1240,6 +1240,7 @@ mod tests {
             ".waylode/ci.toml",
             ".git/gitpulse/lanes/handoffs.json",
             ".git/gitpulse/lanes/peers.json",
+            ".git/gitpulse/lanes/statements.json",
             ".git/gitpulse/trace.key",
             ".git/gitpulse/campaign.key",
         ] {
@@ -1289,6 +1290,7 @@ mod tests {
             "touch .waylode/capability-grants.json",
             "touch .git/gitpulse/lanes/handoffs.json",
             "touch .git/gitpulse/lanes/peers.json",
+            "touch .git/gitpulse/lanes/statements.json",
             "touch .git/gitpulse/trace.key",
             "touch .git/gitpulse/campaign.key",
             "touch src/main.rs && rm -rf .git/hooks/pre-commit",

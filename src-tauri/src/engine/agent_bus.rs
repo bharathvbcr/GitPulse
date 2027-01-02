@@ -51,6 +51,7 @@ pub mod remote;
 pub(crate) mod restack_hold;
 pub(crate) mod run_siblings;
 pub mod split_groups;
+pub(crate) mod statements;
 pub(crate) mod wait_graph;
 
 pub use asks::{
@@ -68,6 +69,7 @@ pub use identity::{
     is_group_selector, job_id_for_task, live_peers_except, resolve_peer_class, selector_class_of,
     MessageLabels, SelectorClass,
 };
+pub use statements::{EnvelopeStatement, NewStatement, NewStatements};
 
 pub const MAX_ACTIVE_LANES: usize = 128;
 pub const MAX_PEER_RECORDS: usize = 256;
@@ -925,6 +927,8 @@ pub struct WorkHandoffOffer {
     pub authority: Option<AuthorityRequest>,
     /// The session the offering caller provably holds: an offer stays inside the limits of it.
     pub offerer_session: Option<String>,
+    /// What the offerer says is so, for somebody else to check. See [`statements`].
+    pub statements: NewStatements,
 }
 
 /// Request payload for atomic non-nested file/symbol claim transfer between two peers.
@@ -8972,6 +8976,13 @@ pub fn create_work_handoff(
                 steps: steps.clone(),
                 notes: notes.clone(),
                 authority: None,
+                statements: statements::numbered(
+                    &handoff_id,
+                    statements::Side::Offer,
+                    1,
+                    &offer.statements.list,
+                )
+                .map_err(CommandError::from)?,
             };
             envelope.to_body().map_err(CommandError::from)?;
             Some(envelope)
@@ -8989,7 +9000,7 @@ pub fn create_work_handoff(
         .as_ref()
         .map(|asked| asked.checked(&repo))
         .transpose()?;
-    let (handoff, msg, closed, returned) = with_bus_lock(&lanes_dir, true, || {
+    let (handoff, msg, closed, returned, made) = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
         let mut state = load_handoffs_for_write(&lanes_dir)?;
         if state.has_id(&handoff_id) {
@@ -9073,12 +9084,29 @@ pub fn create_work_handoff(
             &mut state,
             &handoff_id,
         )?;
+        let planned = statements::plan(
+            &lanes_dir,
+            &state,
+            &handoff_id,
+            statements::Side::Offer,
+            &from_peer,
+            &to_peer,
+            &offer.statements,
+            now,
+        )?;
         let body = match envelope {
             Some(mut envelope) => {
                 envelope.authority = handoff.authority.clone();
+                envelope.statements = planned.sent.clone();
                 envelope.to_body().map_err(CommandError::from)?
             }
-            None => handoff_bus_body(&handoff, &from_peer).to_string(),
+            None => {
+                let mut body = handoff_bus_body(&handoff, &from_peer);
+                if !planned.sent.is_empty() {
+                    body["statements"] = serde_json::json!(planned.sent);
+                }
+                body.to_string()
+            }
         };
         let mut prepared = prepare_bus_message(
             origin,
@@ -9097,6 +9125,8 @@ pub fn create_work_handoff(
             handoff_labels(&handoff),
         )?;
         prepared.change_brief = offer.change_brief.clone();
+        // Before the row that names them, and taken back if the offer is not made after all.
+        let stored = planned.write()?;
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         handoff.seq = msg.seq;
         if let Some(stored) = state.handoffs.last_mut() {
@@ -9107,14 +9137,16 @@ pub fn create_work_handoff(
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
+        let made = stored.keep();
         announce_closed_offers(&lanes_dir, &closed);
-        Ok((handoff, msg, closed, returned))
+        Ok((handoff, msg, closed, returned, made))
     })?;
 
     authority::log_returned_claims(&repo, returned, now);
     show_in_app_inbox(&lanes_dir, &msg);
     record_message_rows(repo_path, &lanes_dir, origin, [&msg]);
     record_handoff_rows(repo_path, &lanes_dir, origin, Some(&from_peer), [&handoff]);
+    statements::record_made(repo_path, &made);
     record_handoff_rows(repo_path, &lanes_dir, origin, None, &closed);
     Ok((handoff, msg))
 }

@@ -1025,6 +1025,7 @@ mod judged {
             transfer_claims: false,
             include_change_brief: false,
             authority: None,
+            statements: Vec::new(),
             route,
         }
     }

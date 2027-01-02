@@ -124,6 +124,7 @@ const TIMELINE_ONLY_ACTIONS: readonly string[] = [
   "session.tool_error",
   "agent.message",
   "agent.handoff",
+  "agent.statement",
 ];
 
 /** Whether a row belongs in the action journal. */

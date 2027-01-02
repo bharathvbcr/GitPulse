@@ -3029,6 +3029,17 @@ pub(super) fn require_actor(repo_path: &str, name: &str) -> Result<Actor, String
     Ok(actor_among(&caller, &reconciled, name))
 }
 
+/// The caller's agent process, its pid with when it started: which process it was, also after its
+/// peer record is gone. `None` when either cannot be seen.
+pub(super) fn caller_process() -> Option<String> {
+    let caller = resolve_caller_identity();
+    let pid = caller.anc_pid?;
+    let start = caller
+        .anc_start_ns
+        .or_else(|| crate::workbench::process_birth::stamp(pid).map(|stamp| stamp.start_ns))?;
+    Some(format!("{pid}:{start}"))
+}
+
 /// Refuses a tool that writes files of `checkout` for its caller where a limited handoff the caller
 /// works under does not allow it, as the edit guard does for its own edits. `file` is the one it
 /// writes, relative to the checkout; `None` is whichever it finds to write. Limits that cannot be

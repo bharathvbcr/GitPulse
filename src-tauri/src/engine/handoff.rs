@@ -102,6 +102,10 @@ pub struct HandoffEnvelope {
     /// says it to whoever reads the offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<agent_bus::HandoffAuthority>,
+    /// What the sender says is so. Nobody else has checked it: the stored statements say who did
+    /// since ([`agent_bus::statements`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<agent_bus::EnvelopeStatement>,
 }
 
 /// How a handoff ended, from the receiver's side. Anything else is refused when parsed.
@@ -169,6 +173,9 @@ pub struct ResultEnvelope {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// As in [`HandoffEnvelope`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<agent_bus::EnvelopeStatement>,
 }
 
 fn text(label: &str, value: &str, max_bytes: usize, required: bool) -> Result<(), String> {
@@ -1251,6 +1258,7 @@ mod tests {
             steps: vec!["run them".into()],
             notes: None,
             authority: None,
+            statements: Vec::new(),
         }
     }
 
@@ -1364,6 +1372,7 @@ mod tests {
             branch: None,
             summary: "did it".into(),
             evidence: vec!["cargo test".into()],
+            statements: Vec::new(),
         };
         ok.validate().unwrap();
         let mut bad_oid = ok.clone();

@@ -4,12 +4,14 @@
 //! Ledger rows for what agents send each other.
 //!
 //! The bus keeps 256 messages and 128 handoffs, so what caused a step would be gone from it soon
-//! after. Each message and each move of a handoff gets one durable row: ids, kinds and states,
-//! never a body, title or summary. The rows follow the bus write, outside its lock, and one that
-//! cannot be written costs the sender nothing ([`crate::ledger::record`] counts it).
+//! after. Each message, each move of a handoff and each statement and review of one gets one durable
+//! row: ids, kinds and states, never a body, title, summary, claim or evidence. The rows follow the
+//! bus write, outside its lock, and one that cannot be written costs the sender nothing
+//! ([`crate::ledger::record`] counts it).
 
-use super::links::{attach, Link, LinkKind};
+use super::links::{attach, Link, LinkKind, MAX_LINKS};
 use crate::engine::agent_bus::identity::{is_sender, peer_of_its_own_name};
+use crate::engine::agent_bus::statements::Statement;
 use crate::engine::agent_bus::{
     AgentBusMessage, AgentWorkHandoff, HandoffStatus, MessageOrigin, PeerRecord,
 };
@@ -21,6 +23,8 @@ use serde_json::{json, Value};
 pub const MESSAGE_ACTION: &str = "agent.message";
 /// One row for each move of a handoff. `object` is its `handoff_id`.
 pub const HANDOFF_ACTION: &str = "agent.handoff";
+/// One row when a statement is sent and one for each review of it. `object` is its id.
+pub const STATEMENT_ACTION: &str = "agent.statement";
 
 /// The session the peer `name` was registered with, when that is known.
 fn session_of(peers: &[PeerRecord], name: &str) -> Option<String> {
@@ -192,6 +196,51 @@ pub(crate) fn record_handoff(
         ..Default::default()
     };
     append(repo_path, draft, detail, link.as_slice());
+}
+
+/// Records that `statement` was `made` or `reviewed` by `actor`, and how it stands now. `tainted` is
+/// how many others rest on it while it is refuted.
+pub(crate) fn record_statement(
+    repo_path: &str,
+    event: &str,
+    actor: &str,
+    actor_session: Option<&str>,
+    statement: &Statement,
+    tainted: usize,
+    peers: &[PeerRecord],
+) {
+    let mut links: Vec<Link> = statement
+        .derived_from
+        .iter()
+        .filter_map(|id| Link::new(LinkKind::Statement, id))
+        .collect();
+    // A statement may have more sources than a row has links. Its handoff is always among them.
+    if let Some(handoff) = Link::new(LinkKind::Handoff, &statement.handoff_id) {
+        links.insert(links.len().min(MAX_LINKS - 1), handoff);
+    }
+    let to_peer = statement.to_peer.as_deref();
+    let detail = json!({
+        "event": event,
+        "status": statement.verdict().as_str(),
+        "handoff_id": statement.handoff_id,
+        "side": statement.side,
+        "derived_from": statement.derived_from,
+        "tainted": tainted,
+        "from_peer": statement.by_peer,
+        "to_peer": to_peer,
+        "from_session": statement.by_session,
+        "to_session": to_peer.and_then(|to| session_of(peers, to)),
+    });
+    let draft = Draft {
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some(actor.to_string()),
+        session_id: actor_session.map(str::to_string),
+        action: STATEMENT_ACTION.to_string(),
+        object: Some(statement.id.clone()),
+        outcome: Some(Outcome::Ok),
+        ..Default::default()
+    };
+    append(repo_path, draft, detail, &links);
 }
 
 #[cfg(test)]

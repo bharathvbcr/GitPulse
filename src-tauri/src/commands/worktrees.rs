@@ -2029,6 +2029,7 @@ pub async fn cmd_agent_handoff(
                     transfer_claims: transfer_claims.unwrap_or(false),
                     include_change_brief: false,
                     authority: None,
+                    statements: Vec::new(),
                     route: super::policy::app_route(),
                 },
             )

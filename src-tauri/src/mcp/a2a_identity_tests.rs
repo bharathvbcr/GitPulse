@@ -53,6 +53,10 @@ impl Agent {
         }
     }
 
+    pub(super) fn pid(&self) -> u32 {
+        self.process.pid()
+    }
+
     fn pending(&self) -> usize {
         pending_for(&self.sid)
     }

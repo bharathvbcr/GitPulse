@@ -2661,8 +2661,9 @@ fn own_settings_pattern(parts: &[String]) -> Option<&'static str> {
 }
 
 /// What Waylode keeps in a repository's Git folder and decides by: who an agent is, which limits it
-/// accepted, and the keys its records are checked with. The names a write is refused under.
-const WAYLODE_LANE_RECORDS: &str = ".git/gitpulse/lanes/{handoffs,peers}.json";
+/// accepted, who checked what it said, and the keys its records are checked with. The names a write
+/// is refused under.
+const WAYLODE_LANE_RECORDS: &str = ".git/gitpulse/lanes/{handoffs,peers,statements}.json";
 const WAYLODE_KEYS: &str = ".git/gitpulse/*.key";
 
 /// One of those files. What the folder above them is called is not asked: the Git folder of a bare
@@ -2672,7 +2673,9 @@ fn waylode_state_target(parts: &[String], is: NameMatch) -> Option<&'static str>
         [.., own, lanes, file]
             if is(own, "gitpulse")
                 && is(lanes, "lanes")
-                && (is(file, "handoffs.json") || is(file, "peers.json")) =>
+                && ["handoffs.json", "peers.json", "statements.json"]
+                    .iter()
+                    .any(|name| is(file, name)) =>
         {
             Some(WAYLODE_LANE_RECORDS)
         }
@@ -7003,6 +7006,7 @@ mod security_hardening_tests {
         for path in [
             ".git/gitpulse/lanes/handoffs.json",
             ".git/gitpulse/lanes/peers.json",
+            ".git/gitpulse/lanes/statements.json",
             ".git/gitpulse/trace.key",
             ".git/gitpulse/campaign.key",
             ".git/GitPulse/Lanes/Handoffs.JSON",

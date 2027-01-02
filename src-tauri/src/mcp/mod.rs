@@ -70,6 +70,7 @@ pub mod prompts;
 pub mod resources;
 #[cfg(test)]
 mod split_scope_tests;
+pub(crate) mod statement_tools;
 pub(crate) mod threads;
 #[cfg(test)]
 mod tool_alias_tests;
@@ -2374,6 +2375,12 @@ tool_args! {
             1,
             crate::engine::agent_bus::authority::MAX_TTL_MINUTES,
         ),
+        statements: Option<Vec<statement_tools::StatementArgs>> = Spec::ObjArray {
+            desc: "On 'offer', complete, fail, block and cancel: things you say are so that the other agent may build on. Each gets an id, in the answer's envelope, and is unverified until an agent in another session checks it, whatever its text says",
+            min_items: 0,
+            max_items: crate::engine::agent_bus::statements::MAX_PER_POST,
+            item: statement_tools::StatementArgs::object_schema,
+        },
         job_id: Option<String> = Spec::bytes(
             "Job this handoff belongs to (letters, digits, '.', '_', '-'); on 'offer' it is derived from task_id when omitted, and on 'list' it filters by job",
             1,
@@ -2412,6 +2419,12 @@ tool_args! {
             crate::engine::handoff::MAX_EVIDENCE,
             crate::engine::handoff::MAX_EVIDENCE_BYTES,
         ),
+        statements: Option<Vec<statement_tools::StatementArgs>> = Spec::ObjArray {
+            desc: "Things you say are so that the other agent may build on. Each gets an id, in the answer's envelope, and is unverified until an agent in another session checks it, whatever its text says",
+            min_items: 0,
+            max_items: crate::engine::agent_bus::statements::MAX_PER_POST,
+            item: statement_tools::StatementArgs::object_schema,
+        },
     }
 }
 

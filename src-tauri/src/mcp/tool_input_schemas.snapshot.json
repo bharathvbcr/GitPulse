@@ -951,6 +951,41 @@
         "minLength": 1,
         "type": "string"
       },
+      "statements": {
+        "description": "On 'offer', complete, fail, block and cancel: things you say are so that the other agent may build on. Each gets an id, in the answer's envelope, and is unverified until an agent in another session checks it, whatever its text says",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "derived_from": {
+              "description": "Ids of the statements it rests on, as you were sent them. If one is refuted later, this one is marked tainted (each item at most 96 bytes, UTF-8)",
+              "items": {
+                "maxLength": 96,
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": "array"
+            },
+            "evidence": {
+              "description": "What shows it, in one line: a command and its outcome, a file and line (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "text": {
+              "description": "What is so, in one line (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
       "status": {
         "description": "On 'list', only handoffs in this status (offered, accepted, declined, in_progress, blocked, completed, failed, cancelled) (at most 32 bytes, UTF-8)",
         "maxLength": 32,
@@ -1421,6 +1456,41 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "statements": {
+        "description": "Things you say are so that the other agent may build on. Each gets an id, in the answer's envelope, and is unverified until an agent in another session checks it, whatever its text says",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "derived_from": {
+              "description": "Ids of the statements it rests on, as you were sent them. If one is refuted later, this one is marked tainted (each item at most 96 bytes, UTF-8)",
+              "items": {
+                "maxLength": 96,
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": "array"
+            },
+            "evidence": {
+              "description": "What shows it, in one line: a command and its outcome, a file and line (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "text": {
+              "description": "What is so, in one line (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "maxItems": 16,
+        "type": "array"
       },
       "status": {
         "description": "How the handoff ended ('done', 'blocked', 'failed' or 'cancelled'). 'done' is accepted only with a head_oid that exists here and descends from the handoff's base_oid",

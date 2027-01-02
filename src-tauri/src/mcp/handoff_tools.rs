@@ -8,9 +8,12 @@
 //! module only checks trust, builds the arguments of `waylode_agent_send`, and calls its handler,
 //! so mailbox deposit, hop accounting and wake are the ones every other peer message gets.
 
-use super::{a2a, parse, AgentHandoffArgs, AgentResultArgs, AgentSendArgs, HANDOFF_ACTIONS};
+use super::{
+    a2a, parse, statement_tools, AgentHandoffArgs, AgentResultArgs, AgentSendArgs, HANDOFF_ACTIONS,
+};
 use crate::engine::agent_bus::{
-    self, AuthorityRequest, HandoffStatus, MessageOrigin, WorkHandoffOffer,
+    self, statements, AuthorityRequest, HandoffActor, HandoffStatus, MessageOrigin, NewStatement,
+    NewStatements, WorkHandoffOffer,
 };
 use crate::engine::handoff::{
     self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
@@ -22,7 +25,7 @@ use crate::workbench::intake;
 use serde_json::{json, Value};
 use std::path::Path;
 
-fn gate(repo_path: &str, from_peer: &str) -> Result<(), String> {
+pub(super) fn gate(repo_path: &str, from_peer: &str) -> Result<(), String> {
     crate::repository_trust::require(Path::new(repo_path)).map_err(CommandError::into_message)?;
     crate::harness::guard_command(repo_path, &["git", "worktree", "list"])?;
     agent_bus::require_agent_sender(from_peer).map_err(CommandError::into_message)?;
@@ -92,6 +95,8 @@ pub(crate) struct OfferParams {
     pub include_change_brief: bool,
     /// The limits the receiver works under once it accepts.
     pub authority: Option<AuthorityRequest>,
+    /// What the offerer says is so.
+    pub statements: Vec<NewStatement>,
     /// How the command that keeps the uncommitted work is judged.
     pub route: HostRoute,
 }
@@ -104,6 +109,8 @@ pub(crate) struct Offered {
     /// Whether another clone can fetch the base, or why that is not known.
     on_remote: (Option<bool>, Option<String>),
     target: a2a::SendTarget,
+    /// The agent that offered, or nobody when a person did.
+    offerer: Option<HandoffActor>,
 }
 
 /// Offers work to exactly one peer. In order: the checks that need nothing on disk (trust,
@@ -118,7 +125,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     let agent = p.origin == MessageOrigin::Agent;
     // The checkout the offerer works in, for a change brief that names no other.
     let mut registered_in: Option<String> = None;
-    let mut offerer_session: Option<String> = None;
+    let mut offerer: Option<HandoffActor> = None;
     // The record, the envelope and the row all name the offerer by its peer id, so the peer that
     // offered as "reviewer" is found, and answers, at every later step.
     let from_peer = if agent {
@@ -128,8 +135,8 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             a2a::require_claims_owner(&p.repo_path, &p.from_peer)?;
         }
         let actor = a2a::require_actor(&p.repo_path, &p.from_peer)?;
+        offerer = Some(actor.on_handoff());
         registered_in = actor.worktree_path;
-        offerer_session = actor.session_id;
         actor.peer_id
     } else {
         p.from_peer.clone()
@@ -198,6 +205,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         steps: p.steps.clone(),
         notes: p.notes.clone(),
         authority: None,
+        statements: statements::numbered(&handoff_id, statements::Side::Offer, 1, &p.statements)?,
     };
     // Validated and sized with a stand-in work_oid, before any snapshot or ref exists.
     let body = envelope.to_body()?;
@@ -231,6 +239,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     };
     // Before the offer is out: the receiver must not wait on it, nor the caller believe it failed.
     let on_remote = handoff::base_on_remote(repo, &envelope.base_oid);
+    let offerer_session = offerer.as_ref().and_then(|o| o.session_id.clone());
     let (record, message) = agent_bus::create_work_handoff(
         &p.repo_path,
         p.origin,
@@ -260,6 +269,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             expires_at_ms: None,
             change_brief,
             authority: p.authority.clone(),
+            statements: new_statements(&p.statements, offerer_session.clone()),
             offerer_session,
         },
     )
@@ -270,6 +280,9 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         }
     })?;
     envelope.authority = record.authority.clone();
+    envelope.statements = serde_json::from_str::<HandoffEnvelope>(&message.body)
+        .map(|sent| sent.statements)
+        .unwrap_or_default();
     a2a::notify_in_process_waiters();
     Ok(Offered {
         record,
@@ -277,7 +290,20 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         envelope,
         on_remote,
         target,
+        offerer,
     })
+}
+
+/// `list` with what the caller's process shows of who makes it.
+fn new_statements(list: &[NewStatement], by_session: Option<String>) -> NewStatements {
+    if list.is_empty() {
+        return NewStatements::default();
+    }
+    NewStatements {
+        list: list.to_vec(),
+        by_session,
+        by_process: a2a::caller_process(),
+    }
 }
 
 /// [`record_offer`], then the offer is delivered and woken like a send.
@@ -321,6 +347,9 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
         .authority
         .as_ref()
         .map_or(Value::Null, |_| authority_enforcement());
+    if let Some(offerer) = &offered.offerer {
+        statement_tools::add_tainted(&mut out, &p.repo_path, &envelope.handoff_id, offerer);
+    }
     Ok(out)
 }
 
@@ -362,6 +391,13 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "offer".to_string());
+    if a.statements.is_some()
+        && matches!(action.as_str(), "list" | "accept" | "decline" | "progress")
+    {
+        return Err(format!(
+            "statements go with an offer or a result; action '{action}' takes none"
+        ));
+    }
     match action.as_str() {
         "offer" => {
             if a.acceptance.is_some() && a.acceptance_criteria.is_some() {
@@ -401,6 +437,7 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
                     read_only: a.authority_read_only,
                     ttl_minutes: a.authority_ttl_minutes,
                 }),
+                statements: statement_tools::given(a.statements.as_deref()),
                 route: HostRoute::tool(McpTool::AgentHandoff, a.force_ignored.unwrap_or(false)),
                 repo_path: a.repo_path.clone(),
             })
@@ -575,6 +612,7 @@ fn close_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         branch: a.branch.clone(),
         summary,
         evidence: a.evidence.clone().unwrap_or_default(),
+        statements: statement_tools::given(a.statements.as_deref()),
     })?;
     out["action"] = json!(action);
     out["total"] = json!(1);
@@ -591,11 +629,14 @@ pub(crate) struct ResultParams {
     pub branch: Option<String>,
     pub summary: String,
     pub evidence: Vec<String>,
+    /// What the sender says is so.
+    pub statements: Vec<NewStatement>,
 }
 
 pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
     report_result(ResultParams {
         status: ResultStatus::parse(&a.status)?,
+        statements: statement_tools::given(a.statements.as_deref()),
         repo_path: a.repo_path,
         from_peer: a.from_peer,
         handoff_id: a.handoff_id,
@@ -671,7 +712,7 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     let from_peer = who.peer_id.clone();
     handoff::validate_handoff_id(&p.handoff_id)?;
     let status = p.status;
-    let envelope = ResultEnvelope {
+    let mut envelope = ResultEnvelope {
         v: handoff::ENVELOPE_VERSION,
         handoff_id: p.handoff_id.clone(),
         status,
@@ -679,8 +720,14 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         branch: p.branch.clone(),
         summary: p.summary.clone(),
         evidence: p.evidence.clone(),
+        statements: statements::numbered(
+            &p.handoff_id,
+            statements::Side::Result,
+            1,
+            &p.statements,
+        )?,
     };
-    envelope.to_body()?;
+    let mut body = envelope.to_body()?;
 
     let answered = Answered::find(&p.repo_path, &p.handoff_id)?.ok_or_else(|| {
         format!(
@@ -768,16 +815,33 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         return Err(format!("done is refused: {}", reasons.join("; ")));
     }
 
+    // Stored before the row that names them, and taken back if that is not posted.
+    let made = statements::store_for_result(
+        &p.repo_path,
+        &who,
+        &p.handoff_id,
+        &recipient,
+        handoff_status_of(status),
+        &new_statements(&p.statements, who.session_id.clone()),
+        |sent| {
+            envelope.statements = sent;
+            body = envelope.to_body()?;
+            Ok(())
+        },
+    )
+    .map_err(CommandError::into_message)?;
     let sent = send(
         &p.repo_path,
         &from_peer,
         &recipient,
-        &envelope.to_body()?,
+        &body,
         RESULT_KIND,
         &handoff::thread_key(&p.handoff_id),
         None,
         answered.reply_id.as_deref(),
-    )?;
+    )
+    .inspect_err(|_| statements::forget_unsent(&p.repo_path, &made))?;
+    statements::record_made(&p.repo_path, &made);
     // The record follows the result row; a record that cannot be written is reported, never
     // allowed to undo a row that is already on the bus.
     let recorded = agent_bus::record_handoff_result(
@@ -968,6 +1032,7 @@ pub(super) fn kickoff_body(p: &KickoffParts<'_>) -> Result<KickoffBody, String> 
                 steps: vec![p.instructions.to_string()],
                 notes: None,
                 authority: None,
+                statements: Vec::new(),
             };
             envelope.validate()?;
             serde_json::to_value(&envelope).map_err(|e| e.to_string())?
@@ -1127,6 +1192,7 @@ pub(super) fn notify_delegator(
         branch: ask.ask.branch.clone(),
         summary: truncate_bytes(&text, handoff::MAX_SUMMARY_BYTES),
         evidence,
+        statements: Vec::new(),
     };
     if let Some(record) = record {
         let allowed = agent_bus::list_stored_peers(repo_path).and_then(|peers| {
