@@ -3658,7 +3658,7 @@ impl Session {
 
     /// Changes the running agent's permission mode, waiting for the backend to
     /// confirm before returning the updated `MaviSummary`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_mode(
         &self,
         mavi_mode: String,
