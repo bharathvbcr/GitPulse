@@ -174,14 +174,23 @@ impl SelectToCopyController {
     }
 }
 
-/// A coordinate in the terminal grid (`line` is negative in scrollback, `0..rows` on screen).
+/// A screen-relative coordinate in the terminal grid (`line` is negative in scrollback, `0..rows` on screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPoint {
     pub line: i32,
     pub col: usize,
 }
 
-/// Ordered cell selection range (inclusive start, inclusive end).
+/// A monotonic absolute coordinate in the terminal grid (`abs_line = total_scrolled_lines + rel_line`).
+///
+/// Remains stable as new lines scroll into history even after `history_size()` reaches `scrollback_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AbsoluteGridPoint {
+    pub abs_line: i64,
+    pub col: usize,
+}
+
+/// Ordered screen-relative cell selection range (inclusive start, inclusive end).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionRange {
     pub start: GridPoint,
@@ -202,13 +211,43 @@ impl SelectionRange {
     }
 }
 
+/// Ordered absolute cell selection range tagged with the `history_reset_epoch` at creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsoluteSelectionRange {
+    pub start: AbsoluteGridPoint,
+    pub end: AbsoluteGridPoint,
+    pub epoch: u64,
+}
+
+impl AbsoluteSelectionRange {
+    pub fn ordered(a: AbsoluteGridPoint, b: AbsoluteGridPoint, epoch: u64) -> Self {
+        if a <= b {
+            Self {
+                start: a,
+                end: b,
+                epoch,
+            }
+        } else {
+            Self {
+                start: b,
+                end: a,
+                epoch,
+            }
+        }
+    }
+}
+
 /// One search match mapped back to grid coordinates (supporting soft-wrapped lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMatch {
-    /// Grid coordinate of the first character of the match.
+    /// Screen-relative grid coordinate of the first character of the match (at search/resolution time).
     pub start: GridPoint,
-    /// Grid coordinate of the last character of the match (inclusive).
+    /// Screen-relative grid coordinate of the last character of the match (inclusive).
     pub end: GridPoint,
+    /// Monotonic absolute line of `start` (`total_scrolled_lines + start.line`).
+    pub start_abs_line: i64,
+    /// Monotonic absolute line of `end` (`total_scrolled_lines + end.line`).
+    pub end_abs_line: i64,
     /// Matched substring from the logical line.
     pub matched_text: String,
     /// Logical line index (0 = oldest line in scrollback).
@@ -223,6 +262,7 @@ pub struct FindBarState {
     pub query: String,
     pub case_sensitive: bool,
     pub matches: Vec<SearchMatch>,
+    pub matches_epoch: u64,
     pub active_index: Option<usize>,
     pub truncated: bool,
 }
@@ -234,6 +274,11 @@ impl FindBarState {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.clear_matches();
+    }
+
+    /// Clears all search matches and active navigation state while preserving `open` and `query`.
+    pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.active_index = None;
         self.truncated = false;
@@ -602,7 +647,7 @@ pub struct TerminalPaneState {
     core: VtCore,
     scrollback_limit: usize,
     display_offset: usize,
-    selection: Option<SelectionRange>,
+    selection: Option<AbsoluteSelectionRange>,
     pub select_to_copy: SelectToCopyController,
     pub find_bar: FindBarState,
     pub ime: ImeCompositionState,
@@ -683,6 +728,67 @@ impl TerminalPaneState {
         self.core.term().history_size()
     }
 
+    /// Monotonic count of primary-screen rows pushed into scrollback.
+    pub fn total_scrolled_lines(&self) -> u64 {
+        self.core.total_scrolled_lines()
+    }
+
+    /// Monotonic epoch incremented on `ED 3`, `RIS`, or dimension-changing `resize`.
+    pub fn history_reset_epoch(&self) -> u64 {
+        self.core.history_reset_epoch()
+    }
+
+    /// Converts a screen-relative [`GridPoint`] into a monotonic [`AbsoluteGridPoint`].
+    pub fn to_absolute_point(&self, pt: GridPoint) -> AbsoluteGridPoint {
+        AbsoluteGridPoint {
+            abs_line: (self.core.total_scrolled_lines() as i64).saturating_add(pt.line as i64),
+            col: pt.col,
+        }
+    }
+
+    /// Converts a screen-relative [`SelectionRange`] into an [`AbsoluteSelectionRange`]
+    /// tagged with the current `history_reset_epoch`.
+    pub fn to_absolute_range(&self, range: SelectionRange) -> AbsoluteSelectionRange {
+        AbsoluteSelectionRange::ordered(
+            self.to_absolute_point(range.start),
+            self.to_absolute_point(range.end),
+            self.core.history_reset_epoch(),
+        )
+    }
+
+    /// Resolves a monotonic absolute line index back to a current screen-relative `i32`
+    /// line index in O(1), returning `None` if the epoch no longer matches or if the
+    /// line has been evicted below `-(history_size as i32)`.
+    pub fn resolve_absolute_line(&self, abs_line: i64, epoch: u64) -> Option<i32> {
+        if epoch != self.core.history_reset_epoch() {
+            return None;
+        }
+        let rel = abs_line.checked_sub(self.core.total_scrolled_lines() as i64)?;
+        let top = -(self.history_size() as i64);
+        let bottom = (self.rows() as i64).saturating_sub(1);
+        if rel < top || rel > bottom {
+            return None;
+        }
+        i32::try_from(rel).ok()
+    }
+
+    /// Resolves an [`AbsoluteGridPoint`] back to a screen-relative [`GridPoint`] in O(1).
+    pub fn resolve_absolute_point(&self, pt: AbsoluteGridPoint, epoch: u64) -> Option<GridPoint> {
+        let line = self.resolve_absolute_line(pt.abs_line, epoch)?;
+        Some(GridPoint { line, col: pt.col })
+    }
+
+    /// Resolves an [`AbsoluteSelectionRange`] back to a screen-relative [`SelectionRange`]
+    /// in O(1), returning `None` if invalidated by an epoch change or evicted from scrollback.
+    pub fn resolve_absolute_selection(
+        &self,
+        range: AbsoluteSelectionRange,
+    ) -> Option<SelectionRange> {
+        let start = self.resolve_absolute_point(range.start, range.epoch)?;
+        let end = self.resolve_absolute_point(range.end, range.epoch)?;
+        Some(SelectionRange::ordered(start, end))
+    }
+
     pub fn display_offset(&self) -> usize {
         self.display_offset
     }
@@ -747,7 +853,8 @@ impl TerminalPaneState {
     /// during streaming, and returns any PTY replies (DSR, DA, color, size, OSC 7700)
     /// that must be written back to the PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let history_before = self.history_size();
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
         let queries = self.scanner.scan(bytes);
         let mut replies = Vec::new();
         let mut cursor = 0usize;
@@ -766,19 +873,7 @@ impl TerminalPaneState {
             self.core.feed(&bytes[cursor..]);
         }
 
-        // Bottom-pin guard: if the user is scrolled back (display_offset > 0) and
-        // new lines entered history while streaming, advance display_offset by the
-        // growth delta so the viewport stays anchored on the same historical lines.
-        let history_after = self.history_size();
-        if self.display_offset > 0 {
-            if self.is_alt_screen() {
-                self.display_offset = 0;
-            } else {
-                let delta = history_after.saturating_sub(history_before);
-                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
-            }
-        }
-
+        self.finish_feed(scrolled_before, epoch_before);
         replies
     }
 
@@ -790,17 +885,42 @@ impl TerminalPaneState {
     /// retained display output can never inject unsolicited input into the
     /// currently attached PTY.
     pub fn feed_replay(&mut self, bytes: &[u8]) {
-        let history_before = self.history_size();
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
         self.core.feed(bytes);
         self.scanner = ReplyScanner::default();
 
+        self.finish_feed(scrolled_before, epoch_before);
+    }
+
+    /// O(1) post-feed maintenance: updates `display_offset` from monotonic
+    /// `total_scrolled_lines`, invalidates stale state on history reset epochs
+    /// (`ED 3` / `RIS`), and drops evicted selections without scanning Find Bar matches.
+    fn finish_feed(&mut self, scrolled_before: u64, epoch_before: u64) {
+        let scrolled_after = self.core.total_scrolled_lines();
+        let epoch_after = self.core.history_reset_epoch();
         let history_after = self.history_size();
+
+        if epoch_after != epoch_before {
+            self.selection = None;
+            self.find_bar.clear_matches();
+            self.display_offset = self.display_offset.min(history_after);
+            return;
+        }
+
         if self.display_offset > 0 {
             if self.is_alt_screen() {
                 self.display_offset = 0;
             } else {
-                let delta = history_after.saturating_sub(history_before);
+                let delta = usize::try_from(scrolled_after.saturating_sub(scrolled_before))
+                    .unwrap_or(usize::MAX);
                 self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
+            }
+        }
+
+        if let Some(sel) = self.selection {
+            if self.resolve_absolute_selection(sel).is_none() {
+                self.selection = None;
             }
         }
     }
@@ -863,36 +983,98 @@ impl TerminalPaneState {
         self.display_offset = target_offset.clamp(0, history as i32) as usize;
     }
 
+    /// Prunes Find Bar matches that were invalidated by a history-reset epoch change
+    /// or evicted from scrollback. Called on user-initiated navigation, never on `feed()`.
+    fn prune_stale_search_matches(&mut self) {
+        if self.find_bar.matches.is_empty() {
+            return;
+        }
+        let current_epoch = self.core.history_reset_epoch();
+        if self.find_bar.matches_epoch != current_epoch {
+            self.find_bar.clear_matches();
+            return;
+        }
+        let scrolled = self.core.total_scrolled_lines() as i64;
+        let top = -(self.history_size() as i64);
+        let bottom = (self.rows() as i64).saturating_sub(1);
+        let is_valid = |m: &SearchMatch| -> bool {
+            let rel_start = m.start_abs_line - scrolled;
+            let rel_end = m.end_abs_line - scrolled;
+            rel_start >= top && rel_end >= top && rel_start <= bottom
+        };
+        if self.find_bar.matches.iter().all(is_valid) {
+            return;
+        }
+        let old_active = self.find_bar.active_index;
+        let mut new_active = None;
+        let mut kept = Vec::with_capacity(self.find_bar.matches.len());
+        for (idx, m) in self.find_bar.matches.drain(..).enumerate() {
+            if is_valid(&m) {
+                if old_active == Some(idx) {
+                    new_active = Some(kept.len());
+                }
+                kept.push(m);
+            }
+        }
+        self.find_bar.matches = kept;
+        self.find_bar.active_index = if self.find_bar.matches.is_empty() {
+            None
+        } else {
+            Some(new_active.unwrap_or(0))
+        };
+    }
+
+    /// Resolves a [`SearchMatch`] to current screen-relative coordinates in O(1).
+    pub fn resolve_search_match(&self, m: &SearchMatch) -> Option<SearchMatch> {
+        let epoch = self.find_bar.matches_epoch;
+        let rel_start = self.resolve_absolute_line(m.start_abs_line, epoch)?;
+        let rel_end = self.resolve_absolute_line(m.end_abs_line, epoch)?;
+        let mut resolved = m.clone();
+        resolved.start.line = rel_start;
+        resolved.end.line = rel_end;
+        Some(resolved)
+    }
+
     /// Scrolls the viewport if needed so the active find-bar match is visible.
     pub fn scroll_to_active_match(&mut self) {
+        self.prune_stale_search_matches();
         if let Some(m) = self.find_bar.active_match() {
-            let line = m.start.line;
-            self.scroll_to_grid_line(line);
+            if let Some(line) =
+                self.resolve_absolute_line(m.start_abs_line, self.find_bar.matches_epoch)
+            {
+                self.scroll_to_grid_line(line);
+            }
         }
     }
 
     /// Advances to the next find-bar match and scrolls it into view if off-screen.
     pub fn find_next_match(&mut self) -> Option<SearchMatch> {
-        let matched = self.find_bar.find_next().cloned();
-        if let Some(ref m) = matched {
-            self.scroll_to_grid_line(m.start.line);
-        }
-        matched
+        self.prune_stale_search_matches();
+        let matched = self.find_bar.find_next().cloned()?;
+        let resolved = self.resolve_search_match(&matched)?;
+        self.scroll_to_grid_line(resolved.start.line);
+        Some(resolved)
     }
 
     /// Moves to the previous find-bar match and scrolls it into view if off-screen.
     pub fn find_previous_match(&mut self) -> Option<SearchMatch> {
-        let matched = self.find_bar.find_previous().cloned();
-        if let Some(ref m) = matched {
-            self.scroll_to_grid_line(m.start.line);
-        }
-        matched
+        self.prune_stale_search_matches();
+        let matched = self.find_bar.find_previous().cloned()?;
+        let resolved = self.resolve_search_match(&matched)?;
+        self.scroll_to_grid_line(resolved.start.line);
+        Some(resolved)
     }
 
-    /// Resizes the terminal grid and clamps `display_offset` to the new history size.
+    /// Resizes the terminal grid, clamps `display_offset`, and clears stale
+    /// selections and Find Bar matches when dimensions actually change.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        let epoch_before = self.core.history_reset_epoch();
         self.core.resize(rows, cols);
         self.display_offset = self.display_offset.min(self.history_size());
+        if self.core.history_reset_epoch() != epoch_before {
+            self.selection = None;
+            self.find_bar.clear_matches();
+        }
     }
 
     /// Returns the 1-based cursor, dimensions, and theme colors for PTY query replies.
@@ -916,11 +1098,25 @@ impl TerminalPaneState {
     }
 
     pub fn set_selection(&mut self, range: Option<SelectionRange>) {
-        self.selection = range;
+        self.selection = range.map(|r| self.to_absolute_range(r));
     }
 
+    /// Stores a selection directly in monotonic absolute coordinates.
+    pub fn set_absolute_selection(&mut self, range: Option<AbsoluteSelectionRange>) {
+        self.selection = range.filter(|r| self.resolve_absolute_selection(*r).is_some());
+    }
+
+    /// Returns the stored absolute selection range, if still valid.
+    pub fn absolute_selection(&self) -> Option<AbsoluteSelectionRange> {
+        self.selection
+            .filter(|r| self.resolve_absolute_selection(*r).is_some())
+    }
+
+    /// Returns the active selection resolved to current screen-relative coordinates,
+    /// or `None` if no selection is active or it has been evicted/invalidated.
     pub fn selection(&self) -> Option<SelectionRange> {
         self.selection
+            .and_then(|r| self.resolve_absolute_selection(r))
     }
 
     /// Extracts text for `range` across soft-wrapped (`WRAPLINE`) and hard-broken rows
@@ -973,9 +1169,17 @@ impl TerminalPaneState {
         normalize_selected_text(&raw)
     }
 
-    /// Returns normalized text for the active selection, if any.
+    /// Extracts normalized text for an [`AbsoluteSelectionRange`], returning `None`
+    /// if the range was evicted from scrollback or invalidated by a history reset.
+    pub fn extract_absolute_selection(&self, range: AbsoluteSelectionRange) -> Option<String> {
+        self.resolve_absolute_selection(range)
+            .map(|rel| self.extract_selection(rel))
+    }
+
+    /// Returns normalized text for the active selection, if any and still in scrollback.
     pub fn selected_text(&self) -> Option<String> {
-        self.selection.map(|r| self.extract_selection(r))
+        self.selection
+            .and_then(|r| self.extract_absolute_selection(r))
     }
 
     /// Returns the `[start_line, end_line]` grid row bounds of the logical line
@@ -1030,6 +1234,17 @@ impl TerminalPaneState {
                 col: cols - 1,
             },
         }
+    }
+
+    /// Resolves `pt` from absolute coordinates and returns the covering logical line
+    /// as an [`AbsoluteSelectionRange`], or `None` if `pt` is evicted/stale.
+    pub fn logical_line_selection_abs_at(
+        &self,
+        pt: AbsoluteGridPoint,
+        epoch: u64,
+    ) -> Option<AbsoluteSelectionRange> {
+        let rel = self.resolve_absolute_point(pt, epoch)?;
+        Some(self.to_absolute_range(self.logical_line_selection_at(rel)))
     }
 
     /// Returns a selection range covering the word (or contiguous whitespace/delimiter
@@ -1133,18 +1348,29 @@ impl TerminalPaneState {
         SelectionRange::ordered(cells[left].1, cells[right].1)
     }
 
+    /// Resolves `pt` from absolute coordinates and returns the covering word token
+    /// as an [`AbsoluteSelectionRange`], or `None` if `pt` is evicted/stale.
+    pub fn word_selection_abs_at(
+        &self,
+        pt: AbsoluteGridPoint,
+        epoch: u64,
+    ) -> Option<AbsoluteSelectionRange> {
+        let rel = self.resolve_absolute_point(pt, epoch)?;
+        Some(self.to_absolute_range(self.word_selection_at(rel)))
+    }
+
     /// Runs an in-pane search across scrollback + screen, joining soft-wrapped
     /// lines (`WRAPLINE`) so matches spanning wrapped rows are found and mapped
     /// back to exact grid coordinates. Caps matches at [`SEARCH_HIGHLIGHT_LIMIT`].
     pub fn run_search(&mut self) -> usize {
-        self.find_bar.matches.clear();
-        self.find_bar.active_index = None;
-        self.find_bar.truncated = false;
+        self.find_bar.clear_matches();
+        self.find_bar.matches_epoch = self.core.history_reset_epoch();
 
         if self.find_bar.query.is_empty() {
             return 0;
         }
 
+        let scrolled = self.core.total_scrolled_lines() as i64;
         let term = self.core.term();
         let cols = term.columns();
         let top = -(term.history_size() as i32);
@@ -1240,9 +1466,13 @@ impl TerminalPaneState {
                     let start_idx = hay_orig_indices[pos];
                     let end_idx = hay_orig_indices[pos + needle_chars.len() - 1];
                     let matched_text: String = orig_chars[start_idx..=end_idx].iter().collect();
+                    let start_pt = points[start_idx];
+                    let end_pt = points[end_idx];
                     self.find_bar.matches.push(SearchMatch {
-                        start: points[start_idx],
-                        end: points[end_idx],
+                        start: start_pt,
+                        end: end_pt,
+                        start_abs_line: scrolled.saturating_add(start_pt.line as i64),
+                        end_abs_line: scrolled.saturating_add(end_pt.line as i64),
                         matched_text,
                         logical_line: logical_idx,
                     });
@@ -1490,18 +1720,44 @@ impl TerminalPaneState {
             }
         };
 
-        if self.find_bar.open {
+        let current_scrolled = self.core.total_scrolled_lines() as i64;
+        let current_epoch = self.core.history_reset_epoch();
+        let top_i64 = -(term.history_size() as i64);
+        let bottom_i64 = (screen_rows as i64).saturating_sub(1);
+
+        let mut valid_find_matches = 0usize;
+        if self.find_bar.open && self.find_bar.matches_epoch == current_epoch {
             for (idx, m) in self.find_bar.matches.iter().enumerate() {
+                let rel_start = m.start_abs_line - current_scrolled;
+                let rel_end = m.end_abs_line - current_scrolled;
+                if rel_start < top_i64 || rel_end < top_i64 || rel_start > bottom_i64 {
+                    continue;
+                }
+                valid_find_matches += 1;
                 let kind = if self.find_bar.active_index == Some(idx) {
                     HighlightKind::ActiveSearchMatch
                 } else {
                     HighlightKind::SearchMatch
                 };
-                push_range_highlights(&mut highlights, m.start, m.end, kind);
+                push_range_highlights(
+                    &mut highlights,
+                    GridPoint {
+                        line: rel_start as i32,
+                        col: m.start.col,
+                    },
+                    GridPoint {
+                        line: rel_end.min(bottom_i64) as i32,
+                        col: m.end.col,
+                    },
+                    kind,
+                );
             }
         }
 
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self
+            .selection
+            .and_then(|r| self.resolve_absolute_selection(r))
+        {
             push_range_highlights(
                 &mut highlights,
                 sel.start,
@@ -1522,7 +1778,7 @@ impl TerminalPaneState {
             scrolled_back: offset > 0,
             visible_text: a11y_lines.join("\n"),
             find_bar_open: self.find_bar.open,
-            find_match_count: self.find_bar.matches.len(),
+            find_match_count: valid_find_matches,
         };
 
         StyledViewportSnapshot {
@@ -2081,5 +2337,182 @@ mod tests {
             snap.a11y.visible_text.lines().next(),
             Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
         );
+    }
+
+    #[test]
+    fn saturated_scrollback_keeps_viewport_anchored_in_feed_and_feed_replay() {
+        for use_replay in [false, true] {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(100));
+            for i in 0..150 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.history_size(), 100);
+            pane.scroll_lines(20);
+            assert_eq!(pane.display_offset(), 20);
+            let anchored_top = pane.visible_lines()[0].clone();
+
+            for i in 150..180 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.display_offset(), 50);
+            assert_eq!(
+                pane.visible_lines()[0],
+                anchored_top,
+                "viewport drifted after saturation (use_replay={use_replay})"
+            );
+
+            // Streaming 200 more lines evicts the anchored row and clamps display_offset to history_size.
+            for i in 180..380 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.display_offset(), pane.history_size());
+            assert_eq!(pane.history_size(), 100);
+        }
+    }
+
+    #[test]
+    fn selection_and_find_matches_stay_aligned_across_streaming_and_clear_on_eviction() {
+        // Test both unsaturated (scrollback_limit = 500) and saturated (scrollback_limit = 100) buffers.
+        for (scrollback_limit, prefill_lines) in [(500usize, 10usize), (100usize, 120usize)] {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(scrollback_limit));
+            for i in 0..prefill_lines {
+                pane.feed(format!("prefill-{i:03}\r\n").as_bytes());
+            }
+            pane.feed(b"ALPHA_TARGET_ROW\r\n");
+            for i in 0..6 {
+                pane.feed(format!("after-target-{i}\r\n").as_bytes());
+            }
+
+            // Locate ALPHA_TARGET_ROW on screen and select it + search for it.
+            let target_rel_line = (-(pane.history_size() as i32)..pane.rows() as i32)
+                .find(|&line| {
+                    let text = pane.extract_selection(SelectionRange::ordered(
+                        GridPoint { line, col: 0 },
+                        GridPoint { line, col: 15 },
+                    ));
+                    text == "ALPHA_TARGET_ROW"
+                })
+                .expect("target row must be present");
+
+            pane.set_selection(Some(SelectionRange::ordered(
+                GridPoint {
+                    line: target_rel_line,
+                    col: 0,
+                },
+                GridPoint {
+                    line: target_rel_line,
+                    col: 15,
+                },
+            )));
+            assert_eq!(pane.selected_text().as_deref(), Some("ALPHA_TARGET_ROW"));
+
+            pane.find_bar.open();
+            pane.find_bar.set_query("ALPHA_TARGET");
+            assert_eq!(pane.run_search(), 1);
+
+            // Scroll so target row is visible, then stream 50 new lines.
+            pane.scroll_to_active_match();
+            let anchored_top = pane.visible_lines()[0].clone();
+            for i in 0..50 {
+                pane.feed(format!("stream-{i:03}\r\n").as_bytes());
+            }
+
+            // Viewport stayed pinned, selected_text() still extracts ALPHA_TARGET_ROW,
+            // and both Selection and ActiveSearchMatch highlights remain on the exact row.
+            assert_eq!(pane.visible_lines()[0], anchored_top);
+            assert_eq!(pane.selected_text().as_deref(), Some("ALPHA_TARGET_ROW"));
+
+            let snap = pane.styled_viewport_snapshot();
+            let visible_rows = pane.visible_lines();
+            let target_vis_row = visible_rows
+                .iter()
+                .position(|r| r == "ALPHA_TARGET_ROW")
+                .expect("ALPHA_TARGET_ROW should remain visible");
+            assert!(snap.highlights.contains(&HighlightRect {
+                row: target_vis_row,
+                start_col: 0,
+                end_col: 16,
+                kind: HighlightKind::Selection,
+            }));
+            assert!(snap.highlights.contains(&HighlightRect {
+                row: target_vis_row,
+                start_col: 0,
+                end_col: 12,
+                kind: HighlightKind::ActiveSearchMatch,
+            }));
+
+            // Scrolling back to bottom and calling scroll_to_active_match returns to ALPHA_TARGET_ROW.
+            pane.scroll_to_bottom();
+            pane.scroll_to_active_match();
+            assert!(pane.visible_lines().iter().any(|r| r == "ALPHA_TARGET_ROW"));
+
+            // Stream past scrollback_limit to evict ALPHA_TARGET_ROW completely.
+            for i in 0..(scrollback_limit + 20) {
+                pane.feed(format!("evict-{i:04}\r\n").as_bytes());
+            }
+            assert!(pane.selection().is_none());
+            assert!(pane.selected_text().is_none());
+            let snap_after = pane.styled_viewport_snapshot();
+            assert!(snap_after.highlights.is_empty());
+            assert_eq!(snap_after.a11y.find_match_count, 0);
+            assert!(pane.find_next_match().is_none());
+        }
+    }
+
+    #[test]
+    fn resize_ed3_and_ris_clear_stale_selection_and_find_matches() {
+        let setup = || {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(100));
+            for i in 0..15 {
+                pane.feed(format!("line-{i:02} needle\r\n").as_bytes());
+            }
+            pane.set_selection(Some(SelectionRange::ordered(
+                GridPoint { line: -2, col: 0 },
+                GridPoint { line: -2, col: 6 },
+            )));
+            pane.find_bar.open();
+            pane.find_bar.set_query("needle");
+            assert!(pane.run_search() > 0);
+            assert!(pane.selection().is_some());
+            pane
+        };
+
+        // 1. No-op resize keeps selection and search matches; real resize clears both.
+        let mut p1 = setup();
+        p1.resize(5, 40);
+        assert!(p1.selection().is_some());
+        assert!(!p1.find_bar.matches.is_empty());
+        p1.resize(6, 50);
+        assert!(p1.selection().is_none());
+        assert!(p1.find_bar.matches.is_empty());
+
+        // 2. ED 3 (ClearMode::Saved) clears scrollback, selection, and search matches.
+        let mut p2 = setup();
+        p2.feed(b"\x1b[3J");
+        assert!(p2.selection().is_none());
+        assert!(p2.find_bar.matches.is_empty());
+        assert_eq!(p2.display_offset(), 0);
+
+        // 3. RIS (reset_state) clears scrollback, selection, and search matches.
+        let mut p3 = setup();
+        p3.feed(b"\x1bc");
+        assert!(p3.selection().is_none());
+        assert!(p3.find_bar.matches.is_empty());
+        assert_eq!(p3.display_offset(), 0);
     }
 }
