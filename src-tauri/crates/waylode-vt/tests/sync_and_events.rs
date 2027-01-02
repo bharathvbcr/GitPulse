@@ -208,3 +208,61 @@ fn a_bsu_after_an_esu_in_the_same_chunk_stays_held_and_applied_sits_before_it() 
     assert_eq!(screen(c.term())[0], "XYZW");
     assert_eq!(c.applied(), c.fed());
 }
+
+#[test]
+fn osc52_clipboard_store_is_captured_with_bounded_queue_and_load_stays_dropped() {
+    use alacritty_terminal::term::ClipboardType;
+    use std::sync::Arc;
+    use waylode_vt::{MAX_CLIPBOARD_PAYLOAD_BYTES, MAX_CLIPBOARD_QUEUE_LEN};
+
+    let mut c = fresh();
+    // OSC 52 write ("hello" = aGVsbG8=, "world" = d29ybGQ=).
+    c.feed(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;d29ybGQ=\x1b\\");
+    assert_eq!(
+        c.drain_clipboard_writes(),
+        vec!["hello".to_owned(), "world".to_owned()]
+    );
+    // Draining again returns empty.
+    assert!(c.drain_clipboard_writes().is_empty());
+
+    // Queue is bounded: pushing more than MAX_CLIPBOARD_QUEUE_LEN evicts the oldest entries.
+    let l = Listener::default();
+    let total = MAX_CLIPBOARD_QUEUE_LEN + 5;
+    for i in 0..total {
+        l.send_event(Event::ClipboardStore(
+            ClipboardType::Clipboard,
+            format!("item-{i}"),
+        ));
+    }
+    let drained = l.drain_clipboard_writes();
+    assert_eq!(drained.len(), MAX_CLIPBOARD_QUEUE_LEN);
+    assert_eq!(drained.first().map(String::as_str), Some("item-5"));
+    assert_eq!(
+        drained.last().map(String::as_str),
+        Some(format!("item-{}", total - 1).as_str())
+    );
+
+    // Empty, NUL-containing, and oversized payloads are rejected.
+    l.send_event(Event::ClipboardStore(
+        ClipboardType::Clipboard,
+        String::new(),
+    ));
+    l.send_event(Event::ClipboardStore(
+        ClipboardType::Clipboard,
+        "bad\0payload".to_owned(),
+    ));
+    l.send_event(Event::ClipboardStore(
+        ClipboardType::Clipboard,
+        "x".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES + 1),
+    ));
+    assert!(l.drain_clipboard_writes().is_empty());
+
+    // ClipboardLoad remains dropped and increments dropped_requests.
+    let dropped_before = l.dropped_requests();
+    l.send_event(Event::ClipboardLoad(
+        ClipboardType::Clipboard,
+        Arc::new(|s| s.to_owned()),
+    ));
+    assert_eq!(l.dropped_requests(), dropped_before + 1);
+    assert!(l.drain_clipboard_writes().is_empty());
+}

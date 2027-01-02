@@ -3,6 +3,7 @@
 
 //! `VtCore`: the engine, its parser and the counters the attach cut needs.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -19,6 +20,12 @@ use crate::wrapper::{Guard, Shadow};
 pub const MIN_COLUMNS: usize = 2;
 /// Fewest rows the engine is ever given.
 pub const MIN_ROWS: usize = 1;
+/// Maximum number of OSC 52 clipboard-write payloads retained in [`Listener`].
+/// When full, the oldest entry is evicted so callers that never drain the queue
+/// cannot accumulate unbounded memory.
+pub const MAX_CLIPBOARD_QUEUE_LEN: usize = 16;
+/// Maximum decoded UTF-8 byte length accepted for a single OSC 52 clipboard write (1 MiB).
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// Which of the wrapper's corrections are active. All on by default; the
 /// differential test turns them off to compare against the raw engine.
@@ -73,6 +80,7 @@ impl Switches {
 #[derive(Default)]
 struct ListenerState {
     title: Mutex<Option<String>>,
+    clipboard_writes: Mutex<VecDeque<String>>,
     dropped: AtomicU64,
 }
 
@@ -98,6 +106,12 @@ impl Listener {
     pub fn dropped_requests(&self) -> u64 {
         self.state.dropped.load(Ordering::Relaxed)
     }
+
+    /// Drains all captured OSC 52 clipboard-write payloads in FIFO order.
+    pub fn drain_clipboard_writes(&self) -> Vec<String> {
+        let mut queue = lock(&self.state.clipboard_writes);
+        queue.drain(..).collect()
+    }
 }
 
 impl EventListener for Listener {
@@ -105,6 +119,18 @@ impl EventListener for Listener {
         match event {
             Event::Title(title) => *lock(&self.state.title) = Some(title),
             Event::ResetTitle => *lock(&self.state.title) = None,
+            Event::ClipboardStore(_, text) => {
+                if !text.is_empty()
+                    && text.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES
+                    && !text.contains('\0')
+                {
+                    let mut queue = lock(&self.state.clipboard_writes);
+                    while queue.len() >= MAX_CLIPBOARD_QUEUE_LEN {
+                        queue.pop_front();
+                    }
+                    queue.push_back(text);
+                }
+            }
             Event::PtyWrite(_)
             | Event::ColorRequest(..)
             | Event::TextAreaSizeRequest(..)
@@ -112,7 +138,6 @@ impl EventListener for Listener {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Event::MouseCursorDirty
-            | Event::ClipboardStore(..)
             | Event::CursorBlinkingChange
             | Event::Wakeup
             | Event::Bell
@@ -292,6 +317,14 @@ impl VtCore {
     /// Reply-producing requests dropped so far.
     pub fn dropped_requests(&self) -> u64 {
         self.listener.dropped_requests()
+    }
+
+    /// Drains all captured OSC 52 clipboard-write payloads in FIFO order.
+    ///
+    /// Existing headless callers that never drain this queue remain bounded by
+    /// [`MAX_CLIPBOARD_QUEUE_LEN`].
+    pub fn drain_clipboard_writes(&self) -> Vec<String> {
+        self.listener.drain_clipboard_writes()
     }
 
     /// The active switches.
