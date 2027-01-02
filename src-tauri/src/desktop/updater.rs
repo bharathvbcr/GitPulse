@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-/// Upstream repository URL from `Cargo.toml` (`https://github.com/bharathvbcr/GitPulse`),
+/// Upstream repository URL from `Cargo.toml` (`https://github.com/bharathvbcr/WayLode`),
 /// so update endpoints cannot drift from the primary release repository.
 pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -3564,7 +3564,7 @@ pub fn parse_broker_entitlement_response(
 
 /// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
 /// OSS channels (`oss-stable`, `oss-beta`) always query public
-/// `bharathvbcr/GitPulse` without auth headers. Labs channels (`labs-stable`,
+/// `bharathvbcr/WayLode` without auth headers. Labs channels (`labs-stable`,
 /// `labs-beta`) query the authenticated entitlement broker when configured,
 /// while still verifying the original CI-produced Ed25519 minisign signature
 /// and SHA-256 hash against the compiled dual-key keyring.
@@ -5195,12 +5195,12 @@ pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
 /// path allowlist:
 /// - Enterprise `custom_base_url` pins URLs to the policy-specified HTTPS base.
 /// - Public OSS channels (`oss-stable`, `oss-beta`) permit downloads from
-///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`
+///   `https://github.com/bharathvbcr/WayLode/releases/download/...`
 ///   and dedicated release mirror downloads from
 ///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`.
 /// - Labs channels (`labs-stable`, `labs-beta`) permit the configured HTTPS
 ///   entitlement broker origin (`/v1/updates/channels/labs-...` and
-///   `/v1/updates/download/...`) as well as public `bharathvbcr/GitPulse`
+///   `/v1/updates/download/...`) as well as public `bharathvbcr/WayLode`
 ///   and `bharathvbcr/waylode-releases` release downloads, while refusing
 ///   arbitrary third-party hosts.
 pub fn validate_updater_url(
@@ -5968,7 +5968,7 @@ mod tests {
             signature: String::new(),
             url: url.to_string(),
             target: Some("aarch64-apple-darwin".to_string()),
-            notes_url: Some("https://github.com/bharathvbcr/GitPulse/releases".to_string()),
+            notes_url: Some("https://github.com/bharathvbcr/WayLode/releases".to_string()),
             pub_date: Some("2026-11-26T00:00:00Z".to_string()),
         };
         let payload = canonical_manifest_payload(&manifest);
@@ -6108,7 +6108,7 @@ mod tests {
             &signing,
             "0.2.0-labs.2",
             ReleaseChannel::LabsStable,
-            "https://github.com/bharathvbcr/GitPulse/releases/download/labs-0.2.0-labs.2/Waylode.dmg",
+            "https://github.com/bharathvbcr/WayLode/releases/download/labs-0.2.0-labs.2/Waylode.dmg",
         );
         let json = serde_json::to_string(&manifest).unwrap();
 
@@ -6159,7 +6159,7 @@ mod tests {
             &signing,
             "0.1.9",
             ReleaseChannel::OssStable,
-            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.1.9/Waylode.dmg",
+            "https://github.com/bharathvbcr/WayLode/releases/download/v0.1.9/Waylode.dmg",
         );
         assert!(matches!(
             validate_manifest(&older, "0.2.0", ReleaseChannel::OssStable, &verifying),
@@ -6173,7 +6173,7 @@ mod tests {
             version: "0.3.0".to_string(),
             channel: ReleaseChannel::OssStable,
             sha256: "ab".repeat(32),
-            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.dmg"
+            url: "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/Waylode.dmg"
                 .to_string(),
             signature_verified: true,
         };
@@ -6246,7 +6246,7 @@ mod tests {
             &signing,
             "0.3.0",
             ReleaseChannel::OssStable,
-            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.dmg",
+            "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/Waylode.dmg",
         );
         assert!(matches!(
             validate_manifest_with_policy(
@@ -6534,15 +6534,15 @@ mod tests {
             .expect("peer Labs public key must be configured in nextPubkey");
         let (labs_key_id, _) = parse_minisign_pubkey(next_key).expect("peer Labs pubkey parses");
         assert_eq!(u64::from_le_bytes(labs_key_id), 0x6B37_F0E1_3B68_AD97);
-        assert_eq!(REPOSITORY_URL, "https://github.com/bharathvbcr/GitPulse");
+        assert_eq!(REPOSITORY_URL, "https://github.com/bharathvbcr/WayLode");
         let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
         assert_eq!(endpoints.len(), 4);
         for url in &endpoints {
             assert!(
                 url.starts_with(
-                    "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/"
+                    "https://github.com/bharathvbcr/WayLode/releases/download/update-channels/"
                 ),
-                "endpoint must target canonical GitPulse release repository: {url}"
+                "endpoint must target the canonical release repository: {url}"
             );
         }
     }
@@ -6649,12 +6649,22 @@ mod tests {
         )
         .is_ok());
         assert!(validate_updater_url(
-            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.AppImage",
+            "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/Waylode.AppImage",
             ReleaseChannel::OssStable,
             None,
             broker,
         )
         .is_ok());
+        // One address is trusted: neither the former name nor another spelling of it.
+        for other in ["GitPulse", "Waylode", "waylode"] {
+            let url = format!(
+                "https://github.com/bharathvbcr/{other}/releases/download/v0.3.0/Waylode.AppImage"
+            );
+            assert!(matches!(
+                validate_updater_url(&url, ReleaseChannel::OssStable, None, broker),
+                Err(UpdaterError::InsecureUrl(_))
+            ));
+        }
         assert!(validate_updater_url(
             "https://broker.example.test/v1/updates/channels/labs-stable.json",
             ReleaseChannel::LabsStable,
@@ -6740,7 +6750,7 @@ mod tests {
             "0.2.0",
             "oss-stable",
             &["oss-stable"],
-            "https://github.com/bharathvbcr/GitPulse",
+            "https://github.com/bharathvbcr/WayLode",
             false,
             100,
         );
@@ -7006,14 +7016,14 @@ mod tests {
         let valid_json = serde_json::json!({
             "schema_version": 1,
             "suite_version": "v0.3.0",
-            "repo": "bharathvbcr/GitPulse",
+            "repo": "bharathvbcr/WayLode",
             "schemas": {
                 "devmap_store_schema": 45,
                 "dc_store_schema": 1,
                 "workbench_schema": 1
             },
             "components": {
-                "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "waylode": { "repo": "bharathvbcr/WayLode", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
                 "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
                 "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
             },
@@ -7021,7 +7031,7 @@ mod tests {
                 "x86_64-unknown-linux-musl": {
                     "assets": [{
                         "name": "waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
-                        "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
                         "sha256": good_sha,
                         "format": "tar.gz",
                         "binaries": ["wl", "wayloded"]
@@ -7060,7 +7070,7 @@ mod tests {
             "0.3.0",
             "oss-stable",
             &["oss-stable"],
-            "https://github.com/bharathvbcr/GitPulse",
+            "https://github.com/bharathvbcr/WayLode",
             false,
             100,
         );
@@ -7096,7 +7106,7 @@ mod tests {
         );
         assert_eq!(
             decision_x64.validated.url,
-            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/suite-lock.json"
+            "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/suite-lock.json"
         );
         assert!(decision_x64.validated.sha256.is_empty());
 
@@ -7170,7 +7180,7 @@ mod tests {
             "0.3.0",
             "oss-stable",
             &["oss-stable"],
-            "https://github.com/bharathvbcr/GitPulse",
+            "https://github.com/bharathvbcr/WayLode",
             true,
             100,
         );
@@ -7199,7 +7209,7 @@ mod tests {
             "0.3.0",
             "oss-stable",
             &["oss-stable"],
-            "https://github.com/bharathvbcr/GitPulse",
+            "https://github.com/bharathvbcr/WayLode",
             false,
             0,
         );
@@ -7249,14 +7259,14 @@ mod tests {
         let valid_lock = serde_json::json!({
             "schema_version": 1,
             "suite_version": "v0.3.0",
-            "repo": "bharathvbcr/GitPulse",
+            "repo": "bharathvbcr/WayLode",
             "schemas": {
                 "devmap_store_schema": 45,
                 "dc_store_schema": 1,
                 "workbench_schema": 1
             },
             "components": {
-                "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "waylode": { "repo": "bharathvbcr/WayLode", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
                 "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
                 "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
             },
@@ -7264,7 +7274,7 @@ mod tests {
                 "x86_64-unknown-linux-musl": {
                     "assets": [{
                         "name": "waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
-                        "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
                         "sha256": good_sha_x64,
                         "format": "tar.gz",
                         "binaries": ["wl", "wayloded"]
@@ -7273,7 +7283,7 @@ mod tests {
                 "aarch64-unknown-linux-musl": {
                     "assets": [{
                         "name": "waylode-suite-0.3.0-aarch64-unknown-linux-musl.tar.gz",
-                        "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-aarch64-unknown-linux-musl.tar.gz",
+                        "url": "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/waylode-suite-0.3.0-aarch64-unknown-linux-musl.tar.gz",
                         "sha256": good_sha_arm,
                         "format": "tar.gz",
                         "binaries": ["wl", "wayloded"]
@@ -7290,7 +7300,7 @@ mod tests {
         .unwrap();
 
         let expected_identity =
-            "https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v0.3.0";
+            "https://github.com/bharathvbcr/WayLode/.github/workflows/release.yml@refs/tags/v0.3.0";
 
         let resolved_x64 = resolve_verified_suite_lockfile_asset(
             &lock_bytes,
@@ -7511,7 +7521,7 @@ mod tests {
         let good_sha = sha256_hex(&archive);
         let bad_asset = SuiteLockAsset {
             name: "waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz".to_string(),
-            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz".to_string(),
+            url: "https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz".to_string(),
             sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             format: "tar.gz".to_string(),
             binaries: vec!["wl".to_string(), "wayloded".to_string()],

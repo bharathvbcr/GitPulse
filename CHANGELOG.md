@@ -69,15 +69,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the `shell_shim` setting on, a script run through npm, pnpm or bun takes a slot only
   when its name says it is a build or a test, such as `build` or `test:unit`, so dev
   servers and MCP servers don't wait for one.
-- **A push that names a branch no longer lands on another one.** With
-  `push.default=upstream` on a branch started from `origin/main`, or with a
-  `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
-  branch list, stack sync, "Push to" in the push menu and the first push of the
-  checked-out branch now refuse that push and say where it would go, as they refuse one
-  that a `+` in that setting would force. Stack sync asks about every branch, those it
-  force pushes too, before it pushes the first. A setting that is for other branches, or
-  that keeps the full name, stops no push. One that sends it to a short name, as
-  `refs/heads/feat:feat` does, is refused too: that can be a tag there.
 - **A branch started from another repository's branch isn't pushed there unasked.** After
   `git switch -c feat upstream/main`, Push in the branch list and stack sync created
   `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
@@ -161,6 +152,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (resolution epoch 51), and some Go import links change. While a worktree record cannot
   be read, only a program you cannot change is run, and a `.devcouncil` in your home
   folder no longer makes the folders under it one project.
+- **Waylode's repository is now `bharathvbcr/WayLode`.** Downloads, updates, the install
+  scripts and their signature checks use that address. Links to the old one still
+  lead there.
+- **On a Mac, Waylode now needs Apple silicon.** The app, the command-line packages and
+  updates are no longer built for Intel Macs, and the install script says so. The Mac
+  files are named `_aarch64` instead of `_universal`.
 
 ### Added
 
@@ -954,9 +951,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
   older than 2.48 then refuses to open the repository. The undo steps are in
   `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
-- **The release workflow.** The tests run beside the platform builds, the two macOS
-  architectures compile side by side, and each platform has a time limit of its own. The
-  build jobs hold no token, and nothing is uploaded to the release before the tests have
+- **The release workflow.** The tests run beside the platform builds, and each
+  platform has a time limit of its own. The build jobs hold no token, and nothing is uploaded to the release before the tests have
   passed. The workflow attaches the checksums and SBOMs itself; GitHub refused them
   before.
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** The mobile app's
@@ -1071,6 +1067,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A push that names a branch no longer lands on another one.** With
+  `push.default=upstream` on a branch started from `origin/main`, or with a
+  `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
+  branch list, stack sync, "Push to" in the push menu and the first push of the
+  checked-out branch now refuse that push and say where it would go. They also refuse
+  one that such a setting would force. Stack sync asks about every branch before it
+  pushes the first. A setting that is for other branches, or that keeps the full name
+  without forcing, stops no push.
 - **Tabs and lists stay painted while a loaded Mac scrolls them.** The tab strips, the
   sidebar, diffs and other long lists could go blank until the machine caught up. On macOS
   Waylode now scrolls them itself and draws their scrollbars; the wheel, the scroll keys

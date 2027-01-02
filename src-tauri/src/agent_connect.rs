@@ -2101,7 +2101,7 @@ const DEVMAP_CARGO_INSTALL: &str = concat!(
     env!("WAYLODE_DEVMAP_REV"),
     " --locked --force devmap-cli"
 );
-const CLAUDE_PLUGIN_MARKETPLACE_ADD: &str = "claude plugin marketplace add bharathvbcr/GitPulse";
+const CLAUDE_PLUGIN_MARKETPLACE_ADD: &str = "claude plugin marketplace add bharathvbcr/WayLode";
 const CLAUDE_PLUGIN_INSTALL: &str = "claude plugin install waylode@waylode";
 
 /// Builds the canonical paste-into-your-agent setup prompt for the host OS.

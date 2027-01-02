@@ -37,11 +37,11 @@ $ErrorActionPreference = "Stop"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
-$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPulse" }
+$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/WayLode" }
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
     throw "Invalid WAYLODE_REPO '$Repo'. Expected owner/repo."
 }
-$AllowedRepos = @("bharathvbcr/GitPulse", "bharathvbcr/waylode-releases", "bharathvbcr/GitPulse-labs")
+$AllowedRepos = @("bharathvbcr/WayLode", "bharathvbcr/waylode-releases", "bharathvbcr/WayLode-labs")
 if (-not $env:WAYLODE_REPO -and ($AllowedRepos -notcontains $Repo)) {
     throw "Refusing unallowlisted default repository '$Repo'."
 }

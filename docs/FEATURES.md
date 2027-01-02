@@ -268,7 +268,7 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 ## 13. Platform
 
 - **Hand-tested on macOS only.** beta.1 shipped macOS only (dmg, app.tar.gz and SHA256SUMS). beta.2, not yet published, has five targets
-  (macOS universal, Linux x64 and arm64, Windows x64 and arm64); Windows has had one scripted run on Windows 11 x64 and Linux none by hand.
+  (macOS on Apple silicon, Linux x64 and arm64, Windows x64 and arm64); Windows has had one scripted run on Windows 11 x64 and Linux none by hand.
   From beta.2, the macOS app, DMG and `.pkg` are Developer ID signed and notarized (beta.1 is ad-hoc signed); the macOS programs in the `waylode-cli-*` and `waylode-suite-*` archives are not Developer ID signed, and Windows builds are unsigned.
 - The Windows code includes a process scan (untested). Where a platform has no scan, some live agent sessions show as unknown rather than zero.
 - Six core binaries: `waylode`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `wayloded` and `waylode-rustc` (the compiler cache of agent terminals), with legacy `gitpulse*` compatibility links. `waylode-worktree` is built from source in `crates/waylode-worktree` and is not in release builds; it is the Land Queue's CLI.

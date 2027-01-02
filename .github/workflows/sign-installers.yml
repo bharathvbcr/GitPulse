@@ -232,10 +232,10 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
 
-          # Extract the unsigned universal .app bundle from the built .app.tar.gz.
-          TAR_NAME="Waylode_${RELEASE_VERSION}_universal.app.tar.gz"
-          DMG_NAME="Waylode_${RELEASE_VERSION}_universal.dmg"
-          PKG_NAME="Waylode_${RELEASE_VERSION}_universal.pkg"
+          # Extract the unsigned .app bundle from the built .app.tar.gz.
+          TAR_NAME="Waylode_${RELEASE_VERSION}_aarch64.app.tar.gz"
+          DMG_NAME="Waylode_${RELEASE_VERSION}_aarch64.dmg"
+          PKG_NAME="Waylode_${RELEASE_VERSION}_aarch64.pkg"
           tar -xzf "$RUNNER_TEMP/macos-raw/$TAR_NAME" -C "$WORK_DIR"
           APP_PATH="$WORK_DIR/Waylode.app"
           if [ ! -d "$APP_PATH" ]; then
@@ -260,7 +260,7 @@ jobs:
           # COPYFILE_DISABLE keeps ._ (AppleDouble) entries out; unpacked as files they break the seal.
           COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
 
-          # Build, sign, notarize, and staple the universal DMG.
+          # Build, sign, notarize, and staple the DMG.
           DMG_STAGING="$WORK_DIR/dmg-staging"
           mkdir -p "$DMG_STAGING"
           cp -R "$APP_PATH" "$DMG_STAGING/"

@@ -12,7 +12,7 @@ name: Benchmarks
 #
 # Tier 2 (`benches-dedicated-macos` — self-hosted Apple Silicon runner):
 #   Hardened to execute ONLY on manual maintainer dispatches from `main` on
-#   `bharathvbcr/GitPulse` (never untrusted fork PRs) with
+#   `bharathvbcr/WayLode` (never untrusted fork PRs) with
 #   `run_dedicated_macos=true`. Not nightly: without an online runner a job
 #   waits a day and then counts as cancelled, so the run can never pass. Start
 #   it when the runner is online.
@@ -265,11 +265,11 @@ jobs:
   # Completely independent of Tier 1 (`benches`) so a self-hosted runner outage
   # never blocks hosted Linux timing gates or macOS counter checks.
   # Hardened: runs ONLY on manual maintainer dispatches from `refs/heads/main`
-  # on `bharathvbcr/GitPulse`, never on a schedule, forks or PRs.
+  # on `bharathvbcr/WayLode`, never on a schedule, forks or PRs.
   benches-dedicated-macos:
     name: Benches, Tier 2 full (dedicated-macos-aarch64)
     if: >-
-      github.repository == 'bharathvbcr/GitPulse' &&
+      github.repository == 'bharathvbcr/WayLode' &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
       inputs.run_dedicated_macos == true

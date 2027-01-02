@@ -27,7 +27,7 @@ pub const MIGRATION_STATE_FILE: &str = "migration-state.json";
 pub const MIGRATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical download URL for the Developer ID signed unified Waylode release.
-pub const UNIFIED_WAYLODE_DOWNLOAD_URL: &str = "https://github.com/bharathvbcr/GitPulse/releases";
+pub const UNIFIED_WAYLODE_DOWNLOAD_URL: &str = "https://github.com/bharathvbcr/WayLode/releases";
 
 /// Recorded state of one keychain service, as receipts written before the
 /// keychain inventory was removed carry it.

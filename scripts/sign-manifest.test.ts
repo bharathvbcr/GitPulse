@@ -146,7 +146,7 @@ describe("sign-manifest updater signing and verification", () => {
       expect(meta.channel).toBe("stable");
       expect(meta.sha256).toHaveLength(64);
       expect(meta.url).toBe(
-        "https://github.com/bharathvbcr/GitPulse/releases/download/v0.2.0/Waylode_0.2.0_SHA256SUMS.txt",
+        "https://github.com/bharathvbcr/WayLode/releases/download/v0.2.0/Waylode_0.2.0_SHA256SUMS.txt",
       );
       expect(readFileSync(sumsPath, "utf8")).toContain("Waylode_0.2.0_x64.dmg");
     } finally {

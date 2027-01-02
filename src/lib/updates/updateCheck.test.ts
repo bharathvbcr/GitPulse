@@ -43,7 +43,7 @@ function result(overrides: Partial<UpdateCheck> = {}): UpdateCheck {
     channel: "stable",
     arch: "aarch64",
     installMethod: "macos_app",
-    recommendedAsset: "Waylode_1.2.3_universal.dmg",
+    recommendedAsset: "Waylode_1.2.3_aarch64.dmg",
     checksumsUrl:
       "https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/Waylode_1.2.3_SHA256SUMS.txt",
     ...overrides,
@@ -164,7 +164,7 @@ describe("isBetaVersion, checksums, and install guidance", () => {
   it("formats OS-specific SHA-256 verification commands for available assets", () => {
     const mac = formatChecksumsCommand(result(), "macos");
     expect(mac).toContain("shasum -a 256 -c -");
-    expect(mac).toContain("Waylode_1.2.3_universal.dmg");
+    expect(mac).toContain("Waylode_1.2.3_aarch64.dmg");
     expect(mac).toContain("Waylode_1.2.3_SHA256SUMS.txt");
 
     const linux = formatChecksumsCommand(
