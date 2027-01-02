@@ -102,4 +102,30 @@ describe("OSC 7700 frame commands", () => {
     expect(handleFrameProbeCommand(probe, "anything-else")).toBeNull();
     expect(handleFrameProbeCommand(probe, "")).toBeNull();
   });
+
+  it("reports the mounted engine on OSC 7700 engine queries and frames-stop when provided", () => {
+    const clock = frames();
+    const probe = createFrameProbe(clock);
+
+    expect(handleFrameProbeCommand(probe, "engine")).toBeNull();
+    const rustEngineReply = handleFrameProbeCommand(probe, "engine", { engine: "rust" });
+    expect(rustEngineReply).toBe(`\u001b]${FRAME_PROBE_OSC};engine;engine=rust\u0007`);
+    expect(isReaderInput(rustEngineReply ?? "")).toBe(false);
+
+    const xtermEngineReply = handleFrameProbeCommand(probe, "engine", { engine: "xterm" });
+    expect(xtermEngineReply).toBe(`\u001b]${FRAME_PROBE_OSC};engine;engine=xterm\u0007`);
+    expect(isReaderInput(xtermEngineReply ?? "")).toBe(false);
+
+    handleFrameProbeCommand(probe, "frames-start;period=16.67", { engine: "rust" });
+    clock.at(0, 16.67, 33.34);
+    const framesReply = handleFrameProbeCommand(probe, "frames-stop", { engine: "rust" });
+    expect(framesReply).toBe(
+      `\u001b]${FRAME_PROBE_OSC};frames;n=2;dropped=0;fraction=0;period=16.67;p50=16.67;p95=16.67;ms=33;engine=rust\u0007`,
+    );
+    expect(isReaderInput(framesReply ?? "")).toBe(false);
+
+    expect(handleFrameProbeCommand(createFrameProbe(frames()), "frames-stop", { engine: "xterm" })).toBe(
+      `\u001b]${FRAME_PROBE_OSC};frames;n=0;engine=xterm\u0007`,
+    );
+  });
 });
