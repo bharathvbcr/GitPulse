@@ -14,7 +14,7 @@ use std::time::Duration;
 use waylode_lib::ci_local::{CiLocalReport, CiStepResult, CiTestScope};
 use waylode_lib::engine::best_of_n::{
     BestOfNCandidateSpec, BestOfNCoordinator, CandidateMetrics, CiVerdictSummary, DiffMetrics,
-    FusionMaterializationPath,
+    FusionCandidateSkipReason, FusionMaterializationPath,
 };
 use waylode_lib::engine::research_patch_fusion::{
     apply_atoms_to_content, extract_test_atoms, fuse_candidates,
@@ -616,12 +616,9 @@ fn race_fusion_falls_back_to_ecf_on_conflict_and_gates_cross_verification() {
     git(wt2, &["add", "."]);
     git(wt2, &["-c", "commit.gpgsign=false", "commit", "-m", "bad"]);
 
-    // Only cand-1 passes base CI; cand-2 fails base CI.
+    // cand-1 passes base CI; cand-2 is unverified (still trusted to enter ECF, unlike Failed).
     coordinator
         .record_candidate_verification(&race.id, "cand-1", &ci_report_stub(3, 0), None)
-        .unwrap();
-    coordinator
-        .record_candidate_verification(&race.id, "cand-2", &ci_report_stub(1, 2), None)
         .unwrap();
 
     with_env_enabled(|| {
@@ -656,4 +653,329 @@ fn race_fusion_falls_back_to_ecf_on_conflict_and_gates_cross_verification() {
         assert!(!eval.cross_verification_triggered);
         assert_eq!(verifier_calls, 0);
     });
+}
+
+#[test]
+fn race_fusion_fast_path_excludes_untrusted_disjoint_candidates_and_verifies_fused_tree() {
+    let dir = init_temp_repo();
+    let repo = dir.path();
+    common::trust_repo(repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+    std::fs::write(repo.join("src/a.txt"), "alpha\n").unwrap();
+    std::fs::write(repo.join("src/b.txt"), "beta\n").unwrap();
+    std::fs::write(repo.join("src/c.txt"), "gamma\n").unwrap();
+    std::fs::write(
+        repo.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"check\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+    );
+
+    // 1. Disjoint edits where cand-1 passes CI, cand-2 fails CI (Failed), cand-3 tampers
+    //    with `.waylode/ci.toml` (`own_checks`), and cand-4 is Retired. Only cand-1 is trusted,
+    //    so fusion must exclude cand-2, cand-3, and cand-4 before `merge-tree` and fall back.
+    let coordinator = BestOfNCoordinator::new();
+    let race = coordinator
+        .create_race(
+            &repo_str,
+            "Untrusted disjoint lanes",
+            "Fix disjoint files",
+            &[
+                BestOfNCandidateSpec {
+                    label: "Trusted".into(),
+                    provider: "claude".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "Failed".into(),
+                    provider: "codex".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "OwnChecks".into(),
+                    provider: "gemini".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "Retired".into(),
+                    provider: "claude".into(),
+                    model: None,
+                },
+            ],
+            None,
+        )
+        .expect("create race");
+
+    let wt1 = Path::new(&race.candidates[0].worktree_path);
+    std::fs::write(wt1.join("src/a.txt"), "alpha-trusted\n").unwrap();
+    git(wt1, &["add", "."]);
+    git(
+        wt1,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "fix a"],
+    );
+
+    let wt2 = Path::new(&race.candidates[1].worktree_path);
+    std::fs::write(wt2.join("src/b.txt"), "beta-broken\n").unwrap();
+    git(wt2, &["add", "."]);
+    git(
+        wt2,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "fix b"],
+    );
+
+    let wt3 = Path::new(&race.candidates[2].worktree_path);
+    std::fs::write(wt3.join("src/c.txt"), "gamma-tampered\n").unwrap();
+    std::fs::write(
+        wt3.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"noop\"\nprogram = \"true\"\nargs = []\n",
+    )
+    .unwrap();
+    git(wt3, &["add", "."]);
+    git(
+        wt3,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "tamper"],
+    );
+
+    coordinator
+        .record_candidate_verification(&race.id, "cand-1", &ci_report_stub(3, 0), None)
+        .unwrap();
+    coordinator
+        .record_candidate_verification(&race.id, "cand-2", &ci_report_stub(1, 2), None)
+        .unwrap();
+    coordinator
+        .record_candidate_verification(&race.id, "cand-3", &ci_report_stub(3, 0), None)
+        .unwrap();
+
+    // Mark cand-4 as Retired in persisted race state and reload into a fresh coordinator.
+    let mut persisted_race = coordinator.get_race(&race.id).unwrap();
+    persisted_race
+        .candidates
+        .iter_mut()
+        .find(|c| c.id == "cand-4")
+        .unwrap()
+        .status = waylode_lib::engine::best_of_n::CandidateStatus::Retired;
+    waylode_lib::engine::best_of_n::save_race(&persisted_race).unwrap();
+    let reloaded = BestOfNCoordinator::new();
+    let _ = reloaded.list_races(Some(&repo_str));
+
+    with_env_enabled(|| {
+        let eval = reloaded
+            .evaluate_race_fusion(&race.id, &FusionConfig::default(), None, None)
+            .expect("evaluate untrusted disjoint race");
+
+        assert_eq!(
+            eval.candidate_ids,
+            vec!["cand-1".to_string()],
+            "Failed, own_checks, and Retired candidates must be excluded before merge-tree"
+        );
+        assert_eq!(
+            eval.materialization_path,
+            FusionMaterializationPath::SingleCandidateFallback,
+            "with only one trusted candidate, fusion must fall back instead of merging untrusted lanes"
+        );
+        assert_eq!(eval.merge_tree_steps, 0);
+        assert!(!eval.fast_path_verified);
+
+        let skipped_by_id: BTreeMap<String, FusionCandidateSkipReason> = eval
+            .skipped_candidates
+            .iter()
+            .map(|s| (s.candidate_id.clone(), s.reason))
+            .collect();
+        assert_eq!(
+            skipped_by_id.get("cand-2"),
+            Some(&FusionCandidateSkipReason::Failed)
+        );
+        assert_eq!(
+            skipped_by_id.get("cand-3"),
+            Some(&FusionCandidateSkipReason::OwnChecks)
+        );
+        assert_eq!(
+            skipped_by_id.get("cand-4"),
+            Some(&FusionCandidateSkipReason::Retired)
+        );
+    });
+
+    // 2. Two trusted candidates with disjoint edits that merge cleanly in Git,
+    //    but fail semantic verification when combined -> must downgrade to SingleCandidateFallback,
+    //    record the verification error, clean up scratch directories, and leave main ODB untouched.
+    let race2 = coordinator
+        .create_race(
+            &repo_str,
+            "Semantic breakage on fast path",
+            "Disjoint edits that break together",
+            &[
+                BestOfNCandidateSpec {
+                    label: "TrustedA".into(),
+                    provider: "claude".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "TrustedB".into(),
+                    provider: "codex".into(),
+                    model: None,
+                },
+            ],
+            None,
+        )
+        .expect("create race2");
+
+    let wt_a = Path::new(&race2.candidates[0].worktree_path);
+    std::fs::write(wt_a.join("src/a.txt"), "alpha-v2\n").unwrap();
+    git(wt_a, &["add", "."]);
+    git(
+        wt_a,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "a v2"],
+    );
+
+    let wt_b = Path::new(&race2.candidates[1].worktree_path);
+    std::fs::write(wt_b.join("src/b.txt"), "beta-v2\n").unwrap();
+    git(wt_b, &["add", "."]);
+    git(
+        wt_b,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "b v2"],
+    );
+
+    coordinator
+        .record_candidate_verification(&race2.id, "cand-1", &ci_report_stub(3, 0), None)
+        .unwrap();
+    coordinator
+        .record_candidate_verification(&race2.id, "cand-2", &ci_report_stub(3, 0), None)
+        .unwrap();
+
+    let head_before = git(repo, &["rev-parse", "HEAD"]);
+    let refs_before = git(repo, &["show-ref"]);
+    let odb_before: Vec<_> = std::fs::read_dir(repo.join(".git/objects"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+
+    with_env_enabled(|| {
+        let trust = TrustPolicy {
+            explicitly_trusted: true,
+            allow_test_execution: true,
+        };
+        let mut seen_scratch_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut verifier = |worktree: &Path, _label: &str| -> Result<(), String> {
+            seen_scratch_paths.push(worktree.to_path_buf());
+            let a = std::fs::read_to_string(worktree.join("src/a.txt")).unwrap_or_default();
+            let b = std::fs::read_to_string(worktree.join("src/b.txt")).unwrap_or_default();
+            if a.contains("alpha-v2") && b.contains("beta-v2") {
+                Err("semantic incompatibility between alpha-v2 and beta-v2".to_string())
+            } else {
+                Ok(())
+            }
+        };
+
+        let eval = coordinator
+            .evaluate_race_fusion(
+                &race2.id,
+                &FusionConfig::default(),
+                Some(trust),
+                Some(&mut verifier),
+            )
+            .expect("evaluate semantic breakage race");
+
+        assert_eq!(
+            eval.materialization_path,
+            FusionMaterializationPath::SingleCandidateFallback,
+            "clean fast-path merge that fails scratch verification must downgrade to SingleCandidateFallback"
+        );
+        assert!(
+            !eval.fast_path_verified,
+            "failed fast-path verification must not report fast_path_verified"
+        );
+        assert!(
+            eval.fast_path_verification_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("semantic incompatibility"),
+            "verification error must be recorded: {:?}",
+            eval.fast_path_verification_error
+        );
+        assert!(
+            !eval.fused_differs_from_top_single,
+            "downgraded fallback must point back to top single candidate"
+        );
+        assert!(
+            !seen_scratch_paths.is_empty(),
+            "verifier must have run inside a detached scratch checkout"
+        );
+        for scratch_path in &seen_scratch_paths {
+            assert!(
+                !scratch_path.exists(),
+                "ScratchWorktreeGuard must clean up {} after verification failure",
+                scratch_path.display()
+            );
+        }
+
+        // 3. Clean fast-path merge without TrustPolicy or with untrusted TrustPolicy
+        //    must execute ZERO test commands and report MergeTreeStreamFastPathUnverified.
+        let mut untrusted_calls = 0usize;
+        let mut untrusted_verifier = |_worktree: &Path, _label: &str| -> Result<(), String> {
+            untrusted_calls += 1;
+            Ok(())
+        };
+        let untrusted_policy = TrustPolicy {
+            explicitly_trusted: false,
+            allow_test_execution: true,
+        };
+        let eval_untrusted = coordinator
+            .evaluate_race_fusion(
+                &race2.id,
+                &FusionConfig::default(),
+                Some(untrusted_policy),
+                Some(&mut untrusted_verifier),
+            )
+            .expect("evaluate with untrusted TrustPolicy");
+        assert_eq!(
+            untrusted_calls, 0,
+            "untrusted TrustPolicy must execute zero test commands"
+        );
+        assert_eq!(
+            eval_untrusted.materialization_path,
+            FusionMaterializationPath::MergeTreeStreamFastPathUnverified
+        );
+        assert!(!eval_untrusted.fast_path_verified);
+        assert!(!eval_untrusted.cross_verification_triggered);
+
+        let eval_no_verifier = coordinator
+            .evaluate_race_fusion(&race2.id, &FusionConfig::default(), None, None)
+            .expect("evaluate without TrustPolicy/verifier");
+        assert_eq!(
+            eval_no_verifier.materialization_path,
+            FusionMaterializationPath::MergeTreeStreamFastPathUnverified
+        );
+        assert!(!eval_no_verifier.fast_path_verified);
+
+        // 4. Passive comparison_matrix without TrustPolicy/verifier must not log "applied".
+        let _matrix = coordinator
+            .comparison_matrix(&race2.id)
+            .expect("comparison_matrix");
+        let records = waylode_lib::engine::research_runtime::read_soak_records(repo);
+        let study_007: Vec<_> = records
+            .iter()
+            .filter(|r| r.study_id == "007" && r.hook == "best_of_n.compare")
+            .collect();
+        assert!(!study_007.is_empty(), "expected Study 007 soak trial");
+        assert_eq!(
+            study_007.last().unwrap().outcome,
+            "unverified",
+            "unverified clean fast-path merge must be logged as unverified, never applied"
+        );
+    });
+
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(repo, &["show-ref"]), refs_before);
+    let odb_after: Vec<_> = std::fs::read_dir(repo.join(".git/objects"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(odb_before, odb_after);
 }

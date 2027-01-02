@@ -383,6 +383,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "the Study 007b research prototype hook (engine/best_of_n), compiled only with the research-patch-fusion Cargo feature, gated behind WAYLODE_RESEARCH_PATCH_FUSION=1 and wired to no IPC command, MCP tool or frontend",
   ],
   [
+    "FusionCandidateSkipReason",
+    "the Study 007b research prototype trust filter (engine/best_of_n), compiled only with the research-patch-fusion Cargo feature, gated behind WAYLODE_RESEARCH_PATCH_FUSION=1 and wired to no IPC command, MCP tool or frontend",
+  ],
+  [
     "WatchdogError",
     "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
   ],

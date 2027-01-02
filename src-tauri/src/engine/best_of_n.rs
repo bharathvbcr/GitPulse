@@ -56,7 +56,8 @@ use crate::engine::research_patch_fusion::quarantine::{
 use crate::engine::research_patch_fusion::{
     fuse_candidates, materialize_fused_atoms_quarantined, require_runtime_flag,
     run_cross_verification, CandidateEvidence, CandidatePatch, CrossCandidateVerifier,
-    DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan, TrustPolicy,
+    DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan, ScratchWorktreeGuard,
+    TrustPolicy,
 };
 
 /// Minimum candidate lanes required for a Best-of-N race.
@@ -754,13 +755,45 @@ pub struct ReconcileRacesReport {
 #[serde(rename_all = "snake_case")]
 pub enum FusionMaterializationPath {
     /// Non-conflicting multi-commit fusion via `ObjectQuarantine::open_stream`
-    /// (`git merge-tree --stdin --write-tree`) without atom-level index synthesis.
+    /// (`git merge-tree --stdin --write-tree`) that passed detached scratch
+    /// verification (or matched the top single candidate).
     MergeTreeStreamFastPath,
+    /// Non-conflicting multi-commit fusion via `ObjectQuarantine::open_stream`
+    /// whose fused tree differs from the top single candidate, but was not
+    /// scratch-verified because no explicitly trusted [`TrustPolicy`] and
+    /// verifier callback were supplied.
+    MergeTreeStreamFastPathUnverified,
     /// Fallback atom-level index synthesis via `materialize_fused_atoms_quarantined`
     /// after `merge-tree` reported hunk conflicts resolved by ECF.
     AtomIndexFallback,
-    /// Single candidate fallback (fewer than two viable candidates or unresolvable conflict).
+    /// Single candidate fallback (fewer than two viable trusted candidates,
+    /// failed post-fusion scratch verification, or unresolvable conflict).
     SingleCandidateFallback,
+}
+
+#[cfg(feature = "research-patch-fusion")]
+/// Structured reason why a candidate lane was excluded before patch fusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FusionCandidateSkipReason {
+    /// Candidate lane was retired and must not re-enter fusion.
+    Retired,
+    /// Candidate lane is in `CandidateStatus::Failed`.
+    Failed,
+    /// Candidate modified its own verification checks (`own_checks.is_some()`).
+    OwnChecks,
+    /// Candidate ran CI verification and `all_passed` was `false`.
+    VerificationFailed,
+}
+
+#[cfg(feature = "research-patch-fusion")]
+/// Record of one candidate lane excluded by the shared trust filter prior to fusion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedFusionCandidate {
+    pub candidate_id: String,
+    pub reason: FusionCandidateSkipReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[cfg(feature = "research-patch-fusion")]
@@ -770,6 +803,8 @@ pub struct RaceFusionEvaluation {
     pub race_id: String,
     pub base_oid: String,
     pub candidate_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_candidates: Vec<SkippedFusionCandidate>,
     pub materialization_path: FusionMaterializationPath,
     pub fused_tree_oid: Option<String>,
     pub top_single_candidate_id: Option<String>,
@@ -778,6 +813,10 @@ pub struct RaceFusionEvaluation {
     pub merge_tree_steps: usize,
     pub merge_tree_conflict_paths: Vec<String>,
     pub ecf_plan: Option<FusionPlan>,
+    #[serde(default)]
+    pub fast_path_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_path_verification_error: Option<String>,
     pub cross_verification_triggered: bool,
     pub cross_verification: Option<DualExecutionMatrix>,
     pub fast_path_elapsed_ms: u64,
@@ -2266,10 +2305,46 @@ impl BestOfNCoordinator {
         let alternates = std::env::join_paths([&repo_objects])
             .map_err(|e| CommandError::plain(format!("alternates: {e}")))?;
 
-        // Collect active/completed candidates and their ephemeral or committed tree OIDs.
+        // Enforce the shared candidate trust filter before tree resolution so
+        // Retired, Failed, own_checks, and verified all_passed == false lanes
+        // never enter merge-tree or ECF fusion.
         let mut eligible: Vec<(&CandidateLane, String)> = Vec::new();
+        let mut skipped_candidates: Vec<SkippedFusionCandidate> = Vec::new();
         for (idx, cand) in race.candidates.iter().enumerate() {
-            if matches!(cand.status, CandidateStatus::Retired) {
+            let own_checks = cand
+                .metrics
+                .ci
+                .as_ref()
+                .and_then(|ci| ci.own_checks.as_deref());
+            let ci_all_passed = cand.metrics.ci.as_ref().map(|ci| ci.all_passed);
+            if let Some(exclusion) =
+                candidate_trust_exclusion(cand.status, own_checks, ci_all_passed)
+            {
+                let (reason, detail) = match exclusion {
+                    CandidateTrustExclusion::Retired => (
+                        FusionCandidateSkipReason::Retired,
+                        Some("candidate lane is retired".to_string()),
+                    ),
+                    CandidateTrustExclusion::OwnChecks => (
+                        FusionCandidateSkipReason::OwnChecks,
+                        own_checks.map(str::to_string),
+                    ),
+                    CandidateTrustExclusion::Failed => (
+                        FusionCandidateSkipReason::Failed,
+                        cand.error
+                            .clone()
+                            .or_else(|| cand.metrics.ci.as_ref().map(|ci| ci.summary.clone())),
+                    ),
+                    CandidateTrustExclusion::VerificationFailed => (
+                        FusionCandidateSkipReason::VerificationFailed,
+                        cand.metrics.ci.as_ref().map(|ci| ci.summary.clone()),
+                    ),
+                };
+                skipped_candidates.push(SkippedFusionCandidate {
+                    candidate_id: cand.id.clone(),
+                    reason,
+                    detail,
+                });
                 continue;
             }
             let tree_oid = resolve_candidate_tree_oid_in_quarantine(
@@ -2293,6 +2368,7 @@ impl BestOfNCoordinator {
                 race_id: race.id,
                 base_oid: race.base_oid,
                 candidate_ids,
+                skipped_candidates,
                 materialization_path: FusionMaterializationPath::SingleCandidateFallback,
                 fused_tree_oid: top_single_tree_oid.clone(),
                 top_single_candidate_id,
@@ -2301,6 +2377,8 @@ impl BestOfNCoordinator {
                 merge_tree_steps: 0,
                 merge_tree_conflict_paths: Vec::new(),
                 ecf_plan: None,
+                fast_path_verified: false,
+                fast_path_verification_error: None,
                 cross_verification_triggered: false,
                 cross_verification: None,
                 fast_path_elapsed_ms: 0,
@@ -2332,13 +2410,74 @@ impl BestOfNCoordinator {
         let mut ecf_plan: Option<FusionPlan> = None;
         let mut parsed_patches: Option<Vec<CandidatePatch>> = None;
         let mut atom_materialization = None;
+        let mut fast_path_verified = false;
+        let mut fast_path_verification_error: Option<String> = None;
 
         let (materialization_path, fused_tree_oid, fused_quarantine_dir) = if fast_merge.clean {
-            (
-                FusionMaterializationPath::MergeTreeStreamFastPath,
-                fast_merge.tree_oid.clone(),
-                Some(shared_quarantine.path().to_path_buf()),
-            )
+            let fast_oid = fast_merge.tree_oid.clone();
+            let differs_from_top_single = fast_oid.is_some() && fast_oid != top_single_tree_oid;
+            if differs_from_top_single {
+                let fused_oid = fast_oid.as_deref().unwrap_or_default();
+                match (trust, verifier.as_deref_mut()) {
+                    (Some(trust_policy), Some(verifier_fn)) => {
+                        match trust_policy.require_trusted(&repo) {
+                            Ok(()) => {
+                                let verify_result = ScratchWorktreeGuard::checkout(
+                                    &repo,
+                                    fused_oid,
+                                    Some(shared_quarantine.path()),
+                                )
+                                .map_err(|e| e.to_string())
+                                .and_then(|scratch| verifier_fn(scratch.path(), "fused"));
+
+                                match verify_result {
+                                    Ok(()) => {
+                                        fast_path_verified = true;
+                                        (
+                                            FusionMaterializationPath::MergeTreeStreamFastPath,
+                                            fast_oid,
+                                            Some(shared_quarantine.path().to_path_buf()),
+                                        )
+                                    }
+                                    Err(reason) => {
+                                        fast_path_verification_error = Some(reason);
+                                        (
+                                            FusionMaterializationPath::SingleCandidateFallback,
+                                            top_single_tree_oid.clone(),
+                                            None,
+                                        )
+                                    }
+                                }
+                            }
+                            Err(untrusted) => {
+                                fast_path_verification_error = Some(untrusted.to_string());
+                                (
+                                    FusionMaterializationPath::MergeTreeStreamFastPathUnverified,
+                                    fast_oid,
+                                    Some(shared_quarantine.path().to_path_buf()),
+                                )
+                            }
+                        }
+                    }
+                    _ => {
+                        fast_path_verification_error = Some(
+                            "post-fusion scratch verification skipped: explicit TrustPolicy and verifier required"
+                                .to_string(),
+                        );
+                        (
+                            FusionMaterializationPath::MergeTreeStreamFastPathUnverified,
+                            fast_oid,
+                            Some(shared_quarantine.path().to_path_buf()),
+                        )
+                    }
+                }
+            } else {
+                (
+                    FusionMaterializationPath::MergeTreeStreamFastPath,
+                    fast_oid,
+                    Some(shared_quarantine.path().to_path_buf()),
+                )
+            }
         } else {
             // `merge-tree` reported conflicts: run deterministic edit-atom ECF and
             // invoke `materialize_fused_atoms_quarantined` only if ECF resolves them.
@@ -2391,53 +2530,55 @@ impl BestOfNCoordinator {
 
         // Requirement 8: trigger opt-in cross-candidate test execution only when
         // >= 2 candidates pass base CI or when the fused candidate differs from
-        // the top single candidate.
+        // the top single candidate, and only under an explicitly trusted policy.
         let should_cross_verify = passing_base_ci_count >= 2 || fused_differs_from_top_single;
         let mut cross_verification_triggered = false;
         let mut cross_verification = None;
 
         if should_cross_verify {
             if let (Some(trust_policy), Some(verifier_fn)) = (trust, verifier.as_deref_mut()) {
-                let patches = match parsed_patches {
-                    Some(p) => p,
-                    None => {
-                        build_candidate_patches(
-                            &repo,
-                            &race.base_oid,
-                            &eligible,
-                            shared_quarantine.path(),
-                            &alternates,
-                        )?
-                        .0
-                    }
-                };
-                let mut solution_trees: Vec<(String, String, Option<PathBuf>)> = Vec::new();
-                for (cand, tree_oid) in &eligible {
-                    solution_trees.push((
-                        cand.id.clone(),
-                        tree_oid.clone(),
-                        Some(shared_quarantine.path().to_path_buf()),
-                    ));
-                }
-                if fused_differs_from_top_single {
-                    if let Some(ref fused_oid) = fused_tree_oid {
+                if trust_policy.require_trusted(&repo).is_ok() {
+                    let patches = match parsed_patches {
+                        Some(p) => p,
+                        None => {
+                            build_candidate_patches(
+                                &repo,
+                                &race.base_oid,
+                                &eligible,
+                                shared_quarantine.path(),
+                                &alternates,
+                            )?
+                            .0
+                        }
+                    };
+                    let mut solution_trees: Vec<(String, String, Option<PathBuf>)> = Vec::new();
+                    for (cand, tree_oid) in &eligible {
                         solution_trees.push((
-                            "fused".to_string(),
-                            fused_oid.clone(),
-                            fused_quarantine_dir.clone(),
+                            cand.id.clone(),
+                            tree_oid.clone(),
+                            Some(shared_quarantine.path().to_path_buf()),
                         ));
                     }
+                    if fused_differs_from_top_single {
+                        if let Some(ref fused_oid) = fused_tree_oid {
+                            solution_trees.push((
+                                "fused".to_string(),
+                                fused_oid.clone(),
+                                fused_quarantine_dir.clone(),
+                            ));
+                        }
+                    }
+                    let dual_matrix = run_cross_verification(
+                        &repo,
+                        trust_policy,
+                        &patches,
+                        &solution_trees,
+                        verifier_fn,
+                    )
+                    .map_err(|e| CommandError::plain(e.to_string()))?;
+                    cross_verification_triggered = true;
+                    cross_verification = Some(dual_matrix);
                 }
-                let dual_matrix = run_cross_verification(
-                    &repo,
-                    trust_policy,
-                    &patches,
-                    &solution_trees,
-                    verifier_fn,
-                )
-                .map_err(|e| CommandError::plain(e.to_string()))?;
-                cross_verification_triggered = true;
-                cross_verification = Some(dual_matrix);
             }
         }
 
@@ -2449,6 +2590,7 @@ impl BestOfNCoordinator {
             race_id: race.id,
             base_oid: race.base_oid,
             candidate_ids,
+            skipped_candidates,
             materialization_path,
             fused_tree_oid,
             top_single_candidate_id,
@@ -2457,6 +2599,8 @@ impl BestOfNCoordinator {
             merge_tree_steps,
             merge_tree_conflict_paths,
             ecf_plan,
+            fast_path_verified,
+            fast_path_verification_error,
             cross_verification_triggered,
             cross_verification,
             fast_path_elapsed_ms,
@@ -2827,6 +2971,38 @@ fn fully_retired(retired: &[RetiredCandidateOutcome]) -> HashSet<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateTrustExclusion {
+    Retired,
+    OwnChecks,
+    Failed,
+    VerificationFailed,
+}
+
+/// Shared candidate trust predicate used by both `build_comparison_matrix` and
+/// Study 007 `evaluate_race_fusion` so untrusted lanes (`Retired`, `Failed`,
+/// `own_checks.is_some()`, or verified `all_passed == false`) are excluded
+/// consistently before winner selection or tree resolution.
+fn candidate_trust_exclusion(
+    status: CandidateStatus,
+    own_checks: Option<&str>,
+    ci_all_passed: Option<bool>,
+) -> Option<CandidateTrustExclusion> {
+    if status == CandidateStatus::Retired {
+        return Some(CandidateTrustExclusion::Retired);
+    }
+    if own_checks.is_some() {
+        return Some(CandidateTrustExclusion::OwnChecks);
+    }
+    if status == CandidateStatus::Failed {
+        return Some(CandidateTrustExclusion::Failed);
+    }
+    if ci_all_passed == Some(false) {
+        return Some(CandidateTrustExclusion::VerificationFailed);
+    }
+    None
+}
+
 fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
     let mut rows: Vec<ComparisonRow> = race
         .candidates
@@ -2873,9 +3049,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
     let recommended_winner_id = rows
         .iter()
         .find(|r| {
-            r.status != CandidateStatus::Failed
-                && r.status != CandidateStatus::Retired
-                && r.own_checks.is_none()
+            candidate_trust_exclusion(r.status, r.own_checks.as_deref(), r.ci_passed).is_none()
         })
         .map(|r| r.candidate_id.clone());
 
