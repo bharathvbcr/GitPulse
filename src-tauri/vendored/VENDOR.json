@@ -404,6 +404,7 @@
         "dependencies.regex from the workspace",
         "dependencies.toml from the workspace",
         "dependencies.anyhow from the workspace",
+        "dependencies.sha2 from the workspace",
         "dependencies.tree-sitter from the workspace",
         "dependencies.tree-sitter-language from the workspace",
         "dependencies.tree-sitter-python from the workspace",
@@ -442,7 +443,7 @@
         "target.'cfg(unix)'.dependencies.libc from the workspace"
       ],
       "files": {
-        "Cargo.toml": "7342f302a6310648136e50126cc2db2859aec30710217f448d8e76ee842789f8",
+        "Cargo.toml": "8bcea5d66b8baade3114c6e0fbe3bddaf00a79f358bf87b24ad141aa0fe25358",
         "build.rs": "a240c6c0ef1bec890063ad5e71a21889edf0b26aa2de11e8708966222b9df582",
         "src/agent_text.rs": "ee2b869ed4a768b3adda6816111e0fd1319a40afc1b8d986ca9e469b9d0ca901",
         "src/androidmanifest.rs": "cadc69ef58a9a5842929b72020c51141fd46f86f04e8f56f9a2c77d5b00e311d",
@@ -539,7 +540,7 @@
         "src/notebook.rs": "d45e539442120516a952b373b4b14e538f66fae33f06950eb7fb63b79c1b2332",
         "src/packages.rs": "35270a498f49f322d48f2d216a296af087bcf46126e396ddaa3ff9039d9c87c2",
         "src/parse_repair.rs": "f33ab98fc4635eb3cd617b37c64f649218b625ff7bc684e7be983693087f434d",
-        "src/paths.rs": "522e9af0d0ec0f8203c895fe6b9190abcd584ccf2305fa09e2c2b421a9adb493",
+        "src/paths.rs": "6ca36a5d93600138df372b139aaf091b71f392369d8be05bcdbcd3ccacc4c2c3",
         "src/process.rs": "980dfcb77fd3a1c5f2f87bd12bc1f8112df63e99f220ff6f97eee231945045fb",
         "src/progress.rs": "fbff48599312b685349a379bc4233d7879bc3a9c79c1d75c61381e9b3ac3c096",
         "src/pyfacts.rs": "2ebea1b7fd17687dc6830e09c0265ec72da1b462613e009a4134dc4f403c719f",
