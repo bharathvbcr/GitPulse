@@ -23,6 +23,10 @@ export function makeKey(): TestKey {
   return { pubkey, keyId, privateKey };
 }
 
+/** Update metadata for a stub draft; `payloadSha256` is the hash it pins for each payload. */
+export const stubUpdateMeta = (version: string, payloadSha256: (file: string) => string) =>
+  Buffer.from(serializeUpdateMeta(buildUpdateMeta({ version, notes: "notes", payloadSha256 })), "utf8");
+
 /** The .sig text the CLI writes: base64 of a minisign signature box. */
 export function minisign(
   key: { keyId: Buffer; privateKey: KeyObject },

@@ -9,8 +9,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, expectedUploadNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedUploadNames, supplementNames, updateMetaName } from "./check-release-assets.mjs";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
+import { stubUpdateMeta } from "./release-fakes";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -527,7 +528,9 @@ function boundedCallsInFinalize(): number {
   const supplements = supplementNames("1.2.3");
   const checksumsName = supplements.checksums;
   const excludedFromSums = new Set([supplements.checksums, supplements.checksumsBundle, supplements.spdxBundle, supplements.cargoBundle, supplements.suiteLockBundle]);
-  const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
+  const plainBytes = (name: string) => Buffer.from(`bytes:${name}`);
+  const metaBytes = stubUpdateMeta("1.2.3", (file) => createHash("sha256").update(plainBytes(file)).digest("hex"));
+  const rawBytes = (name: string) => (name === updateMetaName("1.2.3") ? metaBytes : plainBytes(name));
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
@@ -965,31 +968,14 @@ else {
       }
     });
 
-    it("merges desktop assets onto a headless-published release without clobbering published Linux musl archives", () => {
-      const muslX64 = `waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`;
-      const muslArm64 = `waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`;
-      const sums = `Waylode_${version}_SHA256SUMS.txt`;
-      const asc = `Waylode_${version}_SHA256SUMS.txt.asc`;
-      const run = publish({
-        draft: false,
-        assets: [
-          { id: 401, name: muslX64 },
-          { id: 402, name: muslArm64 },
-          { id: 403, name: sums },
-          { id: 404, name: asc },
-          { id: 405, name: "stale-desktop.tmp" },
-        ],
-      });
-      expect(run.result.status, run.output).toBe(0);
-      expect(run.targets("DELETE")).toEqual(["405"]);
-      expect(run.targets("POST")).not.toContain(muslX64);
-      expect(run.targets("POST")).not.toContain(muslArm64);
-      expect(run.targets("POST")).toHaveLength(uploads.length - 2);
-      const finalNames = run.left.map((asset) => asset.name);
-      expect(finalNames).toContain(muslX64);
-      expect(finalNames).toContain(muslArm64);
-      expect(finalNames).toContain(sums);
-      expect(finalNames).toContain(asc);
+    it("touches nothing on a published release that already holds the Linux musl suites", () => {
+      const suites = uploads.filter((name) => /^waylode-suite-.*-linux-musl\.tar\.gz$/.test(name));
+      expect(suites).toHaveLength(2);
+      const run = publish({ draft: false, assets: suites.map((name, index) => ({ id: 401 + index, name })) });
+      expect(run.result.status).not.toBe(0);
+      expect(run.output).toContain("Refusing upload: draft=false");
+      expect(run.targets("DELETE")).toEqual([]);
+      expect(run.targets("POST")).toEqual([]);
     });
   });
 });

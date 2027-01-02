@@ -544,8 +544,7 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
 
   // headless-release.yml: tag-only release workflow publishing :latest on stable refs/tags/v*
   // (excluding prereleases with `-`, never gated on is_default_branch), attesting build provenance,
-  // build/sign/publish static Linux musl waylode-suite archives with tag-commit verification, and
-  // without retired gnu archive uploads.
+  // and without archive uploads or a GitHub release.
   if (/^\s*pull_request:/m.test(headlessWf)) {
     violations.push(".github/workflows/headless-release.yml must not trigger on pull_request");
   }
@@ -567,14 +566,16 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   if (headlessWf.includes("waylode-headless-*.tar.gz") || headlessWf.includes("package-headless-linux.sh")) {
     violations.push(".github/workflows/headless-release.yml must not upload redundant gnu archives");
   }
-  if (!headlessWf.includes('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"')) {
-    violations.push(".github/workflows/headless-release.yml does not package waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}");
+  // Two builds of one archive name never have the same bytes, so release.yml alone builds, signs and
+  // uploads the suite, onto a draft. What this workflow publishes comes from a commit CI passed.
+  if (headlessWf.includes("waylode-suite-") || headlessWf.includes("unknown-linux-musl")) {
+    violations.push(".github/workflows/headless-release.yml must not build the waylode-suite archives, which release.yml owns");
   }
-  if (!headlessWf.includes("scripts/start-packed-programs.sh")) {
-    violations.push(".github/workflows/headless-release.yml must run scripts/start-packed-programs.sh smoke test");
+  if (/contents:\s*write|releases\/|gh release|GPG_PRIVATE_KEY|environment:/.test(headlessWf)) {
+    violations.push(".github/workflows/headless-release.yml must not write a GitHub release or sign one");
   }
-  if (!headlessWf.includes("environment: release-signing") || !headlessWf.includes("GPG_PRIVATE_KEY") || !headlessWf.includes("docs/security/WAYLODE_RELEASE_GPG.asc")) {
-    violations.push(".github/workflows/headless-release.yml must sign SHA256SUMS in environment release-signing and verify against docs/security/WAYLODE_RELEASE_GPG.asc");
+  if (!headlessWf.includes("run: node scripts/release-state.mjs ready") || !/\n  oci-image:\n(?:    .*\n)*?    needs: \[preflight\]\n/.test(headlessWf)) {
+    violations.push(".github/workflows/headless-release.yml must require green CI (release-state.mjs ready) before it publishes an image");
   }
   if (!headlessWf.includes("git ls-remote --exit-code origin")) {
     violations.push(".github/workflows/headless-release.yml must verify remote refs/tags/<tag> resolves to the preflight commit");
@@ -594,14 +595,11 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     violations.push(".github/workflows/headless-pr.yml must not grant any write permissions");
   }
 
-  // release.yml and headless-release.yml: static Linux musl waylode-suite archives and SHA256SUMS.
+  // release.yml: static Linux musl waylode-suite archives and SHA256SUMS.
   const linuxMuslTargets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
   for (const target of linuxMuslTargets) {
     if (!Object.hasOwn(PLATFORM_SUITE_ARCHIVES, target)) {
       violations.push(`PLATFORM_SUITE_ARCHIVES missing Linux musl target ${target}`);
-    }
-    if (!headlessWf.includes(target)) {
-      violations.push(`.github/workflows/headless-release.yml missing Linux musl suite target ${target}`);
     }
     if (!releaseWf.includes(target)) {
       violations.push(`.github/workflows/release.yml missing Linux musl suite target ${target}`);
