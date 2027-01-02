@@ -996,6 +996,35 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(emptySums.stderr).toMatch(/checksum file missing or empty/);
   });
 
+  it("bootstrap.sh installs its default release, whose suite archive has no waylode-cred-broker", () => {
+    const s = sandbox();
+    const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+    const version = /^WAYLODE_VERSION="\$\{WAYLODE_VERSION:-v([^}"]+)\}"$/m.exec(readFileSync(bootstrap, "utf8"))?.[1] ?? "";
+    expect(version).not.toBe("");
+    const releaseDir = path.join(s.dir, "releases", `v${version}`);
+    const suiteStage = path.join(s.dir, "suite-stage");
+    const binDir = path.join(s.dir, "out-bin");
+    mkdirSync(releaseDir, { recursive: true });
+    mkdirSync(suiteStage, { recursive: true });
+    const installed = ["wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"];
+    for (const bin of installed) writeFileSync(path.join(suiteStage, bin), `#!/bin/sh\necho "${bin}"\n`, { mode: 0o755 });
+    const suiteArchive = `waylode-suite-${version}-${suiteTarget}.tar.gz`;
+    expect(spawnSync("tar", ["-czf", path.join(releaseDir, suiteArchive), "-C", suiteStage, "."]).status).toBe(0);
+    writeFileSync(
+      path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt`),
+      spawnSync("sha256sum", [suiteArchive], { cwd: releaseDir, encoding: "utf8" }).stdout,
+      "utf8",
+    );
+    const res = spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: `file://${path.join(s.dir, "releases")}` },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    for (const bin of installed) expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
+    expect(existsSync(path.join(binDir, "waylode-cred-broker"))).toBe(false);
+    expect(readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8")).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+  });
+
   it("bootstrap.sh verifies Waylode_<version>_SHA256SUMS.txt.asc when --gpg-key and gpg are provided and fails closed on bad signature", () => {
     const s = sandbox();
     const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";

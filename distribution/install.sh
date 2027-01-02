@@ -148,7 +148,6 @@ case "$OS" in
         ;;
       *) die "unsupported macOS architecture: $ARCH" ;;
     esac
-    SUITE_BINARIES="${SUITE_BINARIES} waylode-cred-broker"
     ;;
   Linux)
     case "$ARCH" in
@@ -156,7 +155,7 @@ case "$OS" in
       arm64|aarch64) TARGET="aarch64-unknown-linux-musl" ;;
       *) die "unsupported Linux architecture: $ARCH" ;;
     esac
-    SUITE_BINARIES="${SUITE_BINARIES} waylode-cred-broker manvi-proxy-bridge"
+    SUITE_BINARIES="${SUITE_BINARIES} manvi-proxy-bridge"
     ;;
   *)
     die "unsupported OS '$OS'; on Windows use distribution/install.ps1"
@@ -777,6 +776,12 @@ while IFS="$TAB" read -r COMP ASSET_NAME ASSET_URL EXPECTED_SHA ASSET_FMT ASSET_
       ;;
   esac
 done < "$PLAN_PATH"
+
+# Releases up to v0.2.0-beta.2 carry no credential broker. A signed lockfile that lists
+# one is held to it above, where the archive is unpacked.
+if [ -x "${STAGE_BIN}/waylode-cred-broker" ]; then
+  SUITE_BINARIES="${SUITE_BINARIES} waylode-cred-broker"
+fi
 
 # Verify all 14 suite binaries were staged before touching $BIN_DIR.
 STAGED_COUNT=0
