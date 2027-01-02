@@ -109,8 +109,8 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     // ---- Copy on a message ----------------------------------------------------
     {
       const copied: string[] = [];
-      const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+      const stubs = (window as unknown as { __gpStubs: { set(key: string, value: unknown): void; clear(key: string): void } }).__gpStubs;
+      stubs.set("clipboard", { writeText: async (text: string) => { copied.push(text); } });
       try {
         const prompt = await until(() => byId("mavi-copy-message"), "a prompt's Copy button");
         const reply = await until(() => byId("mavi-copy-reply"), "a reply's Copy button");
@@ -118,11 +118,10 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
         prompt.click();
         reply.click();
         await until(() => copied.length === 2, "both copies");
-        check("Copy takes a message's own text, and a reply's Markdown source", () => copied.every((text) => text.trim().length > 0), () => copied);
+        check("Copy takes a message's own text, and a reply's Markdown source", () => copied[0] === "Why is the nightly build slow?" && copied[1] === "Most of the time is the uncached Docker layer for `node_modules`.", () => copied);
         await until(() => byLabel("Copied reply"), "the copied mark");
       } finally {
-        if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
-        else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+        stubs.clear("clipboard");
       }
     }
 
