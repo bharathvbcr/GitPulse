@@ -10,12 +10,21 @@
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import SearchCode from "@lucide/svelte/icons/search-code";
   import Undo2 from "@lucide/svelte/icons/undo-2";
+  import Archive from "@lucide/svelte/icons/archive";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, replayCommit, resetKeepTo, startBisectFrom } from "../branches/commitActions";
+  import {
+    createBranchAt,
+    exportArchiveAction,
+    replayCommit,
+    resetKeepTo,
+    startBisectFrom,
+    suggestedArchiveName,
+  } from "../branches/commitActions";
+  import { shortHash } from "../format";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -125,6 +134,13 @@
       filterStore.setSearch(`author:${author}`);
     }
   }
+
+  async function exportArchiveHere() {
+    const id = row.id;
+    const repoPath = $repoStore.currentPath;
+    onClose();
+    await exportArchiveAction(id, suggestedArchiveName(repoPath, shortHash(id)));
+  }
 </script>
 
 {#if open}
@@ -231,6 +247,16 @@
     >
       <Filter size={12} class="text-textMuted" />
       <span>Filter by this author</span>
+    </button>
+    <div class="gp-menu-sep" role="separator"></div>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void exportArchiveHere()}
+    >
+      <Archive size={12} class="text-textMuted" />
+      <span>Export archive…</span>
     </button>
   </div>
 {/if}

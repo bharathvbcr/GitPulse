@@ -1119,6 +1119,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_auto_resolve_conflict,
             cmd_auto_resolve_all_conflicts,
             cmd_save_export,
+            cmd_export_archive,
             cmd_preview_conflict,
             cmd_get_mergetool_config,
             cmd_launch_mergetool,
