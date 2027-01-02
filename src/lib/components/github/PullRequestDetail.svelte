@@ -1036,6 +1036,13 @@
   let tablist = $state<HTMLElement | null>(null);
   /** The conversation is read when its tab is first opened, and then kept. */
   let conversationOpened = $state(false);
+  /** The files tab stays mounted after first open so AI and Manvi reviews survive tab switches. */
+  let filesOpened = $state(false);
+  /**
+   * Counts the visits to the files tab. The diff is made anew on each: its thread
+   * cards read a reply draft once, and the conversation's cards write the same ones.
+   */
+  let filesVisit = $state(0);
   /** Comments GitHub hides that the reader opened, by id. */
   const shownHidden = new SvelteSet<string>();
 
@@ -1669,9 +1676,16 @@
   }
 
   function selectTab(tab: PullRequestTab) {
-    const resolved: PullRequestTab = visibleTabs.includes(tab) ? tab : "overview";
-    activeTab = resolved;
-    if (resolved !== "conversation") return;
+    // A tab the forge does not offer leads to the overview.
+    if (!visibleTabs.includes(tab)) tab = "overview";
+    const from = activeTab;
+    activeTab = tab;
+    if (tab === "files") {
+      if (from !== "files") filesVisit += 1;
+      filesOpened = true;
+      return;
+    }
+    if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
     void loadThreads();
@@ -1694,6 +1708,7 @@
     commitsGuard?.cancel();
     rangeGuard?.cancel();
     conversationOpened = false;
+    filesOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
     includeInlineComments = true;
@@ -2375,7 +2390,7 @@
       {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "files")} aria-labelledby="{tabGroup}-tab-files" hidden={activeTab !== "files"}>
-    {#if activeTab === "files"}
+    {#if filesOpened}
       <!-- Outside the diff: threads are shown nowhere else, and are read on their own. -->
       {#if threadsError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
@@ -2447,6 +2462,7 @@
           />
         {/if}
       {/if}
+      {#key filesVisit}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -2707,6 +2723,7 @@
           onJumpHandled={() => (annotationJumpTarget = null)}
         />
       {/if}
+      {/key}
     {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "overview")} aria-labelledby="{tabGroup}-tab-overview" hidden={activeTab !== "overview"}>
