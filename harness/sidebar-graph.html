@@ -260,6 +260,7 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
   const worst=[0,5,12,20].map(measure);
   check(`thirty lanes say they are cut off, beside ${style} times`,()=>!!clipped());
   check(`and the ${style} time keeps its place (${JSON.stringify(worst[0])})`,()=>worst.every(whole));
+  check(`and the ${style} times share one right-aligned column`,()=>{const cells=[0,5,12,20].map(i=>row(i).querySelector("[data-row-time]")),widths=cells.map(c=>c.getBoundingClientRect().width),rem=parseFloat(getComputedStyle(document.documentElement).fontSize);return cells.every(c=>getComputedStyle(c).textAlign==="right")&&widths.every(w=>Math.abs(w-(style==="absolute"?4.6:3.5)*rem)<=1);});
   check(`and the list does not scroll sideways with ${style} times`,()=>list().scrollWidth<=list().clientWidth+1);
   row(5).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
   check(`and an armed base's badge is whole beside ${style} times`,()=>badgeWhole(5));

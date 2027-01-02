@@ -682,7 +682,7 @@
               {#if !lanesOnly || !(isBase || armed)}
                 <span
                   class="shrink-0 font-mono text-micro opacity-60 group-hover:hidden {lanesOnly
-                    ? `text-right${$interfaceStore.timestampStyle === 'absolute' ? 'w-[4.6rem]' : 'w-14'}`
+                    ? `text-right ${$interfaceStore.timestampStyle === 'absolute' ? 'w-[4.6rem]' : 'w-14'}`
                     : ''}"
                   data-row-time
                 >
