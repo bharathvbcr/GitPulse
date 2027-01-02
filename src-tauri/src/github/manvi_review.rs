@@ -399,8 +399,11 @@ fn read_answer(
         ));
     }
     let budget = &answer["budget"];
-    let spent = budget["settled_nano_usd"]
+    // `settled_nano_usd` adds up every review that shares a ledger; only an older
+    // Manvi, which has no figure for this one alone, falls back to it.
+    let spent = budget["review_nano_usd"]
         .as_u64()
+        .or_else(|| budget["settled_nano_usd"].as_u64())
         .filter(|_| budget["unpriced"] != true);
     Ok(ManviReview {
         number: detail.number,
@@ -920,5 +923,82 @@ mod tests {
         let (result, sent) = run(&gone, &claude(), json!({}));
         assert!(result.is_err());
         assert!(sent.is_none());
+    }
+
+    #[test]
+    fn manvi_fixture_matches_unanchored_ids_and_reads_review_nano_usd() {
+        let pull = pull("last", "changed");
+        let mut reply = answer(&pull, "anthropic_api");
+        reply["review_record"] = json!({
+            "findings": [
+                {
+                    "id": "f-1",
+                    "severity": "high",
+                    "summary": "Missing lock around cache write",
+                    "location": "other.rs:12",
+                    "persona": "security",
+                    "resolution": "open"
+                },
+                {
+                    "id": "f-2",
+                    "severity": "low",
+                    "summary": "Prefer saturating arithmetic",
+                    "location": "src.rs:1",
+                    "persona": "correctness",
+                    "resolution": "open"
+                }
+            ],
+            "reviewers": [
+                {"id": "r-1", "model": "m", "persona": "security", "status": "completed"}
+            ]
+        });
+        reply["unanchored_findings"] = json!(["f-1"]);
+        reply["budget"] = json!({
+            "review_nano_usd": 45_000_000,
+            "settled_nano_usd": 320_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+
+        let review = run(&pull, &claude(), reply.clone()).0.expect("review");
+        assert_eq!(review.warnings, Vec::<String>::new());
+        assert_eq!(review.spent_usd, Some(0.045));
+
+        // An unanchored finding ID that genuinely does not appear in findings still warns.
+        let mut missing_id = reply.clone();
+        missing_id["unanchored_findings"] = json!(["f-1", "f-99"]);
+        let review = run(&pull, &claude(), missing_id).0.expect("review");
+        assert_eq!(
+            review.warnings,
+            vec!["1 finding that Manvi couldn't place on a line is not shown."]
+        );
+
+        // Zero review_nano_usd (e.g. cached/zero-cost run) is valid and must not fall back.
+        let mut zero_cost = reply.clone();
+        zero_cost["budget"] = json!({
+            "review_nano_usd": 0,
+            "settled_nano_usd": 320_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+        let review = run(&pull, &claude(), zero_cost).0.expect("review");
+        assert_eq!(review.spent_usd, Some(0.0));
+
+        // Older Manvi builds without review_nano_usd fall back to settled_nano_usd.
+        let mut legacy_budget = reply.clone();
+        legacy_budget["budget"] = json!({
+            "settled_nano_usd": 120_000_000,
+            "ceiling_nano_usd": 500_000_000
+        });
+        let review = run(&pull, &claude(), legacy_budget).0.expect("review");
+        assert_eq!(review.spent_usd, Some(0.12));
+
+        // Unpriced reviews report no spend even when budget fields are present.
+        let mut unpriced = reply;
+        unpriced["budget"] = json!({
+            "review_nano_usd": 0,
+            "settled_nano_usd": 120_000_000,
+            "unpriced": true
+        });
+        let review = run(&pull, &claude(), unpriced).0.expect("review");
+        assert_eq!(review.spent_usd, None);
     }
 }
