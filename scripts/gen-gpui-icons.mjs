@@ -37,8 +37,12 @@ function importedIcons() {
   return [...names].sort();
 }
 
-/** Follows aliases (`alert-circle` is `circle-alert`) to the drawn shape. */
-function nodesOf(/** @type {string} */ name) {
+/**
+ * Follows aliases (`alert-circle` is `circle-alert`) to the drawn shape.
+ * @param {string} name
+ * @returns {[string, Record<string, string>][]}
+ */
+function nodesOf(name) {
   const index = readFileSync(path.join(ICONS, `${name}.js`), "utf8");
   const drawn = /from "\.\/([a-z0-9-]+)\.svelte"/.exec(index)?.[1];
   if (!drawn) throw new Error(`${name}.js no longer names the file it draws`);
