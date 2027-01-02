@@ -6,7 +6,7 @@ It covers platform packages, signing and quarantine, App Translocation, optional
 and building from source.
 
 <!-- BEGIN GENERATED: gitpulse-wiki-release-status -->
-The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/WayLode/releases) for current downloads.
 <!-- END GENERATED: gitpulse-wiki-release-status -->
 
 From beta.2 there are macOS, Windows and Linux installers; the Windows installers are not code-signed, and Windows and Linux have had no person-driven testing (one scripted Windows 11 x64 run; see the install guide). Betas are tagged `vX.Y.Z-beta.N` and stable releases `vX.Y.Z`; see

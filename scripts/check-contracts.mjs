@@ -11,6 +11,8 @@
  * 4. `src-tauri/src/mcp/devmap_parity.rs` `TOOL_NAMES` is a subset of `packages/shared-contracts/devmap-tools.json`.
  * 5. `src-tauri/src/harness/protocol.rs` `PROTOCOL_VERSION` matches `packages/shared-contracts/serve.ops.schema.json`.
  * 6. `src-tauri/tauri.conf.json` bundles `../packages/shared-contracts/manifest.json` as `contracts/manifest.json`.
+ * 7. `protocols/release-train/v1.json` `repositories.GitPulse.repo` matches `src-tauri/Cargo.toml`
+ *    `package.repository` and every expanded `required_assets` entry exists in `expectedAssetNames()`.
  */
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -22,6 +24,7 @@ import {
   verifyManifest,
   verifyReleaseTrainManifest,
 } from "../packages/shared-contracts/index.mjs";
+import { expectedAssetNames } from "./check-release-assets.mjs";
 import { gitpulseToolNames } from "./check-schema-parity.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,6 +42,44 @@ function rustConst(src, name) {
   const m = re.exec(src);
   if (!m) return null;
   return m[1] !== undefined ? Number(m[1]) : m[2];
+}
+
+/**
+ * Extracts the GitHub `owner/repo` slug from `[package] repository = "..."` in Cargo.toml.
+ * @param {string} cargoToml
+ * @returns {string | null}
+ */
+function cargoRepositorySlug(cargoToml) {
+  const lines = cargoToml.replace(/\r\n/g, "\n").split("\n");
+  let inPackage = false;
+  let repoUrl = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[")) {
+      if (inPackage) break;
+      inPackage = trimmed === "[package]";
+      continue;
+    }
+    if (!inPackage) continue;
+    const repoMatch = /^repository\s*=\s*"([^"]+)"\s*$/.exec(trimmed);
+    if (repoMatch) {
+      repoUrl = repoMatch[1].trim();
+      break;
+    }
+  }
+  if (!repoUrl) return null;
+  const slugMatch = /^https?:\/\/github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?\/?$/i.exec(repoUrl);
+  return slugMatch ? slugMatch[1] : null;
+}
+
+/**
+ * @param {string} pattern
+ * @param {string} tag
+ * @returns {string}
+ */
+function expandReleaseAssetPattern(pattern, tag) {
+  const version = tag.startsWith("v") ? tag.slice(1) : tag;
+  return pattern.replaceAll("{tag}", tag).replaceAll("{version}", version);
 }
 
 /**
@@ -139,10 +180,51 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     }
   }
 
+  const repoReleaseTrainPath = path.join(root, "protocols", "release-train", "v1.json");
   const releaseTrainResult = verifyReleaseTrainManifest(pkgDir, {
-    repoReleaseTrainPath: path.join(root, "protocols", "release-train", "v1.json"),
+    repoReleaseTrainPath,
   });
   errors.push(...releaseTrainResult.errors);
+
+  // Verify release-train/v1.json parity against WayLode's Cargo.toml repo identity
+  // and check-release-assets.mjs expectedAssetNames().
+  if (existsSync(repoReleaseTrainPath)) {
+    const train = JSON.parse(readFileSync(repoReleaseTrainPath, "utf8"));
+    const gpEntry = train?.repositories?.GitPulse;
+    if (!gpEntry || typeof gpEntry !== "object") {
+      errors.push("protocols/release-train/v1.json: missing repositories.GitPulse entry");
+    } else {
+      const cargoTomlPath = path.join(root, "src-tauri", "Cargo.toml");
+      if (!existsSync(cargoTomlPath)) {
+        errors.push("missing src-tauri/Cargo.toml");
+      } else {
+        const cargoSlug = cargoRepositorySlug(readFileSync(cargoTomlPath, "utf8"));
+        if (!cargoSlug) {
+          errors.push("src-tauri/Cargo.toml: could not parse GitHub owner/repo from [package].repository");
+        } else if (gpEntry.repo !== cargoSlug) {
+          errors.push(
+            `protocols/release-train/v1.json: repositories.GitPulse.repo is ${JSON.stringify(gpEntry.repo)}, but src-tauri/Cargo.toml declares ${JSON.stringify(cargoSlug)}`,
+          );
+        }
+      }
+
+      const targetTag = typeof gpEntry.target_tag === "string" ? gpEntry.target_tag.trim() : "";
+      if (!targetTag) {
+        errors.push("protocols/release-train/v1.json: repositories.GitPulse.target_tag is missing");
+      } else {
+        const version = targetTag.startsWith("v") ? targetTag.slice(1) : targetTag;
+        const expectedSet = new Set(expectedAssetNames(version));
+        const requiredPatterns = Array.isArray(gpEntry.required_assets) ? gpEntry.required_assets : [];
+        const expanded = requiredPatterns.map((pat) => expandReleaseAssetPattern(String(pat), targetTag));
+        const missing = expanded.filter((name) => !expectedSet.has(name));
+        if (missing.length > 0) {
+          errors.push(
+            `protocols/release-train/v1.json: repositories.GitPulse.required_assets contains asset(s) absent from scripts/check-release-assets.mjs expectedAssetNames(${JSON.stringify(version)}): ${missing.join(", ")}`,
+          );
+        }
+      }
+    }
+  }
 
   // Verify compat.rs derives COMPAT_MANIFEST_DIGEST from build.rs rather than hardcoding a hex digest
   const compatPath = path.join(root, "src-tauri", "src", "tool_install", "compat.rs");

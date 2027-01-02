@@ -87,7 +87,7 @@
       }
     },
     "GitPulse": {
-      "repo": "bharathvbcr/GitPulse",
+      "repo": "bharathvbcr/WayLode",
       "display_name": "Waylode",
       "published_tag": "v0.2.0-beta.1",
       "target_tag": "v0.2.0-beta.2",
@@ -102,8 +102,8 @@
       "published_assets_complete": false,
       "published_installers_available": true,
       "required_assets": [
-        "Waylode_{version}_universal.dmg",
-        "Waylode_{version}_universal.app.tar.gz",
+        "Waylode_{version}_aarch64.dmg",
+        "Waylode_{version}_aarch64.app.tar.gz",
         "Waylode_{version}_x64_en-US.msi",
         "Waylode_{version}_x64-setup.exe",
         "Waylode_{version}_amd64.deb",
