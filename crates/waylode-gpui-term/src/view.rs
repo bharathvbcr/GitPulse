@@ -1423,6 +1423,38 @@ enum SelectionDragMode {
     Line(SelectionRange),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncExpiryAction {
+    /// No synchronized update is open; cancel any armed timer.
+    Clear,
+    /// The open synchronized update has already reached its deadline; expire now.
+    ExpireNow,
+    /// A timer is already armed for the active deadline; keep it running.
+    KeepArmed,
+    /// Arm (or replace) a timer for the active deadline after `delay`.
+    Arm { deadline: Instant, delay: Duration },
+}
+
+fn plan_sync_expiry(
+    deadline: Option<Instant>,
+    armed_deadline: Option<Instant>,
+    now: Instant,
+) -> SyncExpiryAction {
+    let Some(deadline) = deadline else {
+        return SyncExpiryAction::Clear;
+    };
+    if deadline <= now {
+        return SyncExpiryAction::ExpireNow;
+    }
+    if armed_deadline == Some(deadline) {
+        return SyncExpiryAction::KeepArmed;
+    }
+    SyncExpiryAction::Arm {
+        deadline,
+        delay: deadline.saturating_duration_since(now),
+    }
+}
+
 /// GPUI view owning a `TerminalPaneState`, explicit monospace font configuration,
 /// bounded shaped-cell cache, focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
@@ -1434,6 +1466,7 @@ pub struct TerminalPaneView {
     pty_resize: PtyResizeCallback,
     resize_controller: ResizeController,
     pending_resize_flush: Option<Task<()>>,
+    pending_sync_expiry: Option<(Instant, Task<()>)>,
     selection_drag: Option<SelectionDragMode>,
     mouse_reported_down: Option<MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
@@ -1531,7 +1564,13 @@ impl TerminalPaneView {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .session_ended;
-                    if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                    if this
+                        .update(cx, |view, cx| {
+                            view.schedule_sync_expiry(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     if exit_on_session_end && ended {
@@ -1545,7 +1584,7 @@ impl TerminalPaneView {
             })
             .detach();
         }
-        Self {
+        let mut view = Self {
             state,
             font_config,
             shaped_cell_cache: Rc::new(RefCell::new(ShapedCellCache::new(
@@ -1560,12 +1599,59 @@ impl TerminalPaneView {
                 Duration::from_millis(PTY_RESIZE_DEBOUNCE_MS),
             ),
             pending_resize_flush: None,
+            pending_sync_expiry: None,
             selection_drag: None,
             mouse_reported_down: None,
             last_mouse_cell: None,
             last_bounds: Bounds::default(),
             scroll_pixel_remainder: 0.0,
             last_scroll_alt_screen: initial_alt_screen,
+        };
+        view.schedule_sync_expiry(cx);
+        view
+    }
+
+    fn schedule_sync_expiry(&mut self, cx: &mut Context<Self>) {
+        let deadline = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.sync_deadline()
+        };
+        let armed_deadline = self.pending_sync_expiry.as_ref().map(|(d, _)| *d);
+        let now = Instant::now();
+        match plan_sync_expiry(deadline, armed_deadline, now) {
+            SyncExpiryAction::Clear => {
+                self.pending_sync_expiry = None;
+            }
+            SyncExpiryAction::KeepArmed => {}
+            SyncExpiryAction::ExpireNow => {
+                self.pending_sync_expiry = None;
+                let flushed = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.expire_sync(now)
+                };
+                if flushed {
+                    cx.notify();
+                }
+            }
+            SyncExpiryAction::Arm { deadline, delay } => {
+                self.pending_sync_expiry = Some((
+                    deadline,
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.pending_sync_expiry = None;
+                            let flushed = {
+                                let mut st = view.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.expire_sync(Instant::now())
+                            };
+                            if flushed {
+                                cx.notify();
+                            }
+                            view.schedule_sync_expiry(cx);
+                        });
+                    }),
+                ));
+            }
         }
     }
 
@@ -3435,5 +3521,78 @@ mod tests {
         assert_eq!(encode_alt_screen_scroll(false, false), b"\x1b[B");
         assert_eq!(encode_alt_screen_scroll(true, true), b"\x1bOA");
         assert_eq!(encode_alt_screen_scroll(false, true), b"\x1bOB");
+    }
+
+    #[test]
+    fn sync_expiry_planner_arms_reuses_replaces_expires_and_clears() {
+        let now = Instant::now();
+        let d1 = now + Duration::from_millis(120);
+        let d2 = now + Duration::from_millis(240);
+
+        // No open synchronized update -> clear any armed timer.
+        assert_eq!(plan_sync_expiry(None, None, now), SyncExpiryAction::Clear);
+        assert_eq!(
+            plan_sync_expiry(None, Some(d1), now),
+            SyncExpiryAction::Clear
+        );
+
+        // Unarmed future deadline -> arm timer for remaining duration.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), None, now),
+            SyncExpiryAction::Arm {
+                deadline: d1,
+                delay: Duration::from_millis(120),
+            }
+        );
+
+        // Same deadline already armed -> keep existing timer without respawning.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), Some(d1), now + Duration::from_millis(10)),
+            SyncExpiryAction::KeepArmed
+        );
+
+        // Newer deadline replaces the previous timer.
+        assert_eq!(
+            plan_sync_expiry(Some(d2), Some(d1), now),
+            SyncExpiryAction::Arm {
+                deadline: d2,
+                delay: Duration::from_millis(240),
+            }
+        );
+
+        // Deadline at or before now -> expire immediately.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), Some(d1), d1),
+            SyncExpiryAction::ExpireNow
+        );
+        assert_eq!(
+            plan_sync_expiry(Some(d1), None, d1 + Duration::from_millis(5)),
+            SyncExpiryAction::ExpireNow
+        );
+    }
+
+    #[test]
+    fn sync_expiry_planner_tracks_unclosed_replay_and_normal_esu_cleanup() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+
+        // Attach replay ending with an unclosed BSU arms a timer on view init.
+        pane.feed_replay(b"\x1b[?2026hreplayed-held");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed replay BSU must report a deadline");
+        let now = Instant::now();
+        assert!(matches!(
+            plan_sync_expiry(Some(deadline), None, now),
+            SyncExpiryAction::Arm { .. } | SyncExpiryAction::ExpireNow
+        ));
+
+        // Receiving ESU before timer fires clears the deadline and makes expiry a no-op.
+        pane.feed(b"\x1b[?2026l");
+        assert_eq!(
+            plan_sync_expiry(pane.sync_deadline(), Some(deadline), Instant::now()),
+            SyncExpiryAction::Clear
+        );
+        assert!(!pane.expire_sync(deadline));
+        assert!(pane.visible_lines().join("\n").contains("replayed-held"));
     }
 }

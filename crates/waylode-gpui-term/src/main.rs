@@ -265,6 +265,7 @@ fn main() {
                             }
                             HostFrame::Loss { loss } if loss.id == session_id => {
                                 let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.stop_sync();
                                 st.session_status = Some(format!("Output loss: {}", loss.message));
                             }
                             _ => {}
@@ -330,6 +331,7 @@ fn main() {
                                     {
                                         let mut st =
                                             reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                        st.stop_sync();
                                         st.session_status =
                                             Some(format!("Output loss: {}", loss.message));
                                     }
@@ -341,6 +343,7 @@ fn main() {
                                     {
                                         let mut st =
                                             reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                        st.stop_sync();
                                         st.session_ended = true;
                                         st.session_status = Some("Session ended".to_owned());
                                     }
@@ -355,6 +358,7 @@ fn main() {
                                     {
                                         let mut st =
                                             reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                        st.stop_sync();
                                         st.session_ended = true;
                                         let detail = match ended.payload.exit_code {
                                             Some(code) => format!("Session exited (code {code})"),
@@ -378,6 +382,7 @@ fn main() {
                                     {
                                         let mut st =
                                             reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                        st.stop_sync();
                                         st.session_ended = true;
                                         if st.session_status.is_none() {
                                             st.session_status =
