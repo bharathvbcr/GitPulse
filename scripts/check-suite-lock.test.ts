@@ -10,6 +10,7 @@ import {
   LINUX_SUITE_BINARIES,
   REQUIRED_TARGETS,
   SUITE_BINARIES,
+  UNIX_SUITE_BINARIES,
   buildSuiteLock,
   checkRepositorySuiteLock,
   expectedSuiteBinaries,
@@ -48,16 +49,23 @@ describe("suite-lock.json contract and validator", () => {
     expect(SUITE_BINARIES).toContain("waylode-rustc");
     expect(SUITE_BINARIES).toContain("dc-compat");
     expect(LINUX_SUITE_BINARIES).toEqual(["manvi-proxy-bridge"]);
+    expect(UNIX_SUITE_BINARIES).toEqual(["waylode-cred-broker"]);
     expect(REQUIRED_TARGETS).toHaveLength(5);
     expect(REQUIRED_TARGETS.filter((target) => target.endsWith("-apple-darwin"))).toEqual(["aarch64-apple-darwin"]);
     for (const target of REQUIRED_TARGETS) {
       const bins = lock.targets[target].assets[0].binaries;
       if (target.includes("linux")) {
-        expect(bins).toHaveLength(17);
+        expect(bins).toHaveLength(18);
         expect(bins).toContain("manvi-proxy-bridge");
+        expect(bins).toContain("waylode-cred-broker");
+      } else if (target.includes("darwin")) {
+        expect(bins).toHaveLength(17);
+        expect(bins).toContain("waylode-cred-broker");
+        expect(bins).not.toContain("manvi-proxy-bridge");
       } else {
         expect(bins).toHaveLength(16);
         expect(bins).not.toContain("manvi-proxy-bridge");
+        expect(bins).not.toContain("waylode-cred-broker");
       }
       expect(bins).toEqual(expectedSuiteBinaries(target));
     }
@@ -134,9 +142,28 @@ describe("suite-lock.json contract and validator", () => {
     ).toBe(true);
 
     const extraBridge = makeValidLock();
-    extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES, "manvi-proxy-bridge"];
+    extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [
+      ...SUITE_BINARIES,
+      ...UNIX_SUITE_BINARIES,
+      "manvi-proxy-bridge",
+    ];
     expect(
       validateSuiteLock(extraBridge).some((e) => e.includes('unexpected binary "manvi-proxy-bridge"')),
+    ).toBe(true);
+
+    const missingBrokerDarwin = makeValidLock();
+    missingBrokerDarwin.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES];
+    expect(
+      validateSuiteLock(missingBrokerDarwin).some((e) => e.includes('missing required suite binary "waylode-cred-broker"')),
+    ).toBe(true);
+
+    const extraBrokerWindows = makeValidLock();
+    extraBrokerWindows.targets["x86_64-pc-windows-msvc"].assets[0].binaries = [
+      ...SUITE_BINARIES,
+      "waylode-cred-broker",
+    ];
+    expect(
+      validateSuiteLock(extraBrokerWindows).some((e) => e.includes('unexpected binary "waylode-cred-broker"')),
     ).toBe(true);
   });
 

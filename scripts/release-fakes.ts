@@ -4,7 +4,7 @@
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { expectedStagedNames, expectedUploadNames, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
+import { expectedSigningStageNames, expectedUploadNames, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
 import { RELEASE_REPO, ROLLING_TAG, type Gh } from "./publish-channel-manifests.mjs";
 import { notesFor } from "./release-inputs.mjs";
 import { buildUpdateMeta, serializeUpdateMeta } from "./sign-updater-assets.mjs";
@@ -143,7 +143,7 @@ export function addSignedRelease(g: ReturnType<typeof fakeGitHub>, key: TestKey,
   const { notes } = notesFor({ version, changelog: null, body });
   const bytes = (name: string) => `bytes of ${name}`;
   const assets = new Map<string, string>();
-  for (const name of expectedStagedNames(version)) assets.set(name, bytes(name));
+  for (const name of expectedSigningStageNames(version)) assets.set(name, bytes(name));
   for (const name of signedInstallerNames(version)) {
     assets.set(`${name}.sig`, minisign(key, name, version, { data: Buffer.from(bytes(name)) }));
   }

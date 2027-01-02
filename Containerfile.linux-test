@@ -22,6 +22,7 @@ ARG DEVMAP_REV=27c90537784459162d8a12a1540f0f12253b1ba6
 ARG MANVI_REV=925739751859a4db57bb4d8ffdb4d2756b856e4e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap \
     ca-certificates \
     curl \
     gnupg \
@@ -50,7 +51,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     fonts-liberation \
     fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/bwrap
 
 # Install Git >= 2.36 (currently 2.56.x) from the official Launchpad git-core PPA
 # using its pinned signing key. Stock Ubuntu 22.04 ships Git 2.34.1, which is below
@@ -175,13 +177,19 @@ RUN set -eux; \
     manvi --version
 
 # Runtime utilities pre-installed on GitHub Actions Ubuntu runners that Rust
-# hygiene/SQLite tests invoke (`lsof` for `open_files_under`, `sqlite3` CLI).
+# hygiene/SQLite/containment tests invoke (`bwrap` for OS sandbox containment,
+# `lsof` for `open_files_under`, `sqlite3` CLI). Also create an unprivileged
+# `waylode` user so containment tests can run non-root without triggering
+# Landlock root refusal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     lsof \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/* \
+    && command -v bwrap \
+    && bwrap --version \
     && command -v lsof \
-    && command -v sqlite3
+    && command -v sqlite3 \
+    && useradd --create-home --shell /bin/bash waylode
 
 # Helper wrapper that launches a command under either X11 (Xvfb + D-Bus) or
 # headless Wayland (Weston headless backend + D-Bus) and cleans up the server.

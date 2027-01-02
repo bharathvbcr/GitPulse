@@ -176,10 +176,10 @@ describe("release asset completeness contract", () => {
     expect(result.violations.filter((violation) => violation.startsWith("missing: ")).map((violation) => violation.slice("missing: ".length)).sort())
       .toEqual([...arm, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...suites, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
     expect(result.actual.filter((name) => !name.includes("_universal."))).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
-    // Signatures arrived with the updater: 7 for a stable release (macOS app
-    // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
-    // dmg, deb or rpm.
-    expect(expectedSignatureNames("0.0.3")).toHaveLength(8);
+    // Signatures arrived with the updater: 9 for a stable release (macOS app
+    // archive, 2 NSIS, 2 AppImage, 2 MSI, 2 Linux headless suite archives) plus
+    // the update metadata's, none for dmg, deb or rpm.
+    expect(expectedSignatureNames("0.0.3")).toHaveLength(10);
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -296,7 +296,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(42); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
+    expect(betaDraft).toHaveLength(44); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 8 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -529,24 +529,38 @@ describe("headless suite archives", () => {
       ]);
       writeFileSync(pkg, kept, "utf8");
 
-      // Reintroduce is_default_branch gating and stale Containerfile.headless default.
+      // Reintroduce is_default_branch gating and the stale Containerfile.headless default, omit the smoke check,
+      // and drop the containment packages.
       writeFileSync(
         path.join(dir, ".github/workflows/headless-release.yml"),
-        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8").replace(
-          "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
-          "type=raw,value=latest,enable={{is_default_branch}}",
-        ),
+        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8")
+          .replace(
+            "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+            "type=raw,value=latest,enable={{is_default_branch}}",
+          )
+          .replace("wl doctor --json", "wl --version"),
         "utf8",
       );
       writeFileSync(
         path.join(dir, "Containerfile.headless"),
-        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")
+          .replace(/\bbubblewrap\b/g, "")
+          .replace(/\bpasst\b/g, "")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        "utf8",
+      );
+      writeFileSync(
+        path.join(dir, "scripts/cloud/cloud-init.yaml"),
+        readFileSync(path.join(dir, "scripts/cloud/cloud-init.yaml"), "utf8").replace("  - bubblewrap\n", ""),
         "utf8",
       );
       const drifted = inspectHeadlessProvisioningContract(dir);
       expect(drifted.ok).toBe(false);
       expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("Containerfile.headless runtime stage must install bubblewrap and passt"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("scripts/cloud/cloud-init.yaml must declare bubblewrap in packages:"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("bubblewrap and passt"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("wl doctor --json"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1589,11 +1603,13 @@ describe("signed updater assets and the nightly installer set", () => {
       `Waylode_${stable}_aarch64.app.tar.gz`,
       `Waylode_${stable}_x64-setup.exe`,
       `Waylode_${stable}_x64_en-US.msi`,
+      `waylode-suite-${stable}-aarch64-unknown-linux-musl.tar.gz`,
+      `waylode-suite-${stable}-x86_64-unknown-linux-musl.tar.gz`,
     ].sort());
     // dmg, deb and rpm are never updater payloads, so they carry no signature.
     expect(expectedSignatureNames(stable).some((name) => /\.(?:dmg|deb|rpm)\.sig$/.test(name))).toBe(false);
     expect(expectedSignatureNames(beta).some((name) => name.endsWith(".msi.sig"))).toBe(false);
-    expect(expectedSignatureNames(beta)).toHaveLength(6); // 5 payloads + the update metadata
+    expect(expectedSignatureNames(beta)).toHaveLength(8); // 5 desktop + 2 Linux headless suite payloads + the update metadata
   });
 
   it("uploads staged assets plus signatures and expects the supplements after them", () => {

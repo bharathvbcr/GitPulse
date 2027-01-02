@@ -797,11 +797,51 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
   });
 
-  it("cloud-init.yaml embeds bootstrap.sh via write_files and installs git and openssh-server without tmux or embedded secrets", () => {
+  it("bootstrap.sh warns on stderr when /usr/bin/bwrap or /usr/bin/pasta is missing and exits zero", () => {
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    const sysBin = path.join(s.dir, "sys-bin");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(sysBin, { recursive: true });
+
+    const runWithSysBin = () =>
+      spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--skip-manvi"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_CONTAINMENT_BIN_DIR: sysBin },
+      });
+
+    // Both missing: warns naming both binaries and packages, exits 0.
+    const bothMissing = runWithSysBin();
+    expect(bothMissing.status).toBe(0);
+    expect(bothMissing.stderr).toContain("/usr/bin/bwrap");
+    expect(bothMissing.stderr).toContain("/usr/bin/pasta");
+    expect(bothMissing.stderr).toContain("bubblewrap");
+    expect(bothMissing.stderr).toContain("passt");
+
+    // Only pasta missing: warns naming pasta only.
+    writeFileSync(path.join(sysBin, "bwrap"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(sysBin, "bwrap"), 0o755);
+    const pastaMissing = runWithSysBin();
+    expect(pastaMissing.status).toBe(0);
+    expect(pastaMissing.stderr).not.toContain("/usr/bin/bwrap");
+    expect(pastaMissing.stderr).toContain("/usr/bin/pasta");
+
+    // Both present: no containment warning on stderr.
+    writeFileSync(path.join(sysBin, "pasta"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(sysBin, "pasta"), 0o755);
+    const allPresent = runWithSysBin();
+    expect(allPresent.status).toBe(0);
+    expect(allPresent.stderr).not.toContain("missing containment prerequisite");
+  });
+
+  it("cloud-init.yaml embeds bootstrap.sh via write_files and installs bubblewrap, git, and openssh-server without tmux or embedded secrets", () => {
     const yaml = readFileSync(cloudInit, "utf8");
     expect(yaml.startsWith("#cloud-config")).toBe(true);
+    expect(yaml).toMatch(/^\s*-\s*bubblewrap\b/m);
+    expect(yaml).toContain("apt-cache show passt");
     expect(yaml).toContain("git");
     expect(yaml).toContain("openssh-server");
+    expect(Buffer.byteLength(yaml)).toBeLessThanOrEqual(16 * 1024);
     expect(yaml).toContain("write_files:");
     expect(yaml).toContain("path: /usr/local/share/waylode/bootstrap.sh");
     expect(yaml).toContain("permissions: '0755'");
@@ -850,6 +890,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devcouncil",
       "devmap",
       "dcstore",
@@ -891,6 +932,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -900,6 +942,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
+    const pinManifest = readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8");
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/wayloded$/m);
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/waylode-mcp$/m);
+    expect(pinManifest).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+    expect(pinManifest).not.toContain("waylode-hook");
+    expect(pinManifest).not.toContain("waylode-ptyd");
 
     // --skip-* flags selectively omit component binaries while still installing requested ones.
     const onlyManviDir = path.join(s.dir, "out-bin-manvi-only");
@@ -960,7 +1008,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     mkdirSync(suiteStage, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
-    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
+    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "waylode-cred-broker", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
       const p = path.join(suiteStage, bin);
       writeFileSync(p, `#!/bin/sh\necho "${bin}"\n`);
       chmodSync(p, 0o755);
@@ -1043,6 +1091,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -1052,9 +1101,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
+    const fromSourcePins = readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8");
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/wayloded$/m);
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/waylode-mcp$/m);
+    expect(fromSourcePins).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+    expect(fromSourcePins).not.toContain("waylode-hook");
+    expect(fromSourcePins).not.toContain("waylode-ptyd");
     const cargoCalls = readFileSync(cargoLog, "utf8");
     expect(cargoCalls).toContain("--no-default-features");
     expect(cargoCalls).toContain("--bin wayloded");
+    expect(cargoCalls).toContain("--bin waylode-cred-broker");
     expect(cargoCalls).toContain("--bin devmap");
     const goCalls = readFileSync(goLog, "utf8");
     expect(goCalls).toContain("./cmd/manvi");
@@ -1112,6 +1168,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
     expect(nonComments).toContain("rust:1.100-bookworm");
+    expect(nonComments).toContain("debian:trixie-slim");
+    expect(nonComments).not.toContain("debian:bookworm-slim");
+    expect(nonComments).toContain("trixie-backports");
+    expect(nonComments).toMatch(/dpkg --compare-versions .* ge 2\.50\.1/);
     for (const dir of [
       "src-tauri/crates",
       "src-tauri/vendored",
@@ -1133,6 +1193,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-cred-broker",
       "devmap",
       "dcstore",
       "dcverify",
@@ -1148,7 +1209,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain("DEVMAP_VERSION=v0.3.2");
     expect(nonComments).not.toContain("MANVI_VERSION=v0.2.0");
     expect(nonComments).toContain("--no-default-features");
-    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server/i);
+    expect(nonComments).toContain("bubblewrap");
+    expect(nonComments).toContain("passt");
+    expect(nonComments).toContain("test -x /usr/bin/bwrap");
+    expect(nonComments).toContain("test -x /usr/bin/pasta");
+    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server|slirp4netns/i);
     // Exec transport: no listener, no daemon, no key material in the image.
     expect(nonComments).not.toMatch(/^\s*EXPOSE\b/m);
     expect(nonComments).not.toMatch(/sshd|authorized_keys|ssh_host_|ssh-keygen|ENTRYPOINT/);
@@ -1157,7 +1222,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, and retires redundant gnu archive uploads", () => {
+  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, builds and GPG-signs Linux musl suite archives, and retires redundant gnu archive uploads", () => {
     const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
     expect(wf).toContain("file: Containerfile.headless");
     expect(wf).toContain("platforms: linux/amd64,linux/arm64");
@@ -1167,8 +1232,29 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(wf).toContain(
       "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
+    expect(wf).toContain("x86_64-unknown-linux-musl");
+    expect(wf).toContain("aarch64-unknown-linux-musl");
+    expect(wf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
+    expect(wf).toContain("scripts/start-packed-programs.sh");
+    // The suite archive carries the same Unix programs here and in release.yml.
+    expect(wf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
+    expect(wf).toMatch(/expected=\([^)]*\bwaylode-cred-broker\b[^)]*\)/);
+    expect(wf).toContain("git ls-remote --exit-code origin");
+    expect(wf).toContain("environment: release-signing");
+    expect(wf).toContain("GPG_PRIVATE_KEY");
+    expect(wf).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
+    expect(wf).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
     expect(wf).not.toContain("{{is_default_branch}}");
     expect(wf).not.toContain("waylode-headless-*.tar.gz");
+    expect(wf).toContain("target: runtime-base");
+    expect(wf).toContain("dpkg --compare-versions");
+    expect(wf).toContain("ge 2.50.1");
+    expect(wf).toContain("worktree add -q --relative-paths");
+    expect(wf.indexOf("worktree add -q --relative-paths")).toBeLessThan(wf.indexOf("Build and push multi-arch headless OCI image"));
+    expect(wf).not.toContain("package-headless-linux.sh");
+    expect(wf).toContain("/usr/bin/bwrap --version");
+    expect(wf).toContain("/usr/bin/pasta --version");
+    expect(wf).toContain("--unshare-user");
   });
 });
 

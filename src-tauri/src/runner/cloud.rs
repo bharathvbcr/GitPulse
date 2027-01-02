@@ -1109,6 +1109,7 @@ pub fn render_cloud_init_user_data(
         "#cloud-config",
         "package_update: true",
         "packages:",
+        "  - bubblewrap",
         "  - ca-certificates",
         "  - curl",
         "  - git",
@@ -1130,6 +1131,7 @@ pub fn render_cloud_init_user_data(
     .join("\n");
     let tail = [
         "runcmd:",
+        "  - [sh, -c, \"command -v apt-get >/dev/null 2>&1 && apt-cache show passt >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends passt || true\"]",
         "  - [sh, -c, \"mkdir -p /usr/local/bin /var/lib/waylode\"]",
         &format!(
             "  - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]"

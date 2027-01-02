@@ -205,7 +205,7 @@ describe("release workflow contracts", () => {
     expect(needs("headless-suite")).toEqual(["preflight"]);
     expect(needs("sbom")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
-    expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release"]);
+    expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release", "headless-suite"]);
     // The builds are build-installers.yml: a matrix for Linux and Windows and three jobs for macOS.
     expect(calledWorkflow(job("release"))).toBe("build-installers.yml");
     expect(job("release")).toContain("      commit: ${{ needs.preflight.outputs.commit }}\n");
@@ -963,6 +963,33 @@ else {
         expect(run.result.status).not.toBe(0);
         expect(run.targets("POST")).toEqual([]);
       }
+    });
+
+    it("merges desktop assets onto a headless-published release without clobbering published Linux musl archives", () => {
+      const muslX64 = `waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`;
+      const muslArm64 = `waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`;
+      const sums = `Waylode_${version}_SHA256SUMS.txt`;
+      const asc = `Waylode_${version}_SHA256SUMS.txt.asc`;
+      const run = publish({
+        draft: false,
+        assets: [
+          { id: 401, name: muslX64 },
+          { id: 402, name: muslArm64 },
+          { id: 403, name: sums },
+          { id: 404, name: asc },
+          { id: 405, name: "stale-desktop.tmp" },
+        ],
+      });
+      expect(run.result.status, run.output).toBe(0);
+      expect(run.targets("DELETE")).toEqual(["405"]);
+      expect(run.targets("POST")).not.toContain(muslX64);
+      expect(run.targets("POST")).not.toContain(muslArm64);
+      expect(run.targets("POST")).toHaveLength(uploads.length - 2);
+      const finalNames = run.left.map((asset) => asset.name);
+      expect(finalNames).toContain(muslX64);
+      expect(finalNames).toContain(muslArm64);
+      expect(finalNames).toContain(sums);
+      expect(finalNames).toContain(asc);
     });
   });
 });

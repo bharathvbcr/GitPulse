@@ -73,9 +73,10 @@ scripts/cloud/portable.sh pack --out env.tar \
 An archive is checked against `Waylode_<version>_SHA256SUMS.txt` when that file is in
 the same folder; otherwise `pack` says it is unverified. The signature beside it
 (`.asc`) is carried too, and a target that has the release key asks for it: there, a
-suite taken from a machine needs `--allow-unsigned-suite`. No release has published
-these archives yet, so for now build the suite with
-`scripts/cloud/bootstrap.sh --from-source`.
+suite taken from a machine needs `--allow-unsigned-suite`. By default,
+`scripts/cloud/bootstrap.sh` downloads the prebuilt signed Linux musl suite archive
+and checksums from GitHub Releases; pass `scripts/cloud/bootstrap.sh --from-source`
+when building offline or from a custom revision.
 
 ## Which programs it uses
 
@@ -94,6 +95,27 @@ in it, `~/.local/bin` included, belongs to the repository you run them from.
 The target needs `git`, `tar`, and `npm` if the bundle names an agent. Only the agent
 install uses the network.
 
+On Linux, contained agent sessions also require host containment packages:
+
+- **`bubblewrap` (`/usr/bin/bwrap`)** for mount/PID/network namespaces and secret-path
+  masking.
+- **`passt` (`/usr/bin/pasta`)** for `EgressMode::Allowlist` network-namespace proxy
+  forwarding.
+- **Non-root execution**: both Waylode and Manvi refuse native Landlock fallback when
+  real, effective, or saved UID is `0` (root), because Landlock does not restrict
+  `chmod` or signals on root-owned files and processes. Root sessions without working
+  `bwrap` therefore fail closed on all modes. Run workloads as an ordinary unprivileged
+  user (such as `waylode`).
+
+`Containerfile.headless` bundles both packages, and the cloud-init templates install
+`bubblewrap` (plus `passt` on distributions whose package repositories provide it, such
+as Debian 12 and Ubuntu 24.04). On manual Linux hosts, install both with your
+distribution's package manager (for example `apt-get install bubblewrap passt`).
+
+Validate host readiness before running workloads with `wl doctor` (or `wl doctor --json`),
+which probes base `bwrap`, `pasta` allowlist transport, and Landlock fallback eligibility
+separately.
+
 1. Checks every file against the bundle's checksums, which shows that it is undamaged.
 2. Installs the suite. A Waylode, DevCouncil or Manvi program that is already
    there and differs is left alone unless you pass `--replace-suite`; `--skip-suite`
@@ -111,13 +133,30 @@ restored is never overwritten. If it was killed while restoring the state, it as
 
 ## Containers
 
-The headless image has the suite, so pack with `--no-suite` and use `--skip-suite`:
+The headless image already includes the suite, `bubblewrap` (`/usr/bin/bwrap`), and
+`passt` (`/usr/bin/pasta`), and defaults to the unprivileged `waylode` user. Pack with
+`--no-suite` and use `--skip-suite`:
 
 ```sh
 podman build -f Containerfile.headless -t waylode-headless .
-podman run -d --name work waylode-headless
+podman run -d --name work \
+  --security-opt label=disable \
+  --security-opt seccomp=unconfined \
+  waylode-headless
 podman exec -i work tar -xof - -C /tmp < env.tar
 podman exec work /tmp/waylode-portable/portable.sh up --skip-suite --dest /home/waylode/workspace/repo
+podman exec work wl doctor --json
 ```
+
+Running `bwrap` and `pasta` inside a container requires the container runtime to permit
+unprivileged user, mount, and network namespaces. Default Docker and Podman seccomp and
+AppArmor/SELinux profiles block `clone(CLONE_NEWUSER)` and `mount`, so pass
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined` on Docker (or
+`--security-opt label=disable --security-opt seccomp=unconfined` on Podman), or supply a
+custom seccomp profile that allows user-namespace creation without granting
+`--privileged`. Hosts that set `kernel.apparmor_restrict_unprivileged_userns=1` (Ubuntu
+23.10 and later) need the same, or an AppArmor profile that permits `userns` for
+`/usr/bin/bwrap` and `/usr/bin/pasta`. Keep the container user non-root (`waylode`)
+rather than UID `0`.
 
 The image has no Node.js, so add it to your own image before you name agents.

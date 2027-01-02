@@ -1,9 +1,10 @@
 # Minimal headless OCI runtime for Waylode remote/container runners.
 #
 # Targets linux/amd64 and linux/arm64 without WebKitGTK, GTK 3, Xvfb, Weston,
-# or tmux. Packages the 12 headless binaries on PATH:
+# or tmux. Packages the 13 headless binaries on PATH:
 #   git, wl, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
-#   devmap, dcstore, dcverify, dcgrep, manvi, manvi-proxy-bridge
+#   waylode-cred-broker, devmap, dcstore, dcverify, dcgrep, manvi,
+#   manvi-proxy-bridge
 #
 # Build (multi-arch):
 #   docker buildx build --platform linux/amd64,linux/arm64 \
@@ -37,6 +38,7 @@ COPY waylode-dist-manifest.json ./waylode-dist-manifest.json
 COPY plugins ./plugins
 COPY .claude-plugin ./.claude-plugin
 COPY protocols ./protocols
+COPY crates/waylode-cred-broker ./crates/waylode-cred-broker
 COPY scripts/cloud/bootstrap.sh ./scripts/cloud/bootstrap.sh
 
 RUN set -eu; \
@@ -67,10 +69,17 @@ RUN set -eu; \
       --bin waylode-mcp \
       --bin waylode-hook \
       --bin waylode-ptyd; \
+    cargo build \
+      --manifest-path crates/waylode-cred-broker/Cargo.toml \
+      --locked \
+      --release \
+      --target "${RUST_TARGET}" \
+      --bin waylode-cred-broker; \
     mkdir -p /out; \
     for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do \
       install -m 0755 "src-tauri/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
-    done
+    done; \
+    install -m 0755 "crates/waylode-cred-broker/target/${RUST_TARGET}/release/waylode-cred-broker" "/out/waylode-cred-broker"
 
 FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS devcouncil-builder
 ARG TARGETARCH
@@ -146,23 +155,54 @@ RUN set -eu; \
     CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -o /out/manvi-proxy-bridge ./cmd/manvi-proxy-bridge; \
     chmod 0755 /out/manvi /out/manvi-proxy-bridge
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime-base
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        git \
-        openssh-client \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/sh waylode \
-    && mkdir -p /home/waylode/workspace \
-    && chown waylode:waylode /home/waylode/workspace
+# Install signed Debian Git >= 2.50.1 from trixie-backports. Stock Debian
+# Bookworm (2.39.5) and stock Debian Trixie (2.47.3) are below Waylode's
+# MIN_CLONE_GIT_VERSION (2.45.1), WORKTREE_RELATIVE_PATHS (2.48.0), and
+# MIN_SUBMODULE_GIT_VERSION (2.50.1). bubblewrap and passt (pasta) are the Linux
+# containment programs; both come from stock Trixie.
+RUN set -eu; \
+    printf '%s\n' \
+      'Types: deb' \
+      'URIs: http://deb.debian.org/debian' \
+      'Suites: trixie-backports' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      > /etc/apt/sources.list.d/trixie-backports.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bubblewrap \
+      ca-certificates \
+      openssh-client \
+      passt; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      -t trixie-backports \
+      git; \
+    rm -rf /var/lib/apt/lists/*; \
+    git --version; \
+    git_version="$(git --version | sed -n 's/^git version \([0-9][0-9.]*\).*/\1/p')"; \
+    test -n "${git_version}"; \
+    dpkg --compare-versions "${git_version}" ge 2.50.1; \
+    command -v ssh >/dev/null; \
+    test -x /usr/bin/bwrap; \
+    test -x /usr/bin/pasta; \
+    tmp_repo="$(mktemp -d)"; \
+    git init -q "${tmp_repo}"; \
+    git -C "${tmp_repo}" worktree list --porcelain -z >/dev/null; \
+    rm -rf "${tmp_repo}"; \
+    useradd --create-home --shell /bin/sh waylode; \
+    mkdir -p /home/waylode/workspace; \
+    chown waylode:waylode /home/waylode/workspace
+
+FROM runtime-base AS runtime
 
 COPY --from=waylode-builder /out/wl /usr/local/bin/wl
 COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
 COPY --from=waylode-builder /out/waylode-hook /usr/local/bin/waylode-hook
 COPY --from=waylode-builder /out/waylode-ptyd /usr/local/bin/waylode-ptyd
+COPY --from=waylode-builder /out/waylode-cred-broker /usr/local/bin/waylode-cred-broker
 COPY --from=devcouncil-builder /out/devmap /usr/local/bin/devmap
 COPY --from=devcouncil-builder /out/dcstore /usr/local/bin/dcstore
 COPY --from=devcouncil-builder /out/dcverify /usr/local/bin/dcverify

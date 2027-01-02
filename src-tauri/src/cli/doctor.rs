@@ -4,7 +4,11 @@
 //! `waylode doctor [--fix] [--json]` diagnostics and safe remediation.
 
 use crate::engine::process::{capture_command, is_executable_file};
-use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
+use crate::isolation::landlock::{probe_landlock_abi, process_runs_as_root, ERR_LANDLOCK_AS_ROOT};
+use crate::isolation::policy::EgressMode;
+use crate::procguard::sandbox::{
+    probe_sandbox_support, probe_sandbox_support_for_egress, SandboxSupport,
+};
 use crate::tool_install::release::{SidecarVerifyingKey, PRODUCTION_SIDECAR_VERIFYING_KEYS};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -63,6 +67,16 @@ pub struct HelperDownloads {
     pub detail: String,
 }
 
+/// Readiness of the Linux native Landlock + seccomp fallback when `bwrap` is
+/// unavailable (for `Open` and `DenyAll` egress modes only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandlockFallbackStatus {
+    pub available: bool,
+    pub landlock_abi: Option<u32>,
+    pub running_as_root: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub ok: bool,
@@ -73,8 +87,57 @@ pub struct DoctorReport {
     pub stale_processes: Vec<StaleProcessCheck>,
     pub mcp_duplicates: Vec<McpDuplicateCheck>,
     pub sandbox: SandboxSupport,
+    pub allowlist_sandbox: SandboxSupport,
+    pub landlock_fallback: LandlockFallbackStatus,
     pub fixes_applied: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+pub fn probe_landlock_fallback() -> LandlockFallbackStatus {
+    probe_landlock_fallback_with(
+        std::env::consts::OS,
+        probe_landlock_abi(),
+        process_runs_as_root(),
+    )
+}
+
+pub fn probe_landlock_fallback_with(
+    os: &str,
+    landlock_abi: Option<u32>,
+    running_as_root: bool,
+) -> LandlockFallbackStatus {
+    if os != "linux" {
+        return LandlockFallbackStatus {
+            available: false,
+            landlock_abi: None,
+            running_as_root: false,
+            detail: format!("Landlock fallback is Linux-only (current OS: {os})"),
+        };
+    }
+    if running_as_root {
+        return LandlockFallbackStatus {
+            available: false,
+            landlock_abi,
+            running_as_root: true,
+            detail: ERR_LANDLOCK_AS_ROOT.to_owned(),
+        };
+    }
+    match landlock_abi.filter(|v| *v >= 1) {
+        Some(abi) => LandlockFallbackStatus {
+            available: true,
+            landlock_abi: Some(abi),
+            running_as_root: false,
+            detail: format!(
+                "Linux Landlock ABI v{abi} + seccomp fallback ready for non-root Open/DenyAll modes (Allowlist still requires bwrap + pasta)"
+            ),
+        },
+        None => LandlockFallbackStatus {
+            available: false,
+            landlock_abi: None,
+            running_as_root: false,
+            detail: "Linux Landlock LSM unavailable on this kernel".to_owned(),
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -725,6 +788,8 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
         None => Vec::new(),
     };
     let sandbox = probe_sandbox_support();
+    let allowlist_sandbox = probe_sandbox_support_for_egress(EgressMode::Allowlist);
+    let landlock_fallback = probe_landlock_fallback();
 
     let mut fixes_applied = Vec::new();
     for s in &stale_processes {
@@ -752,6 +817,15 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
     }
     if !sandbox.available {
         warnings.push(sandbox.detail.clone());
+    }
+    if sandbox.available && !allowlist_sandbox.available {
+        warnings.push(format!(
+            "allowlist egress sandbox unavailable: {}",
+            allowlist_sandbox.detail
+        ));
+    }
+    if !sandbox.available && landlock_fallback.running_as_root {
+        warnings.push(landlock_fallback.detail.clone());
     }
     for s in &stale_processes {
         if !s.killed {
@@ -786,6 +860,8 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
         stale_processes,
         mcp_duplicates,
         sandbox,
+        allowlist_sandbox,
+        landlock_fallback,
         fixes_applied,
         warnings,
     }
@@ -840,6 +916,28 @@ pub fn run(fix: bool, json: bool) -> i32 {
                 "UNAVAILABLE"
             },
             report.sandbox.detail
+        );
+        let _ = writeln!(
+            out,
+            "Allowlist Egress Sandbox: {} ({})",
+            if report.allowlist_sandbox.available {
+                "OK"
+            } else {
+                "UNAVAILABLE"
+            },
+            report.allowlist_sandbox.detail
+        );
+        let landlock_label = if report.landlock_fallback.available {
+            "READY"
+        } else if report.landlock_fallback.running_as_root {
+            "REFUSED (root)"
+        } else {
+            "UNAVAILABLE"
+        };
+        let _ = writeln!(
+            out,
+            "Landlock Fallback: {landlock_label} ({})",
+            report.landlock_fallback.detail
         );
         let _ = writeln!(
             out,
@@ -994,6 +1092,35 @@ mod tests {
         assert!(val["stale_processes"].is_array());
         assert!(val["mcp_duplicates"].is_array());
         assert!(val["sandbox"]["backend"].is_string());
+        assert!(val["allowlist_sandbox"]["backend"].is_string());
+        assert!(val["allowlist_sandbox"]["available"].is_boolean());
+        assert!(val["landlock_fallback"]["available"].is_boolean());
+        assert!(val["landlock_fallback"]["running_as_root"].is_boolean());
+        assert!(val["landlock_fallback"]["detail"].is_string());
+    }
+
+    #[test]
+    fn probe_landlock_fallback_reports_root_refusal_non_root_abi_and_non_linux() {
+        let root_status = probe_landlock_fallback_with("linux", Some(3), true);
+        assert!(!root_status.available);
+        assert!(root_status.running_as_root);
+        assert_eq!(root_status.landlock_abi, Some(3));
+        assert_eq!(root_status.detail, ERR_LANDLOCK_AS_ROOT);
+
+        let non_root = probe_landlock_fallback_with("linux", Some(4), false);
+        assert!(non_root.available);
+        assert!(!non_root.running_as_root);
+        assert_eq!(non_root.landlock_abi, Some(4));
+        assert!(non_root.detail.contains("ABI v4"), "{}", non_root.detail);
+
+        let no_lsm = probe_landlock_fallback_with("linux", None, false);
+        assert!(!no_lsm.available);
+        assert!(!no_lsm.running_as_root);
+
+        let macos = probe_landlock_fallback_with("macos", Some(4), true);
+        assert!(!macos.available);
+        assert!(!macos.running_as_root);
+        assert!(macos.detail.contains("Linux-only"), "{}", macos.detail);
     }
 
     #[test]

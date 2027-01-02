@@ -11,4 +11,7 @@
 pub mod peer;
 pub mod protocol;
 pub mod server;
+pub mod sha256;
 pub mod store;
+#[cfg(unix)]
+pub mod supervisor;

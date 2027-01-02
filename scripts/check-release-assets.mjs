@@ -249,6 +249,22 @@ export function expectedHeadlessBundleNames(version) {
 }
 
 /**
+ * Linux headless suite archive names that are minisign-signed and published in
+ * channel manifests for non-nightly releases (`stable`, `beta`, `labs`).
+ * Nightly builds do not produce headless suite archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedLinuxHeadlessSuiteNames(version) {
+  if (channelOf(version) === "nightly") return [];
+  return [
+    ...PLATFORM_SUITE_ARCHIVES["x86_64-unknown-linux-musl"](version),
+    ...PLATFORM_SUITE_ARCHIVES["aarch64-unknown-linux-musl"](version),
+  ].sort();
+}
+
+/**
  * Every build-produced release asset staged by `build-installers.yml` (all
  * desktop installers plus the headless Linux bundles), before signing adds
  * `.sig` files and `update-meta.json`.
@@ -258,6 +274,18 @@ export function expectedHeadlessBundleNames(version) {
  */
 export function expectedStagedNames(version) {
   return [...expectedInstallerNames(version), ...expectedHeadlessBundleNames(version)].sort();
+}
+
+/**
+ * Every build-produced release asset staged in the `sign` job before updater
+ * signing runs: everything from `build-installers.yml`, plus the two Linux
+ * headless suite archives on non-nightly releases.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSigningStageNames(version) {
+  return [...expectedStagedNames(version), ...expectedLinuxHeadlessSuiteNames(version)].sort();
 }
 
 /**
@@ -325,20 +353,24 @@ export function expectedAssetNames(version) {
 }
 
 /**
- * The installers the updater applies, which release.yml signs: the macOS app
- * archive, the NSIS installers, the AppImages, and the MSIs of a stable
- * release (a beta or nightly MSI is never offered as an update; the manifest's
- * msi key is stable-only). Each gets a detached `.sig` from `tauri signer
- * sign` in the publish job, the only job that holds the signing key.
+ * The installers and headless suite archives the updater applies, which
+ * release.yml signs: the macOS app archive, the NSIS installers, the AppImages,
+ * the MSIs of a stable release (a beta or nightly MSI is never offered as an
+ * update; the manifest's msi key is stable-only), and the two Linux headless
+ * suite archives on non-nightly releases. Each gets a detached `.sig` from
+ * `tauri signer sign` in the sign job, the only job that holds the signing key.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function signedInstallerNames(version) {
   const stable = channelOf(version) === "stable";
-  return expectedInstallerNames(version)
-    .filter((name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")))
-    .sort();
+  return [
+    ...expectedInstallerNames(version).filter(
+      (name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")),
+    ),
+    ...expectedLinuxHeadlessSuiteNames(version),
+  ].sort();
 }
 
 /**
@@ -401,9 +433,14 @@ export function platformAssets(version) {
     "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
     "linux-aarch64-appimage": `Waylode_${version}_aarch64.AppImage`,
   };
-  if (channelOf(version) === "stable") {
+  const channel = channelOf(version);
+  if (channel === "stable") {
     keys["windows-x86_64-msi"] = `Waylode_${version}_x64_en-US.msi`;
     keys["windows-aarch64-msi"] = `Waylode_${version}_arm64_en-US.msi`;
+  }
+  if (channel !== "nightly") {
+    keys["linux-x86_64-headless-suite"] = PLATFORM_SUITE_ARCHIVES["x86_64-unknown-linux-musl"](version)[0];
+    keys["linux-aarch64-headless-suite"] = PLATFORM_SUITE_ARCHIVES["aarch64-unknown-linux-musl"](version)[0];
   }
   return keys;
 }
@@ -502,7 +539,8 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
 
   // headless-release.yml: publish :latest on stable refs/tags/v* pushes (excluding prereleases with `-`),
-  // never gated on is_default_branch, and without redundant gnu archive uploads.
+  // never gated on is_default_branch, build/sign/publish static Linux musl waylode-suite archives with
+  // tag-commit verification, and without retired gnu archive uploads.
   if (headlessWf.includes("{{is_default_branch}}")) {
     violations.push(".github/workflows/headless-release.yml must not gate :latest on {{is_default_branch}}");
   }
@@ -515,12 +553,27 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   if (headlessWf.includes("waylode-headless-*.tar.gz") || headlessWf.includes("package-headless-linux.sh")) {
     violations.push(".github/workflows/headless-release.yml must not upload redundant gnu archives");
   }
+  if (!headlessWf.includes('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"')) {
+    violations.push(".github/workflows/headless-release.yml does not package waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}");
+  }
+  if (!headlessWf.includes("scripts/start-packed-programs.sh")) {
+    violations.push(".github/workflows/headless-release.yml must run scripts/start-packed-programs.sh smoke test");
+  }
+  if (!headlessWf.includes("environment: release-signing") || !headlessWf.includes("GPG_PRIVATE_KEY") || !headlessWf.includes("docs/security/WAYLODE_RELEASE_GPG.asc")) {
+    violations.push(".github/workflows/headless-release.yml must sign SHA256SUMS in environment release-signing and verify against docs/security/WAYLODE_RELEASE_GPG.asc");
+  }
+  if (!headlessWf.includes("git ls-remote --exit-code origin")) {
+    violations.push(".github/workflows/headless-release.yml must verify remote refs/tags/<tag> resolves to the preflight commit");
+  }
 
-  // release.yml: authoritative publisher of static Linux musl waylode-suite archives and SHA256SUMS.
+  // release.yml and headless-release.yml: static Linux musl waylode-suite archives and SHA256SUMS.
   const linuxMuslTargets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
   for (const target of linuxMuslTargets) {
     if (!Object.hasOwn(PLATFORM_SUITE_ARCHIVES, target)) {
       violations.push(`PLATFORM_SUITE_ARCHIVES missing Linux musl target ${target}`);
+    }
+    if (!headlessWf.includes(target)) {
+      violations.push(`.github/workflows/headless-release.yml missing Linux musl suite target ${target}`);
     }
     if (!releaseWf.includes(target)) {
       violations.push(`.github/workflows/release.yml missing Linux musl suite target ${target}`);
@@ -567,7 +620,8 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     }
   }
 
-  // Containerfile.headless must consume sidecar-pins.json and have no stale v0.3.2 / v0.2.0 defaults.
+  // Containerfile.headless must consume sidecar-pins.json, have no stale v0.3.2 / v0.2.0 defaults,
+  // and bundle bubblewrap + passt in its runtime stage (never slirp4netns in any stage).
   if (!containerfile.includes("COPY sidecar-pins.json")) {
     violations.push("Containerfile.headless must copy sidecar-pins.json");
   }
@@ -576,6 +630,39 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
   if (/DEVMAP_VERSION=v0\.3\.2|MANVI_VERSION=v0\.2\.0/.test(containerfile)) {
     violations.push("Containerfile.headless must not hardcode stale DEVMAP_VERSION=v0.3.2 or MANVI_VERSION=v0.2.0");
+  }
+  // `runtime-base` installs the packages and `runtime` copies the programs on top; check both.
+  const runtimeStage = containerfile
+    .split(/^FROM /m)
+    .filter((stage) => /\bAS runtime\b/.test(stage.split("\n")[0] ?? ""))
+    .join("");
+  if (!/\bbubblewrap\b/.test(runtimeStage) || !/\bpasst\b/.test(runtimeStage)) {
+    violations.push("Containerfile.headless runtime stage must install bubblewrap and passt");
+  }
+  if (!runtimeStage.includes("/usr/bin/bwrap") || !runtimeStage.includes("/usr/bin/pasta")) {
+    violations.push("Containerfile.headless runtime stage must verify /usr/bin/bwrap and /usr/bin/pasta");
+  }
+  if (/\bslirp4netns\b/.test(containerfile)) {
+    violations.push("Containerfile.headless must not bundle slirp4netns (Waylode and Manvi use bwrap + pasta)");
+  }
+
+  // headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json.
+  if (
+    !headlessWf.includes("/usr/bin/bwrap") ||
+    !headlessWf.includes("/usr/bin/pasta") ||
+    !headlessWf.includes("wl doctor --json")
+  ) {
+    violations.push(
+      ".github/workflows/headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json",
+    );
+  }
+
+  // runner/cloud.rs must bundle bubblewrap, conditionally install passt, and preserve sudo: false.
+  if (!cloudRs.includes('"  - bubblewrap"') || !cloudRs.includes("passt")) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must include bubblewrap and conditional passt");
+  }
+  if (!cloudRs.includes('"    sudo: false"')) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must keep sudo: false");
   }
 
   // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.
@@ -592,6 +679,12 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
   if (Buffer.byteLength(cloudInitYaml) > 16 * 1024) {
     violations.push("scripts/cloud/cloud-init.yaml is over 16 KiB, the most EC2 accepts as user-data");
+  }
+  if (!/^\s*-\s*bubblewrap\b/m.test(cloudInitYaml)) {
+    violations.push("scripts/cloud/cloud-init.yaml must declare bubblewrap in packages:");
+  }
+  if (!cloudInitYaml.includes("passt")) {
+    violations.push("scripts/cloud/cloud-init.yaml must conditionally install passt in runcmd");
   }
   if (!bootstrapSh.includes('checksums_asset="Waylode_${VERSION}_SHA256SUMS.txt"')) {
     violations.push("scripts/cloud/bootstrap.sh must verify against Waylode_${VERSION}_SHA256SUMS.txt");

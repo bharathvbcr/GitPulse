@@ -43,7 +43,7 @@ umask 077
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_PREFIX 2>/dev/null || :
 
 TOP=waylode-portable
-SUITE_BINS="wl wayloded waylode-mcp waylode-hook waylode-ptyd devmap dcstore dcverify dcgrep manvi manvi-proxy-bridge"
+SUITE_BINS="wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-cred-broker devmap dcstore dcverify dcgrep manvi manvi-proxy-bridge"
 NL='
 '
 TMP_DIR=""

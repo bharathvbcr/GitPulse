@@ -19,7 +19,7 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 const root = path.resolve(__dirname, "..");
 const script = path.join(root, "scripts/cloud/portable.sh");
 const VERSION = "1.2.3";
-const BINS = ["wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"];
+const BINS = ["wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "waylode-cred-broker", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"];
 const BUDGET = wallClockBudget(60_000);
 const tmps: string[] = [];
 afterAll(() => tmps.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
