@@ -224,7 +224,7 @@ describe("detailBlocksAutoMerge & preflightBlocksAutoMerge", () => {
       review_decision: "REVIEW_REQUIRED",
       merge_gate_passes: false,
       auto_merge_gate_passes: true,
-      blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+      blockers: ["Merge requirements are not met (merge state: BLOCKED)"],
     });
     expect(preflightBlocks(waitingReport, "aaa")).toBe(true);
     expect(preflightBlocksAutoMerge(waitingReport, "aaa")).toBe(false);

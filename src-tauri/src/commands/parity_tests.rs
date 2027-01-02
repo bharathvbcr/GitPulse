@@ -1138,6 +1138,64 @@ fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
     }
 }
 
+/// A GitLab merge request names its source branch only, so one that is pushed to
+/// a fork is refused by the check before that push and by the action itself.
+#[cfg(unix)]
+#[test]
+fn a_gitlab_merge_request_from_a_fork_is_refused_before_any_push() {
+    let fx = Fixture::new(ALLOW);
+    let project = "https://gitlab.com/acme/app.git";
+    git(fx.path(), &["remote", "set-url", "origin", project]);
+    let fork = "https://gitlab.com/me/app.git";
+    git(fx.path(), &["remote", "add", "fork", fork]);
+    git(fx.path(), &["checkout", "-b", "feat", "main"]);
+    std::fs::write(fx.path().join("new.txt"), "new").unwrap();
+    git(fx.path(), &["add", "new.txt"]);
+    git(fx.path(), &["commit", "-m", "feat"]);
+
+    let create = |head_remote: &str| crate::github::PrAction::Create {
+        title: "t".into(),
+        body: String::new(),
+        base: "main".into(),
+        draft: false,
+        override_preflight: false,
+        override_reason: None,
+        head: Some("feat".into()),
+        head_remote: Some(head_remote.into()),
+        reviewers: Vec::new(),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+    };
+    let shown = "gitlab.com/acme/app";
+    let check = |head_remote: &str| {
+        fx.observe(cmd_github_pr_create_check(
+            fx.repo.clone(),
+            create(head_remote),
+            shown.into(),
+            None,
+            None,
+        ))
+    };
+
+    let (refused, seen) = check("fork");
+    let refused = refused.unwrap_err().message;
+    assert!(refused.contains("on the remote `fork`"), "{refused}");
+    assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+
+    let (sent, seen) = fx.observe(cmd_github_pr_action(
+        fx.repo.clone(),
+        create("fork"),
+        shown.into(),
+    ));
+    let refused = sent.map(|_| ()).unwrap_err().message;
+    assert!(refused.contains("on the remote `fork`"), "{refused}");
+    assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+
+    let (checked, seen) = check("origin");
+    assert!(checked.is_ok(), "{checked:?}");
+    assert_eq!(seen.judged.len(), 1, "{:?}", seen.judged);
+}
+
 /// Runs `body` with a checkout of `me/app`, a gate that allows everything and
 /// a `gh` that logs its arguments and then runs `script` with them.
 #[cfg(unix)]

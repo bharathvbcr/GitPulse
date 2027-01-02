@@ -750,10 +750,11 @@ fn resolve_non_github_source_branch(
 /// gate checks used by GitHub actions.
 fn run_non_github_pr_action(
     repo_path: &str,
-    repo: &crate::github::forge::ForgeRepoRef,
+    named: &crate::github::forge::NamedForgeRemote,
     action: &crate::github::PrAction,
     shown_repository: &str,
 ) -> Result<Guarded<String>, CommandError> {
+    let repo = &named.repo;
     verify_shown_non_github_forge(repo, shown_repository)?;
     let provider = crate::github::forge::non_github_provider(repo.kind)?;
     let caps = provider.capabilities();
@@ -768,6 +769,7 @@ fn run_non_github_pr_action(
             override_preflight,
             override_reason,
             head,
+            head_remote,
             labels,
             ..
         } => {
@@ -779,6 +781,12 @@ fn run_non_github_pr_action(
                 )));
             }
             let source_branch = resolve_non_github_source_branch(repo_path, head.as_deref())?;
+            crate::github::forge::ensure_head_in_project(
+                repo_path,
+                named,
+                &source_branch,
+                head_remote.as_deref(),
+            )?;
             coordinator.enforce_create_gate(
                 repo_path,
                 &crate::github::PrCreateGate {
@@ -969,7 +977,7 @@ pub async fn cmd_github_pr_action(
         if crate::github::discover_github_remote(&repo_path)?.is_none() {
             if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
                 if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
-                    return run_non_github_pr_action(&repo_path, &named.repo, &action, &repository);
+                    return run_non_github_pr_action(&repo_path, &named, &action, &repository);
                 }
             }
         }
@@ -1135,12 +1143,19 @@ pub async fn cmd_github_pr_create_check(
                         override_preflight,
                         override_reason,
                         head,
+                        head_remote,
                         ..
                     } = &action
                     else {
                         return Err("Only a new pull request is checked before it is sent".into());
                     };
                     let branch = resolve_non_github_source_branch(&repo_path, head.as_deref())?;
+                    crate::github::forge::ensure_head_in_project(
+                        &repo_path,
+                        &named,
+                        &branch,
+                        head_remote.as_deref(),
+                    )?;
                     crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
                         &repo_path,
                         &crate::github::PrCreateGate {
@@ -1234,8 +1249,9 @@ fn guard_confirmed_pr_line(
 }
 
 /// Builds the single-item `BulkPlanItem` for a desktop-confirmed PR write gate
-/// line (`create`, `review`, `api_mutation`, or `merge`). Returns `None` for
-/// actions that do not require an Ed25519 PR write approval ticket.
+/// line (`create`, `review`, `api_mutation`, or `merge`, with or without
+/// `--auto`). Returns `None` for actions that do not require an Ed25519 PR write
+/// approval ticket.
 fn desktop_ticket_item_for_pr_action(
     action: &crate::github::PrAction,
     words: &[&str],
@@ -1278,22 +1294,45 @@ fn desktop_ticket_item_for_pr_action(
             delete_branch,
             head_oid,
             ..
+        } if is_gh_pr && words[2] == "merge" => Some(merge_ticket_item(
+            *number,
+            *method,
+            head_oid,
+            *delete_branch,
+        )),
+        // `gh pr merge --auto`: GitHub can merge at once, so it takes the
+        // ticket of a merge.
+        crate::github::PrAction::EnableAutoMerge {
+            number,
+            method,
+            head_oid,
+            ..
         } if is_gh_pr && words[2] == "merge" => {
-            let method_str = match method {
-                crate::github::PrMergeMethod::Merge => "merge",
-                crate::github::PrMergeMethod::Squash => "squash",
-                crate::github::PrMergeMethod::Rebase => "rebase",
-            };
-            Some(crate::harness::approval_ticket::BulkPlanItem {
-                number: *number,
-                action: "merge".to_string(),
-                head_oid: head_oid.clone(),
-                method: method_str.to_string(),
-                delete_branch: *delete_branch,
-                comment: String::new(),
-            })
+            Some(merge_ticket_item(*number, *method, head_oid, false))
         }
         _ => None,
+    }
+}
+
+/// The ticket item of one pull request merge.
+fn merge_ticket_item(
+    number: u64,
+    method: crate::github::PrMergeMethod,
+    head_oid: &str,
+    delete_branch: bool,
+) -> crate::harness::approval_ticket::BulkPlanItem {
+    let method = match method {
+        crate::github::PrMergeMethod::Merge => "merge",
+        crate::github::PrMergeMethod::Squash => "squash",
+        crate::github::PrMergeMethod::Rebase => "rebase",
+    };
+    crate::harness::approval_ticket::BulkPlanItem {
+        number,
+        action: "merge".to_string(),
+        head_oid: head_oid.to_string(),
+        method: method.to_string(),
+        delete_branch,
+        comment: String::new(),
     }
 }
 
@@ -1636,5 +1675,44 @@ mod desktop_ticket_tests {
         assert_eq!(ticket.repo, "acme/gitpulse");
         assert_eq!(ticket.items, vec![item]);
         assert!(!ticket.signature.is_empty());
+    }
+
+    /// `gh pr merge --auto` is a merge line too, and is refused without a ticket.
+    #[test]
+    fn a_merge_and_an_auto_merge_both_carry_a_ticket() {
+        let remote = crate::github::GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "app".into(),
+        };
+        let head_oid = "a".repeat(40);
+        let method = crate::github::PrMergeMethod::Squash;
+        for action in [
+            crate::github::PrAction::Merge {
+                number: 42,
+                method,
+                delete_branch: false,
+                head_oid: head_oid.clone(),
+                override_preflight: false,
+                override_reason: None,
+            },
+            crate::github::PrAction::EnableAutoMerge {
+                number: 42,
+                method,
+                head_oid: head_oid.clone(),
+                override_preflight: false,
+                override_reason: None,
+            },
+        ] {
+            let argv = crate::github::pr_action_argv(&remote, &action, None).expect("argv");
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let item = desktop_ticket_item_for_pr_action(&action, &words)
+                .unwrap_or_else(|| panic!("no ticket for {words:?}"));
+            assert_eq!(item, merge_ticket_item(42, method, &head_oid, false));
+            assert_eq!(
+                (item.action.as_str(), item.method.as_str()),
+                ("merge", "squash")
+            );
+        }
     }
 }
