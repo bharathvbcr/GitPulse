@@ -23,6 +23,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Sublime Merge:** its session file has no published format. This source follows what build 2136 wrote on Linux. The macOS and Windows folders are from its documentation and have not been tried. The file is written when Sublime Merge quits, so repositories opened since then are not in it.
 - **T3 Code:** its projects are in the `projection_projects` table of `~/.t3/userdata/statev2.sqlite`, as `docs/user/updating.md` and the migrations in pingdotgg/t3code have it. Only that table is read. Changes the running app has not written back yet are missing, and the preview says so.
 - **Tower, Fork and Conductor:** the folders, file names and fields are not from a published format and have not been tried on real files. The import window says so.
+- **Fork:** `repositories.json` is read as public tools describe it: folders are in `categories`, and a repository names its own by `parentId`. Those tools also say that newer versions write `repositories.toml` instead, and that Windows keeps both in `%LOCALAPPDATA%\ForkData`. Neither is read yet, and the samples they give of the newer file hold no folders.
 - **Orca:** not a source. It keeps its list in one of several versioned forms under its profiles folder, and none is read here.
 - **Spec:** add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
 - **Done when:** each source on that list is read, or the reason it is not is recorded here.
