@@ -7057,7 +7057,7 @@ describe("repoStore index flag controls (assume-unchanged / skip-worktree)", () 
     expect(get(store.statuses).map((s) => s.path)).toEqual(["local.env"]);
   });
 
-  it("setIndexFlag surfaces Git errors on failure and keeps store error state updated", async () => {
+  it("setIndexFlag surfaces a Git error once and leaves the repository usable", async () => {
     const { store } = makeStore(
       makeInvoke({
         cmd_list_index_flagged_files: async () => [] as never,
@@ -7067,11 +7067,22 @@ describe("repoStore index flag controls (assume-unchanged / skip-worktree)", () 
       }),
     );
     await store.openRepo("/r/flags");
+    const notices: string[] = [];
+    let lastId: unknown = null;
+    const stop = store.subscribe(({ errorNotice }) => {
+      if (!errorNotice || errorNotice.id === lastId) return;
+      lastId = errorNotice.id;
+      notices.push(errorNotice.message);
+    });
 
     const outcome = await store.setIndexFlag(["untracked.txt"], "assume-unchanged");
     expect(outcome.ok).toBe(false);
     expect(outcome.error).toContain("Unable to mark file untracked.txt");
-    expect(get(store).error).toContain("Unable to mark file untracked.txt");
+    expect(outcome.surfaced).toBe(true);
+    expect(notices).toEqual([expect.stringContaining("Unable to mark file untracked.txt")]);
+    stop();
+    // It would stay until the next refresh and disable what reads it.
+    expect(get(store).error).toBeNull();
   });
 });
 

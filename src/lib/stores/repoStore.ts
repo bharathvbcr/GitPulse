@@ -1151,10 +1151,6 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         announcePolite(
           `Updated index flag (${action}) for ${paths.length} ${paths.length === 1 ? "file" : "files"}`,
         );
-      } else {
-        applyToSession(session.id, session.generation, {
-          error: outcome.error ?? "Index flag update failed",
-        });
       }
       return outcome;
     },
