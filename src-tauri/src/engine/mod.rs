@@ -56,7 +56,6 @@ pub mod research_runtime;
 pub mod research_semantic_collision;
 #[cfg(feature = "research-task-routing")]
 pub mod research_task_routing;
-#[cfg(feature = "research-watchdog")]
 pub mod research_watchdog;
 pub mod restack_facts;
 pub mod restore_loss;

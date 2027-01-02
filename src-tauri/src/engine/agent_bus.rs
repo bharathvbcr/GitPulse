@@ -10794,25 +10794,25 @@ fn scan_parallel_agent_radar_internal(
     })
 }
 
-/// Study 008 consolidated opt-in deterministic watchdog telemetry, legacy-safe
-/// `watchdog.json` persistence, read-only bus status, and deduplicated advisory
-/// emission.
+/// Read-only watchdog status of the bus, and Study 008's telemetry, legacy-safe
+/// `watchdog.json` persistence and deduplicated advisory emission.
 ///
-/// Compiled only behind `--features research-watchdog` and refused at runtime
-/// unless `WAYLODE_RESEARCH_WATCHDOG=1` is set. All state lives under
+/// Reading ([`watchdog::read_status`]) is in every build. Everything that writes
+/// or posts is compiled only behind `--features research-watchdog` and refused at
+/// runtime unless `WAYLODE_RESEARCH_WATCHDOG=1` is set. All state lives under
 /// `<git-common-dir>/gitpulse/lanes/watchdog.json` using canonical schema v2
 /// (`BTreeMap<String, LaneWatchdogTelemetry>` + `emitted_fingerprints`), written
 /// atomically with `0600` permissions under `.bus.lock` with zero working-tree
 /// or Git-ref mutations.
-#[cfg(feature = "research-watchdog")]
 pub mod watchdog {
     use super::*;
     use crate::engine::research_watchdog::{
-        append_bounded_sample, evaluate_lanes_sweep, normalize_rel_path, require_runtime_flag,
-        FileHashSample, LaneWatchdogInput, LaneWatchdogTelemetry, WatchdogConfig, WatchdogError,
-        WatchdogFinding, WatchdogSweepReport, DEFAULT_HASH_WINDOW_SIZE,
-        MAX_TRACKED_FILES_PER_SUBJECT,
+        append_bounded_sample, detectors, normalize_rel_path, retry_loops, FileHashSample,
+        LaneWatchdogTelemetry, WatchdogConfig, WatchdogError, WatchdogSweepReport,
+        DEFAULT_HASH_WINDOW_SIZE, MAX_TRACKED_FILES_PER_SUBJECT,
     };
+    #[cfg(feature = "research-watchdog")]
+    use crate::engine::research_watchdog::{require_runtime_flag, WatchdogFinding};
     use std::collections::BTreeMap;
 
     pub const WATCHDOG_FILE: &str = "watchdog.json";
@@ -11078,6 +11078,7 @@ pub mod watchdog {
         store
     }
 
+    #[cfg(feature = "research-watchdog")]
     fn read_store_bounded(path: &Path) -> Result<WatchdogStore, CommandError> {
         let meta = match fs::metadata(path) {
             Ok(m) => m,
@@ -11103,6 +11104,7 @@ pub mod watchdog {
         Ok(load_store_from_bytes(&bytes))
     }
 
+    #[cfg(feature = "research-watchdog")]
     fn write_store_atomic(path: &Path, store: &mut WatchdogStore) -> Result<(), CommandError> {
         store.clamp_bounds();
         let bytes = serde_json::to_vec_pretty(store)
@@ -11112,6 +11114,7 @@ pub mod watchdog {
     }
 
     /// Incremental telemetry observation recorded for a lane in `watchdog.json`.
+    #[cfg(feature = "research-watchdog")]
     #[derive(Debug, Clone, Default)]
     pub struct WatchdogObservation {
         pub agent_id: String,
@@ -11125,6 +11128,7 @@ pub mod watchdog {
 
     /// Records bounded watchdog telemetry for a lane under
     /// `<git-common-dir>/gitpulse/lanes/watchdog.json` (canonical schema v2).
+    #[cfg(feature = "research-watchdog")]
     pub fn record_observation(
         repo_path: &str,
         obs: WatchdogObservation,
@@ -11201,6 +11205,7 @@ pub mod watchdog {
     }
 
     /// Records a heartbeat for `agent_id` in canonical `watchdog.json`.
+    #[cfg(feature = "research-watchdog")]
     pub fn record_heartbeat(
         repo_path: &str,
         agent_id: &str,
@@ -11227,6 +11232,7 @@ pub mod watchdog {
     }
 
     /// Records a retry outcome (`failed = true` increments consecutive retries; `false` resets).
+    #[cfg(feature = "research-watchdog")]
     pub fn record_retry(
         repo_path: &str,
         agent_id: &str,
@@ -11254,6 +11260,7 @@ pub mod watchdog {
     }
 
     /// Records a file edit and its content hash for oscillation and scope-drift detection.
+    #[cfg(feature = "research-watchdog")]
     pub fn record_file_edit(
         repo_path: &str,
         agent_id: &str,
@@ -11282,6 +11289,21 @@ pub mod watchdog {
         .map_err(|e| WatchdogError::Storage(e.into_message()))
     }
 
+    /// The peer `id` names: by the id it has now, else by one it answers to.
+    pub(crate) fn peer_called<'a>(
+        peers: &'a [ReconciledPeer],
+        id: &str,
+    ) -> Option<&'a ReconciledPeer> {
+        peers
+            .iter()
+            .find(|peer| peer.record.peer_id == id)
+            .or_else(|| {
+                peers
+                    .iter()
+                    .find(|peer| identity::answers_to_id(&peer.record, id))
+            })
+    }
+
     /// Strictly read-only bus status sweep over `claims.json`, `peers.json`, and
     /// `watchdog.json` under `<git-common-dir>/gitpulse/lanes/`.
     ///
@@ -11292,79 +11314,59 @@ pub mod watchdog {
         now_ms: u64,
         config: &WatchdogConfig,
     ) -> Result<WatchdogSweepReport, WatchdogError> {
-        require_runtime_flag()?;
+        let peers = list_reconciled_peers(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        read_status_beside(repo_path, now_ms, config, &peers)
+    }
+
+    /// [`read_status`] beside a peer listing the caller already made.
+    pub(crate) fn read_status_beside(
+        repo_path: &str,
+        now_ms: u64,
+        config: &WatchdogConfig,
+        peers: &[ReconciledPeer],
+    ) -> Result<WatchdogSweepReport, WatchdogError> {
         config.validate()?;
         let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
             .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-
-        let (claims, peers, store) = with_bus_lock(&lanes_dir, false, || {
+        let (claims, store) = with_bus_lock(&lanes_dir, false, || {
             let claims: ClaimsState =
                 read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
-            let peers: PeersState =
-                read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-            let watchdog = read_store_bounded(&lanes_dir.join(WATCHDOG_FILE))?;
-            Ok((claims.lanes, peers.peers, watchdog))
+            Ok((
+                claims.lanes,
+                read_store_strict(&lanes_dir.join(WATCHDOG_FILE)),
+            ))
         })
         .map_err(|e| WatchdogError::Storage(e.into_message()))?;
-
-        let mut peer_heartbeat_by_id: HashMap<&str, u64> = HashMap::new();
-        for p in &peers {
-            peer_heartbeat_by_id.insert(p.peer_id.as_str(), p.updated_at_ms);
+        // The telemetry is a file of its own: without it, the peers can still be judged.
+        let (telemetry, unread) = match store {
+            Ok(store) => (store.lanes, None),
+            Err(why) => (BTreeMap::new(), Some(why.into_message())),
+        };
+        let mut report =
+            detectors::bus_sweep(&claims, telemetry, peers, now_ms, config, &|session| {
+                retry_loops::last_row_ms(repo_path, session)
+            })?;
+        if let Some(why) = unread {
+            report.telemetry_unread(why);
         }
+        Ok(report)
+    }
 
-        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        let mut inputs: Vec<LaneWatchdogInput> =
-            Vec::with_capacity(claims.len() + store.lanes.len());
-
-        for lane in &claims {
-            seen_ids.insert(lane.agent_id.clone());
-            let peer_hb = peer_heartbeat_by_id
-                .get(lane.agent_id.as_str())
-                .copied()
-                .unwrap_or(0);
-            let telemetry = store
-                .lanes
-                .get(&lane.agent_id)
-                .cloned()
-                .unwrap_or_else(|| LaneWatchdogTelemetry::new(lane.updated_at_ms.max(peer_hb)));
-            let mut sparse_cone =
-                Vec::with_capacity(lane.sparse_cone.len() + lane.claimed_files.len());
-            if !lane.sparse_cone.is_empty() {
-                sparse_cone.extend(lane.sparse_cone.iter().cloned());
-            } else {
-                sparse_cone.extend(lane.claimed_files.iter().cloned());
-            }
-            let lease_scopes = telemetry.lease_scopes.clone();
-            inputs.push(LaneWatchdogInput {
-                subject_id: lane.agent_id.clone(),
-                branch: Some(lane.branch.clone()),
-                telemetry,
-                sparse_cone,
-                lease_scopes,
-            });
-        }
-
-        for (agent_id, telemetry) in store.lanes {
-            if seen_ids.contains(&agent_id) {
-                continue;
-            }
-            let lease_scopes = telemetry.lease_scopes.clone();
-            let branch = telemetry.branch.clone();
-            inputs.push(LaneWatchdogInput {
-                subject_id: agent_id,
-                branch,
-                telemetry,
-                sparse_cone: Vec::new(),
-                lease_scopes,
-            });
-        }
-
-        evaluate_lanes_sweep(&inputs, now_ms, config)
+    /// [`read_store_bounded`] for a reader that reports: a file that is no JSON object is an
+    /// error, where a writer starts a new one.
+    fn read_store_strict(path: &Path) -> Result<WatchdogStore, CommandError> {
+        let value: serde_json::Map<String, serde_json::Value> =
+            read_json_bounded(path, MAX_WATCHDOG_FILE_BYTES)?;
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|e| CommandError::from(format!("read {}: {e}", path.display())))?;
+        Ok(load_store_from_bytes(&bytes))
     }
 
     /// Emits deduplicated watchdog advisories to `agent_bus` + `agent_mailbox` +
     /// `AgentDeliver`, persisting deduplication fingerprints atomically in
     /// canonical `watchdog.json` with `0600` permissions under `.bus.lock`.
+    #[cfg(feature = "research-watchdog")]
     pub fn emit_advisories(
         repo_path: &str,
         findings: &[WatchdogFinding],

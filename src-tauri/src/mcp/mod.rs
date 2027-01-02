@@ -91,6 +91,7 @@ const REPOSITORY_INDEPENDENT_WRITES: &[(&str, &str)] = &[(
 mod turn_checkpoints_tool_tests;
 pub mod uri;
 pub mod validate;
+pub(crate) mod watchdog_tools;
 // Unix-only: its `devmap` stand-in is a shell script.
 #[cfg(all(test, unix))]
 mod worktree_seed_tests;
@@ -4035,26 +4036,52 @@ fn catalog() -> &'static [Value] {
     CATALOG.get_or_init(build_tools)
 }
 
-/// Read-only Study 008 watchdog status tool definition, advertised only when
-/// built with `--features research-watchdog` AND `WAYLODE_RESEARCH_WATCHDOG=1`.
+/// The definition of `waylode_watchdog_status`. Its handler ([`watchdog_tools`]) is in every build;
+/// until the tool is registered in [`build_tools`], it is advertised only when built with
+/// `--features research-watchdog` AND `WAYLODE_RESEARCH_WATCHDOG=1`.
 #[cfg(feature = "research-watchdog")]
 fn watchdog_status_tool_definition() -> Value {
     tool(
         "waylode_watchdog_status",
-        "Read-only deterministic watchdog status",
-        "Strictly read-only Study 008 deterministic watchdog status sweep over claims.json, peers.json, and canonical v2 watchdog.json (zero working-tree or Git-ref mutations). Active only when built with --features research-watchdog and WAYLODE_RESEARCH_WATCHDOG=1.",
+        "Stuck agents (read-only)",
+        "Which agents look stuck, from records only: it reads and changes nothing. report.detectors has one entry for each detector ({detector, status, reason}): status ok means it had data and found nothing, findings that it found something, and no_data that it had nothing to judge, which is not the same as ok. stale_heartbeat judges an agent with a recorded heartbeat, and one whose host says that it is working and whose last tool call ended 15 minutes ago or more; an agent between turns or waiting for a person is never reported, and a file claim alone is no heartbeat. retry_loop finds a command of an agent session that failed 3 times or more in the last day, by the ledger, with no success, edit or new prompt in between. edit_oscillation and scope_drift need telemetry that only a research build records. source of a finding is peer_record or ledger; without one it rests on recorded telemetry. A finding is a reason to look, not proof: one long command looks like a stall. truncated says that findings, sessions or rows were left out, and a non-empty error that a source could not be read.",
         RepoArgs::properties(),
         &RepoArgs::required(),
-        json!({
-            "type": "object",
-            "properties": {
-                "ok": { "type": "boolean" },
+        ok_error_output(
+            json!({
                 "repo_path": { "type": "string" },
                 "collision_push_enabled": { "type": "boolean" },
-                "report": { "type": "object" }
-            },
-            "required": ["ok", "repo_path", "collision_push_enabled", "report"]
-        }),
+                "truncated": { "type": "boolean" },
+                "report": {
+                    "type": "object",
+                    "properties": {
+                        "evaluated_at_ms": { "type": "integer", "minimum": 0 },
+                        "lanes_checked": { "type": "integer", "minimum": 0 },
+                        "flagged_lanes": { "type": "integer", "minimum": 0 },
+                        "findings": { "type": "array", "items": { "type": "object" } },
+                        "findings_left_out": { "type": "integer", "minimum": 0 },
+                        "counts_by_kind": { "type": "object" },
+                        "detectors": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "detector": { "type": "string" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["ok", "findings", "no_data"]
+                                    },
+                                    "reason": { "type": "string" }
+                                },
+                                "required": ["detector", "status", "reason"]
+                            }
+                        }
+                    },
+                    "required": ["findings", "counts_by_kind", "detectors"]
+                }
+            }),
+            &["repo_path", "collision_push_enabled", "truncated", "report"],
+        ),
     )
 }
 
@@ -9604,23 +9631,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         #[cfg(feature = "research-watchdog")]
         "waylode_watchdog_status" => {
             let a: RepoArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-            let report = crate::engine::agent_bus::watchdog::read_status(
-                &a.repo_path,
-                now_ms,
-                &crate::engine::research_watchdog::WatchdogConfig::default(),
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "ok": true,
-                "repo_path": a.repo_path,
-                "collision_push_enabled": crate::engine::research_watchdog::is_collision_push_enabled(),
-                "report": report,
-            }))
+            watchdog_tools::handle_watchdog_status(&a.repo_path)
         }
         "waylode_campaign_audit" => {
             let a: CampaignAuditArgs = parse(name, arguments)?;

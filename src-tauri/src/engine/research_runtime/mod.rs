@@ -20,6 +20,9 @@
 //! features) and sets the matching `WAYLODE_RESEARCH_*=1` env var, hooks execute
 //! at their production engine boundaries and append deterministic JSONL trial
 //! records under `<git-common-dir>/gitpulse/research-soak/trials.jsonl`.
+//!
+//! Study `008`'s read-only detection is the exception: it is in every build and runs through none
+//! of these hooks (see [`crate::engine::research_watchdog`]).
 
 pub mod soak_ledger;
 

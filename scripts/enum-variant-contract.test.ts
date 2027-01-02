@@ -392,15 +392,19 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "WatchdogError",
-    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
+    "an error of stuck-agent detection and the Study 008 prototype (engine/research_watchdog); it reaches callers only as text, and no IPC command carries it",
   ],
   [
     "WatchdogFindingKind",
-    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
+    "read-only stuck-agent detection (engine/research_watchdog), the kind of a finding in the answer of the MCP tool waylode_watchdog_status; no IPC command carries it and no frontend reads it",
   ],
   [
     "WatchdogSeverity",
-    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
+    "read-only stuck-agent detection (engine/research_watchdog), the severity of a finding in the answer of the MCP tool waylode_watchdog_status; no IPC command carries it and no frontend reads it",
+  ],
+  [
+    "DetectorStatus",
+    "read-only stuck-agent detection (engine/research_watchdog), what a detector could say in the answer of the MCP tool waylode_watchdog_status; no IPC command carries it and no frontend reads it",
   ],
   [
     "PushTrigger",

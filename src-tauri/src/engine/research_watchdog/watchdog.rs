@@ -7,7 +7,7 @@
 //! Pure, zero-LLM, bit-for-bit deterministic evaluation backed exclusively by
 //! `BTreeMap` and `BTreeSet`.
 
-use super::{oscillation, require_runtime_flag, scope, WatchdogError};
+use super::{detectors::DetectorReport, oscillation, scope, WatchdogError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -243,6 +243,19 @@ pub struct WatchdogFinding {
     pub oscillating_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_of_scope_paths: Vec<String>,
+    /// What the finding rests on, when that is not recorded telemetry: `peer_record` or `ledger`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The agent session it is about, when the source names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Entries cut from this finding's lists for an answer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Read-only report produced by a deterministic watchdog sweep.
@@ -254,9 +267,44 @@ pub struct WatchdogSweepReport {
     pub findings: Vec<WatchdogFinding>,
     pub counts_by_kind: BTreeMap<String, usize>,
     pub elapsed_us: u64,
+    /// What each detector could say. Empty for a sweep over given inputs, which cannot know what
+    /// was not handed to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detectors: Vec<DetectorReport>,
+    /// Findings cut from [`Self::findings`] for an answer. The counts above include them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub findings_left_out: usize,
+    /// Why the recorded telemetry (`watchdog.json`) could not be read, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_error: Option<String>,
 }
 
-fn compute_fingerprint(subject_id: &str, kind: WatchdogFindingKind, evidence: &[String]) -> String {
+impl WatchdogSweepReport {
+    /// Adds findings of another source and counts them.
+    pub(super) fn add(&mut self, findings: Vec<WatchdogFinding>) {
+        for finding in &findings {
+            *self
+                .counts_by_kind
+                .entry(finding.kind.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+        self.findings.extend(findings);
+        self.findings
+            .sort_by(|a, b| (&a.subject_id, a.kind).cmp(&(&b.subject_id, b.kind)));
+        let flagged: BTreeSet<&str> = self
+            .findings
+            .iter()
+            .map(|finding| finding.subject_id.as_str())
+            .collect();
+        self.flagged_lanes = flagged.len();
+    }
+}
+
+pub(super) fn compute_fingerprint(
+    subject_id: &str,
+    kind: WatchdogFindingKind,
+    evidence: &[String],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(subject_id.as_bytes());
     hasher.update(b"\0");
@@ -272,6 +320,55 @@ fn compute_fingerprint(subject_id: &str, kind: WatchdogFindingKind, evidence: &[
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+/// The finding for a subject last heard of at `last_ms`, when that is `threshold_ms` ago or more.
+/// `0` is no heartbeat, and so no finding.
+pub(super) fn stale_finding(
+    subject_id: &str,
+    branch: Option<String>,
+    last_ms: u64,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> Option<WatchdogFinding> {
+    let stale_for_ms = now_ms.saturating_sub(last_ms);
+    if last_ms == 0 || stale_for_ms < threshold_ms {
+        return None;
+    }
+    let severity = if stale_for_ms >= threshold_ms.saturating_mul(2) {
+        WatchdogSeverity::Critical
+    } else {
+        WatchdogSeverity::Warning
+    };
+    let window_bucket = stale_for_ms / threshold_ms.max(1);
+    Some(WatchdogFinding {
+        subject_id: subject_id.to_string(),
+        branch,
+        kind: WatchdogFindingKind::StaleHeartbeat,
+        severity,
+        detail: format!("no heartbeat for {stale_for_ms} ms (threshold {threshold_ms} ms)"),
+        evidence: vec![
+            format!("last_heartbeat_ms={last_ms}"),
+            format!("age_ms={stale_for_ms}"),
+            format!("threshold_ms={threshold_ms}"),
+        ],
+        detected_at_ms: now_ms,
+        fingerprint: compute_fingerprint(
+            subject_id,
+            WatchdogFindingKind::StaleHeartbeat,
+            &[
+                format!("last_heartbeat_ms={last_ms}"),
+                format!("window_bucket={window_bucket}"),
+            ],
+        ),
+        stale_for_ms: Some(stale_for_ms),
+        retry_count: None,
+        oscillating_paths: Vec::new(),
+        out_of_scope_paths: Vec::new(),
+        source: None,
+        session_id: None,
+        left_out: 0,
+    })
 }
 
 /// Deterministically evaluates a single lane/node's telemetry against declared
@@ -291,45 +388,13 @@ pub fn evaluate_telemetry(
         .or_else(|| telemetry.branch.clone());
 
     // 1. Stale heartbeat / idle stall check (<= 60s default vs 4-hour LANE_CLAIM_TTL_MS).
-    let stale_for_ms = now_ms.saturating_sub(telemetry.last_heartbeat_ms);
-    if telemetry.last_heartbeat_ms > 0 && stale_for_ms >= config.stale_heartbeat_ms {
-        let severity = if stale_for_ms >= config.stale_heartbeat_ms.saturating_mul(2) {
-            WatchdogSeverity::Critical
-        } else {
-            WatchdogSeverity::Warning
-        };
-        let evidence = vec![
-            format!("last_heartbeat_ms={}", telemetry.last_heartbeat_ms),
-            format!("age_ms={stale_for_ms}"),
-            format!("threshold_ms={}", config.stale_heartbeat_ms),
-        ];
-        let window_bucket = stale_for_ms / config.stale_heartbeat_ms.max(1);
-        let fp_evidence = vec![
-            format!("last_heartbeat_ms={}", telemetry.last_heartbeat_ms),
-            format!("window_bucket={window_bucket}"),
-        ];
-        findings.push(WatchdogFinding {
-            subject_id: subject_id.to_string(),
-            branch: branch_owned.clone(),
-            kind: WatchdogFindingKind::StaleHeartbeat,
-            severity,
-            detail: format!(
-                "no heartbeat for {stale_for_ms} ms (threshold {} ms)",
-                config.stale_heartbeat_ms
-            ),
-            evidence,
-            detected_at_ms: now_ms,
-            fingerprint: compute_fingerprint(
-                subject_id,
-                WatchdogFindingKind::StaleHeartbeat,
-                &fp_evidence,
-            ),
-            stale_for_ms: Some(stale_for_ms),
-            retry_count: None,
-            oscillating_paths: Vec::new(),
-            out_of_scope_paths: Vec::new(),
-        });
-    }
+    findings.extend(stale_finding(
+        subject_id,
+        branch_owned.clone(),
+        telemetry.last_heartbeat_ms,
+        now_ms,
+        config.stale_heartbeat_ms,
+    ));
 
     // 2. Consecutive failing retry-loop check.
     if config.max_consecutive_retries > 0
@@ -355,6 +420,9 @@ pub fn evaluate_telemetry(
             retry_count: Some(telemetry.consecutive_retries),
             oscillating_paths: Vec::new(),
             out_of_scope_paths: Vec::new(),
+            source: None,
+            session_id: None,
+            left_out: 0,
         });
     }
 
@@ -395,6 +463,9 @@ pub fn evaluate_telemetry(
             retry_count: None,
             oscillating_paths,
             out_of_scope_paths: Vec::new(),
+            source: None,
+            session_id: None,
+            left_out: 0,
         });
     }
 
@@ -426,20 +497,22 @@ pub fn evaluate_telemetry(
             retry_count: None,
             oscillating_paths: Vec::new(),
             out_of_scope_paths,
+            source: None,
+            session_id: None,
+            left_out: 0,
         });
     }
 
     findings
 }
 
-/// Evaluates a set of lanes/nodes deterministically, enforcing the runtime env
-/// guard (`WAYLODE_RESEARCH_WATCHDOG=1`).
+/// Evaluates a set of lanes/nodes deterministically. Pure: it reads and writes nothing, so it
+/// needs no runtime switch; what acts on its findings does.
 pub fn evaluate_lanes_sweep(
     inputs: &[LaneWatchdogInput],
     now_ms: u64,
     config: &WatchdogConfig,
 ) -> Result<WatchdogSweepReport, WatchdogError> {
-    require_runtime_flag()?;
     config.validate()?;
     let started = Instant::now();
 
@@ -480,5 +553,8 @@ pub fn evaluate_lanes_sweep(
         findings,
         counts_by_kind,
         elapsed_us,
+        detectors: Vec::new(),
+        findings_left_out: 0,
+        telemetry_error: None,
     })
 }

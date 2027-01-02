@@ -3,6 +3,9 @@
 
 //! Integration and regression tests for Study 008 consolidated research watchdog
 //! (`research-watchdog` Cargo feature + `WAYLODE_RESEARCH_WATCHDOG=1`).
+//!
+//! Read-only detection is in every build and is tested there, in the library; here it is tested
+//! that reading needs no switch while everything that writes still does.
 
 mod common;
 
@@ -133,11 +136,34 @@ fn runtime_double_gate_and_push_disable_sub_toggle() {
     init_git_repo(tmp.path());
     let repo_str = tmp.path().to_str().unwrap();
 
-    // Refused when WAYLODE_RESEARCH_WATCHDOG is unset.
-    assert!(matches!(
-        watchdog::record_heartbeat(repo_str, "agent-a", 1_000),
-        Err(WatchdogError::RuntimeFlagDisabled { .. })
+    // Every writer is refused when WAYLODE_RESEARCH_WATCHDOG is unset.
+    let refused = |result: Result<(), WatchdogError>| {
+        assert!(
+            matches!(result, Err(WatchdogError::RuntimeFlagDisabled { .. })),
+            "{result:?}"
+        );
+    };
+    refused(watchdog::record_heartbeat(repo_str, "agent-a", 1_000));
+    refused(watchdog::record_retry(repo_str, "agent-a", true, 1_000));
+    refused(watchdog::record_file_edit(
+        repo_str, "agent-a", "src/a.rs", "h1", 1_000, 8,
     ));
+    refused(
+        watchdog::record_observation(
+            repo_str,
+            WatchdogObservation {
+                agent_id: "agent-a".into(),
+                ..WatchdogObservation::default()
+            },
+        )
+        .map(|_| ()),
+    );
+    refused(watchdog::emit_advisories(repo_str, &[], None).map(|_| ()));
+    // Reading is not, and it writes nothing.
+    let status = watchdog::read_status(repo_str, 1_000, &WatchdogConfig::default())
+        .expect("reading needs no switch");
+    assert_eq!(status.lanes_checked, 0);
+    assert!(!lanes_dir(tmp.path()).join(WATCHDOG_FILE).exists());
     let coord = CollisionPushCoordinator::new(repo_str, PushCoordinatorConfig::default());
     assert!(matches!(
         coord.poll_once(PushTrigger::Tick, 1_000),

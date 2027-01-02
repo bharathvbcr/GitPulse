@@ -1,25 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Study 008 consolidated research prototype: deterministic stuck-agent &
-//! scope-drift watchdog paired with bounded, debounced proactive collision
-//! push advisories.
+//! Stuck-agent and scope-drift detection, and the Study 008 research prototype that grew out of it.
 //!
-//! Double-gated:
+//! **Detection is in every build and only reads**: [`watchdog`], [`oscillation`], [`scope`],
+//! [`retry_loops`] and [`detectors`], answered together by `waylode_watchdog_status`. A detector
+//! that has no data says `no_data`; it never says that all is well. See
+//! `docs/research/011-read-only-watchdog-detection.md`.
+//!
+//! **Everything that writes, posts, pauses or pushes is double-gated**, because study 008's
+//! 20-campaign trial has not been run:
 //! 1. Compiled only behind Cargo feature `research-watchdog` (disabled in both
 //!    `default = ["gui"]` and `--no-default-features` headless builds, adding
 //!    zero crate dependencies).
 //! 2. Refuses execution at runtime unless `WAYLODE_RESEARCH_WATCHDOG=1` is set.
 //!    Operators may additionally set `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH=1`
-//!    during soak trials to keep drift detection active while disabling
+//!    during soak trials to keep the sweeps active while disabling
 //!    proactive collision push advisories.
 //!
 //! All persisted state lives strictly under `<git-common-dir>/gitpulse/lanes/`
 //! (plus the user's `0700`/`0600` `agent-mailbox`), with zero writes to working
 //! trees or Git refs.
 
+pub mod detectors;
 pub mod oscillation;
+#[cfg(feature = "research-watchdog")]
 pub mod push_coordinator;
+pub mod retry_loops;
 pub mod scope;
 pub mod watchdog;
 
@@ -27,11 +34,13 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Runtime environment variable that must equal `"1"` before any Study 008
-/// watchdog sweep, telemetry write, or collision push routine executes.
+/// campaign sweep, telemetry write, or collision push routine executes.
+#[cfg(feature = "research-watchdog")]
 pub const ENV_FLAG: &str = "WAYLODE_RESEARCH_WATCHDOG";
 
 /// Optional runtime sub-toggle: when set to `"1"`, disables proactive collision
 /// push advisories while keeping deterministic drift detection active.
+#[cfg(feature = "research-watchdog")]
 pub const PUSH_DISABLE_ENV_FLAG: &str = "WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH";
 
 /// Errors produced by the consolidated Study 008 watchdog & push pipeline.
@@ -79,17 +88,20 @@ impl fmt::Display for WatchdogError {
 impl std::error::Error for WatchdogError {}
 
 /// Returns `true` when `WAYLODE_RESEARCH_WATCHDOG=1` is set in the environment.
+#[cfg(feature = "research-watchdog")]
 pub fn is_runtime_flag_enabled() -> bool {
     require_runtime_flag().is_ok()
 }
 
 /// Enforces the Study 008 runtime double-gate (`WAYLODE_RESEARCH_WATCHDOG=1`).
+#[cfg(feature = "research-watchdog")]
 pub fn require_runtime_flag() -> Result<(), WatchdogError> {
     let val = std::env::var(ENV_FLAG).ok();
     require_runtime_flag_value(val.as_deref())
 }
 
 /// Pure helper backing [`require_runtime_flag`] for deterministic unit testing.
+#[cfg(feature = "research-watchdog")]
 pub fn require_runtime_flag_value(value: Option<&str>) -> Result<(), WatchdogError> {
     match value {
         Some("1") => Ok(()),
@@ -101,12 +113,14 @@ pub fn require_runtime_flag_value(value: Option<&str>) -> Result<(), WatchdogErr
 
 /// Returns `true` when `WAYLODE_RESEARCH_WATCHDOG=1` is set and
 /// `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH` is not `"1"`.
+#[cfg(feature = "research-watchdog")]
 pub fn is_collision_push_enabled() -> bool {
     require_collision_push_enabled().is_ok()
 }
 
 /// Enforces both `WAYLODE_RESEARCH_WATCHDOG=1` and that collision push is not
 /// disabled via `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH=1`.
+#[cfg(feature = "research-watchdog")]
 pub fn require_collision_push_enabled() -> Result<(), WatchdogError> {
     let main_val = std::env::var(ENV_FLAG).ok();
     let disable_push_val = std::env::var(PUSH_DISABLE_ENV_FLAG).ok();
@@ -114,6 +128,7 @@ pub fn require_collision_push_enabled() -> Result<(), WatchdogError> {
 }
 
 /// Pure helper backing [`require_collision_push_enabled`] for unit testing.
+#[cfg(feature = "research-watchdog")]
 pub fn require_collision_push_values(
     watchdog_value: Option<&str>,
     disable_push_value: Option<&str>,
@@ -127,9 +142,11 @@ pub fn require_collision_push_values(
     Ok(())
 }
 
+pub use detectors::{DetectorReport, DetectorStatus, PEER_STALE_MS, RECENT_MS};
 pub use oscillation::{
     append_bounded_sample, detect_oscillating_paths, is_hash_sequence_oscillating,
 };
+#[cfg(feature = "research-watchdog")]
 pub use push_coordinator::{
     check_advisory_hop_limit, unique_recipients, CollisionPushCoordinator, ConflictDedupKey,
     PushCoordinatorConfig, PushCycleOutcome, PushTrigger, PushedAdvisory, MAX_ADVISORY_HOPS,
