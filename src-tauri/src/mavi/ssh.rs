@@ -475,8 +475,9 @@ pub(crate) fn remote_relay_command(
             r#"mkfifo "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" || {{ mavi_unlock; exit 98; }}; : >"$mavi_sdir/out.1.log"; : >"$mavi_sdir/err.log"; printf '0\n' >"$mavi_sdir/gen"; "#,
             // Start detached relay supervisor (no SSH FDs inherited; ignores HUP/PIPE).
             r#"( trap '' HUP PIPE; exec </dev/null >/dev/null 2>/dev/null; exec 3<>"$mavi_sdir/in.fifo"; "#,
-            // Bounded sequence-numbered log writer reading out.fifo.
-            r#"( trap '' HUP PIPE; exec 3<&-; mavi_seq=0; mavi_bytes=0; mavi_gen=0; while IFS= read -r mavi_line; do mavi_seq=$((mavi_seq+1)); printf '%s\t%s\n' "$mavi_seq" "$mavi_line" >>"$mavi_sdir/out.1.log"; mavi_bytes=$((mavi_bytes+${{#mavi_line}}+16)); if [ "$mavi_bytes" -ge "$mavi_half" ]; then mv -f "$mavi_sdir/out.1.log" "$mavi_sdir/out.0.log"; : >"$mavi_sdir/out.1.log"; mavi_gen=$((mavi_gen+1)); printf '%s\n' "$mavi_gen" >"$mavi_sdir/gen.tmp" && mv -f "$mavi_sdir/gen.tmp" "$mavi_sdir/gen"; mavi_bytes=0; fi; done <"$mavi_sdir/out.fifo" ) & mavi_lpid=$!; "#,
+            // Bounded sequence-numbered log writer reading out.fifo. A relay that replaces a
+            // lost one counts on from what the client has: lower numbers would be skipped.
+            r#"( trap '' HUP PIPE; exec 3<&-; mavi_seq=$mavi_after; mavi_bytes=0; mavi_gen=0; while IFS= read -r mavi_line; do mavi_seq=$((mavi_seq+1)); printf '%s\t%s\n' "$mavi_seq" "$mavi_line" >>"$mavi_sdir/out.1.log"; mavi_bytes=$((mavi_bytes+${{#mavi_line}}+16)); if [ "$mavi_bytes" -ge "$mavi_half" ]; then mv -f "$mavi_sdir/out.1.log" "$mavi_sdir/out.0.log"; : >"$mavi_sdir/out.1.log"; mavi_gen=$((mavi_gen+1)); printf '%s\n' "$mavi_gen" >"$mavi_sdir/gen.tmp" && mv -f "$mavi_sdir/gen.tmp" "$mavi_sdir/gen"; mavi_bytes=0; fi; done <"$mavi_sdir/out.fifo" ) & mavi_lpid=$!; "#,
             // Start the agent reading in.fifo and writing out.fifo.
             r#"( trap '' HUP; exec 3<&-; exec {cmd} <"$mavi_sdir/in.fifo" >"$mavi_sdir/out.fifo" 2>>"$mavi_sdir/err.log" ) & mavi_apid=$!; "#,
             r#"mavi_aid=$(mavi_id "$mavi_apid"); mavi_rpid=$(sh -c 'echo $PPID'); mavi_rid=$(mavi_id "$mavi_rpid"); "#,
