@@ -79,10 +79,14 @@
         // The missing-tool notice: no code index, devmap not installed.
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture",index_state:null,recovery_command:null}),
         cmd_tool_capability_refresh: () => null,
+        // Focus in the composer asks which model is ready; none here.
+        cmd_harness_status: () => null,
+        cmd_ai_status: () => ({ harness: { available: false, binary: "", protocol: 0, posture: "", ops: [], error: "", error_code: "" },
+          endpoints: [], selected: null, model_info: null, model_detail: "", ready: false, detail: "No local model in this fixture." }),
         cmd_external_tools_status: () => ({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
         cmd_list_branches: () => [branch("main", "m1"), branch("feature/a", "a1")],
         cmd_get_status: () => statusRows,
-        cmd_commit: (a) => { commits.push({ kind: "commit", message: a.message, amend: a.amend }); return "ok"; },
+        cmd_commit: (a) => { commits.push({ kind: "commit", message: a.message, amend: a.amend, noVerify: a.noVerify, signoff: a.signoff, sign: a.sign }); return "ok"; },
         cmd_quick_commit: (a) => { commits.push({ kind: "quick", message: a.message }); return "ok"; },
         cmd_last_fetch_at: () => null, cmd_note_tab_activated: () => null,
         cmd_list_tags: () => ({ tags: [], truncated: false }),
@@ -450,6 +454,42 @@
         if (include && !include.checked) { include.click(); await settle(5); }
         check("CommitComposer: Include unstaged names the wider commit and counts both files",
           () => commitButton()?.textContent.trim() === "Commit all (2)");
+        if (include?.checked) { include.click(); await settle(5); }
+
+        // ---- CommitComposer: the options panel. It is closed at rest, opens
+        // clear of its button, and what it sets stays named once it closes.
+        const optionsButton = () => app.querySelector('button[aria-label="Commit options"]');
+        const options = () => document.querySelector("[data-commit-options]");
+        const option = (label) => options()?.querySelector(`[aria-label="${label}"]`);
+        const pick = async (label) => { option(label).click(); await settle(5); };
+        check("CommitComposer: the options are closed at rest and no chip row is drawn",
+          () => !options() && !app.querySelector('[data-testid="commit-active-options"]'));
+        optionsButton().focus();
+        optionsButton().click(); await until(() => options()); await settle(5);
+        check("CommitComposer: the options panel opens with focus inside", () => options().contains(document.activeElement));
+        await pick("Skip Git hooks (--no-verify)");
+        await pick("Add a Signed-off-by trailer (--signoff)");
+        option("Commit signing").value = "unsigned";
+        option("Commit signing").dispatchEvent(new Event("change", { bubbles: true })); await settle(10);
+        const clear = () => { const p = options().getBoundingClientRect(), b = optionsButton().getBoundingClientRect(); return p.bottom <= b.top || p.top >= b.bottom; };
+        check("CommitComposer: the panel stays clear of its button as chips move it", clear);
+        option("Commit signing").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await until(() => !options() && document.activeElement === optionsButton());
+        check("CommitComposer: Escape closes the options and returns focus to their button",
+          () => !options() && document.activeElement === optionsButton());
+        const chips = () => ["skip-hooks-badge", "sign-off-chip", "signing-chip"].filter((id) => app.querySelector(`[data-testid="${id}"]`)).length;
+        check("CommitComposer: every chosen option stays named after the panel closes", () => chips() === 3);
+        sentBefore = commits.length;
+        await type("With options");
+        await chord(false);
+        check("CommitComposer: the commit carries the chosen options",
+          () => commits.length === sentBefore + 1 && commits.at(-1).noVerify === true && commits.at(-1).signoff === true && commits.at(-1).sign === false);
+        check("CommitComposer: only sign-off outlives the commit",
+          () => chips() === 1 && app.querySelector('[data-testid="sign-off-chip"]'));
+        app.querySelector('button[aria-label="Stop signing off"]').click(); await settle(5);
+        check("CommitComposer: a chip's × turns its option off and drops the row",
+          () => !app.querySelector('[data-testid="commit-active-options"]') && document.activeElement === message());
+
         statusRows = [{ path: "README.md", status_code: "UU", is_staged: false, is_conflicted: true, additions: 0, deletions: 0 }, stagedReadme];
         await repoStore.refresh(); await settle(10);
         await type("With conflicts");

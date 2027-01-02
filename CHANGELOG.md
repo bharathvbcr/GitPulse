@@ -11,6 +11,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- **The sidebar's commit box is smaller.** The message, **Generate** and co-authors share
+  one card that grows as you type. **Skip hooks**, **Sign off**, signing and the agent
+  session moved into **Commit options**, and a chip beside **Commit** names each one in
+  effect. What a commit breaks is one line that opens for its files.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
