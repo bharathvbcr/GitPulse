@@ -35,6 +35,11 @@ const bisectStart = vi.fn(async (..._args: unknown[]): Promise<{ ok: boolean; su
   output: "Bisecting: 2 revisions left to test after this (roughly 1 step)\n[abc] c3\n",
 }));
 const restoreFileFromCommit = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const setCommitNote = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const removeCommitNoteStore = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const notifyCommitNoteChanged = vi.fn((..._args: unknown[]) => {
+  order.push("invalidateNote");
+});
 const captureTarget = vi.fn(() => {
   order.push("capture");
   return { tabId: "tab-a", path: "/r/a" };
@@ -52,11 +57,17 @@ const askConfirm = vi.fn(async (_opts: unknown) => {
 let preview: ResetPreview;
 let previewError: Error | null = null;
 let parents: string[] | null = [];
+let preloadedNote: string | null = null;
+let preloadNoteError: Error | null = null;
 const invoke = vi.fn(async (cmd: string, _args: unknown): Promise<unknown> => {
   order.push(cmd);
   if (cmd === "cmd_get_commit_details") {
     if (!parents) throw new Error("git is busy");
     return { parent_ids: parents };
+  }
+  if (cmd === "cmd_get_commit_notes") {
+    if (preloadNoteError) throw preloadNoteError;
+    return [{ commit_id: OID, note: preloadedNote }];
   }
   if (previewError) throw previewError;
   return preview;
@@ -78,7 +89,12 @@ vi.mock("../stores/repoStore", () => ({
     revertCommits: (...args: unknown[]) => revertCommits(...args),
     bisectStart: (...args: unknown[]) => bisectStart(...args),
     restoreFileFromCommit: (...args: unknown[]) => restoreFileFromCommit(...args),
+    setCommitNote: (...args: unknown[]) => setCommitNote(...args),
+    removeCommitNote: (...args: unknown[]) => removeCommitNoteStore(...args),
   },
+}));
+vi.mock("../diff/commitHover", () => ({
+  notifyCommitNoteChanged: (...args: unknown[]) => notifyCommitNoteChanged(...args),
 }));
 vi.mock("../stores/modalStore", () => ({
   askText: (opts: unknown) => askText(opts),
@@ -101,7 +117,9 @@ vi.mock("../stores/toastStore", () => ({
 
 const {
   createBranchAt,
+  editCommitNote,
   forceMoveBranchTo,
+  removeCommitNote,
   replayCommit,
   resetKeepTo,
   restoreFileFromCommitAction,
@@ -404,5 +422,85 @@ describe("replayCommit", () => {
     parents = null;
     expect(await replayCommit("cherry-pick", OID)).toBe(true);
     expect(cherryPick).toHaveBeenCalledWith([OID], false, false, undefined, FROM);
+  });
+});
+
+describe("editCommitNote & removeCommitNote", () => {
+  const FROM = { tabId: "tab-a", path: "/r/a" };
+
+  beforeEach(() => {
+    preloadedNote = null;
+    preloadNoteError = null;
+    setCommitNote.mockClear();
+    removeCommitNoteStore.mockClear();
+    notifyCommitNoteChanged.mockClear();
+    askText.mockClear();
+    askConfirm.mockClear();
+    invoke.mockClear();
+    order.length = 0;
+    toasts.length = 0;
+  });
+
+  it("preloads an existing note, opens a multiline prompt, saves, and invalidates hover cache", async () => {
+    preloadedNote = "Initial note";
+    textAnswer = "Updated line 1\nUpdated line 2";
+    expect(await editCommitNote(OID, "HEAD@{1}")).toBe(true);
+    expect(order).toEqual(["capture", "cmd_get_commit_notes", "askText", "invalidateNote"]);
+    expect(invoke).toHaveBeenCalledWith("cmd_get_commit_notes", {
+      repoPath: "/r/a",
+      commitIds: [OID],
+    });
+    const asked = askText.mock.lastCall![0] as {
+      title: string;
+      initialValue: string;
+      multiline: boolean;
+    };
+    expect(asked.title).toBe("Edit Commit Note");
+    expect(asked.initialValue).toBe("Initial note");
+    expect(asked.multiline).toBe(true);
+    expect(setCommitNote).toHaveBeenCalledWith(OID, "Updated line 1\nUpdated line 2", FROM);
+    expect(notifyCommitNoteChanged).toHaveBeenCalledWith("/r/a", OID);
+    expect(toasts[0]).toMatch(/^ok:Saved note on /);
+  });
+
+  it("removes the note when empty or whitespace-only text is submitted", async () => {
+    preloadedNote = "Old note";
+    textAnswer = "   \n\t  ";
+    expect(await editCommitNote(OID)).toBe(true);
+    expect(setCommitNote).not.toHaveBeenCalled();
+    expect(removeCommitNoteStore).toHaveBeenCalledWith(OID, FROM);
+    expect(notifyCommitNoteChanged).toHaveBeenCalledWith("/r/a", OID);
+    expect(toasts[0]).toMatch(/^ok:Removed note from /);
+  });
+
+  it("does nothing when the note edit prompt is cancelled", async () => {
+    textAnswer = null;
+    expect(await editCommitNote(OID)).toBe(false);
+    expect(setCommitNote).not.toHaveBeenCalled();
+    expect(removeCommitNoteStore).not.toHaveBeenCalled();
+    expect(notifyCommitNoteChanged).not.toHaveBeenCalled();
+  });
+
+  it("reports an error and aborts when preloading the note fails", async () => {
+    preloadNoteError = new Error("notes ref unreadable");
+    expect(await editCommitNote(OID)).toBe(false);
+    expect(askText).not.toHaveBeenCalled();
+    expect(toasts[0]).toContain("Couldn't read the commit note");
+  });
+
+  it("confirms and removes a note via removeCommitNote and invalidates hover cache", async () => {
+    confirmAnswer = true;
+    expect(await removeCommitNote(OID, "HEAD@{2}")).toBe(true);
+    expect(order).toEqual(["capture", "askConfirm", "invalidateNote"]);
+    expect(removeCommitNoteStore).toHaveBeenCalledWith(OID, FROM);
+    expect(notifyCommitNoteChanged).toHaveBeenCalledWith("/r/a", OID);
+    expect(toasts[0]).toMatch(/^ok:Removed note from /);
+  });
+
+  it("aborts removeCommitNote when confirmation is cancelled", async () => {
+    confirmAnswer = false;
+    expect(await removeCommitNote(OID)).toBe(false);
+    expect(removeCommitNoteStore).not.toHaveBeenCalled();
+    expect(notifyCommitNoteChanged).not.toHaveBeenCalled();
   });
 });

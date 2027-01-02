@@ -552,9 +552,15 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_push_destination")).toBe(true);
     // 658 with cmd_set_auto_resolve_conflicts (settling conflicts by rule, off by default).
     // 659 with cmd_latest_op_snapshot (names the operation that Undo or Redo takes back).
-    expect(found.size).toBe(659);
     expect(found.has("cmd_latest_op_snapshot")).toBe(true);
     expect(found.has("cmd_set_auto_resolve_conflicts")).toBe(true);
+    // 661 with cmd_mavi_steer and cmd_mavi_reconnect.
+    expect(found.has("cmd_mavi_steer")).toBe(true);
+    expect(found.has("cmd_mavi_reconnect")).toBe(true);
+    // 663 with cmd_set_commit_note and cmd_remove_commit_note (plain Git commit notes).
+    expect(found.size).toBe(663);
+    expect(found.has("cmd_set_commit_note")).toBe(true);
+    expect(found.has("cmd_remove_commit_note")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

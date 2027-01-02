@@ -3,7 +3,12 @@
 
 import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
-import { createCommitHover, type CommitHoverDeps } from "./commitHover";
+import {
+  commitNoteChanges,
+  createCommitHover,
+  notifyCommitNoteChanged,
+  type CommitHoverDeps,
+} from "./commitHover";
 
 /** Hand-driven timers and reads, so every ordering is the test's to choose. */
 function harness(over: Partial<CommitHoverDeps> = {}) {
@@ -163,5 +168,70 @@ describe("createCommitHover", () => {
     expect(get(h.hover)).toMatchObject({ body: { state: "loading" } });
     h.hover.show("/r", "c3");
     expect(get(h.hover)).toMatchObject({ body: { state: "ready", value: "c3" } });
+  });
+
+  it("invalidates only the target commit note and refreshes an open hover card immediately", async () => {
+    const h = harness();
+    h.hover.show("/r", "c1");
+    h.fire();
+    h.bodies.get("c1")!.resolve("cached body");
+    h.notes.get("c1")!.resolve("old note");
+    await h.settle();
+
+    // Invalidating c1 drops its note cache while preserving the cached body
+    // and immediately re-reads the note without waiting for the hover timer.
+    h.hover.invalidateNote("/r", "c1");
+    expect(get(h.hover)).toMatchObject({
+      commitId: "c1",
+      body: { state: "ready", value: "cached body" },
+      note: { state: "loading" },
+    });
+    expect(h.readBody).toHaveBeenCalledTimes(1);
+    expect(h.readNote).toHaveBeenCalledTimes(2);
+
+    h.notes.get("c1")!.resolve("fresh note");
+    await h.settle();
+    expect(get(h.hover)).toMatchObject({
+      body: { state: "ready", value: "cached body" },
+      note: { state: "ready", value: "fresh note" },
+    });
+  });
+
+  it("drops a cached note for a non-hovered commit so the next hover re-reads it", async () => {
+    const h = harness();
+    h.hover.show("/r", "c1");
+    h.fire();
+    h.bodies.get("c1")!.resolve("body 1");
+    h.notes.get("c1")!.resolve("note 1");
+    await h.settle();
+    h.hover.hide();
+
+    h.hover.invalidateNote("/r", "c1");
+    expect(h.readNote).toHaveBeenCalledTimes(1);
+
+    h.hover.show("/r", "c1");
+    expect(get(h.hover)).toMatchObject({
+      commitId: "c1",
+      body: { state: "ready", value: "body 1" },
+      note: { state: "loading" },
+    });
+    h.fire();
+    expect(h.readBody).toHaveBeenCalledTimes(1);
+    expect(h.readNote).toHaveBeenCalledTimes(2);
+    h.notes.get("c1")!.resolve(null);
+    await h.settle();
+    expect(get(h.hover)).toMatchObject({
+      note: { state: "ready", value: null },
+    });
+  });
+
+  it("publishes monotonic change notifications via notifyCommitNoteChanged", () => {
+    notifyCommitNoteChanged("/r", "c1");
+    const first = get(commitNoteChanges);
+    notifyCommitNoteChanged("/r", "c1");
+    const second = get(commitNoteChanges);
+    expect(first).toMatchObject({ repoPath: "/r", commitId: "c1" });
+    expect(second).toMatchObject({ repoPath: "/r", commitId: "c1" });
+    expect(second!.seq).toBeGreaterThan(first!.seq);
   });
 });

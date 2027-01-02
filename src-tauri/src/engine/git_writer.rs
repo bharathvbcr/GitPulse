@@ -2181,6 +2181,77 @@ impl GitWriter {
         crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
     }
 
+    /// Writes or replaces a plain Git commit note on `commit_id` in the default
+    /// notes ref (`refs/notes/commits`, or `core.notesRef` when configured).
+    ///
+    /// Passes the note body over stdin (`git notes add -f -F - <oid>`) so large
+    /// or multi-line notes never hit command-line argument limits, and omits
+    /// `--ref` so internal `refs/notes/gitpulse/*` provenance notes remain
+    /// untouched. Empty or whitespace-only text removes any existing note
+    /// instead of storing a blank note.
+    pub fn set_commit_note(
+        repo_path: &str,
+        commit_id: &str,
+        note: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = repo_lock.lock()?;
+        if note.trim().is_empty() {
+            let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+            if !run.success {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("git notes remove failed for {commit_id}")
+                } else {
+                    stderr
+                }
+                .into());
+            }
+            return Ok(());
+        }
+        let run = git_captured_with_stdin(
+            &repo,
+            &["notes", "add", "-f", "-F", "-", commit_id],
+            note.as_bytes(),
+        )?;
+        if !run.success {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("git notes add failed for {commit_id}")
+            } else {
+                stderr
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Removes the plain Git commit note on `commit_id` from the default notes
+    /// ref (`refs/notes/commits`, or `core.notesRef` when configured).
+    ///
+    /// Uses `--ignore-missing` so removing a note from a commit that has none
+    /// succeeds idempotently, and omits `--ref` so internal
+    /// `refs/notes/gitpulse/*` provenance notes remain untouched.
+    pub fn remove_commit_note(repo_path: &str, commit_id: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = repo_lock.lock()?;
+        let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+        if !run.success {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("git notes remove failed for {commit_id}")
+            } else {
+                stderr
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         Self::change_index_with(repo_path, &[file_path.into()], IndexAction::Stage, |_| {
             Ok(())
@@ -21035,6 +21106,188 @@ qa = "require_full_suite"
         assert!(
             orphan_median < 150.0,
             "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
+    }
+
+    #[test]
+    fn commit_note_round_trip_overwrite_and_empty_removal() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Initially no note.
+        let initial = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].note, None);
+
+        // Add multi-line note via stdin and read back through GitReader.
+        let multi = "Reviewed by Ana\nSecond line with --flags and 'quotes'";
+        GitWriter::set_commit_note(repo_str, &head, multi).unwrap();
+        let added = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(added[0].note.as_deref().map(str::trim_end), Some(multi));
+
+        // Overwrite existing note.
+        GitWriter::set_commit_note(repo_str, &head, "Updated note text").unwrap();
+        let updated = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(
+            updated[0].note.as_deref().map(str::trim_end),
+            Some("Updated note text")
+        );
+
+        // Whitespace-only input removes the note rather than storing blanks.
+        GitWriter::set_commit_note(repo_str, &head, "   \n\t  ").unwrap();
+        let after_ws = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(after_ws[0].note, None);
+
+        // Empty string and explicit remove on missing note are idempotent.
+        GitWriter::set_commit_note(repo_str, &head, "").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+
+        // Explicit remove deletes an existing note.
+        GitWriter::set_commit_note(repo_str, &head, "Temporary note").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+        let after_remove = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(after_remove[0].note, None);
+    }
+
+    #[test]
+    fn commit_note_rejects_invalid_and_option_like_oids() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+
+        for bad in ["", "HEAD", "--ref=refs/notes/evil", "-f", "not-hex!"] {
+            assert!(
+                GitWriter::set_commit_note(repo_str, bad, "hello").is_err(),
+                "set_commit_note should reject invalid oid {bad:?}"
+            );
+            assert!(
+                GitWriter::remove_commit_note(repo_str, bad).is_err(),
+                "remove_commit_note should reject invalid oid {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_note_is_isolated_from_gitpulse_session_provenance_notes() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let head = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Seed an internal provenance note under refs/notes/gitpulse/sessions.
+        let session_payload = r#"{"session_id":"sess-1","summary":"agent run"}"#;
+        let seeded = git_captured_with_stdin(
+            repo,
+            &[
+                "notes",
+                "--ref",
+                crate::engine::provenance::SESSION_NOTES_REF,
+                "add",
+                "-f",
+                "-F",
+                "-",
+                &head,
+            ],
+            session_payload.as_bytes(),
+        )
+        .unwrap();
+        assert!(seeded.success, "seeding session provenance note failed");
+
+        // Write, overwrite, and remove plain commit notes.
+        GitWriter::set_commit_note(repo_str, &head, "Plain user note").unwrap();
+        GitWriter::set_commit_note(repo_str, &head, "Updated plain note").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+
+        // Internal provenance note must remain intact.
+        let prov = git_text(
+            repo,
+            &[
+                "notes",
+                "--ref",
+                crate::engine::provenance::SESSION_NOTES_REF,
+                "show",
+                &head,
+            ],
+        )
+        .unwrap();
+        assert_eq!(prov.trim(), session_payload);
+    }
+
+    #[test]
+    fn commit_note_operations_latency_measurement() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut add_ms = Vec::with_capacity(10);
+        let mut edit_ms = Vec::with_capacity(10);
+        let mut remove_ms = Vec::with_capacity(10);
+
+        for i in 0..10 {
+            let t0 = std::time::Instant::now();
+            GitWriter::set_commit_note(repo_str, &head, &format!("Add note iteration {i}"))
+                .unwrap();
+            add_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            GitWriter::set_commit_note(
+                repo_str,
+                &head,
+                &format!("Edited note iteration {i}\nline two"),
+            )
+            .unwrap();
+            edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            let t2 = std::time::Instant::now();
+            GitWriter::remove_commit_note(repo_str, &head).unwrap();
+            remove_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |mut samples: Vec<f64>| -> (f64, f64) {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+            (median, p95)
+        };
+        let (add_med, add_p95) = stats(add_ms);
+        let (edit_med, edit_p95) = stats(edit_ms);
+        let (rm_med, rm_p95) = stats(remove_ms);
+
+        eprintln!(
+            "TIMING: commit_note (10 runs) add median={add_med:.2}ms p95={add_p95:.2}ms | edit median={edit_med:.2}ms p95={edit_p95:.2}ms | remove median={rm_med:.2}ms p95={rm_p95:.2}ms"
         );
     }
 }

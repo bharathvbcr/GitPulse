@@ -63,11 +63,38 @@ interface Cached {
   note?: string | null;
 }
 
+export interface CommitNoteChange {
+  repoPath: string;
+  commitId: string;
+  seq: number;
+}
+
+let commitNoteChangeSeq = 0;
+
+/**
+ * Published whenever an in-app action writes or removes a plain Git commit
+ * note so mounted commit hover controllers drop the stale cached note and
+ * refresh an open card immediately.
+ */
+export const commitNoteChanges = writable<CommitNoteChange | null>(null);
+
+/** Notifies mounted hover caches that `commitId`'s plain Git note changed. */
+export function notifyCommitNoteChanged(repoPath: string, commitId: string): void {
+  commitNoteChangeSeq += 1;
+  commitNoteChanges.set({ repoPath, commitId, seq: commitNoteChangeSeq });
+}
+
 export interface CommitHover extends Readable<CommitHoverInfo | null> {
   /** The pointer (or focus) is on `commitId`: show it, reading what is not cached. */
   show(repoPath: string, commitId: string): void;
   /** Nothing is hovered any more. */
   hide(): void;
+  /**
+   * Forgets the cached note for `(repoPath, commitId)` while preserving any
+   * cached commit body. If that commit's card is currently shown, its note is
+   * re-read immediately.
+   */
+  invalidateNote(repoPath: string, commitId: string): void;
   /**
    * Forgets every answer: the graph reloaded, so a note may have changed. A
    * card on screen stays up and is read again.
@@ -173,6 +200,23 @@ export function createCommitHover(deps: CommitHoverDeps): CommitHover {
       epoch += 1;
       current = null;
       set(null);
+    },
+    invalidateNote(repoPath, commitId) {
+      const key = keyOf(repoPath, commitId);
+      const existing = cache.get(key);
+      if (existing && "note" in existing) {
+        const next: Cached = {};
+        if (existing.body !== undefined) next.body = existing.body;
+        if (next.body === undefined) cache.delete(key);
+        else cache.set(key, next);
+      }
+      if (current?.repoPath === repoPath && current.commitId === commitId) {
+        cancelTimer();
+        const mine = ++epoch;
+        const entry = cache.get(key);
+        set(infoFrom(repoPath, commitId, entry));
+        read(mine, repoPath, commitId, entry);
+      }
     },
     reset() {
       cancelTimer();

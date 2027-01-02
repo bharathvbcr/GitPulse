@@ -15,7 +15,7 @@
     promptState,
   } from "../stores/modalStore";
 
-  let inputEl: HTMLInputElement | undefined = $state();
+  let inputEl: HTMLInputElement | HTMLTextAreaElement | undefined = $state();
   let confirmEl: HTMLButtonElement | undefined = $state();
   let value = $state("");
   let previousFocus: Element | null = null;
@@ -23,6 +23,7 @@
   let pending = $derived($promptState);
   let options = $derived(pending?.options ?? null);
   let isConfirm = $derived(options?.mode === "confirm");
+  let isMultiline = $derived(options?.mode === "text" && Boolean(options.multiline));
   // A refusal from `validate` replaces the opening error; typing clears both.
   let typed = $state(false);
   let problem = $derived(
@@ -63,6 +64,12 @@
       cancelPrompt();
     }
   }
+  function handleTextareaKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submit();
+    }
+  }
 </script>
 
 {#if pending && options}
@@ -96,19 +103,36 @@
         {/if}
 
         {#if !isConfirm}
-          <input
-            bind:this={inputEl}
-            bind:value
-            type="text"
-            aria-label={options.title}
-            placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
-            class="gp-field w-full"
-            aria-invalid={problem ? "true" : undefined}
-            oninput={() => {
-              typed = true;
-              promptError.set(null);
-            }}
-          />
+          {#if isMultiline}
+            <textarea
+              bind:this={inputEl}
+              bind:value
+              rows={options.mode === "text" ? options.rows ?? 5 : 5}
+              aria-label={options.title}
+              placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
+              class="gp-field-multi w-full resize-y"
+              aria-invalid={problem ? "true" : undefined}
+              onkeydown={handleTextareaKeydown}
+              oninput={() => {
+                typed = true;
+                promptError.set(null);
+              }}
+            ></textarea>
+          {:else}
+            <input
+              bind:this={inputEl}
+              bind:value
+              type="text"
+              aria-label={options.title}
+              placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
+              class="gp-field w-full"
+              aria-invalid={problem ? "true" : undefined}
+              oninput={() => {
+                typed = true;
+                promptError.set(null);
+              }}
+            />
+          {/if}
           {#if problem}
             <p role="alert" class="text-danger leading-relaxed wrap-break-word">{problem}</p>
           {/if}
