@@ -152,6 +152,8 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let reconnecting = $state(false);
+  let reconnectError = $state<string | null>(null);
   /** The thread whose failed replay is being tried again. */
   let reloading = $state<string | null>(null);
   let pendingHandoff = $state<{ agent: MaviAgentKind; launcherId?: string; label: string; model: string | null } | null>(null);
@@ -547,7 +549,21 @@
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
-  let running = $derived(!!summary && summary.phase !== "ended");
+  let disconnected = $derived(summary?.phase === "disconnected");
+  let running = $derived(!!summary && summary.phase !== "ended" && summary.phase !== "disconnected");
+
+  async function reconnectNow() {
+    if (!record || reconnecting) return;
+    reconnecting = true;
+    reconnectError = null;
+    try {
+      await maviStore.reconnect(record.key);
+    } catch (e) {
+      reconnectError = e instanceof Error ? e.message : String(e);
+    } finally {
+      reconnecting = false;
+    }
+  }
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
@@ -1124,6 +1140,26 @@
             onMoveQueued={(from, to) => maviStore.moveQueued(record.key, from, to)}
             onReviewApproval={reviewApproval}
           />
+        {/key}
+      {:else if disconnected}
+        {#key record.key}
+          <div class="mavi-resume-wrap">
+            <div class="mavi-lane">
+              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+                <span>Connection to the host was lost. Reconnect to reattach to this remote session.</span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  disabled={reconnecting}
+                  onclick={reconnectNow}
+                >
+                  <RotateCcw size={12} aria-hidden="true" /> {reconnecting ? "Reconnecting…" : "Reconnect"}
+                </button>
+                {#if reconnectError}<span class="w-full text-center text-danger" role="alert">{reconnectError}</span>{/if}
+              </div>
+            </div>
+          </div>
         {/key}
       {:else if moved}
         {#key record.key}

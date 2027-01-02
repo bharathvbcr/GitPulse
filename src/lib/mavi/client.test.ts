@@ -51,6 +51,7 @@ describe("maviClient", () => {
     await maviClient.scheduleResume("s");
     await maviClient.cancelResume("s");
     await maviClient.stop("s");
+    await maviClient.reconnect("s");
     await maviClient.list();
     await maviClient.events("s", 4);
     await maviClient.history({ conversationId: "c", repoPath: "/r" });
@@ -90,6 +91,7 @@ describe("maviClient", () => {
       ["cmd_mavi_schedule_resume", { id: "s" }],
       ["cmd_mavi_cancel_resume", { id: "s" }],
       ["cmd_mavi_stop", { id: "s" }],
+      ["cmd_mavi_reconnect", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
       ["cmd_mavi_history", { request: { conversationId: "c", repoPath: "/r" } }],

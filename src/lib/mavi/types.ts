@@ -28,7 +28,7 @@ export interface MaviManviStatus {
 }
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "disconnected" | "ended";
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {

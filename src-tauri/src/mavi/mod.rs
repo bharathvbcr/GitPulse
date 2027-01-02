@@ -44,7 +44,7 @@ pub mod message_search;
 pub mod session;
 mod spend_gate;
 pub mod ssh;
-mod ssh_launch;
+pub mod ssh_launch;
 #[cfg(all(test, unix))]
 mod ssh_launch_tests;
 #[cfg(all(test, unix))]
@@ -1443,9 +1443,11 @@ fn start_inner(
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let mut handover = None;
+            let mut relay_backed = false;
             let command = match (&target, claude_local_command, &remote) {
                 (MaviTarget::Local { .. }, Some(command), _) => command,
                 (MaviTarget::Ssh { dir, .. }, None, Some(remote)) => {
+                    relay_backed = remote.probe_and_enable_relay();
                     let (args, conversation) = with_conversation(args, request.resume.as_deref())?;
                     let (command, pending) = remote
                         .start_claude(dir, &args, &conversation)
@@ -1455,6 +1457,8 @@ fn start_inner(
                 }
                 _ => unreachable!("claude command built for target"),
             };
+            let wake_reconnect = remote.is_some();
+            let last_relay_seq = remote.as_ref().map(|r| r.last_relay_seq());
             let reconnect = match (&target, &remote) {
                 (MaviTarget::Ssh { dir, .. }, Some(remote)) => {
                     let dir = dir.clone();
@@ -1482,7 +1486,7 @@ fn start_inner(
                 }
                 _ => None,
             };
-            let session = Session::spawn_with_reconnect(
+            let session = Session::spawn_with_reconnect_options(
                 id.clone(),
                 target,
                 mode,
@@ -1492,6 +1496,9 @@ fn start_inner(
                 history,
                 reconnect,
                 ties,
+                relay_backed,
+                wake_reconnect,
+                last_relay_seq,
             )?;
             if let Some(remote) = &remote {
                 remote.attach(&session);
@@ -2045,6 +2052,17 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
         Ok(())
     })
     .await
+}
+
+/// Triggers a fresh reconnect attempt for an SSH thread parked in
+/// `MaviPhase::Disconnected` (on OS wake, network return, or manual click).
+#[tauri::command(async)]
+pub async fn cmd_mavi_reconnect(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.reconnect()?)).await
 }
 
 /// Every thread this window's host knows, live or ended.

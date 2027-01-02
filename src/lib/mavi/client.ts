@@ -137,6 +137,7 @@ export const maviClient = {
   scheduleResume: (id: string) => invoke<MaviSummary>("cmd_mavi_schedule_resume", { id }),
   cancelResume: (id: string) => invoke<MaviSummary>("cmd_mavi_cancel_resume", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
+  reconnect: (id: string) => invoke<MaviSummary>("cmd_mavi_reconnect", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
