@@ -8510,8 +8510,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(mismatch_eval, UpdaterError::InvalidManifestJson(_)),
-            "expected mismatched notes_url to return InvalidManifestJson, got {mismatch_eval:?}"
+            matches!(&mismatch_eval, UpdaterError::InvalidSignature(why) if why.contains("notes_url")),
+            "expected mismatched notes_url to return InvalidSignature, got {mismatch_eval:?}"
         );
 
         let mismatch_preflight = preflight_verify_channel_manifest_with_options(
@@ -8529,8 +8529,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(mismatch_preflight, UpdaterError::InvalidManifestJson(_)),
-            "expected preflight mismatched notes_url to return InvalidManifestJson, got {mismatch_preflight:?}"
+            matches!(&mismatch_preflight, UpdaterError::InvalidSignature(why) if why.contains("notes_url")),
+            "expected preflight mismatched notes_url to return InvalidSignature, got {mismatch_preflight:?}"
         );
     }
 
@@ -8791,10 +8791,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(
-                err,
-                UpdaterError::InvalidManifestJson(_) | UpdaterError::ConfigIo(_)
-            ),
+            matches!(&err, UpdaterError::StagingIo(why) if why.contains(SUITE_STAGED_MANIFEST_FILE)),
             "expected failure when staged suite manifest is missing, got {err:?}"
         );
         assert_eq!(
@@ -9000,12 +8997,15 @@ mod tests {
     fn apply_staged_update_refuses_unauthorized_downgrade() {
         let dir = tempfile::tempdir().unwrap();
         let staging_dir = dir.path().join("staging");
-        let install_target = dir.path().join("Waylode.AppImage");
+        let install_target = dir.path().join("bin");
         std::fs::create_dir_all(&staging_dir).unwrap();
-        std::fs::write(&install_target, b"current-0.3.0-binary").unwrap();
+        std::fs::create_dir_all(&install_target).unwrap();
+        std::fs::write(install_target.join("wl"), b"current-0.3.0-binary").unwrap();
 
-        let payload = b"older-0.2.0-binary";
-        let file_name = "Waylode_0.2.0_amd64.AppImage";
+        // A signed suite with nothing wrong but its version.
+        let archive = build_test_tar_gz(&[("waylode-suite-0.2.0/wl", b'0', b"older-0.2.0-binary")]);
+        let payload = archive.as_slice();
+        let file_name = "waylode-suite-0.2.0-x86_64-unknown-linux-musl.tar.gz";
         let staged_path = staging_dir.join(file_name);
         std::fs::write(&staged_path, payload).unwrap();
 
@@ -9016,7 +9016,7 @@ mod tests {
         let staged = StagedUpdate {
             version: "0.2.0".to_string(),
             channel: ReleaseChannel::OssStable,
-            platform: "linux-x86_64-appimage".to_string(),
+            platform: "linux-x86_64-musl".to_string(),
             file_name: file_name.to_string(),
             sha256: sha256_hex(payload),
             signature: sig,
@@ -9025,25 +9025,35 @@ mod tests {
             staged_at_unix: 1,
             is_downgrade: false,
         };
+        let apply = |kind: InstallKind| {
+            apply_staged_update_with_health_check(
+                &staging_dir,
+                &staged,
+                kind,
+                &install_target,
+                "0.3.0",
+                &keyring,
+                &BusyWorkloadSnapshot::default(),
+                &PolicyLoadOutcome::Absent,
+                |_| Ok(()),
+            )
+            .unwrap_err()
+        };
 
-        let err = apply_staged_update_with_health_check(
-            &staging_dir,
-            &staged,
-            InstallKind::LinuxAppImage,
-            &install_target,
-            "0.3.0",
-            &keyring,
-            &BusyWorkloadSnapshot::default(),
-            &PolicyLoadOutcome::Absent,
-            |_| Ok(()),
-        )
-        .unwrap_err();
+        let err = apply(InstallKind::LinuxHeadlessSuite);
         assert!(
             matches!(err, UpdaterError::DowngradeRefused { .. }),
             "expected DowngradeRefused at apply time, got {err:?}"
         );
+        // An install that is not updated in place is refused as that, whatever
+        // the version: no other version would be applied there either.
+        let err = apply(InstallKind::LinuxAppImage);
+        assert!(
+            matches!(err, UpdaterError::UnsupportedInstallMethod(_)),
+            "expected UnsupportedInstallMethod for an AppImage, got {err:?}"
+        );
         assert_eq!(
-            std::fs::read(&install_target).unwrap(),
+            std::fs::read(install_target.join("wl")).unwrap(),
             b"current-0.3.0-binary"
         );
     }
