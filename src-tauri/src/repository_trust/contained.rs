@@ -1262,9 +1262,16 @@ fn hooks_in(folder: &Path) -> Result<BTreeMap<String, String>, String> {
         let print = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => {
                 let mut hash = Sha256::new();
-                fs::File::open(&path)
-                    .and_then(|mut file| std::io::copy(&mut file, &mut hash))
-                    .map_err(fail)?;
+                let mut file = fs::File::open(&path).map_err(fail)?;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match std::io::Read::read(&mut file, &mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => hash.update(&buffer[..read]),
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(fail(error)),
+                    }
+                }
                 #[cfg(unix)]
                 hash.update(
                     std::os::unix::fs::PermissionsExt::mode(&meta.permissions()).to_le_bytes(),

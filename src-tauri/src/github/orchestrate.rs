@@ -2556,7 +2556,7 @@ pub fn compute_plan_hash(
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
-    format!("{digest:x}")
+    waylode_protocol::canonical::hex_encode(&digest)
 }
 
 #[cfg(test)]

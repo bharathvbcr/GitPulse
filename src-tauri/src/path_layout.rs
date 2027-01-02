@@ -258,7 +258,9 @@ pub(crate) fn repo_records_dir(kind: &str, git_common_dir: &Path) -> Result<Path
     let canonical = crate::engine::process::canonicalize_plain(git_common_dir)
         .map_err(|e| format!("cannot resolve {}: {e}", git_common_dir.display()))?;
     let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
-    Ok(state.join(kind).join(format!("{key:x}")))
+    Ok(state
+        .join(kind)
+        .join(waylode_protocol::canonical::hex_encode(&key)))
 }
 
 /// Where the locks live that let one process at a time own a profile: the

@@ -101,17 +101,15 @@ fn server_config() -> Arc<rustls::ServerConfig> {
             );
             crate::tls::TEST_ROOTS.lock().unwrap().push(cert.clone());
             Arc::new(
-                rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)),
-                )
-                .expect("the fixture certificate matches its key"),
+                rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![cert],
+                        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)),
+                    )
+                    .expect("the fixture certificate matches its key"),
             )
         })
         .clone()

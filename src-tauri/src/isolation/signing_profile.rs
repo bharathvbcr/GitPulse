@@ -203,7 +203,7 @@ fn digest_of(program: &Path) -> Result<String, String> {
             program.display()
         ));
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(waylode_protocol::canonical::hex_encode(&hasher.finalize()))
 }
 
 /// A program in a repository is one the repository, or an agent working in it,
