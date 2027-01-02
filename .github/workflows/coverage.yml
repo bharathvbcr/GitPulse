@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed: the job builds third-party code and only reads the repository.
 # upload-artifact and cache store files with the runner's own runtime token, so

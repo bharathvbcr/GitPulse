@@ -100,6 +100,10 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Workflow verification
+
+Before pushing any `.github/workflows/` changes, run `bun run check:workflows` locally to verify `actionlint` and static workflow policies (pinned action SHAs, `persist-credentials: false`, no `actions: write` grants, no unconditional `cancel-in-progress: true` on push-triggered workflows, and release-gate skip rules). When modifying `scripts/check-workflows.mjs` or workflow policy rules, also run `bun run test scripts/check-workflows.test.ts`. `actionlint` must be installed on `PATH` (`check:workflows` exits `2` when missing and `1` when policy or lint findings are reported).
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

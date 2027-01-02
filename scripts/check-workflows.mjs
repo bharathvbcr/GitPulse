@@ -404,6 +404,7 @@ export function workflowPolicyFindings(dir) {
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
       ...actionsWriteGrants(text).map((finding) => `${name}: ${finding}`),
+      ...pushCancelInProgressFindings(text).map((finding) => `${name}: ${finding}`),
     ];
   });
 }
@@ -785,6 +786,82 @@ export function actionsWriteGrants(yaml) {
       : [{ where: "a job", node: jobs }]),
   ];
   return scopes.filter(({ node }) => grantsActionsWrite(node)).map(({ where }) => `${where} grants actions: write, which nothing here needs`);
+}
+
+/**
+ * True when an `on:` node declares a `push` trigger in any YAML form GitHub
+ * Actions accepts (`on: push`, `on: [push, ...]`, block sequence, block
+ * mapping, or flow mapping).
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function hasPushTrigger(node) {
+  if (node === undefined) return false;
+  if (node instanceof Map) return node.has("push");
+  if (Array.isArray(node)) {
+    return node.some((item) => !Array.isArray(item) && !(item instanceof Map) && item.kind === "scalar" && item.value === "push");
+  }
+  if (node.kind === "scalar") return node.value === "push";
+  if (node.items) return node.items.includes("push");
+  return /(?:^|[{,\s])["']?push["']?\s*:/.test(node.text);
+}
+
+/**
+ * True when a `concurrency:` value sets `cancel-in-progress` unconditionally
+ * to `true` (literal `true`, quoted `"true"`/`'true'`, or `${{ true }}`), in
+ * block or flow style.
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function cancelsInProgressUnconditionally(node) {
+  if (node === undefined || Array.isArray(node)) return false;
+  if (node instanceof Map) {
+    const value = node.get("cancel-in-progress");
+    if (value === undefined) return false;
+    return conditionText(value)?.toLowerCase() === "true";
+  }
+  if (node.kind === "scalar") return false;
+  return /(?:^|[{,\s])["']?cancel-in-progress["']?\s*:\s*(?:["']?true["']?|\$\{\{\s*true\s*\}\})(?=[,}\s]|$)/i.test(node.text);
+}
+
+/**
+ * Findings for a workflow that declares a `push` trigger and sets
+ * `concurrency.cancel-in-progress: true` unconditionally (at workflow or job
+ * level). Consecutive pushes on `main` otherwise cancel in-flight verification
+ * runs that release and nightly gates require. A file that cannot be read is a
+ * finding.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function pushCancelInProgressFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`its concurrency could not be read (${error.message})`];
+  }
+  if (!(root instanceof Map) || !hasPushTrigger(root.get("on"))) return [];
+  const jobs = root.get("jobs");
+  const scopes = [
+    { where: "push-triggered workflow", node: root.get("concurrency") },
+    ...(jobs instanceof Map
+      ? [...jobs].map(([id, job]) => ({
+          where: `job ${id} in push-triggered workflow`,
+          node: job instanceof Map ? job.get("concurrency") : job,
+        }))
+      : [{ where: "a job in push-triggered workflow", node: jobs }]),
+  ];
+  return scopes
+    .filter(({ node }) => cancelsInProgressUnconditionally(node))
+    .map(
+      ({ where }) =>
+        `${where} sets concurrency.cancel-in-progress: true unconditionally; restrict it to pull requests (e.g. \${{ github.event_name == 'pull_request' }}) or set false`,
+    );
 }
 
 /**
