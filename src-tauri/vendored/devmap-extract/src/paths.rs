@@ -55,9 +55,22 @@ pub const STATE_DIR: &str = ".devmap";
 /// by name.
 pub const LEGACY_STATE_DIR: &str = ".devcouncil";
 
-/// Environment override for the state directory. An absolute path is used as
-/// given; a relative one is joined onto the repository root.
+/// Environment override for the state directory. An absolute path is scoped
+/// per canonical worktree under `<DEVMAP_HOME>/worktrees/<leaf-slug>-<sha256-prefix>`;
+/// a relative path is joined directly onto the repository root.
 pub const HOME_ENV: &str = "DEVMAP_HOME";
+
+/// Subdirectory under an absolute `DEVMAP_HOME` holding per-worktree state
+/// directories (`<DEVMAP_HOME>/worktrees/<leaf-slug>-<sha256-prefix>`).
+pub const WORKTREES_DIR: &str = "worktrees";
+
+/// Number of lowercase hex characters taken from the SHA-256 of the canonical
+/// worktree root when scoping an absolute `DEVMAP_HOME`.
+const WORKTREE_HASH_PREFIX_LEN: usize = 16;
+
+/// Maximum length of the human-readable leaf slug in a scoped `DEVMAP_HOME`
+/// directory name.
+const MAX_LEAF_SLUG_LEN: usize = 32;
 
 /// Both directory names, for the ignore lists that must never index generated
 /// state. Order is not significant.
@@ -128,7 +141,7 @@ pub fn resolve_state_dir(
         if !home.is_empty() {
             let candidate = PathBuf::from(home);
             return if candidate.is_absolute() {
-                candidate
+                scoped_home_state_dir(&candidate, root)
             } else {
                 root.join(candidate)
             };
@@ -146,6 +159,139 @@ pub fn resolve_state_dir(
     }
 
     standalone
+}
+
+/// Resolve the per-worktree state directory under an absolute `DEVMAP_HOME`:
+/// `<home>/worktrees/<leaf-slug>-<sha256-prefix>`.
+///
+/// The slug and 16-hex-char SHA-256 prefix are derived from the canonicalized
+/// `root` (falling back to a lexically cleaned absolute path when `root` does
+/// not yet exist on disk), matching the Go orchestrator's `ScopedHomeStateDir`
+/// byte for byte.
+pub fn scoped_home_state_dir(home: &Path, root: &Path) -> PathBuf {
+    let canonical = canonical_root_path(root);
+    let canonical_str = canonical_root_string(&canonical);
+    let slug = leaf_slug(&canonical);
+    let digest = dc_evidence::sha256(canonical_str.as_bytes());
+    let prefix = &digest[..WORKTREE_HASH_PREFIX_LEN];
+    home.join(WORKTREES_DIR).join(format!("{slug}-{prefix}"))
+}
+
+/// Detect a legacy flat store (`<DEVMAP_HOME>/codeintel/devmap.sqlite`) at the
+/// top level of an absolute `DEVMAP_HOME`. Read-only: never moves or deletes
+/// files.
+pub fn legacy_flat_home_store() -> Option<PathBuf> {
+    legacy_flat_home_store_for(std::env::var_os(HOME_ENV))
+}
+
+/// Testable core of [`legacy_flat_home_store`] with `DEVMAP_HOME` passed in.
+pub fn legacy_flat_home_store_for(home: Option<OsString>) -> Option<PathBuf> {
+    let home = home?;
+    if home.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(home);
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let legacy_store = join_rel(candidate, STORE_RELPATH);
+    legacy_store.is_file().then_some(legacy_store)
+}
+
+/// Actionable warning when a legacy flat store exists directly under an
+/// absolute `DEVMAP_HOME`. Read-only: never moves or deletes files.
+pub fn legacy_flat_home_warning(root: impl AsRef<Path>) -> Option<String> {
+    let legacy_store = legacy_flat_home_store()?;
+    let scoped_store = store_path(root.as_ref());
+    Some(format!(
+        "legacy flat DEVMAP_HOME store found at {}; absolute DEVMAP_HOME is now scoped per \
+         worktree under {} — run `devmap build` in each worktree or move/remove the old flat store",
+        legacy_store.display(),
+        scoped_store.display()
+    ))
+}
+
+fn canonical_root_path(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| {
+        let abs = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(root))
+                .unwrap_or_else(|_| root.to_path_buf())
+        };
+        lexical_clean(&abs)
+    })
+}
+
+fn canonical_root_string(canonical: &Path) -> String {
+    let s = canonical.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    s.into_owned()
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) => parts.push(comp),
+            Component::RootDir => {
+                has_root = true;
+                parts.push(comp);
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => parts.push(comp),
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    parts.pop();
+                } else if !has_root {
+                    parts.push(comp);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.into_iter().collect()
+    }
+}
+
+fn leaf_slug(canonical_root: &Path) -> String {
+    let raw = canonical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for b in raw.bytes() {
+        let lower = b.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower as char);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= MAX_LEAF_SLUG_LEN {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "worktree".to_string()
+    } else {
+        slug
+    }
 }
 
 /// `base` joined with a `/`-separated relative path, one component at a time,
@@ -447,12 +593,89 @@ mod tests {
 
     #[test]
     fn an_absolute_home_override_wins_over_both() {
+        let root = Path::new("/repo");
+        let home = Path::new("/var/cache/devmap");
         let got = resolve_state_dir(
-            Path::new("/repo"),
-            Some(OsString::from("/var/cache/devmap")),
+            root,
+            Some(OsString::from(home)),
             dirs(&["/repo/.devmap", "/repo/.devcouncil"]),
         );
-        assert_eq!(got, Path::new("/var/cache/devmap"));
+        assert_eq!(got, scoped_home_state_dir(home, root));
+        assert!(got.starts_with(home.join(WORKTREES_DIR)));
+        let leaf = got.file_name().unwrap().to_str().unwrap();
+        assert!(leaf.starts_with("repo-"), "unexpected leaf: {leaf}");
+        assert_eq!(leaf.len(), "repo-".len() + WORKTREE_HASH_PREFIX_LEN);
+    }
+
+    #[test]
+    fn an_absolute_home_scopes_distinct_worktrees_to_distinct_directories() {
+        let home = Path::new("/mnt/state/devmap");
+        let main = resolve_state_dir(
+            Path::new("/work/app"),
+            Some(OsString::from(home)),
+            dirs(&[]),
+        );
+        let wt = resolve_state_dir(
+            Path::new("/work/app-wt1"),
+            Some(OsString::from(home)),
+            dirs(&[]),
+        );
+        let same_leaf = resolve_state_dir(
+            Path::new("/other/app"),
+            Some(OsString::from(home)),
+            dirs(&[]),
+        );
+        assert_ne!(main, wt);
+        assert_ne!(main, same_leaf);
+        assert_ne!(wt, same_leaf);
+    }
+
+    #[test]
+    fn scoped_home_state_dir_matches_cross_language_golden_vector() {
+        // Pinned byte-for-byte with Go repomap.ScopedHomeStateDir and
+        // dc/devmap.ScopedHomeStateDir.
+        let home = Path::new("/mnt/state/devmap");
+        let got = scoped_home_state_dir(home, Path::new("/repo"));
+        let expected_hash = &dc_evidence::sha256(b"/repo")[..WORKTREE_HASH_PREFIX_LEN];
+        assert_eq!(
+            got,
+            home.join("worktrees").join(format!("repo-{expected_hash}"))
+        );
+        assert_eq!(
+            leaf_slug(Path::new("/home/user/My Project (v2)")),
+            "my-project-v2"
+        );
+        assert_eq!(leaf_slug(Path::new("/")), "worktree");
+    }
+
+    #[test]
+    fn legacy_flat_home_store_detects_only_absolute_flat_store() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-legacy-flat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("codeintel")).unwrap();
+        assert_eq!(
+            legacy_flat_home_store_for(Some(OsString::from(&base))),
+            None
+        );
+        let flat_db = base.join("codeintel").join("devmap.sqlite");
+        std::fs::write(&flat_db, b"legacy").unwrap();
+        assert_eq!(
+            legacy_flat_home_store_for(Some(OsString::from(&base))),
+            Some(flat_db)
+        );
+        assert_eq!(
+            legacy_flat_home_store_for(Some(OsString::from("relative/home"))),
+            None
+        );
+        assert_eq!(legacy_flat_home_store_for(Some(OsString::new())), None);
+        assert_eq!(legacy_flat_home_store_for(None), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
