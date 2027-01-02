@@ -370,6 +370,10 @@ struct LineOutcome {
     /// The `mavi_mode`, `mavi_model`, or `mavi_mcp_update` entry produced by this line.
     switch_entry: Option<MaviEntry>,
     dirty: bool,
+    /// Whether this line carries streamed assistant content (token delta,
+    /// content block start, or assistant chunk) eligible for immediate
+    /// first-token flush.
+    streamed_content: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
     mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)>,
@@ -509,6 +513,19 @@ fn speaks_for_itself(value: &Value) -> bool {
     ) && value
         .get("parent_tool_use_id")
         .is_none_or(|parent| parent.is_null())
+}
+
+/// Whether this wire message carries streamed assistant content whose first
+/// emission in a turn should flush immediately instead of waiting for `COALESCE`.
+fn is_streamed_content(value: &Value) -> bool {
+    match value.get("type").and_then(Value::as_str) {
+        Some("stream_event") => matches!(
+            value.pointer("/event/type").and_then(Value::as_str),
+            Some("content_block_delta" | "content_block_start")
+        ),
+        Some("content_block_delta" | "assistant") => true,
+        _ => false,
+    }
 }
 
 /// The most of one reply that is kept. Far past what anyone is given, so the
@@ -3686,6 +3703,7 @@ impl Session {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
+        let mut turn_first_token_flushed = false;
         let mut looked = std::time::Instant::now();
         loop {
             if looked.elapsed() >= usage_limit::LOOK_EVERY {
@@ -3703,9 +3721,13 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
+                    let first_token_flush = !turn_first_token_flushed
+                        && outcome.streamed_content
+                        && window_opened.is_none();
                     let flush_now = outcome.switch_entry.is_some()
                         || outcome.switch_reply.is_some()
-                        || outcome.mcp_reply.is_some();
+                        || outcome.mcp_reply.is_some()
+                        || first_token_flush;
                     if let Some(switch_entry) = outcome.switch_entry {
                         batch.push(switch_entry);
                     }
@@ -3716,8 +3738,13 @@ impl Session {
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         status_dirty |= self.wait_for_reset();
                         self.flush(&mut batch, &mut status_dirty);
+                        window_opened = None;
+                        turn_first_token_flushed = false;
                         self.finish_turn(baseline, turn);
                     } else if flush_now {
+                        if first_token_flush {
+                            turn_first_token_flushed = true;
+                        }
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
                     }
@@ -3737,6 +3764,7 @@ impl Session {
                     // A note answers something the person did: shown at once.
                     self.flush(&mut batch, &mut status_dirty);
                     window_opened = None;
+                    turn_first_token_flushed = false;
                     continue;
                 }
                 Some(Msg::Stderr(line)) => {
@@ -3813,6 +3841,7 @@ impl Session {
                     status_dirty = true;
                     self.flush(&mut batch, &mut status_dirty);
                     window_opened = None;
+                    turn_first_token_flushed = false;
                     continue;
                 }
                 Some(Msg::Disconnected { relay_backed }) => {
@@ -3882,6 +3911,7 @@ impl Session {
                     status_dirty = true;
                     self.flush(&mut batch, &mut status_dirty);
                     window_opened = None;
+                    turn_first_token_flushed = false;
                     continue;
                 }
                 Some(Msg::Exit((exit, success))) => {
@@ -4436,6 +4466,7 @@ impl Session {
             dirty |= self.track(&mut core, value);
             core.reply.feed(value, &prepared.text);
         }
+        let streamed_content = prepared.value.as_ref().is_some_and(is_streamed_content);
         let request = prepared
             .value
             .as_ref()
@@ -4490,6 +4521,7 @@ impl Session {
             entry,
             switch_entry,
             dirty,
+            streamed_content,
             turn_ended,
             switch_reply,
             mcp_reply,
@@ -4934,6 +4966,86 @@ mod signing_tests {
         assert!(!refused.status.success(), "{said}");
         assert!(said.contains("no program and key are confirmed"), "{said}");
         assert!(!named.exists(), "the repository's program was run");
+    }
+}
+
+/// Minimal harness for `src-tauri/benches/mavi_ttft.rs` to drive
+/// [`Session::process`] in-process without widening internal session types.
+#[doc(hidden)]
+pub mod bench_support {
+    use super::*;
+    use std::time::Instant;
+
+    pub struct BenchSession {
+        _session: Arc<Session>,
+        tx: Option<mpsc::Sender<Msg>>,
+        _ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<super::super::codex::BackendControl>,
+    }
+
+    impl BenchSession {
+        pub fn new(
+            on_event: impl Fn(Vec<Value>, Instant) + Send + Sync + 'static,
+        ) -> Result<Self, String> {
+            let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let emit: Emit = Arc::new(move |name, payload| {
+                if name == EVENT {
+                    let at = Instant::now();
+                    let entries = payload
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !entries.is_empty() {
+                        on_event(entries, at);
+                    }
+                }
+            });
+            let (session, tx) = Session::new_backend_session(
+                "mavi-ttft-bench".into(),
+                MaviBackend::Claude,
+                MaviTarget::Local {
+                    root: "/tmp/mavi-ttft-bench".into(),
+                },
+                "ask".into(),
+                None,
+                emit,
+                None,
+                ctrl_tx,
+                ThreadTies::default(),
+            )?;
+            Ok(Self {
+                _session: session,
+                tx: Some(tx),
+                _ctrl_rx: ctrl_rx,
+            })
+        }
+
+        pub fn send_note(&self, line: String) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(Msg::Note(line));
+            }
+        }
+
+        pub fn send_line(&self, line: String) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(Msg::Line(line));
+            }
+        }
+
+        pub fn drain(&self) {
+            if let Some(tx) = &self.tx {
+                let (done_tx, done_rx) = mpsc::channel();
+                if tx.send(Msg::Drained(done_tx)).is_ok() {
+                    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    impl Drop for BenchSession {
+        fn drop(&mut self) {
+            self.tx.take();
+        }
     }
 }
 
@@ -9363,5 +9475,125 @@ done
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
 
         session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_streamed_token_flushes_immediately_without_waiting_for_coalesce() {
+        use std::time::Instant;
+        let (emit_tx, emit_rx) = mpsc::channel::<(usize, Instant)>();
+        let emit_tx = Arc::new(Mutex::new(emit_tx));
+        let session = bench_support::BenchSession::new(move |entries, at| {
+            if let Ok(tx) = emit_tx.lock() {
+                let _ = tx.send((entries.len(), at));
+            }
+        })
+        .unwrap();
+
+        session.send_note(json!({"type": "mavi_user", "text": "hello", "turn": 1}).to_string());
+        let _ = emit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("user note emitted");
+
+        let sent = Instant::now();
+        session.send_line(
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": "Hi" }
+                }
+            })
+            .to_string(),
+        );
+        let (count, emitted_at) = emit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first token emitted");
+        let elapsed = emitted_at.saturating_duration_since(sent);
+        assert_eq!(count, 1);
+        assert!(
+            elapsed < Duration::from_millis(15),
+            "first streamed token waited {elapsed:?} (COALESCE={COALESCE:?}); expected < 15ms"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subsequent_deltas_in_same_turn_coalesce_and_next_turn_flushes_first_token() {
+        use std::time::Instant;
+        let (emit_tx, emit_rx) = mpsc::channel::<(usize, Instant)>();
+        let emit_tx = Arc::new(Mutex::new(emit_tx));
+        let session = bench_support::BenchSession::new(move |entries, at| {
+            if let Ok(tx) = emit_tx.lock() {
+                let _ = tx.send((entries.len(), at));
+            }
+        })
+        .unwrap();
+
+        let delta = |text: &str| {
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": text }
+                }
+            })
+            .to_string()
+        };
+
+        // Turn 1: user note -> first token flushes immediately
+        session.send_note(json!({"type": "mavi_user", "text": "turn 1", "turn": 1}).to_string());
+        let _ = emit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let t1_sent = Instant::now();
+        session.send_line(delta("first"));
+        let (first_count, first_at) = emit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first_count, 1);
+        assert!(
+            first_at.saturating_duration_since(t1_sent) < Duration::from_millis(15),
+            "turn 1 first token took {:?}",
+            first_at.saturating_duration_since(t1_sent)
+        );
+
+        // Subsequent 16 deltas in the same turn should coalesce into fewer than 16 batches
+        for i in 0..16 {
+            session.send_line(delta(&format!(" d{i}")));
+        }
+        let mut received = 0usize;
+        let mut batches = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received < 16 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (n, _) = emit_rx.recv_timeout(left).unwrap();
+            received += n;
+            batches += 1;
+        }
+        assert!(
+            batches < 8,
+            "expected subsequent deltas to coalesce, but got {batches} batches for 16 deltas"
+        );
+
+        // End turn 1
+        session.send_line(
+            json!({"type": "result", "subtype": "success", "duration_ms": 10, "total_cost_usd": 0.001})
+                .to_string(),
+        );
+        let _ = emit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Turn 2: first token flushes immediately again
+        session.send_note(json!({"type": "mavi_user", "text": "turn 2", "turn": 2}).to_string());
+        let _ = emit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let t2_sent = Instant::now();
+        session.send_line(delta("turn2-first"));
+        let (t2_count, t2_at) = emit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(t2_count, 1);
+        assert!(
+            t2_at.saturating_duration_since(t2_sent) < Duration::from_millis(15),
+            "turn 2 first token took {:?}",
+            t2_at.saturating_duration_since(t2_sent)
+        );
     }
 }

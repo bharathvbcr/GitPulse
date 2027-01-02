@@ -13,6 +13,7 @@
  *   their failures and edits mark the group too.
  */
 import { isQuestionTool } from "./questions";
+import { currentMutationEpoch, lowestMutatedIndexSince } from "./mutationTracker";
 import type { TimelineItem, ToolItem } from "./types";
 
 export type Row =
@@ -296,11 +297,35 @@ function toolsRow(
   return row;
 }
 
-/** Items → rows. Thinking with no visible text folds into its neighbours' flow as its own small row. */
-export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
-  const nested = nestedCalls(items);
+interface RowsPrefixCache {
+  root: string | null;
+  len: number;
+  headRef: TimelineItem | undefined;
+  tailRef: TimelineItem | undefined;
+  epoch: number;
+  rows: Row[];
+  /** Tools in the trailing open group (already pushed as `rows[rows.length - 1]` when non-empty). */
+  openGroup: ToolItem[];
+  anchor: string;
+  /** Group counter BEFORE `openGroup` was emitted. */
+  nthBeforeOpenGroup: number;
+  seenToolIds: Set<string>;
+  nested: Map<string, ToolItem[]>;
+}
+
+const rowsPrefixCache = new WeakMap<readonly TimelineItem[], RowsPrefixCache>();
+
+function fullToRows(items: readonly TimelineItem[], root: string | null, epoch: number): Row[] {
+  const nested = nestedCalls(items) as Map<string, ToolItem[]>;
+  const seenToolIds = new Set<string>();
   const attached = new Set<ToolItem>();
+  for (const item of items) {
+    if (item.kind === "tool" && item.approval?.state !== "open" && !isQuestionTool(item)) {
+      seenToolIds.add(item.id);
+    }
+  }
   for (const calls of nested.values()) for (const call of calls) attached.add(call);
+
   const rows: Row[] = [];
   let group: ToolItem[] = [];
   // A group's key names the message row before it and its place after that
@@ -308,17 +333,33 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   // not rename it (that would collapse a group the reader had opened).
   let anchor = "start";
   let nth = 0;
-  const close = () => {
-    if (!group.length) return;
-    rows.push(toolsRow(`g:${anchor}:${nth++}`, group, nested, root));
-    group = [];
+  let openGroup: ToolItem[] = [];
+  let nthBeforeOpenGroup = 0;
+
+  const close = (isFinal: boolean) => {
+    if (!group.length) {
+      if (isFinal) {
+        openGroup = [];
+        nthBeforeOpenGroup = nth;
+      }
+      return;
+    }
+    const groupNth = nth++;
+    rows.push(toolsRow(`g:${anchor}:${groupNth}`, group, nested, root));
+    if (isFinal) {
+      openGroup = group;
+      nthBeforeOpenGroup = groupNth;
+    } else {
+      group = [];
+    }
   };
+
   for (const item of items) {
     if (item.kind === "tool") {
       // An open request is always shown, a subagent's too: hiding it would
       // leave the agent waiting on an answer nobody can give.
       if (item.approval?.state === "open") {
-        close();
+        close(false);
         rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;
       }
@@ -327,7 +368,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       if (attached.has(item)) continue;
       // A question and its answer are the conversation, not tool noise.
       if (isQuestionTool(item)) {
-        close();
+        close(false);
         rows.push({ kind: "question", key: `q:${item.id}`, tool: item });
         continue;
       }
@@ -340,11 +381,125 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       // A finished thought with nothing to show: keep the group together.
       continue;
     }
-    close();
+    close(false);
     rows.push(itemRow(item));
     anchor = item.id;
     nth = 0;
   }
-  close();
+  close(true);
+
+  rowsPrefixCache.set(items, {
+    root,
+    len: items.length,
+    headRef: items[0],
+    tailRef: items[items.length - 1],
+    epoch,
+    rows,
+    openGroup,
+    anchor,
+    nthBeforeOpenGroup,
+    seenToolIds,
+    nested,
+  });
   return rows;
+}
+
+/** Items → rows. Thinking with no visible text folds into its neighbours' flow as its own small row. */
+export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
+  const epoch = currentMutationEpoch(items);
+  const cached = rowsPrefixCache.get(items);
+  if (
+    cached &&
+    cached.root === root &&
+    items.length >= cached.len &&
+    (cached.len === 0 || (items[0] === cached.headRef && items[cached.len - 1] === cached.tailRef)) &&
+    lowestMutatedIndexSince(items, cached.epoch) >= cached.len
+  ) {
+    if (items.length === cached.len) {
+      return cached.rows;
+    }
+    // Check if any newly appended tail item nests under an existing tool; if so, fall back to full scan.
+    for (let i = cached.len; i < items.length; i++) {
+      const item = items[i]!;
+      if (item.kind === "tool" && item.approval?.state !== "open" && item.parentId && cached.seenToolIds.has(item.parentId)) {
+        return fullToRows(items, root, epoch);
+      }
+    }
+
+    const rows = cached.rows.slice();
+    let group: ToolItem[];
+    let nth: number;
+    if (cached.openGroup.length > 0) {
+      rows.pop();
+      group = cached.openGroup.slice();
+      nth = cached.nthBeforeOpenGroup;
+    } else {
+      group = [];
+      nth = cached.nthBeforeOpenGroup;
+    }
+    let anchor = cached.anchor;
+    let openGroup: ToolItem[] = [];
+    let nthBeforeOpenGroup = nth;
+
+    const close = (isFinal: boolean) => {
+      if (!group.length) {
+        if (isFinal) {
+          openGroup = [];
+          nthBeforeOpenGroup = nth;
+        }
+        return;
+      }
+      const groupNth = nth++;
+      rows.push(toolsRow(`g:${anchor}:${groupNth}`, group, cached.nested, root));
+      if (isFinal) {
+        openGroup = group;
+        nthBeforeOpenGroup = groupNth;
+      } else {
+        group = [];
+      }
+    };
+
+    for (let i = cached.len; i < items.length; i++) {
+      const item = items[i]!;
+      if (item.kind === "tool") {
+        if (item.approval?.state === "open") {
+          close(false);
+          rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
+          continue;
+        }
+        if (item.parentId && cached.seenToolIds.has(item.parentId)) {
+          return fullToRows(items, root, epoch);
+        }
+        if (!isQuestionTool(item)) {
+          cached.seenToolIds.add(item.id);
+        } else {
+          close(false);
+          rows.push({ kind: "question", key: `q:${item.id}`, tool: item });
+          continue;
+        }
+        group.push(item);
+        continue;
+      }
+      if (item.kind === "thinking" && !item.streaming && !item.text.trim()) {
+        continue;
+      }
+      close(false);
+      rows.push(itemRow(item));
+      anchor = item.id;
+      nth = 0;
+    }
+    close(true);
+
+    cached.len = items.length;
+    cached.headRef = items[0];
+    cached.tailRef = items[items.length - 1];
+    cached.epoch = epoch;
+    cached.rows = rows;
+    cached.openGroup = openGroup;
+    cached.anchor = anchor;
+    cached.nthBeforeOpenGroup = nthBeforeOpenGroup;
+    return rows;
+  }
+
+  return fullToRows(items, root, epoch);
 }

@@ -40,6 +40,11 @@
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
+    DEFAULT_OVERSCAN_PX,
+    DEFAULT_VIEWPORT_HEIGHT_PX,
+    VirtualTimelineIndex,
+  } from "../../mavi/virtualTimeline";
+  import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
     markProgrammaticScroll,
@@ -133,7 +138,28 @@
 
   let wait = $derived(turnWait(thread, now));
 
-  let rows = $derived(toRows(thread.items, root));
+  let rows = $derived.by(() => {
+    void thread.lastSeq;
+    return toRows(thread.items, root);
+  });
+
+  const virtualIndex = new VirtualTimelineIndex();
+  let viewportHeight = $state(DEFAULT_VIEWPORT_HEIGHT_PX);
+  let scrollTop = $state(0);
+  let hasMeasuredScroll = $state(false);
+  let measureVersion = $state(0);
+
+  let virtualSlice = $derived.by(() => {
+    void measureVersion;
+    virtualIndex.syncRows(rows);
+    const effectiveScrollTop = hasMeasuredScroll
+      ? scrollTop
+      : pin.pinned && autoScroll
+        ? Math.max(0, virtualIndex.totalHeight() - viewportHeight)
+        : 0;
+    return virtualIndex.slice(effectiveScrollTop, viewportHeight, DEFAULT_OVERSCAN_PX);
+  });
+  let visibleRows = $derived(rows.slice(virtualSlice.start, virtualSlice.end));
   /** Hidden thinking is not on screen, so a match in it could not be shown. */
   let searchable = $derived(showThinking ? rows : rows.filter((row) => row.kind !== "item" || row.item.kind !== "thinking"));
   let findResult = $derived(
@@ -169,20 +195,35 @@
     activeMatchIdx = 0;
   }
 
-  function scrollToRowKey(key: string | null) {
+  async function scrollToRowKey(key: string | null) {
     if (!key || !scroller) return;
-    let target: HTMLElement | null = null;
-    for (const el of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
-      if (el.dataset.rowKey === key) {
-        target = el;
-        break;
-      }
-    }
-    if (!target) return;
     // Going to a match is the reader leaving the latest line: new output must not pull them back.
     initialSettlingUntil = 0;
     pin = reduceUserIntent(pin, { kind: "key", key: "PageUp" }, performance.now());
     clearJumpTimer();
+
+    const findDomTarget = () => {
+      if (!scroller) return null;
+      for (const el of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
+        if (el.dataset.rowKey === key) return el;
+      }
+      return null;
+    };
+
+    let target = findDomTarget();
+    if (!target) {
+      const vp = scroller.clientHeight || viewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
+      const estimatedTop = virtualIndex.scrollOffsetForRowKey(key, vp);
+      if (estimatedTop === null) return;
+      pin = markProgrammaticScroll(pin, estimatedTop, performance.now(), readMetrics(scroller));
+      scroller.scrollTop = estimatedTop;
+      scrollTop = estimatedTop;
+      viewportHeight = vp;
+      hasMeasuredScroll = true;
+      await tick();
+      target = findDomTarget();
+    }
+    if (!target || !scroller) return;
     target.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
@@ -207,7 +248,10 @@
   }
 
   /** Every turn's footer totals, in one pass. */
-  let totals = $derived(allTurnTotals(thread, root));
+  let totals = $derived.by(() => {
+    void thread.lastSeq;
+    return allTurnTotals(thread, root);
+  });
   let showLatestPill = $derived(shouldShowLatestPill(pin));
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
 
@@ -239,7 +283,99 @@
     }, Math.max(16, delayMs));
   }
 
-  onDestroy(clearJumpTimer);
+  const rowElements = new WeakMap<HTMLElement, string>();
+  let rowObserver: ResizeObserver | null = null;
+  let pendingMeasureRaf = 0;
+  const pendingMeasureNodes = new Set<HTMLElement>();
+
+  function flushMeasuredRows() {
+    pendingMeasureRaf = 0;
+    if (pendingMeasureNodes.size === 0) return;
+    let changed = false;
+    let totalScrollAdjust = 0;
+    const pinnedNow = pin.pinned && autoScroll;
+    const currentTop = scroller ? scroller.scrollTop : scrollTop;
+    for (const el of pendingMeasureNodes) {
+      const key = rowElements.get(el);
+      if (!key) continue;
+      const h = el.offsetHeight;
+      if (h <= 0) continue;
+      const result = virtualIndex.measure(key, h);
+      if (result.delta !== 0) {
+        changed = true;
+        totalScrollAdjust += virtualIndex.scrollAdjustmentForMeasure(result, currentTop + totalScrollAdjust, pinnedNow);
+      }
+    }
+    pendingMeasureNodes.clear();
+    if (!changed) return;
+    if (scroller && totalScrollAdjust !== 0) {
+      const nextTop = Math.max(0, scroller.scrollTop + totalScrollAdjust);
+      pin = markProgrammaticScroll(pin, nextTop, performance.now(), readMetrics(scroller));
+      scroller.scrollTop = nextTop;
+      scrollTop = nextTop;
+    }
+    measureVersion += 1;
+    if (scroller && pin.pinned && autoScroll && !pin.pointerActive && !pin.jumping) {
+      const now = performance.now();
+      const tailRecentlyGrew = now - lastTailGrowthAt < 300 || now < initialSettlingUntil;
+      if (shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew)) {
+        void toBottom();
+      }
+    }
+  }
+
+  function scheduleMeasureNode(el: HTMLElement) {
+    pendingMeasureNodes.add(el);
+    if (pendingMeasureRaf !== 0) return;
+    if (typeof requestAnimationFrame === "function") {
+      pendingMeasureRaf = requestAnimationFrame(flushMeasuredRows);
+    } else {
+      flushMeasuredRows();
+    }
+  }
+
+  function ensureRowObserver(): ResizeObserver | null {
+    if (rowObserver || typeof ResizeObserver === "undefined") return rowObserver;
+    rowObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        scheduleMeasureNode(entry.target as HTMLElement);
+      }
+    });
+    return rowObserver;
+  }
+
+  function measureRow(node: HTMLElement, key: string) {
+    let currentKey = key;
+    rowElements.set(node, currentKey);
+    const observer = ensureRowObserver();
+    observer?.observe(node);
+    scheduleMeasureNode(node);
+    return {
+      update(nextKey: string) {
+        if (nextKey !== currentKey) {
+          currentKey = nextKey;
+          rowElements.set(node, currentKey);
+          scheduleMeasureNode(node);
+        }
+      },
+      destroy() {
+        rowObserver?.unobserve(node);
+        pendingMeasureNodes.delete(node);
+        rowElements.delete(node);
+      },
+    };
+  }
+
+  onDestroy(() => {
+    clearJumpTimer();
+    if (pendingMeasureRaf !== 0 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pendingMeasureRaf);
+      pendingMeasureRaf = 0;
+    }
+    pendingMeasureNodes.clear();
+    rowObserver?.disconnect();
+    rowObserver = null;
+  });
 
   function readMetrics(el: HTMLElement): ScrollMetrics {
     return {
@@ -252,6 +388,9 @@
   function onScroll() {
     if (!scroller) return;
     const now = performance.now();
+    scrollTop = scroller.scrollTop;
+    if (scroller.clientHeight > 0) viewportHeight = scroller.clientHeight;
+    hasMeasuredScroll = true;
     pin = reduceScroll(pin, readMetrics(scroller), now, autoScroll);
     if (!pin.pinned) initialSettlingUntil = 0;
     if (pin.jumping) {
@@ -263,6 +402,9 @@
 
   function onScrollEnd() {
     if (!scroller) return;
+    scrollTop = scroller.scrollTop;
+    if (scroller.clientHeight > 0) viewportHeight = scroller.clientHeight;
+    hasMeasuredScroll = true;
     pin = reduceScrollEnd(pin, readMetrics(scroller), autoScroll);
     if (!pin.pinned) initialSettlingUntil = 0;
     clearJumpTimer();
@@ -304,6 +446,9 @@
     }
     pin = markProgrammaticScroll(pin, targetTop, performance.now(), metrics);
     scroller.scrollTop = targetTop;
+    scrollTop = targetTop;
+    if (metrics.clientHeight > 0) viewportHeight = metrics.clientHeight;
+    hasMeasuredScroll = true;
   }
 
   $effect(() => {
@@ -352,6 +497,19 @@
     if (!lane || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(handleLaneResize);
     observer.observe(lane);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    if (!scroller) return;
+    if (scroller.clientHeight > 0) viewportHeight = scroller.clientHeight;
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (scroller && scroller.clientHeight > 0) {
+        viewportHeight = scroller.clientHeight;
+      }
+    });
+    observer.observe(scroller);
     return () => observer.disconnect();
   });
 
@@ -492,12 +650,16 @@
           <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
         {/if}
       {/if}
-      {#each rows as row (row.key)}
+      {#if rows.length > 0}
+        <div class="mavi-virtual-spacer" style:height="{virtualSlice.topSpacerPx}px" aria-hidden="true"></div>
+      {/if}
+      {#each visibleRows as row (row.key)}
         <div
           class="mavi-row-shell"
           data-row-key={row.key}
           class:mavi-row-match={matchedKeys.has(row.key)}
           class:mavi-row-match-active={activeMatchKey === row.key}
+          use:measureRow={row.key}
         >
         {#if row.kind === "tools"}
           <div class="mavi-row">
@@ -653,6 +815,9 @@
         {/if}
         </div>
       {/each}
+      {#if rows.length > 0}
+        <div class="mavi-virtual-spacer" style:height="{virtualSlice.bottomSpacerPx}px" aria-hidden="true"></div>
+      {/if}
       {#if working && (wait.held || thread.items[thread.items.length - 1]?.kind !== "tool")}
         <div class="mavi-row">
           <span class="gp-chip" data-tone={wait.limited ? "warn" : "accent"} role="status" data-testid="mavi-working">
@@ -789,7 +954,12 @@
   .mavi-find-input::-webkit-search-cancel-button {
     display: none;
   }
+  .mavi-virtual-spacer {
+    width: 100%;
+    pointer-events: none;
+  }
   .mavi-row-shell {
+    display: flow-root;
     border-radius: var(--gp-r-md);
     transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
   }
