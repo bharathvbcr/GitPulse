@@ -24,6 +24,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The merge gate now judges a GitLab merge request by what GitLab says about it.** One
+  that was not approved, had changes requested or open discussions, or waited for its
+  pipeline passed the local gate and was refused by GitLab only. Any status but
+  "mergeable" now blocks unless you override the preflight.
+- **A GitLab merge request is no longer opened from the wrong branch.** With the branch on a
+  fork, it opened from a branch of that name in the project itself. It is refused now,
+  before anything is pushed.
+- **Turning on auto-merge asks for what is missing while GitHub still works out the merge
+  state**, and carries the approval ticket that a merge does.
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.
