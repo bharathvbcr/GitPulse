@@ -407,6 +407,7 @@
     "allow-cmd-mavi-ssh-probe",
     "allow-cmd-mavi-start",
     "allow-cmd-mavi-stop",
+    "allow-cmd-mavi-reconnect",
     "allow-cmd-mavi-summarize",
     "allow-cmd-markdown-render",
     "allow-cmd-mcp-info",

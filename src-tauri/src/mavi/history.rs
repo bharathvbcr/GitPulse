@@ -42,7 +42,7 @@ pub(crate) const MAX_LINES: usize = 4_000;
 
 /// Earlier turns, ready for the ring.
 #[derive(Debug, Default)]
-pub(crate) struct History {
+pub struct History {
     pub lines: Vec<String>,
     /// Prompts seen, so the next turn continues the numbering.
     pub turns: u32,

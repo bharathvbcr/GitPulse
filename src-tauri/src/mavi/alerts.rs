@@ -61,7 +61,9 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
             // An interrupt is something the person did, not news for them.
             _ => Standing::Quiet,
         },
-        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval => Standing::Quiet,
+        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval | MaviPhase::Disconnected => {
+            Standing::Quiet
+        }
     }
 }
 
