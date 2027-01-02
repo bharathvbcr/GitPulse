@@ -498,17 +498,23 @@ pub async fn cmd_list_submodules(repo_path: String) -> Result<SubmoduleList, Ipc
     off_thread(move || crate::engine::submodules::list(&repo_path)).await
 }
 
-/// Adds, initializes, updates from the remote, syncs, or deinitializes submodules.
+/// Adds, initializes, updates from the remote, syncs, deinitializes, or updates
+/// the tracked branch or URL of submodules.
 #[tauri::command(async)]
 pub async fn cmd_submodule_change(
     repo_path: String,
     change: SubmoduleChange,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        // A URL change that also syncs runs two commands.
+        let fold = VerdictFold::default();
         let (policy, output) =
             crate::engine::submodules::apply_with(&repo_path, &change, |argv| {
-                guard_argv(&repo_path, argv).map_err(CommandError::from)
+                let verdict = guard_argv(&repo_path, argv)?;
+                fold.record(verdict.clone());
+                Ok(verdict)
             })?;
+        let policy = fold.finish().unwrap_or(policy);
         Ok(Guarded { policy, output })
     })
     .await

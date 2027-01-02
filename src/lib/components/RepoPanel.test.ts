@@ -119,6 +119,18 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain("canSync");
   });
 
+  it("shows tracked branch badge and inline branch/URL editors disabled for orphans", () => {
+    expect(source).toContain("{#if sub.branch}");
+    expect(source).toContain('kind: "setbranch"');
+    expect(source).toContain('kind: "seturl"');
+    expect(source).toContain("Reset to default");
+    expect(source).toContain("Sync submodule URL recursively");
+    expect(source).toContain("disabled={busy !== null || sub.orphaned}");
+    expect(source).toContain("submitSubmoduleBranch");
+    expect(source).toContain("resetSubmoduleBranch");
+    expect(source).toContain("submitSubmoduleUrl");
+  });
+
   it("adds a submodule through the store, and forgets the form when the repository changes", () => {
     const { body } = render(RepoPanel);
     for (const label of ["Submodule URL", "Submodule folder", "Submodule branch, optional", "Add submodule"]) {

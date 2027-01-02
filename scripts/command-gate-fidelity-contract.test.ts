@@ -74,7 +74,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_commit_graph_write: "GitWriter::commit_graph_write_argv builds the line the gate judges; commit_graph_write refuses any confirmed argv that is not that line and runs it; commands/parity_tests.rs asserts previewed == judged == spawned",
   cmd_tuning_apply: "storage::repo_tuning::change_argv builds each line the gate judges (cmd_tuning_apply judges every previewed argv before any runs); engine::tuning_apply re-plans, refuses any confirmed list that is not what a fresh plan runs, and spawns only lines is_apply_argv accepts",
   cmd_remote_change: "argv varies by RemoteChange variant",
-  cmd_submodule_change: "argv varies by SubmoduleChange variant",
+  cmd_submodule_change: "argv varies by SubmoduleChange variant; a SetUrl that syncs has both its lines judged before the first runs",
   cmd_repo_operation_action: "argv varies by OperationAction variant",
   cmd_github_create_issue: "shells out to gh, not git",
   cmd_github_checkout_pr: "shells out to gh, not git",
