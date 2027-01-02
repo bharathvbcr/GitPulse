@@ -175,6 +175,9 @@ import type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  IndexFlagKind,
+  IndexFlagAction,
+  IndexFlaggedFile,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -196,6 +199,9 @@ export type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  IndexFlagKind,
+  IndexFlagAction,
+  IndexFlaggedFile,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -936,6 +942,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     subscribe,
     currentPath: derived({ subscribe }, (state) => state.currentPath),
     statuses: field((state) => state.statuses),
+    flaggedFiles: field((state) => state.flaggedFiles),
     branches: field((state) => state.branches),
     tags: field((state) => state.tags),
     openTabs: field((state) => state.openTabs),
@@ -1002,6 +1009,62 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
       if (outcome.ok) announcePolite(`Unstaged ${filePath}`);
+      return outcome;
+    },
+    /** Lists tracked files carrying `--assume-unchanged` or `--skip-worktree` and caches them on the session. */
+    listIndexFlaggedFiles: async (repoPath?: string): Promise<IndexFlaggedFile[]> => {
+      const session = repoPath
+        ? Object.values(internal.sessions).find((item) => sameRepo(item.path, repoPath, options))
+        : activeSession();
+      if (!session) return [];
+      const flaggedFiles = await invokeFn<IndexFlaggedFile[]>("cmd_list_index_flagged_files", {
+        repoPath: session.path,
+      });
+      applyToSession(session.id, session.generation, { flaggedFiles });
+      return flaggedFiles;
+    },
+    /**
+     * Applies an index flag mutation (`--assume-unchanged`, `--skip-worktree`, or
+     * their `--no-*` clears) to `filePaths`, then refreshes both working-tree
+     * status and the flagged-files list so newly surfaced edits appear immediately.
+     */
+    setIndexFlag: async (
+      filePaths: readonly string[],
+      action: IndexFlagAction,
+    ): Promise<MutationOutcome<number>> => {
+      const session = activeSession();
+      if (!session) return { ok: false, error: "No active repository" };
+      const paths = [...filePaths];
+      if (paths.length === 0) return { ok: true, output: 0 };
+      const outcome = await runMutating<number>(
+        "index-flag",
+        `${paths.length} ${paths.length === 1 ? "path" : "paths"}`,
+        (path) =>
+          invokeFn("cmd_set_index_flag", {
+            repoPath: path,
+            filePaths: paths,
+            action,
+          }),
+        { session, ...WORKTREE_ONLY },
+      );
+      try {
+        const flaggedFiles = await invokeFn<IndexFlaggedFile[]>(
+          "cmd_list_index_flagged_files",
+          { repoPath: session.path },
+        );
+        applyToSession(session.id, session.generation, { flaggedFiles });
+      } catch {
+        // Keep the mutation outcome intact even if the follow-up flag listing fails.
+      }
+      if (outcome.ok) {
+        announcePolite(
+          `Updated index flag (${action}) for ${paths.length} ${paths.length === 1 ? "file" : "files"}`,
+        );
+      } else {
+        applyToSession(session.id, session.generation, {
+          error: outcome.error ?? "Index flag update failed",
+        });
+      }
       return outcome;
     },
     stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
