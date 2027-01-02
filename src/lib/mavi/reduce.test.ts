@@ -613,6 +613,9 @@ describe("mavi_mode", () => {
       text: "Permission mode changed to custom_mode.",
     });
 
+    applyLine(state, JSON.stringify({ type: "mavi_mode", mode: "edit", at: 3500, next_turn: true }));
+    expect(state.items.at(-1)).toMatchObject({ text: "Permission mode changed to Edit files, from the next turn on." });
+
     const countBefore = state.items.length;
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);

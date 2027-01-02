@@ -775,6 +775,70 @@ fn codex_live_mode_and_model_switches_apply_to_next_turn_and_enforce_guardrails(
     assert_eq!(all_turns[1]["params"]["approvalPolicy"], "never");
 }
 
+/// Codex takes a mode from its next turn on. While one runs, a tighter mode is
+/// refused instead of shown, and a wider one says when it applies.
+#[test]
+fn a_mode_switch_during_a_codex_turn_does_not_claim_to_hold_that_turn() {
+    let bench = Bench::new(&codex_script(
+        r#"while [ ! -e "$(dirname "$0")/end" ]; do sleep 0.05; done
+      say '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"t1","status":"completed"}}'"#,
+        ":",
+    ));
+    let id = bench.open("codex");
+    person_sets_mode(&bench.state, &id, "edit", false).unwrap();
+    bench.state.send_prompt(&id, "edit files").unwrap();
+    bench.wait(&id, |s| s.phase == MaviPhase::Working);
+
+    let refused = person_sets_mode(&bench.state, &id, "inspect", false)
+        .unwrap_err()
+        .into_message();
+    assert!(refused.contains("Stop this turn first"), "{refused}");
+    assert_eq!(bench.state.summary(&id).unwrap().mode, "edit");
+
+    let wider = person_sets_mode(&bench.state, &id, "auto_review", false).unwrap();
+    assert_eq!(wider.mode, "auto_review");
+    let said = |mode: &str| -> Option<Value> {
+        let (entries, _) = bench.state.get(&id).unwrap().replay(0);
+        entries
+            .iter()
+            .filter_map(|entry| serde_json::from_str::<Value>(&entry.line).ok())
+            .find(|line| line["type"] == "mavi_mode" && line["mode"] == mode)
+    };
+    assert!(wait_until(LIMIT, || said("auto_review").is_some()));
+    assert_eq!(said("auto_review").unwrap()["next_turn"], true);
+    // That one was made between turns.
+    assert_eq!(said("edit").unwrap()["next_turn"], Value::Null);
+
+    std::fs::write(bench.program.with_file_name("end"), "").unwrap();
+    bench.wait(&id, |s| s.phase == MaviPhase::Idle);
+    let inspected = person_sets_mode(&bench.state, &id, "inspect", false).unwrap();
+    assert_eq!(inspected.mode, "inspect");
+}
+
+/// The picker offers Waylode's modes, so an ACP agent's live switch is only there
+/// when it has one of them, and never sends it one it does not have.
+#[test]
+fn an_acp_agent_is_switched_only_to_modes_it_offers() {
+    for (modes, live) in [
+        (r#"[{"id":"code"},{"id":"architect"}]"#, false),
+        (r#"[{"id":"ask"},{"id":"edit"}]"#, true),
+    ] {
+        let session = format!(
+            r#"{{"sessionId":"s-modes","modes":{{"availableModes":{modes},"currentModeId":"ask"}}}}"#
+        );
+        let bench = Bench::new(&acp_capable_script(r#"{"protocolVersion":1}"#, &session));
+        let id = bench.open("acp");
+        let summary = bench.wait(&id, |s| !s.capabilities.available_modes.is_empty());
+        assert_eq!(summary.capabilities.live_mode, live, "{modes}");
+        let refused = person_sets_mode(&bench.state, &id, "inspect", false)
+            .unwrap_err()
+            .into_message();
+        assert!(refused.contains("does not offer"), "{modes}: {refused}");
+        assert!(!bench.file("asked").contains("session/set_mode"), "{modes}");
+        assert_eq!(bench.state.summary(&id).unwrap().mode, "ask");
+    }
+}
+
 #[test]
 fn acp_capabilities_gate_attachments_live_switches_and_session_load_resume() {
     let init = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true}}}"#;

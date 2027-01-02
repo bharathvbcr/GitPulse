@@ -97,7 +97,7 @@ Pick the agent in the new-thread form's **Agent and model** menu.
 | How it runs | `claude -p` with stream-json | `codex app-server` | the command of a custom launcher in ACP mode (**Settings → Agents**) |
 | Where | this computer or an SSH host | this computer, or an SSH host once turned on | this computer, or an SSH host once turned on |
 | Model | from Claude Code's list | from Codex's list | set by the launcher |
-| Change the permission mode or model while it runs | yes | yes, from its next turn on | where the agent offers it |
+| Change the permission mode or model while it runs | yes | yes, from its next turn on; a tighter mode only between turns | a model or a mode of the same name, where the agent offers it |
 | Attach files and images | yes | yes | files; images where the agent takes them |
 | Send a message into a running turn | no, it waits in the queue | yes, **Send now** (text only) | no, it waits in the queue |
 | Resume after it ends | yes, with its earlier turns | yes, without its earlier turns | where the agent can load a conversation |
@@ -720,7 +720,9 @@ link is tracked by its resolved path, as Claude Code names its files.
 A Claude Code thread outlives a dropped connection where the host has `mkfifo`: a
 relay under `~/.waylode-mavi/sessions/` keeps the agent running for up to 3 hours
 without a connection, holds its output (16 MiB at most), and hands it over when
-Waylode reconnects. After the quick retries the thread waits, and reconnects when the
+Waylode reconnects. What you sent into a connection that was already gone is sent
+again then. If another thread took the conversation over meanwhile, this one ends and
+says so. After the quick retries the thread waits, and reconnects when the
 window is shown again, the network returns, or you press **Reconnect**. Ending the
 thread ends the relay.
 
