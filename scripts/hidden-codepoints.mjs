@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -17,10 +17,11 @@
 //   ignorable   = \p{Default_Ignorable_Code_Point} minus drop   shown as nothing
 //   pictographic = \p{Extended_Pictographic}                    emoji a joiner may join
 //
-// `node scripts/hidden-codepoints.mjs` rewrites the file; `--check` exits 1 when
-// the committed file differs from what this node's Unicode data yields. The
-// vitest drift test (scripts/hidden-codepoints.test.ts) runs the same check, so
-// a Node or Unicode update fails loudly and is fixed by regenerating.
+// `bun scripts/hidden-codepoints.mjs` rewrites the file; `--check` exits 1 when
+// the committed file differs from what this runtime's regular expressions yield.
+// The vitest drift test (scripts/hidden-codepoints.test.ts) runs the same check,
+// so a Unicode update fails loudly and is fixed by regenerating. A runtime older
+// than the table cannot make it: both modes refuse there and leave the file alone.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -49,9 +50,21 @@ function ranges(matches) {
   return out;
 }
 
+/**
+ * The Unicode version of this runtime's regular expressions.
+ * `process.versions.unicode` names ICU's, and Bun's engine compiles its own
+ * property tables, which can trail it: Bun 1.5.0 reports 18.0 and matches as
+ * 17.0. Unicode 18.0 took U+1F1AE out of Extended_Pictographic, so an engine
+ * that still matches it is older than 18.0 whatever ICU says.
+ */
+export function regexUnicode() {
+  const reported = String(process.versions.unicode);
+  return Number(reported) >= 18 && PICTOGRAPHIC.test("\u{1F1AE}") ? "17.0" : reported;
+}
+
 export function generate() {
   return {
-    unicode: String(process.versions.unicode),
+    unicode: regexUnicode(),
     drop: ranges((ch) => DROP.test(ch)),
     space: ranges((ch) => SEPARATOR.test(ch) && !DROP.test(ch)),
     ignorable: ranges((ch) => IGNORABLE.test(ch) && !DROP.test(ch)),
@@ -65,10 +78,15 @@ export function render(table) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const committed = JSON.parse(readFileSync(TABLE_PATH, "utf8"));
+  if (Number(regexUnicode()) < Number(committed.unicode)) {
+    console.error(`cannot run: the committed table is Unicode ${committed.unicode} and this runtime matches as ${regexUnicode()}; use a newer Bun`);
+    process.exit(2);
+  }
   const fresh = render(generate());
   if (process.argv.includes("--check")) {
     if (readFileSync(TABLE_PATH, "utf8") !== fresh) {
-      console.error("scripts/fixtures/hidden-codepoints.json is stale for this Node's Unicode data; run: node scripts/hidden-codepoints.mjs");
+      console.error("scripts/fixtures/hidden-codepoints.json is stale for this runtime's Unicode data; run: bun scripts/hidden-codepoints.mjs");
       process.exit(1);
     }
   } else {

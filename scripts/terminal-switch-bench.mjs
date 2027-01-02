@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -10,7 +10,7 @@
  * created again ("fresh", the hold at 0 ms). It also prints what one held
  * context occupies.
  *
- *   node scripts/terminal-switch-bench.mjs <chrome|webkit> [trialsPerArm] [deadlineSeconds]
+ *   bun scripts/terminal-switch-bench.mjs <chrome|webkit> [trialsPerArm] [deadlineSeconds]
  *
  * The arms alternate A B B A on one terminal. Read the min and the median, and
  * repeat the run: one run is one sample of the host's noise. Run it from the

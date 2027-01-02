@@ -10,9 +10,9 @@
     "ios": "expo run:ios",
     "prebuild": "expo prebuild",
     "build:ffi": "bash ./scripts/build-rust-ffi.sh",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "typecheck": "bun --bun tsc --noEmit",
+    "test": "bun --bun vitest run",
+    "test:watch": "bun --bun vitest"
   },
   "dependencies": {
     "@shopify/flash-list": "^2.0.2",

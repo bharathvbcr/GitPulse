@@ -208,7 +208,7 @@ function extractStageClaims(text: string, stage: "assemble" | "serialize" | "dec
     expect(sharedBenches.length).toBeGreaterThanOrEqual(33);
 
     const workflow = read(".github/workflows/benches.yml");
-    expect(workflow).toContain("node scripts/bench-manifest.mjs");
+    expect(workflow).toContain("bun scripts/bench-manifest.mjs");
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
 
     const { discoverBenches } = await import("./bench-manifest.mjs");

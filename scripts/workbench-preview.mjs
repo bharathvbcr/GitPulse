@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Disposable UI integration fixture backed by the real Manvi store binary.
-// Usage: node scripts/workbench-preview.mjs /absolute/path/to/dcstore [/absolute/path/to/manvi]
+// Usage: bun scripts/workbench-preview.mjs /absolute/path/to/dcstore [/absolute/path/to/manvi]
 import { execFile } from "node:child_process";
 import { writeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";

@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -24,12 +24,12 @@
  *
  * Modes:
  *   1. Standalone comparison (JSON + Markdown):
- *      node scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
+ *      bun scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
  *        [--scales 10,50,100] [--rounds 3] [--smoke]
  *        [--waylode-json <path>] [--json <path>] [--markdown <path>]
  *
  *   2. Adapter mode for `GITPULSE_BENCH_COMPETITOR_CMD` in `fleet_coordination.rs`:
- *      node scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
+ *      bun scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
  *        --adapter --repo <path> --branches <N> --target <target_branch>
  */
 

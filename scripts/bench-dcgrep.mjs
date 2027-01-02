@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -6,7 +6,7 @@
  * Explorer search and listing: DevCouncil's `dcgrep` against the `git` path
  * GitPulse falls back to.
  *
- *   node scripts/bench-dcgrep.mjs [--repo <path>] [--rounds 15] [--dcgrep <bin>] [--json <file>]
+ *   bun scripts/bench-dcgrep.mjs [--repo <path>] [--rounds 15] [--dcgrep <bin>] [--json <file>]
  *
  * Each arm runs what GitPulse runs, minus its spawn gate:
  *   - search, dcgrep: `dcgrep search` with the request `engine::dcgrep` sends

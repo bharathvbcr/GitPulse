@@ -107,7 +107,7 @@ Settings shows "Manvi is not installed" with **Set up Manvi**, which builds Manv
 
 ## Dev app will not start
 
-- Node 22+ and stable Rust with clippy/rustfmt.
+- Bun 1.5.0 and stable Rust with clippy/rustfmt.
 - `bun install` then `bun run tauri dev`.
 - Port 5173 busy: Waylode walks 5174–5193, or set `GITPULSE_DEV_PORT`.
 - Linux: WebKitGTK 4.1 and GTK 3 dev packages (see [[Development]]).

@@ -21,9 +21,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   one card that grows as you type. **Skip hooks**, **Sign off**, signing and the agent
   session moved into **Commit options**, and a chip beside **Commit** names each one in
   effect. What a commit breaks is one line that opens for its files.
+- **Building Waylode needs Bun 1.5.0 and no Node.js.** Bun now runs every script, Vite,
+  Vitest, svelte-check, the Tauri CLI and the release jobs, as well as installing
+  packages. The app you install is unchanged.
 
 ### Fixed
 
+- **A command given arguments that refer to themselves no longer freezes the window on a
+  Mac.** Working out whether such a call could be shared took over a second in WebKit.
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.

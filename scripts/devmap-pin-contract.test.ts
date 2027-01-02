@@ -95,7 +95,7 @@ export function manviContractParityProblems(ci: string): string[] {
   for (const id of jobs) {
     const job = jobText(ci, id);
     const checkout = job.indexOf("name: Check out Manvi at MANVI_REV");
-    const smoke = job.indexOf("node scripts/check-sidecar-smoke.mjs");
+    const smoke = job.indexOf("bun scripts/check-sidecar-smoke.mjs");
     const save = [...job.matchAll(/actions\/cache\/save@[^\n]*\n(?:(?! {6}- name:)[^\n]*\n)*?\s+key: manvi-/g)][0]?.index ?? -1;
     if (checkout === -1) {
       problems.push(`${id} installs manvi without checking out Manvi at MANVI_REV`);

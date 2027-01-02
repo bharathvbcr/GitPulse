@@ -4,7 +4,7 @@ Waylode ships native installers for macOS (Apple silicon), Linux (`x86_64` and `
 
 ## 1. Local Linux Testing in Podman (Ubuntu 22.04 Floor)
 
-`Containerfile.linux-test` reproduces the Ubuntu 22.04 release floor (`libwebkit2gtk-4.1-dev`, `webkit2gtk-driver`, `libgtk-3-dev`, `xvfb`, headless `weston`, `dbus-x11`, software Mesa GL/EGL, Git >= 2.36 from the `git-core` PPA, Node 22, Bun, Rust stable, `cargo-nextest`, `tauri-driver`, and pinned `devmap` + `manvi` CLIs matching `ci.yml`/`release.yml`).
+`Containerfile.linux-test` reproduces the Ubuntu 22.04 release floor (`libwebkit2gtk-4.1-dev`, `webkit2gtk-driver`, `libgtk-3-dev`, `xvfb`, headless `weston`, `dbus-x11`, software Mesa GL/EGL, Git >= 2.36 from the `git-core` PPA, Bun, Rust stable, `cargo-nextest`, `tauri-driver`, and pinned `devmap` + `manvi` CLIs matching `ci.yml`/`release.yml`).
 
 `scripts/linux-podman.mjs` drives the image on your running Podman machine (including macOS `libkrun`) with named volumes for `/cargo-target`, `/cargo-home`, `/workspace/node_modules`, `/workspace/dist`, and `/bun-cache`, so your macOS `target/` and `node_modules/` directories are never overwritten.
 
@@ -94,7 +94,7 @@ bun run check:windows:cross -- --arch arm64
 For real WebView2 GPU rendering, ConPTY behavior, NSIS/MSI install & upgrade flows, and `windows_runtime`:
 
 - **Apple Silicon Macs (Windows 11 ARM64 VM via UTM or Parallels)**:
-  1. Install Rust (`msvc` toolchain), Node 22, Bun, Git for Windows, Visual Studio Build Tools (C++ workload + Windows SDK), `cargo-nextest`, `tauri-driver`, and `msedgedriver` whose major version matches the installed Edge WebView2 Runtime.
+  1. Install Rust (`msvc` toolchain), Bun, Git for Windows, Visual Studio Build Tools (C++ workload + Windows SDK), `cargo-nextest`, `tauri-driver`, and `msedgedriver` whose major version matches the installed Edge WebView2 Runtime.
   2. Build the frontend once (`bun run build`), then run `cargo test --manifest-path src-tauri/Cargo.toml --locked --test windows_runtime -- --nocapture` to exercise real WebView2 + custom URI scheme + Win32 menus + owner child window + UTF-8 JS evaluation.
   3. Run `bun run test:native:all` for native WebView2 regressions and `bun run test:e2e:driver` (after the `--features tauri/custom-protocol` build in Section 3) for real-binary E2E + screenshots.
 - **Installer hooks (`src-tauri/windows/nsis-hooks.nsh`), by hand**. No CI job runs an installer; `scripts/windows-installer-contract.test.ts` reads the hook's text only. With an agent connected and holding `waylode-mcp.exe`:

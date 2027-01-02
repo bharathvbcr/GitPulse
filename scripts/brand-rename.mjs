@@ -1,13 +1,13 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Phase 1 of the GitPulse -> Waylode rename: the product name where a person
 // reads it, and nowhere else.
 //
-//   node scripts/brand-rename.mjs            report what would change (exit 1 if anything would)
-//   node scripts/brand-rename.mjs --write    apply it
-//   node scripts/brand-rename.mjs --kept     also list the exact "GitPulse" values left alone
+//   bun scripts/brand-rename.mjs            report what would change (exit 1 if anything would)
+//   bun scripts/brand-rename.mjs --write    apply it
+//   bun scripts/brand-rename.mjs --kept     also list the exact "GitPulse" values left alone
 //
 // The rename is a script rather than a diff so it can be run again on a fresh
 // main: branches merged after it bring the old name back in places, and the

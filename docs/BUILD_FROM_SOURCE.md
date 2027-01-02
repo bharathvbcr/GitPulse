@@ -5,7 +5,7 @@
 This is optional: the packaged app already includes `waylode-mcp` and `waylode-hook`. To work on Waylode alone,
 follow [Contributing](../CONTRIBUTING.md) instead.
 
-To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.4.2**, **Rust 1.100+**, and **Go 1.27** (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`)), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
+To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.5.0**, **Rust 1.100+**, and **Go 1.27** (`go/go.mod`: `go 1.27.0`, `toolchain go1.27.5`)), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
 
 ````text
 Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain on this machine, then verify every binary, schema, and host integration without skipping failing checks:

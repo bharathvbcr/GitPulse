@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -25,10 +25,10 @@
  * ("Benchmark harness") and are the defaults below.
  *
  * Usage:
- *   node scripts/bench-compare.mjs --results <dir> --baseline <file>
+ *   bun scripts/bench-compare.mjs --results <dir> --baseline <file>
  *        [--ratio 1.5] [--floor-us 50] [--resource-ratio 1.5]
  *        [--cpu-ratio 1.4] [--rss-ratio 1.5] [--disk-ratio 1.25] [--strict-new]
- *   node scripts/bench-compare.mjs --results <dir> --write-baseline <file>
+ *   bun scripts/bench-compare.mjs --results <dir> --write-baseline <file>
  *
  * Exit codes: 0 no regression · 1 a regression · 2 the comparison could not run
  * (no baseline for this class, a class mismatch, a missing or malformed report).
@@ -686,7 +686,7 @@ export function main(argv) {
     const class_ = Object.values(results)[0]?.runner_class ?? "unknown";
     console.error(
       `bench-compare: NO BASELINE for runner class ${class_} (${baselinePath} does not exist). ` +
-        `Nothing was compared. Seed it from this run: node scripts/bench-compare.mjs --results <dir> --write-baseline ${baselinePath}`,
+        `Nothing was compared. Seed it from this run: bun scripts/bench-compare.mjs --results <dir> --write-baseline ${baselinePath}`,
     );
     return 2;
   }

@@ -52,14 +52,15 @@ bun run test
 ./scripts/build-rust-ffi.sh --platform ios --release
 ./scripts/build-rust-ffi.sh --platform android --release
 
+# The Expo commands below need Node.js 22.12 or newer beside Bun: see bunfig.toml.
 # Native prebuild (requires public X.509 certificate at ./certificates/code-signing-certificate.pem
 # or WAYLODE_CODE_SIGNING_CERT=./relative/path/to/public-cert.pem per Opus M3)
-npx expo prebuild --platform ios --no-install
-npx expo prebuild --platform android --no-install
+bunx expo prebuild --platform ios --no-install
+bunx expo prebuild --platform android --no-install
 
 # Dev-client runs (after building Rust FFI binaries & placing public OTA code-signing cert)
-npx expo run:ios
-npx expo run:android
+bunx expo run:ios
+bunx expo run:android
 ```
 
 ## Rust FFI Toolchain Prerequisites

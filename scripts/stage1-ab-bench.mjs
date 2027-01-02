@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -8,8 +8,8 @@
  * real `waylode-ptyd` (`PROTOCOL = 6`) sessions.
  *
  * Usage:
- *   node scripts/stage1-ab-bench.mjs --runs 7 [options]
- *   node scripts/stage1-ab-bench.mjs --summarize <records.jsonl|report.json> [--json-out <path>] [--md-out <path>]
+ *   bun scripts/stage1-ab-bench.mjs --runs 7 [options]
+ *   bun scripts/stage1-ab-bench.mjs --summarize <records.jsonl|report.json> [--json-out <path>] [--md-out <path>]
  *
  * Leaves `scripts/tui-redraw-bench.mjs` intact for legacy DOM vs WebGL testing
  * and keeps all GPUI tooling strictly outside `src-tauri/`.
@@ -2319,7 +2319,7 @@ export function renderMarkdownReport(report) {
     "## Reproducing",
     "",
     "```bash",
-    "node scripts/stage1-ab-bench.mjs --runs 7",
+    "bun scripts/stage1-ab-bench.mjs --runs 7",
     "```",
     "",
   );
@@ -3971,8 +3971,8 @@ async function main() {
         "Stage 1 standalone cross-platform three-arm benchmark runner (GPUI vs Rust-in-WASM & xterm.js WebGL)",
         "",
         "Usage:",
-        "  node scripts/stage1-ab-bench.mjs --runs 7 [options]",
-        "  node scripts/stage1-ab-bench.mjs --summarize <file.json|file.jsonl> [--json-out <path>] [--md-out <path>]",
+        "  bun scripts/stage1-ab-bench.mjs --runs 7 [options]",
+        "  bun scripts/stage1-ab-bench.mjs --summarize <file.json|file.jsonl> [--json-out <path>] [--md-out <path>]",
         "",
         "Options:",
         "  --runs <N>            Interleaved iterations per engine (default: 7, min: 7)",

@@ -661,7 +661,7 @@ describe("the signing key", () => {
     expect(job(sign, "sign")).toContain("contents: read");
     expect(sign).toContain("bun install --frozen-lockfile --ignore-scripts");
     expect(sign).not.toContain("contents: write");
-    expect(sign).toContain("node scripts/sign-updater-assets.mjs");
+    expect(sign).toContain("bun scripts/sign-updater-assets.mjs");
     expect(sign).toContain("persist-credentials: false");
   });
 
@@ -710,9 +710,9 @@ describe("the signing key", () => {
     const run = step.slice(step.indexOf("run: |"), step.indexOf("\n      - name:", 1));
     expect(run).not.toMatch(/\$\{\{\s*secrets\./);
     // The signer's own command line (up to the step's end) names no key or password.
-    const signer = run.slice(run.indexOf("node scripts/sign-manifest.mjs"));
+    const signer = run.slice(run.indexOf("bun scripts/sign-manifest.mjs"));
     expect(signer.length).toBeGreaterThan(0);
-    expect(run).toContain("node scripts/sign-manifest.mjs");
+    expect(run).toContain("bun scripts/sign-manifest.mjs");
     expect(signer).not.toMatch(/--private-key|\s-k\s|\s-f\s|--password|\s-p\s/);
   });
 
@@ -844,7 +844,7 @@ describe("channel-manifests.yml", () => {
   it("skips only a release event for a tag that is not a v* release, and holds no signing key", () => {
     expect(manifests).toContain("github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')");
     expect(manifests).not.toContain("TAURI_SIGNING");
-    expect(manifests).toContain("node scripts/publish-channel-manifests.mjs");
+    expect(manifests).toContain("bun scripts/publish-channel-manifests.mjs");
     expect(job(manifests, "publish")).toContain("contents: write");
   });
 
@@ -943,8 +943,8 @@ describe("nightly.yml", () => {
     expect(nightly).not.toMatch(/git push[^\n]*(main|HEAD|--force|-f\b)/);
     expect(job(nightly, "tag")).toContain("ref: ${{ needs.plan.outputs.head }}");
     expect(job(nightly, "plan")).toContain("ref: ${{ env.DEFAULT_BRANCH }}");
-    expect(nightly).toContain("node scripts/bump-release-version.mjs --nightly");
-    expect(nightly).toContain('node scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"');
+    expect(nightly).toContain("bun scripts/bump-release-version.mjs --nightly");
+    expect(nightly).toContain('bun scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"');
   });
 
   it("hands the pushed tag's token to git through an askpass helper, never argv or the config", () => {
@@ -957,7 +957,7 @@ describe("nightly.yml", () => {
     expect(job(nightly, "build")).toContain("commit: ${{ needs.tag.outputs.commit }}");
     expect(job(nightly, "sign")).toContain("version: ${{ needs.plan.outputs.version }}");
     expect(job(nightly, "publish")).toContain("needs: [plan, tag, build, sign]");
-    expect(job(nightly, "publish")).toContain("node scripts/nightly-release.mjs publish");
+    expect(job(nightly, "publish")).toContain("bun scripts/nightly-release.mjs publish");
     expect(job(nightly, "manifests")).toContain("needs: [plan, publish]");
   });
 
@@ -965,7 +965,7 @@ describe("nightly.yml", () => {
     const writers = ["plan", "tag", "build", "sign", "publish", "manifests", "cleanup", "prune"].filter((id) => job(nightly, id).includes("contents: write"));
     expect(writers).toEqual(["tag", "publish", "manifests", "cleanup", "prune"]);
     expect(nightly).toContain("permissions:\n  contents: read");
-    expect(job(nightly, "prune")).toContain("node scripts/nightly-release.mjs prune --keep 7");
+    expect(job(nightly, "prune")).toContain("bun scripts/nightly-release.mjs prune --keep 7");
     expect(nightly).toMatch(/concurrency:\n\s+group: nightly\n\s+cancel-in-progress: false/);
   });
 
@@ -974,7 +974,7 @@ describe("nightly.yml", () => {
     expect(cleanup).toContain("needs: [plan, tag, build, sign, publish, manifests]");
     expect(cleanup).toMatch(/if: \$\{\{ always\(\) && [^\n]*needs\.plan\.outputs\.skip == 'false'[^\n]*'failure'[^\n]*'cancelled'/);
     expect(cleanup).toContain("NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}");
-    expect(cleanup).toContain('node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"');
+    expect(cleanup).toContain('bun scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"');
     expect(cleanup).not.toMatch(/prune|--keep|git push|TAURI/);
     expect(cleanup).toContain("persist-credentials: false");
   });
@@ -991,7 +991,7 @@ describe("nightly.yml", () => {
     ["sign runs whatever failed", (y) => y.replace(condition, "    if: ${{ always() || github.ref == 'refs/heads/main' }}\n")],
     ["a second job signs without it", (y) => `${y}\n  again:\n    needs: [plan]\n    uses: ./.github/workflows/sign-installers.yml\n`],
     ["the refusal is gone", (y) => y.replace(refusal(), "")],
-    ["the refusal comes after the checkout", (y) => y.replace(refusal(), "").replace("      - name: Setup Node.js\n", () => `${refusal()}      - name: Setup Node.js\n`)],
+    ["the refusal comes after the checkout", (y) => y.replace(refusal(), "").replace("      - name: Setup Bun\n", () => `${refusal()}      - name: Setup Bun\n`)],
     ["the refusal may fail and go on", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        continue-on-error: true\n")],
     ["the refusal is conditional", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        if: github.event_name == 'schedule'\n")],
     ["the refusal picks its own shell", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        shell: bash {0} || true\n")],

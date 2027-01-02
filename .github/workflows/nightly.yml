@@ -89,10 +89,11 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Decide Whether To Cut A Nightly
         id: plan
@@ -105,7 +106,7 @@ jobs:
           set -euo pipefail
           args=()
           if [ "$FORCE" = "true" ]; then args+=(--force); fi
-          node scripts/nightly-plan.mjs "${args[@]}"
+          bun scripts/nightly-plan.mjs "${args[@]}"
 
       - name: Report The Decision
         shell: bash
@@ -144,16 +145,17 @@ jobs:
           ref: ${{ needs.plan.outputs.head }}
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       # The same decision as in release.yml, before the tag is pushed.
       - name: Sidecar Verifying Keys
         env:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-        run: node scripts/sidecar-verifying-keys.mjs
+        run: bun scripts/sidecar-verifying-keys.mjs
 
       # Every version manifest, plugin manifest and Cargo.lock, in the checkout
       # only. The script verifies them all agree on the nightly version before
@@ -161,8 +163,8 @@ jobs:
       - name: Bump Every Version Manifest
         run: |
           set -euo pipefail
-          node scripts/bump-release-version.mjs --nightly "$NIGHTLY_DATE"
-          node scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"
+          bun scripts/bump-release-version.mjs --nightly "$NIGHTLY_DATE"
+          bun scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"
 
       - name: Commit Detached And Push The Tag
         id: commit
@@ -243,10 +245,11 @@ jobs:
           ref: ${{ needs.tag.outputs.commit }}
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       # Exactly the five build artifacts, each by name: no glob.
       - name: Download Built Installers
@@ -283,7 +286,7 @@ jobs:
             unsigned) windows_flag=--windows-declared-unsigned ;;
             *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
           esac
-          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$NIGHTLY_TAG" "$windows_flag"
+          bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$NIGHTLY_TAG" "$windows_flag"
 
       - name: Publish The Nightly Prerelease
         env:
@@ -291,7 +294,7 @@ jobs:
           NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
           NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
           NIGHTLY_COMMIT: ${{ needs.tag.outputs.commit }}
-        run: node scripts/nightly-release.mjs publish --tag "$NIGHTLY_TAG" --version "$NIGHTLY_VERSION" --commit "$NIGHTLY_COMMIT" --dir "$RUNNER_TEMP/release-assets"
+        run: bun scripts/nightly-release.mjs publish --tag "$NIGHTLY_TAG" --version "$NIGHTLY_VERSION" --commit "$NIGHTLY_COMMIT" --dir "$RUNNER_TEMP/release-assets"
 
   manifests:
     name: Publish Channel Manifest
@@ -326,15 +329,16 @@ jobs:
           ref: ${{ env.DEFAULT_BRANCH }}
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Delete This Run's Tag And Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"
+        run: bun scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"
 
   prune:
     name: Prune Old Nightlies
@@ -351,12 +355,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Keep The Last Seven Nightlies
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/nightly-release.mjs prune --keep 7
+        run: bun scripts/nightly-release.mjs prune --keep 7

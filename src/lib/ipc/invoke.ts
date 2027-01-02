@@ -443,18 +443,27 @@ function retryKey(cmd: string, args: InvokeArgs | undefined): string | null {
   if (args === undefined) return JSON.stringify([cmd]);
   if (isBinary(args)) return null;
   let plain = true;
-  const text = JSON.stringify([cmd, args], (_key, value: unknown) => {
+  // The objects being serialized, outermost first. The copies made below hide a
+  // cycle from JSON.stringify, which then recurses until the stack runs out:
+  // 10 ms in V8, 1.7 s in JavaScriptCore, the engine of the macOS window.
+  const open: { copy: unknown; original: unknown }[] = [];
+  const text = JSON.stringify([cmd, args], function (this: unknown, _key, value: unknown) {
+    while (open.length > 0 && open[open.length - 1].copy !== this) open.pop();
     if (value !== null && typeof value === "object") {
+      if (open.some((entry) => entry.original === value)) throw new TypeError("cyclic arguments");
       const proto = Object.getPrototypeOf(value);
       if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) plain = false;
       // Canonical: the same arguments written in another key order are the
       // same call, and a key that differed only in order would let two
       // identical reads past each other.
       if (proto === Object.prototype || proto === null) {
-        return Object.fromEntries(
+        const copy = Object.fromEntries(
           Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
         );
+        open.push({ copy, original: value });
+        return copy;
       }
+      open.push({ copy: value, original: value });
     } else if (typeof value === "function" || typeof value === "bigint" || typeof value === "symbol") {
       plain = false;
     }

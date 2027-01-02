@@ -75,7 +75,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
   // ---------------------------------------------------------------------------
   describe("Feature 1: Schema Parity Sync (Milestone 1)", () => {
     it("1.1: check-schema-parity script executes cleanly and confirms 8/8 component matches", () => {
-      const res = runCommand("node", ["scripts/check-schema-parity.mjs"]);
+      const res = runCommand(process.execPath, ["scripts/check-schema-parity.mjs"]);
       expect(res.status).toBe(0);
       expect(res.stdout).toContain("OK: 8 match");
       expect(res.stdout).toContain(`devmap store ${SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION}`);
@@ -98,7 +98,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
     });
 
     it("1.4: check-schema-parity --json outputs the structured owner and components", () => {
-      const res = runCommand("node", ["scripts/check-schema-parity.mjs", "--json"]);
+      const res = runCommand(process.execPath, ["scripts/check-schema-parity.mjs", "--json"]);
       expect(res.status).toBe(0);
       const output = JSON.parse(res.stdout);
       expect(output.ok).toBe(true);
@@ -1728,13 +1728,13 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
     it("14.4: Command executor handles non-zero exit codes with error diagnostics", () => {
       // 1. Valid command execution: exits 0, returns stdout, empty stderr
-      const validRes = runCommand("node", ["-e", "process.stdout.write('success output'); process.exit(0);"]);
+      const validRes = runCommand(process.execPath, ["-e", "process.stdout.write('success output'); process.exit(0);"]);
       expect(validRes.status).toBe(0);
       expect(validRes.stdout).toBe("success output");
       expect(validRes.stderr).toBe("");
 
       // 2. Failing command with non-zero exit code: captures exit code and stderr diagnostics
-      const failRes = runCommand("node", [
+      const failRes = runCommand(process.execPath, [
         "-e",
         "process.stderr.write('fatal: simulated command failure'); process.exit(42);",
       ]);
@@ -1766,7 +1766,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
       // 2. Node.js long-running async timer with 200ms timeout aborts without hanging
       const startNode = Date.now();
-      const nodeRes = runCommand("node", ["-e", "setTimeout(() => {}, 15000);"], { timeout: 200 });
+      const nodeRes = runCommand(process.execPath, ["-e", "setTimeout(() => {}, 15000);"], { timeout: 200 });
       const elapsedNode = Date.now() - startNode;
 
       expect(nodeRes.status).toBeNull();

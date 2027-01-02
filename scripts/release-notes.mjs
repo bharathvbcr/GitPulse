@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -100,7 +100,7 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   if (options.help) {
-    console.log("Usage: node scripts/release-notes.mjs --tag <vX.Y.Z> [--changelog <path>]");
+    console.log("Usage: bun scripts/release-notes.mjs --tag <vX.Y.Z> [--changelog <path>]");
     console.log("  --tag <tag>          release tag, with or without the leading v");
     console.log("  --changelog <path>   changelog path (default: CHANGELOG.md at the repo root)");
     return 0;

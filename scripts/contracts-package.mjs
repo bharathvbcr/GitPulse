@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -165,7 +165,7 @@ function extractionIsIntact(extractRoot, checksumsSha) {
  * @returns {{ rel: string, isDirectory: boolean }[]}
  */
 function listTree(root, rel = "") {
-  return readdirSync(path.join(root, rel), { withFileTypes: true }).flatMap((dirent) => {
+  return readdirSync(path.join(root, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).flatMap((dirent) => {
     const name = path.join(rel, dirent.name);
     if (dirent.isDirectory()) return [{ rel: name, isDirectory: true }, ...listTree(root, name)];
     if (dirent.isFile()) return [{ rel: name, isDirectory: false }];

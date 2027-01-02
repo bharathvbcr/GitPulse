@@ -1,5 +1,5 @@
 {
-  "comment": "The design-lint gate's exemptions, read by `node scripts/design-lint.mjs --strict` (the `design:gate` step of `bun run ci:local`). Every violation outside this file fails the gate. `allow` is permanent and reported on every run as `allowed`; `deferred` is temporary and held to the baseline ratchet only. The gate also fails on an entry that matches no violation, so an exemption cannot outlive what it excused.",
+  "comment": "The design-lint gate's exemptions, read by `bun scripts/design-lint.mjs --strict` (the `design:gate` step of `bun run ci:local`). Every violation outside this file fails the gate. `allow` is permanent and reported on every run as `allowed`; `deferred` is temporary and held to the baseline ratchet only. The gate also fails on an entry that matches no violation, so an exemption cannot outlive what it excused.",
   "allow": [
     {
       "rule": 4,

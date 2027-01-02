@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -6,7 +6,7 @@
  * ft-6b68be32: what repository tuning buys, to set the thresholds below which
  * the Health panel offers nothing (src-tauri/src/storage/repo_tuning.rs).
  *
- *   node scripts/bench-git-tuning.mjs <packs|loose|files> [--sizes a,b,c]
+ *   bun scripts/bench-git-tuning.mjs <packs|loose|files> [--sizes a,b,c]
  *        [--rounds 7] [--json <file>]
  *
  * Every fixture is a throwaway repository under `tmp/` (removed on exit); no

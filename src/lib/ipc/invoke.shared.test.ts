@@ -222,4 +222,22 @@ describe("the shared-read allowlist", () => {
     void b.invoke("cmd_get_status", cyclic as never);
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
+
+  it("finds a cycle at its first repeat instead of running the stack out", () => {
+    const b = backend();
+    let visits = 0;
+    const cyclic: Record<string, unknown> = {};
+    Object.defineProperty(cyclic, "self", { enumerable: true, get: () => { visits += 1; return cyclic; } });
+    void b.invoke("cmd_get_status", cyclic as never);
+    expect(b.raw).toHaveBeenCalledTimes(1);
+    expect(visits).toBeLessThan(10);
+  });
+
+  it("still joins calls that pass one object twice without a cycle", () => {
+    const b = backend();
+    const shared = { repoPath: "/r" };
+    void b.invoke("cmd_get_status", { a: shared, b: shared } as never);
+    void b.invoke("cmd_get_status", { b: { repoPath: "/r" }, a: { repoPath: "/r" } } as never);
+    expect(b.raw).toHaveBeenCalledTimes(1);
+  });
 });

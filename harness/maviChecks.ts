@@ -7,7 +7,7 @@
  * agents can be chosen, and what is asked before other threads end too.
  * `mavi.html?check=1` runs these over its "delegations" scenario:
  *
- *   node scripts/browser-regressions.mjs --harness mavi
+ *   bun scripts/browser-regressions.mjs --harness mavi
  */
 import { mount, unmount } from "svelte";
 import MaviAgentsTable from "../src/lib/components/mavi/MaviAgentsTable.svelte";

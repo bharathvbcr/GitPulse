@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -7,13 +7,13 @@
  * a GitPulse terminal session, so every byte takes the production path: real
  * PTY -> reader -> per-session output Channel -> xterm -> paint -> ack.
  *
- *   node scripts/tui-redraw-bench.mjs --mode redraw --arm webgl --transparency true \
+ *   bun scripts/tui-redraw-bench.mjs --mode redraw --arm webgl --transparency true \
  *        --renderer-pid <pid> --out tmp/tui-bench.jsonl [--seconds 30] [--hz 60]
- *   node scripts/tui-redraw-bench.mjs --mode redraw --arm gpui \
+ *   bun scripts/tui-redraw-bench.mjs --mode redraw --arm gpui \
  *        --renderer-pid <pid> --out tmp/tui-bench.jsonl [--seconds 30] [--hz 60]
- *   node scripts/tui-redraw-bench.mjs --mode flood  ... [--mib 100]
- *   node scripts/tui-redraw-bench.mjs --mode idle   ... [--seconds 60]
- *   node scripts/tui-redraw-bench.mjs --summarize tmp/tui-bench.jsonl [--baseline webgl --candidate gpui]
+ *   bun scripts/tui-redraw-bench.mjs --mode flood  ... [--mib 100]
+ *   bun scripts/tui-redraw-bench.mjs --mode idle   ... [--seconds 60]
+ *   bun scripts/tui-redraw-bench.mjs --summarize tmp/tui-bench.jsonl [--baseline webgl --candidate gpui]
  *
  * Modes, one JSON line appended to `--out` per run (stdout is the screen):
  *
