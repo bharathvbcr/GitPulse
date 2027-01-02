@@ -47,6 +47,28 @@ import { describeError } from "../ui/copy/describeFailure";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
+export type WizardLoadPhase = "idle" | "loading" | "ready" | "error";
+
+export type WizardLoadDomain = "status" | "suite" | "config" | "ladder";
+
+export interface WizardDomainLoadState {
+  phase: WizardLoadPhase;
+  error: string | null;
+}
+
+export type WizardLoadState = Record<WizardLoadDomain, WizardDomainLoadState>;
+
+const LOAD_DOMAIN_ORDER: readonly WizardLoadDomain[] = ["status", "suite", "config", "ladder"];
+
+function initialWizardLoadState(): WizardLoadState {
+  return {
+    status: { phase: "idle", error: null },
+    suite: { phase: "idle", error: null },
+    config: { phase: "idle", error: null },
+    ladder: { phase: "idle", error: null },
+  };
+}
+
 export interface StackInstallFailure {
   tool: ExternalTool;
   reason: string;
@@ -98,7 +120,16 @@ const wizard = writable<SetupWizardState>({
 
 const status = writable<ToolsStatus | null>(null);
 const config = writable<ToolConfigView | null>(null);
-const loadError = writable<string | null>(null);
+/** Per-domain read lifecycle so concurrent wizard reads cannot clobber each other. */
+const wizardLoadState = writable<WizardLoadState>(initialWizardLoadState());
+/** Derived summary of active domain read errors for callers that display a single message. */
+const loadError = derived(wizardLoadState, ($loadState): string | null => {
+  const errors = LOAD_DOMAIN_ORDER
+    .map((domain) => $loadState[domain].error)
+    .filter((err): err is string => Boolean(err));
+  if (errors.length === 0) return null;
+  return Array.from(new Set(errors)).join(" ");
+});
 const installing = writable<ExternalTool | null>(null);
 const lastOutcome = writable<InstallOutcome | null>(null);
 const progressLine = writable<string | null>(null);
@@ -135,9 +166,18 @@ const runtimeInstall = writable<RuntimeInstallState>(NO_RUNTIME_INSTALL);
 // Single in-flight/settled registration: concurrent callers share one
 // listen() so a second open before the first await resolves cannot leak.
 let progressListener: Promise<UnlistenFn> | null = null;
-// Bumped on every ladder/preflight load so a reply for a tool the user has
-// since switched away from is dropped instead of installed against.
-let ladderTicket = 0;
+// Per-domain tickets bumped on every read so a superseded reply for any
+// domain is dropped instead of overwriting newer state or errors.
+const domainTickets: Record<WizardLoadDomain, number> = {
+  status: 0,
+  suite: 0,
+  config: 0,
+  ladder: 0,
+};
+
+function setDomainLoadState(domain: WizardLoadDomain, next: WizardDomainLoadState): void {
+  wizardLoadState.update((current) => ({ ...current, [domain]: next }));
+}
 
 export const onboardingStore = {
   wizard,
@@ -145,6 +185,7 @@ export const onboardingStore = {
   suite,
   stackInstall,
   config,
+  wizardLoadState,
   loadError,
   installing,
   lastOutcome,
@@ -168,15 +209,29 @@ export const onboardingStore = {
   }),
 };
 
+/** Resets all wizard read domains to `idle` and invalidates in-flight tickets. */
+export function resetWizardLoadState(): void {
+  for (const domain of LOAD_DOMAIN_ORDER) {
+    domainTickets[domain] += 1;
+  }
+  wizardLoadState.set(initialWizardLoadState());
+}
+
 export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
+  const ticket = ++domainTickets.status;
+  setDomainLoadState("status", { phase: "loading", error: null });
   try {
     await refreshToolCapability();
+    if (ticket !== domainTickets.status) return null;
     const next = await getExternalToolsStatus();
+    if (ticket !== domainTickets.status) return null;
     status.set(next);
-    loadError.set(null);
+    setDomainLoadState("status", { phase: "ready", error: null });
     return next;
   } catch (e) {
-    loadError.set(describeError(e, "setup"));
+    if (ticket === domainTickets.status) {
+      setDomainLoadState("status", { phase: "error", error: describeError(e, "setup") });
+    }
     return null;
   }
 }
@@ -186,7 +241,8 @@ let toolsStatusFirstRead: Promise<ToolsStatus | null> | null = null;
 /**
  * The tools status for a surface that only needs it to exist: one read for
  * every caller, attempted once. A failed read is not retried from here (its
- * error is in `loadError`); `refreshToolsStatus` is what asks again.
+ * error is in `wizardLoadState.status` / `loadError`); `refreshToolsStatus` is
+ * what asks again.
  */
 export function ensureToolsStatus(): Promise<ToolsStatus | null> {
   const known = get(status);
@@ -201,27 +257,42 @@ export function resetEnsureToolsStatus(): void {
 }
 
 export async function refreshSuiteStatus(repoPath: string | null = null): Promise<SuiteReport | null> {
+  const ticket = ++domainTickets.suite;
+  setDomainLoadState("suite", { phase: "loading", error: null });
   try {
     const next = await getDevcouncilSuite(repoPath);
+    if (ticket !== domainTickets.suite) return null;
     suite.set(next);
+    setDomainLoadState("suite", { phase: "ready", error: null });
     return next;
-  } catch {
+  } catch (e) {
+    if (ticket === domainTickets.suite) {
+      setDomainLoadState("suite", { phase: "error", error: describeError(e, "setup") });
+    }
     return null;
   }
 }
 
 /** Seeds tool config from a pre-fetched `cmd_boot_snapshot` payload. */
 export function seedToolConfig(next: ToolConfigView): void {
+  domainTickets.config += 1;
   config.set(next);
+  setDomainLoadState("config", { phase: "ready", error: null });
 }
 
 export async function refreshToolConfig(): Promise<ToolConfigView | null> {
+  const ticket = ++domainTickets.config;
+  setDomainLoadState("config", { phase: "loading", error: null });
   try {
     const next = await getToolConfig();
+    if (ticket !== domainTickets.config) return null;
     config.set(next);
+    setDomainLoadState("config", { phase: "ready", error: null });
     return next;
   } catch (e) {
-    loadError.set(describeError(e, "setup"));
+    if (ticket === domainTickets.config) {
+      setDomainLoadState("config", { phase: "error", error: describeError(e, "setup") });
+    }
     return null;
   }
 }
@@ -239,6 +310,32 @@ async function savedToolConfig(): Promise<ToolConfigView["config"] | null> {
   }
 }
 
+interface WizardLoadRequest {
+  domains: readonly WizardLoadDomain[];
+  tool?: ExternalTool;
+  repoPath?: string | null;
+}
+
+/**
+ * Runs a coordinated set of wizard domain reads in parallel so each domain
+ * advances its own ticket and phase without clobbering sibling domains.
+ */
+async function coordinateWizardLoad(request: WizardLoadRequest): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+  for (const domain of request.domains) {
+    if (domain === "status") {
+      tasks.push(refreshToolsStatus());
+    } else if (domain === "suite") {
+      tasks.push(refreshSuiteStatus(request.repoPath ?? null));
+    } else if (domain === "config") {
+      tasks.push(refreshToolConfig());
+    } else if (domain === "ladder" && request.tool) {
+      tasks.push(loadLadderAndPreflight(request.tool));
+    }
+  }
+  await Promise.all(tasks);
+}
+
 export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {
   wizard.set({
     open: true,
@@ -249,10 +346,10 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
   });
   actionError.set(null);
   void ensureProgressListener().catch(() => {});
-  void refreshToolsStatus();
-  void refreshSuiteStatus();
-  void refreshToolConfig();
-  void loadLadderAndPreflight(tool);
+  void coordinateWizardLoad({
+    domains: ["status", "suite", "config", "ladder"],
+    tool,
+  });
 }
 
 export function closeSetupWizard() {
@@ -267,7 +364,10 @@ export function setWizardStep(step: WizardStep) {
 export function setWizardTool(tool: ExternalTool) {
   actionError.set(null);
   wizard.update((w) => ({ ...w, tool, preset: tool === "devmap" ? w.preset : "devmap" }));
-  void loadLadderAndPreflight(tool);
+  void coordinateWizardLoad({
+    domains: ["ladder"],
+    tool,
+  });
 }
 
 export function setWizardPreset(preset: DevcouncilPreset) {
@@ -280,28 +380,31 @@ export function setWizardPreset(preset: DevcouncilPreset) {
  * and the Install step on an empty rung list, with nothing to press.
  */
 export function retryWizardLoad(tool: ExternalTool) {
-  void refreshToolsStatus();
-  void refreshSuiteStatus();
-  void refreshToolConfig();
-  void loadLadderAndPreflight(tool);
+  void coordinateWizardLoad({
+    domains: ["status", "suite", "config", "ladder"],
+    tool,
+  });
 }
 
-async function loadLadderAndPreflight(tool: ExternalTool) {
-  const ticket = ++ladderTicket;
+async function loadLadderAndPreflight(tool: ExternalTool): Promise<void> {
+  const ticket = ++domainTickets.ladder;
   ladder.set(null);
   preflight.set(null);
-  // This attempt supersedes any earlier failure, including one for the tool
-  // the user has just switched away from.
-  loadError.set(null);
+  // Only the ladder domain transitions to loading; errors on sibling domains
+  // stay intact until those domains are retried.
+  setDomainLoadState("ladder", { phase: "loading", error: null });
   try {
     const nextLadder = await getToolLadder(tool);
-    if (ticket !== ladderTicket) return;
+    if (ticket !== domainTickets.ladder) return;
     ladder.set(nextLadder);
     const nextPreflight = await getToolPreflight(tool);
-    if (ticket !== ladderTicket) return;
+    if (ticket !== domainTickets.ladder) return;
     preflight.set(nextPreflight);
+    setDomainLoadState("ladder", { phase: "ready", error: null });
   } catch (e) {
-    if (ticket === ladderTicket) loadError.set(describeError(e, "setup"));
+    if (ticket === domainTickets.ladder) {
+      setDomainLoadState("ladder", { phase: "error", error: describeError(e, "setup") });
+    }
   }
 }
 
@@ -337,12 +440,10 @@ export async function runInstall(
   try {
     const outcome = await installExternalTool(tool, rung, preset);
     lastOutcome.set(outcome);
-    await refreshToolsStatus();
-    void refreshSuiteStatus();
     const w = get(wizard);
-    if (w.open && w.tool === tool) {
-      void loadLadderAndPreflight(tool);
-    }
+    const refreshDomains: WizardLoadDomain[] =
+      w.open && w.tool === tool ? ["status", "suite", "ladder"] : ["status", "suite"];
+    await coordinateWizardLoad({ domains: refreshDomains, tool });
     if (outcome.ok) {
       const report = await verifyTool(tool);
       verifyByTool.update((current) => ({ ...current, [tool]: report }));
@@ -480,8 +581,7 @@ export async function runInstallStack(
       stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
-    await refreshToolsStatus();
-    await refreshSuiteStatus();
+    await coordinateWizardLoad({ domains: ["status", "suite"] });
     return failures.length === 0;
   } finally {
     stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
@@ -652,12 +752,10 @@ export async function cloneSource(tool: ExternalTool, parentDir: string): Promis
   try {
     const result = await cloneToolSource(tool, parentDir);
     if (result.ok) {
-      await refreshToolsStatus();
-      await refreshToolConfig();
       const w = get(wizard);
-      if (w.open && w.tool === tool) {
-        await loadLadderAndPreflight(tool);
-      }
+      const refreshDomains: WizardLoadDomain[] =
+        w.open && w.tool === tool ? ["status", "config", "ladder"] : ["status", "config"];
+      await coordinateWizardLoad({ domains: refreshDomains, tool });
       return `Cloned to ${result.path}`;
     }
     return result.reason ?? "Clone failed";
