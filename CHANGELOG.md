@@ -72,15 +72,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the `shell_shim` setting on, a script run through npm, pnpm or bun takes a slot only
   when its name says it is a build or a test, such as `build` or `test:unit`, so dev
   servers and MCP servers don't wait for one.
-- **A push that names a branch no longer lands on another one.** With
-  `push.default=upstream` on a branch started from `origin/main`, or with a
-  `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
-  branch list, stack sync, "Push to" in the push menu and the first push of the
-  checked-out branch now refuse that push and say where it would go, as they refuse one
-  that a `+` in that setting would force. Stack sync asks about every branch, those it
-  force pushes too, before it pushes the first. A setting that is for other branches, or
-  that keeps the full name, stops no push. One that sends it to a short name, as
-  `refs/heads/feat:feat` does, is refused too: that can be a tag there.
 - **A branch started from another repository's branch isn't pushed there unasked.** After
   `git switch -c feat upstream/main`, Push in the branch list and stack sync created
   `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
