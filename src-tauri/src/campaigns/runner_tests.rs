@@ -666,7 +666,10 @@ fn a_campaign_cut_off_by_a_quit_reads_as_interrupted() {
         .unwrap()
         .contains("Waylode quit"));
     assert!(f.land().unwrap_err().contains("Nothing was landed"));
-    assert!(f.start(honest()).is_err());
+    f.start(honest())
+        .expect("interrupted campaign recovers and resumes");
+    f.wait();
+    assert_eq!(f.view().status, "verified");
 }
 
 #[test]

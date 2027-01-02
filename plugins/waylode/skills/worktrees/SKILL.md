@@ -34,6 +34,9 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_land_proposals` | write | List, inspect, decide, drop or land ODB conflict-resolution land proposals |
 | `waylode_resolve_conflicts` | write | Preview, then apply, what fixed rules make of the conflicts in a checkout |
 | `waylode_campaign_audit` | read | Audit multi-lane campaign integrity, convergence, and stalled lanes |
+| `waylode_campaign_list` | read | List persisted Campaign DAGs and their node/landing status |
+| `waylode_campaign_status` | read | Inspect a single Campaign DAG's nodes, worktrees, target branch, and notes |
+| `waylode_campaign_create` | write | Validate and persist a draft Campaign DAG without starting or landing it (human-invoked execution) |
 
 ## 1. Create, isolate, and switch worktrees
 
