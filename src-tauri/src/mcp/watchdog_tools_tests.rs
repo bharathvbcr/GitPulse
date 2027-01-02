@@ -56,6 +56,10 @@ fn a_repository_nobody_worked_in_has_no_data_and_gets_no_file() {
     let (_dir, repo) = trusted_git_repo();
     let answer = handle_watchdog_status(&repo).expect("status");
     assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        detector(&answer, "retry_loop")["reason"],
+        "no retries recorded; only a research build records them; this repository has no ledger"
+    );
     assert_eq!(answer["truncated"], false);
     assert_eq!(answer["collision_push_enabled"], false);
     for name in [

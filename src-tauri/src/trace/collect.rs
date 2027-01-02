@@ -20,7 +20,7 @@ use crate::campaigns::evidence::STEP_ACTION;
 use crate::campaigns::{FailureStage, NodeEvidence, NodeToolCall, ToolCallOutcome};
 use crate::engine::agent_bus::identity::peer_of_its_own_name;
 use crate::engine::agent_bus::{list_stored_peers, PeerRecord};
-use crate::engine::handoff::RESULT_KIND;
+use crate::engine::handoff::{opens, RESULT_KIND};
 use crate::ingest::transcript;
 use crate::ledger::{self, EventQuery, LedgerEvent};
 use serde_json::Value;
@@ -774,29 +774,61 @@ impl Reader {
             .cloned()
             .collect();
         about.sort_by_key(Row::order);
-        let Some((asked, later)) = about.split_first() else {
+        if about.is_empty() {
             return Err(no_record(id));
-        };
-        let result = later.iter().rev().find(|row| {
-            row.text("kind") == Some(RESULT_KIND)
-                && row.text("from_peer") != asked.text("from_peer")
+        }
+        // Every kickoff of a task has the same id, so there can be several: the latest counts. It asks
+        // after a result came, or asks somebody else. None is left when its message was pruned.
+        let is_result = |row: &Row| row.text("kind") == Some(RESULT_KIND);
+        let mut attempt: Option<usize> = None;
+        for (i, row) in about.iter().enumerate() {
+            if !row.text("kind").is_some_and(opens) {
+                continue;
+            }
+            let Some(before) = attempt else {
+                attempt = Some(i);
+                continue;
+            };
+            let asked = &about[before];
+            if row.text("from_peer") == asked.text("from_peer")
+                && (row.text("to_peer") != asked.text("to_peer")
+                    || about[before..i].iter().any(is_result))
+            {
+                attempt = Some(i);
+            }
+        }
+        let asked = attempt.map(|i| &about[i]);
+        let later = &about[attempt.map_or(0, |i| i + 1)..];
+        let offerer = asked.and_then(|row| row.text("from_peer"));
+        let result = later.iter().rposition(|row| {
+            is_result(row) && (asked.is_none() || row.text("from_peer") != offerer)
         });
-        let worker = asked.text("to_peer");
+        let worker = asked.and_then(|row| row.text("to_peer"));
         let wrote = later.iter().rev().find(|row| {
             worker.is_some()
                 && row.text("from_peer") == worker
                 && row.text("from_session").is_some()
         });
         let receiver = result
-            .and_then(|row| row.text("from_session"))
+            .and_then(|i| later[i].text("from_session"))
             .or_else(|| wrote.and_then(|row| row.text("from_session")))
-            .or_else(|| asked.text("to_session"));
+            .or_else(|| asked.and_then(|row| row.text("to_session")));
         let Some(receiver) = receiver else {
             return no_failure("this work was handed over by a kickoff, and no message says which session took it; ask by its session_id");
         };
+        // An answer to the result, as to one that says `blocked`, lets the work go on.
+        let goes_on = |i: usize| {
+            offerer.is_some()
+                && later[i + 1..]
+                    .iter()
+                    .any(|row| row.text("from_peer") == offerer)
+        };
+        let until = result
+            .filter(|i| !goes_on(*i))
+            .map_or(u64::MAX, |i| later[i].at_ms);
+        let from = asked.map_or(0, |row| row.at_ms);
         let receiver = self.session(receiver);
-        let until = result.map_or(u64::MAX, |row| row.at_ms);
-        match self.newest_failure(&receiver, None, asked.at_ms, until)? {
+        match self.newest_failure(&receiver, None, from, until)? {
             Some(row) => Ok(Ok(Failure::Row(Box::new(row)))),
             None => no_failure("this work was handed over by a kickoff, and no step of its receiver is recorded as failed"),
         }
@@ -1471,6 +1503,7 @@ fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
     });
     // An error's own row says which tool failed and not at what; a failed turn's, neither.
     step.names_call = !matches!(row.event.action.as_str(), TOOL_ERROR | TURN_ERROR);
+    step.is_call = row.event.action != TURN_ERROR;
     // An edit that failed or was refused changed nothing; one whose result is not known may have.
     step.changes_code = row.event.action == EDIT && step.outcome != Outcome::Failed;
     step.only_inputs = matches!(row.event.action.as_str(), CONTEXT | USAGE | STATE);

@@ -286,7 +286,8 @@ pub(crate) fn scan(
     let mut scan = scan_with(now_ms, config, peers, &|query| {
         ledger::query_readonly_page(repo_path, query, ledger::PAGE_MAX_BYTES)
     });
-    if scan.error.is_none() && ledger::freshness_readonly(repo_path).stale {
+    let fresh = ledger::freshness_readonly(repo_path);
+    if scan.error.is_none() && fresh.freshness_ok && fresh.stale {
         let note =
             "; the ledger has not been written for a while, so newer commands may be missing";
         scan.detector.reason.push_str(note);

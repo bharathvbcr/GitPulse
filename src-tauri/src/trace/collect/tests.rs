@@ -532,6 +532,90 @@ fn a_turn_that_died_on_a_rate_limit_is_the_failure_and_not_the_error_it_recovere
     let analysis = analyze::analyze(&trace, &[]);
     let mut evidence = analysis.suspects.iter().flat_map(|s| &s.evidence);
     assert!(!evidence.any(|e| e.contains("times in a row")));
+    assert!(analysis
+        .suspects
+        .iter()
+        .all(|s| s.category != analyze::Category::ToolCall));
+}
+
+/// The agent's calls passed and the model could not be reached: no call is to blame.
+#[test]
+fn a_campaign_step_that_died_on_a_rate_limit_blames_no_call() {
+    let repo = Repo::new();
+    let mut supervisor = two_steps(&repo);
+    supervisor.dag.nodes[0].status = NodeStatus::Failed;
+    supervisor.dag.nodes[0].finished_at_ms = Some(START + 20_000);
+    let evidence = NodeEvidence {
+        session_id: Some("A".into()),
+        failure_stage: Some(FailureStage::Turn),
+        ..NodeEvidence::default()
+    };
+    supervisor.run.evidence.insert("impl".into(), evidence);
+    save_supervisor(&supervisor).expect("save");
+    repo.command(5, "A", "cargo build", true);
+    let limit = json!({ "error_class": "rate_limited" });
+    let died = repo.row(9, Some("A"), TURN_ERROR, "line-9", true, limit);
+    let (trace, trials, _) = repo.read(Selectors {
+        campaign_id: Some("camp-1".into()),
+        ..Selectors::default()
+    });
+    let suspects = analyze::analyze(&trace, &trials).suspects;
+    assert_eq!(suspects[0].category, analyze::Category::Environment);
+    assert_eq!(suspects[0].step.id.to_string(), format!("event:{died}"));
+    assert!(suspects
+        .iter()
+        .all(|s| s.category != analyze::Category::ToolCall));
+}
+
+/// Every kickoff of a task has the same id. What counts is the latest one.
+#[test]
+fn a_task_kicked_off_again_is_examined_by_its_latest_attempt() {
+    let master = ("claude:master", "M");
+    let (w1, w2) = (("claude:w1", "S1"), ("claude:w1", "S2"));
+    let message = |repo: &Repo, second, kind: &str, from: (&str, &str), to: &str| {
+        let detail = json!({
+            "kind": kind, "handoff_id": "k1", "from_session": from.1, "to_session": null,
+            "from_peer": from.0, "to_peer": to,
+        });
+        repo.row(
+            second,
+            Some(from.1),
+            MESSAGE,
+            &format!("m{second}"),
+            false,
+            detail,
+        );
+    };
+    let failure = |repo: &Repo| repo.read(of_handoff("k1")).0.failure.to_string();
+    let first_attempt = || {
+        let repo = Repo::new();
+        message(&repo, 1, "ask", master, w1.0);
+        repo.command(2, "S1", "cargo test", false);
+        message(&repo, 3, "result", w1, master.0);
+        repo
+    };
+
+    // The second worker died without a result.
+    let repo = first_attempt();
+    message(&repo, 4, "ask", master, w1.0);
+    let said = note(&repo, of_handoff("k1"));
+    assert!(said.contains("ask by its session_id"), "{said}");
+    message(&repo, 5, "note", w2, master.0);
+    let died = repo.command(6, "S2", "npm test", false);
+    assert_eq!(failure(&repo), format!("event:{died}"));
+
+    // The offerer answered the result, and the same worker went on.
+    let repo = first_attempt();
+    message(&repo, 4, "note", master, w1.0);
+    let later = repo.command(6, "S1", "npm test", false);
+    assert_eq!(failure(&repo), format!("event:{later}"));
+
+    // Only the result is left of the messages.
+    let repo = Repo::new();
+    let failed = repo.command(2, "S1", "cargo test", false);
+    message(&repo, 3, "result", w1, master.0);
+    repo.command(4, "M", "the offerer's own", false);
+    assert_eq!(failure(&repo), format!("event:{failed}"));
 }
 
 /// A kickoff leaves the two messages and no record of a handoff.

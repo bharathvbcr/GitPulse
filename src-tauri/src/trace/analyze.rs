@@ -217,6 +217,8 @@ pub struct Step {
     pub label: String,
     /// Whether the label says which call it was, so that another step with it is the same again.
     pub names_call: bool,
+    /// Whether it is a call the agent made. A request to the model that failed is none.
+    pub is_call: bool,
     pub outcome: Outcome,
     pub error_class: Option<ErrorClass>,
     /// The inputs in force when it ran.
@@ -248,6 +250,7 @@ impl Step {
             worktree: None,
             label: String::new(),
             names_call: true,
+            is_call: true,
             outcome: Outcome::Unknown,
             error_class: None,
             inputs: InForce::default(),
@@ -1117,10 +1120,20 @@ fn campaign_dependency(view: &View, found: &mut Vec<Found>) {
 /// The tool calls of the agent a campaign step ran. An agent goes on after most failed calls, so
 /// only one that nothing passed after counts for more.
 fn campaign_calls(view: &View, found: &mut Vec<Found>) {
-    let calls = view.calls_of_the_agent();
+    let mut calls = view.calls_of_the_agent();
     let ended = |stage| view.at(view.failure).error_class == Some(ErrorClass::Stage(stage));
     let Some(&last) = calls.last() else { return };
-    if ended(FailureStage::Timeout) && view.at(last).outcome == Outcome::Unknown {
+    if !view.at(last).is_call {
+        // The model could not be reached, and no argument of a call would change that.
+        if let Some(class) = view.at(last).error_class {
+            judge_class(view, class, last, true, found);
+        }
+    }
+    calls.retain(|i| view.at(*i).is_call);
+    if view.at(last).is_call
+        && ended(FailureStage::Timeout)
+        && view.at(last).outcome == Outcome::Unknown
+    {
         found.push(Found {
             category: Category::ToolCall,
             step: last,
@@ -1170,8 +1183,13 @@ fn earlier_failure(view: &View, found: &mut Vec<Found>) {
         .filter(|i| view.at(*i).outcome == Outcome::Failed)
         .collect();
     let Some(&step) = failed.first() else { return };
+    let category = if view.at(step).is_call {
+        Category::ToolCall
+    } else {
+        Category::Environment
+    };
     found.push(Found {
-        category: Category::ToolCall,
+        category,
         step,
         confidence: Confidence::Low,
         passed_since: false,

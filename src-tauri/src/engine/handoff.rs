@@ -1035,7 +1035,7 @@ pub fn had_work_ref(body: &str) -> bool {
 // ── bus ──────────────────────────────────────────────────────────────────────────────
 
 /// Kinds that open a handoff thread.
-fn opens(kind: &str) -> bool {
+pub(crate) fn opens(kind: &str) -> bool {
     matches!(kind, "ask" | HANDOFF_KIND)
 }
 
