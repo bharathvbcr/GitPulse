@@ -120,15 +120,15 @@ describe("TerminalSession PTY contracts", () => {
     expect(source.match(/new XTerm\(/g)?.length).toBe(1);
   });
 
-  it("starts on Unicode 11 widths, with Mode 2027 on offer, where it builds the terminal, before anything is written", () => {
+  it("starts on Unicode 15+ grapheme clusters with Mode 2027 enabled where it builds the terminal, before anything is written", () => {
     const buildBody = source.slice(source.indexOf("function buildXterm"), source.indexOf("function ensureTerm"));
     expect(source.match(/installUnicodeGraphemesAndMode2027\(/g)?.length).toBe(1);
     const install = buildBody.indexOf("installUnicodeGraphemesAndMode2027(");
     expect(install).toBeGreaterThan(-1);
     expect(buildBody).toContain("Unicode11Addon");
     expect(buildBody).toContain("UnicodeGraphemesAddon");
-    // The Rust engine counts by Unicode 11, and a screen can be handed from one to the other.
-    expect(buildBody).toMatch(/UnicodeGraphemesAddon,\s+false,\s+\);/);
+    // Both xterm.js and the Rust engine start with Mode 2027 enabled for handoff parity.
+    expect(buildBody).toMatch(/UnicodeGraphemesAddon,\s+true,\s+\);/);
     // Its font parser must not be able to keep a terminal from opening.
     expect(source).not.toMatch(/^\s*import [^;]*"@xterm\/addon-ligatures"/m);
     expect(source).toContain('await import("@xterm/addon-ligatures")');

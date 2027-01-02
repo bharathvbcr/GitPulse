@@ -368,6 +368,7 @@ impl Screen {
                 self.update = Some(self.updates);
                 self.update_untouched = true;
             }
+            2027 => self.flags.grapheme_clustering = on,
             2031 => self.flags.color_reports = on,
             _ => {}
         }
@@ -401,6 +402,7 @@ impl Screen {
             (_, 47 | 1047 | 1049) => state(self.alt),
             (_, 2004) => state(self.flags.bracketed_paste),
             (_, 2026) => state(self.update.is_some()),
+            (_, 2027) => state(self.flags.grapheme_clustering),
             _ => 0,
         };
         let marker = if private { "?" } else { "" };

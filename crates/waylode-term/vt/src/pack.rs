@@ -102,15 +102,20 @@ impl Writer<'_> {
         if !cell.has_content() {
             return self.byte(HALF);
         }
-        if (whole || cell.width() == 1) && width(cell.code()) == cell.width() {
+        let plain_marks = marks.chars().all(|ch| width(ch as u32) == 0);
+        if (whole || cell.width() == 1) && width(cell.code()) == cell.width() && plain_marks {
             self.char(cell.code());
+            marks.bytes().for_each(|byte| self.byte(byte));
         } else {
             self.byte(EXACT);
             self.byte(cell.width());
             self.byte(marks.len() as u8);
             self.char(cell.code());
+            marks.bytes().for_each(|byte| self.byte(byte));
+            if whole {
+                self.byte(HALF);
+            }
         }
-        marks.bytes().for_each(|byte| self.byte(byte));
     }
 }
 
@@ -192,9 +197,9 @@ fn pack_cells(line: &Line, out: &mut Vec<u8>) {
         }
         let whole = cells.get(at) == Some(&Small::new(0, 0, pen));
         let wide = rest ^ Small::new(0, 2, 0).word();
-        if rest <= CHARS {
+        if rest <= CHARS && width(rest as u32) == 1 {
             out.char(rest as u32);
-        } else if wide <= CHARS && wide != 0 && whole {
+        } else if wide <= CHARS && wide != 0 && whole && width(wide as u32) == 2 {
             at += 1;
             out.char(wide as u32);
         } else {
