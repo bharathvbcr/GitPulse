@@ -112,9 +112,9 @@ pub use git_reader::{
     PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    CommitSessionContext, FixupMode, GitWriter, LatestOpSnapshot, OpRefEntry, OpRefSince, OpSnapshotList,
-    OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind,
-    RebaseOutcome, RebaseOutcomeStatus, RebaseStep, ResetMode,
+    CommitSessionContext, FixupMode, GitWriter, LatestOpSnapshot, OpRefEntry, OpRefSince,
+    OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome, OpUndoPlan,
+    RebaseActionKind, RebaseOutcome, RebaseOutcomeStatus, RebaseStep, ResetMode,
 };
 pub use provenance::{
     hydrate_trailer_session_notes, write_session_note, ProvenanceFreshness, SessionEpisodeNote,

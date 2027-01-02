@@ -7,7 +7,8 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use gpui::{
-    prelude::*, px, Context, Entity, FontWeight, HighlightStyle, ListState, SharedString, StyledText, UnderlineStyle, Window,
+    prelude::*, px, Context, Entity, FontWeight, HighlightStyle, ListState, SharedString,
+    StyledText, UnderlineStyle, Window,
 };
 use waylode_gpui_views::explorer::text::DrawnLine;
 use waylode_gpui_views::explorer::theme::TokenKind;
