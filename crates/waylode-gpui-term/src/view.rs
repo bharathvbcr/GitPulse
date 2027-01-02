@@ -30,10 +30,11 @@ use gpui::{
     FontFeatures, FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Task, TextAlign,
-    TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Subscription, Task,
+    TextAlign, TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
 };
 
+use crate::osc52::Osc52Answer;
 use crate::terminal::{
     CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledCell,
     StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
@@ -835,31 +836,102 @@ fn encode_ss3_fn_key(final_byte: u8, shift: bool, alt: bool, control: bool) -> V
     }
 }
 
-/// Encodes a GPUI keystroke into raw PTY input bytes.
+/// Context flags controlling context-sensitive key encodings such as `DECCKM`,
+/// `Shift+Enter` agent prompt newlines, and macOS normal-screen line editing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyEncodeOptions {
+    /// DEC private mode 1 (`DECCKM` / `APP_CURSOR`).
+    pub app_cursor: bool,
+    /// Whether this pane hosts a coding-agent CLI session.
+    pub is_agent: bool,
+    /// Whether the alternate screen buffer (`?1049h`) is currently active.
+    pub is_alt_screen: bool,
+    /// Whether macOS line-editing chords (`Cmd`/`Opt`) are enabled.
+    pub is_macos: bool,
+}
+
+/// Encodes macOS normal-screen shell line-editing chords matching `macLineEditing`
+/// in `src/lib/terminal/viewControls.ts`:
+/// - `Cmd+Left` -> `\x01` (`^A`)
+/// - `Cmd+Right` -> `\x05` (`^E`)
+/// - `Cmd+Backspace` -> `\x15` (`^U`)
+/// - `Opt+Left` -> `\x1bb` (`ESC b`)
+/// - `Opt+Right` -> `\x1bf` (`ESC f`)
+///
+/// Only active on macOS when on the normal screen with neither Ctrl nor Shift held.
+fn encode_mac_line_editing(
+    key: &str,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    is_macos: bool,
+    is_alt_screen: bool,
+) -> Option<Vec<u8>> {
+    if !is_macos || is_alt_screen || control || shift {
+        return None;
+    }
+    if platform && !alt {
+        return match key {
+            "left" => Some(b"\x01".to_vec()),
+            "right" => Some(b"\x05".to_vec()),
+            "backspace" => Some(b"\x15".to_vec()),
+            _ => None,
+        };
+    }
+    if alt && !platform {
+        return match key {
+            "left" => Some(b"\x1bb".to_vec()),
+            "right" => Some(b"\x1bf".to_vec()),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Encodes a GPUI keystroke into raw PTY input bytes using explicit [`KeyEncodeOptions`].
 ///
 /// Supports `DECCKM` application vs. normal cursor arrows, navigation keys
 /// (`Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Insert`), function keys
-/// `F1..F12`, `Shift+Tab` (`\x1b[Z`), `Ctrl+a..=z` control bytes, and
-/// `Alt+<key>` ESC-prefixed Meta sequences.
-pub fn encode_key_to_pty(
+/// `F1..F12`, `Shift+Tab` (`\x1b[Z`), `Shift+Enter` (`\x1b\r`) for agent sessions
+/// and normal-screen shells, macOS normal-screen line-editing chords, `Ctrl+a..=z`
+/// control bytes, and `Alt+<key>` ESC-prefixed Meta sequences.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_key_to_pty_with_options(
     key: &str,
     key_char: Option<&str>,
     control: bool,
     alt: bool,
     shift: bool,
     platform: bool,
-    app_cursor: bool,
+    opts: KeyEncodeOptions,
 ) -> Option<Vec<u8>> {
+    if let Some(bytes) = encode_mac_line_editing(
+        key,
+        control,
+        alt,
+        shift,
+        platform,
+        opts.is_macos,
+        opts.is_alt_screen,
+    ) {
+        return Some(bytes);
+    }
+
     if platform {
         return None;
     }
 
+    let app_cursor = opts.app_cursor;
+
     match key {
-        "enter" => Some(if alt {
-            b"\x1b\r".to_vec()
-        } else {
-            b"\r".to_vec()
-        }),
+        "enter" => Some(
+            if alt || (shift && !control && (opts.is_agent || !opts.is_alt_screen)) {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            },
+        ),
         "backspace" => Some(if alt {
             b"\x1b\x7f".to_vec()
         } else {
@@ -961,6 +1033,35 @@ pub fn encode_key_to_pty(
     }
 }
 
+/// Encodes a GPUI keystroke into raw PTY input bytes using normal-screen shell defaults.
+///
+/// Prefer [`encode_key_to_pty_with_options`] when agent-session or alternate-screen
+/// state is known.
+pub fn encode_key_to_pty(
+    key: &str,
+    key_char: Option<&str>,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    encode_key_to_pty_with_options(
+        key,
+        key_char,
+        control,
+        alt,
+        shift,
+        platform,
+        KeyEncodeOptions {
+            app_cursor,
+            is_agent: false,
+            is_alt_screen: false,
+            is_macos: cfg!(target_os = "macos"),
+        },
+    )
+}
+
 fn sgr_mouse_button_code(button: MouseButton) -> Option<u8> {
     match button {
         MouseButton::Left => Some(0),
@@ -1019,6 +1120,71 @@ pub fn encode_sgr_mouse_wheel(
     let base = if scroll_up { 64u8 } else { 65u8 };
     let code = base | sgr_mouse_modifier_bits(alt, control);
     format!("\x1b[<{code};{col_1based};{row_1based}M").into_bytes()
+}
+
+/// Maximum 1-based column or row representable in X10/normal mouse encoding
+/// (`223 + 32 = 255 == u8::MAX`). Reports beyond this limit are skipped.
+pub const X10_MOUSE_MAX_COORD: usize = 223;
+
+fn encode_x10_coord(coord_1based: usize) -> Option<u8> {
+    if coord_1based == 0 || coord_1based > X10_MOUSE_MAX_COORD {
+        return None;
+    }
+    Some((coord_1based as u8) + 32)
+}
+
+/// Encodes a mouse button press or release in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Release events use button code `3` as required by the X10/normal protocol.
+/// Returns `None` for unsupported buttons or coordinates outside `1..=223`.
+pub fn encode_x10_mouse_button(
+    button: MouseButton,
+    pressed: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let btn_code = sgr_mouse_button_code(button)?;
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = if pressed { btn_code } else { 3 };
+    let cb = 32u8 + (base | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+}
+
+/// Encodes a mouse drag or any-event motion in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Returns `None` when coordinates are outside `1..=223`.
+pub fn encode_x10_mouse_motion(
+    pressed_button: Option<MouseButton>,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = pressed_button.and_then(sgr_mouse_button_code).unwrap_or(3);
+    let cb = 32u8 + ((base + 32) | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+}
+
+/// Encodes a mouse wheel tick in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Returns `None` when coordinates are outside `1..=223`.
+pub fn encode_x10_mouse_wheel(
+    scroll_up: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = if scroll_up { 64u8 } else { 65u8 };
+    let cb = 32u8 + (base | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
 }
 
 /// Coalesced cross-thread wake signal used by the `waylode-ptyd` reader thread
@@ -1170,6 +1336,16 @@ fn dispatch_key_down(
     key_char: Option<&str>,
     mods: KeyModifiersSnapshot,
 ) -> KeyDispatchAction {
+    dispatch_key_down_for_os(state, key, key_char, mods, cfg!(target_os = "macos"))
+}
+
+fn dispatch_key_down_for_os(
+    state: &mut TerminalPaneState,
+    key: &str,
+    key_char: Option<&str>,
+    mods: KeyModifiersSnapshot,
+    is_macos: bool,
+) -> KeyDispatchAction {
     // Never dispatch keystrokes while an OS IME composition is active so
     // candidate-navigation and confirmation keys cannot leak to the PTY.
     if !state.ime.preedit.is_empty() {
@@ -1267,14 +1443,19 @@ fn dispatch_key_down(
     }
 
     // Ordinary terminal keystrokes -> PTY.
-    let bytes = encode_key_to_pty(
+    let bytes = encode_key_to_pty_with_options(
         key,
         key_char,
         mods.control,
         mods.alt,
         mods.shift,
         mods.platform,
-        state.app_cursor_mode(),
+        KeyEncodeOptions {
+            app_cursor: state.app_cursor_mode(),
+            is_agent: state.is_agent(),
+            is_alt_screen: state.is_alt_screen(),
+            is_macos,
+        },
     );
     match bytes {
         Some(payload) => KeyDispatchAction::WriteToPty(payload),
@@ -1380,6 +1561,7 @@ pub struct TerminalPaneView {
     font_config: TerminalFontConfig,
     shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
     focus_handle: FocusHandle,
+    focus_subscriptions: Vec<Subscription>,
     pty_write: PtyWriteCallback,
     pty_resize: PtyResizeCallback,
     resize_controller: ResizeController,
@@ -1479,7 +1661,13 @@ impl TerminalPaneView {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .session_ended;
-                    if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                    if this
+                        .update(cx, |view, cx| {
+                            view.flush_pending_osc52_copy(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     if exit_on_session_end && ended {
@@ -1500,6 +1688,7 @@ impl TerminalPaneView {
                 DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
             ))),
             focus_handle: cx.focus_handle(),
+            focus_subscriptions: Vec::new(),
             pty_write,
             pty_resize,
             resize_controller: ResizeController::new(
@@ -1600,6 +1789,26 @@ impl TerminalPaneView {
 
     pub fn state(&self) -> Arc<Mutex<TerminalPaneState>> {
         Arc::clone(&self.state)
+    }
+
+    fn flush_pending_osc52_copy(&mut self, cx: &mut Context<Self>) {
+        let to_copy = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.osc52.take_ready_to_copy()
+        };
+        if let Some(text) = to_copy {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    fn handle_focus_change(&mut self, focused: bool) {
+        let payload = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.encode_focus_event(focused)
+        };
+        if let Some(bytes) = payload {
+            (self.pty_write)(bytes);
+        }
     }
 
     fn pixel_to_grid(&self, pos: Point<Pixels>) -> GridPoint {
@@ -1703,7 +1912,7 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (lines, forward_sgr) = {
+        let (lines, forward_mouse, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let lines = match event.delta {
                 ScrollDelta::Lines(delta) => delta.y.round() as isize,
@@ -1712,28 +1921,39 @@ impl TerminalPaneView {
                     (f32::from(delta.y) / cell_h).round() as isize
                 }
             };
-            let forward_sgr =
-                !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse();
-            (lines, forward_sgr)
+            let forward_mouse = !event.modifiers.shift && state.mouse_reporting_active();
+            (lines, forward_mouse, state.sgr_mouse())
         };
 
         if lines == 0 {
             return;
         }
 
-        if forward_sgr {
+        if forward_mouse {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
             let scroll_up = lines > 0;
             let ticks = lines.unsigned_abs().min(10);
-            let seq = encode_sgr_mouse_wheel(
-                scroll_up,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            );
-            for _ in 0..ticks {
-                (self.pty_write)(&seq);
+            let seq = if use_sgr {
+                Some(encode_sgr_mouse_wheel(
+                    scroll_up,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                ))
+            } else {
+                encode_x10_mouse_wheel(
+                    scroll_up,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
+                for _ in 0..ticks {
+                    (self.pty_write)(&seq);
+                }
             }
             return;
         }
@@ -1751,21 +1971,36 @@ impl TerminalPaneView {
     ) {
         window.focus(&self.focus_handle, cx);
 
-        let forward_sgr = {
+        let (forward_mouse, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse()
+            (
+                !event.modifiers.shift && state.mouse_reporting_active(),
+                state.sgr_mouse(),
+            )
         };
 
-        if forward_sgr {
+        if forward_mouse {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
-            if let Some(seq) = encode_sgr_mouse_button(
-                event.button,
-                true,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            ) {
+            let seq = if use_sgr {
+                encode_sgr_mouse_button(
+                    event.button,
+                    true,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            } else {
+                encode_x10_mouse_button(
+                    event.button,
+                    true,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
                 self.mouse_reported_down = Some(event.button);
                 self.last_mouse_cell = Some((col, row));
                 (self.pty_write)(&seq);
@@ -1887,13 +2122,10 @@ impl TerminalPaneView {
             return;
         }
 
-        let (report_motion, report_drag, sgr) = {
+        let (report_motion, report_drag, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (state.mouse_motion(), state.mouse_drag(), state.sgr_mouse())
         };
-        if !sgr {
-            return;
-        }
 
         let pressed = event.pressed_button.or(self.mouse_reported_down);
         let should_report =
@@ -1907,14 +2139,26 @@ impl TerminalPaneView {
             return;
         }
         self.last_mouse_cell = Some(cell);
-        let seq = encode_sgr_mouse_motion(
-            pressed,
-            cell.0,
-            cell.1,
-            event.modifiers.alt,
-            event.modifiers.control,
-        );
-        (self.pty_write)(&seq);
+        let seq = if use_sgr {
+            Some(encode_sgr_mouse_motion(
+                pressed,
+                cell.0,
+                cell.1,
+                event.modifiers.alt,
+                event.modifiers.control,
+            ))
+        } else {
+            encode_x10_mouse_motion(
+                pressed,
+                cell.0,
+                cell.1,
+                event.modifiers.alt,
+                event.modifiers.control,
+            )
+        };
+        if let Some(seq) = seq {
+            (self.pty_write)(&seq);
+        }
     }
 
     fn handle_mouse_up(
@@ -1939,22 +2183,35 @@ impl TerminalPaneView {
             self.last_mouse_cell = None;
         }
 
-        let forward_sgr = {
+        let (forward_mouse, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            (was_reported || !event.modifiers.shift)
-                && state.mouse_reporting_active()
-                && state.sgr_mouse()
+            (
+                (was_reported || !event.modifiers.shift) && state.mouse_reporting_active(),
+                state.sgr_mouse(),
+            )
         };
-        if forward_sgr {
+        if forward_mouse {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
-            if let Some(seq) = encode_sgr_mouse_button(
-                event.button,
-                false,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            ) {
+            let seq = if use_sgr {
+                encode_sgr_mouse_button(
+                    event.button,
+                    false,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            } else {
+                encode_x10_mouse_button(
+                    event.button,
+                    false,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
                 (self.pty_write)(&seq);
             }
         }
@@ -2072,8 +2329,35 @@ impl EntityInputHandler for TerminalPaneView {
 }
 
 impl Render for TerminalPaneView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (find_open, find_case_sensitive, find_query_and_counts, scrolled_back, session_status) = {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_subscriptions.is_empty() {
+            let focus_handle = self.focus_handle.clone();
+            self.focus_subscriptions.push(cx.on_focus_in(
+                &focus_handle,
+                window,
+                |this, _window, _cx| {
+                    this.handle_focus_change(true);
+                },
+            ));
+            self.focus_subscriptions.push(cx.on_focus_out(
+                &focus_handle,
+                window,
+                |this, _event, _window, _cx| {
+                    this.handle_focus_change(false);
+                },
+            ));
+        }
+
+        self.flush_pending_osc52_copy(cx);
+
+        let (
+            find_open,
+            find_case_sensitive,
+            find_query_and_counts,
+            scrolled_back,
+            session_status,
+            osc52_asking,
+        ) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let count = state.find_bar.matches.len();
             let active = state.find_bar.active_index.map(|i| i + 1).unwrap_or(0);
@@ -2089,6 +2373,7 @@ impl Render for TerminalPaneView {
                 query_and_counts,
                 state.is_scrolled_back(),
                 state.session_status.clone(),
+                state.osc52.is_asking(),
             )
         };
 
@@ -2170,6 +2455,65 @@ impl Render for TerminalPaneView {
                     .bg(rgb(0x3b1d1d))
                     .text_color(rgb(0xfca5a5))
                     .child(SharedString::from(status)),
+            );
+        }
+
+        if osc52_asking {
+            let allow_btn = div()
+                .id("waylode-osc52-allow")
+                .px_2()
+                .rounded_sm()
+                .bg(rgb(0x1f6feb))
+                .text_color(rgb(0xffffff))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        let to_copy = {
+                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.osc52.answer(Osc52Answer::Allow)
+                        };
+                        if let Some(text) = to_copy {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child("Allow");
+
+            let deny_btn = div()
+                .id("waylode-osc52-deny")
+                .px_2()
+                .rounded_sm()
+                .bg(rgb(0x30363d))
+                .text_color(rgb(0xe6edf3))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        {
+                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = state.osc52.answer(Osc52Answer::Deny);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child("Deny");
+
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x2d2006))
+                    .text_color(rgb(0xfde68a))
+                    .child("Terminal wants to copy to clipboard for this pane:")
+                    .child(allow_btn)
+                    .child(deny_btn),
             );
         }
 
@@ -2653,6 +2997,199 @@ mod tests {
         assert_eq!(
             encode_sgr_mouse_wheel(false, 15, 7, false, false),
             b"\x1b[<65;15;7M"
+        );
+    }
+
+    #[test]
+    fn encode_x10_mouse_emits_valid_sequences_and_skips_out_of_range_coords() {
+        // Left/middle/right press and release (release uses button code 3).
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Left, true, 12, 5, false, false),
+            Some(vec![0x1b, b'[', b'M', 32, 44, 37])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Left, false, 12, 5, false, false),
+            Some(vec![0x1b, b'[', b'M', 35, 44, 37])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Middle, true, 3, 4, false, false),
+            Some(vec![0x1b, b'[', b'M', 33, 35, 36])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Right, true, 8, 9, true, true),
+            Some(vec![0x1b, b'[', b'M', 32 + 26, 40, 41])
+        );
+
+        // Drag (left button + 32) and any-event motion (3 + 32).
+        assert_eq!(
+            encode_x10_mouse_motion(Some(MouseButton::Left), 20, 10, false, false),
+            Some(vec![0x1b, b'[', b'M', 64, 52, 42])
+        );
+        assert_eq!(
+            encode_x10_mouse_motion(None, 20, 10, false, false),
+            Some(vec![0x1b, b'[', b'M', 67, 52, 42])
+        );
+
+        // Wheel up (64) and down (65).
+        assert_eq!(
+            encode_x10_mouse_wheel(true, 15, 7, false, false),
+            Some(vec![0x1b, b'[', b'M', 96, 47, 39])
+        );
+        assert_eq!(
+            encode_x10_mouse_wheel(false, 15, 7, false, false),
+            Some(vec![0x1b, b'[', b'M', 97, 47, 39])
+        );
+
+        // Boundary at 223 succeeds (223 + 32 = 255 == u8::MAX); 0 and >223 are skipped.
+        assert_eq!(
+            encode_x10_mouse_button(
+                MouseButton::Left,
+                true,
+                X10_MOUSE_MAX_COORD,
+                X10_MOUSE_MAX_COORD,
+                false,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 255, 255])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(
+                MouseButton::Left,
+                true,
+                X10_MOUSE_MAX_COORD + 1,
+                1,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            encode_x10_mouse_motion(None, 1, X10_MOUSE_MAX_COORD + 1, false, false),
+            None
+        );
+        assert_eq!(encode_x10_mouse_wheel(true, 0, 1, false, false), None);
+    }
+
+    #[test]
+    fn shift_enter_and_macos_line_editing_chords_match_shipping_keymap() {
+        let shift_only = KeyModifiersSnapshot {
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Agent session on normal screen -> ESC CR.
+        let mut agent = TerminalPaneState::new(10, 40, true, Some(100));
+        assert_eq!(
+            dispatch_key_down_for_os(&mut agent, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 2. Agent session on alternate screen -> still ESC CR.
+        agent.feed(b"\x1b[?1049h");
+        assert!(agent.is_alt_screen());
+        assert_eq!(
+            dispatch_key_down_for_os(&mut agent, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 3. Plain shell on normal screen -> ESC CR.
+        let mut shell = TerminalPaneState::new(10, 40, false, Some(100));
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 4. Plain shell on alternate screen -> raw CR.
+        shell.feed(b"\x1b[?1049h");
+        assert!(shell.is_alt_screen());
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\r".to_vec())
+        );
+
+        // Leave alternate screen to test macOS normal-screen line-editing chords.
+        shell.feed(b"\x1b[?1049l");
+        assert!(!shell.is_alt_screen());
+
+        let cmd = KeyModifiersSnapshot {
+            platform: true,
+            ..Default::default()
+        };
+        let opt = KeyModifiersSnapshot {
+            alt: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x01".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x05".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "backspace", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x15".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1bf".to_vec())
+        );
+
+        // Cmd+C, Cmd+V, and Cmd+F keep their view-level behavior on macOS.
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "c", Some("c"), cmd, true),
+            KeyDispatchAction::CopySelection
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "v", Some("v"), cmd, true),
+            KeyDispatchAction::PasteClipboard
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "f", Some("f"), cmd, true),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(shell.find_bar.open);
+        // Find Bar traps Shift+Enter and Cmd+Left while open.
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::Consumed { notify: false }
+        );
+        shell.find_bar.close();
+
+        // On alternate screen, macOS line-editing chords yield raw keys (Opt arrows -> CSI 1;3D/C, Cmd -> None).
+        shell.feed(b"\x1b[?1049h");
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3C".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::Consumed { notify: false }
+        );
+
+        // Non-macOS does not apply macOS line-editing chords even on normal screen.
+        shell.feed(b"\x1b[?1049l");
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, false),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, false),
+            KeyDispatchAction::Consumed { notify: false }
         );
     }
 
