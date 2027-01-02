@@ -518,7 +518,7 @@ function publishableFiles(root) {
 /** Top-level directories of the public repository. Adding one is a reviewed edit here. */
 export const PRIMARY_TOP_LEVEL_DIRS = new Set([
   ".agents", ".cargo", ".claude", ".claude-plugin", ".devcontainer", ".devcouncil", ".githooks", ".github", ".gitpulse",
-  "LICENSES", "apps", "brand", "contracts", "crates", "distribution", "docs", "go", "harness", "packages", "plugins",
+  "Casks", "LICENSES", "apps", "brand", "contracts", "crates", "distribution", "docs", "go", "harness", "packages", "plugins",
   "protocols", "public", "scripts", "specs", "src", "src-tauri", "tests", "wiki",
 ]);
 
