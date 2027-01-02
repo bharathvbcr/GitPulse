@@ -3,7 +3,10 @@
 
 import { get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+import type { DedupCluster, DedupMatchKind } from "../diff/dedupTypes";
 import { isTauri } from "../platform";
+
+export type { DedupCluster, DedupMatchKind };
 
 /**
  * GitPulse's Lappi switches (`src-tauri/src/lappi`), all off by default.
@@ -128,22 +131,6 @@ export interface PrTriageBatchItemInput {
   base_ref?: string | null;
   head_ref?: string | null;
   head_oid?: string | null;
-}
-
-export type DedupMatchKind =
-  | "patch_id"
-  | "type1_exact"
-  | "type2_structural"
-  | "type3_near_clone";
-
-export interface DedupCluster {
-  match_kind: DedupMatchKind;
-  deterministic: boolean;
-  similarity: number;
-  canonical_id: string;
-  member_ids: string[];
-  patch_id?: string;
-  fingerprint_hash?: string;
 }
 
 export interface PrTriageBatchEntry {

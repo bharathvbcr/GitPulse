@@ -5,7 +5,10 @@ import { invoke } from "../ipc/invoke";
 import type { CompareFiles } from "../diff/compareTypes";
 import type { DiffPayload } from "../repos/storeTypes";
 import type { AutoResolvedFile } from "../branches/types";
+import type { DedupCluster, DedupMatchKind } from "../diff/dedupTypes";
 import { withUnseenShown } from "../workbench/postLandRestack";
+
+export type { DedupCluster, DedupMatchKind };
 
 /** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
 export type NodeRole = "author" | "verifier";
@@ -372,22 +375,6 @@ export interface CampaignUpdatedEvent {
 export interface BestOfNUpdatedEvent {
   repo_path: string;
   race: BestOfNRaceView;
-}
-
-export type DedupMatchKind =
-  | "patch_id"
-  | "type1_exact"
-  | "type2_structural"
-  | "type3_near_clone";
-
-export interface DedupCluster {
-  match_kind: DedupMatchKind;
-  deterministic: boolean;
-  similarity: number;
-  canonical_id: string;
-  member_ids: string[];
-  patch_id?: string;
-  fingerprint_hash?: string;
 }
 
 export interface ComparisonRow {
