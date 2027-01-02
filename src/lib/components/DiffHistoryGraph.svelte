@@ -176,7 +176,7 @@
   const openMenu = $derived(menu !== null && ids.includes(menu.commit.id) ? menu : null);
   // Gone for good: a commit that returns must not bring its old menu back.
   $effect(() => {
-    if (menu !== null && openMenu === null) menu = null;
+    if (openMenu === null) menu = null;
   });
   /**
    * The armed pick, while its commit is still in the graph. A reload or a
@@ -348,7 +348,7 @@
     // Back to the list the menu was opened from, unless the click that
     // dismissed it already put focus somewhere else.
     const active = document.activeElement;
-    if (!active || active === document.body || active.closest('[role="menu"]')) scroller?.focus();
+    if (!active || active === document.body || active.closest("[role=menu]")) scroller?.focus();
   }
 
   function onKeydown(event: KeyboardEvent): void {
