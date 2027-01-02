@@ -217,6 +217,33 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await until(()=>get(repoStore).selectedCommitId===hex(3)&&!get(repoStore).selectedDiffPending,"enter opens");
  check("Enter opens the commit under the cursor",()=>get(repoStore).selectionKind==="commit");
 
+ // --- the commit actions menu -------------------------------------------------
+ tab("History").click();await until(()=>list(),"history for the menu");
+ await until(()=>row(3),"row for the menu");
+ const menu=()=>document.querySelector('[role="menu"][aria-label="Commit actions"]');
+ const item=(label)=>[...(menu()?.querySelectorAll('[role="menuitem"]')??[])].find(b=>b.textContent.trim()===label);
+ const closeByEscape=async()=>{key(document.activeElement,"Escape");await until(()=>!menu(),"menu closed");};
+ const rightClick=(el)=>{const event=new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2,clientX:el.getBoundingClientRect().left+40,clientY:el.getBoundingClientRect().top+8});el.dispatchEvent(event);return event;};
+ const picked=get(repoStore).selectedCommitId;
+ const rightClicked=rightClick(row(2));await until(()=>menu(),"menu from right-click");
+ check("right-click on a row opens the commit actions, in place of the platform's menu",()=>rightClicked.defaultPrevented&&!!item("Copy message")&&!item("Copy message").disabled&&!!item("Filter by this author"));
+ check("opening the menu neither picks the commit nor leaves its card up",()=>get(repoStore).selectedCommitId===picked&&!card());
+ await closeByEscape();
+ check("Escape closes the menu and returns focus to the list",()=>document.activeElement===list());
+ rightClick(row(3));await until(()=>menu(),"menu on the unnamed commit");
+ check("the menu is about the row it was opened on",()=>item("Copy message")?.disabled===true);
+ await closeByEscape();
+ key(list(),"ArrowDown");await tick();
+ key(list(),"ContextMenu");await until(()=>menu(),"menu from the menu key");
+ const cursorRow=()=>document.getElementById(list().getAttribute("aria-activedescendant"));
+ check("the menu key opens it at the cursor's row",()=>Math.abs(menu().getBoundingClientRect().top-cursorRow().getBoundingClientRect().bottom)<=12);
+ await closeByEscape();
+ row(1).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+ list().focus();key(list(),"F10",{shiftKey:true});await until(()=>menu(),"menu from Shift+F10");
+ await closeByEscape();
+ check("closing the menu with Escape keeps an armed comparison",()=>!!preview.querySelector("[data-compare-armed]"));
+ key(list(),"Escape");await tick();
+
  // --- older history -----------------------------------------------------------
  tab("History").click();await until(()=>list(),"history for paging");
  const before=callsOf("cmd_get_commit_graph").length;

@@ -65,6 +65,8 @@
     stepRow,
   } from "../diff/historyRail";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+  import CommitActionsMenu from "./CommitActionsMenu.svelte";
+  import { isContextMenuKey } from "../workbench/taskMenu";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
   import { commitPullRequest } from "../github/commitPullRequest";
@@ -163,8 +165,15 @@
   let cardAnchor = $state<{ x: number; y: number } | null>(null);
   let cardWidth = $state(320);
   let cardHeight = $state(240);
+  /** The commit actions menu: the commit it was opened on, and where. */
+  let menu = $state<{ commit: VisualCommitRow; x: number; y: number } | null>(null);
 
   const ids = $derived(rows.map((row) => row.id));
+  /**
+   * The menu, while its commit is still in the graph: a reload, a filter or
+   * another repository that drops the commit takes the menu with it.
+   */
+  const openMenu = $derived(menu !== null && ids.includes(menu.commit.id) ? menu : null);
   /**
    * The armed pick, while its commit is still in the graph. A reload or a
    * filter that drops it leaves nothing to compare against, so it stops
@@ -308,10 +317,48 @@
     cardAnchor = document.activeElement === scroller && cursor >= 0 ? anchorForRow(cursor) : null;
   }
 
+  /**
+   * Right-click, the menu key or Shift+F10 on a row opens `CommitActionsMenu`,
+   * the same commit actions the reflog offers.
+   */
+  function showMenu(index: number, x: number, y: number): void {
+    const commit = rows[index];
+    if (!commit) return;
+    cursor = index;
+    pointerRow = null;
+    cardAnchor = null;
+    menu = { commit, x, y };
+  }
+
+  /** A right-click. Off a row (the paging notes below them) the platform's menu stays. */
+  function onContextMenu(event: MouseEvent): void {
+    const hit = event.target instanceof Element ? event.target.closest("[data-commit-id]") : null;
+    const index = ids.indexOf(hit?.getAttribute("data-commit-id") ?? "");
+    if (index < 0) return;
+    event.preventDefault();
+    showMenu(index, event.clientX, event.clientY);
+  }
+
+  function closeMenu(): void {
+    menu = null;
+    // Back to the list the menu was opened from, unless the click that
+    // dismissed it already put focus somewhere else.
+    const active = document.activeElement;
+    if (!active || active === document.body || active.closest('[role="menu"]')) scroller?.focus();
+  }
+
   function onKeydown(event: KeyboardEvent): void {
     // ⌥/⌘/Ctrl chords belong to the Diff view (⌥↑/↓ steps files, ⌥H flips
     // this tab); the list answers only bare keys and Shift.
     if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (isContextMenuKey(event)) {
+      if (cursor < 0 || !scroller) return;
+      event.preventDefault();
+      revealRow(cursor);
+      const rect = scroller.getBoundingClientRect();
+      showMenu(cursor, rect.left + gutter.width, rect.top + (cursor + 1) * ROW - scroller.scrollTop);
+      return;
+    }
     if (event.key === "Escape") {
       if (armedBase !== null) {
         event.preventDefault();
@@ -602,6 +649,7 @@
       onfocus={onFocus}
       onblur={onBlur}
       onpointerleave={onRowsLeave}
+      oncontextmenu={onContextMenu}
     >
       <div style="height: {rows.length * ROW}px; position: relative;">
         <div class="absolute inset-x-0 top-0" style="transform: translate3d(0, {win.start * ROW}px, 0);">
@@ -697,7 +745,16 @@
   </div>
 </div>
 
-{#if cardRow && cardPosition}
+{#if openMenu}
+  <CommitActionsMenu
+    open={true}
+    anchor={{ x: openMenu.x, y: openMenu.y }}
+    row={{ id: openMenu.commit.id, summary: openMenu.commit.summary, authorName: openMenu.commit.author_name }}
+    onClose={closeMenu}
+  />
+{/if}
+
+{#if cardRow && cardPosition && !openMenu}
   <!-- Portaled and fixed: the rail clips its overflow, and a card cut at the
        rail's edge would hide exactly the part beside the diff. Pointer cards
        are aria-hidden (the row's own text is what a screen reader reads); the
