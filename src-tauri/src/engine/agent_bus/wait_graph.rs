@@ -331,6 +331,8 @@ fn told_value(told: &Told, advice: &str) -> Value {
     value
 }
 
+/// Waylode's own words, which agents are told to follow: it names the peer and nothing else that
+/// another agent chose. The thread or message it waits for is in `cycle`.
 fn advice_for_the_last(steps: &[Step]) -> String {
     let (Some(first), Some(last)) = (steps.first(), steps.last()) else {
         return String::new();
@@ -342,10 +344,10 @@ fn advice_for_the_last(steps: &[Step]) -> String {
     }
     format!(
         "These agents wait only for each other, so no answer comes while all of them wait. You \
-         began to wait last, so it is yours to end: write to {} now, which {}. Send what you have, \
-         say that you cannot, or withdraw your own ask and go on without it. Waiting again first \
-         ends the same way.",
-        last.peer, last.because
+         began to wait last, so it is yours to end: write to {} now, which waits for a message from \
+         you. Send what you have, say that you cannot, or withdraw your own ask and go on without \
+         it. Waiting again first ends the same way.",
+        last.peer
     )
 }
 
@@ -360,6 +362,16 @@ struct WaitRowGuard {
 
 fn register(request: &WaitRequest<'_>) -> Result<Option<WaitRowGuard>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(request.repo_path)?;
+    // Other agents are shown these, so they are held to what a name on the bus is held to.
+    let shown = |label: &str, value: Option<&str>, max_len: usize| {
+        value
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| identity::identity_token(label, s, max_len))
+            .transpose()
+    };
+    let from_peer = shown("from_peer", request.from_peer, 128)?;
+    let thread_key = shown("thread_key", request.thread_key, 80)?;
+    let reply_to = shown("reply_to", request.reply_to, 64)?;
     let waits_on = counterparts(&lanes_dir, request)?;
     if waits_on.is_empty() {
         return Ok(None);
@@ -369,20 +381,18 @@ fn register(request: &WaitRequest<'_>) -> Result<Option<WaitRowGuard>, CommandEr
     let pid = std::process::id();
     let now = now_epoch_ms();
     let stamp = crate::workbench::process_birth::stamp(pid);
-    let text = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
     let mut row = WaitRow {
         wait_id: format!("{pid}-{now}-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
         peer_id: request.peer_id.to_string(),
-        session_id: text(request.session_id),
+        session_id: request
+            .session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         waits_on,
-        from_peer: text(request.from_peer),
-        thread_key: text(request.thread_key),
-        reply_to: text(request.reply_to),
+        from_peer,
+        thread_key,
+        reply_to,
         seen_seq: request.seen_seq,
         started_at_ms: now,
         until_ms: now
@@ -508,7 +518,8 @@ impl Drop for WaitRowGuard {
 ///
 /// A wait without `from_peer` is for whoever the reader's open ask on that thread went to, or else
 /// for the one other agent on the thread. Somebody else may write there too, but nobody else is
-/// asked to.
+/// asked to. A thread on which the reader wrote to everyone is for nobody in particular. A wait for
+/// a reply to one message is also for whoever that message went to, or came from.
 fn counterparts(lanes_dir: &Path, request: &WaitRequest<'_>) -> Result<Vec<String>, CommandError> {
     let given = |value: Option<&str>| {
         value
@@ -525,42 +536,72 @@ fn counterparts(lanes_dir: &Path, request: &WaitRequest<'_>) -> Result<Vec<Strin
         }
         let messages = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?.messages;
         let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
-        let thread = match &reply_to {
-            Some(id) => message_index_by_id(&messages, id).map(|at| thread_of(&messages[at])),
-            None => thread,
+        let parent = match &reply_to {
+            Some(id) => match message_index_by_id(&messages, id) {
+                Some(at) => Some(&messages[at]),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
         };
-        let Some(thread) = thread else {
+        let Some(thread) = parent.map(thread_of).or(thread) else {
             return Ok(Vec::new());
         };
         let rows: Vec<&AgentBusMessage> = messages
             .iter()
             .filter(|m| m.kind != DELIVERY_NOTICE_KIND && thread_of(m) == thread)
             .collect();
-        match on_thread(&rows, &peers.peers, request.peer_id) {
-            Some(names) => names,
-            None => return Ok(Vec::new()),
+        let Some(mut names) = on_thread(&rows, &peers.peers, request.peer_id) else {
+            return Ok(Vec::new());
+        };
+        let other = parent.and_then(|m| other_party(m, &peers.peers, request.peer_id));
+        if let Some(other) = other {
+            if !names.iter().any(|n| known_as(&peers.peers, n) == other) {
+                names.push(other);
+            }
         }
+        names
     };
     let trackable = names.len() <= MAX_WAIT_TARGETS && !names.iter().any(|n| is_no_agent(n));
     Ok(if trackable { names } else { Vec::new() })
 }
 
+/// The peer id of whoever `name` is, or the name itself when that is not known.
+fn known_as(peers: &[PeerRecord], name: &str) -> String {
+    identity::peer_named(peers, name).map_or_else(|| name.trim().to_string(), |p| p.peer_id.clone())
+}
+
+/// Whom `message` went to when the reader sent it, or else who sent it. Nobody when that is the
+/// reader itself.
+fn other_party(message: &AgentBusMessage, peers: &[PeerRecord], reader: &str) -> Option<String> {
+    let other = if acts_for(peers, &message.from_agent, reader) {
+        message.to_agent.as_deref()?
+    } else {
+        message.from_agent.as_str()
+    };
+    let other = known_as(peers, other);
+    (other != known_as(peers, reader)).then_some(other)
+}
+
 fn on_thread(rows: &[&AgentBusMessage], peers: &[PeerRecord], reader: &str) -> Option<Vec<String>> {
+    // Everyone got it, and any of them may still write here, whoever did so already.
+    if rows
+        .iter()
+        .any(|m| m.to_agent.is_none() && acts_for(peers, &m.from_agent, reader))
+    {
+        return None;
+    }
     let asked: Vec<&AgentBusMessage> = open_asks(rows.iter().copied())
         .into_iter()
         .filter(|ask| is_sender(peers, &ask.from_agent, reader))
         .collect();
     if !asked.is_empty() {
-        // An ask put to everyone names nobody.
         return asked.into_iter().map(|ask| ask.to_agent.clone()).collect();
     }
     let others: BTreeSet<String> = rows
         .iter()
         .flat_map(|m| std::iter::once(&m.from_agent).chain(&m.to_agent))
         .filter(|name| !acts_for(peers, name, reader))
-        .map(|name| {
-            identity::peer_named(peers, name).map_or_else(|| name.clone(), |p| p.peer_id.clone())
-        })
+        .map(|name| known_as(peers, name))
         .collect();
     (others.len() == 1).then(|| others.into_iter().collect())
 }

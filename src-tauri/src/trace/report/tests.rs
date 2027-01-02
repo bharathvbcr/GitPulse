@@ -282,3 +282,170 @@ fn a_repository_nobody_approved_is_read_only_when_it_runs_nothing_and_never_reco
     crate::test_support::name_a_program(dir.path());
     assert!(failure_analysis(&root, Selectors::default()).is_err());
 }
+
+fn one_replay(failure: &str, changed: &str, step: Option<&str>, baseline: bool) -> NewTrial {
+    NewTrial {
+        failure: failure.into(),
+        changed: changed.into(),
+        step: step.map(str::to_string),
+        baseline,
+        passed: !baseline,
+        run: "one".into(),
+        recorded_by: "claude-a".into(),
+    }
+}
+
+/// A command that passed, an edit by another session and the command failing: two `code` suspects.
+/// Returns the edit and the failed step.
+fn broken_by_an_edit(repo: &Repo) -> (String, String) {
+    repo.command(1, "A", "cargo test", true);
+    let detail = json!({ "tool": "Edit", "result": "ok" });
+    let edit = repo.row(50, Some("C"), "session.edit", "lib.rs", false, detail);
+    let failed = repo.command(60, "A", "cargo test", false);
+    repo.error(60, "A", "command_failed");
+    (format!("event:{edit}"), format!("event:{failed}"))
+}
+
+#[test]
+fn many_messages_from_one_peer_hide_neither_another_edit_nor_the_replays() {
+    let repo = Repo::new();
+    for n in 0..40 {
+        let detail = json!({ "from_session": "X", "to_session": "A" });
+        let id = format!("msg-{n:03}");
+        repo.row(2 + n, Some("X"), "agent.message", &id, false, detail);
+    }
+    let (edit, failed) = broken_by_an_edit(&repo);
+    for n in 0..3 {
+        for baseline in [false, true] {
+            let trial = NewTrial {
+                run: format!("{baseline}-{n}"),
+                ..one_replay(&failed, "code", Some(edit.as_str()), baseline)
+            };
+            let said = record_replay(&repo.path, trial).expect("recorded");
+            assert_eq!(said["truncated"], false, "{said:#}");
+            assert!(said["gaps"].is_array() && said["gaps_total"].is_u64());
+        }
+    }
+    let answer = newest(&repo);
+    assert_eq!(answer["truncated"], false, "{answer:#}");
+    let first = &answer["suspects"][0];
+    assert_eq!(
+        (&first["category"], &first["step"], &first["status"]),
+        (&json!("code"), &json!(edit), &json!("supported")),
+        "{answer:#}"
+    );
+    let again = NewTrial {
+        run: "false-0".into(),
+        ..one_replay(&failed, "code", Some(edit.as_str()), false)
+    };
+    let refused = record_replay(&repo.path, again).expect_err("a repeat");
+    assert!(refused.contains("already recorded"), "{refused}");
+}
+
+#[test]
+fn a_replay_is_refused_when_the_earlier_ones_could_not_all_be_read() {
+    let (repo, _, failed) = fifty_steps();
+    let rows: Vec<_> = (0..=1000)
+        .map(|n| {
+            let detail = json!({
+                "changed": "memory", "baseline": true, "passed": false, "run": format!("r{n}"),
+            });
+            ledger::append_queued(Draft {
+                repo_path: repo.path.clone(),
+                action: trials::ACTION.into(),
+                object: Some(failed.clone()),
+                detail_json: Some(detail.to_string()),
+                ..Draft::default()
+            })
+            .expect("queued")
+        })
+        .collect();
+    for row in rows {
+        row.wait().expect("written");
+    }
+    // The first one is the one that is not read.
+    let trial = NewTrial {
+        run: "r0".into(),
+        ..one_replay(&failed, "memory", None, true)
+    };
+    let refused = record_replay(&repo.path, trial).expect_err("not all were read");
+    assert!(refused.contains("nothing was recorded"), "{refused}");
+}
+
+#[test]
+fn a_replay_of_one_of_several_suspects_has_to_name_it() {
+    let repo = Repo::new();
+    let (edit, failed) = broken_by_an_edit(&repo);
+    let of_code = |step, baseline| one_replay(&failed, "code", step, baseline);
+    let refused = record_replay(&repo.path, of_code(None, false)).expect_err("which one");
+    assert!(
+        refused.contains(&edit) && refused.contains(&failed),
+        "{refused}"
+    );
+    assert_eq!(newest(&repo)["trials"], json!([]));
+
+    // A baseline changes nothing, so it has no suspect to name; the refused run is still free.
+    let baseline = NewTrial {
+        run: "without".into(),
+        ..of_code(None, true)
+    };
+    let said = record_replay(&repo.path, baseline).expect("a baseline");
+    assert!(
+        !said["gaps"].to_string().contains("without saying which"),
+        "{said:#}"
+    );
+    record_replay(&repo.path, of_code(Some(edit.as_str()), false)).expect("the edit");
+}
+
+#[test]
+fn a_replay_of_a_failed_handoff_is_recorded_for_that_handoff() {
+    let repo = Repo::new();
+    let moved = |second, status: &str| {
+        let detail = json!({ "status": status, "from_session": "B", "to_session": "A" });
+        let failed = status == "failed";
+        repo.row(second, Some("A"), "agent.handoff", "ho-1", failed, detail)
+    };
+    moved(1, "offered");
+    moved(2, "accepted");
+    let command = repo.command(3, "A", "make", false);
+    moved(4, "failed");
+    let failure = newest(&repo)["failure"]["step"].clone();
+    assert_eq!(failure, "handoff:ho-1");
+    let trial = one_replay("handoff:ho-1", "tool_call", None, true);
+    let said = record_replay(&repo.path, trial).expect("recorded");
+    assert_eq!(said["failure"], failure);
+    let answer = newest(&repo);
+    assert_eq!(answer["failure"]["step"], failure);
+    assert_eq!(answer["trials"][0]["baseline"]["runs"], 1, "{answer:#}");
+
+    // Asked about the work that was handed over, the answer is still what its receiver failed at.
+    let of_the_work = Selectors {
+        handoff_id: Some("ho-1".into()),
+        ..Selectors::default()
+    };
+    let work = failure_analysis(&repo.path, of_the_work).expect("an answer");
+    assert_eq!(work["failure"]["step"], format!("event:{command}"));
+}
+
+#[test]
+fn a_cancelled_step_is_not_the_newest_failure_and_says_that_it_was_cancelled() {
+    let repo = Repo::new();
+    let failed = repo.command(1, "A", "make", false);
+    let detail = json!({
+        "campaign_id": "camp-1", "node_id": "impl", "failure_stage": "cancelled",
+    });
+    let cancelled = repo.row(2, None, "campaign.step", "camp-1/impl", true, detail);
+    assert_eq!(newest(&repo)["failure"]["step"], format!("event:{failed}"));
+    let asked = Selectors {
+        event_ulid: Some(cancelled),
+        ..Selectors::default()
+    };
+    let answer = failure_analysis(&repo.path, asked).expect("an answer");
+    assert_eq!(answer["failure"]["step"], "campaign:camp-1/impl");
+    assert_eq!(answer["failure"]["outcome"], "unknown");
+    assert_eq!(answer["failure"]["never_ran"], false);
+    assert_eq!(
+        answer["note"],
+        "this step was cancelled, so it has no result"
+    );
+}

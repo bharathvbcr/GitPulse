@@ -35,6 +35,9 @@ enum Held {
 /// The most files of one patch that are judged. A patch of more is refused to a limited session.
 const MAX_PATCH_FILES: usize = 200;
 
+const UPDATE_FILE: &str = "*** Update File: ";
+const MOVE_TO: &str = "*** Move to: ";
+
 /// The files a call edits. Codex names them in the text of its patch and not beside it.
 fn edited_files(input: &HookInput) -> Vec<String> {
     if !input.file_path.is_empty() {
@@ -43,23 +46,33 @@ fn edited_files(input: &HookInput) -> Vec<String> {
     if input.tool_name != "apply_patch" {
         return Vec::new();
     }
-    let headers = [
-        "*** Add File: ",
-        "*** Update File: ",
-        "*** Delete File: ",
-        "*** Move to: ",
-    ];
-    input
-        .command
-        .lines()
-        .filter_map(|line| {
-            headers
-                .iter()
-                .find_map(|h| line.trim_start().strip_prefix(h))
-        })
-        .map(|path| path.trim_end().to_string())
-        .take(MAX_PATCH_FILES + 1)
-        .collect()
+    let headers = ["*** Add File: ", UPDATE_FILE, "*** Delete File: ", MOVE_TO];
+    let mut files = Vec::new();
+    // In an update, a line that starts with a space is unchanged text of the file, whatever it says.
+    let mut in_update = false;
+    for line in input.command.lines() {
+        if in_update && line.starts_with(' ') {
+            continue;
+        }
+        let line = line.trim_start();
+        if line.starts_with("*** End Patch") {
+            in_update = false;
+        }
+        let Some((header, path)) = headers
+            .iter()
+            .find_map(|h| Some((*h, line.strip_prefix(*h)?)))
+        else {
+            continue;
+        };
+        if header != MOVE_TO {
+            in_update = header == UPDATE_FILE;
+        }
+        files.push(path.trim_end().to_string());
+        if files.len() > MAX_PATCH_FILES {
+            break;
+        }
+    }
+    files
 }
 
 /// Refuses an edit that no open limited handoff of the session allows. Silent for a session under

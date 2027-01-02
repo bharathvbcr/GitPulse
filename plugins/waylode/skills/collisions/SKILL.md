@@ -34,7 +34,7 @@ The overlap list needs two dirty worktrees, so from a clean worktree it is empty
 
 For landing, Waylode's `LandQueue` (`waylode_worktree_merge_batch`) uses a cross-process `mutation.lock` (`flock`), sorted-path SQLite WAL FIFO tickets (`land_tickets.sqlite`), and disjoint-dirty target advancement (`merge_tree::land`). See `waylode:commit-and-merge` and `waylode:worktrees`.
 
-To see whether an agent that holds a file is stuck, call `waylode_watchdog_status`. It is a read-only check of registered peers, recorded heartbeats and the ledger's command rows, for stalls and for a command that fails again and again. Read each detector's `status`: `no_data` means it had nothing to judge, not that all is well, and a finding is a reason to look, not permission to take the file over. When the agents seem to wait for each other instead, call `waylode_wait_graph` (see `waylode:a2a`).
+To see whether an agent that holds a file is stuck, call `waylode_watchdog_status`. It is a read-only check of registered peers, recorded heartbeats and the ledger's command rows, for stalls and for a command that fails again and again. Read each detector's `status`: `no_data` means it had nothing to judge, not that all is well; its `reason` counts agents it could not judge (in published builds stalls are judged for Claude Code agents only); and a finding is a reason to look, not permission to take the file over. When the agents seem to wait for each other instead, call `waylode_wait_graph` (see `waylode:a2a`).
 
 If `sessions_ok` is false, some agent kind could not be observed (check each `agents.live.kinds` entry's `ok` field), so an empty `shared_worktrees` is not proof you are alone in your checkout.
 

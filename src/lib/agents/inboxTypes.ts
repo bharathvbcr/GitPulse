@@ -114,11 +114,17 @@ export interface AgentWorkHandoff {
   /** Who accepted it, and the session that peer was shown to hold. */
   accepted_by?: string;
   accepted_session?: string;
+  /** The process that session was recorded in, and when it started. */
+  accepted_pid?: number;
+  accepted_proc_start_ns?: number;
   /** The agent that ended or blocked it, and whether its process showed it to be that agent. */
   closed_by_peer?: string;
   closed_by_proven?: boolean;
   /** Claims went to the receiver and have not been given back. */
   claims_moved?: boolean;
+  /** Which of `files` and `symbols` those are. */
+  moved_files?: string[];
+  moved_symbols?: string[];
   /** Computed on read: nobody accepted the offer in time and the next write closes it. */
   lapsed?: boolean;
   thread_key: string;

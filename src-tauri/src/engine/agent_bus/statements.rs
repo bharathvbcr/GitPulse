@@ -8,6 +8,8 @@
 //! - A statement is derived only from ones that are already stored, and its id is given when it is
 //!   stored, so it can name neither itself nor a later one. The file can be edited by hand all the
 //!   same, so every walk remembers where it was.
+//! - A refutation is taken back only by the session that gave it. Anybody else has to verify the
+//!   statement with evidence, and who built on it may not do that either.
 //! - What rests on a refuted statement is tainted. That is worked out on every look and never
 //!   stored: a verdict that changes back clears it.
 //! - They have a file of their own, because a handoff's record and its rows are dropped long before
@@ -41,7 +43,7 @@ pub const MAX_EVIDENCE_BYTES: usize = 512;
 pub const MAX_DERIVED_FROM: usize = 8;
 /// Longest id of a statement: a handoff's id, a dot, a letter and a number.
 pub const MAX_ID_BYTES: usize = 96;
-/// Most peers told of one refutation, and most entries of a list that names statements or peers.
+/// Most peers told of one review, and most entries of a list that names statements or peers.
 pub(crate) const MAX_NAMED: usize = 32;
 /// Most refuted statements named behind one tainted statement.
 const MAX_TAINTED_BY: usize = 16;
@@ -806,7 +808,7 @@ pub(crate) struct Reviewed {
     pub previous: Verdict,
     /// The statements that rest on this one.
     pub built_on: Vec<String>,
-    /// The notices of a refutation that are on the bus, each with who it is for.
+    /// The notices of a refutation, or of its end, that are on the bus, each with who it is for.
     pub told: Vec<(String, AgentBusMessage)>,
     /// Who should know and was not told, and why.
     pub untold: Vec<(String, String)>,
@@ -838,14 +840,16 @@ fn is_author(
         || one_process
 }
 
-/// A peer that has statements a refutation concerns.
+/// A peer that has statements a refutation, or its end, concerns.
 struct Concerned {
     peer_id: String,
     /// The handoff it knows the first of them from: the notice goes on that thread.
     handoff_id: String,
-    /// It was sent the refuted statement itself.
+    /// It was sent the reviewed statement itself.
     sent_it: bool,
-    /// The statements it has that rest on the refuted one.
+    /// It gave the refutation that is over now.
+    refuted_it: bool,
+    /// The statements it has that rest on the reviewed one.
     built_on: Vec<String>,
 }
 
@@ -897,6 +901,7 @@ fn concerned(
                         peer_id: peer.peer_id.clone(),
                         handoff_id: s.handoff_id.clone(),
                         sent_it: i == root,
+                        refuted_it: false,
                         built_on: Vec::new(),
                     });
                     found.len() - 1
@@ -910,13 +915,54 @@ fn concerned(
     (found, gone)
 }
 
+/// Puts the peer whose refutation is over first among those who are told.
+fn tell_refuter(
+    name: String,
+    handoff_id: &str,
+    peers: &[PeerRecord],
+    to_tell: &mut Vec<Concerned>,
+    gone: &mut Vec<String>,
+) {
+    let Some(peer) = find_peer_for_selector(peers, &name) else {
+        if !gone.contains(&name) {
+            gone.push(name);
+        }
+        return;
+    };
+    let known = to_tell.iter().position(|c| c.peer_id == peer.peer_id);
+    let mut refuter = known.map_or_else(
+        || Concerned {
+            peer_id: peer.peer_id.clone(),
+            handoff_id: handoff_id.to_string(),
+            sent_it: false,
+            refuted_it: true,
+            built_on: Vec::new(),
+        },
+        |at| to_tell.remove(at),
+    );
+    refuter.refuted_it = true;
+    to_tell.insert(0, refuter);
+}
+
 /// What a concerned peer is told: who marked which statement, and which ones it has that rest on
 /// it. Only ids and names: what the two agents wrote is theirs, and the list tool shows it.
-fn notice(refuted: &Statement, reviewer: &str, to: &Concerned) -> String {
+fn notice(reviewed: &Statement, reviewer: &str, to: &Concerned) -> String {
+    let verdict = reviewed.verdict();
+    let over = if verdict == Verdict::Refuted {
+        ""
+    } else {
+        ", so its refutation no longer stands"
+    };
     let mut text = format!(
-        "{reviewer} marked statement {} refuted. {} made it in handoff {}.",
-        refuted.id, refuted.by_peer, refuted.handoff_id
+        "{reviewer} marked statement {} {}{over}. {} made it in handoff {}.",
+        reviewed.id,
+        verdict.as_str(),
+        reviewed.by_peer,
+        reviewed.handoff_id
     );
+    if to.refuted_it {
+        text.push_str(" You had refuted it.");
+    }
     if to.sent_it {
         text.push_str(" It was sent to you.");
     }
@@ -942,10 +988,47 @@ fn notice(refuted: &Statement, reviewer: &str, to: &Concerned) -> String {
     text
 }
 
+/// Why `reviewer` may not give the refuted statement at `at` the verdict `verdict`. What rests on it
+/// is tainted until the session that refuted it takes that back or somebody verifies it with
+/// evidence. Who made one of those statements has a stake in the answer, so it may not.
+fn refuse_to_lift(
+    rows: &[Statement],
+    at: usize,
+    reviewer: &HandoffActor,
+    process: Option<&str>,
+    peers: &[PeerRecord],
+    verdict: Verdict,
+) -> Result<(), CommandError> {
+    let statement = &rows[at];
+    let refuted_by = statement.reviewed_by.as_deref().unwrap_or("another peer");
+    let is_refuter = statement
+        .reviewed_session
+        .as_deref()
+        .zip(reviewer.session_id.as_deref())
+        .is_some_and(|(refuter, session)| refuter.eq_ignore_ascii_case(session));
+    if is_refuter {
+        return Ok(());
+    }
+    if verdict != Verdict::Verified {
+        return Err(CommandError::from(format!(
+            "statement_refuted_by_another: {refuted_by} refuted this statement, and only the session that did may take that back or state it anew; if it holds after all, verify it with evidence"
+        )));
+    }
+    let mut built_on = Graph::of(rows).built_on(at).into_iter();
+    match built_on.find(|&i| is_author(&rows[i], reviewer, process, peers)) {
+        Some(i) => Err(CommandError::from(format!(
+            "statement_built_on: {refuted_by} refuted this statement, and your own statement {} rests on it, so somebody else has to verify it",
+            rows[i].id
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Sets the verdict on the statement `id`. Only a proven session other than its author's may, and
-/// it has to say what it saw. Each call leaves a ledger row. When the statement becomes refuted,
-/// whoever has it or something derived from it is told on the bus, at most [`MAX_NAMED`] peers; the
-/// verdict stands whether or not they could be.
+/// it has to say what it saw. A refutation is lifted only as [`refuse_to_lift`] allows. Each call
+/// leaves a ledger row. When the statement becomes refuted, or is no longer, whoever has it or
+/// something derived from it is told on the bus, at most [`MAX_NAMED`] peers; the verdict stands
+/// whether or not they could be.
 pub(crate) fn review(
     repo_path: &str,
     reviewer: &HandoffActor,
@@ -991,7 +1074,14 @@ pub(crate) fn review(
                 )));
             }
             let previous = state.statements[at].verdict();
+            if previous == Verdict::Refuted {
+                refuse_to_lift(&state.statements, at, reviewer, process, &peers, verdict)?;
+            }
             let row = &mut state.statements[at];
+            let refuted_by = row
+                .reviewed_by
+                .clone()
+                .filter(|_| previous == Verdict::Refuted);
             row.status = verdict.as_str().to_string();
             row.reviewed_by = Some(reviewer.peer_id.clone());
             row.reviewed_session = reviewer.session_id.clone();
@@ -1008,11 +1098,15 @@ pub(crate) fn review(
             // Where it is now: making room may have moved it.
             let at = graph.at.get(id).copied().unwrap_or(at);
             let built_on = graph.built_on(at);
-            let (to_tell, gone) = if verdict == Verdict::Refuted && previous != verdict {
+            let changed = (verdict == Verdict::Refuted) != (previous == Verdict::Refuted);
+            let (mut to_tell, mut gone) = if changed {
                 concerned(rows, at, &built_on, &handoffs, &peers, reviewer)
             } else {
                 Default::default()
             };
+            if let Some(name) = refuted_by.filter(|name| changed && *name != reviewer.peer_id) {
+                tell_refuter(name, &statement.handoff_id, &peers, &mut to_tell, &mut gone);
+            }
             let ids: Vec<String> = built_on.iter().map(|&i| rows[i].id.clone()).collect();
             Ok((
                 statement,
@@ -1042,7 +1136,7 @@ pub(crate) fn review(
     let (mut told, mut untold) = (Vec::new(), Vec::new());
     for (n, to) in to_tell.into_iter().enumerate() {
         if n >= MAX_NAMED {
-            let why = format!("one refutation tells at most {MAX_NAMED} peers");
+            let why = format!("one review tells at most {MAX_NAMED} peers");
             untold.push((to.peer_id, why));
             continue;
         }

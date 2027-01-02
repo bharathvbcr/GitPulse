@@ -11,6 +11,7 @@
     "label": "step 4",
     "outcome": "failed",
     "error_class": "schema_validation",
+    "never_ran": false,
     "inputs": { "seen": {}, "missing": ["prompt"], "key_id": "k1" }
   },
   "suspects": [

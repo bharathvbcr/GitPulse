@@ -29,10 +29,11 @@ use crate::ipc_error::CommandError;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Environment variable overriding `waylode-mcp`'s per-request call budget.
@@ -3044,29 +3045,54 @@ pub(super) fn caller_process() -> Option<String> {
 /// works under does not allow it, as the edit guard does for its own edits. `file` is the one it
 /// writes, relative to the checkout; `None` is whichever it finds to write. Limits that cannot be
 /// read refuse nothing, here as there.
+///
+/// The sessions of a Claude Code process are one agent, which may do what any of its limits allows.
+/// Those of another host's process are several agents, and which of them calls is not known: each
+/// one's limits have to allow the write.
 pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result<(), String> {
-    use agent_bus::authority::{allows_edit, has_limits, limits_on_session, refusal};
+    use agent_bus::authority::{allows_edit, has_limits, limits_on_session, refusal, Limit};
     let Ok(common) = crate::engine::git_cli::resolve_git_common_dir(Path::new(checkout)) else {
         return Ok(());
     };
-    if !has_limits(&common) {
-        return Ok(());
-    }
-    let reconciled =
-        agent_bus::list_reconciled_peers(checkout).map_err(CommandError::into_message)?;
     let now = agent_bus::now_epoch_ms();
-    let limits: Vec<_> = caller_sessions(&resolve_caller_identity(), &reconciled)
-        .iter()
-        .filter_map(|session| limits_on_session(&common, session, now).ok())
-        .flatten()
-        .collect();
-    if limits.is_empty() || allows_edit(&limits, file) {
+    if !has_limits(&common, now) {
         return Ok(());
     }
-    Err(refusal(
-        &limits,
-        file.unwrap_or("files this tool picks itself"),
-    ))
+    let Ok(reconciled) = agent_bus::list_reconciled_peers(checkout) else {
+        log::warn!(
+            target: "agent_bus",
+            "a tool wrote files without a check against the limits of handoffs: the registered peers could not be read"
+        );
+        return Ok(());
+    };
+    let caller = resolve_caller_identity();
+    let limits_on = |session: &String| limits_on_session(&common, session, now).unwrap_or_default();
+    let own = own_claude_sessions(&caller, &reconciled);
+    let agents: Vec<Vec<Limit>> = if own.is_empty() {
+        reconciled
+            .iter()
+            .filter(|p| p.liveness == "live" && caller_is_peer_process(&caller, p))
+            .filter_map(|p| p.record.provider_session_id.as_ref())
+            .map(limits_on)
+            .collect()
+    } else {
+        let mut limits: Vec<Limit> = Vec::new();
+        for limit in own.iter().flat_map(limits_on) {
+            if !limits.contains(&limit) {
+                limits.push(limit);
+            }
+        }
+        vec![limits]
+    };
+    let allows = |limits: &Vec<Limit>| limits.is_empty() || allows_edit(limits, file);
+    let Some(refusing) = agents.iter().find(|&limits| !allows(limits)) else {
+        return Ok(());
+    };
+    let mut why = refusal(refusing, file.unwrap_or("files this tool picks itself"));
+    if agents.iter().any(allows) {
+        why.push_str(" This process runs several sessions, and which of them called can't be told, so the limits of each one count here. A session that did not accept that work can edit the files with its host's own tools.");
+    }
+    Err(why)
 }
 
 /// [`require_caller_is`] for a call that makes, moves or drops claims.
@@ -5413,6 +5439,34 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
     }))
 }
 
+thread_local! {
+    /// Set once the host cancels the request this thread runs.
+    static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` as a request the host can cancel by setting `cancelled`. Only a wait looks at it.
+pub fn with_cancellation<T>(cancelled: Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCELLED.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(CANCELLED.with(|cell| cell.borrow_mut().replace(cancelled)));
+    work()
+}
+
+fn refuse_cancelled() -> Result<(), String> {
+    let cancelled = CANCELLED.with(|cell| {
+        let flag = cell.borrow();
+        flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+    });
+    if cancelled {
+        return Err("the host cancelled this wait".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_agent_wait(a: super::AgentWaitArgs) -> Result<Value, String> {
     handle_agent_wait_with_counter(a, &ACTIVE_WAIT_CALLS, effective_call_budget_ms())
 }
@@ -5453,6 +5507,8 @@ pub(crate) fn handle_agent_wait_with_counter(
     // wait is a peek (see `effective_ack`).
     let ack = effective_ack(&reader, a.ack, true)?;
     let poll = || {
+        // Looking may acknowledge, and nobody gets the answer of a cancelled request.
+        refuse_cancelled()?;
         collect_deduped_peer_inbox(
             &a.repo_path,
             &reader,
@@ -5480,6 +5536,7 @@ pub(crate) fn handle_agent_wait_with_counter(
         ));
     }
 
+    refuse_cancelled()?;
     // Before the watcher is armed, so that two agents that begin to wait together see each other.
     let mut watch = WaitWatch::begin(&WaitRequest {
         repo_path: &a.repo_path,
@@ -5575,6 +5632,8 @@ pub(crate) fn handle_agent_wait_with_counter(
     let mut seen_gen = bus_lock.lock().map(|g| *g).unwrap_or(0);
 
     loop {
+        // Leaving drops `watch`, so an agent that went on is not seen as one that waits.
+        refuse_cancelled()?;
         let now = Instant::now();
         if now >= deadline {
             break;

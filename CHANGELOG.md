@@ -25,24 +25,34 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   tool schemas, memory files and system prompt a session shows, its model and permission
   mode, and every failed tool call with its kind of error. The text of none of these is
   stored in the ledger, and each repository has its own key. Steps from before this
-  version have no digests, and the answer says so.
+  version have no digests, and the answer says so. All of this is read from Claude Code
+  transcripts. A Codex transcript gives the model and whether a command failed, and other
+  hosts' sessions have none that Waylode reads, so their inputs are listed as not observed.
 - **Agents that wait only for each other are told.** `waylode_agent_wait` ends early, for
   one of them, when a group of agents can only be released by each other.
   `waylode_wait_graph` shows who waits for whom. Only waits that name somebody, by an
-  agent whose process proves who it is, are seen.
+  agent whose process proves who it is, are seen. A wait for answers to a message sent to
+  everyone names nobody.
 - **A handoff can carry limits**: the paths the receiver may edit, read-only, and an end
   time. They end when the work closes or the time passes, can only get narrower when the
-  work is handed on, and give the file claims back. They limit an agent and never
-  grant it anything. They hold for file edits in Claude Code, Codex and Cursor and for
-  the Waylode tools that write files, not for shell commands or in Antigravity, and the
-  offer's answer says so.
+  work is handed on, and stay in force when a Claude Code session goes on after `/clear`.
+  File claims that moved with the handoff go back to the offerer when it closes or, after
+  the time has passed, at the next change to any handoff; if the offerer has ended, they
+  are released. Limits never grant an agent anything. They hold for file edits in Claude
+  Code, Codex and Cursor and for the Waylode tools that write files, not for shell
+  commands or in Antigravity, and the offer's answer says so.
 - **Statements can be checked before others build on them.** A handoff or a result can
   carry up to 16 statements. Each is `unverified` until another session marks it with
   `waylode_statement_review`, and when one is refuted, everything derived from it reads
-  as tainted and the agents that received it get a note. `waylode_statements` lists them.
+  as tainted and the agents that received it get a note. Only the session that refuted one
+  can take that back; another needs evidence to verify it, and the agents are told of
+  that too. `waylode_statements` lists them.
 - **See which agents look stuck**, in every build, with `waylode_watchdog_status`: an agent
   that says it is working but has done nothing for 15 minutes, and a command that keeps
-  failing. It only reads. Advisories sent to agents stay a research prototype.
+  failing. In published builds only Claude Code agents are judged for the first, because
+  other hosts do not say whether an agent waits for a person; the answer's `reason` counts
+  the agents it could not judge. It only reads. Advisories sent to agents stay a research
+  prototype.
 
 ### Changed
 
@@ -52,13 +62,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   prompt and the campaign's log for the tool calls. The format is now
   `waylode-replay-bundle/v2`.
 - **Only the agent that accepted a handoff can move it or send its result**, apart from
-  the offerer cancelling it, or you. An agent accepting under a bare role name without
-  proof of who it is binds nobody, as before.
-- **Agents cannot edit the files that record handoffs, peers, statements and the trace
-  key** with their file tools.
+  the offerer cancelling it, or you. Once that agent has ended, another session of the
+  addressee can finish work that carries no limits. An agent accepting under a bare role
+  name without proof of who it is binds nobody, as before.
+- **Waylode's edit guard refuses edits to the files that record handoffs, peers, statements
+  and the trace key**, in Claude Code and Cursor. As with other protected files, a Claude
+  Code session in bypass permissions mode is told and not refused, and Codex patches and
+  Antigravity are not checked.
 
 ### Fixed
 
+- **A `waylode_agent_wait` that is cancelled in the agent ends at once.** It went on for up
+  to 45 seconds and could mark a message as read that the agent never saw.
+- **A secret that lies across the cut of a long output is redacted.** When the output of a
+  failed local CI step or a failed tool call was shortened, a part of a token at the cut
+  could be left in it.
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.

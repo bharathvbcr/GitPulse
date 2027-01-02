@@ -67,6 +67,19 @@ pub(super) fn input_set(inputs: &[(InputKind, Observed)], key: Option<&TraceKey>
     set
 }
 
+/// The inputs that a line showed and that could not be digested for want of a key:
+/// what an earlier line showed of them may not hold any more.
+pub(super) fn unread(
+    inputs: &[(InputKind, Observed)],
+    key: Option<&TraceKey>,
+) -> Vec<&'static str> {
+    inputs
+        .iter()
+        .filter(|(_, observed)| key.is_none() && matches!(observed, Observed::Hash(_)))
+        .map(|(kind, _)| kind.as_str())
+        .collect()
+}
+
 /// A host's id, when it has the form of one.
 pub(super) fn id_text(text: &str) -> Option<String> {
     Link::new(LinkKind::Prompt, text).map(|link| link.id)

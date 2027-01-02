@@ -5012,7 +5012,7 @@
         "type": "string"
       },
       "status": {
-        "description": "What the check found. 'unverified' takes an earlier verdict back",
+        "description": "What the check found. 'unverified' takes an earlier verdict back; a refutation only by the session that gave it, and others verify the statement instead",
         "enum": [
           "unverified",
           "verified",

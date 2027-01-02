@@ -159,9 +159,9 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **119 tool
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
 | `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |
 | `waylode_wait_graph` | An answer does not come: who waits for whom, and which agents wait only for each other (`deadlocks`, and who should write first) |
-| `waylode_statements`, `waylode_statement_review` | Before building on what another agent stated in a handoff or result: who checked it, and whether it rests on something refuted (`tainted`). A different session records `verified` or `refuted` with evidence; nobody can review their own |
+| `waylode_statements`, `waylode_statement_review` | Before building on what another agent stated in a handoff or result: who checked it, and whether it rests on something refuted (`tainted`). A different session records `verified` or `refuted` with evidence; nobody can review their own, and only who refuted a statement can take that back |
 | `waylode_failure_analysis`, `waylode_replay_outcome` | A step failed and the reason is not plain: ranked suspects with evidence and a list of what was not recorded. A suspect is not a proven cause until replays that change one input support it, and the second tool records those |
-| `waylode_watchdog_status` | An agent has gone quiet or repeats itself: stalls and retry loops, read-only. `no_data` means there was nothing to judge |
+| `waylode_watchdog_status` | An agent has gone quiet or repeats itself: stalls and retry loops, read-only. `no_data` means there was nothing to judge. In published builds only Claude Code agents are judged for stalls; `reason` counts the others |
 
 Prompts: `waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief` (legacy `gitpulse_*` prompt names also resolve).
 

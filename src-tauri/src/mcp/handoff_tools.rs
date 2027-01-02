@@ -550,9 +550,15 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
                     .or_else(|| record.worktree_path.clone()),
             })
             .map_err(CommandError::into_message)?;
+            let noted = agent_bus::note_claims_moved(
+                &a.repo_path,
+                &id,
+                &moved.moved_files,
+                &moved.moved_symbols,
+            );
             let mut moved = json!(moved);
             // The handoff is accepted and the claims moved, so this is no error of the call.
-            if let Err(error) = agent_bus::note_claims_moved(&a.repo_path, &id) {
+            if let Err(error) = noted {
                 moved["warning"] = json!(format!(
                     "the claims will not go back to their offerer on their own when the handoff ends: {}",
                     error.into_message()

@@ -28,6 +28,8 @@ export interface TraceStep {
 export interface FailedStep extends TraceStep {
   outcome: string;
   error_class: string | null;
+  /** Another step stopped it, so there is nothing of it to replay. */
+  never_ran: boolean;
 }
 
 export interface Suspect extends TraceStep {
@@ -154,6 +156,7 @@ export function parseFailureAnalysis(value: unknown): FailureAnalysis {
       ...traceStep(failure, "failure"),
       outcome: text(failure.outcome, "failure.outcome"),
       error_class: textOrNull(failure.error_class, "failure.error_class"),
+      never_ran: flag(failure.never_ran, "failure.never_ran"),
     },
     suspects: list(raw.suspects, "suspects", suspect),
     suspects_total: count(raw.suspects_total, "suspects_total"),

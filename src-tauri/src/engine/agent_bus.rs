@@ -690,6 +690,12 @@ pub struct AgentWorkHandoff {
     pub accepted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_session: Option<String>,
+    /// The process that session was recorded in, its pid and when it started: after `/clear` the
+    /// same agent has another session there, and another agent under its name has another process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_proc_start_ns: Option<u64>,
     /// The agent that ended or blocked it, and whether its process showed it to be that agent.
     /// Absent where a person or the clock did, and on records from before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -699,6 +705,12 @@ pub struct AgentWorkHandoff {
     /// Claims went to the receiver of this limited handoff and have not been given back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claims_moved: bool,
+    /// Which of `files` and `symbols` those are: what left the offerer's claims and was not the
+    /// receiver's already. Both empty beside `claims_moved` means that the record does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_symbols: Vec<String>,
     /// Set on what a read returns, never stored: the offer's time has passed and the next write
     /// closes it. A read does not change the file, so it says so instead.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
@@ -953,6 +965,12 @@ pub struct ClaimTransferResult {
     pub to_peer: String,
     pub transferred_files: Vec<String>,
     pub transferred_symbols: Vec<String>,
+    /// Those of them that left the sender's claims and were not the receiver's already. Not part of
+    /// the answer.
+    #[serde(skip)]
+    pub moved_files: Vec<String>,
+    #[serde(skip)]
+    pub moved_symbols: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3289,6 +3307,9 @@ struct BusClaimTransferOutcome {
     to_session_id: Option<String>,
     from_lane_remaining: Option<AgentLaneClaim>,
     to_lane: AgentLaneClaim,
+    /// What left the sender's claims and was not the receiver's already.
+    moved_files: Vec<String>,
+    moved_symbols: Vec<String>,
 }
 
 fn lane_matches_peer(
@@ -3398,6 +3419,7 @@ fn plan_lanes_claims_transfer_locked(
 
     // A renamed peer can have a lane under each of its ids, and any of them may hold the items.
     let mut remaining: Vec<AgentLaneClaim> = Vec::new();
+    let (mut moved_files, mut moved_symbols) = (BTreeSet::new(), BTreeSet::new());
     state.lanes.retain_mut(|lane| {
         if !lane_matches_peer(lane, from_peer, from_record) || is_anothers(lane, from_record) {
             return true;
@@ -3417,6 +3439,10 @@ fn plan_lanes_claims_transfer_locked(
         }
         let file_set: HashSet<&str> = files_clean.iter().map(String::as_str).collect();
         let sym_set: HashSet<&str> = symbols_clean.iter().map(String::as_str).collect();
+        let files = lane.claimed_files.iter();
+        moved_files.extend(files.filter(|f| file_set.contains(f.as_str())).cloned());
+        let symbols = lane.claimed_symbols.iter();
+        moved_symbols.extend(symbols.filter(|s| sym_set.contains(s.as_str())).cloned());
         lane.claimed_files
             .retain(|f| !file_set.contains(f.as_str()));
         lane.claimed_symbols
@@ -3446,6 +3472,12 @@ fn plan_lanes_claims_transfer_locked(
         .lanes
         .iter()
         .position(|l| lane_matches_peer(l, to_peer, to_record) && !is_anothers(l, to_record));
+    for lane in &state.lanes {
+        if lane_matches_peer(lane, to_peer, to_record) && !is_anothers(lane, to_record) {
+            moved_files.retain(|f| !lane.claimed_files.contains(f));
+            moved_symbols.retain(|s| !lane.claimed_symbols.contains(s));
+        }
+    }
     let existing_to_wt = to_idx
         .and_then(|i| state.lanes[i].worktree_path.clone())
         .filter(|s| !s.trim().is_empty());
@@ -3557,6 +3589,8 @@ fn plan_lanes_claims_transfer_locked(
             to_session_id: to_sid,
             from_lane_remaining,
             to_lane,
+            moved_files: moved_files.into_iter().collect(),
+            moved_symbols: moved_symbols.into_iter().collect(),
         },
     })
 }
@@ -3701,6 +3735,8 @@ pub fn transfer_claims_atomic(
     let to_wt_out = Some(bus_outcome.to_worktree.clone());
     let from_remaining_out = bus_outcome.from_lane_remaining.clone();
     let to_lane_out = bus_outcome.to_lane.clone();
+    let moved_files = bus_outcome.moved_files.clone();
+    let moved_symbols = bus_outcome.moved_symbols.clone();
     let (dirty_files_warning, file_claims_updated) =
         finish_claim_transfer_unlocked(&repo, bus_outcome, &files_clean, now);
     let file_claims_updated = file_claims_updated?;
@@ -3711,6 +3747,8 @@ pub fn transfer_claims_atomic(
         to_peer: to_lane_out.agent_id.clone(),
         transferred_files: files_clean,
         transferred_symbols: symbols_clean,
+        moved_files,
+        moved_symbols,
         from_worktree: from_wt_out,
         to_worktree: to_wt_out,
         dirty_files_warning,
@@ -9068,9 +9106,13 @@ pub fn create_work_handoff(
             authority,
             accepted_by: None,
             accepted_session: None,
+            accepted_pid: None,
+            accepted_proc_start_ns: None,
             closed_by_peer: None,
             closed_by_proven: None,
             claims_moved: false,
+            moved_files: Vec::new(),
+            moved_symbols: Vec::new(),
             lapsed: false,
             thread_key: thread_key.clone(),
             // The widest there is, until the offer row gives the real one.
@@ -9222,11 +9264,17 @@ pub fn transition_work_handoff_as(
         };
 
         let mut accepter = None;
+        let mut accepted_in = None;
         if origin == MessageOrigin::Agent {
             let peers_state: PeersState =
                 read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
             authorize_handoff_actor(&state.handoffs[idx], &peers_state.peers, who, next_status)?;
             accepter = authority::accepter_named(&peers_state.peers, &actor);
+            accepted_in = who
+                .session_id
+                .as_deref()
+                .filter(|_| who.proven)
+                .and_then(|session| authority::process_of_session(&peers_state.peers, session));
         } else if next_status == HandoffStatus::Accepted && state.handoffs[idx].authority.is_some()
         {
             return Err(CommandError::from(format!(
@@ -9290,6 +9338,17 @@ pub fn transition_work_handoff_as(
         if next_status == HandoffStatus::Accepted && origin == MessageOrigin::Agent {
             updated.accepted_by = accepter;
             updated.accepted_session = who.session_id.clone().filter(|_| who.proven);
+            updated.accepted_pid = accepted_in.map(|(pid, _)| pid);
+            updated.accepted_proc_start_ns = accepted_in.map(|(_, start)| start);
+        }
+        let transfers = next_status == HandoffStatus::Accepted
+            && updated.transfer_claims
+            && (!updated.files.is_empty() || !updated.symbols.is_empty());
+        if transfers && updated.authority.is_some() {
+            // The most there can be, until the transfer says what really moved.
+            updated.claims_moved = true;
+            updated.moved_files = updated.files.clone();
+            updated.moved_symbols = updated.symbols.clone();
         }
         // Settled before the update is posted and the claims move: a refused one leaves nothing
         // behind.
@@ -9326,10 +9385,7 @@ pub fn transition_work_handoff_as(
             .as_deref()
             .filter(|_| updated.authority.is_some())
             .unwrap_or(&updated.to_peer);
-        let planned_transfer = if next_status == HandoffStatus::Accepted
-            && updated.transfer_claims
-            && (!updated.files.is_empty() || !updated.symbols.is_empty())
-        {
+        let planned_transfer = if transfers {
             Some(plan_lanes_claims_transfer_locked(
                 &lanes_dir,
                 repo_path,
@@ -9350,7 +9406,15 @@ pub fn transition_work_handoff_as(
             .map(PlannedClaimTransfer::write)
             .transpose()?;
         updated.seq = msg.seq;
-        updated.claims_moved |= bus_transfer.is_some() && updated.authority.is_some();
+        if let Some(moved) = bus_transfer
+            .as_ref()
+            .filter(|_| updated.authority.is_some())
+        {
+            updated.moved_files = moved.moved_files.clone();
+            updated.moved_symbols = moved.moved_symbols.clone();
+            updated.claims_moved =
+                !(updated.moved_files.is_empty() && updated.moved_symbols.is_empty());
+        }
         for stored in &mut state.handoffs {
             if stored.handoff_id == clean_id {
                 *stored = updated.clone();
@@ -9358,7 +9422,7 @@ pub fn transition_work_handoff_as(
         }
         let returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
         if let Some(stored) = state.handoffs.iter().find(|h| h.handoff_id == clean_id) {
-            updated.claims_moved = stored.claims_moved;
+            updated = stored.clone();
         }
 
         let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
@@ -9427,9 +9491,17 @@ pub fn transition_work_handoff_as(
     Ok((handoff, msg))
 }
 
-/// Remembers that the claims of the limited handoff `handoff_id` were moved to its receiver after
-/// it was accepted, so that they come back as those of an accept do.
-pub(crate) fn note_claims_moved(repo_path: &str, handoff_id: &str) -> Result<(), CommandError> {
+/// Remembers which claims of the limited handoff `handoff_id` were moved to its receiver after it
+/// was accepted, so that they come back as those of an accept do.
+pub(crate) fn note_claims_moved(
+    repo_path: &str,
+    handoff_id: &str,
+    files: &[String],
+    symbols: &[String],
+) -> Result<(), CommandError> {
+    if files.is_empty() && symbols.is_empty() {
+        return Ok(());
+    }
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
@@ -9444,6 +9516,8 @@ pub(crate) fn note_claims_moved(repo_path: &str, handoff_id: &str) -> Result<(),
             return Ok(());
         };
         handoff.claims_moved = true;
+        handoff.moved_files = files.to_vec();
+        handoff.moved_symbols = symbols.to_vec();
         let bytes = encode_handoffs(&handoffs_path, &mut state, handoff_id)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
@@ -9603,7 +9677,7 @@ pub fn record_handoff_result(
             updated.updated_at_ms = now;
             state.handoffs[idx] = updated.clone();
             returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
-            updated.claims_moved = state.handoffs[idx].claims_moved;
+            updated = state.handoffs[idx].clone();
             let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))

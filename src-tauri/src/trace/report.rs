@@ -9,7 +9,9 @@
 //! - `available`: false when there is no ledger to look in, so the answer is no evidence that
 //!   nothing failed;
 //! - `note`: why there is nothing to show, or that the step is not recorded as failed; else null;
-//! - `failure`: `{step, at, session_id, subagent_id, label, outcome, error_class, inputs}` or null;
+//! - `failure`: `{step, at, session_id, subagent_id, label, outcome, error_class, never_ran,
+//!   inputs}` or null; `never_ran` is a campaign step that another one stopped, of which there is
+//!   nothing to replay;
 //! - `suspects`: best first, each `{category, step, at, session_id, label, confidence, status,
 //!   evidence, evidence_total, swap}`, and `suspects_total`;
 //! - `first_divergence`: `{step, at, session_id, label, reason}` or null;
@@ -19,10 +21,11 @@
 //!
 //! `step` is a link, such as `event:01J...` or `statement:s-1`, and is what [`record_replay`] takes.
 
-use super::analyze::{analyze, Category, Outcome, Step};
+use super::analyze::{analyze, suspected_steps, Category, ErrorClass, Outcome, Step, MAX_SUSPECTS};
 use super::collect::{collect, Collected, Target};
 use super::links::{self, Link};
 use super::trials::{self, is_label, Summary, Trial, Verdict};
+use crate::campaigns::FailureStage;
 use crate::engine::git_cli::{validate_repo, validate_repo_git_safe};
 use crate::ipc_error::CommandError;
 use crate::ledger::{self, ActorKind, Draft};
@@ -76,13 +79,23 @@ fn answer(repo: &str, collected: Collected) -> Value {
                 "truncated": false,
             })
         }
-        Collected::Failure { trace, trials, cut } => (trace, trials, cut),
+        Collected::Failure {
+            trace, trials, cut, ..
+        } => (trace, trials, cut),
     };
     let analysis = analyze(&trace, &trials);
-    let note = match analysis.failure.as_ref().map(|step| step.outcome) {
-        Some(Outcome::Failed) => None,
-        Some(Outcome::Ok) => Some("this step is recorded as passed"),
-        Some(Outcome::Unknown) => Some("no result is recorded for this step"),
+    let cancelled = Some(ErrorClass::Stage(FailureStage::Cancelled));
+    let note = match analysis
+        .failure
+        .as_ref()
+        .map(|step| (step.outcome, step.error_class))
+    {
+        Some((Outcome::Failed, _)) => None,
+        Some((Outcome::Ok, _)) => Some("this step is recorded as passed"),
+        Some((Outcome::Unknown, class)) if class == cancelled => {
+            Some("this step was cancelled, so it has no result")
+        }
+        Some((Outcome::Unknown, _)) => Some("no result is recorded for this step"),
         None => Some("the steps behind this failure could not be read"),
     };
     let failure = analysis.failure.as_ref().map(|step| {
@@ -90,6 +103,7 @@ fn answer(repo: &str, collected: Collected) -> Value {
         shown["subagent_id"] = json!(step.subagent);
         shown["outcome"] = step.outcome.as_str().into();
         shown["error_class"] = json!(step.error_class.map(|class| class.as_str()));
+        shown["never_ran"] = step.never_ran.into();
         shown["inputs"] = step.inputs.to_json();
         shown
     });
@@ -160,7 +174,10 @@ fn shown_trials(summary: &Summary) -> Value {
     })
 }
 
-/// Records how one replay of a failure went, and answers with what the replays say so far.
+/// Records how one replay of a failure went, and answers with what the replays say so far, what was
+/// not seen (`gaps`, `gaps_total`) and whether a list or a read was cut (`truncated`). One that could
+/// not count is refused: a run that is recorded already or can't be told from such a one, and a
+/// change that could be that of several suspects.
 pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
     let changed = Category::parse(&t.changed)
         .ok_or_else(|| format!("changed {:?} is not a category of a suspect", t.changed))?;
@@ -182,8 +199,13 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
     let target = Target::parse(&t.failure)?;
     let repo = validate_repo(repo_path).map_err(CommandError::into_message)?;
     let repo = repo.to_string_lossy();
-    let (trace, mut trials) = match collect(&repo, target)? {
-        Collected::Failure { trace, trials, .. } => (trace, trials),
+    let (trace, mut trials, trials_cut, cut) = match collect(&repo, target)? {
+        Collected::Failure {
+            trace,
+            trials,
+            trials_cut,
+            cut,
+        } => (trace, trials, trials_cut, cut),
         Collected::Nothing { note, .. } => return Err(note),
     };
     let failed = trace.steps.iter().find(|step| step.id == trace.failure);
@@ -197,6 +219,12 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
         None => return Err(format!("{} could not be read", trace.failure)),
         Some(Outcome::Failed | Outcome::Unknown) => {}
     }
+    if failed.is_some_and(|step| step.never_ran) {
+        return Err(format!(
+            "{} never ran, so there is nothing of it to replay; ask about the step that stopped it",
+            trace.failure
+        ));
+    }
     if let Some(step) = &step {
         if !trace.steps.iter().any(|known| known.is(step)) {
             return Err(format!("{step} is not a step behind {}", trace.failure));
@@ -207,6 +235,33 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
             "run {:?} is already recorded for this failure; each run counts once",
             t.run
         ));
+    }
+    if trials_cut {
+        return Err(format!(
+            "not every replay of {} could be read, so whether run {:?} is already recorded is not known; nothing was recorded",
+            trace.failure, t.run
+        ));
+    }
+    if !t.baseline && step.is_none() {
+        let steps = suspected_steps(&trace, changed);
+        if steps.len() > 1 {
+            let shown: Vec<String> = steps
+                .iter()
+                .take(MAX_SUSPECTS)
+                .map(ToString::to_string)
+                .collect();
+            let more = match steps.len() - shown.len() {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            return Err(format!(
+                "{} suspects of {} are {}, so step has to name the one that was changed: {}{more}",
+                steps.len(),
+                trace.failure,
+                changed.as_str(),
+                shown.join(", ")
+            ));
+        }
     }
 
     let trial = Trial {
@@ -247,6 +302,9 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
         "failure": trace.failure.to_string(),
         "recorded": recorded,
         "trials": analysis.trials.iter().map(shown_trials).collect::<Vec<_>>(),
+        "gaps": analysis.gaps,
+        "gaps_total": analysis.gaps_total,
+        "truncated": analysis.truncated || cut,
     }))
 }
 

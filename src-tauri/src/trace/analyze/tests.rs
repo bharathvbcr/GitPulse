@@ -711,3 +711,267 @@ fn a_failure_that_is_not_in_the_trace_is_said_to_be_missing() {
     assert!(analysis.failure.is_none() && analysis.suspects.is_empty());
     assert!(analysis.gaps[0].contains("event:gone"));
 }
+
+/// Steps of `A`, numbered by their place: a passed, failed or unread command each.
+fn run_of(steps: &[(&str, Outcome)]) -> Vec<Step> {
+    (1..)
+        .zip(steps)
+        .map(|(n, (label, outcome))| step(n, label, *outcome))
+        .collect()
+}
+
+fn mode_changes_at(steps: &mut [Step], at: u64) {
+    for step in steps {
+        let mode = if step.at_ms < at * 1000 {
+            "plan"
+        } else {
+            "edit"
+        };
+        step.inputs = inputs(&[(InputKind::PermissionMode, mode)]);
+    }
+}
+
+fn edit_by(n: u64, session: &str, subagent: Option<&str>) -> Step {
+    let mut edit = step(n, "Edit: lib.rs", Outcome::Ok);
+    edit.session = Some(session.into());
+    edit.subagent = subagent.map(str::to_string);
+    edit.changes_code = true;
+    edit
+}
+
+#[test]
+fn what_steps_passed_on_since_comes_after_what_nothing_passed_on() {
+    let mut steps = run_of(&[("Bash: ls", Outcome::Ok); 50]);
+    mode_changes_at(&mut steps, 5);
+    steps[49].outcome = Outcome::Failed;
+    steps[49].error_class = Some(ErrorClass::CommandFailed);
+    let mut edit = edit_by(49, "B", None);
+    edit.id = link("event:edit");
+    edit.at_ms += 1;
+    steps.push(edit);
+    let analysis = read(steps, "event:e0050");
+    let (permission, code) = (Category::Permission, Category::Code);
+    assert_eq!(
+        summary(&analysis)[..2],
+        [
+            (code, "event:edit".to_string(), Confidence::Medium),
+            (permission, "event:e0005".to_string(), Confidence::Medium),
+        ]
+    );
+    // It is still the earliest step where a tracked input changed.
+    assert_eq!(
+        analysis.first_divergence.expect("one").0.id,
+        link("event:e0005")
+    );
+}
+
+#[test]
+fn an_edit_since_the_same_command_passed_is_suspected_although_another_command_passed_after_it() {
+    let commands = [
+        ("Bash: cargo test", Outcome::Ok),
+        ("", Outcome::Ok),
+        ("Bash: ls", Outcome::Ok),
+        ("Bash: cargo test", Outcome::Failed),
+    ];
+    let mut steps = run_of(&commands);
+    steps[1] = edit_by(2, "B", None);
+    steps[3].error_class = Some(ErrorClass::CommandFailed);
+    let analysis = read(steps.clone(), "event:e0004");
+    let edit = (Category::Code, "event:e0002".to_string(), Confidence::Low);
+    assert_eq!(summary(&analysis)[0], edit);
+    assert!(analysis.suspects[0].evidence[0].contains("after this command last passed"));
+    assert!(analysis.suspects[0].swap.contains("event:e0001"));
+    let trace = trace(steps.clone(), "event:e0004");
+    assert_eq!(window(&trace), Some((1000, 4000)));
+
+    // One that came after the last pass is a better suspect and does not hide the other.
+    let mut late = edit_by(3, "C", None);
+    late.id = link("event:late");
+    late.at_ms += 1;
+    steps.push(late);
+    let analysis = read(steps, "event:e0004");
+    let first = (Category::Code, "event:late".to_string(), Confidence::Medium);
+    assert_eq!(summary(&analysis)[..2], [first, edit]);
+    assert!(analysis.suspects[0].swap.contains("event:e0003"));
+}
+
+#[test]
+fn an_edit_by_another_subagent_or_the_parent_of_the_session_is_suspected() {
+    for (failing, editing) in [
+        (Some("a"), Some("b")),
+        (None, Some("b")),
+        (Some("a"), None),
+        (Some("a"), Some("a")),
+    ] {
+        let mut steps = run_of(&[
+            ("Bash: cargo test", Outcome::Ok),
+            ("", Outcome::Ok),
+            ("Bash: cargo test", Outcome::Failed),
+        ]);
+        for step in &mut steps {
+            step.subagent = failing.map(str::to_string);
+        }
+        steps[1] = edit_by(2, "A", editing);
+        steps[2].error_class = Some(ErrorClass::CommandFailed);
+        let found = summary(&read(steps, "event:e0003"));
+        let edit = (
+            Category::Code,
+            "event:e0002".to_string(),
+            Confidence::Medium,
+        );
+        assert_eq!(
+            found.contains(&edit),
+            failing != editing,
+            "{failing:?} {editing:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unchanged_record_of_loaded_tools_does_not_clear_the_schemas() {
+    let record = || {
+        let mut set = InputSet::default();
+        set.digest(&TraceKey::fixed(1), InputKind::ToolSchema, &[b"same"]);
+        InForce::of(ShownBy::LoadedTools, &set)
+    };
+    let is_said = |analysis: &Analysis| {
+        let said = "seen only as the record of loaded tools";
+        analysis.gaps.iter().any(|gap| gap.contains(said))
+    };
+    let bad = pair(ErrorClass::SchemaValidation, record(), record());
+    let medium = Some(Confidence::Medium);
+    assert_eq!(confidence(&bad, Category::ToolSchema), medium);
+    assert_eq!(confidence(&bad, Category::ToolCall), medium);
+    assert!(is_said(&bad), "{:?}", bad.gaps);
+    // It is no gap of a failure that the tools do not explain, or when the schemas were seen.
+    assert!(!is_said(&pair(
+        ErrorClass::CommandFailed,
+        record(),
+        record()
+    )));
+    assert!(!is_said(&pair(
+        ErrorClass::SchemaValidation,
+        all_same(),
+        all_same()
+    )));
+}
+
+#[test]
+fn memory_that_one_kind_of_record_no_longer_shows_is_a_gap() {
+    let mut before = inputs(&[(InputKind::Memory, "rules")]);
+    let mut saved = InputSet::default();
+    saved.digest(&TraceKey::fixed(1), InputKind::Memory, &[b"saved"]);
+    before.show(ShownBy::SavedMemory, &saved);
+    let mut after = before.clone();
+    after.forget(InputKind::Memory, ShownBy::SavedMemory);
+    let analysis = pair(ErrorClass::Other, before, after);
+    let said = "input memory as cowork_memory_context shows it was not observed at the failed step";
+    assert!(
+        analysis.gaps.iter().any(|gap| gap == said),
+        "{:?}",
+        analysis.gaps
+    );
+}
+
+#[test]
+fn a_result_that_was_too_large_points_to_the_call_before_the_prompt() {
+    let same = (all_same(), all_same());
+    for (before, after) in [same, (InForce::default(), InForce::default())] {
+        let analysis = pair(ErrorClass::ContextLimit, before, after);
+        let (category, _, first) = summary(&analysis)[0].clone();
+        assert_eq!((category, first), (Category::ToolCall, Confidence::High));
+        assert!(confidence(&analysis, Category::Prompt) < Some(Confidence::High));
+        assert!(analysis.suspects[0].swap.contains("corrected arguments"));
+    }
+}
+
+#[test]
+fn a_failed_step_that_nothing_passed_after_is_a_weak_suspect() {
+    let read = |between: &[(&str, Outcome)]| {
+        let mut steps = vec![
+            ("Bash: ls", Outcome::Ok),
+            ("Bash: npm install", Outcome::Failed),
+        ];
+        steps.extend(between);
+        steps.push(("Bash: npm test", Outcome::Failed));
+        let failure = format!("event:e{:04}", steps.len());
+        read(run_of(&steps), &failure)
+    };
+    let install = (
+        Category::ToolCall,
+        "event:e0002".to_string(),
+        Confidence::Low,
+    );
+    let analysis = read(&[]);
+    assert_eq!(summary(&analysis), [install.clone()]);
+    assert!(analysis.suspects[0].evidence[0].contains("(1 failed steps)"));
+    assert!(analysis.first_divergence.is_none());
+    // The earliest of several, and none that a step passed after.
+    let analysis = read(&[("Bash: npm ci", Outcome::Failed)]);
+    assert_eq!(summary(&analysis), [install]);
+    assert!(analysis.suspects[0].evidence[0].contains("(2 failed steps)"));
+    assert!(read(&[("Bash: ls", Outcome::Ok)]).suspects.is_empty());
+}
+
+#[test]
+fn a_model_that_was_asked_for_and_then_answered_is_one_change() {
+    let model = |by, name: &str| {
+        let mut set = InputSet::default();
+        set.plain(InputKind::Model, name);
+        (by, set)
+    };
+    let mut in_force = InForce::default();
+    let mut steps = run_of(&[
+        ("Bash: a", Outcome::Ok),
+        ("inputs seen: model", Outcome::Unknown),
+        ("model in use: two", Outcome::Unknown),
+        ("Bash: b", Outcome::Ok),
+        ("model in use: three", Outcome::Unknown),
+        ("Bash: c", Outcome::Failed),
+    ]);
+    let shown = [
+        Some(model(ShownBy::Response, "one")),
+        Some(model(ShownBy::Model, "asked-two")),
+        Some(model(ShownBy::Response, "two")),
+        None,
+        Some(model(ShownBy::Response, "three")),
+        None,
+    ];
+    in_force.show(ShownBy::Model, &model(ShownBy::Model, "asked-one").1);
+    for (step, shown) in steps.iter_mut().zip(shown) {
+        if let Some((by, set)) = shown {
+            in_force.show(by, &set);
+        }
+        step.inputs = in_force.clone();
+    }
+    let of_the_model = |steps: Vec<Step>, failure: &str| -> Vec<String> {
+        summary(&read(steps, failure))
+            .into_iter()
+            .map(|(category, step, _)| {
+                assert_eq!(category, Category::Model);
+                step
+            })
+            .collect()
+    };
+    // The host went to the third one by itself after a step had passed on the second.
+    assert_eq!(
+        of_the_model(steps.clone(), "event:e0006"),
+        ["event:e0005", "event:e0002"]
+    );
+    steps.truncate(4);
+    steps[3].outcome = Outcome::Failed;
+    assert_eq!(of_the_model(steps, "event:e0004"), ["event:e0002"]);
+}
+
+#[test]
+fn baselines_alone_are_about_no_suspect() {
+    let trace = trace(refuted(), "event:e0003");
+    let analysis = analyze(&trace, &replays_of(Category::Statement, None, 0, 3));
+    assert!(!analysis.gaps.iter().any(|gap| gap.contains("replays")));
+    assert_eq!(
+        suspected_steps(&trace, Category::Statement).len(),
+        2,
+        "{:?}",
+        summary(&analysis)
+    );
+}

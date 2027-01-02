@@ -627,7 +627,12 @@ pub(super) fn step_draft(sup: &CampaignDagSupervisor, index: usize) -> Option<Dr
     let mut detail = json!({
         "campaign_id": sup.dag.id,
         "node_id": node.id,
-        "failure_stage": evidence.and_then(|e| e.failure_stage),
+        // A step that was cancelled before it kept any evidence did not fail either.
+        "failure_stage": if node.status == NodeStatus::Cancelled {
+            Some(FailureStage::Cancelled)
+        } else {
+            evidence.and_then(|e| e.failure_stage)
+        },
         "session_id": evidence.and_then(|e| e.session_id.as_deref()),
         "inputs": InputSet::from_json(&inputs).to_json(),
     });

@@ -1972,10 +1972,13 @@ const NPM_CI_ENV: &[(&str, &str)] = &[
     ("CI", "1"),
 ];
 
+/// The end of a step's output. Redacted first: a secret that lies across the
+/// cut is no longer recognised as one, and a campaign keeps this text.
 fn output_tail(stdout: &[u8], stderr: &[u8]) -> String {
     let mut combined = stdout.to_vec();
     combined.extend_from_slice(stderr);
-    crate::engine::process::byte_tail(&combined, OUTPUT_TAIL_BYTES)
+    let combined = crate::ledger::redact::full_text(&String::from_utf8_lossy(&combined));
+    crate::engine::process::byte_tail(combined.as_bytes(), OUTPUT_TAIL_BYTES)
         .lines()
         .collect::<Vec<_>>()
         .join("\n")
@@ -3252,6 +3255,35 @@ mod tests {
         let prefix = "é".repeat(5000); // 2 bytes each, 10000 bytes total
         let split_tail = output_tail(prefix.as_bytes(), b"");
         assert!(!split_tail.starts_with('\u{FFFD}'));
+    }
+
+    /// A cut made first would leave the end of a token, which no pattern knows,
+    /// or the body of a key without the line that says what it is.
+    #[test]
+    fn a_secret_across_the_cut_is_not_in_the_detail_of_a_failed_step() {
+        let detail_of = |before: &str, after: usize| {
+            let stdout = format!("{}\n{before}{}", "x".repeat(5000), "y".repeat(after));
+            let r = step_result(&step(), Ok(captured(false, 1, &stdout, "")), 5);
+            assert!(r.detail.ends_with("yyyy"), "the end of the output is kept");
+            r.detail
+        };
+        let body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let leaks = |detail: &str| (0..=body.len() - 12).any(|i| detail.contains(&body[i..i + 12]));
+        let token = format!("ghp_{body} ");
+        for kept in 0..=token.len() {
+            let detail = detail_of(&token, OUTPUT_TAIL_BYTES - kept);
+            assert!(!leaks(&detail), "{kept} bytes of it after the cut");
+        }
+
+        let key = format!(
+            "{}\n{body}\n{}\n",
+            concat!("-----BEGIN RSA PRIVATE", " KEY-----"),
+            concat!("-----END RSA PRIVATE", " KEY-----")
+        );
+        for kept in 0..=key.len() {
+            let detail = detail_of(&key, OUTPUT_TAIL_BYTES - kept);
+            assert!(!leaks(&detail), "{kept} bytes of it after the cut");
+        }
     }
 
     #[test]

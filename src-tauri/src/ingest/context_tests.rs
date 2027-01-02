@@ -376,6 +376,19 @@ fn without_a_key_the_row_is_recorded_and_says_what_is_missing() {
     assert_eq!(set.key_id(), None);
 }
 
+/// What the line showed is there, so the value before it must not be taken for the one in force.
+#[test]
+fn a_row_names_the_inputs_it_could_not_digest_and_only_those() {
+    for (f, expected) in [
+        (Fixture::without_git(), json!(["prompt"])),
+        (Fixture::new(), Value::Null),
+    ] {
+        f.write("slug/S1.jsonl", &[f.prompt("u1", 1, "P1", "go on")]);
+        assert_eq!(f.pass().recorded, 1);
+        assert_eq!(detail(&f.rows("session.context")[0])["unread"], expected);
+    }
+}
+
 #[test]
 fn a_transcript_that_shows_no_digested_input_makes_no_key() {
     let f = Fixture::new();

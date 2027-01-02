@@ -279,7 +279,9 @@ impl InForce {
         all
     }
 
-    /// Takes what a later record showed over what the same kind of record showed before.
+    /// Takes what a later record showed over what the same kind of record showed before. The model a
+    /// response names is kept beside the one that was asked for and does not stand in for it: the two
+    /// can be spelled apart.
     pub fn show(&mut self, by: ShownBy, later: &InputSet) {
         if later.seen.keys().any(|kind| !kind.is_plain()) && later.key_id != self.key_id {
             // Digests of two keys cannot be compared, so the older ones are no longer evidence.
@@ -289,7 +291,24 @@ impl InForce {
         }
         for (kind, value) in &later.seen {
             self.seen.insert((*kind, by), value.clone());
-            self.last.insert(*kind, by);
+            if by == ShownBy::Response {
+                self.last.entry(*kind).or_insert(by);
+            } else {
+                self.last.insert(*kind, by);
+            }
+        }
+    }
+
+    /// Drops what `by` showed of `kind`: a later record of it could not be read, so the value may not
+    /// be in force any more.
+    pub fn forget(&mut self, kind: InputKind, by: ShownBy) {
+        self.seen.remove(&(kind, by));
+        if self.last.get(&kind) == Some(&by) {
+            let other = self.sources().find(|(k, _)| *k == kind);
+            match other {
+                Some((_, other)) => self.last.insert(kind, other),
+                None => self.last.remove(&kind),
+            };
         }
     }
 
@@ -297,6 +316,12 @@ impl InForce {
     #[must_use]
     pub fn get(&self, kind: InputKind) -> Option<&str> {
         let by = *self.last.get(&kind)?;
+        self.get_by(kind, by)
+    }
+
+    /// The value of `kind` that `by` showed last.
+    #[must_use]
+    pub fn get_by(&self, kind: InputKind, by: ShownBy) -> Option<&str> {
         self.seen.get(&(kind, by)).map(String::as_str)
     }
 
@@ -395,6 +420,47 @@ mod tests {
         rekeyed.digest(&TraceKey::fixed(2), InputKind::Prompt, &[b"x"]);
         later.show(ShownBy::Prompt, &rekeyed);
         assert_eq!(later.get(kind), None, "a digest of the old key");
+    }
+
+    #[test]
+    fn what_could_not_be_read_again_is_no_longer_in_force() {
+        let key = TraceKey::fixed(1);
+        let memory = |text: &str| {
+            let mut set = InputSet::default();
+            set.digest(&key, InputKind::Memory, &[text.as_bytes()]);
+            set
+        };
+        let (kind, rules, saved) = (
+            InputKind::Memory,
+            ShownBy::Instructions,
+            ShownBy::SavedMemory,
+        );
+        let mut inputs = InForce::of(saved, &memory("saved"));
+        inputs.show(rules, &memory("rules"));
+        let before = inputs.clone();
+        inputs.forget(kind, rules);
+        assert_eq!(inputs.same_by(&before, kind, rules), None);
+        assert_eq!(inputs.get(kind), before.get_by(kind, saved));
+        inputs.forget(kind, saved);
+        assert_eq!(inputs.get(kind), None);
+        assert!(inputs.is_empty());
+    }
+
+    #[test]
+    fn the_model_a_response_names_does_not_stand_in_for_the_one_asked_for() {
+        let model = |name: &str| {
+            let mut set = InputSet::default();
+            set.plain(InputKind::Model, name);
+            set
+        };
+        let kind = InputKind::Model;
+        let mut inputs = InForce::of(ShownBy::Response, &model("one"));
+        assert_eq!(inputs.get(kind), Some("one"));
+        inputs.show(ShownBy::Model, &model("asked"));
+        let before = inputs.clone();
+        inputs.show(ShownBy::Response, &model("two"));
+        assert_eq!(inputs.get(kind), Some("asked"));
+        assert_eq!(before.same(&inputs, kind), Some(false));
     }
 
     #[test]

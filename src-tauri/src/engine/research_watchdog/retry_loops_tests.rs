@@ -46,6 +46,12 @@ fn ran(id: i64, command: &str, detail: Value) -> LedgerEvent {
     row(id, 100 - id.unsigned_abs(), COMMAND, command, detail)
 }
 
+/// A failure of the last few minutes: with no peer, an older loop is left out.
+fn just_failed(id: i64, command: &str) -> LedgerEvent {
+    let detail = json!({ "result": "error" });
+    row(id, 10 - id.unsigned_abs(), COMMAND, command, detail)
+}
+
 /// How often each command still fails at the end of `rows`.
 fn still_failing(rows: &[LedgerEvent]) -> Vec<(String, u32)> {
     tail_of(rows, NOW)
@@ -99,15 +105,15 @@ fn peer(state: &str, liveness: &str) -> ReconciledPeer {
 
 #[test]
 fn a_command_that_fails_three_times_in_a_row_is_a_loop() {
-    let two = [failed(1, "cargo test"), failed(2, "cargo test")];
+    let two = [just_failed(1, "cargo test"), just_failed(2, "cargo test")];
     let scan = scan_rows(&two, &[]);
     assert!(scan.findings.is_empty());
     assert_eq!(scan.detector.status, DetectorStatus::Ok);
 
     let three = [
-        failed(1, "cargo test"),
-        failed(2, "cargo test"),
-        failed(3, "cargo test"),
+        just_failed(1, "cargo test"),
+        just_failed(2, "cargo test"),
+        just_failed(3, "cargo test"),
     ];
     let scan = scan_rows(&three, &[]);
     assert_eq!(scan.detector.status, DetectorStatus::Findings);
@@ -125,7 +131,7 @@ fn a_command_that_fails_three_times_in_a_row_is_a_loop() {
     assert!(finding.evidence.contains(&"event=ulid-3".to_string()));
 
     // One loop keeps its fingerprint while it grows.
-    let more: Vec<LedgerEvent> = (1..=6).map(|id| failed(id, "cargo test")).collect();
+    let more: Vec<LedgerEvent> = (1..=6).map(|id| just_failed(id, "cargo test")).collect();
     let grown = scan_rows(&more, &[]);
     assert_eq!(grown.findings[0].fingerprint, finding.fingerprint);
     assert_eq!(grown.findings[0].severity, WatchdogSeverity::Critical);
@@ -240,9 +246,9 @@ fn subagents_that_each_fail_once_are_not_a_loop() {
             json!({ "result": "error", "subagent_id": agent }),
         )
     };
-    assert!(scan_rows(&[of(1, "a"), of(2, "b"), of(3, "c")], &[])
-        .findings
-        .is_empty());
+    let working = [peer("working", "live")];
+    let scan = scan_rows(&[of(1, "a"), of(2, "b"), of(3, "c")], &working);
+    assert!(scan.findings.is_empty());
     // An edit by one of them may be the fix for all.
     let mut rows = vec![of(1, "a"), of(2, "a")];
     rows.push(row(3, 97, EDIT, "/r/a.rs", json!({ "subagent_id": "b" })));
@@ -308,7 +314,8 @@ fn old_failures_that_were_read_in_today_are_no_loop() {
             old
         })
         .collect();
-    let scan = scan_rows(&rows, &[]);
+    let working = [peer("working", "live")];
+    let scan = scan_rows(&rows, &working);
     assert!(scan.findings.is_empty(), "{:?}", scan.findings);
     assert_eq!(scan.detector.status, DetectorStatus::NoData);
     // Nor are failures nobody knows the time of.
@@ -321,7 +328,7 @@ fn old_failures_that_were_read_in_today_are_no_loop() {
             )
         })
         .collect();
-    assert!(scan_rows(&untimed, &[]).findings.is_empty());
+    assert!(scan_rows(&untimed, &working).findings.is_empty());
 }
 
 #[test]
@@ -345,6 +352,27 @@ fn the_loop_of_an_agent_that_has_stopped_is_left_out_and_counted() {
     assert_eq!(scan.findings.len(), 1);
     assert_eq!(scan.findings[0].subject_id, "claude:s");
     assert_eq!(scan.findings[0].branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn an_old_loop_of_a_session_without_a_peer_is_left_out_and_counted() {
+    let old: Vec<LedgerEvent> = (1..=3).map(|id| failed(id, "cargo test")).collect();
+    let scan = scan_rows(&old, &[]);
+    assert!(scan.findings.is_empty(), "{:?}", scan.findings);
+    assert_eq!(scan.detector.status, DetectorStatus::Ok);
+    let reason = &scan.detector.reason;
+    assert!(
+        reason.contains("1 loops left out: no running agent is known"),
+        "{reason}"
+    );
+    // An agent that is known to work may be stuck for hours.
+    let scan = scan_rows(&old, &[peer("working", "live")]);
+    assert_eq!(scan.findings.len(), 1);
+
+    let new: Vec<LedgerEvent> = (1..=3).map(|id| just_failed(id, "cargo test")).collect();
+    let scan = scan_rows(&new, &[]);
+    assert_eq!(scan.findings.len(), 1);
+    assert_eq!(scan.findings[0].subject_id, "session:s");
 }
 
 #[test]

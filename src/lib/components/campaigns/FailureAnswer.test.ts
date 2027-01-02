@@ -86,6 +86,19 @@ describe("FailureAnswer", () => {
     expect(text).toContain("run at least 2 with this change and 3 without any change");
   });
 
+  it("points a step that never ran to the one that stopped it, and asks for no replay of it", () => {
+    const swap = "The failed step never ran, so there is nothing of it to replay. Ask about campaign:camp-1/impl instead.";
+    const { text } = ready({
+      failure: { ...analysis().failure!, never_ran: true },
+      suspects: [suspect({ swap })],
+      trials: [],
+    });
+    expect(text).toContain(swap);
+    expect(text).not.toContain("run at least");
+    expect(text).not.toContain("Run one");
+    expect(text).not.toContain("Next experiment");
+  });
+
   it("writes the analyzer's names as words, and leaves ids as they are", () => {
     const { text } = ready({
       suspects: [suspect({ evidence: ["the step failed with the error class command_failed"] })],

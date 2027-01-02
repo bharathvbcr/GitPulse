@@ -80,7 +80,8 @@ const LEGACY_WRITE_TIMEOUT_ENV: &str = "GITPULSE_MCP_WRITE_TIMEOUT_MS";
 /// the git subprocesses underneath have their own 90 s ceilings. What it stops
 /// is the *client* waiting: the answer goes out at the deadline and the server
 /// keeps serving. Overridable so the stress tests do not have to wait a minute
-/// to observe the behaviour.
+/// to observe the behaviour. The one call that looks whether its request was
+/// cancelled is a peer wait (see [`Watchlist::cancel`]).
 const DEFAULT_CALL_BUDGET: Duration = Duration::from_millis(mcp::DEFAULT_CALL_BUDGET_MS);
 const CALL_BUDGET_ENV: &str = mcp::CALL_BUDGET_ENV;
 
@@ -470,10 +471,13 @@ impl Wire {
 
 /// One request the watchdog is holding a deadline for.
 struct Pending {
+    id: Value,
     deadline: Instant,
     /// Set by whichever of the worker and the watchdog answers first, so the
     /// other stays silent. A client must never see two responses for one id.
     answered: Arc<AtomicBool>,
+    /// Set when the client cancels the request, for a worker that looks.
+    cancelled: Arc<AtomicBool>,
     timeout_response: JsonRpcResponse,
 }
 
@@ -495,6 +499,24 @@ impl Watchlist {
         drop(queue);
         self.changed.notify_one();
         true
+    }
+
+    /// The client takes back request `id`: it gets no answer, and a wait for a
+    /// peer ends instead of going on for an agent that has moved on. Other work
+    /// runs to its end. An id that is unknown or answered is ignored.
+    fn cancel(&self, id: &Value) {
+        let Ok(queue) = self.queue.lock() else {
+            return;
+        };
+        for entry in queue.iter().filter(|entry| entry.id == *id) {
+            if entry
+                .answered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                entry.cancelled.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -594,12 +616,15 @@ fn dispatch_with(
     budget: Duration,
 ) {
     let answered = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let timeout_response = ready.timed_out(budget);
     let panicked = ready.panicked();
     let unstarted = ready.unstarted();
     if !watchlist.push(Pending {
+        id: ready.id().clone(),
         deadline: Instant::now() + budget,
         answered: Arc::clone(&answered),
+        cancelled: Arc::clone(&cancelled),
         timeout_response,
     }) {
         let _ = wire.send(&panicked);
@@ -614,7 +639,9 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::a2a::with_cancellation(cancelled, || mcp::run(ready))
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,
@@ -1004,6 +1031,12 @@ fn read_loop<R: std::io::BufRead>(
                 continue;
             }
         };
+
+        if request.id.is_none() && request.method == "notifications/cancelled" {
+            if let Some(id) = request.params.get("requestId") {
+                watchlist.cancel(id);
+            }
+        }
 
         match mcp::accept(request, era) {
             Accepted::Silent => {}
@@ -2612,6 +2645,61 @@ mod tests {
                 .all(|entry| entry.answered.load(Ordering::Acquire)),
             "the watchdog must not answer it a second time"
         );
+    }
+
+    /// The worker of a cancelled request is told, and its answer is not sent.
+    #[test]
+    fn a_cancelled_request_is_told_to_its_worker_and_gets_no_answer() {
+        let request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/list"
+        }))
+        .unwrap();
+        let mut era = Era::Legacy;
+        let Accepted::Ready(ready) = mcp::accept(request, &mut era) else {
+            panic!("a legacy tools/list is dispatched");
+        };
+        let captured = Captured::default();
+        let wire = Arc::new(Wire::to(captured.clone()));
+        let watchlist = Arc::new(Watchlist::default());
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let mut held: Option<Box<dyn FnOnce() + Send>> = None;
+        dispatch_with(
+            |work| {
+                held = Some(work);
+                Ok(())
+            },
+            ready,
+            Arc::clone(&wire),
+            Arc::clone(&watchlist),
+            Arc::clone(&in_flight),
+            Duration::from_secs(30),
+        );
+
+        let mut cancel = |id: Value| {
+            let line = json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id }
+            });
+            let mut input = io::Cursor::new(format!("{line}\n").into_bytes());
+            let stop = read_loop(
+                &mut input,
+                &wire,
+                &mut era,
+                &watchlist,
+                &in_flight,
+                Duration::from_secs(5),
+                &LifecycleGuard::with_check(Duration::from_millis(50), || None),
+            );
+            assert_eq!(stop, Stop::EndOfInput);
+            watchlist.queue.lock().unwrap()[0]
+                .cancelled
+                .load(Ordering::Acquire)
+        };
+        assert!(!cancel(json!("7")), "another id");
+        assert!(cancel(json!(7)));
+
+        held.take().expect("the worker")();
+        assert!(captured.0.lock().unwrap().is_empty(), "no answer is sent");
+        assert_eq!(in_flight.load(Ordering::Acquire), 0, "the slot is released");
     }
 }
 

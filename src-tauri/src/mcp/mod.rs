@@ -3972,6 +3972,7 @@ fn failure_analysis_output() -> Value {
                     "subagent_id": { "type": ["string", "null"] },
                     "outcome": { "type": "string", "enum": ["ok", "failed", "unknown"] },
                     "error_class": { "type": ["string", "null"] },
+                    "never_ran": { "type": "boolean", "description": "True for a campaign step that another step stopped; there is nothing of it to replay" },
                     "inputs": {
                         "type": "object",
                         "description": "What the step ran on: seen (a digest, or the value for model, permission mode and commit) and missing",
@@ -3983,7 +3984,7 @@ fn failure_analysis_output() -> Value {
                         "required": ["seen", "missing"]
                     }
                 }),
-                &["subagent_id", "outcome", "error_class", "inputs"],
+                &["subagent_id", "outcome", "error_class", "never_ran", "inputs"],
             ),
             "suspects": {
                 "type": "array",
@@ -6214,7 +6215,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_statement_review",
             "Verify or refute another agent's statement",
-            "Record what you found when you checked another agent's statement: verified or refuted, with evidence, or unverified to take a verdict back. Call it after you ran or read something that settles the statement, not because it sounds right. The reviewer has to be a registered session that the caller's own process proves, and neither the session nor the process that made the statement; a name alone is refused. Refuting a statement makes everything derived from it read as tainted (built_on_it) and sends a note to the agents that hold it or something derived from it: notified says who, not_notified who was not and why. A verdict is the reviewer's word: it closes no handoff, grants nothing and undoes no work",
+            "Record what you found when you checked another agent's statement: verified or refuted, with evidence, or unverified to take a verdict back (a refutation only by the session that gave it, and those who were told of it are told again). Call it after you ran or read something that settles the statement, not because it sounds right. The reviewer has to be a registered session that the caller's own process proves, and neither the session nor the process that made the statement; a name alone is refused. Refuting a statement makes everything derived from it read as tainted (built_on_it) and sends a note to the agents that hold it or something derived from it: notified says who, not_notified who was not and why. A verdict is the reviewer's word: it closes no handoff, grants nothing and undoes no work",
             statement_tools::StatementReviewArgs::properties(),
             &statement_tools::StatementReviewArgs::required(),
             json!({

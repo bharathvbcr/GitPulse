@@ -590,6 +590,10 @@ fn transcript_draft(
         }) => {
             detail["shown_by"] = (*shown_by).into();
             detail["inputs"] = context::input_set(inputs, key).to_json();
+            let unread = context::unread(inputs, key);
+            if !unread.is_empty() {
+                detail["unread"] = unread.into();
+            }
         }
         Some(context::TraceRow::Failed(class)) => detail["error_class"] = class.as_str().into(),
         None => {}

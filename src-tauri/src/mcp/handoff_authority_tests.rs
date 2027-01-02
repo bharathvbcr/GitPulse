@@ -3,12 +3,14 @@
 
 //! Limited handoffs and results held to the handoff's record, through the tool dispatcher.
 
-use super::a2a::TestAncestor;
+use super::a2a::{refuse_limited_write, StandInProcess, TestAncestor};
 use super::a2a_identity_tests::Agent;
 use super::a2a_tests::trusted_git_repo;
 use super::handle_tool_call;
+use crate::engine::agent_bus::{create_work_handoff, transition_work_handoff_as, upsert_peer};
 use crate::engine::agent_bus::{get_work_handoff, post_thread_message, AgentWorkHandoff};
-use crate::engine::agent_bus::{read_thread_messages, MessageOrigin};
+use crate::engine::agent_bus::{list_lanes, AuthorityRequest, HandoffActor, HandoffStatus};
+use crate::engine::agent_bus::{read_thread_messages, MessageOrigin, PeerUpsert, WorkHandoffOffer};
 use crate::test_support::{env, git_in, git_stdout};
 use serde_json::{json, Value};
 
@@ -231,6 +233,117 @@ fn a_limited_agent_hands_on_its_own_limit_or_less() {
         free.is_err_and(|why| !why.contains("ho-1")),
         "not its limit"
     );
+}
+
+/// One process of a host other than Claude Code runs several sessions, and nothing shows which of
+/// them calls a tool.
+#[test]
+fn a_tool_is_held_to_the_limits_of_every_session_a_shared_process_runs() {
+    no_named_session!();
+    for limited in [1, 2] {
+        let (_dir, repo) = trusted_git_repo();
+        let process = StandInProcess::spawn();
+        let session = |n: u8| format!("dddddddd-4444-4444-8444-44444444440{n}");
+        for n in [1, 2] {
+            let thread = PeerUpsert {
+                peer_id: Some(format!("codex:thread-{n}")),
+                provider: "codex".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(session(n)),
+                pid: Some(process.pid()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(process.pid()),
+                worktree_path: repo.clone(),
+                ..Default::default()
+            };
+            upsert_peer(&repo, thread).unwrap();
+        }
+        let take = |id: &str, n: u8, authority: AuthorityRequest| {
+            let who = HandoffActor {
+                peer_id: format!("codex:thread-{n}"),
+                session_id: Some(session(n)),
+                proven: true,
+            };
+            let offer = WorkHandoffOffer {
+                handoff_id: Some(id.into()),
+                title: "title".into(),
+                summary: "summary".into(),
+                from_peer: "claude:lead".into(),
+                to_peer: who.peer_id.clone(),
+                authority: Some(authority),
+                ..Default::default()
+            };
+            let origin = MessageOrigin::Agent;
+            create_work_handoff(&repo, origin, offer).unwrap();
+            let next = HandoffStatus::Accepted;
+            transition_work_handoff_as(&repo, origin, &who, id, next, None, None).unwrap();
+        };
+        let _caller = TestAncestor::bind(process.pid());
+        assert_eq!(refuse_limited_write(&repo, None), Ok(()));
+        let read_only = AuthorityRequest {
+            read_only: Some(true),
+            ..Default::default()
+        };
+        take("ho-1", limited, read_only);
+        let why = refuse_limited_write(&repo, None).unwrap_err();
+        for said in ["ho-1", "read-only", "several sessions"] {
+            assert!(why.contains(said), "{limited}: {said}: {why}");
+        }
+        // What the other session may do is no leave for this one.
+        let src = AuthorityRequest {
+            paths: Some(vec!["src".into()]),
+            ..Default::default()
+        };
+        take("ho-2", 3 - limited, src);
+        let why = refuse_limited_write(&repo, Some("src/a.rs")).unwrap_err();
+        assert!(why.contains("ho-1"), "{limited}: {why}");
+    }
+}
+
+/// As in the edit guard: limits that cannot be told refuse nothing.
+#[test]
+fn a_registry_that_cannot_be_read_holds_no_tool_to_somebody_elses_limit() {
+    no_named_session!();
+    let team = Team::new();
+    let src = json!({"authority_paths": ["src"]});
+    team.offer(&team.lead, &team.worker.peer_id, "ho-1", src)
+        .unwrap();
+    team.act(&team.worker, "accept", "ho-1").unwrap();
+    let common = crate::engine::git_cli::resolve_git_common_dir(team.dir.path()).unwrap();
+    std::fs::write(common.join("gitpulse/lanes/peers.json"), "{").unwrap();
+    let _caller = TestAncestor::bind(team.third.pid());
+    assert_eq!(refuse_limited_write(&team.repo, None), Ok(()));
+}
+
+/// The receiver may ask for the claims when it accepts. What it held itself stays its own.
+#[test]
+fn claims_asked_for_with_the_accept_go_back_and_the_receivers_own_stay() {
+    no_named_session!();
+    let team = Team::new();
+    let (lead, worker) = (&team.lead, &team.worker);
+    for (by, file) in [(lead, "src/a.rs"), (worker, "src/b.rs")] {
+        by.call(
+            "waylode_worktree_claim",
+            json!({"repo_path": team.repo, "agent_id": by.peer_id, "branch": "main",
+                   "claimed_files": [file]}),
+        );
+    }
+    let work = json!({"authority_paths": ["src"], "files": ["src/a.rs", "src/b.rs"]});
+    team.offer(lead, &worker.peer_id, "ho-1", work).unwrap();
+    let mut accept = team.step(worker, "accept", "ho-1");
+    accept["transfer_claims"] = json!(true);
+    worker.call("waylode_agent_handoff", accept);
+    let record = team.record("ho-1");
+    assert!(record.claims_moved);
+    assert_eq!(record.moved_files, ["src/a.rs"]);
+    let holder = |file: &str| -> Vec<String> {
+        let lanes = list_lanes(&team.repo).unwrap().into_iter();
+        let holds = lanes.filter(|lane| lane.claimed_files.iter().any(|f| f == file));
+        holds.map(|lane| lane.agent_id).collect()
+    };
+    assert_eq!(holder("src/a.rs"), [worker.peer_id.as_str()]);
+    team.act(worker, "fail", "ho-1").unwrap();
+    assert_eq!(holder("src/a.rs"), [lead.peer_id.as_str()]);
+    assert_eq!(holder("src/b.rs"), [worker.peer_id.as_str()]);
 }
 
 /// Any agent can post on a handoff's thread. A newer row there that looks like the handoff, with

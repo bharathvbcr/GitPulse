@@ -126,6 +126,29 @@ fn a_thousand_calls_are_kept_to_the_first_and_the_last_with_a_count() {
 }
 
 #[test]
+fn a_secret_across_the_cut_of_a_long_answer_is_neither_shown_nor_kept() {
+    use crate::mavi::wire::{prepare, MAX_RESULT_TEXT};
+    let body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    for before_the_cut in 0..=40 {
+        let said = format!(
+            "{} ghp_{body} {}",
+            "x".repeat(MAX_RESULT_TEXT - before_the_cut - 1),
+            "y".repeat(900)
+        );
+        let line = prepare(answered("t", Some(true), &json!(said))).text;
+        let mut seen = TraceCollector::new(true);
+        seen.feed(&used("t", "Bash", &json!({"command": "make"})), 1);
+        seen.feed(&line, 2);
+        let error = seen.trace().calls[0].error.clone().expect("an error");
+        for at in 0..=body.len() - 8 {
+            let piece = &body[at..at + 8];
+            assert!(!line.contains(piece), "shown, {before_the_cut}");
+            assert!(!error.contains(piece), "kept, {before_the_cut}");
+        }
+    }
+}
+
+#[test]
 fn a_secret_is_redacted_before_a_text_is_cut_and_the_digest_is_of_the_whole_prompt() {
     let secret = secret();
     let mut seen = TraceCollector::new(true);
@@ -282,6 +305,39 @@ fn evidence_of_a_later_version_is_still_read() {
     ] {
         assert_eq!(json!(stage), stage.as_str());
     }
+}
+
+#[test]
+fn the_row_of_a_cancelled_step_says_so_also_without_evidence() {
+    let node = |id: &str, status| {
+        let mut node = CampaignNode::new(id, "t", vec![], "claude", NodeRole::Author);
+        node.status = status;
+        node
+    };
+    let mut sup = CampaignDagSupervisor::new(CampaignDag {
+        id: "c".into(),
+        title: "C".into(),
+        repo_path: "/r".into(),
+        base_oid: "0".repeat(40),
+        max_concurrency: 1,
+        nodes: vec![
+            node("bare", NodeStatus::Cancelled),
+            node("kept", NodeStatus::Cancelled),
+            node("failed", NodeStatus::Failed),
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })
+    .unwrap();
+    sup.evidence_mut("kept").failure_stage = Some(FailureStage::Interrupted);
+    let stage = |index| {
+        let draft = step_draft(&sup, index).unwrap();
+        let detail: Value = serde_json::from_str(draft.detail_json.as_deref().unwrap()).unwrap();
+        detail["failure_stage"].clone()
+    };
+    assert_eq!(stage(0), "cancelled");
+    assert_eq!(stage(1), "cancelled");
+    assert_eq!(stage(2), Value::Null);
 }
 
 /// The caps are of bytes as they are, and the record writes them as JSON.

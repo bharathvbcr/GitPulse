@@ -5,8 +5,9 @@
 //!
 //! - A limit, never a grant: nothing here lets an agent do what its own host refuses.
 //! - Whether a limit holds is worked out on every look and never stored: the handoff is open, its
-//!   time has not passed, and the actor is the session that accepted it. So a build that knows
-//!   nothing of limits ends one by closing the handoff, like any other.
+//!   time has not passed, and the actor is the session that accepted it or the one `/clear` gave
+//!   that agent in the same process. So a build that knows nothing of limits ends one by closing
+//!   the handoff, like any other.
 //! - A blocked handoff still limits its session and allows no edit until it resumes.
 //! - A session under several limited handoffs may make an edit that **any** of them allows, and no
 //!   other. Each was accepted for its own work, and refusing what one of them asks for because
@@ -16,10 +17,11 @@
 
 use super::identity::peer_of_its_own_name;
 use super::{
-    extras, find_peer_for_selector, is_sender, lane_matches_peer, peer_has_ended,
-    read_json_bounded, restack_hold, write_durable_atomic_0600, AgentLaneClaim, AgentWorkHandoff,
-    ClaimsState, HandoffStatus, HandoffsState, PeerRecord, PeersState, CLAIMS_FILE, HANDOFFS_FILE,
-    LANES_SUBDIR, LANE_CLAIM_TTL_MS, MAX_CLAIMED_ITEMS, PEERS_FILE, STATE_FILE_CAP,
+    canonical_provider, extras, find_peer_for_selector, goes_on_after, is_sender,
+    lane_matches_peer, peer_has_ended, process_holds_several_sessions, read_json_bounded,
+    restack_hold, write_durable_atomic_0600, AgentLaneClaim, AgentWorkHandoff, ClaimsState,
+    HandoffStatus, HandoffsState, PeerRecord, PeersState, CLAIMS_FILE, HANDOFFS_FILE, LANES_SUBDIR,
+    LANE_CLAIM_TTL_MS, MAX_CLAIMED_ITEMS, PEERS_FILE, STATE_FILE_CAP,
 };
 use crate::grants::capability::{glob_match, is_protected_path};
 use crate::ipc_error::CommandError;
@@ -383,24 +385,70 @@ pub(super) fn accepter_named(peers: &[PeerRecord], actor: &str) -> Option<String
     }
 }
 
-/// Whether `handoff` was accepted by the session `session`, or by the peer `peer_id`, which a new
-/// session of the same agent keeps (Claude Code's `/clear`).
+/// The peer that `session` is recorded as.
+fn peer_of_session<'a>(peers: &'a [PeerRecord], session: &str) -> Option<&'a PeerRecord> {
+    peers.iter().find(|p| {
+        p.provider_session_id
+            .as_deref()
+            .is_some_and(|sid| sid.eq_ignore_ascii_case(session))
+    })
+}
+
+fn process_of(peer: &PeerRecord) -> Option<(u32, u64)> {
+    peer.pid.zip(peer.proc_start_ns)
+}
+
+/// The process `session` is recorded in: its pid and when it started.
+pub(super) fn process_of_session(peers: &[PeerRecord], session: &str) -> Option<(u32, u64)> {
+    peer_of_session(peers, session).and_then(process_of)
+}
+
+/// Whether the session `session`, or the peer `peer_id`, is who accepted `handoff`:
+/// - the session that accepted it, in whatever process it runs now;
+/// - the peer of that name, unless it is seen in another process than the one that accepted: then
+///   somebody else has taken the name;
+/// - the session Claude Code started in the same process after `/clear` or `/resume` ended that one.
+///   The hooks record it as another peer. Other hosts run several sessions in one process.
 fn taken_by(
     handoff: &AgentWorkHandoff,
     peers: &[PeerRecord],
     session: Option<&str>,
     peer_id: Option<&str>,
 ) -> bool {
-    let same_session = match (handoff.accepted_session.as_deref(), session) {
-        (Some(accepted), Some(session)) => accepted.eq_ignore_ascii_case(session),
-        _ => false,
-    };
-    same_session
-        || handoff
-            .accepted_by
-            .as_deref()
-            .zip(peer_id)
-            .is_some_and(|(accepted, peer)| is_sender(peers, accepted, peer))
+    let accepted = handoff.accepted_session.as_deref();
+    if accepted
+        .zip(session)
+        .is_some_and(|(accepted, session)| accepted.eq_ignore_ascii_case(session))
+    {
+        return true;
+    }
+    let accepter = accepted.and_then(|session| peer_of_session(peers, session));
+    // A session that was resumed has another process than the one it accepted in.
+    let took = accepter
+        .and_then(process_of)
+        .or(handoff.accepted_pid.zip(handoff.accepted_proc_start_ns));
+    let caller = session
+        .and_then(|session| peer_of_session(peers, session))
+        .or_else(|| peer_id.and_then(|name| peer_of_its_own_name(peers, name)));
+    let runs = caller.and_then(process_of);
+    let has_its_name = handoff
+        .accepted_by
+        .as_deref()
+        .zip(peer_id)
+        .is_some_and(|(accepted, peer)| is_sender(peers, accepted, peer));
+    if has_its_name {
+        return accepted.is_none() || took.is_none() || runs.is_none() || took == runs;
+    }
+    let over = accepter.is_none_or(|p| {
+        p.turn_state == "exited" && p.end_reason.as_deref().is_some_and(goes_on_after)
+    });
+    accepted.is_some()
+        && took.is_some()
+        && took == runs
+        && over
+        && caller.is_some_and(|p| {
+            canonical_provider(&p.provider) == "claude" && !process_holds_several_sessions(peers, p)
+        })
 }
 
 /// Whether `actor` is who accepted `handoff`.
@@ -417,6 +465,28 @@ pub(crate) fn is_accepter(
     )
 }
 
+/// Whether the session that accepted `handoff` is known and no longer runs. Another session of the
+/// addressee may then finish work that carries no limits, which a crash would strand otherwise.
+fn accepter_has_ended(handoff: &AgentWorkHandoff, peers: &[PeerRecord]) -> bool {
+    handoff.accepted_session.as_deref().is_some_and(|session| {
+        peer_of_session(peers, session).is_none_or(|peer| peer.turn_state == "exited")
+    })
+}
+
+/// Whether somebody works on `handoff`: it was accepted and has not ended.
+fn is_taken(handoff: &AgentWorkHandoff) -> bool {
+    matches!(
+        handoff.status,
+        HandoffStatus::Accepted | HandoffStatus::InProgress | HandoffStatus::Blocked
+    )
+}
+
+/// The limit `handoff` puts on its receiver at `now`.
+fn limit_held(handoff: &AgentWorkHandoff, now: u64) -> Option<&HandoffAuthority> {
+    let authority = handoff.authority.as_ref()?;
+    (is_taken(handoff) && now < authority.expires_at_ms).then_some(authority)
+}
+
 /// The limits that hold at `now` for the session `session`, or for the peer `peer_id`.
 pub(super) fn authority_for_session(
     handoffs: &[AgentWorkHandoff],
@@ -425,23 +495,15 @@ pub(super) fn authority_for_session(
     peer_id: Option<&str>,
     now: u64,
 ) -> Vec<Limit> {
-    let open = handoffs.iter().filter(|h| {
-        matches!(
-            h.status,
-            HandoffStatus::Accepted | HandoffStatus::InProgress | HandoffStatus::Blocked
-        )
-    });
-    open.filter_map(|handoff| {
-        let authority = handoff.authority.as_ref()?;
-        (now < authority.expires_at_ms && taken_by(handoff, peers, session, peer_id)).then(|| {
-            Limit {
-                handoff_id: handoff.handoff_id.clone(),
-                authority: authority.clone(),
-                suspended: handoff.status == HandoffStatus::Blocked,
-            }
+    let held = handoffs.iter().filter_map(|handoff| {
+        let authority = limit_held(handoff, now)?;
+        taken_by(handoff, peers, session, peer_id).then(|| Limit {
+            handoff_id: handoff.handoff_id.clone(),
+            authority: authority.clone(),
+            suspended: handoff.status == HandoffStatus::Blocked,
         })
-    })
-    .collect()
+    });
+    held.collect()
 }
 
 /// Refuses an `actor` nothing but its own word shows to be who it says, for a limited handoff.
@@ -474,7 +536,7 @@ pub(super) fn refuse_unbound(
         )));
     }
     if handoff.accepted_by.is_some() {
-        if is_accepter(handoff, peers, actor) {
+        if is_accepter(handoff, peers, actor) || (!limited && accepter_has_ended(handoff, peers)) {
             return Ok(());
         }
         return Err(CommandError::from(format!(
@@ -502,12 +564,12 @@ pub(super) fn refuse_unbound(
 
 // ── the edit guard ───────────────────────────────────────────────────────────────────
 
-/// Whether any handoff of the repository whose Git folder is `common_dir` carries limits, so that
-/// whoever asks about a caller need not find out who that is first.
-pub(crate) fn has_limits(common_dir: &Path) -> bool {
+/// Whether any handoff of the repository whose Git folder is `common_dir` limits somebody at `now`,
+/// so that whoever asks about a caller need not find out who that is first.
+pub(crate) fn has_limits(common_dir: &Path, now: u64) -> bool {
     let path = common_dir.join(LANES_SUBDIR).join(HANDOFFS_FILE);
     read_json_bounded::<HandoffsState>(&path, STATE_FILE_CAP)
-        .is_ok_and(|state| state.handoffs.iter().any(|h| h.authority.is_some()))
+        .is_ok_and(|state| state.handoffs.iter().any(|h| limit_held(h, now).is_some()))
 }
 
 /// The limits on `session` in the repository whose Git folder is `common_dir`, read without the
@@ -536,7 +598,7 @@ pub(crate) fn limits_on_session(
             "handoff '{id}' was recorded by a newer Waylode in a form this build cannot read"
         ));
     }
-    if state.handoffs.iter().all(|h| h.authority.is_none()) {
+    if state.handoffs.iter().all(|h| limit_held(h, now).is_none()) {
         return Ok(Vec::new());
     }
     if session.is_empty() {
@@ -545,14 +607,7 @@ pub(crate) fn limits_on_session(
     let peers = read_json_bounded::<PeersState>(&lanes.join(PEERS_FILE), STATE_FILE_CAP)
         .map_err(CommandError::into_message);
     let known = peers.as_ref().map_or(&[][..], |state| &state.peers);
-    let peer = known
-        .iter()
-        .find(|p| {
-            p.provider_session_id
-                .as_deref()
-                .is_some_and(|sid| sid.eq_ignore_ascii_case(session))
-        })
-        .map(|p| p.peer_id.as_str());
+    let peer = peer_of_session(known, session).map(|p| p.peer_id.as_str());
     let limits = authority_for_session(&state.handoffs, known, Some(session), peer, now);
     match peers {
         // Its own session is on no record, and whether its peer is on one cannot be told.
@@ -603,56 +658,156 @@ pub(crate) fn refusal(limits: &[Limit], shown: &str) -> String {
 
 // ── claims that come back ────────────────────────────────────────────────────────────
 
+/// Who holds claims: a peer id, its session and its checkout.
+type Holder = (String, Option<String>, String);
+
 /// Files whose lane claims [`return_moved_claims`] took from a receiver. The file-claims log
 /// follows once the bus lock is released.
 pub(super) struct ReturnedClaims {
     files: Vec<String>,
     /// Every name the receiver's claims may be logged under.
     holders: Vec<String>,
-    /// The offerer's peer id, session and checkout, or nobody when it is gone.
-    to: Option<(String, Option<String>, String)>,
+    /// The offerer, or nobody when it is gone.
+    to: Option<Holder>,
+}
+
+/// Files and symbols that lanes claim.
+#[derive(Default)]
+struct Items {
+    files: BTreeSet<String>,
+    symbols: BTreeSet<String>,
+}
+
+impl Items {
+    fn of(files: &[String], symbols: &[String]) -> Self {
+        Self {
+            files: files.iter().cloned().collect(),
+            symbols: symbols.iter().cloned().collect(),
+        }
+    }
+
+    /// What `handoff` moved to its receiver and has not given back. A record that does not say
+    /// which, because an older build left the lists out, stands for all it names.
+    fn moved_by(handoff: &AgentWorkHandoff) -> Self {
+        if !handoff.claims_moved {
+            Self::default()
+        } else if handoff.moved_files.is_empty() && handoff.moved_symbols.is_empty() {
+            Self::of(&handoff.files, &handoff.symbols)
+        } else {
+            Self::of(&handoff.moved_files, &handoff.moved_symbols)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.symbols.is_empty()
+    }
+
+    /// Takes out, and returns, what `other` has too.
+    fn take_shared(&mut self, other: &Self) -> Self {
+        let split = |own: &mut BTreeSet<String>, other: &BTreeSet<String>| {
+            let shared: BTreeSet<String> = own.intersection(other).cloned().collect();
+            own.retain(|item| !shared.contains(item));
+            shared
+        };
+        Self {
+            files: split(&mut self.files, &other.files),
+            symbols: split(&mut self.symbols, &other.symbols),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.symbols.extend(other.symbols);
+    }
+}
+
+fn receiver_of(handoff: &AgentWorkHandoff) -> &str {
+    handoff.accepted_by.as_deref().unwrap_or(&handoff.to_peer)
+}
+
+/// Whether `later` hands on work that `earlier` brought its offerer.
+fn hands_on(peers: &[PeerRecord], later: &AgentWorkHandoff, earlier: &AgentWorkHandoff) -> bool {
+    let parent = later
+        .authority
+        .as_ref()
+        .and_then(|a| a.parent_handoff.as_ref());
+    parent == Some(&earlier.handoff_id) || is_sender(peers, &later.from_peer, receiver_of(earlier))
+}
+
+/// What the handoff at `i` cannot give back yet: what its receiver passed on under a handoff that
+/// still has to give it back, and what the receiver needs for another one it works on.
+fn still_needed(handoffs: &[AgentWorkHandoff], i: usize, peers: &[PeerRecord], now: u64) -> Items {
+    let receiver = receiver_of(&handoffs[i]);
+    let is_there =
+        find_peer_for_selector(peers, receiver).is_some_and(|p| !peer_has_ended(peers, p));
+    let mut needed = Items::default();
+    for (n, other) in handoffs.iter().enumerate().filter(|(n, _)| *n != i) {
+        if n > i && hands_on(peers, other, &handoffs[i]) {
+            needed.add(Items::moved_by(other));
+        }
+        let goes_on =
+            is_taken(other) && (other.authority.is_none() || limit_held(other, now).is_some());
+        if is_there && goes_on && is_sender(peers, receiver_of(other), receiver) {
+            needed.add(Items::of(&other.files, &other.symbols));
+        }
+    }
+    needed
 }
 
 /// Gives back the claims that limited handoffs moved, for those that ended or whose limit's time
-/// has passed: to the offerer while it is registered and has not ended, else to nobody. Only what
-/// the receiver still holds goes, so what it released or passed on is left alone. Call it under
-/// the bus lock with the changed `state`, before that is written. It never fails the write: what
-/// could not be given back stays marked and is tried again by the next one.
+/// has passed: to the offerer while it is registered and has not ended, else to whoever had handed
+/// them to that one, else to nobody. Only what the receiver still holds goes, so what it released
+/// or passed on is left alone. Call it under the bus lock with the changed `state`, before that is
+/// written. It never fails the write: what could not be given back stays marked and is tried again
+/// by the next one.
 pub(super) fn return_moved_claims(
     lanes_dir: &Path,
     repo_path: &str,
     state: &mut HandoffsState,
     now: u64,
 ) -> Vec<ReturnedClaims> {
-    let due: Vec<usize> = (0..state.handoffs.len())
-        .filter(|&i| {
-            let h = &state.handoffs[i];
-            let passed = |a: &HandoffAuthority| a.expires_at_ms <= now;
-            h.claims_moved && (h.status.is_terminal() || h.authority.as_ref().is_some_and(passed))
-        })
-        .take(MAX_RETURNS_PER_WRITE)
-        .collect();
-    if due.is_empty() {
+    let is_due = |h: &AgentWorkHandoff| {
+        let passed = |a: &HandoffAuthority| a.expires_at_ms <= now;
+        h.claims_moved && (h.status.is_terminal() || h.authority.as_ref().is_some_and(passed))
+    };
+    if !state.handoffs.iter().any(is_due) {
         return Vec::new();
     }
     let claims_path = lanes_dir.join(CLAIMS_FILE);
-    let moved = (|| -> Result<Vec<ReturnedClaims>, CommandError> {
+    let moved = (|| -> Result<(Vec<AgentWorkHandoff>, Vec<ReturnedClaims>), CommandError> {
         let mut claims: ClaimsState = read_json_bounded(&claims_path, STATE_FILE_CAP)?;
         let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
-        let returned: Vec<ReturnedClaims> = due
-            .iter()
-            .filter_map(|&i| {
-                let handoff = &state.handoffs[i];
-                return_claims_of(
-                    handoff,
-                    &mut claims,
-                    &peers.peers,
-                    lanes_dir,
-                    repo_path,
-                    now,
-                )
-            })
-            .collect();
+        let mut handoffs = state.handoffs.clone();
+        let (mut returned, mut settled) = (Vec::new(), 0);
+        // Records are in the order of their offers, so what was handed on comes back first.
+        for i in (0..handoffs.len()).rev() {
+            if settled == MAX_RETURNS_PER_WRITE {
+                break;
+            }
+            if !is_due(&handoffs[i]) {
+                continue;
+            }
+            let mut goes = Items::moved_by(&handoffs[i]);
+            let waits = goes.take_shared(&still_needed(&handoffs, i, &peers.peers, now));
+            let Some(back) = return_claims_of(
+                &handoffs,
+                i,
+                &goes,
+                &mut claims,
+                &peers.peers,
+                lanes_dir,
+                repo_path,
+                now,
+            ) else {
+                continue;
+            };
+            returned.extend(back);
+            let handoff = &mut handoffs[i];
+            handoff.claims_moved = !waits.is_empty();
+            handoff.moved_files = waits.files.into_iter().collect();
+            handoff.moved_symbols = waits.symbols.into_iter().collect();
+            settled += usize::from(!handoff.claims_moved);
+        }
         if !returned.is_empty() {
             claims.lanes.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
             let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &claims, None)?;
@@ -660,13 +815,11 @@ pub(super) fn return_moved_claims(
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
         }
-        Ok(returned)
+        Ok((handoffs, returned))
     })();
     match moved {
-        Ok(returned) => {
-            for i in due {
-                state.handoffs[i].claims_moved = false;
-            }
+        Ok((handoffs, returned)) => {
+            state.handoffs = handoffs;
             returned
         }
         Err(_) => {
@@ -679,58 +832,64 @@ pub(super) fn return_moved_claims(
     }
 }
 
-/// [`return_moved_claims`] for one handoff. `None` when its receiver holds none of them any more.
+/// [`return_moved_claims`] for the handoff at `i`, of the claims on `goes`. Empty when its receiver
+/// holds none of them any more. `None`, with nothing changed, when the offerer is there and cannot
+/// take them now.
+#[allow(clippy::too_many_arguments)]
 fn return_claims_of(
-    handoff: &AgentWorkHandoff,
+    handoffs: &[AgentWorkHandoff],
+    i: usize,
+    goes: &Items,
     claims: &mut ClaimsState,
     peers: &[PeerRecord],
     lanes_dir: &Path,
     repo_path: &str,
     now: u64,
-) -> Option<ReturnedClaims> {
-    let receiver = handoff.accepted_by.as_deref().unwrap_or(&handoff.to_peer);
+) -> Option<Vec<ReturnedClaims>> {
+    let receiver = receiver_of(&handoffs[i]);
     let receiver_record = find_peer_for_selector(peers, receiver);
-    let (mut files, mut symbols) = (BTreeSet::new(), BTreeSet::new());
+    let mut held = Items::default();
     let mut holders: BTreeSet<String> = [receiver.to_string()].into();
     if let Some(record) = receiver_record {
         holders.insert(record.peer_id.clone());
         holders.extend(record.provider_session_id.clone());
         holders.extend(record.run_id.clone());
     }
+    let before = claims.lanes.clone();
     claims.lanes.retain_mut(|lane| {
         if !lane_matches_peer(lane, receiver, receiver_record) {
             return true;
         }
         let mut took = false;
-        for (held, handed, offered, taken) in [
+        for (claimed, handed, goes, taken) in [
             (
                 &mut lane.claimed_files,
                 &mut lane.handed_over_files,
-                &handoff.files,
-                &mut files,
+                &goes.files,
+                &mut held.files,
             ),
             (
                 &mut lane.claimed_symbols,
                 &mut lane.handed_over_symbols,
-                &handoff.symbols,
-                &mut symbols,
+                &goes.symbols,
+                &mut held.symbols,
             ),
         ] {
-            held.retain(|item| {
-                let goes = offered.contains(item);
+            claimed.retain(|item| {
+                let goes = goes.contains(item);
                 if goes {
                     taken.insert(item.clone());
                     took = true;
                 }
                 !goes
             });
-            handed.retain(|item| !offered.contains(item));
+            handed.retain(|item| !goes.contains(item));
         }
         if !took {
             return true;
         }
         lane.file_symbols
-            .retain(|file, _| !handoff.files.contains(file));
+            .retain(|file, _| !goes.files.contains(file));
         lane.updated_at_ms = now;
         holders.insert(lane.agent_id.clone());
         holders.extend(lane.session_id.clone());
@@ -738,44 +897,66 @@ fn return_claims_of(
             && lane.claimed_symbols.is_empty()
             && lane.sparse_cone.is_empty())
     });
-    if files.is_empty() && symbols.is_empty() {
-        return None;
+    if held.is_empty() {
+        return Some(Vec::new());
     }
-    let to = find_peer_for_selector(peers, &handoff.from_peer)
-        .filter(|offerer| !peer_has_ended(peers, offerer))
-        .and_then(|offerer| {
-            give_to(
-                offerer, claims, &files, &symbols, lanes_dir, repo_path, handoff, now,
-            )
-        });
-    let holders = holders
+    let holders: Vec<String> = holders
         .into_iter()
         .flat_map(|name| [format!("lane:{name}"), name])
         .collect();
-    Some(ReturnedClaims {
-        files: files.into_iter().collect(),
-        holders,
+    let back = |items: Items, to: Option<Holder>| ReturnedClaims {
+        files: items.files.into_iter().collect(),
+        holders: holders.clone(),
         to,
-    })
+    };
+    let mut returned = Vec::new();
+    let mut from = i;
+    loop {
+        let name = &handoffs[from].from_peer;
+        let offerer =
+            find_peer_for_selector(peers, name).filter(|offerer| !peer_has_ended(peers, offerer));
+        if let Some(offerer) = offerer {
+            let Some(holder) = give_to(offerer, name, claims, &held, lanes_dir, repo_path, now)
+            else {
+                claims.lanes = before;
+                return None;
+            };
+            returned.push(back(held, Some(holder)));
+            return Some(returned);
+        }
+        // It is gone. What another agent had handed to it goes back to that one.
+        let earlier = (0..from)
+            .rev()
+            .filter(|&k| hands_on(peers, &handoffs[from], &handoffs[k]))
+            .find_map(|k| {
+                let shared = held.take_shared(&Items::moved_by(&handoffs[k]));
+                (!shared.is_empty()).then_some((k, shared))
+            });
+        if !held.is_empty() {
+            returned.push(back(std::mem::take(&mut held), None));
+        }
+        let Some((k, shared)) = earlier else {
+            return Some(returned);
+        };
+        (from, held) = (k, shared);
+    }
 }
 
-/// Adds the items to the lane of `offerer`, and names who now holds them. `None`, with nothing
-/// added, when its lane has no room or its branch is being restacked.
-#[allow(clippy::too_many_arguments)]
+/// Adds `items` to the lane of `offerer`, which a handoff calls `name`, and says who now holds
+/// them. `None`, with nothing added, when its lane has no room or its branch is being restacked.
 fn give_to(
     offerer: &PeerRecord,
+    name: &str,
     claims: &mut ClaimsState,
-    files: &BTreeSet<String>,
-    symbols: &BTreeSet<String>,
+    items: &Items,
     lanes_dir: &Path,
     repo_path: &str,
-    handoff: &AgentWorkHandoff,
     now: u64,
-) -> Option<(String, Option<String>, String)> {
+) -> Option<Holder> {
     let at = claims
         .lanes
         .iter()
-        .position(|lane| lane_matches_peer(lane, &handoff.from_peer, Some(offerer)));
+        .position(|lane| lane_matches_peer(lane, name, Some(offerer)));
     let mut lane = match at {
         Some(at) => claims.lanes[at].clone(),
         None => {
@@ -815,8 +996,8 @@ fn give_to(
         .unwrap_or_else(|| repo_path.to_string());
     restack_hold::refuse_held(lanes_dir, Some(&lane.branch), Some(&worktree)).ok()?;
     for (held, given) in [
-        (&mut lane.claimed_files, files),
-        (&mut lane.claimed_symbols, symbols),
+        (&mut lane.claimed_files, &items.files),
+        (&mut lane.claimed_symbols, &items.symbols),
     ] {
         held.extend(given.iter().cloned());
         held.sort();

@@ -1642,9 +1642,15 @@ pub(crate) fn project_mcp_update(payload: &Value) -> Option<serde_json::Map<Stri
     Some(out)
 }
 
+/// `text` in `max` bytes, or `None` when it fits. Redacted first: a secret cut in half is no
+/// longer recognised as one.
 fn cut_text(text: &str, max: usize) -> Option<String> {
     if text.len() <= max {
         return None;
+    }
+    let text = crate::ledger::redact::vendor_text(text);
+    if text.len() <= max {
+        return Some(text);
     }
     let mut end = max;
     while !text.is_char_boundary(end) {

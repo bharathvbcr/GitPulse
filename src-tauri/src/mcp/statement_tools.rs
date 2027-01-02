@@ -47,7 +47,7 @@ tool_args! {
         ),
         statement_id: String = Spec::bytes("The statement, by its id", 1, MAX_ID_BYTES),
         status: String = Spec::one_of(
-            "What the check found. 'unverified' takes an earlier verdict back",
+            "What the check found. 'unverified' takes an earlier verdict back; a refutation only by the session that gave it, and others verify the statement instead",
             VERDICTS,
         ),
         evidence: Option<String> = Spec::bytes(

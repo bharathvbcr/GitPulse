@@ -421,7 +421,7 @@ fn refuting_one_taints_all_that_rests_on_it_and_verifying_it_again_clears_that()
 
     let done = repo.judge("ho-1.o1", Verdict::Verified).unwrap();
     assert_eq!(done.previous, Verdict::Refuted);
-    assert!(done.told.is_empty());
+    assert_eq!(told(&done), [WORKER, LEAD], "the refutation is over");
     assert!(repo.tainted().is_empty());
     let back = review(
         repo.path(),
@@ -435,6 +435,60 @@ fn refuting_one_taints_all_that_rests_on_it_and_verifying_it_again_clears_that()
     assert_eq!(back["status"], "unverified");
     assert_eq!(back["reviewed_by"], JUDGE, "the last reviewer is kept");
     assert_eq!(back["review_evidence"], Value::Null);
+}
+
+fn told(done: &Reviewed) -> Vec<&str> {
+    done.told.iter().map(|(peer, _)| peer.as_str()).collect()
+}
+
+/// Whoever built on a refuted statement would clear its own by lifting the refutation.
+#[test]
+fn a_refutation_is_lifted_by_who_gave_it_or_by_a_check_of_somebody_without_a_stake() {
+    let repo = Repo::new();
+    repo.join("claude:other", 3);
+    repo.offer("ho-1", vec![says("root", &[])]);
+    let list = vec![says("so", &["ho-1.o1"])];
+    repo.try_offer("ho-2", (WORKER, 1), LEAD, list).unwrap();
+    repo.judge("ho-1.o1", Verdict::Refuted).unwrap();
+
+    let (built_on_it, other) = (actor(WORKER, 1), actor("claude:other", 3));
+    for (who, verdict, code) in [
+        (
+            &built_on_it,
+            Verdict::Unverified,
+            "statement_refuted_by_another:",
+        ),
+        // Else it could take that one back.
+        (
+            &built_on_it,
+            Verdict::Refuted,
+            "statement_refuted_by_another:",
+        ),
+        (&built_on_it, Verdict::Verified, "statement_built_on:"),
+        (&other, Verdict::Unverified, "statement_refuted_by_another:"),
+    ] {
+        let why = repo.review(who, None, "ho-1.o1", verdict).unwrap_err();
+        assert!(why.starts_with(code), "{why}");
+    }
+    assert_eq!(repo.tainted().len(), 1);
+    let kept = &repo.all()[0];
+    assert_eq!(kept["reviewed_by"], JUDGE);
+    assert_eq!(kept["review_evidence"], CANARY);
+
+    let done = repo.review(&other, None, "ho-1.o1", Verdict::Verified);
+    assert_eq!(told(&done.unwrap()), [JUDGE, WORKER, LEAD]);
+    assert!(repo.tainted().is_empty());
+    let mail = repo.mail_of(JUDGE);
+    let body = &mail.last().expect("a note").body;
+    for said in ["ho-1.o1 verified", "no longer stands", "You had refuted it"] {
+        assert!(body.contains(said), "{said}: {body}");
+    }
+    assert!(!body.contains("canary"), "{body}");
+
+    repo.judge("ho-1.o1", Verdict::Refuted).unwrap();
+    let back = repo.judge("ho-1.o1", Verdict::Unverified);
+    assert_eq!(told(&back.unwrap()), [WORKER, LEAD], "the judge knows");
+    assert!(repo.tainted().is_empty());
 }
 
 #[test]

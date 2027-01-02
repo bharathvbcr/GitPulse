@@ -38,7 +38,7 @@ describe("cmd_failure_analysis", () => {
       campaignId: "camp-1",
       nodeId: "verify",
     });
-    expect(answer.failure).toMatchObject({ outcome: "failed", error_class: "schema_validation" });
+    expect(answer.failure).toMatchObject({ outcome: "failed", error_class: "schema_validation", never_ran: false });
     expect(answer.suspects[0]).toMatchObject({ category: "memory", status: "suspected", evidence_total: 1 });
     expect(answer.trials[0]).toMatchObject({ needed: { change: 2, baseline: 3 }, baseline_runs: 0 });
   });
@@ -64,6 +64,7 @@ describe("cmd_failure_analysis", () => {
       [{ ...fixture, gaps: "none" }, "gaps"],
       [{ ...fixture, gaps: [1] }, "gaps[0]"],
       [{ ...fixture, truncated: undefined }, "truncated"],
+      [{ ...fixture, failure: { ...fixture.failure, never_ran: undefined } }, "failure.never_ran"],
       [{ ...fixture, suspects_total: -1 }, "suspects_total"],
       // A status this build does not know must not be shown as if it were understood.
       [{ ...fixture, suspects: [{ ...fixture.suspects[0], status: "proven" }] }, "suspects[0].status"],

@@ -223,15 +223,23 @@ On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is dam
 
 `waylode_failure_analysis` reads the ledger, the agent bus and campaign records for the steps behind a failure, and
 ranks what may have caused it, each suspect with its evidence. Give it a ledger event, session, handoff or campaign
-step; with none it takes the newest recorded failure. A suspect is not a proven cause: reading alone never gets past
+step; with none it takes the newest recorded failure, leaving out steps a person cancelled. A suspect is not a proven cause: reading alone never gets past
 `suspected`. Run the step again with the one input named in `swap` changed, and again with nothing changed, and report
 each run with `waylode_replay_outcome`; enough of both make the suspect `supported` or `refuted`. Who reported a replay is
 kept as a claim. `gaps` names the inputs nobody recorded, and `available: false` means that there is no ledger to look in,
 not that nothing failed.
 
+Prompt, tool schema, memory, system prompt and permission mode, and the kind of error of a failed call, are read from
+Claude Code transcripts. A Codex transcript gives the model and whether a command failed. Other hosts' sessions have no
+transcript Waylode reads, so their inputs are listed as not observed. A campaign step's own evidence is separate. A step
+that never ran, because another one stopped it, has nothing to replay: the answer names the step to ask about.
+
 `waylode_watchdog_status` shows agents that look stuck: one that says it is working but has done nothing for 15 minutes,
 and a command that keeps failing with nothing changed in between. It is in every build, reads only, and tells nobody. A
-detector without data says `no_data`, which is not the same as `ok`. The advisories sent to agents are a research
+detector without data says `no_data`, which is not the same as `ok`. In published builds a stall is reported only for
+Claude Code agents, because other hosts do not say whether an agent is waiting for a person. The detector's `reason`
+counts the agents it could not judge, so read it even when the status is `ok`. A failing command of a session that no
+registered agent holds is reported only for 15 minutes, since its agent may be gone. The advisories sent to agents are a research
 prototype that published builds do not have.
 
 ## Handing over work with limits
@@ -239,8 +247,11 @@ prototype that published builds do not have.
 `waylode_agent_handoff` takes three optional arguments that limit what the receiver may do while the work is open:
 `authority_paths` (the files it may edit, as globs), `authority_read_only` and `authority_ttl_minutes`. They are limits
 and not a grant: nothing your host refuses becomes allowed. An agent that works under limits can only hand on narrower
-ones. They end when the handoff closes or the time passes, and file claims that moved with the handoff then go back to the
-offerer. A limited handoff can be accepted and closed only by an agent whose process proves who it is.
+ones. In Claude Code they stay in force when the session goes on after `/clear` or `/resume`. They end when the handoff
+closes or the time passes. File claims that moved with the handoff go back to the offerer when it closes or, after the time
+has passed, at the next change to any handoff in the repository; cancelling the handoff does it at once. What the receiver
+had claimed itself stays with it, as does a file that another open handoff to it still covers. If the offerer has ended, the
+claims are released, or go back to the agent that had handed them to it. A limited handoff can be accepted and closed only by an agent whose process proves who it is.
 
 Read `authority_enforcement` in the answer to an offer. The limits are checked on file edits in Claude Code, Codex and Cursor sessions
 and by the Waylode tools that write files for an agent. They are not checked on shell commands, in
@@ -248,10 +259,14 @@ Antigravity, or by a Waylode build older than 0.2.0-beta.3.
 
 An offer or a result can also carry up to 16 `statements`, each with its evidence and the ids of the statements it was derived
 from. Write down what the next agent will build on, and check what you were given with `waylode_statements`
-before you build on it.
+before you build on it. Only the session that refuted a statement can take that back. Another session can verify it with
+evidence, unless it wrote something that was built on it, and the agents that were told of the refutation are told of that.
 
 `waylode_agent_wait` can return `deadlock` before its time is up: the agents it lists wait only for each other, and you
-are the one asked to write first. Send what you can, or say what you need instead of waiting again.
+are the one asked to write first. Send what you can, or say what you need instead of waiting again. A wait on a thread where
+you wrote to everyone is for nobody in particular, so it is never part of a deadlock. When your host cancels the call, the wait
+ends at once and takes no message. One limit: a subagent shares its parent's process, so while it waits under the
+parent's name, others see the parent as waiting, also when the parent is at work.
 
 ## Delegating to other Manvi threads
 

@@ -9,9 +9,12 @@
 //! it may have passed. Other commands that fail in between do not. So a loop can be missed, and an
 //! agent that changes something between its tries is not called stuck.
 //!
+//! A loop whose agent has stopped is left out. Where no peer record says whether it has, only a
+//! loop that failed a moment ago is reported: an agent that gave up may have deregistered.
+//!
 //! The ledger only says what was ingested: a person's edit in an editor is not in it.
 
-use super::detectors::{clip, is_at_rest, DetectorReport, RECENT_MS, SOURCE_LEDGER};
+use super::detectors::{clip, is_at_rest, DetectorReport, PEER_STALE_MS, RECENT_MS, SOURCE_LEDGER};
 use super::watchdog::{
     compute_fingerprint, WatchdogConfig, WatchdogFinding, WatchdogFindingKind, WatchdogSeverity,
 };
@@ -330,7 +333,7 @@ fn scan_with(
     cut |= left_out > 0;
 
     let mut findings = Vec::new();
-    let (mut results, mut stopped, mut unread) = (0usize, 0usize, 0usize);
+    let (mut results, mut stopped, mut unknown, mut unread) = (0usize, 0usize, 0usize, 0usize);
     let mut error = None;
     for session in &sessions {
         let rows = match read(&EventQuery {
@@ -366,6 +369,10 @@ fn scan_with(
                 stopped += 1;
                 continue;
             }
+            if peer.is_none() && now_ms.saturating_sub(failing.last_ms) > PEER_STALE_MS {
+                unknown += 1;
+                continue;
+            }
             findings.push(finding(
                 session,
                 peer,
@@ -392,6 +399,10 @@ fn scan_with(
     };
     for (count, what) in [
         (stopped, "loops left out: their agent has stopped"),
+        (
+            unknown,
+            "loops left out: no running agent is known for their session",
+        ),
         (left_out, "older sessions not read"),
         (unread, "sessions could not be read"),
     ] {

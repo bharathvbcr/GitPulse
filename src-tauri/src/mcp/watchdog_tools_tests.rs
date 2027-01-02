@@ -83,12 +83,14 @@ fn a_retry_loop_in_the_ledger_is_found_beside_an_old_claim_and_nothing_is_writte
         &[],
     )
     .expect("claim");
-    for n in 1..=3 {
-        record_failure(&repo, n);
-    }
-    let before = state_files(&repo);
     // Two hours later the claim still holds, and it is no sign of a stall.
     let later = ledger::ids::now_millis() + 2 * 60 * 60_000;
+    ledger::ids::with_test_clock(later, || {
+        for n in 1..=3 {
+            record_failure(&repo, n);
+        }
+    });
+    let before = state_files(&repo);
     let answer =
         ledger::ids::with_test_clock(later, || handle_watchdog_status(&repo)).expect("status");
     assert_eq!(answer["ok"], true, "{answer}");

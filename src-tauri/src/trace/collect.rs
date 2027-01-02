@@ -65,7 +65,10 @@ pub(crate) enum Target {
     Newest,
     Event(String),
     Session(String),
+    /// The work that was handed over: what its receiver failed at, or else the handoff.
     Handoff(String),
+    /// The handoff itself.
+    HandoffStep(String),
     Campaign(String, Option<String>),
 }
 
@@ -112,7 +115,7 @@ impl Target {
             Some(Link {
                 kind: LinkKind::Handoff,
                 id,
-            }) => Ok(Self::Handoff(id)),
+            }) => Ok(Self::HandoffStep(id)),
             Some(Link {
                 kind: LinkKind::CampaignNode,
                 id,
@@ -134,6 +137,8 @@ pub(crate) enum Collected {
     Failure {
         trace: Trace,
         trials: Vec<Trial>,
+        /// Whether older replays were not read.
+        trials_cut: bool,
         /// Whether a read was cut.
         cut: bool,
     },
@@ -154,7 +159,7 @@ pub(crate) fn collect(repo: &str, target: Target) -> Result<Collected, String> {
         }
     };
     let mut trace = reader.trace(failure)?;
-    let trials = reader.trials(&mut trace)?;
+    let (trials, all_trials) = reader.trials(&trace)?;
     if reader.dated_after > 0 {
         reader.gaps.insert(format!(
             "{} steps of this agent were recorded before the failure and are dated after it, so they were not examined: they ran at the same time, or its clock was set back",
@@ -165,6 +170,7 @@ pub(crate) fn collect(repo: &str, target: Target) -> Result<Collected, String> {
     Ok(Collected::Failure {
         trace,
         trials,
+        trials_cut: !all_trials,
         cut: reader.cut,
     })
 }
@@ -214,8 +220,12 @@ impl Row {
         Link::new(LinkKind::Event, &self.event.ulid)
     }
 
+    /// Whether it records a failure. The ledger has no word for a campaign step that a person
+    /// cancelled, so such a row has the outcome of a failed one.
     fn failed(&self) -> bool {
         self.event.outcome == "failed"
+            && !(self.event.action == STEP_ACTION
+                && self.text("failure_stage") == Some(FailureStage::Cancelled.as_str()))
     }
 }
 
@@ -232,6 +242,8 @@ struct Reader {
     /// Where the ledger is; `None` when there is none.
     anchor: Option<String>,
     pages: usize,
+    /// How many of the pages are kept for the reads that come after the walk.
+    reserved: usize,
     cut: bool,
     gaps: BTreeSet<String>,
     /// For a terminal's session id, the id its agent's own rows are filed under.
@@ -251,6 +263,7 @@ impl Reader {
             repo: repo.to_string(),
             anchor: ledger::is_initialised(&address.anchor).then_some(address.anchor),
             pages: 0,
+            reserved: 2 * PAGES_PER_READ,
             cut: false,
             gaps: caveat.map(str::to_string).into_iter().collect(),
             sessions: HashMap::new(),
@@ -313,14 +326,26 @@ impl Reader {
         what: &str,
         keep: impl Fn(&Row) -> bool,
     ) -> Result<Vec<Row>, String> {
+        Ok(self.newest(query, most, what, keep)?.0)
+    }
+
+    /// [`Self::rows`], and whether those are all.
+    fn newest(
+        &mut self,
+        query: &EventQuery,
+        most: usize,
+        what: &str,
+        keep: impl Fn(&Row) -> bool,
+    ) -> Result<(Vec<Row>, bool), String> {
         let (mut kept, all) = self.scan(query, most, keep)?;
-        if !all || kept.len() > most {
+        let all = all && kept.len() <= most;
+        if !all {
             kept.truncate(most);
             self.cut = true;
             self.gaps
                 .insert(format!("older rows were not read: {what}"));
         }
-        Ok(kept)
+        Ok((kept, all))
     }
 
     /// Pages back through what `query` selects until `enough` rows are wanted, and whether that
@@ -341,7 +366,7 @@ impl Reader {
             ..query.clone()
         };
         for _ in 0..PAGES_PER_READ {
-            if self.pages >= PAGES_IN_ALL {
+            if self.pages + self.reserved >= PAGES_IN_ALL {
                 break;
             }
             self.pages += 1;
@@ -415,6 +440,10 @@ impl Reader {
                 }
             }
             Target::Handoff(id) => self.find_handoff(&id),
+            Target::HandoffStep(id) => {
+                let handoff = self.recorded_handoff(&id)?;
+                Ok(Ok(Failure::Step(Box::new(handoff))))
+            }
             Target::Newest => {
                 // The newest page that holds one. An old transcript that was read late has high
                 // row ids, so the choice within the page is by time.
@@ -512,10 +541,7 @@ impl Reader {
     /// The failure of the work that was handed over: the receiver's newest failed step while it had
     /// the work, or else the handoff itself.
     fn find_handoff(&mut self, id: &str) -> Result<Result<Failure, String>, String> {
-        let link = Link::new(LinkKind::Handoff, id).ok_or("handoff_id is not an id")?;
-        let Some(handoff) = self.agent_step(&link, u64::MAX)? else {
-            return Err(format!("the ledger has no record of handoff {id}"));
-        };
+        let handoff = self.recorded_handoff(id)?;
         let declined = handoff.outcome == Outcome::Failed && handoff.standing.is_none();
         let receiver = handoff.delivered.first().filter(|_| !declined).cloned();
         if let Some((receiver, from)) = receiver {
@@ -534,6 +560,12 @@ impl Reader {
         Ok(Err(
             "neither this handoff nor a step of its receiver is recorded as failed".into(),
         ))
+    }
+
+    fn recorded_handoff(&mut self, id: &str) -> Result<Step, String> {
+        let link = Link::new(LinkKind::Handoff, id).ok_or("handoff_id is not an id")?;
+        self.agent_step(&link, u64::MAX)?
+            .ok_or_else(|| format!("the ledger has no record of handoff {id}"))
     }
 
     fn find_campaign(
@@ -643,7 +675,7 @@ impl Reader {
 
         let mut read: BTreeMap<String, u64> = BTreeMap::new();
         let mut looked_up: HashSet<Link> = HashSet::new();
-        while let Some((visit, hop)) = queue.pop_front() {
+        while let Some((visit, hop)) = next_visit(&mut queue) {
             if hop > analyze::MAX_HOPS {
                 self.cut = true;
                 self.gaps.insert(format!(
@@ -675,12 +707,22 @@ impl Reader {
                         );
                         steps.insert(step.id.clone(), step);
                     }
-                    let received = agents.values().filter(|step| {
-                        step.delivered
-                            .iter()
-                            .any(|(to, when)| *to == session && *when <= at)
-                    });
-                    queue.extend(received.map(|step| (Visit::Link(step.id.clone()), hop + 1)));
+                    let mut received: Vec<(u64, &Link)> = agents
+                        .values()
+                        .filter_map(|step| {
+                            let times = step.delivered.iter().filter(|(to, _)| *to == session);
+                            let in_time = times.map(|(_, when)| *when).filter(|when| *when <= at);
+                            Some((in_time.max()?, &step.id))
+                        })
+                        .collect();
+                    // The newest first, since only so many links are followed.
+                    received.sort_unstable();
+                    queue.extend(
+                        received
+                            .into_iter()
+                            .rev()
+                            .map(|(_, id)| (Visit::Link(id.clone()), hop + 1)),
+                    );
                 }
                 Visit::Link(link) => {
                     if !looked_up.insert(link.clone()) || steps.contains_key(&link) {
@@ -735,6 +777,8 @@ impl Reader {
         if let Some(step) = trace.steps.iter().find(|step| step.is(&link)) {
             trace.failure = step.id.clone();
         }
+        // The walk is over: one read of edits and one of replays are left.
+        self.reserved = PAGES_PER_READ;
         self.add_neighbours(&mut trace)?;
         Ok(trace)
     }
@@ -946,12 +990,15 @@ impl Reader {
             rows.entry(row.event.ulid.clone()).or_insert(row);
         }
         let mut rows: Vec<Row> = rows.into_values().collect();
-        rows.sort_by_key(Row::order);
+        // A response's row can have the time of a call it made and is written after it: the call ran
+        // on the model that the response names.
+        rows.sort_by_key(|row| (row.at_ms, row.event.action != USAGE, row.event.id));
         Ok(steps_of(session, &rows, &mut self.gaps))
     }
 
-    /// The steps of other sessions that changed files of the failing checkout since the last step
-    /// that passed. They are behind no link, so they are looked for.
+    /// The steps of other sessions that changed files of the failing checkout since the failed step
+    /// last passed, or else since the last step that passed. They are behind no link, so they are
+    /// looked for.
     fn add_neighbours(&mut self, trace: &mut Trace) -> Result<(), String> {
         let Some((from, until)) = analyze::window(trace) else {
             return Ok(());
@@ -975,7 +1022,8 @@ impl Reader {
                 continue;
             };
             step.session = step.session.map(|session| self.session(&session));
-            if step.session.is_some() && step.session != own && !known.contains(&step.id) {
+            let of_another = step.session.is_some() && step.session != own;
+            if step.changes_code && of_another && !known.contains(&step.id) {
                 step.causes.clear();
                 trace.steps.push(step);
             }
@@ -1016,13 +1064,14 @@ impl Reader {
         Ok(agent_steps(&rows, until, &self.sessions, &mut self.gaps).remove(link))
     }
 
-    /// The recorded replays of the trace's failure.
-    fn trials(&mut self, trace: &mut Trace) -> Result<Vec<Trial>, String> {
+    /// The recorded replays of the trace's failure, and whether those are all.
+    fn trials(&mut self, trace: &Trace) -> Result<(Vec<Trial>, bool), String> {
+        self.reserved = 0;
         let query = EventQuery {
             object: Some(trace.failure.to_string()),
             ..action_query(trials::ACTION)
         };
-        let rows = self.rows(&query, ROWS_PER_ACTION, trials::ACTION, |_| true)?;
+        let (rows, all) = self.newest(&query, ROWS_PER_ACTION, trials::ACTION, |_| true)?;
         let mut trials = Vec::new();
         for row in rows {
             match Trial::from_detail(&row.detail, row.at_ms) {
@@ -1035,7 +1084,7 @@ impl Reader {
                 }
             }
         }
-        Ok(trials)
+        Ok((trials, all))
     }
 }
 
@@ -1048,6 +1097,22 @@ enum Visit {
     /// A session's steps, up to a time.
     Session(String, u64),
     Link(Link),
+}
+
+/// Links first and, when none is left, the session that is needed up to the latest time. What is
+/// behind that one needs the others up to an earlier time, so a session is read once and not again
+/// for each message it sent.
+fn next_visit(queue: &mut VecDeque<(Visit, u32)>) -> Option<(Visit, u32)> {
+    let link = queue
+        .iter()
+        .position(|(visit, _)| matches!(visit, Visit::Link(_)));
+    let next = link.or_else(|| {
+        (0..queue.len()).max_by_key(|i| match &queue[*i].0 {
+            Visit::Session(_, at) => *at,
+            Visit::Link(_) => 0,
+        })
+    });
+    queue.remove(next?)
 }
 
 /// What is directly behind a step that is not read with its session.
@@ -1124,7 +1189,8 @@ fn outcome_of(row: &Row) -> Outcome {
 fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
     let mut step = Step::new(row.link()?, row.at_ms);
     let object = row.event.object.as_deref().unwrap_or("");
-    let tool = row.text("tool").unwrap_or("a tool");
+    let tool = row.text("tool").map(|tool| format!("{tool}: "));
+    let tool = tool.unwrap_or_default();
     step.seq = row.event.id;
     step.session.clone_from(&row.event.session_id);
     step.subagent = row.text("subagent_id").map(str::to_string);
@@ -1137,11 +1203,14 @@ fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
         .or((row.event.outcome == "blocked").then_some(ErrorClass::PermissionDenied));
     step.causes = causes_of(row, gaps);
     step.label = one_line(&match row.event.action.as_str() {
-        COMMAND | EDIT => format!("{tool}: {object}"),
-        TOOL_ERROR => format!("{tool}: call failed"),
+        COMMAND | EDIT => format!("{tool}{object}"),
+        TOOL_ERROR => format!("{tool}call failed"),
         action => format!("{action} {object}"),
     });
-    step.changes_code = row.event.action == EDIT;
+    // An error's own row says which tool failed and not at what.
+    step.names_call = row.event.action != TOOL_ERROR;
+    // An edit that failed or was refused changed nothing; one whose result is not known may have.
+    step.changes_code = row.event.action == EDIT && step.outcome != Outcome::Failed;
     step.only_inputs = matches!(row.event.action.as_str(), CONTEXT | USAGE | STATE);
     if let Some(call) = row.text("tool_use_id") {
         step.aliases.extend(Link::new(LinkKind::ToolCall, call));
@@ -1167,13 +1236,6 @@ fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
 /// An error's row joins the call it belongs to.
 fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Step> {
     let agent = |row: &Row| row.text("subagent_id").map(str::to_string);
-    // The model as the host was asked for it and as a response names it can be spelled apart, so a
-    // response's is used only for an agent whose rows never show the other.
-    let shown: HashSet<Option<String>> = rows
-        .iter()
-        .filter(|row| row.detail.pointer("/inputs/seen/model").is_some())
-        .map(agent)
-        .collect();
     let mut in_force: HashMap<Option<String>, InForce> = HashMap::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut steps: Vec<Step> = Vec::new();
@@ -1186,20 +1248,27 @@ fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Ste
         if row.event.action == USAGE {
             // `<synthetic>` and the like are the host's own messages.
             let model = row.text("model").filter(|model| !model.starts_with('<'));
-            let (Some(model), false) = (model, shown.contains(&agent(row))) else {
-                continue;
-            };
-            let before = inputs.get(InputKind::Model).map(str::to_string);
+            let Some(model) = model else { continue };
+            // The model as the host was asked for it can be spelled apart from a response's, so a
+            // response is compared with the one before it.
+            let (kind, by) = (InputKind::Model, ShownBy::Response);
+            let before = inputs.get_by(kind, by).map(str::to_string);
             let mut named = InputSet::default();
-            named.plain(InputKind::Model, model);
-            inputs.show(ShownBy::Response, &named);
-            if before.is_none() || before.as_deref() == inputs.get(InputKind::Model) {
+            named.plain(kind, model);
+            inputs.show(by, &named);
+            if before.is_none() || before.as_deref() == inputs.get_by(kind, by) {
                 continue;
             }
             step.label = one_line(&format!("model in use: {model}"));
         }
+        let by = ShownBy::parse(row.text("shown_by").unwrap_or_default());
+        let unread = row.detail.get("unread").and_then(Value::as_array);
+        for kind in unread.into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(kind) = InputKind::parse(kind) {
+                inputs.forget(kind, by);
+            }
+        }
         if let Some(shown) = row.detail.get("inputs") {
-            let by = ShownBy::parse(row.text("shown_by").unwrap_or_default());
             inputs.show(by, &InputSet::from_json(shown));
         }
         if row.event.action == CONTEXT {
@@ -1218,6 +1287,7 @@ fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Ste
             let call = row.event.object.as_deref().and_then(|id| calls.get(id));
             if let Some(call) = call.and_then(|call| steps.get_mut(*call)) {
                 call.outcome = Outcome::Failed;
+                call.changes_code = false;
                 call.error_class = call.error_class.or(step.error_class);
                 call.aliases.push(step.id);
                 for cause in step.causes {
@@ -1474,8 +1544,9 @@ fn campaign_step(
         NodeStatus::Failed | NodeStatus::Blocked => Outcome::Failed,
         NodeStatus::Pending | NodeStatus::Running | NodeStatus::Cancelled => Outcome::Unknown,
     };
-    step.error_class = evidence
-        .and_then(|evidence| evidence.failure_stage)
+    step.error_class = (node.status == NodeStatus::Cancelled)
+        .then_some(FailureStage::Cancelled)
+        .or_else(|| evidence.and_then(|evidence| evidence.failure_stage))
         .map(ErrorClass::Stage);
     step.never_ran = node.status == NodeStatus::Blocked;
     if step.never_ran {
@@ -1623,6 +1694,9 @@ fn row_of_a_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
     step.error_class = stage
         .and_then(|stage| serde_json::from_value::<Option<FailureStage>>(stage).ok()?)
         .map(ErrorClass::Stage);
+    if step.error_class == Some(ErrorClass::Stage(FailureStage::Cancelled)) {
+        step.outcome = Outcome::Unknown;
+    }
     step.causes = causes_of(row, gaps);
     if let Some(session) = row.text("session_id") {
         step.session = Some(session.to_string());

@@ -36,6 +36,8 @@ const CANARY: &str = "canary-5b2e";
 /// The agent that fails, and one that only checks what others say.
 const LAST: usize = 9;
 const JUDGE: usize = 10;
+/// A subagent of the last one: it has a transcript of its own, under that one's session.
+const HELPER: usize = 11;
 
 fn sid(agent: usize) -> String {
     format!("aaaaaaaa-1111-4111-8111-{agent:012}")
@@ -109,8 +111,9 @@ impl World {
 
     fn line(&self, agent: usize, at_ms: u64, rest: &Value) {
         let n = self.lines.replace(self.lines.get() + 1);
+        let session = sid(if agent == HELPER { LAST } else { agent });
         let mut line = json!({
-            "sessionId": sid(agent), "uuid": format!("line-{n}"), "version": "2.1.358",
+            "sessionId": session, "uuid": format!("line-{n}"), "version": "2.1.358",
             "cwd": self.repo, "gitBranch": "main",
             "timestamp": iso8601_utc(at_ms - self.behind_ms.get()),
         });
@@ -124,8 +127,12 @@ impl World {
     }
 
     fn asks(&self, agent: usize, text: &str) {
+        self.asks_in(agent, "acceptEdits", text);
+    }
+
+    fn asks_in(&self, agent: usize, mode: &str, text: &str) {
         let rest = json!({
-            "type": "user", "permissionMode": "acceptEdits",
+            "type": "user", "permissionMode": mode,
             "message": { "role": "user", "content": format!("{CANARY} {text}") },
         });
         self.line(agent, self.tick(), &rest);
@@ -272,10 +279,10 @@ impl World {
     /// Reads every transcript into the ledger, as the app does.
     fn ingest(&self) {
         for (agent, text) in &*self.transcripts.borrow() {
-            let path = self
-                .corpus
-                .path()
-                .join(format!("slug/{}.jsonl", sid(*agent)));
+            let path = self.corpus.path().join(match *agent {
+                HELPER => format!("slug/{}/subagents/agent-h1.jsonl", sid(LAST)),
+                agent => format!("slug/{}.jsonl", sid(agent)),
+            });
             std::fs::create_dir_all(path.parent().expect("a folder")).expect("mkdir");
             std::fs::write(path, text).expect("write");
         }
@@ -600,6 +607,110 @@ fn files_that_another_agent_changed_come_first() {
         .as_str()
         .is_some_and(|l| l.contains("shared.rs")));
     assert!(!answer.to_string().contains("early.rs"));
+}
+
+/// The true reason stays first beside what else happened in an ordinary session.
+#[test]
+fn what_broke_step_fifty_comes_first_also_beside_harmless_changes_and_passing_steps() {
+    type Before = fn(&World, usize);
+    let messages: Before = |world, step| {
+        if step != 50 {
+            return;
+        }
+        for _ in 0..40 {
+            world.tick();
+            post_peer_message(
+                &world.repo,
+                MessageOrigin::Agent,
+                &peer(3),
+                Some(&peer(LAST)),
+                None,
+                "note",
+                CANARY,
+                None,
+                None,
+                1,
+                DEFAULT_MAX_HOPS,
+            )
+            .expect("a message");
+        }
+        world.edits(4, "shared.rs");
+    };
+    let cases: [(&str, Before, &str, &str, &str); 5] = [
+        (
+            "another command passed after the edit",
+            |world, step| {
+                if step == 47 {
+                    world.passes(LAST, "cargo test");
+                    world.edits(4, "shared.rs");
+                }
+            },
+            "code",
+            "low",
+            "shared.rs",
+        ),
+        (
+            "an edit by a subagent of the same session",
+            |world, step| {
+                if step == 50 {
+                    world.edits(HELPER, "shared.rs");
+                }
+            },
+            "code",
+            "medium",
+            "shared.rs",
+        ),
+        (
+            "forty messages from a peer",
+            messages,
+            "code",
+            "medium",
+            "shared.rs",
+        ),
+        (
+            "an early change of the permission mode",
+            |world, step| match step {
+                5 => world.asks_in(LAST, "default", "go on"),
+                50 => world.edits(4, "shared.rs"),
+                _ => {}
+            },
+            "code",
+            "medium",
+            "shared.rs",
+        ),
+        (
+            "an early change of the rules",
+            |world, step| match step {
+                31 => world.rules(LAST, "other rules"),
+                50 => world.asks(LAST, "something else"),
+                _ => {}
+            },
+            "prompt",
+            "medium",
+            "inputs seen: prompt",
+        ),
+    ];
+    for (name, before, category, confidence, label) in cases {
+        let world = ten_agents(false, |world, step| {
+            before(world, step);
+            if step == 50 {
+                world.fails(LAST, "cargo test");
+            }
+        });
+        world.ingest();
+        let answer = world.why();
+        assert_eq!(first(&answer), (category, confidence), "{name}: {answer:#}");
+        let suspect = &answer["suspects"][0];
+        assert!(
+            suspect["label"].as_str().is_some_and(|l| l.contains(label)),
+            "{name}: {answer:#}"
+        );
+        assert_eq!(answer["truncated"], false, "{name}: {answer:#}");
+        assert!(
+            !gaps(&answer).contains("were not read"),
+            "{name}: {answer:#}"
+        );
+    }
 }
 
 #[test]

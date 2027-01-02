@@ -256,6 +256,17 @@ fn every_file_of_a_patch_is_held_to_the_limit() {
     }
     // What it adds to a file is not a name.
     assert_eq!(patched("*** Add File: src/a.md\n+*** Add File: b.rs"), None);
+    // Nor is the unchanged text of a file that shows a patch.
+    let shown = "*** Update File: src/b.md\n@@\n *** Update File: a.rs\n-a\n+b";
+    assert_eq!(patched(shown), None);
+    for outside in [
+        format!("{shown}\n*** Update File: a.rs\n@@\n-a\n+b"),
+        "*** Update File: src/b.md\n*** Move to: b.md\n@@\n-a\n+b".to_string(),
+        "*** Add File: src/a.md\n+x\n *** Update File: a.rs\n@@\n-a\n+b".to_string(),
+        format!("{shown}\n*** Delete File: src/c.md\n *** Delete File: a.rs"),
+    ] {
+        assert!(patched(&outside).is_some(), "{outside}");
+    }
     let many: Vec<String> = (0..=MAX_PATCH_FILES)
         .map(|n| format!("*** Add File: src/{n}.rs\n+x"))
         .collect();

@@ -183,8 +183,10 @@
         <div class="gp-notice text-meta" data-tone="info" data-testid="failure-answer-next">
           <FlaskConical size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
           <div class="min-w-0 flex-1 flex flex-col gap-1">
-            {@render heading("Next experiment")}
-            {#if next}
+            {@render heading(analysis.failure.never_ran ? "What to ask next" : "Next experiment")}
+            {#if analysis.failure.never_ran}
+              <p class="wrap-anywhere">{analysis.suspects[0]?.swap}</p>
+            {:else if next}
               <p class="wrap-anywhere">For suspect {next.place}: {next.suspect.swap}</p>
               <p>{replaysNeeded(next)}</p>
               <p class="text-textMuted">

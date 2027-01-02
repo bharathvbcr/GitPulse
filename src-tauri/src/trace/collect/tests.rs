@@ -110,7 +110,9 @@ impl Repo {
 
     fn read(&self, selectors: Selectors) -> (Trace, Vec<Trial>, bool) {
         match collect(&self.path, Target::of(selectors).expect("a target")).expect("a read") {
-            Collected::Failure { trace, trials, cut } => (trace, trials, cut),
+            Collected::Failure {
+                trace, trials, cut, ..
+            } => (trace, trials, cut),
             Collected::Nothing { note, .. } => panic!("nothing: {note}"),
         }
     }
@@ -148,6 +150,10 @@ fn one_selector_at_most_and_a_step_needs_its_campaign() {
         Ok(Target::Campaign("c".into(), Some("n".into())))
     );
     assert_eq!(Target::parse("01ABC"), Ok(Target::Event("01ABC".into())));
+    assert_eq!(
+        Target::parse("handoff:h"),
+        Ok(Target::HandoffStep("h".into()))
+    );
     assert!(Target::parse("session:s").is_err());
     assert!(Target::parse("no such").is_err());
 }
@@ -257,7 +263,7 @@ fn a_call_without_a_result_and_a_row_with_a_broken_detail_are_unknown_and_the_la
 }
 
 #[test]
-fn a_response_names_the_model_only_for_an_agent_whose_rows_never_show_it() {
+fn a_response_names_the_model_that_is_shown_only_when_no_other_row_shows_it() {
     let repo = Repo::new();
     let usage = |second, session, model| {
         let detail = json!({ "model": model });
@@ -269,7 +275,7 @@ fn a_response_names_the_model_only_for_an_agent_whose_rows_never_show_it() {
         usage(3, session, "two");
     }
     repo.sees(4, "B", &[(InputKind::Model, "asked")]);
-    for (session, expected, steps) in [("A", "two", 2), ("B", "asked", 2)] {
+    for (session, expected, steps) in [("A", "two", 2), ("B", "asked", 3)] {
         let failed = repo.command(5, session, "x", false);
         let (trace, _, _) = repo.read(of_event(&failed));
         let step = find(&trace, &format!("event:{failed}")).expect("a step");
@@ -597,4 +603,211 @@ fn a_long_label_is_cut_and_keeps_its_length_apart() {
     assert_ne!(one_line(&a), one_line(&b));
     assert_eq!(one_line("a\nb"), "a b");
     assert!(one_line(&"\u{e9}".repeat(300)).len() <= MAX_LABEL_BYTES);
+}
+
+fn responds(repo: &Repo, second: u64, model: &str) -> String {
+    let detail = json!({ "model": model });
+    repo.row(second, Some("A"), USAGE, "m", false, detail)
+}
+
+/// The suspects of the failure that is `ulid`: category, step and confidence.
+fn suspected(repo: &Repo, ulid: &str) -> Vec<(&'static str, String, &'static str)> {
+    let (trace, trials, _) = repo.read(of_event(ulid));
+    analyze::analyze(&trace, &trials)
+        .suspects
+        .iter()
+        .map(|s| {
+            (
+                s.category.as_str(),
+                s.step.id.to_string(),
+                s.confidence.as_str(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_model_the_host_switched_to_by_itself_is_a_suspect() {
+    let repo = Repo::new();
+    repo.sees(1, "A", &[(InputKind::Model, "asked")]);
+    responds(&repo, 2, "one");
+    repo.command(3, "A", "a", true);
+    let same = repo.command(4, "A", "b", false);
+    // A name that is only spelled otherwise than the one asked for is no change.
+    assert!(suspected(&repo, &same).is_empty());
+    repo.command(5, "A", "b", true);
+    let switch = responds(&repo, 6, "two");
+    let failed = repo.command(7, "A", "c", false);
+    assert_eq!(
+        suspected(&repo, &failed),
+        [("model", format!("event:{switch}"), "high")]
+    );
+}
+
+/// A response is counted when it is over, so its row is written after the calls it made.
+#[test]
+fn a_call_ran_on_the_model_of_the_response_that_made_it() {
+    let repo = Repo::new();
+    responds(&repo, 1, "one");
+    repo.command(2, "A", "a", true);
+    let failed = repo.command(3, "A", "b", false);
+    responds(&repo, 3, "two");
+    assert_eq!(
+        suspected(&repo, &failed),
+        [("model", format!("event:{failed}"), "high")]
+    );
+}
+
+#[test]
+fn an_input_that_could_not_be_read_again_is_missing_and_not_the_same() {
+    let repo = Repo::new();
+    repo.sees(1, "A", &[(InputKind::Prompt, "old")]);
+    repo.command(2, "A", "a", true);
+    let detail = json!({
+        "inputs": InputSet::default().to_json(), "shown_by": "prompt",
+        "unread": ["prompt", "of a later version"],
+    });
+    repo.row(3, Some("A"), CONTEXT, "line-3", false, detail);
+    let failed = repo.command(4, "A", "b", false);
+    let (trace, _, _) = repo.read(of_event(&failed));
+    let gaps = analyze::analyze(&trace, &[]).gaps;
+    let said = "input prompt was not observed at the failed step".to_string();
+    assert!(gaps.contains(&said), "{gaps:?}");
+}
+
+/// Only some tools have a row for each call, so nothing shows whether one passed in between.
+#[test]
+fn two_failed_calls_of_a_tool_without_rows_are_not_one_failure() {
+    for tool in [Some("Read"), None] {
+        let repo = Repo::new();
+        let error = |second: u64| {
+            let mut detail = json!({ "error_class": "not_found" });
+            if let Some(tool) = tool {
+                detail["tool"] = tool.into();
+            }
+            let call = format!("toolu-{second}");
+            repo.row(second, Some("A"), TOOL_ERROR, &call, true, detail)
+        };
+        repo.sees(1, "A", &[(InputKind::Memory, "old")]);
+        repo.command(2, "A", "a", true);
+        error(3);
+        repo.command(4, "A", "b", true);
+        let change = repo.sees(40, "A", &[(InputKind::Memory, "new")]);
+        repo.command(49, "A", "c", true);
+        let failed = error(50);
+        let found = suspected(&repo, &failed);
+        let memory = ("memory", format!("event:{change}"), "medium");
+        assert!(found.contains(&memory), "{tool:?}: {found:?}");
+        let (trace, _, _) = repo.read(of_event(&failed));
+        let analysis = analyze::analyze(&trace, &[]);
+        let mut evidence = analysis.suspects.iter().flat_map(|s| &s.evidence);
+        assert!(!evidence.any(|e| e.contains("times in a row")));
+        let divergence = analysis.first_divergence.expect("the change of memory").0;
+        assert_eq!(divergence.id.to_string(), format!("event:{change}"));
+    }
+}
+
+#[test]
+fn a_call_without_a_tools_name_is_labelled_by_what_it_did() {
+    let repo = Repo::new();
+    let detail = json!({ "result": "error" });
+    let command = repo.row(1, Some("A"), COMMAND, "cargo test", true, detail);
+    let error = repo.row(2, Some("A"), TOOL_ERROR, "t1", true, json!({}));
+    let (trace, _, _) = repo.read(of_event(&error));
+    for (ulid, label) in [(command, "cargo test"), (error, "call failed")] {
+        let step = find(&trace, &format!("event:{ulid}")).expect("a step");
+        assert_eq!(step.label, label);
+    }
+}
+
+#[test]
+fn an_edit_that_failed_changed_no_file_and_one_without_a_result_may_have() {
+    let repo = Repo::new();
+    repo.command(1, "A", "make", true);
+    let refused = json!({ "tool": "Edit", "result": "error" });
+    repo.row(2, Some("B"), EDIT, "lib.rs", true, refused);
+    // A subagent of the failing session, whose error came in a row of its own.
+    let call = json!({ "tool": "Edit", "tool_use_id": "t3", "subagent_id": "h" });
+    repo.row(3, Some("A"), EDIT, "lib.rs", false, call);
+    let error = json!({ "tool": "Edit", "error_class": "not_found", "subagent_id": "h" });
+    repo.row(3, Some("A"), TOOL_ERROR, "t3", true, error);
+    let failed = repo.command(5, "A", "make", false);
+    assert!(suspected(&repo, &failed).is_empty());
+
+    let unknown = json!({ "tool": "Edit" });
+    let edit = repo.row(4, Some("B"), EDIT, "lib.rs", false, unknown);
+    assert_eq!(
+        suspected(&repo, &failed),
+        [("code", format!("event:{edit}"), "low")]
+    );
+}
+
+#[test]
+fn an_edit_is_collected_from_when_the_failed_command_last_passed() {
+    let repo = Repo::new();
+    repo.command(1, "A", "make", true);
+    let edit = json!({ "tool": "Edit", "result": "ok" });
+    let edit = repo.row(2, Some("B"), EDIT, "lib.rs", false, edit);
+    repo.command(3, "A", "ls", true);
+    let failed = repo.command(4, "A", "make", false);
+    assert_eq!(
+        suspected(&repo, &failed),
+        [("code", format!("event:{edit}"), "low")]
+    );
+}
+
+#[test]
+fn the_walk_leaves_pages_for_the_edits_and_the_replays() {
+    let repo = Repo::new();
+    repo.command(1, "A", "make", true);
+    let edit = json!({ "tool": "Edit", "result": "ok" });
+    let edit = repo.row(2, Some("B"), EDIT, "lib.rs", false, edit);
+    let failed = repo.command(3, "A", "make", false);
+    let mut reader = Reader::open(&repo.path).expect("a reader");
+    let found = reader.find(Target::Event(failed)).expect("a read");
+    let failure = found.expect("a failure");
+    // Enough for the steps of the session itself and no more.
+    reader.pages = PAGES_IN_ALL - reader.reserved - SESSION_ACTIONS.len() - 1;
+    let trace = reader.trace(failure).expect("a trace");
+    assert!(find(&trace, &format!("event:{edit}")).is_some());
+    let (trials, all) = reader.trials(&trace).expect("a read");
+    assert!(trials.is_empty() && all);
+}
+
+#[test]
+fn links_are_visited_first_and_then_the_session_that_is_needed_longest() {
+    let session = |name: &str, at| (Visit::Session(name.into(), at), 1);
+    let message = Link::new(LinkKind::Message, "m").expect("a link");
+    let mut queue = VecDeque::from([
+        session("early", 1),
+        session("late", 9),
+        (Visit::Link(message), 2),
+        session("middle", 5),
+    ]);
+    let mut order = Vec::new();
+    while let Some((visit, _)) = next_visit(&mut queue) {
+        order.push(match visit {
+            Visit::Session(name, _) => name,
+            Visit::Link(link) => link.to_string(),
+        });
+    }
+    assert_eq!(order, ["msg:m", "late", "middle", "early"]);
+}
+
+#[test]
+fn a_cancelled_step_without_evidence_is_known_to_be_cancelled() {
+    let repo = Repo::new();
+    let mut supervisor = two_steps(&repo);
+    supervisor.dag.nodes[0].status = NodeStatus::Cancelled;
+    supervisor.dag.nodes[0].finished_at_ms = Some(5);
+    save_supervisor(&supervisor).expect("save");
+    let (trace, _, _) = repo.read(Selectors {
+        campaign_id: Some("camp-1".into()),
+        node_id: Some("impl".into()),
+        ..Selectors::default()
+    });
+    let step = find(&trace, "campaign:camp-1/impl").expect("the step");
+    assert_eq!(step.outcome, Outcome::Unknown);
+    let cancelled = ErrorClass::Stage(FailureStage::Cancelled);
+    assert_eq!(step.error_class, Some(cancelled));
 }

@@ -215,6 +215,8 @@ pub struct Step {
     pub worktree: Option<String>,
     /// What it did, in one short line.
     pub label: String,
+    /// Whether the label says which call it was, so that another step with it is the same again.
+    pub names_call: bool,
     pub outcome: Outcome,
     pub error_class: Option<ErrorClass>,
     /// The inputs in force when it ran.
@@ -245,6 +247,7 @@ impl Step {
             subagent: None,
             worktree: None,
             label: String::new(),
+            names_call: true,
             outcome: Outcome::Unknown,
             error_class: None,
             inputs: InForce::default(),
@@ -360,6 +363,8 @@ struct Found {
     category: Category,
     step: usize,
     confidence: Confidence,
+    /// Whether steps are known to have passed on it since.
+    passed_since: bool,
     reason: String,
 }
 
@@ -378,6 +383,9 @@ struct View<'a> {
     scope: Vec<usize>,
     /// The last of them that is known to have passed.
     last_ok: Option<usize>,
+    /// The last time the step that failed passed, or else `last_ok`. What others changed in the
+    /// files since then may be behind the failure: another command that passed says nothing of it.
+    code_from: Option<usize>,
     /// Where each input changed within `scope`, oldest first.
     changes: BTreeMap<(InputKind, ShownBy), Vec<usize>>,
     /// The steps behind the failure by links, handoffs and messages, and how many links back.
@@ -416,7 +424,11 @@ fn name_of(kind: InputKind, by: ShownBy) -> &'static str {
 }
 
 fn same_failure(a: &Step, b: &Step) -> bool {
-    a.outcome == Outcome::Failed && a.label == b.label && a.error_class == b.error_class
+    a.outcome == Outcome::Failed
+        && a.names_call
+        && b.names_call
+        && a.label == b.label
+        && a.error_class == b.error_class
 }
 
 impl<'a> View<'a> {
@@ -505,6 +517,12 @@ impl<'a> View<'a> {
             .rev()
             .copied()
             .find(|i| steps[*i].outcome == Outcome::Ok);
+        let code_from = scope
+            .iter()
+            .rev()
+            .copied()
+            .find(|i| steps[*i].outcome == Outcome::Ok && steps[*i].label == steps[first].label)
+            .or(last_ok);
         scope.push(first);
 
         let mut changes: BTreeMap<(InputKind, ShownBy), Vec<usize>> = BTreeMap::new();
@@ -519,6 +537,20 @@ impl<'a> View<'a> {
                 }
             }
         }
+        // The first response after another model was asked for names that one: one change, not two.
+        let asked: Vec<usize> = changes
+            .iter()
+            .filter(|((kind, by), _)| *kind == InputKind::Model && *by != ShownBy::Response)
+            .flat_map(|(_, at)| at.iter().copied())
+            .collect();
+        if let Some(named) = changes.get_mut(&(InputKind::Model, ShownBy::Response)) {
+            let passed = |from: usize, to: usize| {
+                scope
+                    .iter()
+                    .any(|i| (from..to).contains(i) && steps[*i].outcome == Outcome::Ok)
+            };
+            named.retain(|at| !asked.iter().any(|a| a <= at && !passed(*a, *at)));
+        }
 
         let mut view = Self {
             steps,
@@ -528,6 +560,7 @@ impl<'a> View<'a> {
             repeats,
             scope,
             last_ok,
+            code_from,
             changes,
             path: BTreeMap::new(),
             gaps,
@@ -666,6 +699,12 @@ impl<'a> View<'a> {
                         .filter(|(k, by)| *k == kind && !shown.contains(&(*k, *by)))
                         .map(|(_, by)| by.as_str())
                         .collect();
+                    let now: BTreeSet<_> = first.inputs.sources().collect();
+                    let gone: Vec<&str> = shown
+                        .iter()
+                        .filter(|(k, by)| *k == kind && !now.contains(&(*k, *by)))
+                        .map(|(_, by)| by.as_str())
+                        .collect();
                     if !kind.is_plain() && ok.inputs.key_id() != first.inputs.key_id() {
                         gaps.push(format!(
                             "input {name} can't be compared: its digests have different keys"
@@ -674,6 +713,11 @@ impl<'a> View<'a> {
                         gaps.push(format!(
                             "input {name} as {} shows it was not observed at the last step that passed",
                             new.join(" and ")
+                        ));
+                    } else if !gone.is_empty() {
+                        gaps.push(format!(
+                            "input {name} as {} shows it was not observed at the failed step",
+                            gone.join(" and ")
                         ));
                     } else if ok.inputs.same(&first.inputs, kind).is_none() {
                         gaps.push(format!(
@@ -684,6 +728,18 @@ impl<'a> View<'a> {
                 }
             };
             gaps.push(format!("input {name} was not observed {sides}"));
+        }
+        let schemas: Vec<ShownBy> = first
+            .inputs
+            .sources()
+            .filter(|(kind, _)| *kind == InputKind::ToolSchema)
+            .map(|(_, by)| by)
+            .collect();
+        if failed.error_class.is_some_and(ErrorClass::is_about_tools)
+            && !schemas.is_empty()
+            && schemas.iter().all(|by| *by == ShownBy::LoadedTools)
+        {
+            gaps.push("input tool_schema was seen only as the record of loaded tools, which does not show the schema of every tool".to_string());
         }
         if failed.outcome == Outcome::Failed && failed.error_class.is_none() {
             gaps.push("the failed step has no recorded error class".to_string());
@@ -712,10 +768,15 @@ impl<'a> View<'a> {
         self.gaps.extend(gaps);
     }
 
-    /// How `kind` compares between the last step that passed and the first failure.
+    /// How `kind` compares between the last step that passed and the first failure. The record of
+    /// loaded tools does not show every tool's schema, so it can't say that none changed.
     fn across(&self, kind: InputKind) -> Option<bool> {
         let ok = self.at(self.last_ok?);
-        ok.inputs.same(&self.at(self.first).inputs, kind)
+        ok.inputs
+            .sources()
+            .filter(|(k, by)| *k == kind && *by != ShownBy::LoadedTools)
+            .filter_map(|(_, by)| self.across_by(kind, by))
+            .reduce(|all, one| all && one)
     }
 
     /// The same as far as `by` shows it.
@@ -839,13 +900,15 @@ fn judge_class(
                 pick(mode, High, High, Medium),
             )]
         }
-        ErrorClass::ContextLimit => {
-            vec![(
+        // It comes from a tool's result: what the call asked for was too large.
+        ErrorClass::ContextLimit => vec![
+            (Category::ToolCall, step, High),
+            (
                 Category::Prompt,
                 blamed(prompt),
-                pick(prompt, High, High, Medium),
-            )]
-        }
+                pick(prompt, Medium, Medium, Low),
+            ),
+        ],
         ErrorClass::Timeout | ErrorClass::RateLimited => {
             vec![(Category::Environment, step, High)]
         }
@@ -892,6 +955,7 @@ fn judge_class(
             } else {
                 confidence
             },
+            passed_since: false,
             reason: match class {
                 ErrorClass::Stage(stage) => format!("{whose} at the stage {}", stage.as_str()),
                 _ => format!("{whose} with the error class {}", class.as_str()),
@@ -911,6 +975,7 @@ fn changed_input(view: &View, found: &mut Vec<Found>) {
         let inside = view
             .change_inside(kind, by)
             .filter(|_| across != Some(true));
+        let passed_since = inside.is_none();
         let (step, confidence, mut reason) = if let Some(step) = inside {
             if across == Some(false) {
                 (
@@ -955,6 +1020,7 @@ fn changed_input(view: &View, found: &mut Vec<Found>) {
             category: Category::of(kind),
             step,
             confidence: if loaded { Low } else { confidence },
+            passed_since,
             reason,
         });
     }
@@ -977,6 +1043,7 @@ fn doubtful_statement(view: &View, found: &mut Vec<Found>) {
             category: Category::Statement,
             step: i,
             confidence,
+            passed_since: false,
             reason: format!("a statement {hops} links back from the failure {what}"),
         });
     }
@@ -1001,6 +1068,7 @@ fn doubtful_handoff(view: &View, found: &mut Vec<Found>) {
             category: Category::Handoff,
             step: i,
             confidence,
+            passed_since: false,
             reason: format!("a handoff {hops} links back from the failure {what}"),
         });
     }
@@ -1040,6 +1108,7 @@ fn campaign_dependency(view: &View, found: &mut Vec<Found>) {
             category: Category::Code,
             step: i,
             confidence,
+            passed_since: false,
             reason: reason.to_string(),
         });
     }
@@ -1056,6 +1125,7 @@ fn campaign_calls(view: &View, found: &mut Vec<Found>) {
             category: Category::ToolCall,
             step: last,
             confidence: Confidence::Medium,
+            passed_since: false,
             reason: "no result is recorded for the last tool call before the time ran out".into(),
         });
     }
@@ -1077,6 +1147,7 @@ fn campaign_calls(view: &View, found: &mut Vec<Found>) {
         category: Category::ToolCall,
         step,
         confidence,
+        passed_since: false,
         reason: reason.to_string(),
     });
     if let Some(class) = view.at(step).error_class.filter(|_| step == last) {
@@ -1084,43 +1155,89 @@ fn campaign_calls(view: &View, found: &mut Vec<Found>) {
     }
 }
 
-/// Another session changed files of the same checkout between the last step that passed and the
-/// failure.
-fn code_moved_by_another_session(view: &View, found: &mut Vec<Found>) {
-    let (Some(ok), failed) = (view.last_ok, view.at(view.first)) else {
+/// An earlier step of the agent failed and nothing is known to have passed since: what it should have
+/// done may be missing. Agents go on after most failed calls, so it is a weak suspect.
+fn earlier_failure(view: &View, found: &mut Vec<Found>) {
+    if !view.at(view.first).is_of_a_session() {
+        return;
+    }
+    let (after, named) = (view.last_ok.map_or(0, |ok| ok + 1), view.failed_causes());
+    let failed: Vec<usize> = view
+        .scope
+        .iter()
+        .copied()
+        .filter(|i| *i >= after && *i != view.first && !named.contains(i))
+        .filter(|i| view.at(*i).outcome == Outcome::Failed)
+        .collect();
+    let Some(&step) = failed.first() else { return };
+    found.push(Found {
+        category: Category::ToolCall,
+        step,
+        confidence: Confidence::Low,
+        passed_since: false,
+        reason: format!(
+            "an earlier step of this agent failed and nothing is known to have passed since ({} failed steps)",
+            failed.len()
+        ),
+    });
+}
+
+/// Another agent, which can be another subagent of the same session or its parent, changed files of
+/// the same checkout since the step that failed last passed.
+fn code_moved_by_another_agent(view: &View, found: &mut Vec<Found>) {
+    let (Some(from), Some(ok)) = (view.code_from, view.last_ok) else {
         return;
     };
+    let failed = view.at(view.first);
     if !failed.is_of_a_session() {
         return;
     }
-    let moved: Vec<usize> = (ok + 1..view.first)
+    let (earlier, inside): (Vec<usize>, Vec<usize>) = (from + 1..view.first)
         .filter(|i| {
             let step = view.at(*i);
             step.changes_code
                 && step.is_of_a_session()
-                && step.session != failed.session
+                && (&step.session, &step.subagent) != (&failed.session, &failed.subagent)
                 && step.worktree == failed.worktree
         })
-        .collect();
-    let Some(&step) = moved.first() else { return };
+        .partition(|i| *i < ok);
     let about_files = failed.error_class.is_some_and(ErrorClass::is_about_files);
     let confidence = match view.across(InputKind::CodeState) {
         Some(false) => Confidence::Medium,
         None if about_files => Confidence::Medium,
         _ => Confidence::Low,
     };
-    found.push(Found {
-        category: Category::Code,
-        step,
-        confidence,
-        reason: format!(
-            "another session changed files in the same checkout after the last step that passed ({} changes)",
-            moved.len()
+    for (moved, confidence, when) in [
+        (inside, confidence, "the last step that passed"),
+        (
+            earlier,
+            Confidence::Low,
+            "this command last passed; other steps passed since",
         ),
-    });
+    ] {
+        let Some(&step) = moved.first() else { continue };
+        found.push(Found {
+            category: Category::Code,
+            step,
+            confidence,
+            passed_since: false,
+            reason: format!(
+                "another agent changed files in the same checkout after {when} ({} changes)",
+                moved.len()
+            ),
+        });
+    }
 }
 
-type Merged = BTreeMap<(Category, usize), (Confidence, Vec<String>)>;
+/// What all the rules say of one suspect.
+struct Case {
+    confidence: Confidence,
+    /// Whether every rule that found it says that steps passed on it since.
+    passed_since: bool,
+    evidence: Vec<String>,
+}
+
+type Merged = BTreeMap<(Category, usize), Case>;
 
 /// The same failure several times in a row is one failure, at its first step.
 fn repeated_failure(view: &View, merged: &mut Merged) {
@@ -1134,12 +1251,16 @@ fn repeated_failure(view: &View, merged: &mut Merged) {
     if !merged.keys().any(|(_, step)| *step == view.first) {
         merged.insert(
             (Category::ToolCall, view.first),
-            (Confidence::Low, Vec::new()),
+            Case {
+                confidence: Confidence::Low,
+                passed_since: false,
+                evidence: Vec::new(),
+            },
         );
     }
-    for ((_, step), (_, evidence)) in merged {
+    for ((_, step), case) in merged {
         if *step == view.first {
-            evidence.push(reason.clone());
+            case.evidence.push(reason.clone());
         }
     }
 }
@@ -1230,7 +1351,8 @@ fn swap(view: &View, category: Category, step: usize) -> String {
         Category::Code => match view.last_ok {
             Some(ok) => format!(
                 "Replay the failed step on the files as they were at {}, {rest}.",
-                view.at(ok).id
+                // The last step that passed already ran on what changed before it.
+                view.at(view.code_from.filter(|_| step < ok).unwrap_or(ok)).id
             ),
             None => format!("Replay the failed step on the files as they were before {}, {rest}.", at.id),
         },
@@ -1267,14 +1389,71 @@ fn depended_on(steps: &[&Step], by_link: &HashMap<&Link, usize>, failure: usize)
     found.into_iter().collect()
 }
 
-/// The time of the last step that passed and of the first failure, when the failure is a session's
-/// and both are known.
+/// The times between which another agent's edit may be behind the failure: when the step that failed
+/// last passed, or else the last step that passed, and the first failure. Only for a session's.
 pub(crate) fn window(trace: &Trace) -> Option<(u64, u64)> {
     let view = View::new(trace)?;
     if !view.at(view.first).is_of_a_session() {
         return None;
     }
-    Some((view.at(view.last_ok?).at_ms, view.at(view.first).at_ms))
+    Some((view.at(view.code_from?).at_ms, view.at(view.first).at_ms))
+}
+
+/// What every rule found, by suspect.
+fn suspicions(view: &View) -> Merged {
+    let mut found = Vec::new();
+    let rules: &[fn(&View, &mut Vec<Found>)] = if view.at(view.failure).never_ran {
+        // What is behind the step that stopped it is that step's own answer.
+        &[campaign_dependency]
+    } else {
+        &[
+            explicit_error,
+            changed_input,
+            doubtful_statement,
+            doubtful_handoff,
+            campaign_dependency,
+            campaign_calls,
+            earlier_failure,
+            code_moved_by_another_agent,
+        ]
+    };
+    for rule in rules {
+        rule(view, &mut found);
+    }
+    let mut merged = Merged::new();
+    for Found {
+        category,
+        step,
+        confidence,
+        passed_since,
+        reason,
+    } in found
+    {
+        let case = merged.entry((category, step)).or_insert(Case {
+            confidence,
+            passed_since,
+            evidence: Vec::new(),
+        });
+        case.confidence = case.confidence.max(confidence);
+        case.passed_since &= passed_since;
+        if !case.evidence.contains(&reason) {
+            case.evidence.push(reason);
+        }
+    }
+    repeated_failure(view, &mut merged);
+    merged
+}
+
+/// The steps that are suspected under `category`, also those a list of suspects has no room for.
+pub(crate) fn suspected_steps(trace: &Trace, category: Category) -> Vec<Link> {
+    let Some(view) = View::new(trace) else {
+        return Vec::new();
+    };
+    suspicions(&view)
+        .keys()
+        .filter(|(of, _)| *of == category)
+        .map(|(_, step)| view.at(*step).id.clone())
+        .collect()
 }
 
 /// Ranks what may have made `trace.failure` fail.
@@ -1296,41 +1475,7 @@ pub fn analyze(trace: &Trace, trials: &[Trial]) -> Analysis {
         };
     };
 
-    let mut found = Vec::new();
-    let rules: &[fn(&View, &mut Vec<Found>)] = if view.at(view.failure).never_ran {
-        // What is behind the step that stopped it is that step's own answer.
-        &[campaign_dependency]
-    } else {
-        &[
-            explicit_error,
-            changed_input,
-            doubtful_statement,
-            doubtful_handoff,
-            campaign_dependency,
-            campaign_calls,
-            code_moved_by_another_session,
-        ]
-    };
-    for rule in rules {
-        rule(&view, &mut found);
-    }
-    let mut merged = Merged::new();
-    for Found {
-        category,
-        step,
-        confidence,
-        reason,
-    } in found
-    {
-        let (best, evidence) = merged
-            .entry((category, step))
-            .or_insert((confidence, Vec::new()));
-        *best = (*best).max(confidence);
-        if !evidence.contains(&reason) {
-            evidence.push(reason);
-        }
-    }
-    repeated_failure(&view, &mut merged);
+    let mut merged = suspicions(&view);
 
     let mut gaps = view.gaps.clone();
     let (trials, left_out) = trials::summarize(&about_one_suspect(&view, &merged, trials));
@@ -1344,14 +1489,16 @@ pub fn analyze(trace: &Trace, trials: &[Trial]) -> Analysis {
 
     let mut ranked: Vec<_> = merged
         .into_iter()
-        .map(|(key, (confidence, evidence))| {
+        .map(|(key, case)| {
             let status = statuses.get(&key).copied().unwrap_or(Status::Suspected);
             (
                 status,
-                std::cmp::Reverse(confidence),
+                std::cmp::Reverse(case.confidence),
+                // Of two that are as likely, the one that nothing passed on since comes first.
+                case.passed_since,
                 key.1,
                 key.0,
-                evidence,
+                case.evidence,
             )
         })
         .collect();
@@ -1361,7 +1508,7 @@ pub fn analyze(trace: &Trace, trials: &[Trial]) -> Analysis {
     let suspects = ranked
         .into_iter()
         .take(MAX_SUSPECTS)
-        .map(|(status, confidence, step, category, evidence)| {
+        .map(|(status, confidence, _, step, category, evidence)| {
             let (evidence, evidence_total) = bounded(evidence, MAX_EVIDENCE);
             truncated |= evidence.len() < evidence_total;
             Suspect {
@@ -1427,6 +1574,10 @@ fn weigh(
     statuses: &mut BTreeMap<(Category, usize), Status>,
     gaps: &mut BTreeSet<String>,
 ) {
+    if summary.step.is_none() && summary.change.runs == 0 {
+        // Baselines alone: nothing was changed, so there is no suspect to name.
+        return;
+    }
     let several = summary.step.is_none() && merged.keys().any(|(c, _)| *c == summary.category);
     if several {
         gaps.insert(format!(
@@ -1452,11 +1603,16 @@ fn weigh(
         Verdict::Inconclusive { .. } => Status::Suspected,
     };
     let evidence = match merged.entry(key) {
-        Entry::Occupied(suspect) => &mut suspect.into_mut().1,
+        Entry::Occupied(suspect) => &mut suspect.into_mut().evidence,
         Entry::Vacant(_) if status != Status::Supported => return,
         Entry::Vacant(place) => {
             let reason = "nothing in the record pointed here; the replays did".to_string();
-            &mut place.insert((Confidence::Low, vec![reason])).1
+            let case = Case {
+                confidence: Confidence::Low,
+                passed_since: false,
+                evidence: vec![reason],
+            };
+            &mut place.insert(case).evidence
         }
     };
     if summary.change.runs > 0 {

@@ -137,6 +137,49 @@ mod tests {
         assert!(nothing["note"].is_string());
     }
 
+    #[test]
+    fn a_step_that_never_ran_is_said_to_and_has_no_replay() {
+        let dir = crate::test_support::git_repo();
+        let repo = validate_repo(&dir.path().to_string_lossy()).expect("a repository");
+        let repo = repo.to_string_lossy();
+        let node = |id: &str, after: &[&str], role, status| {
+            let after = after.iter().map(ToString::to_string).collect();
+            let mut node = CampaignNode::new(id, id, after, "claude", role);
+            node.status = status;
+            node
+        };
+        let supervisor = CampaignDagSupervisor::new(CampaignDag {
+            id: "camp-2".into(),
+            title: "Change".into(),
+            repo_path: repo.to_string(),
+            base_oid: "a".repeat(40),
+            max_concurrency: 1,
+            nodes: vec![
+                node("impl", &[], NodeRole::Author, NodeStatus::Failed),
+                node("verify", &["impl"], NodeRole::Verifier, NodeStatus::Blocked),
+            ],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .expect("a campaign");
+        save_supervisor(&supervisor).expect("save");
+
+        let answer = step(&repo, "camp-2", Some("verify")).expect("an answer");
+        assert_eq!(answer["failure"]["never_ran"], true, "{answer:#}");
+        let trial = crate::trace::report::NewTrial {
+            failure: "campaign:camp-2/verify".into(),
+            changed: "code".into(),
+            baseline: true,
+            passed: true,
+            run: "r1".into(),
+            recorded_by: "claude-a".into(),
+            ..Default::default()
+        };
+        let refused = crate::trace::report::record_replay(&repo, trial).expect_err("never ran");
+        assert!(refused.contains("never ran"), "{refused}");
+        assert!(!crate::ledger::is_initialised(&repo));
+    }
+
     /// Panics where `real` lacks a member of `read`, or has another type there. A null says nothing.
     fn covers(real: &Value, read: &Value, at: &str) {
         match (real, read) {
@@ -206,11 +249,22 @@ mod tests {
 
     #[test]
     fn a_repository_nobody_approved_is_refused_with_its_kind() {
+        use crate::procguard::LockedSpawn;
         let dir = tempfile::TempDir::new().expect("tempdir");
-        crate::test_support::git_in(dir.path(), &["init", "-b", "main"]);
+        // Not `test_support::git_in`: its `init` approves the repository.
+        let init = crate::test_support::pinned_git_command()
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
         // A plain repository opens without approval; this one names a program.
         crate::test_support::name_a_program(dir.path());
         let refused = step(&dir.path().to_string_lossy(), "camp-1", None).expect_err("refused");
-        assert_eq!(refused.kind, IpcErrorKind::RepositoryTrustRequired);
+        assert_eq!(
+            refused.kind,
+            IpcErrorKind::RepositoryTrustRequired,
+            "{refused}"
+        );
     }
 }

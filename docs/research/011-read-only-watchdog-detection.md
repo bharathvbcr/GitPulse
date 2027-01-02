@@ -28,7 +28,7 @@ As it was, the sweep would have raised false alarms in a default build, where no
 | Detector | Judges | Does not judge |
 | --- | --- | --- |
 | `stale_heartbeat` | recorded telemetry (60 s, as in Study 008), and a live peer whose hooks and whose host both say that it is working (15 min) | a claim alone; an agent between turns, waiting for a person or over; a peer whose host does not say whether it waits for a person; telemetry older than a day |
-| `retry_loop` | the same command of one session, in the same folder, failing 3 times or more in the last day, with no success, edit or new prompt in between | commands whose result was not read; rows with no time of their own; a session whose agent has stopped |
+| `retry_loop` | the same command of one session, in the same folder, failing 3 times or more in the last day, with no success, edit or new prompt in between | commands whose result was not read; rows with no time of their own; a session whose agent has stopped; a session without a peer record whose last failure is more than 15 minutes old, since its agent may be gone (the reason counts these) |
 | `edit_oscillation`, `scope_drift` | telemetry, which only a research build records | everything else |
 
 A detector with nothing to judge says `no_data`, not `ok`.
