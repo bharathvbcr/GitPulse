@@ -45,6 +45,8 @@ const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_cod
 const files=[status("worktree-only.ts")];
 const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
 let graphFail=false;
+/** A commit the graph fixture leaves out, as a filter would. */
+let hiddenCommit=null;
 /** The working-tree file whose diff reads empty, for the empty-state checks. */
 let emptyDiffPath=null;
 const fixtures={
@@ -67,7 +69,7 @@ const fixtures={
   calls.push({cmd:"cmd_get_commit_graph",args:a});
   if(graphFail)throw new Error("walk exploded");
   const count=a.maxCommits>5000?TOTAL:FIRST_PAGE;
-  return {rows:graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
+  return {rows:graphRows(count).filter(r=>r.id!==hiddenCommit),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
  },
  cmd_get_file_diff:a=>{calls.push({cmd:"cmd_get_file_diff",args:a});return {text:a.filePath===emptyDiffPath?"":patch(a.filePath,"worktree change"),truncated:false};},
  cmd_get_commit_diff:a=>{calls.push({cmd:"cmd_get_commit_diff",args:a});return {text:patch("one.ts",`commit ${a.commitId.slice(0,4)}`),truncated:false};},
@@ -216,6 +218,40 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  key(list(),"Enter");
  await until(()=>get(repoStore).selectedCommitId===hex(3)&&!get(repoStore).selectedDiffPending,"enter opens");
  check("Enter opens the commit under the cursor",()=>get(repoStore).selectionKind==="commit");
+
+ // --- the commit actions menu -------------------------------------------------
+ tab("History").click();await until(()=>list(),"history for the menu");
+ await until(()=>row(3),"row for the menu");
+ const menu=()=>document.querySelector('[role="menu"][aria-label="Commit actions"]');
+ const item=(label)=>[...(menu()?.querySelectorAll('[role="menuitem"]')??[])].find(b=>b.textContent.trim()===label);
+ const closeByEscape=async()=>{key(document.activeElement,"Escape");await until(()=>!menu(),"menu closed");};
+ const rightClick=(el)=>{const event=new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2,clientX:el.getBoundingClientRect().left+40,clientY:el.getBoundingClientRect().top+8});el.dispatchEvent(event);return event;};
+ const picked=get(repoStore).selectedCommitId;
+ const rightClicked=rightClick(row(2));await until(()=>menu(),"menu from right-click");
+ check("right-click on a row opens the commit actions, in place of the platform's menu",()=>rightClicked.defaultPrevented&&!!item("Copy message")&&!item("Copy message").disabled&&!!item("Filter by this author"));
+ check("opening the menu neither picks the commit nor leaves its card up",()=>get(repoStore).selectedCommitId===picked&&!card());
+ await closeByEscape();
+ check("Escape closes the menu and returns focus to the list",()=>document.activeElement===list());
+ rightClick(row(3));await until(()=>menu(),"menu on the unnamed commit");
+ check("the menu is about the row it was opened on",()=>item("Copy message")?.disabled===true);
+ await closeByEscape();
+ key(list(),"ArrowDown");await tick();
+ key(list(),"ContextMenu");await until(()=>menu(),"menu from the menu key");
+ const cursorRow=()=>document.getElementById(list().getAttribute("aria-activedescendant"));
+ check("the menu key opens it at the cursor's row",()=>Math.abs(menu().getBoundingClientRect().top-cursorRow().getBoundingClientRect().bottom)<=12);
+ await closeByEscape();
+ row(1).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+ list().focus();key(list(),"F10",{shiftKey:true});await until(()=>menu(),"menu from Shift+F10");
+ await closeByEscape();
+ check("closing the menu with Escape keeps an armed comparison",()=>!!preview.querySelector("[data-compare-armed]"));
+ key(list(),"Escape");await tick();
+ // The commit leaves the graph under an open menu, then comes back.
+ rightClick(row(2));await until(()=>menu(),"menu before its commit goes");
+ hiddenCommit=hex(2);await graphStore.loadGraph(get(repoStore).currentPath,"",null);
+ await until(()=>!row(2)&&!menu(),"menu gone with its commit");
+ hiddenCommit=null;await graphStore.loadGraph(get(repoStore).currentPath,"",null);
+ await until(()=>row(2),"commit back");await wait(120);
+ check("a menu that went with its commit does not come back with it",()=>!menu());
 
  // --- older history -----------------------------------------------------------
  tab("History").click();await until(()=>list(),"history for paging");

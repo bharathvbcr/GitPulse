@@ -25,6 +25,14 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain("await startBisectFrom(id, actionLabel)");
   });
 
+  it("is what the sidebar and Diff history graph rows open, by pointer and keyboard", () => {
+    const rail = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
+    expect(rail).toContain('import CommitActionsMenu from "./CommitActionsMenu.svelte"');
+    expect(rail).toContain("oncontextmenu={onContextMenu}");
+    expect(rail).toContain("isContextMenuKey(event)");
+    expect(rail).toContain("onClose={closeMenu}");
+  });
+
   it("disables author filtering when authorName is empty while keeping recovery actions enabled", () => {
     const { body } = render(CommitActionsMenu, {
       props: {

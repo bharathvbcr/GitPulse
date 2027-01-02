@@ -11,6 +11,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Commit actions on the sidebar and Diff history graphs.** Right-click a row, or press
+  the menu key or Shift+F10, for the same actions the reflog offers: copy, create a
+  branch, reset, check out, cherry-pick, revert, bisect and filter by author.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
