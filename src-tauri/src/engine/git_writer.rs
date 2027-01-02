@@ -8531,14 +8531,20 @@ fn pushed_elsewhere(
     let key = format!("remote.{remote}.push");
     let run = git_captured(repo, &["config", "--get-all", &key])?;
     let refspecs = config_get_outcome(&key, run)?.unwrap_or_default();
-    // None applies to a branch that is excluded, whatever it says of it.
+    // None applies to a branch that is excluded, except one with a `*` that renames: some
+    // versions of git (2.43) still apply that one.
     let excluded = refspecs.lines().any(|spec| {
         let from = spec.strip_prefix('^');
         from.is_some_and(|from| wildcard(from, &name).is_some())
     });
-    let mut mapped = refspecs.lines().filter_map(|spec| mapped_by(spec, &name));
+    let mut mapped = refspecs
+        .lines()
+        .filter_map(|spec| mapped_by(spec, &name).map(|(forced, to)| (spec, forced, to)));
     // Git takes the first one that applies, and only then looks at `push.default`.
-    if let Some((forced, to)) = mapped.next().filter(|_| !excluded) {
+    if let Some((_, forced, to)) = mapped
+        .next()
+        .filter(|(spec, _, to)| !excluded || (spec.contains('*') && *to != name))
+    {
         if to == branch {
             // Git looks a short name up among the refs the remote has.
             return Ok(Some(format!(
@@ -15929,6 +15935,14 @@ mod tests {
             (
                 &[["remote.origin.push", "refs/heads/*:*"]],
                 "to the short name feat",
+            ),
+            (
+                // Git can still apply one with a `*` that renames to an excluded branch.
+                &[
+                    ["remote.origin.push", "refs/heads/*:refs/heads/x/*"],
+                    ["remote.origin.push", "^refs/heads/feat"],
+                ],
+                "to refs/heads/x/feat (remote.origin.push)",
             ),
             (
                 &[
