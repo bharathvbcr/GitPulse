@@ -6,6 +6,33 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Error returned by [`call_daemon_rpc_with_timeout`], distinguishing a missing
+/// or non-listening daemon socket from an RPC error after connecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonRpcError {
+    /// Socket path could not be resolved, does not exist, or no process is
+    /// listening on it.
+    Unavailable(String),
+    /// Connected to a listening `wayloded` socket, but the RPC failed, timed
+    /// out, or returned a JSON-RPC error.
+    RpcFailed(String),
+}
+
+impl DaemonRpcError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(msg) | Self::RpcFailed(msg) => msg,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unavailable(msg) | Self::RpcFailed(msg) => msg,
+        }
+    }
+}
 
 /// Environment variable overriding the `wayloded` local RPC socket path.
 pub const DAEMON_SOCKET_ENV: &str = "WAYLODE_DAEMON_SOCKET";
@@ -35,28 +62,28 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// Sends a single JSON-RPC request to the running `wayloded` daemon over its
-/// local socket and returns the `result` payload or a clear actionable error.
+/// local socket with an explicit I/O timeout, distinguishing connection
+/// unavailability from post-connect RPC failures.
 #[cfg(unix)]
-pub fn call_daemon_rpc(
+pub fn call_daemon_rpc_with_timeout(
     method: &str,
     params: Value,
     socket_override: Option<&Path>,
-) -> Result<Value, String> {
+    timeout: Duration,
+) -> Result<Value, DaemonRpcError> {
     use super::protocol::{RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
     use crate::ndjson::read_frame;
     use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
-    let socket_path = resolve_socket_path(socket_override)?;
+    let socket_path = resolve_socket_path(socket_override).map_err(DaemonRpcError::Unavailable)?;
     let mut stream = UnixStream::connect(&socket_path).map_err(|err| {
-        format!(
+        DaemonRpcError::Unavailable(format!(
             "wayloded daemon is unavailable at {}: {err}. Start it with `wayloded --listen` or set {DAEMON_SOCKET_ENV}.",
             socket_path.display()
-        )
+        ))
     })?;
 
-    let timeout = Duration::from_secs(60);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -67,38 +94,68 @@ pub fn call_daemon_rpc(
         params,
         timeout_ms: None,
     };
-    let mut encoded = serde_json::to_string(&req)
-        .map_err(|e| format!("failed to serialize daemon RPC request: {e}"))?;
+    let mut encoded = serde_json::to_string(&req).map_err(|e| {
+        DaemonRpcError::RpcFailed(format!("failed to serialize daemon RPC request: {e}"))
+    })?;
     encoded.push('\n');
     stream
         .write_all(encoded.as_bytes())
         .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed to write request to wayloded daemon: {e}"))?;
+        .map_err(|e| {
+            DaemonRpcError::RpcFailed(format!("failed to write request to wayloded daemon: {e}"))
+        })?;
 
     let mut reader = BufReader::new(stream);
     let line = read_frame(&mut reader, MAX_FRAME_BYTES)
-        .map_err(|e| format!("failed reading response from wayloded daemon: {e:?}"))?
-        .ok_or_else(|| "wayloded daemon closed the connection without replying".to_string())?;
+        .map_err(|e| {
+            DaemonRpcError::RpcFailed(format!(
+                "failed reading response from wayloded daemon: {e:?}"
+            ))
+        })?
+        .ok_or_else(|| {
+            DaemonRpcError::RpcFailed(
+                "wayloded daemon closed the connection without replying".to_string(),
+            )
+        })?;
 
-    let resp: RpcResponse = serde_json::from_str(line.trim())
-        .map_err(|e| format!("invalid JSON-RPC response from wayloded daemon: {e}"))?;
+    let resp: RpcResponse = serde_json::from_str(line.trim()).map_err(|e| {
+        DaemonRpcError::RpcFailed(format!(
+            "invalid JSON-RPC response from wayloded daemon: {e}"
+        ))
+    })?;
     if let Some(err) = resp.error {
-        return Err(format!("{} ({}): {}", err.kind, err.code, err.message));
+        return Err(DaemonRpcError::RpcFailed(format!(
+            "{} ({}): {}",
+            err.kind, err.code, err.message
+        )));
     }
-    resp.result
-        .ok_or_else(|| "wayloded daemon returned neither result nor error".to_string())
+    resp.result.ok_or_else(|| {
+        DaemonRpcError::RpcFailed("wayloded daemon returned neither result nor error".to_string())
+    })
 }
 
 #[cfg(not(unix))]
-pub fn call_daemon_rpc(
+pub fn call_daemon_rpc_with_timeout(
     method: &str,
     _params: Value,
     socket_override: Option<&Path>,
-) -> Result<Value, String> {
+    _timeout: Duration,
+) -> Result<Value, DaemonRpcError> {
     let target = resolve_socket_path(socket_override)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "<unavailable>".to_string());
-    Err(format!(
+    Err(DaemonRpcError::Unavailable(format!(
         "wayloded daemon RPC socket ({target}) for `{method}` is not supported on this platform; use `wayloded --serve-stdio`."
-    ))
+    )))
+}
+
+/// Sends a single JSON-RPC request to the running `wayloded` daemon over its
+/// local socket and returns the `result` payload or a clear actionable error.
+pub fn call_daemon_rpc(
+    method: &str,
+    params: Value,
+    socket_override: Option<&Path>,
+) -> Result<Value, String> {
+    call_daemon_rpc_with_timeout(method, params, socket_override, Duration::from_secs(60))
+        .map_err(DaemonRpcError::into_message)
 }

@@ -5467,6 +5467,63 @@ pub fn evaluate_update_readiness_with_policy(
     }
 }
 
+/// Collects the local, headless-compatible [`BusyWorkloadSnapshot`] from
+/// on-disk build leases, cross-process agent work (`workbench.sqlite`, recent
+/// snapshots, and active agent terminals), and in-process Git mutation guards.
+///
+/// Desktop callers overlay `ptyd_preserved_terminals` from their live terminal
+/// manager; headless callers merge live `wayloded` workload counts on top.
+pub fn collect_local_busy_workload_snapshot() -> BusyWorkloadSnapshot {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(state) = crate::path_layout::state_dir() {
+        dirs.push(state);
+    }
+    if let Some(cfg) = crate::path_layout::config_dir() {
+        if !dirs.iter().any(|d| d == &cfg) {
+            dirs.push(cfg);
+        }
+    }
+    collect_local_busy_workload_snapshot_in_dirs(&dirs)
+}
+
+/// Collects the local [`BusyWorkloadSnapshot`] using an explicit `config_dir`
+/// (useful for deterministic tests and callers with a resolved config layout).
+pub fn collect_local_busy_workload_snapshot_in(config_dir: Option<&Path>) -> BusyWorkloadSnapshot {
+    match config_dir {
+        Some(dir) => collect_local_busy_workload_snapshot_in_dirs(&[dir.to_path_buf()]),
+        None => collect_local_busy_workload_snapshot_in_dirs(&[]),
+    }
+}
+
+fn collect_local_busy_workload_snapshot_in_dirs(dirs: &[PathBuf]) -> BusyWorkloadSnapshot {
+    #[cfg(unix)]
+    let active_build_leases = dirs.iter().fold(0usize, |acc, dir| {
+        let count = crate::sysload::lease::Dir::open(&crate::sysload::lease::lease_dir(dir))
+            .map_or(0, |lease_dir| {
+                lease_dir
+                    .board(&crate::sysload::lease::Own::default())
+                    .occupied()
+            });
+        acc.saturating_add(count)
+    });
+    #[cfg(not(unix))]
+    let active_build_leases = 0;
+
+    let active_agent_runs = usize::from(
+        dirs.iter()
+            .any(|dir| crate::sysload::sampler::active_agent_work_present(dir)),
+    );
+
+    let active_git_mutations = crate::engine::git_writer::active_git_mutation_count();
+
+    BusyWorkloadSnapshot {
+        active_build_leases,
+        active_agent_runs,
+        active_git_mutations,
+        ptyd_preserved_terminals: 0,
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);

@@ -10358,9 +10358,14 @@ fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
             params,
             timeout_ms: None,
         };
-        let response =
-            crate::daemon::handlers::dispatch_request(request, &config, std::time::Instant::now())
-                .response;
+        let runtime = crate::daemon::DaemonRuntime::default();
+        let response = crate::daemon::handlers::dispatch_request(
+            request,
+            &config,
+            &runtime,
+            std::time::Instant::now(),
+        )
+        .response;
         return match response.error {
             Some(err) => Err(format!("{} ({}): {}", err.kind, err.code, err.message)),
             None => response

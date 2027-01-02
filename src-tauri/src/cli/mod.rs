@@ -622,6 +622,7 @@ mod tests {
             parse_args(&os(&["update", "apply", "--yes", "--json"])),
             Some(Ok(CliCommand::Update(update::UpdateCommand::Apply {
                 yes: true,
+                force: false,
                 json: true,
                 channel: None,
                 manifest: None,

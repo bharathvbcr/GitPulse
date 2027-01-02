@@ -16,21 +16,92 @@ pub mod ptyd_handoff;
 #[cfg(test)]
 mod tests;
 
-pub use client::{call_daemon_rpc, default_socket_path, resolve_socket_path, DAEMON_SOCKET_ENV};
+pub use client::{
+    call_daemon_rpc, call_daemon_rpc_with_timeout, default_socket_path, resolve_socket_path,
+    DaemonRpcError, DAEMON_SOCKET_ENV,
+};
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    DrainAndShutdownParams, DrainAndShutdownResult, HandshakeParams, HandshakeResult,
+    HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability, PtydSessionsResult,
+    RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability, WorkloadStatusResult,
+    WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 
 use crate::ndjson::{read_frame, FrameError};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Shared runtime state across all connections served by one daemon instance.
+#[derive(Debug, Default)]
+pub(crate) struct DaemonRuntime {
+    draining: AtomicBool,
+    shutdown: AtomicBool,
+    active_rpcs: AtomicUsize,
+    active_conns: AtomicUsize,
+}
+
+pub(crate) struct ActiveRpcGuard<'a>(&'a DaemonRuntime);
+
+impl Drop for ActiveRpcGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_rpcs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ActiveConnGuard(Arc<DaemonRuntime>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl DaemonRuntime {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active_rpcs(&self) -> usize {
+        self.active_rpcs.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enter_rpc(&self) -> ActiveRpcGuard<'_> {
+        self.active_rpcs.fetch_add(1, Ordering::AcqRel);
+        ActiveRpcGuard(self)
+    }
+
+    fn enter_conn(self: &Arc<Self>) -> ActiveConnGuard {
+        self.active_conns.fetch_add(1, Ordering::AcqRel);
+        ActiveConnGuard(Arc::clone(self))
+    }
+
+    fn active_conns(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
+    }
+}
 
 /// Runtime configuration for a headless workspace daemon instance.
 #[derive(Debug, Clone, Default)]
@@ -62,15 +133,11 @@ pub fn serve_unix_socket(
     socket_path: &std::path::Path,
     config: DaemonConfig,
 ) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
-
     let listener = crate::local_socket::bind_private(socket_path, "wayloded RPC socket")?;
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let runtime = Arc::new(DaemonRuntime::new());
     let expected_uid = unsafe { libc::geteuid() };
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !runtime.is_shutdown() {
         match listener.accept() {
             Ok((stream, _addr)) => {
                 match crate::local_socket::peer_uid(&stream) {
@@ -94,19 +161,22 @@ pub fn serve_unix_socket(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let cfg = config.clone();
-                let flag = Arc::clone(&shutdown);
+                let rt = Arc::clone(&runtime);
                 let _ = crate::supervisor::spawn_one_of_many(
                     "wayloded-rpc-conn",
                     "wayloded-rpc-conn",
                     move || {
+                        let _conn_guard = rt.enter_conn();
                         let Ok(writer_stream) = stream.try_clone() else {
                             return;
                         };
                         let reader = BufReader::new(stream);
                         let writer = BufWriter::new(writer_stream);
-                        if let Ok(exited_by_shutdown) = serve_streams_inner(reader, writer, &cfg) {
+                        if let Ok(exited_by_shutdown) =
+                            serve_streams_inner(reader, writer, &cfg, &rt)
+                        {
                             if exited_by_shutdown {
-                                flag.store(true, Ordering::Release);
+                                rt.request_shutdown();
                             }
                         }
                     },
@@ -119,6 +189,14 @@ pub fn serve_unix_socket(
                 return Err(format!("daemon socket accept failed: {err}"));
             }
         }
+    }
+
+    // Drop listener so no new clients connect, then give active connection
+    // handlers a brief bounded window to finish flushing replies before exit.
+    drop(listener);
+    let flush_deadline = Instant::now() + Duration::from_millis(500);
+    while runtime.active_conns() > 0 && Instant::now() < flush_deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     let _ = std::fs::remove_file(socket_path);
@@ -145,7 +223,8 @@ pub fn serve_streams<R: BufRead, W: Write>(
     writer: W,
     config: &DaemonConfig,
 ) -> Result<(), String> {
-    let _ = serve_streams_inner(reader, writer, config)?;
+    let runtime = DaemonRuntime::new();
+    let _ = serve_streams_inner(reader, writer, config, &runtime)?;
     Ok(())
 }
 
@@ -153,6 +232,7 @@ fn serve_streams_inner<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     config: &DaemonConfig,
+    runtime: &DaemonRuntime,
 ) -> Result<bool, String> {
     let started = Instant::now();
     let max_bytes = if config.max_frame_bytes == 0 {
@@ -204,7 +284,7 @@ fn serve_streams_inner<R: BufRead, W: Write>(
             }
         };
 
-        let outcome = handlers::dispatch_request(request, config, started);
+        let outcome = handlers::dispatch_request(request, config, runtime, started);
         write_response(&mut writer, &outcome.response)?;
         if outcome.should_exit {
             return Ok(true);
