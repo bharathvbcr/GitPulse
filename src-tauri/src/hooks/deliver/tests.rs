@@ -802,6 +802,11 @@ fn what_a_sender_calls_itself_is_shown_as_claimed_and_escaped() {
 
 #[test]
 fn an_antigravity_stop_claim_is_acknowledged_by_the_agy_peer_not_a_claude_one() {
+    // The agent kind in the environment names the reader before the host does, and other tests set it.
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove(crate::hooks::AGENT_KIND_ENV)
+        .remove(crate::hooks::LEGACY_AGENT_KIND_ENV);
     let repo = crate::test_support::git_repo();
     let repo_path = repo.path().to_string_lossy().into_owned();
     let (_dir, mailbox) = mailbox();
