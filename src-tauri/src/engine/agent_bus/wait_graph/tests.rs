@@ -958,7 +958,7 @@ fn a_wait_the_host_cancelled_ends_at_once_and_leaves_its_mail_unread() {
         }
     };
     std::thread::scope(|scope| {
-        let waiting = scope.spawn(&wait);
+        let waiting = scope.spawn(wait);
         until(&|| pair.has_row(0));
         cancelled.store(true, Ordering::Release);
         until(&|| !pair.has_row(0));

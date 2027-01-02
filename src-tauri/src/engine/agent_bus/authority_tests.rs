@@ -704,7 +704,6 @@ fn another_session_finishes_work_without_limits_once_its_accepter_has_ended() {
     let here = crate::workbench::process_birth::stamp(std::process::id())
         .expect("this process")
         .start_ns;
-    let here = u64::try_from(here).expect("in range");
     let repo = Repo::new();
     repo.register("claude:b1", Some(OTHER_SID), Some("builder"), None);
     repo.register(WORKER, Some(SID), Some("builder"), None);

@@ -903,7 +903,7 @@ fn a_failed_step_that_nothing_passed_after_is_a_weak_suspect() {
         Confidence::Low,
     );
     let analysis = read(&[]);
-    assert_eq!(summary(&analysis), [install.clone()]);
+    assert_eq!(summary(&analysis), std::slice::from_ref(&install));
     assert!(analysis.suspects[0].evidence[0].contains("(1 failed steps)"));
     assert!(analysis.first_divergence.is_none());
     // The earliest of several, and none that a step passed after.
