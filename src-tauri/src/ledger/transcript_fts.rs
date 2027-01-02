@@ -557,6 +557,10 @@ impl TranscriptFtsStore {
             if ev.id > max_id {
                 max_id = ev.id;
             }
+            // Digests and ids: nothing anybody would search for.
+            if ev.action == crate::ingest::transcript::CONTEXT {
+                continue;
+            }
             let source_kind = if ev.action.starts_with("session.")
                 || ev.action.starts_with("transcript.")
                 || ev.action.starts_with("agent.")
@@ -1178,6 +1182,34 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn the_digests_of_a_steps_inputs_are_not_searchable_and_do_not_stop_the_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        let record = |action: &str, object: &str| {
+            ledger::record(ledger::Draft {
+                repo_path: repo_str.clone(),
+                actor_kind: Some(ledger::ActorKind::Agent),
+                session_id: Some("s".into()),
+                action: action.into(),
+                object: Some(object.into()),
+                outcome: Some(ledger::Outcome::Ok),
+                ..Default::default()
+            })
+        };
+        record("session.context", "lineuuidone");
+        assert!(search_repo_provenance(&repo_str, "lineuuidone", 10)
+            .unwrap()
+            .is_empty());
+        record("session.context", "lineuuidtwo");
+        record("session.command", "cargotestlater");
+        let found = |query: &str| search_repo_provenance(&repo_str, query, 10).unwrap().len();
+        assert_eq!(found("lineuuidtwo"), 0);
+        assert_eq!(found("cargotestlater"), 1);
     }
 
     #[test]

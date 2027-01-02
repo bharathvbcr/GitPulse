@@ -36,6 +36,7 @@ use super::source::{self, TranscriptSource};
 use super::{transcript, CatchUp, Walk};
 use crate::ledger;
 use crate::ledger::bindings::BindingHistory;
+use crate::trace::digest::TraceKey;
 
 /// Worktrees one pass serves with a cursor read of their own. Far above a real
 /// family. A worktree past it is not dropped: its calls are still recorded under
@@ -535,6 +536,9 @@ fn ingest_family(
     let mut listed = markers;
     let mut resume_budget = resume_pass_budget();
     let mut deferred_resumes = 0i64;
+    // Read, or made, for the first row of a step's inputs. A pass that finds none
+    // leaves no key behind.
+    let mut trace_key: Option<Option<TraceKey>> = None;
     for (source, path) in files {
         if expired(&out) {
             out.truncated = true;
@@ -753,6 +757,19 @@ fn ingest_family(
                     }
                     None => (participant.path.as_str(), &participant.history),
                 };
+                let key = if call.action() == transcript::CONTEXT {
+                    trace_key
+                        .get_or_insert_with(|| {
+                            TraceKey::load_or_create(std::path::Path::new(ledger_repo))
+                                .inspect_err(|e| {
+                                    log::warn!("step inputs are recorded as missing: {e}");
+                                })
+                                .ok()
+                        })
+                        .as_ref()
+                } else {
+                    None
+                };
                 drafts[slot].push(super::transcript_draft(
                     &call,
                     source.actor_id(),
@@ -765,6 +782,7 @@ fn ingest_family(
                         ordinal: origin.ordinal,
                         digest: origin.digest,
                     },
+                    key,
                 ));
                 out.rehosted_calls += i64::from(rehosted);
             }

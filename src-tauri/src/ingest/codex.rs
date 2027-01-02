@@ -44,7 +44,10 @@
 //! was not read is what keeps a partial history from reading as a whole one.
 //!
 //! Like Claude's reader, only the commands and paths an agent executed are
-//! extracted; prompts, reasoning and prose are never kept.
+//! extracted; prompts, reasoning and prose are never kept. A `turn_context` also
+//! gives a row that names the turn's model. Nothing else it holds is recorded as
+//! an input: the names Codex gives those fields have not been confirmed, so they
+//! read as missing.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -52,8 +55,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::context;
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
 use super::transcript::{CallResult, LineOrigin, ToolCall, PENDING_MAX_AGE_MS};
+use crate::trace::inputs::InputKind;
 
 mod js;
 
@@ -350,7 +355,15 @@ impl RecordParser for CodexParser {
             "session_meta" | "turn_context" => {
                 if let Some(record) = parse_value(line) {
                     self.note_context(kind, &record["payload"]);
-                    Parsed::nothing()
+                    let calls = if kind == "turn_context" {
+                        self.turn_inputs(&record["payload"], head.timestamp.as_deref())
+                    } else {
+                        None
+                    };
+                    Parsed {
+                        calls: calls.into_iter().collect(),
+                        skipped: 0,
+                    }
                 } else {
                     Parsed::skipped()
                 }
@@ -892,6 +905,42 @@ impl CodexParser {
         if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty()) {
             self.model = Some(model.to_string());
         }
+    }
+
+    /// The model a `turn_context` names, as the input of its turn. A record that
+    /// names no model or no turn, or cannot be placed, gives none.
+    fn turn_inputs(
+        &self,
+        payload: &serde_json::Value,
+        timestamp: Option<&str>,
+    ) -> Option<ToolCall> {
+        let model = payload["model"].as_str().filter(|m| !m.is_empty())?;
+        let turn = payload["turn_id"].as_str().and_then(context::id_text)?;
+        let ts_utc = timestamp.filter(|ts| !ts.is_empty())?;
+        if self.thread.is_empty() || self.cwd.is_empty() || self.lost {
+            return None;
+        }
+        // Not the line's own digest: the line can hold instructions, and a plain
+        // hash of it could be tried against guesses of them.
+        let origin = self
+            .origin(super::transcript::CONTEXT_ORDINAL)
+            .map(|origin| LineOrigin {
+                digest: context::ids_digest(&[&turn, ts_utc]),
+                ..origin
+            });
+        Some(ToolCall {
+            session_id: self.thread.clone(),
+            ts_utc: ts_utc.to_string(),
+            version: self.version.clone(),
+            cwd: self.cwd.clone(),
+            origin,
+            trace: Some(context::TraceRow::Inputs {
+                line_id: turn,
+                shown_by: "turn_context",
+                inputs: vec![(InputKind::Model, context::Observed::Plain(model.into()))],
+            }),
+            ..ToolCall::default()
+        })
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -1479,6 +1528,42 @@ mod tests {
             let parsed = parser.parse(&token_record(response, USAGE));
             assert_eq!(parsed.calls[0].model.as_deref(), Some(model));
         }
+    }
+
+    #[test]
+    fn a_turn_context_names_its_model_and_nothing_else_it_holds() {
+        let turn = |turn_id: &str, model: &str| {
+            format!(
+                r#"{{"timestamp":"2026-09-01T12:00:01.000Z","type":"turn_context","payload":{{{turn_id}"cwd":"/repo",{model}"user_instructions":"SYNTHETIC-INSTRUCTIONS"}}}}"#
+            )
+        };
+        let id = r#""turn_id":"t1","#;
+        let model = r#""model":"gpt-test","#;
+        let mut parser = started();
+        parser.locate(900, 7);
+        let calls = parser.parse(&turn(id, model)).calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].action(), "session.context");
+        assert_eq!(calls[0].object(), "t1");
+        let Some(context::TraceRow::Inputs { inputs, .. }) = &calls[0].trace else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(
+            inputs[..],
+            [(
+                InputKind::Model,
+                context::Observed::Plain("gpt-test".into())
+            )]
+        );
+        assert!(!format!("{calls:?}").contains("SYNTHETIC"));
+        assert_ne!(calls[0].origin.unwrap().digest, 7, "not the line's digest");
+        for line in [turn("", model), turn(id, "")] {
+            assert!(parser.parse(&line).calls.is_empty(), "{line}");
+        }
+        assert!(CodexParser::default()
+            .parse(&turn(id, model))
+            .calls
+            .is_empty());
     }
 
     #[test]

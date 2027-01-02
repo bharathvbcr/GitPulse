@@ -20,16 +20,23 @@
 //!
 //! # What is deliberately not read
 //!
-//! Only tool *calls* are parsed: the file paths and command lines an agent
-//! actually executed. Prompts, model reasoning and assistant prose are never
-//! extracted. The ledger records observable actions, not what an agent was
-//! thinking, and a provenance store that quoted reasoning would be a very
-//! effective way to leak the contents of every private repository it watched.
+//! Only tool *calls* are kept: the file paths and command lines an agent
+//! actually executed. Model reasoning and assistant prose are never extracted.
+//! The ledger records observable actions, not what an agent was thinking, and a
+//! provenance store that quoted reasoning would be a very effective way to leak
+//! the contents of every private repository it watched.
+//!
+//! Prompts, memory files, tool schemas and the system prompt are read to digest
+//! them, and a failed result's first words are read to name the kind of failure
+//! ([`super::context`]). None of that text leaves the line it was read on: a row
+//! holds a keyed digest or a word from a closed list, never what was said.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
+
+use super::context::{self, TraceRow};
 
 /// How a call ended, as far as the transcript says.
 ///
@@ -160,6 +167,14 @@ pub struct ToolCall {
     /// known.
     #[serde(skip)]
     pub cwd_trusted: bool,
+    /// The host's id of the turn the line belongs to, when the line names one.
+    #[serde(skip)]
+    pub prompt_id: Option<String>,
+    /// Set on a record that is not a call but something the line shows of one:
+    /// its inputs, or that it failed. It shares [`ToolCall`] as the token
+    /// counts do, so it is attributed, owned and written the same way.
+    #[serde(skip)]
+    pub trace: Option<TraceRow>,
 }
 
 /// Every ledger action a transcript call can become, and only those.
@@ -167,11 +182,15 @@ pub struct ToolCall {
 /// `session.spawn` shares the prefix but is GitPulse opening a terminal; a
 /// reader asking "what came from transcripts" must match this list, not the
 /// prefix.
-pub const ACTIONS: [&str; 3] = [EDIT, COMMAND, USAGE];
+pub const ACTIONS: [&str; 5] = [EDIT, COMMAND, USAGE, CONTEXT, TOOL_ERROR];
 const EDIT: &str = "session.edit";
 const COMMAND: &str = "session.command";
 /// One model response's token counts: numbers only, never what was said.
 pub const USAGE: &str = "session.usage";
+/// What one line showed of the inputs a step runs on: digests, never text.
+pub const CONTEXT: &str = "session.context";
+/// One failed tool result, of any tool: the kind of failure, never its text.
+pub const TOOL_ERROR: &str = "session.tool_error";
 
 /// The `tool` of a record that is a model response's token counts and not a
 /// call. It shares [`ToolCall`] so it is attributed, owned and written by the
@@ -180,19 +199,31 @@ pub const USAGE_TOOL: &str = "Usage";
 
 /// A usage record's ordinal in its line's identity, which no call's can reach.
 const USAGE_ORDINAL: usize = 1 << 20;
+/// The ordinal of the inputs a line shows.
+pub(super) const CONTEXT_ORDINAL: usize = 1 << 21;
+/// The ordinal of a line's first failed result; the rest follow it.
+const TOOL_ERROR_ORDINAL: usize = 1 << 22;
 
 impl ToolCall {
     /// The ledger action this call becomes.
     pub fn action(&self) -> &'static str {
-        match self.tool.as_str() {
-            "Bash" => COMMAND,
-            USAGE_TOOL => USAGE,
-            _ => EDIT,
+        match (&self.trace, self.tool.as_str()) {
+            (Some(TraceRow::Inputs { .. }), _) => CONTEXT,
+            (Some(TraceRow::Failed(_)), _) => TOOL_ERROR,
+            (None, "Bash") => COMMAND,
+            (None, USAGE_TOOL) => USAGE,
+            (None, _) => EDIT,
         }
     }
 
     /// What the call acted on, for the ledger's `object`.
     pub fn object(&self) -> String {
+        // A function of the line alone: a digest here would change with its key.
+        match &self.trace {
+            Some(TraceRow::Inputs { line_id, .. }) => return line_id.clone(),
+            Some(TraceRow::Failed(_)) => return self.tool_use_id.clone().unwrap_or_default(),
+            None => {}
+        }
         self.file_path
             .clone()
             .or_else(|| self.command.clone())
@@ -375,8 +406,33 @@ const MAX_SEEN_MESSAGES: usize = 256;
 /// Response ids remembered as already counted, per transcript read.
 const MAX_COUNTED: usize = 64;
 
-/// A tool-result record, read for the ids and error flags of its blocks and
-/// nothing else: `content` is the tool's output and is skipped unread.
+/// Calls whose tool's name is remembered, per transcript read, so a failed
+/// result can name its tool. A failure of a call further back names none.
+const MAX_TOOL_NAMES: usize = 1024;
+/// Longest tool name remembered.
+const MAX_TOOL_NAME_BYTES: usize = 128;
+
+/// A text field that other shapes of the record must not cost the whole record.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Loose<'a> {
+    #[serde(borrow)]
+    Text(Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Loose<'_> {
+    fn text(field: Option<&Self>) -> &str {
+        match field {
+            Some(Loose::Text(text)) => text,
+            Some(Loose::Other(_)) | None => "",
+        }
+    }
+}
+
+/// A tool-result record, read for the fields of its head and the ids and error
+/// flags of its blocks. `content` is the tool's output: it is looked at and not
+/// kept (see [`OutputWords`]).
 #[derive(Deserialize)]
 struct ResultRecord<'a> {
     #[serde(borrow, rename = "type")]
@@ -388,6 +444,16 @@ struct ResultRecord<'a> {
     /// background task.
     #[serde(default, rename = "toolUseResult")]
     tool_use_result: Option<BackgroundMark>,
+    #[serde(borrow, default, rename = "sessionId")]
+    session_id: Option<Loose<'a>>,
+    #[serde(borrow, default)]
+    cwd: Option<Loose<'a>>,
+    #[serde(borrow, default)]
+    version: Option<Loose<'a>>,
+    #[serde(borrow, default, rename = "gitBranch")]
+    git_branch: Option<Loose<'a>>,
+    #[serde(borrow, default, rename = "promptId")]
+    prompt_id: Option<Loose<'a>>,
 }
 
 /// Claude Code's Bash timeout when a call sets none, in milliseconds.
@@ -397,7 +463,9 @@ const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 /// been cut off by it, in milliseconds.
 const TIMEOUT_MARGIN_MS: u64 = 1_000;
 
-/// Whether a tool result's output says the call was handed off: Claude Code
+/// What a tool result's output is looked at for. Its first words, which
+/// [`context::classify_error`] reads when the result is an error and which are
+/// dropped with the record; and whether it says the call was handed off: Claude Code
 /// writes "Command did not complete within its Ns timeout and was moved to the
 /// background", "Command was moved to the background (ID: x) after running for
 /// Ns" or "Command running in background with ID: x" in place of the command's
@@ -409,9 +477,26 @@ const TIMEOUT_MARGIN_MS: u64 = 1_000;
 /// made. The output is walked without being kept, a string or the `text` of
 /// each block of a list.
 #[derive(Default)]
-struct HandedOff(bool);
+struct OutputWords {
+    handed_off: bool,
+    /// At most [`context::ERROR_HEAD_BYTES`].
+    head: String,
+}
 
-/// The words [`HandedOff`] looks for, lowercase.
+impl OutputWords {
+    fn add(&mut self, other: &Self) {
+        self.handed_off |= other.handed_off;
+        let left = context::ERROR_HEAD_BYTES.saturating_sub(self.head.len() + 1);
+        if left > 0 && !other.head.is_empty() {
+            if !self.head.is_empty() {
+                self.head.push('\n');
+            }
+            self.head.push_str(context::head_of(&other.head, left));
+        }
+    }
+}
+
+/// The words [`OutputWords`] looks for, lowercase.
 const HANDED_OFF_WORDS: [&str; 5] = [
     "did not complete within",
     "moved to the background",
@@ -431,64 +516,67 @@ fn says_handed_off(text: &str) -> bool {
     })
 }
 
-impl<'de> Deserialize<'de> for HandedOff {
+impl<'de> Deserialize<'de> for OutputWords {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Words;
         impl<'de> serde::de::Visitor<'de> for Words {
-            type Value = HandedOff;
+            type Value = OutputWords;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a tool's output")
             }
 
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
-                Ok(HandedOff(says_handed_off(text)))
+                Ok(OutputWords {
+                    handed_off: says_handed_off(text),
+                    head: context::head_of(text, context::ERROR_HEAD_BYTES).to_string(),
+                })
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut said = false;
-                while let Some(HandedOff(block)) = seq.next_element::<HandedOff>()? {
-                    said |= block;
+                let mut words = OutputWords::default();
+                while let Some(block) = seq.next_element::<OutputWords>()? {
+                    words.add(&block);
                 }
-                Ok(HandedOff(said))
+                Ok(words)
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut said = false;
+                let mut words = OutputWords::default();
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     if key == "text" {
-                        said |= map.next_value::<HandedOff>()?.0;
+                        words.add(&map.next_value::<OutputWords>()?);
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
-                Ok(HandedOff(said))
+                Ok(words)
             }
 
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(HandedOff(false))
+                Ok(OutputWords::default())
             }
 
             fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(HandedOff(false))
+                Ok(OutputWords::default())
             }
 
             fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(HandedOff(false))
+                Ok(OutputWords::default())
             }
 
             fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(HandedOff(false))
+                Ok(OutputWords::default())
             }
 
             fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(HandedOff(false))
+                Ok(OutputWords::default())
             }
         }
         deserializer.deserialize_any(Words)
@@ -620,9 +708,9 @@ struct ResultBlock<'a> {
     #[serde(borrow)]
     tool_use_id: Option<Cow<'a, str>>,
     is_error: Option<bool>,
-    /// The tool's output, read only for the words of a handed-off call.
+    /// The tool's output, read only for the words [`OutputWords`] looks for.
     #[serde(default)]
-    content: HandedOff,
+    content: OutputWords,
 }
 
 /// An assistant record read only for its response's identity and token counts.
@@ -734,8 +822,9 @@ struct Held {
 /// refused rather than written twice.
 ///
 /// Only block types, ids, error flags, numbers and the fields of a record's
-/// head are read. A result's `content`, the prose of a response and its
-/// reasoning are skipped unread.
+/// head are kept. A result's `content` and the inputs a line shows are read for
+/// what [`super::context`] makes of them and dropped; the prose of a response
+/// and its reasoning are skipped unread.
 pub struct Reader {
     subagent_id: Option<String>,
     line: Option<(u64, u64)>,
@@ -747,6 +836,9 @@ pub struct Reader {
     /// and whether a Bash call has been seen in them. Bounded; messages arrive
     /// one after the other, so one that fell out is long over.
     messages: VecDeque<SeenMessage>,
+    /// The id and tool of the newest calls read, for a failed result's row. Not
+    /// saved with the cursor: after a resume the name is left out.
+    tool_names: VecDeque<(String, String)>,
 }
 
 /// What a reader has seen of one assistant message.
@@ -772,6 +864,7 @@ impl Reader {
             counted: VecDeque::new(),
             newest_ms: None,
             messages: VecDeque::new(),
+            tool_names: VecDeque::new(),
         }
     }
 
@@ -810,8 +903,14 @@ impl Reader {
         if line.contains(RESULT_TAG) {
             return self.read_result(line);
         }
+        let claims_assistant = line.contains(ASSISTANT_TAG);
+        if !claims_assistant && context::may_show_input(line) {
+            if let Some(outcome) = self.read_inputs(line) {
+                return outcome;
+            }
+        }
         let holds_call = line.contains("\"assistant\"") && line.contains("\"tool_use\"");
-        if !holds_call && !line.contains(ASSISTANT_TAG) {
+        if !holds_call && !claims_assistant {
             return LineOutcome::NoCalls;
         }
         #[cfg(test)]
@@ -831,6 +930,7 @@ impl Reader {
             let response_from = self.response_start(record["message"]["id"].as_str());
             let message_id = record["message"]["id"].as_str().filter(|id| !id.is_empty());
             let block = record["apiBlockIndex"].as_u64();
+            self.note_tool_names(&record);
             for (ordinal, mut call) in calls_in(&record).into_iter().enumerate() {
                 if call.tool == "Bash" {
                     call.cwd_trusted = self.first_bash_call_of(message_id, block);
@@ -911,6 +1011,104 @@ impl Reader {
         Self::outcome(out)
     }
 
+    /// The inputs a prompt or attachment line shows, as one record. `None` when
+    /// the line is neither.
+    fn read_inputs(&self, line: &str) -> Option<LineOutcome> {
+        #[cfg(test)]
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Some(LineOutcome::Unreadable);
+        };
+        if !matches!(record["type"].as_str(), Some("user" | "attachment")) {
+            return None;
+        }
+        let shown = match context::inputs_of(&record) {
+            Ok(Some(shown)) => shown,
+            Ok(None) => return Some(LineOutcome::NoCalls),
+            Err(context::UnknownShape) => return Some(LineOutcome::Unreadable),
+        };
+        // Without an id of its own the line cannot be named, so it is left out
+        // as a record without a session or a time is.
+        let (Some(base), Some(line_id)) = (
+            base_call(&record),
+            record["uuid"].as_str().and_then(context::id_text),
+        ) else {
+            return Some(LineOutcome::NoCalls);
+        };
+        let origin = self.private_origin(CONTEXT_ORDINAL, &[&line_id, &base.ts_utc]);
+        Some(LineOutcome::Calls(vec![ToolCall {
+            subagent_id: self.subagent_id.clone(),
+            prompt_id: record["promptId"].as_str().and_then(context::id_text),
+            origin,
+            trace: Some(TraceRow::Inputs {
+                line_id,
+                shown_by: shown.by,
+                inputs: shown.inputs,
+            }),
+            ..base
+        }]))
+    }
+
+    /// [`Reader::origin`] for a line whose text must not be guessable from the
+    /// row: the digest is of `ids`, which the row holds anyway, and not of the
+    /// line, since a plain hash of a line can be tried against guesses of it.
+    fn private_origin(&self, ordinal: usize, ids: &[&str]) -> Option<LineOrigin> {
+        self.origin(ordinal).map(|origin| LineOrigin {
+            digest: context::ids_digest(ids),
+            ..origin
+        })
+    }
+
+    /// Remembers the tool of every call in an assistant record.
+    fn note_tool_names(&mut self, record: &serde_json::Value) {
+        for block in record["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let (Some("tool_use"), Some(id), Some(name)) = (
+                block["type"].as_str(),
+                block["id"].as_str().and_then(context::id_text),
+                block["name"].as_str().and_then(context::id_text),
+            ) else {
+                continue;
+            };
+            if name.len() > MAX_TOOL_NAME_BYTES {
+                continue;
+            }
+            if self.tool_names.len() >= MAX_TOOL_NAMES {
+                self.tool_names.pop_front();
+            }
+            self.tool_names.push_back((id, name));
+        }
+    }
+
+    /// The record of one failed result: which call, of which tool if this reader
+    /// saw it, and what kind of failure.
+    fn failed_result(
+        &self,
+        base: &ToolCall,
+        index: usize,
+        id: &str,
+        words: &OutputWords,
+    ) -> Option<ToolCall> {
+        let id = context::id_text(id)?;
+        let tool = self
+            .tool_names
+            .iter()
+            .rev()
+            .find(|(seen, _)| *seen == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        Some(ToolCall {
+            tool,
+            origin: self.private_origin(TOOL_ERROR_ORDINAL + index, &[&id, &base.ts_utc]),
+            tool_use_id: Some(id),
+            trace: Some(TraceRow::Failed(context::classify_error(&words.head))),
+            ..base.clone()
+        })
+    }
+
     fn read_result(&mut self, line: &str) -> LineOutcome {
         #[cfg(test)]
         PARSES.with(|parses| parses.set(parses.get() + 1));
@@ -934,14 +1132,37 @@ impl Reader {
             Some(mark) => (true, mark.0),
             None => (false, false),
         };
+        let prompt_id = context::id_text(Loose::text(record.prompt_id.as_ref()));
+        let session_id = Loose::text(record.session_id.as_ref());
+        let ts_utc = record.timestamp.as_deref().unwrap_or_default();
+        // As `base_call`: a failure without a session or a time has no place.
+        let base = (!session_id.is_empty() && !ts_utc.is_empty()).then(|| ToolCall {
+            session_id: session_id.to_string(),
+            ts_utc: ts_utc.to_string(),
+            version: Loose::text(record.version.as_ref()).to_string(),
+            cwd: Loose::text(record.cwd.as_ref()).to_string(),
+            git_branch: Some(Loose::text(record.git_branch.as_ref()))
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string),
+            subagent_id: self.subagent_id.clone(),
+            prompt_id: prompt_id.clone(),
+            ..ToolCall::default()
+        });
         let mut out = Vec::new();
-        for block in blocks {
+        let mut failed = Vec::new();
+        for (index, block) in blocks.into_iter().enumerate() {
             if block.kind.as_deref() != Some("tool_result") {
                 continue;
             }
             let Some(id) = block.tool_use_id.as_deref() else {
                 continue;
             };
+            if block.is_error == Some(true) {
+                failed.extend(
+                    base.as_ref()
+                        .and_then(|base| self.failed_result(base, index, id, &block.content)),
+                );
+            }
             let Some(slot) = self
                 .pending
                 .iter()
@@ -952,6 +1173,7 @@ impl Reader {
             let Some(Held { mut call, .. }) = self.pending.remove(slot) else {
                 continue;
             };
+            call.prompt_id.clone_from(&prompt_id);
             call.result = if block.is_error == Some(true) {
                 CallResult::Errored
             } else {
@@ -969,7 +1191,7 @@ impl Reader {
             // marker on it covers each):
             //  * a marker: the input's `run_in_background`, or a result that
             //    names a background task (`toolUseResult.backgroundTaskId`);
-            //  * the output's words (see [`HandedOff`]), which a subagent's
+            //  * the output's words (see [`OutputWords`]), which a subagent's
             //    transcript carries without any `toolUseResult`;
             //  * its length, for a wording this does not know: a result with no
             //    `toolUseResult` that came back as late as the call's timeout
@@ -983,9 +1205,10 @@ impl Reader {
                     .duration_ms
                     .and_then(|ms| u64::try_from(ms).ok())
                     .is_some_and(|ms| ms >= timeout.saturating_sub(TIMEOUT_MARGIN_MS));
-            call.background |= background || block.content.0 || at_timeout;
+            call.background |= background || block.content.handed_off || at_timeout;
             out.push(call);
         }
+        out.append(&mut failed);
         out.extend(self.expire());
         Self::outcome(out)
     }
@@ -2454,7 +2677,8 @@ mod reader_tests {
         assert!(feed(&mut reader, 0, &assistant(T0, "m1", &bash("tu1"), 5)).is_empty());
         assert_eq!(reader.held_from(), Some(0), "the call is owed its result");
         let done = feed(&mut reader, 400, &result(T0_2S, "tu1", Some(true)));
-        assert_eq!(done.len(), 1);
+        assert_eq!(done.len(), 2, "the call, and the failure of its result");
+        assert_eq!(done[1].action(), TOOL_ERROR);
         let call = &done[0];
         assert_eq!(call.tool, "Bash");
         assert_eq!(call.result, CallResult::Errored);
@@ -2945,21 +3169,74 @@ mod reader_tests {
     }
 
     #[test]
-    fn a_result_line_is_read_once_and_a_prompt_never() {
-        let prompt = r#"{"type":"user","sessionId":"S1","timestamp":"2026-09-01T12:00:00.000Z","message":{"role":"user","content":"SYNTHETIC-PROMPT"}}"#;
+    fn a_result_and_a_prompt_are_read_once_and_a_line_that_shows_nothing_never() {
+        let parses = |reader: &mut Reader, line: &str| {
+            let before = PARSES.with(std::cell::Cell::get);
+            let outcome = reader.read(line);
+            (outcome, PARSES.with(std::cell::Cell::get) - before)
+        };
         let mut reader = Reader::new(None);
-        let before = PARSES.with(std::cell::Cell::get);
-        reader.read(prompt);
-        assert_eq!(PARSES.with(std::cell::Cell::get) - before, 0);
-        reader.read(&result(T0_2S, "tuX", None));
-        assert_eq!(PARSES.with(std::cell::Cell::get) - before, 1);
+        let prompt = r#"{"type":"user","uuid":"u1","sessionId":"S1","timestamp":"2026-09-01T12:00:00.000Z","message":{"role":"user","content":"SYNTHETIC-PROMPT"}}"#;
+        let (outcome, count) = parses(&mut reader, prompt);
+        assert_eq!(count, 1);
+        assert!(matches!(&outcome, LineOutcome::Calls(calls) if calls.len() == 1));
+        assert!(!format!("{outcome:?}").contains("SYNTHETIC-PROMPT"));
+        assert_eq!(parses(&mut reader, &result(T0_2S, "tuX", None)).1, 1);
+        // Most of the other lines are never built into a document.
+        for line in [
+            r#"{"type":"attachment","uuid":"u2","attachment":{"type":"skill_listing","content":"x"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"\"type\":\"user\""}"#,
+            r#"{"type":"last-prompt","lastPrompt":"SYNTHETIC-PROMPT"}"#,
+        ] {
+            assert_eq!(parses(&mut reader, line), (LineOutcome::NoCalls, 0));
+        }
     }
 
     #[test]
-    fn a_result_for_a_call_that_was_never_held_writes_nothing() {
+    fn a_result_for_a_call_that_was_never_held_writes_only_its_failure() {
         // The call was in an earlier pass's range and is owed to that pass.
         let mut reader = Reader::new(None);
-        assert!(feed(&mut reader, 0, &result(T0_2S, "gone", Some(true))).is_empty());
+        let done = feed(&mut reader, 0, &result(T0_2S, "gone", Some(true)));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].action(), TOOL_ERROR);
+        assert_eq!(done[0].object(), "gone");
+        assert_eq!(
+            done[0].tool, "",
+            "its tool was not seen, and is not guessed"
+        );
+        assert!(feed(&mut reader, 9, &result(T0_2S, "gone", None)).is_empty());
+    }
+
+    #[test]
+    fn the_tool_names_remembered_are_bounded() {
+        let mut reader = Reader::new(None);
+        for n in 0..=MAX_TOOL_NAMES {
+            let read = format!(r#"{{"type":"tool_use","id":"r{n}","name":"Read","input":{{}}}}"#);
+            feed(&mut reader, n as u64, &assistant(T0, "m1", &read, 5));
+        }
+        assert_eq!(reader.tool_names.len(), MAX_TOOL_NAMES);
+        let tool = |reader: &mut Reader, id: &str| {
+            feed(reader, 9_999, &result(T0_2S, id, Some(true)))[0]
+                .tool
+                .clone()
+        };
+        assert_eq!(tool(&mut reader, "r1"), "Read");
+        assert_eq!(tool(&mut reader, "r0"), "", "the oldest was forgotten");
+        assert_eq!(reader.held_from(), Some(0), "only the response is held");
+    }
+
+    #[test]
+    fn a_head_field_of_another_type_does_not_cost_the_call_its_result() {
+        let mut reader = Reader::new(None);
+        feed(&mut reader, 0, &assistant(T0, "m1", &bash("tu1"), 5));
+        let odd = result(T0_2S, "tu1", Some(true)).replace(
+            r#""sessionId":"S1""#,
+            r#""sessionId":4,"promptId":{"a":1},"cwd":[]"#,
+        );
+        let done = feed(&mut reader, 400, &odd);
+        assert_eq!(done.len(), 1, "a failure with no session has no place");
+        assert_eq!(done[0].result, CallResult::Errored);
+        assert_eq!(done[0].prompt_id, None);
     }
 
     #[test]

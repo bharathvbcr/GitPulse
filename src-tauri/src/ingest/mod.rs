@@ -43,6 +43,7 @@
 //! whole corpus on every call.
 
 mod codex;
+pub mod context;
 mod flight;
 mod lines;
 mod pass;
@@ -51,6 +52,7 @@ pub mod transcript;
 
 use crate::ipc_error::CommandError;
 use crate::ledger::{self, ActorKind, Draft, Outcome};
+use crate::trace::digest::TraceKey;
 use flight::{Budget, Phase, Progress};
 
 /// The directory Codex keeps its rollouts in, for a reader that needs one
@@ -550,6 +552,7 @@ fn transcript_draft(
     worktree_path: &str,
     history: &ledger::bindings::BindingHistory,
     row: ledger::TranscriptRow,
+    key: Option<&TraceKey>,
 ) -> Draft {
     let when = EventTime::at(
         "transcript",
@@ -570,6 +573,26 @@ fn transcript_draft(
     // none).
     if let Some(subagent) = &call.subagent_id {
         detail["subagent_id"] = subagent.clone().into();
+    }
+    if let Some(prompt) = &call.prompt_id {
+        detail["prompt_id"] = prompt.clone().into();
+    }
+    if call.tool.is_empty() {
+        // A record of a line that is not a tool's, or of a failure whose call
+        // this pass did not read.
+        if let Some(object) = detail.as_object_mut() {
+            object.remove("tool");
+        }
+    }
+    match &call.trace {
+        Some(context::TraceRow::Inputs {
+            shown_by, inputs, ..
+        }) => {
+            detail["shown_by"] = (*shown_by).into();
+            detail["inputs"] = context::input_set(inputs, key).to_json();
+        }
+        Some(context::TraceRow::Failed(class)) => detail["error_class"] = class.as_str().into(),
+        None => {}
     }
     if let Some(usage) = call.usage {
         detail["message_id"] = call.message_id.clone().into();
@@ -600,7 +623,7 @@ fn transcript_draft(
             detail["tool_use_id"] = id.clone().into();
         }
     }
-    if call.tool == "Bash" {
+    if call.tool == "Bash" && call.trace.is_none() {
         // What a reader needs to know of a command that the row's own columns
         // do not say: where it ran (the row is filed under the deepest worktree
         // containing it, which is not the directory a relative path or a bare
@@ -616,10 +639,9 @@ fn transcript_draft(
             detail["cwd"] = call.cwd.clone().into();
         }
     }
-    let outcome = match call.result {
-        transcript::CallResult::Errored => Outcome::Failed,
-        transcript::CallResult::Succeeded | transcript::CallResult::Unobserved => Outcome::Ok,
-    };
+    let failed = call.result == transcript::CallResult::Errored
+        || matches!(call.trace, Some(context::TraceRow::Failed(_)));
+    let outcome = if failed { Outcome::Failed } else { Outcome::Ok };
     Draft {
         repo_path: ledger_repo.to_string(),
         worktree_path: (ledger_repo != worktree_path).then(|| worktree_path.to_string()),
@@ -2503,7 +2525,7 @@ mod tests {
                 digest: 42,
             };
             let history = ledger::bindings::BindingHistory::default();
-            let draft = transcript_draft(&call, "claude", "/repo", "/repo", &history, row);
+            let draft = transcript_draft(&call, "claude", "/repo", "/repo", &history, row, None);
             serde_json::from_str::<serde_json::Value>(draft.detail_json.as_deref().unwrap())
                 .unwrap()
         };
@@ -3386,6 +3408,8 @@ mod codex_tests;
 mod config_dir_adv_tests;
 #[cfg(test)]
 mod config_dir_tests;
+#[cfg(test)]
+mod context_tests;
 #[cfg(test)]
 mod event_time_tests;
 #[cfg(test)]

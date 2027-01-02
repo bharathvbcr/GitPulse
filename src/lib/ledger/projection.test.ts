@@ -155,7 +155,7 @@ describe("mergeEvents", () => {
     expect(again.map((e) => e.id)).toEqual([1, 2]);
   });
 
-  it("keeps a run's token counts and lifecycle rows out of the action journal", () => {
+  it("keeps a run's token counts, lifecycle and trace rows out of the action journal", () => {
     // They are rows of the run's timeline, not things done, and arrive on
     // every response and every state change.
     const merged = mergeEvents(
@@ -163,6 +163,8 @@ describe("mergeEvents", () => {
       [
         event({ id: 1, action: "session.usage", object: "msg_1" }),
         event({ id: 2, action: "session.state", object: "working" }),
+        event({ id: 6, action: "session.context", object: "line-uuid" }),
+        event({ id: 7, action: "session.tool_error", object: "toolu_1", outcome: "failed" }),
         event({ id: 3, action: "session.command", object: "cargo test" }),
       ],
       100,

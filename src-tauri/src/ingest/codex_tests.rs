@@ -1146,10 +1146,11 @@ fn turn(second: u32, cwd: &str) -> String {
     )
 }
 
-/// The objects of the ledger's session rows, in the order they were recorded.
+/// The objects of the ledger's calls, in the order they were recorded.
 fn objects(ledger_repo: &str) -> Vec<String> {
     rows(ledger_repo)
         .into_iter()
+        .filter(|e| e.action != transcript::CONTEXT)
         .filter_map(|e| e.object)
         .collect()
 }
@@ -1171,7 +1172,7 @@ fn a_resume_goes_on_from_the_saved_context_and_replays_nothing() {
     );
 
     let (second, recoveries) = with_roots(Some(claude.path()), Some(codex.path()), || {
-        assert_eq!(pair.pass().recorded, 1);
+        assert_eq!(pair.pass().recorded, 2, "the command, and the turn's model");
         let progress = ledger::transcript_progress(w1, w1).unwrap();
         let key = ledger::transcript_key(&path);
         let saved: serde_json::Value = serde_json::from_str(&progress.parser_states[&key]).unwrap();
@@ -1316,8 +1317,11 @@ fn a_cursor_held_at_a_call_resumes_in_that_calls_context() {
         (first, recoveries_in(|| pair.pass()))
     });
 
-    assert_eq!(first.recorded, 0, "{first:?}");
+    // The turn's model is past the held call, so it is recorded at once and
+    // refused when its line is read again.
+    assert_eq!(first.recorded, 1, "{first:?}");
     assert_eq!((second.recorded, recoveries), (2, 0), "{second:?}");
+    assert_eq!(second.duplicates_refused, 1, "{second:?}");
     assert_eq!(
         objects(w1),
         [format!("{w1}/held.rs"), format!("{w2}/after.rs")]

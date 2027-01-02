@@ -110,11 +110,18 @@ export function eventTimeMs(event: LedgerEvent): number {
 
 /**
  * Rows the ledger keeps for a run's timeline (`runTimeline.ts`) and that are
- * not actions: a response's token counts, and a lifecycle change of a session.
+ * not actions: a response's token counts, and a lifecycle change of a session;
+ * or for tracing a failure: the inputs a step ran on, and a failed tool result
+ * (a failed command or edit has a row of its own).
  * They arrive on every response and every state change, so the action journal,
  * which is a list of things done, would be mostly them.
  */
-const TIMELINE_ONLY_ACTIONS: readonly string[] = ["session.usage", "session.state"];
+const TIMELINE_ONLY_ACTIONS: readonly string[] = [
+  "session.usage",
+  "session.state",
+  "session.context",
+  "session.tool_error",
+];
 
 /** Whether a row belongs in the action journal. */
 export function isJournalEvent(event: LedgerEvent): boolean {
