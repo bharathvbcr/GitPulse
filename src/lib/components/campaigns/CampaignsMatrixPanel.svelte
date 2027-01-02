@@ -7,6 +7,7 @@
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import Award from "@lucide/svelte/icons/award";
   import Copy from "@lucide/svelte/icons/copy";
+  import CircleHelp from "@lucide/svelte/icons/circle-help";
   import Download from "@lucide/svelte/icons/download";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import GitBranch from "@lucide/svelte/icons/git-branch";
@@ -21,6 +22,7 @@
   import XCircle from "@lucide/svelte/icons/x-circle";
   import { fade, scale } from "svelte/transition";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
+  import { createFailureQuestions, type FailureQuestion } from "../../trace/failureAnalysis";
   import {
     applyBestOfNRaceUpdate,
     BEST_OF_N_PROVIDERS,
@@ -80,6 +82,7 @@
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import Checkbox from "../Checkbox.svelte";
   import SettledFiles from "../SettledFiles.svelte";
+  import FailureAnswer from "./FailureAnswer.svelte";
   import type { AutoResolvedFile } from "../../branches/types";
 
   let {
@@ -114,6 +117,9 @@
   let settled = $state<AutoResolvedFile[]>([]);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
+  /** The step whose "Why did this fail?" is open, and its answer. */
+  let why = $state.raw<FailureQuestion | null>(null);
+  const questions = createFailureQuestions((question) => (why = question));
 
   // Campaign creator state
   let campTitle = $state("");
@@ -178,6 +184,7 @@
     races = [];
     matrices = {};
     replayExport = null;
+    questions.close();
     error = null;
     warning = null;
     notice = null;
@@ -312,6 +319,7 @@
       refreshGuard?.cancel();
       diffGuard?.cancel();
       eventCompareGuard?.cancel();
+      questions.close();
     };
   });
 
@@ -456,6 +464,19 @@
         busy = false;
       }
     }
+  }
+
+  const whyButtonId = (campaignId: string, nodeId: string) => `why-${campaignId}-${nodeId}`;
+
+  function askWhy(campaignId: string, nodeId: string, title: string) {
+    const repo = $currentRepoPath;
+    if (repo) void questions.ask(repo, { campaignId, nodeId, title });
+  }
+
+  /** Focus goes back to the button that opened the answer, which has the close button in it. */
+  function closeWhy({ campaignId, nodeId }: FailureQuestion) {
+    questions.close();
+    document.getElementById(whyButtonId(campaignId, nodeId))?.focus();
   }
 
   function addCandidateSpec() {
@@ -827,9 +848,11 @@
   function statusTone(status: string): string {
     const s = status.toLowerCase();
     if (["passed", "completed", "done", "winner", "verified", "landed"].includes(s)) return "ok";
-    if (s === "interrupted" || s === "imported") return "warn";
+    // A waiting step needs the person; a blocked one never ran, because one before it failed.
+    if (["interrupted", "imported", "waiting", "blocked"].includes(s)) return "warn";
     if (s === "failed" || s === "error") return "danger";
     if (s === "running" || s === "in_progress") return "accent";
+    // Also "cancelled": a person stopped it, so it is no fault and needs nothing.
     return "neutral";
   }
 </script>
@@ -1006,7 +1029,7 @@
             {/if}
             <div class="flex items-stretch gap-3 overflow-x-auto pb-1">
               {#each layout.layers as layer, layerIdx (`${campaign.id}:${layerIdx}`)}
-                <div class="flex flex-col gap-2 min-w-44 shrink-0">
+                <div class="flex flex-col gap-2 min-w-44 max-w-80 shrink-0">
                   <div class="text-micro text-textMuted font-mono">Stage {layerIdx + 1}</div>
                   {#each layer as node (node.id)}
                     <div class="gp-card p-2 bg-surface flex flex-col gap-1" data-testid="campaign-dag-node">
@@ -1019,9 +1042,9 @@
                         {#if node.depends_on.length > 0}· after {node.depends_on.join(", ")}{/if}
                       </div>
                       {#if node.error}
-                        <div role="alert" class="text-micro text-danger break-words">{node.error}</div>
+                        <div role="alert" class="text-micro text-danger wrap-anywhere">{node.error}</div>
                       {/if}
-                      <div class="flex items-center gap-1 mt-0.5">
+                      <div class="flex flex-wrap items-center gap-1 mt-0.5">
                         {#if node.status === "running" || node.status === "pending"}
                           <button
                             type="button"
@@ -1047,12 +1070,37 @@
                           <Download size={10} />
                           <span>Export Replay Bundle</span>
                         </button>
+                        {#if ["failed", "blocked", "cancelled"].includes(node.status)}
+                          {@const open = why?.campaignId === campaign.id && why.nodeId === node.id}
+                          <button
+                            type="button"
+                            id={whyButtonId(campaign.id, node.id)}
+                            class="gp-btn relative"
+                            data-size="sm"
+                            aria-expanded={open}
+                            aria-controls={open ? `why-answer-${campaign.id}` : undefined}
+                            onclick={() => (open ? questions.close() : askWhy(campaign.id, node.id, node.title))}
+                            data-testid="campaign-why-btn"
+                          >
+                            <CircleHelp size={10} />
+                            <span>Why did this fail?<span class="sr-only"> Step {node.title}</span></span>
+                          </button>
+                        {/if}
                       </div>
                     </div>
                   {/each}
                 </div>
               {/each}
             </div>
+            {#if why && why.campaignId === campaign.id}
+              {@const question = why}
+              <FailureAnswer
+                id={`why-answer-${campaign.id}`}
+                {question}
+                onclose={() => closeWhy(question)}
+                onretry={() => askWhy(question.campaignId, question.nodeId, question.title)}
+              />
+            {/if}
           </div>
         {/each}
       </div>

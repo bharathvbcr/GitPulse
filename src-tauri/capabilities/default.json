@@ -675,6 +675,7 @@
     "allow-cmd-campaign-cancel",
     "allow-cmd-campaign-land",
     "allow-cmd-campaign-export-replay",
+    "allow-cmd-failure-analysis",
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",

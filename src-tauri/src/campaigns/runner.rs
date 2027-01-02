@@ -1136,7 +1136,9 @@ impl CampaignRunner {
         sup.dag
             .check_adversarial_verifier_gate()
             .map_err(|e| CommandError::plain(format!("Nothing was landed: {e}")))?;
-        let refused = |why: String| CommandError::plain(format!("Nothing was landed. {why}"));
+        // `why` can hold what a check or Git printed.
+        let refused =
+            |why: String| CommandError::plain(format!("Nothing was landed. {}", full_text(&why)));
         let commit_of = |id: &str| {
             sup.run
                 .commits

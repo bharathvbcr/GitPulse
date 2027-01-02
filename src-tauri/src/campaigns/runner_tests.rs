@@ -1375,6 +1375,7 @@ fn what_the_check_said_when_a_campaign_did_not_land_is_kept_until_it_lands() {
     assert!(why.contains("unexpected argument"), "{why}");
     assert!(kept.contains("unexpected argument"), "{kept}");
     assert!(!kept.contains(&secret), "{kept}");
+    assert!(!why.contains(&secret), "{why}");
     let bundle = f.bundle("impl");
     assert_eq!(bundle["verification_stderr"], kept);
 

@@ -1,0 +1,52 @@
+{
+  "ok": true,
+  "repo_path": "/repo",
+  "available": true,
+  "note": null,
+  "failure": {
+    "step": "event:01K5JZ0000000000000000FA11",
+    "at": "2026-09-21T14:13:24.000Z",
+    "session_id": "A",
+    "subagent_id": null,
+    "label": "step 4",
+    "outcome": "failed",
+    "error_class": "schema_validation",
+    "inputs": { "seen": {}, "missing": ["prompt"], "key_id": "k1" }
+  },
+  "suspects": [
+    {
+      "category": "memory",
+      "step": "event:01K5JZ000000000000000CHNGE",
+      "at": "2026-09-21T14:13:22.000Z",
+      "session_id": "A",
+      "label": "saw its inputs",
+      "confidence": "high",
+      "status": "suspected",
+      "evidence": ["the memory and instruction files changed here, after the last step that passed and before the failure"],
+      "evidence_total": 1,
+      "swap": "Replay the failed step with the memory and instruction files as before event:01K5JZ000000000000000CHNGE, and keep everything else as it was."
+    }
+  ],
+  "suspects_total": 3,
+  "first_divergence": {
+    "step": "event:01K5JZ000000000000000CHNGE",
+    "at": "2026-09-21T14:13:22.000Z",
+    "session_id": "A",
+    "label": "saw its inputs",
+    "reason": "the memory and instruction files changed"
+  },
+  "gaps": ["input prompt was not observed at the failed step or at the last step that passed"],
+  "gaps_total": 1,
+  "trials": [
+    {
+      "category": "memory",
+      "step": "event:01K5JZ000000000000000CHNGE",
+      "change": { "passed": 1, "runs": 1 },
+      "baseline": { "passed": 0, "runs": 0 },
+      "p_value": 1.0,
+      "verdict": "inconclusive",
+      "needed": { "change": 2, "baseline": 3 }
+    }
+  ],
+  "truncated": false
+}

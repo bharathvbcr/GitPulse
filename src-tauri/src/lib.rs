@@ -1635,6 +1635,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             campaigns::commands::cmd_campaign_cancel,
             commands::cmd_campaign_land,
             campaigns::commands::cmd_campaign_export_replay,
+            commands::cmd_failure_analysis,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,

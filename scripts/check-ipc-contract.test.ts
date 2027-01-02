@@ -551,8 +551,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 657 with cmd_push_destination (where a branch is pushed, named before it is).
     expect(found.has("cmd_push_destination")).toBe(true);
     // 658 with cmd_set_auto_resolve_conflicts (settling conflicts by rule, off by default).
-    expect(found.size).toBe(658);
     expect(found.has("cmd_set_auto_resolve_conflicts")).toBe(true);
+    // 659 with cmd_failure_analysis (why a campaign step did not pass).
+    expect(found.has("cmd_failure_analysis")).toBe(true);
+    expect(found.size).toBe(659);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

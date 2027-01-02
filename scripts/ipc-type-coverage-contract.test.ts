@@ -65,7 +65,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ],
   [
     "Value",
-    { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored" },
+    { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored. Also the answer of cmd_failure_analysis, built as JSON in src-tauri/src/trace/report.rs: parseFailureAnalysis in src/lib/trace/failureAnalysis.ts refuses any shape but its own, and failureAnalysis.fixture.json is held to both sides by failureAnalysis.test.ts and the Rust commands::trace tests" },
   ],
   [
     "ApprovalView",

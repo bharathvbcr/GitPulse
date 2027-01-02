@@ -653,6 +653,39 @@ describe("CampaignsMatrixPanel", () => {
     );
   });
 
+  it("offers Why did this fail? for a step that did not pass, and discards what is no longer asked", () => {
+    const button = source.slice(source.indexOf("Export Replay Bundle</span>"), source.indexOf('data-testid="campaign-why-btn"'));
+    expect(button).toContain('{#if ["failed", "blocked", "cancelled"].includes(node.status)}');
+    expect(button).toContain("aria-expanded={open}");
+    // Named by what is on the button, and the step for a reader that hears only the button.
+    expect(source).toContain('Why did this fail?<span class="sr-only"> Step {node.title}</span>');
+    // Reading the record does not wait for another action, nor does it block one.
+    expect(button).not.toContain("disabled");
+    // The answer stands in its own campaign's card.
+    expect(source).toMatch(/\{#if why && why\.campaignId === campaign\.id\}[\s\S]{0,120}<FailureAnswer/);
+    const body = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+    expect(body("function resetRepoState()", "async function refresh")).toContain("questions.close();");
+    expect(body("return () => {\n      listeners.dispose();", "});")).toContain("questions.close();");
+    expect(body("function closeWhy(", "function addCandidateSpec")).toContain("?.focus()");
+  });
+
+  it("gives every state a campaign step can be in a tone", () => {
+    const tone = new Function("status", body()) as (status: string) => string;
+    function body() {
+      const at = source.indexOf("function statusTone(status: string): string {");
+      return source.slice(source.indexOf("{", at) + 1, source.indexOf("\n  }\n", at));
+    }
+    expect(["pending", "running", "passed", "failed", "blocked", "cancelled", "waiting"].map((s) => [s, tone(s)])).toEqual([
+      ["pending", "neutral"],
+      ["running", "accent"],
+      ["passed", "ok"],
+      ["failed", "danger"],
+      ["blocked", "warn"],
+      ["cancelled", "neutral"],
+      ["waiting", "warn"],
+    ]);
+  });
+
   it("says on a candidate's row why it was not given the permission to edit", () => {
     expect(source).toMatch(
       /\{#if c\.edits_withheld\}\s*<div[^>]*data-testid="candidate-edits-withheld">\s*Not given permission to edit without asking, because \{c\.edits_withheld\}\./,
