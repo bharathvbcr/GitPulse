@@ -12968,7 +12968,7 @@ mod tests {
         }
     }
 
-    fn configure_identity(dir: &std::path::Path) {
+    pub(super) fn configure_identity(dir: &std::path::Path) {
         for (key, value) in [
             ("user.name", "t"),
             ("user.email", "t@t"),
@@ -12987,7 +12987,7 @@ mod tests {
         }
     }
 
-    fn init_repo_with_commit() -> tempfile::TempDir {
+    pub(super) fn init_repo_with_commit() -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();
         let output = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
@@ -21052,7 +21052,9 @@ mod bound_to_checked_state {
 /// A move that does not happen leaves no new folder behind.
 #[cfg(test)]
 mod move_path_leftovers {
+    use super::tests::{configure_identity, init_repo_with_commit};
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();

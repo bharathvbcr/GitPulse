@@ -408,7 +408,7 @@ fn collect_loose_refs_dir(
 mod tests {
     use super::*;
     use crate::engine::git_reader::GitReader;
-    use crate::engine::process::{spawn_labels_during, with_forced_spawn_failure_for_arg};
+    use crate::engine::process::{spawn_labels_during, with_forced_spawn_failure_of};
     use crate::test_support::{git_in, git_stdout};
 
     fn init_trusted_repo() -> tempfile::TempDir {
@@ -478,7 +478,7 @@ mod tests {
         let dir = init_trusted_repo();
         let p = dir.path();
 
-        with_forced_spawn_failure_for_arg("log", || {
+        with_forced_spawn_failure_of("log", || {
             let res = topo_history_payload(p, 0, 50, RefScope::All).expect("topo_history_payload");
             assert!(matches!(res, GixRead::Fallback("forced_spawn_failure")));
         });

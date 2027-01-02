@@ -1216,7 +1216,7 @@ mod tests {
     fn tag_listing_forced_failure_hook_falls_back() {
         let dir = init_trusted_repo();
         let p = dir.path();
-        crate::engine::process::with_forced_spawn_failure_for_arg("tag", || {
+        crate::engine::process::with_forced_spawn_failure_of("tag", || {
             let res = list_tags_payload(p, None).expect("list_tags_payload");
             assert!(matches!(res, GixRead::Fallback("forced_spawn_failure")));
         });
