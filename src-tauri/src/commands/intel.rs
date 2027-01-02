@@ -452,6 +452,7 @@ pub async fn cmd_launch_preflight(
             override_reason: None,
             caller: "ipc.cmd_launch_preflight".to_string(),
             target_label: target_branch.unwrap_or(repo_path),
+            person_waiting: false,
         };
         coordinator.evaluate_launch(gate_req)
     })

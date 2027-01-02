@@ -4,7 +4,7 @@
 import { mergeTerminalNotice, type PtyBus, type TerminalExitEvent } from "./ptyBus";
 import type { TerminalSpawned } from "./runResult";
 import {
-  CLOSE_SLOW_NOTICE, CONTEXT_READ_MS, CONTROL_QUICK_MS, INPUT_HARD_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS,
+  CLOSE_SLOW_NOTICE, CONTEXT_READ_MS, CONTROL_QUICK_MS, INPUT_HARD_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS, START_HARD_MS,
   TerminalTimeoutError, createTerminalInput, sessionIsGone, terminalDeadline, type DeadlineClock,
 } from "./inputQueue";
 import { SessionCapacityError, type createSessionRegistry } from "./sessionRegistry";
@@ -387,7 +387,7 @@ export function createSessionLifecycle(options: {
           ? TASK_TERMINAL_STARTING
           : takingOver ? TERMINAL_ATTACH_SLOW
           : "Starting terminal timed out; awaiting native cleanup");
-      }, 15000);
+      }, takingOver ? CONTROL_QUICK_MS : START_HARD_MS);
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");

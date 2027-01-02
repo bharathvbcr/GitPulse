@@ -444,6 +444,7 @@ fn check_launch_preflight(
         override_reason: None,
         caller: "workbench.prepare".to_string(),
         target_label: input.task_id.clone(),
+        person_waiting: false,
     };
     coordinator
         .enforce_launch_gate(&trusted_repo, gate_req)

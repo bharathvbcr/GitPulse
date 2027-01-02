@@ -451,6 +451,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 override_reason: None,
                 caller: "test".into(),
                 target_label: "auth".into(),
+                person_waiting: false,
             },
         )
         .unwrap_err();
@@ -496,6 +497,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 override_reason: None,
                 caller: "test".into(),
                 target_label: "billing".into(),
+                person_waiting: false,
             },
         )
         .unwrap_err();
@@ -539,6 +541,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 override_reason: None,
                 caller: "test".into(),
                 target_label: "unscoped".into(),
+                person_waiting: false,
             },
         )
         .unwrap_err();
@@ -581,6 +584,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 override_reason: Some("Operator confirmed isolated exploration".into()),
                 caller: "test".into(),
                 target_label: "unscoped".into(),
+                person_waiting: false,
             },
         )
         .unwrap();

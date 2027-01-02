@@ -12,7 +12,7 @@
 use crate::engine::agent_bus::{
     evaluate_launch_preflight, format_preflight_refusal,
     run_siblings::{evaluate_launch_preflight_beside, RunSiblings},
-    LaunchPreflightRequest, LaunchPreflightVerdict,
+    LaunchPreflightRequest, LaunchPreflightVerdict, RadarBudget,
 };
 use crate::engine::scope_inference::{infer_launch_scope, ScopeInferenceInput};
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -30,6 +30,10 @@ const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
 
 /// Maximum in-memory override audit entries retained per repository.
 const MAX_OVERRIDE_AUDIT_ENTRIES: usize = 100;
+
+/// What an override that skipped the scan is recorded as having run over.
+const NOT_SCANNED: &str =
+    "The launch was overridden, so other worktrees were not checked for conflicts.";
 
 /// Maximum characters retained for an override reason.
 const MAX_OVERRIDE_REASON_CHARS: usize = 512;
@@ -294,6 +298,12 @@ pub struct LaunchGateRequest {
     pub override_reason: Option<String>,
     pub caller: String,
     pub target_label: String,
+    /// A person is watching a terminal tab start. The scan gets
+    /// [`RadarBudget::PERSON_WAITING`], and an override starts the launch without
+    /// one: the person was shown the refusal and answered it, so scanning again
+    /// only keeps them waiting. Off for an agent's forced launch, which may never
+    /// have been refused and is told what it ran over.
+    pub person_waiting: bool,
 }
 
 /// Successful (allowed or explicitly overridden) launch gate outcome.
@@ -698,7 +708,22 @@ impl LaunchCoordinator {
         ) {
             // Not a conflict to override: the branch is being rewritten right now.
             Ok(Some(held)) => return Err(refuse_unconditionally(held, scope)),
-            Ok(None) => evaluate_launch_preflight_beside(&req.preflight, run),
+            Ok(None) if req.person_waiting && req.override_conflicts => {
+                // The scan would have checked this. What it finds goes the way a
+                // failed scan does, so nothing that refused an override stops doing so.
+                match crate::engine::git_cli::validate_repo_git_safe(&req.preflight.repo_path) {
+                    Ok(_) => return Ok(self.start_without_a_scan(&req, scope)),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(None) => {
+                let budget = if req.person_waiting {
+                    RadarBudget::PERSON_WAITING
+                } else {
+                    RadarBudget::REPORT
+                };
+                evaluate_launch_preflight_beside(&req.preflight, run, budget)
+            }
             Err(unknown) => Err(unknown),
         };
         let policy = self.gate_policy();
@@ -724,28 +749,62 @@ impl LaunchCoordinator {
                         }
                     })
                     .unwrap_or("preflight_error");
-                self.record_override(
-                    if req.caller.is_empty() {
-                        "launch"
-                    } else {
-                        &req.caller
-                    },
-                    if req.target_label.is_empty() {
-                        req.preflight
-                            .target_branch
-                            .as_deref()
-                            .unwrap_or(&req.preflight.repo_path)
-                    } else {
-                        &req.target_label
-                    },
-                    code,
-                    &outcome.policy.blockers,
-                    outcome.policy.override_reason.as_deref(),
-                );
+                self.record_launch_override(&req, code, &outcome.policy);
             }
         }
 
         res
+    }
+
+    /// The outcome of a launch whose override left the scan out, recorded as that.
+    fn start_without_a_scan(
+        &self,
+        req: &LaunchGateRequest,
+        inferred_scope: InferredLaunchScope,
+    ) -> LaunchGateOutcome {
+        let code = "preflight_not_scanned";
+        let policy = decide_gate(
+            vec![NOT_SCANNED.to_owned()],
+            Vec::new(),
+            true,
+            true,
+            sanitize_override_reason(req.override_reason.as_deref()),
+            code,
+            NOT_SCANNED,
+            "",
+        );
+        self.record_launch_override(req, code, &policy);
+        LaunchGateOutcome {
+            policy,
+            inferred_scope,
+            verdict: None,
+        }
+    }
+
+    fn record_launch_override(
+        &self,
+        req: &LaunchGateRequest,
+        code: &str,
+        policy: &PreflightPolicyOutcome,
+    ) {
+        self.record_override(
+            if req.caller.is_empty() {
+                "launch"
+            } else {
+                &req.caller
+            },
+            if req.target_label.is_empty() {
+                req.preflight
+                    .target_branch
+                    .as_deref()
+                    .unwrap_or(&req.preflight.repo_path)
+            } else {
+                &req.target_label
+            },
+            code,
+            &policy.blockers,
+            policy.override_reason.as_deref(),
+        );
     }
 
     /// Checks a worktree that is about to be created against the other lanes.
@@ -906,7 +965,7 @@ impl LaunchCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::agent_bus::RadarScanError;
+    use crate::engine::agent_bus::{RadarScanError, RADAR_SCANS};
 
     fn clean_verdict() -> LaunchPreflightVerdict {
         LaunchPreflightVerdict {
@@ -965,6 +1024,71 @@ mod tests {
         let deny = decide_gate(vec!["b".into()], vec![], false, true, None, "c", "r", "h");
         assert_eq!(deny.decision, PreflightGateDecision::Deny);
         assert!(!deny.allowed);
+    }
+
+    fn request(repo: &Path, person_waiting: bool, override_conflicts: bool) -> LaunchGateRequest {
+        LaunchGateRequest {
+            preflight: LaunchPreflightRequest {
+                repo_path: repo.to_str().unwrap().to_owned(),
+                target_branch: Some("feat/held".to_owned()),
+                ..Default::default()
+            },
+            override_conflicts,
+            person_waiting,
+            caller: "test".to_owned(),
+            target_label: "tab".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_person_who_answered_a_refusal_starts_without_a_scan() {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        let cache = tempfile::tempdir().unwrap();
+        let gate =
+            LaunchCoordinator::with_cache_dir(dir.path().to_owned(), cache.path().to_owned());
+        let trusted = TrustedRepoRoot::require(dir.path()).unwrap();
+        let scans = |person_waiting, overridden| {
+            RADAR_SCANS.take();
+            let passed = gate
+                .enforce_launch_gate(&trusted, request(dir.path(), person_waiting, overridden))
+                .unwrap();
+            (RADAR_SCANS.take(), passed)
+        };
+
+        assert_eq!(scans(true, false).0, [RadarBudget::PERSON_WAITING]);
+        assert_eq!(scans(false, false).0, [RadarBudget::REPORT]);
+        // An agent's `force` may come before any refusal: it still learns what it ran over.
+        assert_eq!(scans(false, true).0, [RadarBudget::REPORT]);
+        assert!(!cache.path().join("override-audit.jsonl").exists());
+
+        let (ran, passed) = scans(true, true);
+        assert_eq!(ran, []);
+        assert!(passed.policy.overridden && passed.verdict.is_none());
+        // Recorded as what it was: not as a conflict, and not as a clean check.
+        let audit = fs::read_to_string(cache.path().join("override-audit.jsonl")).unwrap();
+        let record: PreflightOverrideAuditRecord = serde_json::from_str(audit.trim()).unwrap();
+        assert_eq!(record.code, "preflight_not_scanned");
+        assert_eq!(record.blockers, [NOT_SCANNED]);
+    }
+
+    #[test]
+    fn an_override_without_a_scan_still_waits_for_a_branch_being_restacked() {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        let hold = crate::engine::agent_bus::restack_hold::take(
+            dir.path().to_str().unwrap(),
+            "feat/held",
+            None,
+        )
+        .unwrap();
+        let gate = LaunchCoordinator::for_repo(dir.path().to_str().unwrap());
+        let trusted = TrustedRepoRoot::require(dir.path()).unwrap();
+        let launch = || gate.enforce_launch_gate(&trusted, request(dir.path(), true, true));
+        assert_eq!(launch().unwrap_err().code, "branch_held");
+        drop(hold);
+        assert!(launch().unwrap().policy.overridden);
     }
 
     #[test]

@@ -101,12 +101,14 @@ fn leave_out(scan: &mut RadarScanInternal, run: &RunSiblings, checkout: &str) {
     });
 }
 
-/// [`evaluate_launch_preflight`] for a launch that is one of `run`, if any.
-pub fn evaluate_launch_preflight_beside(
+/// [`evaluate_launch_preflight`] for a launch that is one of `run`, if any, in the
+/// time `budget` gives it.
+pub(crate) fn evaluate_launch_preflight_beside(
     req: &LaunchPreflightRequest,
     run: Option<&RunSiblings>,
+    budget: RadarBudget,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
-    let mut scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    let mut scan = scan_parallel_agent_radar_internal(&req.repo_path, &[], budget)?;
     if let Some(run) = run {
         let checkout = req
             .checkout_path
@@ -190,7 +192,7 @@ mod tests {
                 candidate_files: vec!["a.rs".into()],
                 ..Default::default()
             };
-            evaluate_launch_preflight_beside(&req, run).unwrap()
+            evaluate_launch_preflight_beside(&req, run, RadarBudget::REPORT).unwrap()
         };
 
         std::fs::write(rival.join("a.rs"), "rival\n").unwrap();

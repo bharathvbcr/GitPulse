@@ -190,11 +190,17 @@ export const INPUT_SLOW_NOTICE = "Terminal is responding slowly; typing is queue
  *                           commands were logged taking 5 to 160 s. The family is
  *                           advisory (null means "stands alone"), so it must not
  *                           decide whether a session is listed.
+ *   START_HARD_MS     30 s  2x the worst start: an agent's collision check takes up
+ *                           to 8 s (`RadarBudget::PERSON_WAITING`, agent_bus.rs)
+ *                           and starting the terminal host 5 s. A process that
+ *                           answers later is ended, so giving up early loses it.
+ *                           A plain timer, not `terminalDeadline`: the start is
+ *                           still awaited after it.
  *   RENDERER_DRAIN_MS 30 s  no backend in it: the page parsing what it was sent
  *                           (a 256 KiB window plus xterm's own buffer), which a
  *                           starved or hidden page does slowly.
  *
- * All are measured by `terminalDeadline`, so a stalled page does not count and
+ * The others are measured by `terminalDeadline`, so a stalled page does not count and
  * `pauseWhileHidden` is set where a window nobody is looking at would otherwise
  * report a failure it cannot show: the close and the detach (they change the
  * process's state) and the renderer drain (a hidden page does not drain).
@@ -205,6 +211,7 @@ export const KILL_SOFT_MS = 6_000;
 export const CONTEXT_READ_MS = 5_000;
 export const CONTROL_QUICK_MS = 15_000;
 export const FAMILY_LOOKUP_MS = 10_000;
+export const START_HARD_MS = 30_000;
 /** A session listing, then the optional family lookup: what handing a session to Sessions may take. */
 export const KEEP_MS = CONTROL_QUICK_MS + FAMILY_LOOKUP_MS;
 export const RENDERER_DRAIN_MS = 30_000;

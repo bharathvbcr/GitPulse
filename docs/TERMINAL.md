@@ -385,7 +385,10 @@ default). Copy/export includes that retained buffer, not output
 already evicted. Exports are limited to 16 MiB.
 
 Listener attachment, input, resize, and close requests have five-second frontend
-deadlines. A spawn still unresolved after 15 seconds retains its capacity slot;
+deadlines. Before an agent starts, its tab checks other worktrees for conflicting
+work for about 8 seconds at most. A check that runs out of time refuses the launch
+and says so, and **Override & launch anyway** starts the agent without checking again.
+A spawn still unresolved after 30 seconds retains its capacity slot;
 a late process is closed before another can start, but a session taken over from
 Sessions is shown when it answers. Restart waits for confirmed
 native cleanup and drains the old renderer before showing the replacement. While a

@@ -16,6 +16,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.
+- **An agent tab starts in a repository with many worktrees.** The check for conflicting
+  work in other worktrees could take 25 seconds, but the tab gave up after 15 and closed
+  the agent when it did start. The check now takes about 8 seconds at most, and the tab
+  waits 30. If the check runs out of time, the tab asks you, and **Override & launch
+  anyway** starts the agent at once instead of checking again.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

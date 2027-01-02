@@ -95,9 +95,41 @@ const STALE_LANE_TEMP_AGE: Duration = Duration::from_secs(60);
 const STALE_LANE_TEMP_SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Its modification time is when that directory was last swept, by any process.
 const TEMP_SWEEP_STAMP_FILE: &str = ".last-temp-sweep";
-const RADAR_TOTAL_BUDGET: Duration = Duration::from_secs(25);
-const RADAR_OVERLAY_BUDGET: Duration = Duration::from_secs(10);
-const RADAR_ODB_BUDGET: Duration = Duration::from_secs(15);
+
+/// How long a radar scan may take. A scan that runs out reports what it did not
+/// reach, so a shorter one finds less but never passes for a whole one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RadarBudget {
+    total: Duration,
+    /// Reading what each worktree changed, counted from the start.
+    overlay: Duration,
+    /// Merging the pairs, within what is left of `total`.
+    odb: Duration,
+}
+
+impl RadarBudget {
+    /// A report, or a launch no person is waiting on.
+    pub(crate) const REPORT: Self = Self {
+        total: Duration::from_secs(25),
+        overlay: Duration::from_secs(10),
+        odb: Duration::from_secs(15),
+    };
+    /// A terminal tab a person is watching start. The tab stops waiting after
+    /// `START_HARD_MS` (`inputQueue.ts`), and `terminalBounds.test.ts` holds that
+    /// above this `total`.
+    pub(crate) const PERSON_WAITING: Self = Self {
+        total: Duration::from_secs(8),
+        overlay: Duration::from_secs(3),
+        odb: Duration::from_secs(5),
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The budget of each radar scan this thread ran, in order.
+    pub(crate) static RADAR_SCANS: std::cell::RefCell<Vec<RadarBudget>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 const LANES_SUBDIR: &str = "gitpulse/lanes";
 const CLAIMS_FILE: &str = "claims.json";
@@ -1554,7 +1586,7 @@ fn scan_worktree_overlays_within(
                 deadline_logged = true;
                 out.errors.push(RadarScanError {
                     worktree: wt.path.clone(),
-                    error: "overlay scan budget (10s) exhausted".to_string(),
+                    error: "overlay scan budget exhausted".to_string(),
                 });
             }
             continue;
@@ -10351,7 +10383,7 @@ fn radar_odb_conflicts(
     if odb_budget.is_zero() {
         errors.push(RadarScanError {
             worktree: anchor_path.to_string_lossy().into_owned(),
-            error: "ODB merge layer skipped: 25s radar budget exhausted".to_string(),
+            error: "ODB merge layer skipped: radar budget exhausted".to_string(),
         });
         return (Vec::new(), true, errors);
     }
@@ -10511,7 +10543,7 @@ fn radar_odb_conflicts_with_peer_refs(
     if remaining_budget.is_zero() {
         errors.push(RadarScanError {
             worktree: anchor_path.to_string_lossy().into_owned(),
-            error: "ODB peer-ref merge layer skipped: 25s radar budget exhausted".to_string(),
+            error: "ODB peer-ref merge layer skipped: radar budget exhausted".to_string(),
         });
         return (conflicts, true, errors);
     }
@@ -10554,8 +10586,7 @@ fn radar_odb_conflicts_with_peer_refs(
                 truncated = true;
                 errors.push(RadarScanError {
                     worktree: anchor_path.to_string_lossy().into_owned(),
-                    error: "ODB peer-ref merge layer truncated: 25s radar budget exhausted"
-                        .to_string(),
+                    error: "ODB peer-ref merge layer truncated: radar budget exhausted".to_string(),
                 });
                 break 'outer;
             }
@@ -10629,10 +10660,13 @@ struct RadarScanInternal {
 fn scan_parallel_agent_radar_internal(
     repo_path: &str,
     peer_refs: &[String],
+    budget: RadarBudget,
 ) -> Result<RadarScanInternal, CommandError> {
+    #[cfg(test)]
+    RADAR_SCANS.with_borrow_mut(|scans| scans.push(budget));
     let radar_started = Instant::now();
-    let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
-    let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
+    let radar_deadline = radar_started + budget.total;
+    let overlay_deadline = radar_started + budget.overlay;
 
     let repo = validate_repo_git_safe(repo_path)?;
     // Comparing with other refs reads what a fetch brought in from elsewhere:
@@ -10698,7 +10732,7 @@ fn scan_parallel_agent_radar_internal(
                 truncated = true;
                 scan_errors.push(RadarScanError {
                     worktree: peer.path.clone(),
-                    error: "peer-ref overlay scan budget (10s) exhausted".to_string(),
+                    error: "peer-ref overlay scan budget exhausted".to_string(),
                 });
                 break;
             }
@@ -10751,7 +10785,9 @@ fn scan_parallel_agent_radar_internal(
             active_paths.insert(wt.clone());
         }
     }
-    let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
+    let odb_budget = budget
+        .odb
+        .min(radar_deadline.saturating_duration_since(Instant::now()));
     let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
         &anchor_path,
         &non_bare,
@@ -11497,7 +11533,7 @@ pub fn scan_parallel_agent_radar_with_peer_refs(
     repo_path: &str,
     peer_refs: &[String],
 ) -> Result<ParallelAgentRadarReport, CommandError> {
-    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs)?.report)
+    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs, RadarBudget::REPORT)?.report)
 }
 
 fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
@@ -11760,12 +11796,12 @@ fn overlays_beyond_launch(
 /// for a candidate launch before any worktree, branch, or task state is mutated.
 ///
 /// Strictly local: uses only local Git state, local claim files, and local DevMap CSR
-/// indexes, bounded by [`RADAR_TOTAL_BUDGET`]. When no `.devmap` graph exists, Layer 1
+/// indexes, bounded by [`RadarBudget::REPORT`]. When no `.devmap` graph exists, Layer 1
 /// claim checks and Layer 3 ODB merge checks still run and enforce conflicts gracefully.
 pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
-    run_siblings::evaluate_launch_preflight_beside(req, None)
+    run_siblings::evaluate_launch_preflight_beside(req, None, RadarBudget::REPORT)
 }
 
 /// What a finished radar scan means for the launch `req`.
@@ -13543,6 +13579,25 @@ mod tests {
         refused_by(&fan, "leased");
     }
 
+    /// A shorter budget may find less, but what it did not reach is never a pass.
+    #[test]
+    fn a_launch_scan_out_of_time_is_degraded_and_not_clear() {
+        let dir = crate::test_support::git_repo();
+        let req = LaunchPreflightRequest {
+            repo_path: dir.path().to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let judged =
+            |budget| run_siblings::evaluate_launch_preflight_beside(&req, None, budget).unwrap();
+        assert!(!judged(RadarBudget::PERSON_WAITING).degraded);
+        let none = judged(RadarBudget {
+            total: Duration::ZERO,
+            overlay: Duration::ZERO,
+            odb: Duration::ZERO,
+        });
+        assert!(none.degraded && none.worktrees_unscanned > 0, "{none:?}");
+    }
+
     /// Time that runs out just before the semantic comparison leaves the launch undecided.
     #[test]
     fn a_semantic_check_out_of_time_degrades_the_verdict() {
@@ -13552,7 +13607,8 @@ mod tests {
         fan.write(&works, "src/callee.rs", "pub fn probe_callee(c: u8) {}");
         let repo = fan.anchor.to_str().unwrap().to_string();
         let judged = |deadline: Instant| {
-            let mut scan = scan_parallel_agent_radar_internal(&repo, &[]).unwrap();
+            let mut scan =
+                scan_parallel_agent_radar_internal(&repo, &[], RadarBudget::REPORT).unwrap();
             scan.deadline = deadline;
             // Nothing before the comparison may notice the time, nor stand in for it.
             scan.worktrees.clear();
@@ -19436,8 +19492,13 @@ mod tests {
             }
             let refs: Vec<&WorktreeInfo> = storage.iter().collect();
             let active = HashSet::new();
-            let (conflicts, truncated, errors) =
-                radar_odb_conflicts(&root, &refs, &active, MAX_ODB_RADAR_PAIRS, RADAR_ODB_BUDGET);
+            let (conflicts, truncated, errors) = radar_odb_conflicts(
+                &root,
+                &refs,
+                &active,
+                MAX_ODB_RADAR_PAIRS,
+                RadarBudget::REPORT.odb,
+            );
             assert!(
                 !truncated,
                 "{total_branches} branches must not truncate with pre-filter: errors={errors:?}"
