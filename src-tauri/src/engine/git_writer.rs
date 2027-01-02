@@ -4,9 +4,10 @@
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
     find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
-    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
-    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo, without_credential_dialogs, BatchObject,
+    git_rebase_with_todo, git_text, git_text_network, git_text_with_editor_file, git_with_stdin,
+    git_with_timeout, is_git_repository, is_transient_git_lock_error, read_objects_batch,
+    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    without_credential_dialogs, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -1513,11 +1514,47 @@ impl GitIdentity {
 /// The UI matches it to offer setting one; nothing else produces it.
 pub const IDENTITY_MISSING: &str = "Git does not know who you are";
 
+/// Mode for `git commit --fixup=<target>`, kept as an allowlisted enum so
+/// `validate_oid_or_revision` never has to relax its colon check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FixupMode {
+    /// Standard `--fixup=<oid>` (`fixup!` commit).
+    #[default]
+    Standard,
+    /// `--fixup=amend:<oid>` (`amend!` commit that folds changes and replaces the target message).
+    Amend,
+    /// `--fixup=reword:<oid>` (empty `amend!` commit that replaces only the target message).
+    Reword,
+}
+
+impl FixupMode {
+    /// What goes between `--fixup=` and the target commit.
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Amend => "amend:",
+            Self::Reword => "reword:",
+        }
+    }
+
+    /// Parses the optional IPC `fixup_mode` string into an allowlisted [`FixupMode`].
+    pub fn parse(raw: Option<&str>) -> Result<Self, CommandError> {
+        match raw {
+            None => Ok(Self::Standard),
+            Some("amend") => Ok(Self::Amend),
+            Some("reword") => Ok(Self::Reword),
+            Some(other) => Err(format!("Unsupported fixup mode: {other}").into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RebaseActionKind {
     Pick,
     Squash,
     Fixup,
+    /// Folds the commit into the previous kept commit and replaces its message (`fixup -C`).
+    FixupAmend,
     Drop,
     Reword(String),
     /// Applies the commit and stops there, so it can be amended.
@@ -3537,13 +3574,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
             no_verify,
             session,
             fixup_target,
+            FixupMode::Standard,
             squash_target,
             CommitOptions::default(),
         )
     }
 
-    /// [`Self::commit_with_session_and_target`] with the sign-off and signing
-    /// chosen for this commit.
+    /// [`Self::commit_with_session_and_target`] with the fixup mode, sign-off,
+    /// and signing chosen for this commit.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_with_options(
         repo_path: &str,
@@ -3553,11 +3591,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
+        if fixup_mode != FixupMode::Standard && fixup_target.is_none() {
+            return Err("fixup_mode requires fixup_target".into());
+        }
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -3570,10 +3612,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
-        let allow_empty =
-            (amend && message.is_empty()) || fixup_target.is_some() || squash_target.is_some();
+        let allow_empty = (amend && message.is_empty())
+            || (fixup_target.is_some() && fixup_mode == FixupMode::Standard)
+            || squash_target.is_some();
         if message.trim().is_empty() && !allow_empty {
-            return Err("Commit message must not be empty".into());
+            return Err(if fixup_mode != FixupMode::Standard {
+                "Commit message must not be empty for fixup amend/reword".into()
+            } else {
+                "Commit message must not be empty".into()
+            });
         }
         Self::require_identity(&repo)?;
         let effective_message = apply_provenance_trailers(&repo, message, session);
@@ -3588,7 +3635,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let snapshot_cmd = if amend {
                 "git commit --amend".to_string()
             } else if let Some(target) = fixup_target {
-                format!("git commit --fixup={target}")
+                format!("git commit --fixup={}{target}", fixup_mode.prefix())
             } else if let Some(target) = squash_target {
                 format!("git commit --squash={target}")
             } else {
@@ -3602,6 +3649,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 amend,
                 no_verify,
                 fixup_target,
+                fixup_mode,
                 squash_target,
                 options,
             ) {
@@ -3635,9 +3683,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<Vec<String>, CommandError> {
+        if fixup_mode != FixupMode::Standard && fixup_target.is_none() {
+            return Err("fixup_mode requires fixup_target".into());
+        }
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -3650,12 +3702,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
+        if fixup_mode != FixupMode::Standard && message.trim().is_empty() {
+            return Err("Commit message must not be empty for fixup amend/reword".into());
+        }
         let mut args = vec!["git".to_string(), "commit".to_string()];
         if let Some(target) = fixup_target {
-            args.push(format!("--fixup={target}"));
-            if !message.is_empty() {
-                args.push("-m".into());
-                args.push(message.to_string());
+            match fixup_mode {
+                FixupMode::Standard => {
+                    args.push(format!("--fixup={target}"));
+                    if !message.is_empty() {
+                        args.push("-m".into());
+                        args.push(message.to_string());
+                    }
+                }
+                FixupMode::Amend | FixupMode::Reword => {
+                    args.push(format!("--fixup={}{target}", fixup_mode.prefix()));
+                    if fixup_mode == FixupMode::Reword {
+                        args.push("--allow-empty".into());
+                    }
+                    // The message reaches git through an editor, and git then
+                    // drops every line starting with `#` unless told not to.
+                    args.push("--cleanup=whitespace".into());
+                }
             }
         } else if let Some(target) = squash_target {
             args.push(format!("--squash={target}"));
@@ -3689,12 +3757,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(args)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_inner(
         repo: &Path,
         message: &str,
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<String, CommandError> {
@@ -3703,10 +3773,42 @@ Unset the local override with `git config --local --unset-all user.name` and \
             amend,
             no_verify,
             fixup_target,
+            fixup_mode,
             squash_target,
             options,
         )?;
         Self::refuse_fixture_identity(repo, amend)?;
+        if let Some(target) = fixup_target.filter(|_| fixup_mode != FixupMode::Standard) {
+            let target_subject = git_text(
+                repo,
+                &[
+                    "log",
+                    "-1",
+                    "--no-show-signature",
+                    "--encoding=UTF-8",
+                    "--format=%s",
+                    target,
+                ],
+            )?;
+            let target_subject = target_subject.trim_end_matches(['\r', '\n']);
+            let mut full_msg = format!("amend! {target_subject}\n\n{}", message.trim_end());
+            if options.signoff {
+                if let Ok(ident) = git_text(repo, &["var", "GIT_COMMITTER_IDENT"]) {
+                    if let Some(end) = ident.rfind('>') {
+                        let name_email = ident[..=end].trim();
+                        let signoff_line = format!("Signed-off-by: {name_email}");
+                        if !full_msg.lines().any(|line| line.trim() == signoff_line) {
+                            full_msg.push_str("\n\n");
+                            full_msg.push_str(&signoff_line);
+                        }
+                    }
+                }
+            }
+            full_msg.push('\n');
+            let msg_file = FixupMessageFile::write(repo, &full_msg)?;
+            return git_text_with_editor_file(repo, &Self::argv_refs(&argv)[1..], &msg_file.path)
+                .map_err(|e| crate::engine::stash::keep_autostash(repo, e));
+        }
         // A commit that concludes an autostashed merge puts the changes back
         // only after its hooks.
         git_text(repo, &Self::argv_refs(&argv)[1..])
@@ -3827,7 +3929,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let run = (|| -> Result<String, CommandError> {
             git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
             guard_staged_secrets(repo, &[], Some(message), secrets)?;
-            Self::commit_inner(repo, message, false, no_verify, None, None, options)
+            Self::commit_inner(
+                repo,
+                message,
+                false,
+                no_verify,
+                None,
+                FixupMode::Standard,
+                None,
+                options,
+            )
         })();
         if run.is_err() {
             Self::cleanup_unused_op_snapshot(repo, &op_snapshot);
@@ -7937,7 +8048,7 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     for step in steps {
         let folds_into_previous = match step.action {
             RebaseActionKind::Squash => Some("squash"),
-            RebaseActionKind::Fixup => Some("fixup"),
+            RebaseActionKind::Fixup | RebaseActionKind::FixupAmend => Some("fixup"),
             RebaseActionKind::Pick | RebaseActionKind::Reword(_) | RebaseActionKind::Edit => {
                 has_kept_commit = true;
                 None
@@ -7984,6 +8095,7 @@ fn rebase_todo(
             // Both keep only the message they fold into, as the dialog has
             // always done; git's `squash` would join the messages.
             RebaseActionKind::Squash | RebaseActionKind::Fixup => format!("fixup {oid}\n"),
+            RebaseActionKind::FixupAmend => fixup_amend_line(repo, oid)?,
             RebaseActionKind::Drop => format!("drop {oid}\n"),
         };
         if matches!(
@@ -8136,6 +8248,89 @@ impl Drop for RebaseTodoFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Prepared commit message for `git commit --fixup=amend:` / `--fixup=reword:`,
+/// stored in the worktree's own Git directory and removed on drop.
+struct FixupMessageFile {
+    path: PathBuf,
+}
+
+impl FixupMessageFile {
+    fn write(repo: &Path, message: &str) -> Result<Self, CommandError> {
+        use std::io::Write as _;
+        let (git_dir, _) = crate::repository_trust::git_directories(repo)?;
+        let path = git_dir.join("gitpulse").join("fixup-commit-msg");
+        let written = (|| {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            std::fs::create_dir_all(git_dir.join("gitpulse"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(message.as_bytes())
+        })();
+        let file = Self { path };
+        written.map_err(|error| format!("Cannot write the fixup commit message: {error}"))?;
+        Ok(file)
+    }
+}
+
+impl Drop for FixupMessageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// If `message` starts with an `amend!` header line, returns the replacement
+/// message after stripping that header line and any blank lines immediately
+/// following it. Returns `None` if `message` is not an `amend!` commit.
+pub(crate) fn strip_amend_prefix(message: &str) -> Option<String> {
+    let (first_line, rest) = match message.split_once('\n') {
+        Some((first, rest)) => (first, rest),
+        None => (message, ""),
+    };
+    let trimmed_first = first_line.trim_start();
+    // `split_at_checked`: the sixth byte can sit inside a character.
+    let (prefix, after_bang) = trimmed_first.split_at_checked("amend!".len())?;
+    if !prefix.eq_ignore_ascii_case("amend!") {
+        return None;
+    }
+    if !after_bang.is_empty() && !after_bang.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = rest
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(body.trim_end().to_string())
+}
+
+/// Emits `fixup -C {oid}\n` for a `FixupAmend` step, falling back to
+/// `fixup {oid}\n` when an `amend!` commit has no replacement body after its
+/// `amend! <subject>` header line so the target commit never ends up empty.
+fn fixup_amend_line(repo: &Path, oid: &str) -> Result<String, CommandError> {
+    let raw = git_text(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=%B",
+            oid,
+        ],
+    )?;
+    if let Some(body) = strip_amend_prefix(&raw) {
+        if body.trim().is_empty() {
+            return Ok(format!("fixup {oid}\n"));
+        }
+    }
+    Ok(format!("fixup -C {oid}\n"))
 }
 
 /// Resolves a clone destination the way [`crate::engine::git_cli::sandbox_join_canonical`]
@@ -14221,9 +14416,17 @@ mod tests {
     #[test]
     fn commit_argv_carries_signoff_and_the_signing_choice() {
         let argv = |amend, message: &str, fixup, options| {
-            GitWriter::commit_argv(message, amend, true, fixup, None, options)
-                .unwrap()
-                .join(" ")
+            GitWriter::commit_argv(
+                message,
+                amend,
+                true,
+                fixup,
+                FixupMode::Standard,
+                None,
+                options,
+            )
+            .unwrap()
+            .join(" ")
         };
         let options = |signoff, sign| CommitOptions { signoff, sign };
         assert_eq!(
@@ -14289,6 +14492,7 @@ mod tests {
                 false,
                 None,
                 None,
+                FixupMode::Standard,
                 None,
                 signoff,
             )
@@ -14331,6 +14535,7 @@ mod tests {
                 false,
                 None,
                 None,
+                FixupMode::Standard,
                 None,
                 CommitOptions {
                     signoff: false,
@@ -14347,6 +14552,203 @@ mod tests {
             "the configured default does not sign"
         );
         assert!(!commit("false", Some(true)), "asked to sign");
+    }
+
+    #[test]
+    fn commit_fixup_amend_and_reword_modes_work_and_validate() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+
+        // Reject fixup_mode when fixup_target is absent
+        assert!(GitWriter::commit_with_options(
+            path,
+            "new msg",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            None,
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .is_err());
+
+        // Reject empty message for Amend and Reword
+        for mode in [FixupMode::Amend, FixupMode::Reword] {
+            let err = GitWriter::commit_with_options(
+                path,
+                "   ",
+                false,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                Some(&target),
+                mode,
+                None,
+                CommitOptions::default(),
+            )
+            .expect_err("empty message must be rejected for fixup amend/reword");
+            assert!(err.message().to_lowercase().contains("empty"));
+        }
+
+        // --fixup=reword:<oid> succeeds with ZERO staged files
+        GitWriter::commit_with_options(
+            path,
+            "feat: reworded subject\n\n#12 Expanded details",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Reword,
+            None,
+            CommitOptions::default(),
+        )
+        .expect("fixup=reword should succeed with zero staged files");
+        let reword_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            reword_msg.trim(),
+            "amend! feat: original subject\n\nfeat: reworded subject\n\n#12 Expanded details"
+        );
+
+        // --fixup=amend:<oid> records staged diff and amend! message
+        std::fs::write(dir.path().join("feature.txt"), "v2\n").unwrap();
+        git_in(dir.path(), &["add", "feature.txt"]);
+        GitWriter::commit_with_options(
+            path,
+            "feat: amended subject\n\nWith code changes",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .expect("fixup=amend should succeed with staged changes");
+        let amend_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            amend_msg.trim(),
+            "amend! feat: original subject\n\nfeat: amended subject\n\nWith code changes"
+        );
+    }
+
+    #[test]
+    fn rebase_fixup_amend_replaces_target_message_and_folds_changes() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let base = write_commit(&dir, "base.txt", "base\n", "base commit");
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+
+        // Create a fixup=amend! commit with staged diff + replacement message
+        std::fs::write(dir.path().join("feature.txt"), "v2\n").unwrap();
+        git_in(dir.path(), &["add", "feature.txt"]);
+        GitWriter::commit_with_options(
+            path,
+            "feat: updated subject\n\nUpdated body",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let amend_oid = head_oid(&dir);
+
+        // Create an empty fixup=reword! commit on top with zero staged files
+        GitWriter::commit_with_options(
+            path,
+            "feat: final reworded subject\n\nFinal body",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Reword,
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let reword_oid = head_oid(&dir);
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            path,
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: target.clone(),
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: amend_oid,
+                    action: RebaseActionKind::FixupAmend,
+                },
+                RebaseStep {
+                    commit_id: reword_oid,
+                    action: RebaseActionKind::FixupAmend,
+                },
+            ],
+        )
+        .expect("rebase with FixupAmend should succeed");
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Completed);
+
+        let count = git_text(
+            dir.path(),
+            &["rev-list", "--count", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(count, "1", "all fixup-amend steps fold into target");
+        let final_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            final_msg.trim(),
+            "feat: final reworded subject\n\nFinal body"
+        );
+        let content = std::fs::read_to_string(dir.path().join("feature.txt")).unwrap();
+        assert_eq!(
+            content, "v2\n",
+            "staged diff from fixup=amend! is preserved"
+        );
+    }
+
+    #[test]
+    fn rebase_fixup_amend_without_body_falls_back_to_preserving_target_message() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let base = write_commit(&dir, "base.txt", "base\n", "base commit");
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+        // Bodyless amend! commit (only header line, no replacement body)
+        let bodyless = write_commit(&dir, "feature.txt", "v2\n", "amend! feat: original subject");
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            path,
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: target,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: bodyless,
+                    action: RebaseActionKind::FixupAmend,
+                },
+            ],
+        )
+        .expect(
+            "bodyless amend! commit must fall back safely instead of failing or emptying message",
+        );
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Completed);
+        let final_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(final_msg.trim(), "feat: original subject");
+        let content = std::fs::read_to_string(dir.path().join("feature.txt")).unwrap();
+        assert_eq!(content, "v2\n");
     }
 
     #[test]

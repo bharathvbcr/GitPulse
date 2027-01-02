@@ -6,7 +6,7 @@
 use super::*;
 use crate::diff::IndexEntry;
 use crate::engine::git_writer::{
-    CommitOptions, CommitSessionContext, PatchDirection, SecretPolicy, ShownFindings,
+    CommitOptions, CommitSessionContext, FixupMode, PatchDirection, SecretPolicy, ShownFindings,
 };
 use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
@@ -252,6 +252,7 @@ pub async fn cmd_commit(
     no_verify: Option<bool>,
     session_context: Option<CommitSessionContext>,
     fixup_target: Option<String>,
+    fixup_mode: Option<String>,
     squash_target: Option<String>,
     signoff: Option<bool>,
     sign: Option<bool>,
@@ -259,12 +260,14 @@ pub async fn cmd_commit(
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
         let fixup = fixup_target.as_deref();
+        let mode = FixupMode::parse(fixup_mode.as_deref())?;
         let squash = squash_target.as_deref();
         let options = CommitOptions {
             signoff: signoff.unwrap_or(false),
             sign,
         };
-        let owned = GitWriter::commit_argv(&message, amend, skip_hooks, fixup, squash, options)?;
+        let owned =
+            GitWriter::commit_argv(&message, amend, skip_hooks, fixup, mode, squash, options)?;
         let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::commit_with_options(
@@ -275,6 +278,7 @@ pub async fn cmd_commit(
             skip_hooks,
             session_context.as_ref(),
             fixup,
+            mode,
             squash,
             options,
         )?;
@@ -313,8 +317,15 @@ pub async fn cmd_quick_commit(
             .chain(GitWriter::QUICK_COMMIT_ADD_ARGV.iter().copied())
             .collect();
         let add_policy = guard(&repo_path, &add_argv)?;
-        let commit_owned =
-            GitWriter::commit_argv(&message, false, skip_hooks, None, None, options)?;
+        let commit_owned = GitWriter::commit_argv(
+            &message,
+            false,
+            skip_hooks,
+            None,
+            FixupMode::Standard,
+            None,
+            options,
+        )?;
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
@@ -491,11 +502,31 @@ pub(super) fn commit_amend_argv(
     fixup_target: Option<&str>,
     squash_target: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
+    commit_amend_argv_with_mode(
+        message,
+        amend,
+        no_verify,
+        fixup_target,
+        FixupMode::Standard,
+        squash_target,
+    )
+}
+
+/// [`commit_amend_argv`] with an explicit [`FixupMode`] (`Standard`, `Amend`, or `Reword`).
+pub(super) fn commit_amend_argv_with_mode(
+    message: &str,
+    amend: bool,
+    no_verify: bool,
+    fixup_target: Option<&str>,
+    fixup_mode: FixupMode,
+    squash_target: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
     GitWriter::commit_argv(
         message,
         amend,
         no_verify,
         fixup_target,
+        fixup_mode,
         squash_target,
         CommitOptions::default(),
     )

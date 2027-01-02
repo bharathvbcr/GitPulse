@@ -3,7 +3,7 @@
 
 import type { RepoOperation } from "../repos/operation";
 
-export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword" | "Edit";
+export type PlannerAction = "Pick" | "Squash" | "Fixup" | "FixupAmend" | "Drop" | "Reword" | "Edit";
 
 export interface RebaseRangeCommit {
   id: string;
@@ -12,7 +12,7 @@ export interface RebaseRangeCommit {
 
 export interface RebaseStep {
   commit_id: string;
-  action: "Pick" | "Squash" | "Fixup" | "Drop" | "Edit" | { Reword: string };
+  action: "Pick" | "Squash" | "Fixup" | "FixupAmend" | "Drop" | "Edit" | { Reword: string };
 }
 
 /** Mirrors the Rust `RebaseOutcomeStatus` under `rename_all = "lowercase"`. */
@@ -44,20 +44,21 @@ export function seedRebasePlan(commits: readonly RebaseRangeCommit[]): PlannerIt
 }
 
 interface ParsedAutosquashPrefix {
-  action: "Fixup" | "Squash";
+  action: "Fixup" | "FixupAmend" | "Squash";
   /** Candidate target texts from most-stripped (base subject) to immediate remainder. */
   targets: string[];
 }
 
-const AUTOSQUASH_PREFIX_RE = /^\s*(fixup|squash)!\s+/i;
+const AUTOSQUASH_PREFIX_RE = /^\s*(fixup|squash|amend)!\s+/i;
 const HEX_OID_PREFIX_RE = /^[0-9a-f]{4,40}$/i;
 
 function parseAutosquashPrefix(summary: string): ParsedAutosquashPrefix | null {
   const firstMatch = AUTOSQUASH_PREFIX_RE.exec(summary);
   if (!firstMatch) return null;
 
-  const action: "Fixup" | "Squash" =
-    firstMatch[1].toLowerCase() === "fixup" ? "Fixup" : "Squash";
+  const keyword = firstMatch[1].toLowerCase();
+  const action: "Fixup" | "FixupAmend" | "Squash" =
+    keyword === "fixup" ? "Fixup" : keyword === "amend" ? "FixupAmend" : "Squash";
 
   const remainders: string[] = [];
   let rest = summary.slice(firstMatch[0].length);
@@ -88,12 +89,12 @@ function matchesTarget(candidate: PlannerItem, target: string): boolean {
 }
 
 /**
- * Reorders `fixup!` and `squash!` commits directly after their matching target
- * commit (and any earlier folded commits for that target) and marks their
- * action as `Fixup` or `Squash`. Supports chained prefixes (e.g.
- * `fixup! fixup! subject` or `squash! fixup! subject`) and OID prefix targets.
- * Unmatched prefixed commits remain in place as `Pick` so `rebasePlanProblem`
- * stays valid.
+ * Reorders `fixup!`, `amend!`, and `squash!` commits directly after their
+ * matching target commit (and any earlier folded commits for that target) and
+ * marks their action as `Fixup`, `FixupAmend`, or `Squash`. Supports chained
+ * prefixes (e.g. `fixup! fixup! subject` or `amend! fixup! subject`) and OID
+ * prefix targets. Unmatched prefixed commits remain in place as `Pick` so
+ * `rebasePlanProblem` stays valid.
  */
 export function autosquashRebasePlan(items: readonly PlannerItem[]): PlannerItem[] {
   const roots: PlannerItem[] = [];
@@ -157,8 +158,12 @@ export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | 
   for (const item of items) {
     if (item.action === "Pick" || item.action === "Reword" || item.action === "Edit") {
       hasKeptCommit = true;
-    } else if ((item.action === "Squash" || item.action === "Fixup") && !hasKeptCommit) {
-      return `Can't ${item.action.toLowerCase()} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;
+    } else if (
+      (item.action === "Squash" || item.action === "Fixup" || item.action === "FixupAmend") &&
+      !hasKeptCommit
+    ) {
+      const verb = item.action === "FixupAmend" ? "fixup" : item.action.toLowerCase();
+      return `Can't ${verb} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;
     }
   }
   return null;

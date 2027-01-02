@@ -629,6 +629,28 @@
       class="gp-menu-item"
       onclick={() => {
         closeMenu();
+        repoStore.setCommitTarget({ kind: "fixup-amend", commitId: row.id, summary: row.summary });
+      }}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>Create fixup=amend! commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => {
+        closeMenu();
+        repoStore.setCommitTarget({ kind: "fixup-reword", commitId: row.id, summary: row.summary });
+      }}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>Create fixup=reword! commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => {
+        closeMenu();
         repoStore.setCommitTarget({ kind: "squash", commitId: row.id, summary: row.summary });
       }}
     >

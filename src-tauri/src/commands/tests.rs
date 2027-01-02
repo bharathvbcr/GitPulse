@@ -734,6 +734,86 @@ fn commit_amend_argv_mirrors_commit_inner() {
     assert!(commit_amend_argv("", true, false, Some("deadbeef"), None).is_err());
     assert!(commit_amend_argv("", true, false, None, Some("cafebabe")).is_err());
     assert!(commit_amend_argv("", false, false, Some("; rm -rf /"), None).is_err());
+
+    // Fixup amend and reword modes
+    use crate::engine::git_writer::FixupMode;
+    assert_eq!(
+        commit_amend_argv_with_mode(
+            "feat: updated subject",
+            false,
+            false,
+            Some("deadbeef"),
+            FixupMode::Amend,
+            None,
+        )
+        .unwrap(),
+        vec![
+            "git",
+            "commit",
+            "--fixup=amend:deadbeef",
+            "--cleanup=whitespace"
+        ]
+    );
+    assert_eq!(
+        commit_amend_argv_with_mode(
+            "feat: reworded subject",
+            false,
+            true,
+            Some("deadbeef"),
+            FixupMode::Reword,
+            None,
+        )
+        .unwrap(),
+        vec![
+            "git",
+            "commit",
+            "--fixup=reword:deadbeef",
+            "--allow-empty",
+            "--cleanup=whitespace",
+            "--no-verify"
+        ]
+    );
+    // Empty message, missing fixup_target, colon in target, and invalid mode are refused
+    assert!(commit_amend_argv_with_mode(
+        "   ",
+        false,
+        false,
+        Some("deadbeef"),
+        FixupMode::Amend,
+        None,
+    )
+    .is_err());
+    assert!(commit_amend_argv_with_mode(
+        "",
+        false,
+        false,
+        Some("deadbeef"),
+        FixupMode::Reword,
+        None,
+    )
+    .is_err());
+    assert!(commit_amend_argv_with_mode(
+        "feat: orphan mode",
+        false,
+        false,
+        None,
+        FixupMode::Amend,
+        None,
+    )
+    .is_err());
+    assert!(commit_amend_argv_with_mode(
+        "feat: colon target",
+        false,
+        false,
+        Some("amend:deadbeef"),
+        FixupMode::Standard,
+        None,
+    )
+    .is_err());
+    assert!(FixupMode::parse(Some("invalid")).is_err());
+    assert_eq!(FixupMode::parse(None).unwrap(), FixupMode::Standard);
+    assert_eq!(FixupMode::parse(Some("amend")).unwrap(), FixupMode::Amend);
+    assert_eq!(FixupMode::parse(Some("reword")).unwrap(), FixupMode::Reword);
 }
 
 #[test]
@@ -939,6 +1019,73 @@ fn rebase_planned_commands_reword_composes_the_real_message() {
         planned[2][3]
     );
     assert_eq!(planned[2][4], "--amend");
+}
+
+#[test]
+fn rebase_planned_commands_handles_fixup_amend_and_strips_amend_header() {
+    let (dir, base, c_a, _c_b) = init_repo_with_branch_commits();
+    let amend_oid = {
+        std::fs::write(dir.path().join("amend.txt"), "changed\n").unwrap();
+        git_in(dir.path(), &["add", "amend.txt"]);
+        git_in(
+            dir.path(),
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "amend! commit A\n\nreplacement subject\n\nreplacement body",
+            ],
+        );
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let path = dir.path().to_str().unwrap();
+    // FixupAmend as first step is refused
+    assert!(rebase_planned_commands(
+        path,
+        &base,
+        &[RebaseStep {
+            commit_id: amend_oid.clone(),
+            action: crate::engine::git_writer::RebaseActionKind::FixupAmend,
+        }],
+        false,
+    )
+    .is_err());
+
+    let planned = rebase_planned_commands(
+        path,
+        &base,
+        &[
+            RebaseStep {
+                commit_id: c_a.clone(),
+                action: crate::engine::git_writer::RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: amend_oid.clone(),
+                action: crate::engine::git_writer::RebaseActionKind::FixupAmend,
+            },
+        ],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        planned[2],
+        vec!["git", "cherry-pick", "-n", "--allow-empty", &amend_oid]
+    );
+    assert_eq!(
+        planned[3],
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "replacement subject\n\nreplacement body",
+            "--amend"
+        ]
+    );
 }
 
 #[test]

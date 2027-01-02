@@ -232,6 +232,7 @@ fn steps_for(plan: &[String]) -> Vec<RebaseStep> {
                 "Pick" => RebaseActionKind::Pick,
                 "Squash" => RebaseActionKind::Squash,
                 "Fixup" => RebaseActionKind::Fixup,
+                "FixupAmend" => RebaseActionKind::FixupAmend,
                 "Drop" => RebaseActionKind::Drop,
                 "Reword" => RebaseActionKind::Reword("new subject".into()),
                 "Edit" => RebaseActionKind::Edit,

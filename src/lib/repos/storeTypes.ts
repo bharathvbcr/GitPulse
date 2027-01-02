@@ -107,9 +107,9 @@ export interface IndexFlaggedFile {
   skip_worktree: boolean;
 }
 
-/** Target commit for creating a `--fixup` or `--squash` commit from the composer. */
+/** Target commit for creating a `--fixup`, `--fixup=amend:`, `--fixup=reword:`, or `--squash` commit from the composer. */
 export interface CommitTarget {
-  kind: "fixup" | "squash";
+  kind: "fixup" | "fixup-amend" | "fixup-reword" | "squash";
   commitId: string;
   summary: string;
 }
