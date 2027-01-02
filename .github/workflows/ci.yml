@@ -5,12 +5,20 @@ on:
     branches: [main, master, develop, "release/**"]
   pull_request:
     branches: [main, master, develop]
-  # Run by hand on a branch, so a fix is verified before its PR exists.
+    # `ready_for_review`: a draft gets the short run, so leaving draft needs a new one.
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Run by hand on a branch for the whole matrix, before a PR exists or on one
+  # that changes platform code: gh workflow run ci.yml --ref <branch>
   workflow_dispatch:
 
+# A new push to a pull request replaces its run. A branch's run is never
+# replaced: it finishes, and of the pushes that arrive meanwhile only the newest
+# waits (GitHub keeps one pending run per group). So one run covers every merge
+# since the last, and main gets a verdict. Cancelling here left main without one
+# for three of the four pushes of 2027-01-01. docs/CI.md has the whole picture.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed: jobs below only checkout, build, and test. They must not mint
 # releases, comment on PRs, or otherwise write to the repository.
@@ -31,6 +39,32 @@ env:
   MANVI_REV: 4bb9a22f394896790346d375c7cb05898b43005b
 
 jobs:
+  # Which of the expensive jobs this event needs (scripts/ci-plan.mjs). Only a
+  # pull request can leave one out. Each such job runs unless the plan says
+  # 'false', so a plan that could not read the change leaves out nothing.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      ui: ${{ steps.plan.outputs.ui }}
+      full: ${{ steps.plan.outputs.full }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # A pull request is checked out as its merge into the base: the
+          # first parent is the base, so the two commits hold the whole diff.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Choose the jobs
+        id: plan
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: node scripts/ci-plan.mjs
+
   # One job per OS used to run everything in a row: the contract checks, the
   # frontend suites, the browser sweeps, clippy, and the Rust suite. Every one of
   # them needs only the checkout and a toolchain, never another's output, so the
@@ -197,32 +231,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run test:tz
 
-      - name: Svelte Browser Regressions (Chrome)
-        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: bun run test:browser:all
-
-      # The macos-26 runner image ships with Reduce Motion and Reduce
-      # Transparency on (probed 2026-11-18: NSWorkspace true, WKWebView matched
-      # prefers-reduced-motion). Every animation check then saw no animation.
-      # Turn both off as a developer's Mac has them; the WebKit runner refuses
-      # to run if Reduce Motion is still on.
-      - name: Show motion and transparency to WebKit as a default Mac does
-        if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
-        run: |
-          defaults write com.apple.universalaccess reduceMotion -bool false
-          defaults write com.apple.universalaccess reduceTransparency -bool false
-
-      - name: Native Renderer Regressions (WKWebView)
-        if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
-        # Unattended: the runner may make its window key, which WebKit needs
-        # before it matches `:focus` (scripts/webkit-regressions.swift).
-        # One node process serves every page in turn, and at the default of
-        # about 2 GB on this runner it ran out of heap on the last of them.
-        env:
-          GITPULSE_WEBKIT_TAKE_FOCUS: "1"
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: bun run test:webkit:all
-
       - name: Frontend Vite Build
         if: ${{ !cancelled() }}
         run: bun run build
@@ -259,6 +267,86 @@ jobs:
             tests/e2e/tier3-cross-feature.test.ts \
             tests/e2e/tier4-application-scenarios.test.ts \
             tests/e2e/tier5-adversarial-hardening.test.ts
+
+  # The two browser sweeps are most of what the frontend jobs used to take (32 of
+  # 37 min on Linux, 40 of 48 on macOS). On their own they can be left out of a
+  # pull request while the checks above still run on all three systems.
+  frontend-chrome:
+    name: Browser Regressions (Chrome)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.ui != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Bun installs and runs the package scripts; Vitest, Vite and
+      # svelte-check still execute on Node through their own shebangs.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Svelte Browser Regressions (Chrome)
+        run: bun run test:browser:all
+
+  frontend-webkit:
+    name: Browser Regressions (WKWebView)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.full != 'false') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Bun installs and runs the package scripts; Vitest, Vite and
+      # svelte-check still execute on Node through their own shebangs.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      # The macos-26 runner image ships with Reduce Motion and Reduce
+      # Transparency on (probed 2026-11-18: NSWorkspace true, WKWebView matched
+      # prefers-reduced-motion). Every animation check then saw no animation.
+      # Turn both off as a developer's Mac has them; the WebKit runner refuses
+      # to run if Reduce Motion is still on.
+      - name: Show motion and transparency to WebKit as a default Mac does
+        run: |
+          defaults write com.apple.universalaccess reduceMotion -bool false
+          defaults write com.apple.universalaccess reduceTransparency -bool false
+
+      - name: Native Renderer Regressions (WKWebView)
+        # Unattended: the runner may make its window key, which WebKit needs
+        # before it matches `:focus` (scripts/webkit-regressions.swift).
+        # One node process serves every page in turn, and at the default of
+        # about 2 GB on this runner it ran out of heap on the last of them.
+        env:
+          GITPULSE_WEBKIT_TAKE_FOCUS: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: bun run test:webkit:all
 
   # fmt and clippy of both Rust workspaces. Clippy builds `check` artifacts, not
   # the test profile's, so it shares nothing with the test job but dependencies,
@@ -317,6 +405,7 @@ jobs:
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Fail fast when src-tauri/Cargo.toml changes leave crates/waylode-worktree/Cargo.lock
       # out of sync before spending time on Vite builds or full clippy runs.
@@ -477,6 +566,8 @@ jobs:
   # code in much less time and memory than the release's.
   headless-musl:
     name: Headless Programs Compile (musl)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -506,6 +597,7 @@ jobs:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Headless Binaries
         shell: bash
@@ -537,6 +629,8 @@ jobs:
   # a check that can skip reads as a pass to release-state.mjs.
   rust-test-linux:
     name: Rust Tests (Linux, shard ${{ matrix.shard }}/3)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     # No debug info, for disk space: these tests ran out of it while linking in
     # test-parallel.yml (run 51708647892). Backtraces lose file and line; a
@@ -581,6 +675,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -631,6 +726,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -690,6 +786,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -738,6 +835,8 @@ jobs:
 
   rust-test-linux-extras:
     name: Rust Tests (Linux, doctests and one-off checks)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     # No debug info, for disk space: these tests ran out of it while linking in
     # test-parallel.yml (run 51708647892). Backtraces lose file and line; a
@@ -779,6 +878,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -822,6 +922,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -921,6 +1022,8 @@ jobs:
 
   rust-test-windows:
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/4)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.full != 'false') }}
     runs-on: windows-latest
     # Each shard builds the suite before it runs its part. The four took 70 to
     # 108 min in run 51405116156, too close to 120 for a slow runner.
@@ -951,6 +1054,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -997,6 +1101,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -1054,6 +1159,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -1102,6 +1208,8 @@ jobs:
 
   rust-test-windows-extras:
     name: Rust Tests (Windows, doctests and suite list)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.full != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -1126,6 +1234,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -1173,6 +1282,8 @@ jobs:
   # packed with `cargo nextest archive` for the shards to download and run.
   rust-build-macos:
     name: Rust Tests (macOS, build for the shards)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.full != 'false') }}
     runs-on: macos-latest
     # The one macOS job that still builds the whole suite. Its steps are what
     # took 8-19 min each in the extras job, but one-shot builds of the same
@@ -1209,6 +1320,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same pin as the shards: an archive is read by the nextest that runs it.
       - name: Install cargo-nextest
@@ -1347,6 +1459,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -1412,6 +1525,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -1462,6 +1576,8 @@ jobs:
   # unpartitioned for the completeness job to hold the shard reports against.
   rust-test-macos-extras:
     name: Rust Tests (macOS, doctests and one-off checks)
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.full != 'false') }}
     runs-on: macos-latest
     # 76-106 min in the runs that passed. Run 52086346226 found no Rust cache and
     # used up 120 while still compiling the library's unit tests, 54 min into a
@@ -1494,6 +1610,7 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -1539,6 +1656,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -1605,8 +1723,8 @@ jobs:
   #
   # No job-level `if`: a skipped job leaves the run concluding success (see the
   # release-gate rule). With `needs`, this job is skipped only when a shard
-  # failed or was cancelled, and then the run is red anyway; when every shard is
-  # green, it always runs.
+  # failed or was cancelled, and then the run is red anyway, or on a pull request
+  # whose plan left shards out; when every shard is green, it always runs.
   rust-test-complete:
     name: Rust Tests (every OS shard ran)
     needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-macos, rust-test-macos-extras]
@@ -1714,6 +1832,7 @@ jobs:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
@@ -1884,6 +2003,12 @@ jobs:
           # branch, so the range is never empty for want of a base.
           if [[ -z "$BASE" ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE="$(git rev-parse --verify "origin/$DEFAULT_BRANCH")"
+          fi
+          # `before` is the previous push, whose own run may have been replaced while
+          # it waited (see `concurrency`). Reach back over the last 50 merges, so
+          # the newest run also covers the ones that never ran.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && EARLIER="$(git rev-parse --verify --quiet "$TIP~50")" && git merge-base --is-ancestor "$EARLIER" "$BASE"; then
+            BASE="$EARLIER"
           fi
           echo "Checking $(git rev-list --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
           bun run check:fixture-authors "$TIP" "$BASE"
