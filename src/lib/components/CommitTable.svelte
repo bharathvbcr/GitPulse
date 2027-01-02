@@ -873,7 +873,8 @@
       handleGraphDrop(action, anchor);
       return true;
     }
-    const picks = e.key === "g" || e.key === "G" || (e.key === " " && activeChip !== null);
+    const hit = keymapStore.resolve(e, "view:history", isMacOS());
+    const picks = (hit?.kind === "action" && hit.action === "git.graph_pick") || (e.key === " " && activeChip !== null);
     if (!picks || !activeRow || activeRow.supernode) return false;
     graphDragState.startKeyboardPick(
       activeChip ?? { kind: "commit", commitId: activeRow.id, summary: activeRow.summary || "" },
