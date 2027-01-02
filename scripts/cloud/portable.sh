@@ -887,7 +887,7 @@ restore_state() {
   "$wl" workspace rebind --old-root "$(field source_root)" --new-root "$DEST" >/dev/null \
     || die "could not move Waylode's state to $DEST; run up again to retry"
   mv "$mark/imported" "$mark/state"
-  say "restored tasks, ledger and terminal history"
+  say "restored tasks, ledger, terminal history, campaigns and restack records"
 }
 
 agent_is_present() { # $1 name, $2 version

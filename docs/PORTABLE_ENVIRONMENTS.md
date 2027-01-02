@@ -39,16 +39,19 @@ yourself. It is refused inside an agent session.
 | Carried | Not carried |
 | --- | --- |
 | The headless suite: Waylode, DevCouncil and Manvi | The desktop app |
-| Every branch, tag and commit, pushed or not | Uncommitted changes, ignored files, stashes, commits on no branch, the stash backups and snapshots Waylode keeps |
+| Every branch, tag and commit, pushed or not | Uncommitted changes, ignored files, stashes, commits on no branch, and the `refs/gitpulse/*` and `refs/waylode/*` stash backups and snapshot refs Waylode keeps (excluded from `repo.bundle`) |
 | Remote addresses, upstream branches, commit name and email | Passwords in remote addresses, remotes that need a helper program, hooks, aliases, every other Git setting |
-| Tasks, ledger, terminal history | Approvals; the code index, which `up` builds |
+| Tasks, ledger, terminal history, campaign DAGs, and restack records | Approvals; the code index, which `up` builds |
 | The name and exact version of each `--agent` | The agents' own files, settings and sign-ins |
 
 - **Uncommitted work.** `pack` stops and lists what it would leave behind, in every
   worktree and submodule, and any worktree it cannot read. Commit it, or pass
   `--leave-uncommitted`. It does not list ignored files, such as `.env`.
 - **One repository per bundle.** The task board and terminal history belong to your
-  Waylode profile, so the bundle holds those of *every* repository in it.
+  Waylode profile, so the bundle holds those of *every* repository in it. Campaign DAGs
+  and restack records for the packed repository travel in `state.tar` and are re-keyed
+  and path-rebound to `--dest`, while Git snapshot refs under `refs/gitpulse/*` and
+  `refs/waylode/*` remain excluded from `repo.bundle`.
 - **Submodules and Git LFS files** are not in the bundle; `pack` says so when a
   repository has them. Push a submodule's commits first: the target downloads them.
 - **Treat the file as private.** It holds your code and task history, and is not
@@ -101,8 +104,8 @@ install uses the network.
 3. Restores the repository into `--dest`, which must be new or empty. A mounted volume
    works.
 4. Restores Waylode's state and moves it to the new path. If this host already has
-   tasks or terminal history, it stops: `--replace-profile` replaces those of every
-   repository on it.
+   tasks, terminal history, campaign DAGs, or restack records, it stops:
+   `--replace-profile` replaces those of every repository on it.
 5. Installs the agents, each version in its own folder, and builds the code index.
 
 Run `up` again after a failure. Finished steps are skipped, and a repository it has

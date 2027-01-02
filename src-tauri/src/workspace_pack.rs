@@ -54,6 +54,10 @@ pub enum PackEntryKind {
     /// An approval from those packs, never installed either.
     TrustPortableGrant,
     LocalRefsJson,
+    /// A persisted Campaign DAG supervisor JSON record (`<state_dir>/campaigns/<repo-key>/<id>.json`).
+    CampaignRecordJson,
+    /// A persisted post-land restack rollback JSON record (`<state_dir>/restacks/<repo-key>/<id>.json`).
+    RestackRecordJson,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +97,10 @@ pub struct PackReport {
     pub total_bytes: u64,
     pub includes_refs: bool,
     pub entries: Vec<String>,
+    #[serde(default)]
+    pub campaigns_packed: usize,
+    #[serde(default)]
+    pub restacks_packed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +120,12 @@ pub struct UnpackReport {
     pub includes_refs: bool,
     /// Trust entries the archive held, none of which was installed.
     pub trust_entries_ignored: usize,
+    #[serde(default)]
+    pub campaigns_unpacked: usize,
+    #[serde(default)]
+    pub restacks_unpacked: usize,
+    #[serde(default)]
+    pub campaigns_rebound: usize,
 }
 
 fn now_unix_secs() -> u64 {
@@ -415,6 +429,70 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             add_staged(PackEntryKind::LocalRefsJson, "refs.json", dst_refs)?;
         }
 
+        // 7. Campaign DAG records (`<state_dir>/campaigns/<repo-key>/*.json`)
+        let campaigns_src_dir = crate::path_layout::repo_records_dir_in(
+            &opts.profile_dir,
+            crate::path_layout::CAMPAIGN_RECORDS,
+            &common_git_dir,
+        )?;
+        let mut campaigns_packed = 0usize;
+        let campaign_records = crate::workspace::migrate::collect_record_files_in_dir(
+            &campaigns_src_dir,
+            "campaign",
+            crate::campaigns::dag::MAX_RECORD_BYTES,
+            crate::campaigns::dag::validate_identifier,
+        )?;
+        if !campaign_records.is_empty() {
+            let staged_campaigns_dir = stage.join("campaigns");
+            fs::create_dir_all(&staged_campaigns_dir).map_err(|e| {
+                format!(
+                    "cannot create staged campaigns directory {}: {e}",
+                    staged_campaigns_dir.display()
+                )
+            })?;
+            for (filename, id, bytes) in campaign_records {
+                crate::campaigns::dag::validate_campaign_record_bytes(&bytes, &id)?;
+                let dst = staged_campaigns_dir.join(&filename);
+                fs::write(&dst, &bytes)
+                    .map_err(|e| format!("cannot stage campaign record {filename}: {e}"))?;
+                let rel_path = format!("campaigns/{filename}");
+                add_staged(PackEntryKind::CampaignRecordJson, &rel_path, dst)?;
+                campaigns_packed += 1;
+            }
+        }
+
+        // 8. Post-land restack rollback records (`<state_dir>/restacks/<repo-key>/*.json`)
+        let restacks_src_dir = crate::path_layout::repo_records_dir_in(
+            &opts.profile_dir,
+            crate::path_layout::RESTACK_RECORDS,
+            &common_git_dir,
+        )?;
+        let mut restacks_packed = 0usize;
+        let restack_records = crate::workspace::migrate::collect_record_files_in_dir(
+            &restacks_src_dir,
+            "restack",
+            crate::engine::post_land_restack::RECORD_CAP_BYTES,
+            |id| crate::engine::post_land_restack::validate_record_id(id).is_ok(),
+        )?;
+        if !restack_records.is_empty() {
+            let staged_restacks_dir = stage.join("restacks");
+            fs::create_dir_all(&staged_restacks_dir).map_err(|e| {
+                format!(
+                    "cannot create staged restacks directory {}: {e}",
+                    staged_restacks_dir.display()
+                )
+            })?;
+            for (filename, id, bytes) in restack_records {
+                crate::engine::post_land_restack::validate_restack_record_bytes(&bytes, &id)?;
+                let dst = staged_restacks_dir.join(&filename);
+                fs::write(&dst, &bytes)
+                    .map_err(|e| format!("cannot stage restack record {filename}: {e}"))?;
+                let rel_path = format!("restacks/{filename}");
+                add_staged(PackEntryKind::RestackRecordJson, &rel_path, dst)?;
+                restacks_packed += 1;
+            }
+        }
+
         let manifest = WorkspacePackManifest {
             format_version: ARCHIVE_FORMAT_VERSION,
             repo_id: repo_id.clone(),
@@ -485,6 +563,8 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             total_bytes,
             includes_refs: opts.include_refs,
             entries: manifest.entries.into_iter().map(|e| e.rel_path).collect(),
+            campaigns_packed,
+            restacks_packed,
         })
     })();
 
@@ -571,7 +651,14 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
     let result = (|| -> Result<UnpackReport, String> {
         let mut extracted: Vec<(PackEntry, PathBuf)> = Vec::new();
         for (idx, entry) in manifest.entries.iter().enumerate() {
-            if entry.size > MAX_ENTRY_BYTES {
+            let size_cap = match entry.kind {
+                PackEntryKind::CampaignRecordJson => crate::campaigns::dag::MAX_RECORD_BYTES as u64,
+                PackEntryKind::RestackRecordJson => {
+                    crate::engine::post_land_restack::RECORD_CAP_BYTES as u64
+                }
+                _ => MAX_ENTRY_BYTES,
+            };
+            if entry.size > size_cap {
                 return Err(format!(
                     "entry {} exceeds size limit ({})",
                     entry.rel_path, entry.size
@@ -610,10 +697,16 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             extracted.push((entry.clone(), staged_path));
         }
 
-        // Phase 1: Validate all SQLite databases and StackLease base content
+        // Phase 1: Validate all SQLite databases, JSON records, and StackLease base content
         // inside the staging directory BEFORE touching live workspace files.
+        let old_root = crate::workspace::migrate::normalize_lexical_path(Path::new(
+            &manifest.source_repo_root,
+        ));
         let mut staged_lease_path: Option<PathBuf> = None;
         let mut staged_base_path: Option<PathBuf> = None;
+        let mut campaigns_rebound = 0usize;
+        let mut has_campaigns = false;
+        let mut has_restacks = false;
         for (entry, path) in &extracted {
             match entry.kind {
                 PackEntryKind::WorkbenchSqlite
@@ -642,6 +735,53 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                         format!("unpacked stack/base.sqlite failed integrity check: {e}")
                     })?;
                     staged_base_path = Some(path.clone());
+                }
+                PackEntryKind::CampaignRecordJson => {
+                    let (filename, id) = crate::workspace::migrate::parse_record_archive_filename(
+                        &entry.rel_path,
+                        "campaigns/",
+                        crate::campaigns::dag::validate_identifier,
+                    )?;
+                    let max_bytes = crate::campaigns::dag::MAX_RECORD_BYTES;
+                    let bytes =
+                        crate::fs_entry::read_bounded_nofollow(path, max_bytes).map_err(|e| {
+                            format!("cannot read staged campaign record {filename}: {e}")
+                        })?;
+                    let mut sup =
+                        crate::campaigns::dag::validate_campaign_record_bytes(&bytes, id)?;
+                    if crate::workspace::migrate::rewrite_campaign_paths(
+                        &mut sup,
+                        &old_root,
+                        &dest_canon,
+                    )? {
+                        let encoded = serde_json::to_vec_pretty(&sup).map_err(|e| {
+                            format!("cannot encode rebound campaign record {id}: {e}")
+                        })?;
+                        if encoded.len() > max_bytes {
+                            return Err(format!(
+                                "rebound campaign record {id:?} exceeds maximum size ({max_bytes} bytes)"
+                            ));
+                        }
+                        fs::write(path, encoded).map_err(|e| {
+                            format!("cannot write rebound campaign record {filename}: {e}")
+                        })?;
+                        campaigns_rebound += 1;
+                    }
+                    has_campaigns = true;
+                }
+                PackEntryKind::RestackRecordJson => {
+                    let (filename, id) = crate::workspace::migrate::parse_record_archive_filename(
+                        &entry.rel_path,
+                        "restacks/",
+                        |s| crate::engine::post_land_restack::validate_record_id(s).is_ok(),
+                    )?;
+                    let max_bytes = crate::engine::post_land_restack::RECORD_CAP_BYTES;
+                    let bytes =
+                        crate::fs_entry::read_bounded_nofollow(path, max_bytes).map_err(|e| {
+                            format!("cannot read staged restack record {filename}: {e}")
+                        })?;
+                    crate::engine::post_land_restack::validate_restack_record_bytes(&bytes, id)?;
+                    has_restacks = true;
                 }
                 _ => {}
             }
@@ -691,9 +831,20 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
         let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
         let stack_dir_dest = lease_dest.parent().unwrap_or(&dest_canon).join("stack");
+        let campaigns_dst_dir = crate::path_layout::repo_records_dir_in(
+            &opts.profile_dir,
+            crate::path_layout::CAMPAIGN_RECORDS,
+            &common_git_dir,
+        )?;
+        let restacks_dst_dir = crate::path_layout::repo_records_dir_in(
+            &opts.profile_dir,
+            crate::path_layout::RESTACK_RECORDS,
+            &common_git_dir,
+        )?;
         // Each kind of entry has one place, whatever name the archive gives it, and all of
         // them are looked at before the first is written.
         let mut places = Vec::with_capacity(extracted.len());
+        let mut seen_record_dests = std::collections::HashSet::new();
         for (entry, _) in &extracted {
             let (folder, dest) = match entry.kind {
                 PackEntryKind::WorkbenchSqlite => (
@@ -726,6 +877,36 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                 }
                 PackEntryKind::StackDeltaSqlite => (&dest_canon, delta_dest.clone()),
                 PackEntryKind::StackLeaseJson => (&dest_canon, lease_dest.clone()),
+                PackEntryKind::CampaignRecordJson => {
+                    let (filename, _) = crate::workspace::migrate::parse_record_archive_filename(
+                        &entry.rel_path,
+                        "campaigns/",
+                        crate::campaigns::dag::validate_identifier,
+                    )?;
+                    let dst = campaigns_dst_dir.join(filename);
+                    if !seen_record_dests.insert(dst.clone()) {
+                        return Err(format!(
+                            "archive contains duplicate campaign record {}",
+                            entry.rel_path
+                        ));
+                    }
+                    (&opts.profile_dir, dst)
+                }
+                PackEntryKind::RestackRecordJson => {
+                    let (filename, _) = crate::workspace::migrate::parse_record_archive_filename(
+                        &entry.rel_path,
+                        "restacks/",
+                        |s| crate::engine::post_land_restack::validate_record_id(s).is_ok(),
+                    )?;
+                    let dst = restacks_dst_dir.join(filename);
+                    if !seen_record_dests.insert(dst.clone()) {
+                        return Err(format!(
+                            "archive contains duplicate restack record {}",
+                            entry.rel_path
+                        ));
+                    }
+                    (&opts.profile_dir, dst)
+                }
                 PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {
                     places.push(None);
                     continue;
@@ -736,6 +917,21 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             places.push(Some((folder, dest)));
         }
 
+        if !opts.force {
+            if has_campaigns {
+                crate::workspace::migrate::refuse_existing_json_records(
+                    &campaigns_dst_dir,
+                    "refusing to overwrite without `--force`",
+                )?;
+            }
+            if has_restacks {
+                crate::workspace::migrate::refuse_existing_json_records(
+                    &restacks_dst_dir,
+                    "refusing to overwrite without `--force`",
+                )?;
+            }
+        }
+
         // Phase 2: Anchor the portable repository ID in destination `<common_git_dir>/waylode-repo-id`.
         crate::portable_repo_id::write_for_common_dir(&common_git_dir, &manifest.repo_id)?;
 
@@ -743,6 +939,8 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         let mut restored_entries = Vec::new();
         let mut rebound_terminal_rows = 0usize;
         let mut trust_entries_ignored = 0usize;
+        let mut campaigns_unpacked = 0usize;
+        let mut restacks_unpacked = 0usize;
         for ((entry, path), place) in extracted.iter().zip(&places) {
             let Some((folder, dest)) = place else {
                 trust_entries_ignored += 1;
@@ -831,6 +1029,16 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
+                PackEntryKind::CampaignRecordJson => {
+                    install(folder, path, dest, Some(0o600))?;
+                    restored_entries.push(entry.rel_path.clone());
+                    campaigns_unpacked += 1;
+                }
+                PackEntryKind::RestackRecordJson => {
+                    install(folder, path, dest, Some(0o600))?;
+                    restored_entries.push(entry.rel_path.clone());
+                    restacks_unpacked += 1;
+                }
             }
         }
 
@@ -841,6 +1049,9 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             rebound_terminal_rows,
             includes_refs: manifest.includes_refs,
             trust_entries_ignored,
+            campaigns_unpacked,
+            restacks_unpacked,
+            campaigns_rebound,
         })
     })();
 
