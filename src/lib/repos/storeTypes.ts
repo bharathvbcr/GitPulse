@@ -90,7 +90,7 @@ export class RestoreNeedsConfirmation extends Error {
 
 /** Mirrors the Rust `ResetMode` under `rename_all = "lowercase"`. */
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
-export type IndexAction = "stage" | "unstage";
+export type IndexAction = "stage" | "unstage" | "intent_to_add";
 
 /** Target commit for creating a `--fixup` or `--squash` commit from the composer. */
 export interface CommitTarget {

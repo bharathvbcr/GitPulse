@@ -3,8 +3,11 @@
 
 <script lang="ts">
   import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FilePlus from "@lucide/svelte/icons/file-plus";
   import Minus from "@lucide/svelte/icons/minus";
   import Plus from "@lucide/svelte/icons/plus";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import { portal } from "../dom/portal";
   import { runFileDiscard } from "../files/discardFlow";
@@ -90,6 +93,19 @@
     reportFailure(await repoStore.unstageFile(file), "Couldn't unstage the file");
   }
 
+  async function intentToAdd(file: string) {
+    onClose();
+    reportFailure(await repoStore.intentToAddFile(file), "Couldn't mark intent to add");
+  }
+
+  async function setExecutable(file: string, executable: boolean) {
+    onClose();
+    reportFailure(
+      await repoStore.setExecutableMode(file, executable),
+      executable ? "Couldn't mark file as executable" : "Couldn't remove executable mode",
+    );
+  }
+
   async function discard(file: string) {
     onClose();
     await runFileDiscard({ store: repoStore, ask: askConfirm, say: toastStore.add, path: file });
@@ -127,9 +143,26 @@
       <Plus size={13} />
       <span>Stage file</span>
     </button>
+    {#if untracked}
+      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void intentToAdd(path)}>
+        <FilePlus size={13} class="text-info" />
+        <span>Mark intent to add</span>
+      </button>
+    {/if}
     <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => void discard(path)}>
       <Undo2 size={13} />
       <span>{untracked ? "Delete new file…" : "Discard changes…"}</span>
+    </button>
+  {/if}
+  {#if !untracked}
+    <div class="gp-menu-sep" role="separator"></div>
+    <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void setExecutable(path, true)}>
+      <SquareTerminal size={13} class="text-textMuted" />
+      <span>Make executable (+x)</span>
+    </button>
+    <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void setExecutable(path, false)}>
+      <FileCode size={13} class="text-textMuted" />
+      <span>Remove executable (-x)</span>
     </button>
   {/if}
   {#if rules.length > 0}

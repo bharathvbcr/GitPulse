@@ -21,10 +21,20 @@ describe("SidebarFileMenu", () => {
   });
 
   it("offers what the row's list can do, and ignore rules only for a new file", () => {
-    expect(labels({ path: "src/a.ts", staged: true, untracked: false })).toEqual(["Unstage file"]);
-    expect(labels({ path: "src/a.ts", staged: false, untracked: false })).toEqual(["Stage file", "Discard changes…"]);
+    expect(labels({ path: "src/a.ts", staged: true, untracked: false })).toEqual([
+      "Unstage file",
+      "Make executable (+x)",
+      "Remove executable (-x)",
+    ]);
+    expect(labels({ path: "src/a.ts", staged: false, untracked: false })).toEqual([
+      "Stage file",
+      "Discard changes…",
+      "Make executable (+x)",
+      "Remove executable (-x)",
+    ]);
     expect(labels({ path: "tmp/a.log", staged: false, untracked: true })).toEqual([
       "Stage file",
+      "Mark intent to add",
       "Delete new file…",
       "Ignore this file",
       "Ignore all .log files",

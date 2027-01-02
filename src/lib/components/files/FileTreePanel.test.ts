@@ -80,6 +80,11 @@ describe("FileTreePanel source contracts", () => {
     expect(discard).not.toContain("discardChanges(");
     expect(functionBody(source, "stageFile")).toContain("return await repoStore.stageFile(path);");
     expect(functionBody(source, "unstageFile")).toContain("return await repoStore.unstageFile(path);");
+    expect(functionBody(source, "intentToAddFile")).toContain("return await repoStore.intentToAddFile(path);");
+    expect(functionBody(source, "setExecutableMode")).toContain("return await repoStore.setExecutableMode(path, executable);");
+    expect(source).toContain("<span>Mark intent to add</span>");
+    expect(source).toContain("<span>Make executable (+x)</span>");
+    expect(source).toContain("<span>Remove executable (-x)</span>");
   });
 
   it("offers the batch discard only for the open checkout's changes, through the one flow", () => {
@@ -326,7 +331,7 @@ describe("FileTreePanel source contracts", () => {
   });
 
   it("offers no index action or discard on a worktree shown by override", () => {
-    for (const name of ["stageFile", "unstageFile", "discardFile"]) {
+    for (const name of ["stageFile", "unstageFile", "intentToAddFile", "setExecutableMode", "discardFile"]) {
       const body = functionBody(source, name);
       const guard = body.indexOf("if (isOverrideRepo) return;");
       expect(guard, name).toBeGreaterThan(-1);
