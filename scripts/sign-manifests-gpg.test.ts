@@ -11,11 +11,12 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
 
-const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const headlessWorkflow = readFileSync(new URL("../.github/workflows/headless-release.yml", import.meta.url), "utf8");
 
-function step(): string {
+function stepIn(workflow: string, jobId: string): string {
   const at = (node: unknown, key: string) => (node instanceof Map ? node.get(key) : undefined);
-  const steps = at(at(at(parseWorkflowYaml(workflow), "jobs"), "sign-manifests"), "steps") as unknown[];
+  const steps = at(at(at(parseWorkflowYaml(workflow), "jobs"), jobId), "steps") as unknown[];
   const found = steps.find((s) => (at(s, "name") as { value?: string } | undefined)?.value?.trim() === "Sign SHA256SUMS With Release GPG Key");
   return (at(found, "run") as { value: string }).value;
 }
@@ -51,12 +52,12 @@ describe.runIf(hasGpg)("the release GPG signature step", () => {
     for (const dir of [root, ...homes]) rmSync(dir, { recursive: true, force: true });
   });
 
-  function sign(secret: string) {
+  function sign(secret: string, workflow: string, jobId: string, checksumsDir: string, outDir: string) {
     const work = mkdtempSync(path.join(root, "run-"));
-    for (const dir of ["docs/security", "release-checksums", "signed-manifests", "home", "tmp"]) mkdirSync(path.join(work, dir), { recursive: true });
+    for (const dir of ["docs/security", checksumsDir, outDir, "home", "tmp"]) mkdirSync(path.join(work, dir), { recursive: true });
     writeFileSync(path.join(work, "docs/security/WAYLODE_RELEASE_GPG.asc"), keys.committed.public);
-    writeFileSync(path.join(work, "release-checksums/Waylode_0.2.6_SHA256SUMS.txt"), "0  a\n");
-    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step()], {
+    writeFileSync(path.join(work, `${checksumsDir}/Waylode_0.2.6_SHA256SUMS.txt`), "0  a\n");
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", stepIn(workflow, jobId)], {
       cwd: work,
       encoding: "utf8",
       timeout: 60_000,
@@ -65,17 +66,23 @@ describe.runIf(hasGpg)("the release GPG signature step", () => {
         GPG_PRIVATE_KEY: secret, GPG_PASSPHRASE: "",
       },
     });
-    return { ...result, signature: path.join(work, "signed-manifests/Waylode_0.2.6_SHA256SUMS.txt.asc") };
+    return { ...result, signature: path.join(work, `${outDir}/Waylode_0.2.6_SHA256SUMS.txt.asc`) };
   }
 
-  it("passes with the key whose public half is committed", { timeout: 90_000 }, () => {
-    const result = sign(keys.committed.secret);
+  it.each([
+    ["release.yml", releaseWorkflow, "sign-manifests", "release-checksums", "signed-manifests"],
+    ["headless-release.yml", headlessWorkflow, "sign-checksums", "signed-checksums", "signed-checksums"],
+  ] as const)("%s passes with the key whose public half is committed", { timeout: 90_000 }, (_name, workflow, jobId, checksumsDir, outDir) => {
+    const result = sign(keys.committed.secret, workflow, jobId, checksumsDir, outDir);
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(result.signature)).toBe(true);
   });
 
-  it("fails with any other secret key", { timeout: 90_000 }, () => {
-    const result = sign(keys.other.secret);
+  it.each([
+    ["release.yml", releaseWorkflow, "sign-manifests", "release-checksums", "signed-manifests"],
+    ["headless-release.yml", headlessWorkflow, "sign-checksums", "signed-checksums", "signed-checksums"],
+  ] as const)("%s fails with any other secret key", { timeout: 90_000 }, (_name, workflow, jobId, checksumsDir, outDir) => {
+    const result = sign(keys.other.secret, workflow, jobId, checksumsDir, outDir);
     expect(result.status, result.stderr).not.toBe(0);
     expect(result.stderr).toMatch(/No public key|Can't check signature/);
   });

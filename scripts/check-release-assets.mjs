@@ -502,7 +502,8 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
 
   // headless-release.yml: publish :latest on stable refs/tags/v* pushes (excluding prereleases with `-`),
-  // never gated on is_default_branch, and without redundant gnu archive uploads.
+  // never gated on is_default_branch, build/sign/publish static Linux musl waylode-suite archives with
+  // tag-commit verification, and without retired gnu archive uploads.
   if (headlessWf.includes("{{is_default_branch}}")) {
     violations.push(".github/workflows/headless-release.yml must not gate :latest on {{is_default_branch}}");
   }
@@ -515,12 +516,27 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   if (headlessWf.includes("waylode-headless-*.tar.gz") || headlessWf.includes("package-headless-linux.sh")) {
     violations.push(".github/workflows/headless-release.yml must not upload redundant gnu archives");
   }
+  if (!headlessWf.includes('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"')) {
+    violations.push(".github/workflows/headless-release.yml does not package waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}");
+  }
+  if (!headlessWf.includes("scripts/start-packed-programs.sh")) {
+    violations.push(".github/workflows/headless-release.yml must run scripts/start-packed-programs.sh smoke test");
+  }
+  if (!headlessWf.includes("environment: release-signing") || !headlessWf.includes("GPG_PRIVATE_KEY") || !headlessWf.includes("docs/security/WAYLODE_RELEASE_GPG.asc")) {
+    violations.push(".github/workflows/headless-release.yml must sign SHA256SUMS in environment release-signing and verify against docs/security/WAYLODE_RELEASE_GPG.asc");
+  }
+  if (!headlessWf.includes("git ls-remote --exit-code origin")) {
+    violations.push(".github/workflows/headless-release.yml must verify remote refs/tags/<tag> resolves to the preflight commit");
+  }
 
-  // release.yml: authoritative publisher of static Linux musl waylode-suite archives and SHA256SUMS.
+  // release.yml and headless-release.yml: static Linux musl waylode-suite archives and SHA256SUMS.
   const linuxMuslTargets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
   for (const target of linuxMuslTargets) {
     if (!Object.hasOwn(PLATFORM_SUITE_ARCHIVES, target)) {
       violations.push(`PLATFORM_SUITE_ARCHIVES missing Linux musl target ${target}`);
+    }
+    if (!headlessWf.includes(target)) {
+      violations.push(`.github/workflows/headless-release.yml missing Linux musl suite target ${target}`);
     }
     if (!releaseWf.includes(target)) {
       violations.push(`.github/workflows/release.yml missing Linux musl suite target ${target}`);

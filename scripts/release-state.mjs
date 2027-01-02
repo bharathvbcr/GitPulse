@@ -637,10 +637,45 @@ export function runReleaseStage(options, run = runCommand) {
     return { release_id: "", commit, tag, stage };
   }
   const tagIdentity = checkTag();
+  const linuxMuslSuiteNames = new Set([
+    `waylode-suite-${releaseVersion}-x86_64-unknown-linux-musl.tar.gz`,
+    `waylode-suite-${releaseVersion}-aarch64-unknown-linux-musl.tar.gz`,
+  ]);
+  const headlessPublishedAllowedNames = new Set([
+    ...linuxMuslSuiteNames,
+    supplementNames(releaseVersion).checksums,
+    `${supplementNames(releaseVersion).checksums}.asc`,
+  ]);
+  /**
+   * True when `release` is a mutable published release created by
+   * `.github/workflows/headless-release.yml` for this tag and prerelease mode.
+   * In `prepare`, only a headless-only asset set is accepted (refusing any
+   * already-published full desktop release). In later stages (`check`,
+   * `attest`, `finalize`), the merged desktop assets are present alongside the
+   * preserved Linux musl suite archives.
+   *
+   * @param {Record<string, unknown> | null} release
+   */
+  function isMutableHeadlessPublishedRelease(release) {
+    if (!release || release.draft !== false || release.prerelease !== prerelease || release.immutable === true) {
+      return false;
+    }
+    if (typeof release.tag_name !== "string" || release.tag_name !== tag) return false;
+    if (!Array.isArray(release.assets) || release.assets.length === 0) return false;
+    const names = release.assets.map(a => String(record(a).name ?? ""));
+    if (!names.some(name => linuxMuslSuiteNames.has(name))) return false;
+    if (stage === "prepare") {
+      return names.every(name => headlessPublishedAllowedNames.has(name));
+    }
+    return true;
+  }
   /** @param {Record<string, unknown> | null} release */
   function assertMutableDraft(release) {
-    if (!release || release.draft !== true || release.prerelease !== prerelease || release.immutable === true || release.published_at !== null) throw new Error("Release is not a mutable unpublished draft");
-    if (typeof release.id !== "number" || !Number.isSafeInteger(release.id) || release.id <= 0 || (releaseId && String(release.id) !== releaseId)) throw new Error("Draft release ID changed or is invalid");
+    const isDraft = Boolean(release && release.draft === true && release.prerelease === prerelease && release.immutable !== true && release.published_at === null);
+    if (!isDraft && !isMutableHeadlessPublishedRelease(release)) {
+      throw new Error("Release is not a mutable unpublished draft");
+    }
+    if (!release || typeof release.id !== "number" || !Number.isSafeInteger(release.id) || release.id <= 0 || (releaseId && String(release.id) !== releaseId)) throw new Error("Draft release ID changed or is invalid");
     return release;
   }
   /** @param {Record<string, unknown>} release */
@@ -873,31 +908,35 @@ export function runReleaseStage(options, run = runCommand) {
       // reads the existing draft before deciding whether creation is necessary.
       release = record(api("releases", "POST", { tag_name: tag, target_commitish: commit, name: `Waylode ${tag}`, draft: true, prerelease, body: "Draft — platform builds and verification are pending." }));
     } else {
-      // Identity first. `/releases/tags/{tag}` can still return a published
-      // release; wiping its installers would delete the last successful set.
+      // Identity first. `/releases/tags/{tag}` can return a published release:
+      // a full desktop release is refused above, while a headless-only Linux
+      // musl suite release is preserved intact so users keep downloading it
+      // while desktop builds run.
       release = assertMutableDraft(release);
       assertDraftTag(release);
-      // The matrix always rebuilds. Leftover names — especially the Windows
-      // NSIS/MSI pair from a cancelled attempt — make GitHub 422
-      // already_exists. tauri-action retries that three times and then fails
-      // the Windows leg with every other platform already uploaded. Wipe the
-      // previous attempt's installers across bounded passes before the matrix
-      // runs (handles inline asset lists >30/100 safely).
-      for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
-        const assets = Array.isArray(release.assets) ? release.assets : [];
-        if (assets.length === 0) break;
-        for (const raw of assets) {
-          const metadata = record(raw);
-          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-            throw new Error("Release asset ID is missing or invalid");
+      if (release.draft === true) {
+        // The matrix always rebuilds. Leftover names — especially the Windows
+        // NSIS/MSI pair from a cancelled attempt — make GitHub 422
+        // already_exists. tauri-action retries that three times and then fails
+        // the Windows leg with every other platform already uploaded. Wipe the
+        // previous attempt's installers across bounded passes before the matrix
+        // runs (handles inline asset lists >30/100 safely).
+        for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
+          const assets = Array.isArray(release.assets) ? release.assets : [];
+          if (assets.length === 0) break;
+          for (const raw of assets) {
+            const metadata = record(raw);
+            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+              throw new Error("Release asset ID is missing or invalid");
+            }
+            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
           }
-          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+          release = assertMutableDraft(record(api(`releases/${release.id}`)));
+          assertDraftTag(release);
         }
-        release = assertMutableDraft(record(api(`releases/${release.id}`)));
-        assertDraftTag(release);
-      }
-      if (Array.isArray(release.assets) && release.assets.length > 0) {
-        throw new Error("Draft still has installer assets after wipe");
+        if (Array.isArray(release.assets) && release.assets.length > 0) {
+          throw new Error("Draft still has installer assets after wipe");
+        }
       }
       // A draft still carrying the previous tagged SHA is that earlier tree.
       // checkDraft would refuse it after a tag move, which is the only draft
@@ -918,7 +957,7 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
-    const supplements = new Set(Object.values(names));
+    const supplements = new Set([...Object.values(names), `${names.checksums}.asc`]);
     // A rerun of this stage finds its own earlier uploads — including partial
     // `state: "starter"` uploads with null digests left by an interrupted run.
     // Inspect raw assets by name/id before demanding installer digests so a
@@ -1050,13 +1089,17 @@ export function runReleaseStage(options, run = runCommand) {
   /** @type {string | undefined} */
   let coverage;
   if (stage === "finalize") {
+    const initialDraft = release.draft;
     const assets = assetSnapshot(release);
     verifyChecksumsMetadata(release);
     checkTag();
     coverage = checkBundleContents(release);
-    checkDraft(record(api(`releases/${releaseId}`)));
-    checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
+    const beforePatch = checkDraft(record(api(`releases/${releaseId}`)));
+    if (beforePatch.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
+    const afterPatch = checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
+    if (afterPatch.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    if (confirmed.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
     if (confirmed.name !== `Waylode ${tag}`) {
       throw new Error(`Release name round trip differs from Waylode ${tag} (got ${String(confirmed.name)})`);
     }
