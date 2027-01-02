@@ -1664,6 +1664,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             desktop::awake::commands::cmd_awake_running_apps,
             cmd_lfs_read_object_preview,
             cmd_lfs_pull,
+            cmd_lfs_status,
+            cmd_lfs_track,
+            cmd_lfs_untrack,
+            cmd_lfs_list_locks,
+            cmd_lfs_lock,
+            cmd_lfs_unlock,
         ])
         .build(context())
         .expect("error while building Waylode")
