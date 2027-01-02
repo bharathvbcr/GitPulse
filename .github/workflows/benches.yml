@@ -20,8 +20,9 @@ name: Benchmarks
 #   `src-tauri/benches/baselines/dedicated-macos-aarch64.json` with a tight
 #   `--ratio 1.35 --strict-new` timing gate, captures live macOS `footprint -v`
 #   memory metrics via `scripts/bench-idle-soak.mjs --live-footprint`, and
-#   executes reproducible local parity + startup harnesses
-#   (`scripts/bench-competitor-parity.mjs`, `scripts/bench-startup.mjs`).
+#   executes reproducible local parity, startup, and release terminal E2E
+#   capture harnesses (`scripts/bench-competitor-parity.mjs`,
+#   `scripts/bench-startup.mjs`, `scripts/bench-terminal-e2e.mjs`).
 #
 # Tier 1 is scheduled and manual, never on a pull request: a wall-clock comparison on
 # a shared runner is a trend, not a gate for a change that did not touch the
@@ -417,6 +418,9 @@ jobs:
           echo "::endgroup::"
           echo "::group::bench-startup"
           node scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
+          echo "::endgroup::"
+          echo "::group::bench-terminal-e2e (release, 60 Hz)"
+          node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 60 --json "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.md" --compare docs/perf-data/waylode-term-e2e-release-60hz.json || failed=1
           echo "::endgroup::"
           exit "$failed"
 
