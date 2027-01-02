@@ -2111,6 +2111,7 @@ export type SplitChord =
   | "split-down"
   | "zoom-pane"
   | "unsplit"
+  | "copy-mode"
   | "focus-left"
   | "focus-right"
   | "focus-up"
@@ -2130,6 +2131,11 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.key === "]" || event.code === "BracketRight") return "focus-next-pane";
   if (event.key === "[" || event.code === "BracketLeft") return "focus-prev-pane";
   if (event.key === "0" || event.code === "Digit0") return "unsplit";
+  // ⌥V types "√" on a Mac keyboard, so the physical key counts there; an ASCII
+  // character from that key is what AltGr typed on some layouts, and is left alone.
+  if (event.key.toLowerCase() === "v" || (event.code === "KeyV" && !/^[\x20-\x7e]$/.test(event.key))) {
+    return "copy-mode";
+  }
   const digitMatch =
     /^[1-8]$/.exec(event.key)?.[0] ??
     /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
@@ -2154,10 +2160,10 @@ function altShiftSplitKey(event: { key: string; code?: string }): SplitChord | n
  * - macOS: `⌘D` (split right), `⌘⇧D` (split down), `⌘⇧Enter` (zoom pane),
  *   `⌘⌥←/→/↑/↓` (focus neighbor), `⌘⌥]` / `⌘⌥[` (next/prev split pane),
  *   `⌘⌥⇧]` / `⌘⌥⇧[` (next/prev terminal pair),
- *   `⌘⌥1–8` (jump to split pane slot), `⌘⌥0` (close split view)
+ *   `⌘⌥1–8` (jump to split pane slot), `⌘⌥0` (close split view), `⌘⌥V` (copy mode)
  * - Linux/Windows: `Ctrl+Shift+D`, `Ctrl+Shift+Alt+D`, `Ctrl+Shift+Enter`,
  *   `Ctrl+Alt+Arrow`, `Ctrl+Alt+]` / `Ctrl+Alt+[`, `Ctrl+Alt+Shift+]` / `[`,
- *   `Ctrl+Alt+1–8`, `Ctrl+Alt+0`
+ *   `Ctrl+Alt+1–8`, `Ctrl+Alt+0`, `Ctrl+Alt+V`
  */
 export function terminalSplitChord(
   event: {
@@ -2188,7 +2194,7 @@ export function terminalSplitChord(
     if (event.metaKey && event.altKey && !event.ctrlKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if ((hit === "unsplit" || hit === "copy-mode") && event.repeat) return "ignore";
       return hit;
     }
     return null;
@@ -2205,7 +2211,7 @@ export function terminalSplitChord(
     if (event.altKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if ((hit === "unsplit" || hit === "copy-mode") && event.repeat) return "ignore";
       return hit;
     }
   }

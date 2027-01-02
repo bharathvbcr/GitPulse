@@ -824,6 +824,56 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           });
           interfaceStore.setTerminalFontSize(12);
           await wait(400);
+          // ---- Keyboard copy mode, against the terminal that is drawn.
+          {
+            const copied = [];
+            window.__gpStubs.set("clipboard", { writeText: async (text) => { copied.push(text); } });
+            await output("fixture-1", "\r\ncopy 界面 mode\r\nfixture $ ");
+            await wait(200);
+            const helper = visible("textarea.xterm-helper-textarea")[0] ?? document.querySelector("textarea.xterm-helper-textarea");
+            const send = async (key, modifiers = {}) => {
+              helper.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
+              await wait(80);
+            };
+            const toggle = () => /Mac/.test(navigator.platform)
+              ? send("√", { code: "KeyV", metaKey: true, altKey: true })
+              : send("v", { code: "KeyV", ctrlKey: true, altKey: true });
+            const chip = () => visible("[data-terminal-copy-mode]")[0]?.textContent ?? "";
+            const marks = () => visible("[data-terminal-copy-mark]");
+            helper.focus();
+            const before = written.length;
+            await toggle();
+            check("the copy-mode chord turns copy mode on and draws its cursor", () => chip().includes("Copy mode") && marks().length === 1, () => JSON.stringify([chip(), marks().length]));
+            await send("k"); await send("0"); await send("v");
+            for (let i = 0; i < 3; i += 1) await send("l");
+            const screen = visible(".xterm-screen")[0].getBoundingClientRect();
+            const boxes = marks().map((mark) => mark.getBoundingClientRect());
+            check("the selection is drawn on cells inside the terminal", () => boxes.length === 2 && boxes.every((box) => box.width > 0 && box.left >= screen.left - 1 && box.right <= screen.right + 1 && box.top >= screen.top - 1 && box.bottom <= screen.bottom + 1), () => JSON.stringify([screen, boxes]));
+            await send("y");
+            await settled(() => copied.length === 1, 3000);
+            check("v, l and y copy the characters under the selection and leave copy mode", () => copied[0] === "copy" && chip() === "" && marks().length === 0, () => JSON.stringify([copied, chip()]));
+            await toggle();
+            await send("k"); await send("0");
+            for (let i = 0; i < 5; i += 1) await send("l");
+            await send("v");
+            for (let i = 0; i < 3; i += 1) await send("l");
+            await send("y");
+            await settled(() => copied.length === 2, 3000);
+            check("a selection over wide characters copies those characters", () => copied[1] === "界面", () => JSON.stringify(copied));
+            await toggle();
+            await send("x");
+            await send("Backspace", { code: "Backspace", keyCode: 8 });
+            // The line-editing maps write these to the shell themselves when copy mode is off.
+            await send("ArrowLeft", { code: "ArrowLeft", keyCode: 37, metaKey: true });
+            await send("ArrowLeft", { code: "ArrowLeft", keyCode: 37, altKey: true });
+            await toggle();
+            check("nothing typed in copy mode reaches the shell", () => written.length === before && chip() === "", () => JSON.stringify([written.slice(before), chip()]));
+            await send("Backspace", { code: "Backspace", keyCode: 8 });
+            helper.dispatchEvent(new KeyboardEvent("keyup", { key: "Backspace", bubbles: true, cancelable: true }));
+            await wait(80);
+            check("and once it is off the keys reach the shell again", () => written.slice(before).join("") === "\x7f", () => JSON.stringify(written.slice(before)));
+            window.__gpStubs.clear("clipboard");
+          }
           // The Option+B above is this block's own write, not linkification's.
           writesBefore = report.writes;
 

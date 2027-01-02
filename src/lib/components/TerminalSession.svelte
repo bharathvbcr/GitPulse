@@ -406,6 +406,17 @@
     parseOsc52,
   } from "../terminal/copyActions";
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
+  import {
+    copyModeMarks,
+    enterCopyMode,
+    extractCopyModeText,
+    handleCopyModeKey,
+    INACTIVE_COPY_MODE,
+    type CopyModeMark,
+    type CopyModeRange,
+    type CopyModeState,
+    type CopyModeViewport,
+  } from "../terminal/copyMode";
   import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
@@ -1816,6 +1827,7 @@
     linkProvider = created.registerLinkProvider(links);
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
+      if (copyMode.active) drawCopyMode();
       // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
       // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
       // The Rust engine has no viewport of its own to settle.
@@ -2006,6 +2018,8 @@
       return true;
     });
     created.onResize(({ cols, rows }) => {
+      // Rows are wrapped anew: the marks would name other text.
+      exitCopyMode();
       container?.setAttribute("data-grid", `${cols}x${rows}`);
       if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
       onGridChange();
@@ -2020,6 +2034,7 @@
     // Returning false is what stops the write; anything the panel declines
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
+      if (copyMode.active) return false;
       if (event.type !== "keydown") return true;
       if (handleViewChord(event)) return false;
       return !onChord(event);
@@ -2050,6 +2065,7 @@
       return true;
     });
     term = created;
+    exitCopyMode();
     replaying = false;
     endedReplaying = false;
     appliedTheme = termTheme();
@@ -2829,6 +2845,7 @@
     if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return; }
     endedHydrator.clearForRestart(tabId);
     endedExitBanner = null;
+    exitCopyMode();
     void lifecycle?.restart();
   }
 
@@ -2963,6 +2980,128 @@
     hasActiveSelection = term.hasSelection();
     term.scrollToLine(start);
     return hasActiveSelection;
+  }
+
+  // Keyboard copy mode. It draws its own marks: the Rust engine cannot select a
+  // range of cells, and one drawing serves both engines.
+  let copyMode = $state<CopyModeState>(INACTIVE_COPY_MODE);
+  let copyModeScreen: "normal" | "alternate" = "normal";
+  let copyModeOverlay = $state<{ left: number; top: number; cellW: number; cellH: number; marks: CopyModeMark[] } | null>(null);
+
+  function copyModeViewport(): CopyModeViewport | null {
+    if (!term) return null;
+    return {
+      totalRows: Math.max(1, term.buffer.active.length),
+      cols: Math.max(1, term.cols),
+      visibleRows: Math.max(1, term.rows),
+    };
+  }
+
+  function drawCopyMode() {
+    const screen = container?.querySelector(".xterm-screen");
+    const cell = term?.dimensions?.css.cell;
+    const frame = container?.parentElement;
+    if (!copyMode.active || !term || !screen || !cell || !frame) {
+      copyModeOverlay = null;
+      return;
+    }
+    const origin = frame.getBoundingClientRect();
+    const at = screen.getBoundingClientRect();
+    copyModeOverlay = {
+      left: at.left - origin.left,
+      top: at.top - origin.top,
+      cellW: cell.width,
+      cellH: cell.height,
+      marks: copyModeMarks(copyMode, term.cols, term.buffer.active.viewportY, term.rows),
+    };
+  }
+
+  function showCopyCursor() {
+    if (!term) return;
+    const top = term.buffer.active.viewportY;
+    const { row } = copyMode.cursor;
+    if (row < top || row >= top + term.rows) {
+      // The reader's move, so the view is not pinned back to the tail.
+      revealPin.gesture();
+      term.scrollToLine(row < top ? row : Math.max(0, row - term.rows + 1));
+    }
+    drawCopyMode();
+  }
+
+  /** Whether copy mode is on after the toggle. */
+  export function toggleCopyMode(): boolean {
+    if (copyMode.active) {
+      exitCopyMode();
+      return false;
+    }
+    const viewport = copyModeViewport();
+    if (!term || !viewport) return false;
+    const buffer = term.buffer.active;
+    copyModeScreen = buffer.type;
+    copyMode = enterCopyMode({ row: buffer.baseY + buffer.cursorY, col: buffer.cursorX }, viewport);
+    showCopyCursor();
+    term.focus();
+    return true;
+  }
+
+  function exitCopyMode() {
+    copyMode = INACTIVE_COPY_MODE;
+    copyModeOverlay = null;
+  }
+
+  async function yankCopyMode(range: CopyModeRange) {
+    const from = term;
+    if (!from) return;
+    await rowsReady(range.startRow, range.endRow + 1, "active");
+    if (disposed || term !== from) return;
+    const rows = linkBuffer(from);
+    const text = extractCopyModeText(range, (row) => rows.row(row + 1));
+    if (text === null) {
+      warning = "Couldn't copy: some of the selected rows are no longer available.";
+      return;
+    }
+    await copyAndFlash(text, "Copied from copy mode", "Couldn't copy selection.");
+  }
+
+  /** True when copy mode took the key. */
+  function copyModeKey(event: KeyboardEvent): boolean {
+    const viewport = copyModeViewport();
+    if (!viewport) return false;
+    // A program that switched screens put other text under the marks.
+    if (term?.buffer.active.type !== copyModeScreen) {
+      exitCopyMode();
+      return true;
+    }
+    const action = handleCopyModeKey(copyMode, event, viewport);
+    if (action.type === "noop") return false;
+    copyMode = action.state;
+    if (action.type === "update") showCopyCursor();
+    else copyModeOverlay = null;
+    if (action.type === "yank") void yankCopyMode(action.range);
+    return true;
+  }
+
+  /**
+   * Input to the terminal while copy mode is on. Nothing typed reaches the
+   * program: app chords still run, and the rest moves the cursor or is dropped.
+   */
+  function captureCopyModeInput(event: Event) {
+    const swallow = () => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    if (event instanceof KeyboardEvent) {
+      if (event.type === "keyup" || ["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+      if (event.type === "keydown") {
+        if (onChord(event) || handleViewChord(event) || copyModeKey(event)) swallow();
+        // Other modified chords go on to the window's shortcuts; the emulator refuses them.
+        else if (!event.metaKey && !event.ctrlKey && !event.altKey) swallow();
+        return;
+      }
+    } else if (event.target instanceof HTMLTextAreaElement) {
+      event.target.value = "";
+    }
+    swallow();
   }
 
   export async function sendSelectionOrLastOutputToAgent(): Promise<boolean> {
@@ -3544,6 +3683,7 @@
     // A host read still out for an ended tab would put back, when it lands,
     // the history this clears.
     endedHydrator.invalidate();
+    exitCopyMode();
     clearFind();
     commandDecorations.clear();
     commandBlocks.clear();
@@ -3791,6 +3931,11 @@
       if (!(target instanceof HTMLTextAreaElement) || !target.classList.contains("xterm-helper-textarea")) return;
       if (host && !host.contains(target)) return;
       hardenHelper(target);
+      // Before the editing maps and the erase guard below, which send bytes themselves.
+      if (copyMode.active) {
+        captureCopyModeInput(event);
+        return;
+      }
       if (event instanceof KeyboardEvent) {
         const asChord = webkit229ChordEvent(event);
         if (asChord && (handleViewChord(asChord) || onChord(asChord))) {
@@ -4699,6 +4844,22 @@
       data-terminal-session
       data-renderer={renderer}
     ></div>
+    {#if copyModeOverlay}
+      <div
+        aria-hidden="true"
+        data-terminal-copy-marks
+        class="absolute pointer-events-none"
+        style="z-index: {LAYERS.SCROLL_CUE}; left: {copyModeOverlay.left}px; top: {copyModeOverlay.top}px"
+      >
+        {#each copyModeOverlay.marks as mark (`${mark.row}:${mark.cursor}`)}
+          <div
+            data-terminal-copy-mark={mark.cursor ? "cursor" : "selection"}
+            class="absolute {mark.cursor ? 'bg-accent/60 outline outline-1 outline-accent' : 'bg-accent/30'}"
+            style="left: {mark.col * copyModeOverlay.cellW}px; top: {mark.row * copyModeOverlay.cellH}px; width: {mark.cols * copyModeOverlay.cellW}px; height: {copyModeOverlay.cellH}px"
+          ></div>
+        {/each}
+      </div>
+    {/if}
     <!-- Rows that used to sit above the grid (a warning, the stalled-input note, Find) float over its
          top edge instead. A row in the column changes the grid's height, and every height change is a
          PTY resize (SIGWINCH), so a program that repaints on one would repaint when a note appeared or
@@ -4708,6 +4869,17 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if copyMode.active}
+        <div data-terminal-copy-mode class="gp-card flex gap-2 items-center text-meta text-accent px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span role="status" class="font-semibold whitespace-nowrap">
+            Copy mode{copyMode.selectionKind === "char" ? " · Visual" : copyMode.selectionKind === "line" ? " · Line" : ""}
+          </span>
+          <span class="text-micro text-textMuted min-w-0 truncate tabular-nums">
+            L{copyMode.cursor.row + 1}:C{copyMode.cursor.col + 1} · hjkl or arrows · v/V select · y copy · q exit
+          </span>
+          <button type="button" aria-label="Exit copy mode" class="gp-icon-btn" onclick={() => { exitCopyMode(); term?.focus(); }}><X size={12} /></button>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
