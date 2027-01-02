@@ -409,6 +409,8 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const repo = makeTempDir("primary-layout-");
     writeFile(repo, "src/lib/app.ts", "export const ok = true;\n");
     writeFile(repo, "scripts/cloud/setup.sh", "true\n");
+    // This repository is its own Homebrew tap, and a tap keeps its casks here.
+    writeFile(repo, "Casks/waylode.rb", 'cask "waylode" do\nend\n');
     expect(layout(repo)?.verdict).toBe("match");
 
     writeFile(repo, "src/vendor/portal/index.html", "<p>x</p>\n");
