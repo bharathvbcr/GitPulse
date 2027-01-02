@@ -262,7 +262,7 @@ describe("terminal-engines-bench.mjs JSON output, noise floor, and Tier 2 parity
 
     // Regression against committed RustTerminal baseline fails.
     const regressed = structuredClone(report);
-    const echoRow = regressed.engines.chrome.rows.find((r: any) => r.name === "echo median, quiet");
+    const echoRow = regressed.engines.chrome.rows.find((r: any) => r.name === "echo median, quiet")!;
     echoRow.rust = 30;
     const regVerdict = compareParity(baseline, regressed);
     expect(regVerdict.code).toBe(1);
@@ -270,7 +270,7 @@ describe("terminal-engines-bench.mjs JSON output, noise floor, and Tier 2 parity
 
     // Loss of parity against xterm.js fails even if RustTerminal did not exceed baseline ratio.
     const lostParity = structuredClone(report);
-    const stillRow = lostParity.engines.webkit.rows.find((r: any) => r.name === "still, wheel, quiet");
+    const stillRow = lostParity.engines.webkit.rows.find((r: any) => r.name === "still, wheel, quiet")!;
     stillRow.xterm = 8;
     stillRow.rust = 16;
     stillRow.change = 8;

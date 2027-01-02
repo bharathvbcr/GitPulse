@@ -238,8 +238,8 @@ describe("the signed update metadata", () => {
     expect(() => validateUpdateMeta(text.replace('"critical": false', '"critical": "no"'), "0.2.6")).toThrow(/critical/);
     expect(() => validateUpdateMeta(text.replace('"min_supported": null', '"min_supported": "x"'), "0.2.6")).toThrow(/min_supported/);
     expect(() => validateUpdateMeta(text.replace("windows-x86_64-nsis", "windows-x86_64-exe"), "0.2.6")).toThrow(/platform keys/);
-    expect(() => validateUpdateMeta(text.replace(meta.notes_url, "https://evil.example/releases/tag/v0.2.6"), "0.2.6")).toThrow(/notes_url/);
-    expect(() => validateUpdateMeta(text.replace(meta.notes_url, "https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.7"), "0.2.6")).toThrow(/notes_url/);
+    expect(() => validateUpdateMeta(text.replace(meta.notes_url!, "https://evil.example/releases/tag/v0.2.6"), "0.2.6")).toThrow(/notes_url/);
+    expect(() => validateUpdateMeta(text.replace(meta.notes_url!, "https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.7"), "0.2.6")).toThrow(/notes_url/);
     expect(() => validateUpdateMeta(text, "0.2.6", { repo: "bharathvbcr/waylode-releases" })).toThrow(/notes_url/);
     expect(() => validateUpdateMeta("{", "0.2.6")).toThrow(/not JSON/);
   });

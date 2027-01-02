@@ -50,7 +50,7 @@ function nodesOf(/** @type {string} */ name) {
 
 function markup(/** @type {string} */ name) {
   return nodesOf(name)
-    .map(([tag, attrs]) => {
+    .map((/** @type {[string, Record<string, string>]} */ [tag, attrs]) => {
       const text = Object.entries(attrs)
         .filter(([key]) => key !== "key")
         .map(([key, value]) => `${key}="${value}"`)
