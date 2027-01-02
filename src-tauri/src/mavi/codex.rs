@@ -1582,6 +1582,36 @@ mod tests {
         }
     }
 
+    /// Delegation must never silently relax Codex's approval policy or sandbox
+    /// when `allows_more` treats a child mode as within a parent mode.
+    #[test]
+    fn delegation_never_relaxes_codex_approval_policy_or_sandbox() {
+        use crate::delegation::{allows_more, DelegateBackend, MODES};
+        let non_bypass: Vec<&str> = MODES.into_iter().filter(|mode| *mode != "bypass").collect();
+        for &parent in &non_bypass {
+            let (parent_policy, parent_sandbox) = codex_policy_for_mode(parent, false).unwrap();
+            for &child in &non_bypass {
+                if allows_more(DelegateBackend::Codex, child, parent) {
+                    continue;
+                }
+                let (child_policy, child_sandbox) = codex_policy_for_mode(child, false).unwrap();
+                assert!(
+                    !child_sandbox.is_relaxation_from(parent_sandbox),
+                    "child {child} ({child_sandbox:?}) relaxes parent {parent} ({parent_sandbox:?})"
+                );
+                // `inspect` pairs `ReadOnly` with `Never` so Codex refuses
+                // rather than asking to leave read-only; every other mode's
+                // approval policy must be at least as strict as its parent's.
+                if child != "inspect" {
+                    assert!(
+                        !child_policy.is_relaxation_from(parent_policy),
+                        "child {child} ({child_policy:?}) relaxes parent {parent} ({parent_policy:?})"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn delegation_never_relaxes_codex_policy_or_sandbox() {
         use crate::delegation::{allows_more, DelegateBackend, MODES};

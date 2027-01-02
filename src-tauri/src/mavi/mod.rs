@@ -2965,6 +2965,32 @@ mod tests {
         }
     }
 
+    /// Local Codex `edit` mode uses the same sandbox and approval policy in
+    /// Mavi threads and Codex terminals.
+    #[test]
+    fn codex_edit_mode_matches_codex_terminal_policy() {
+        let flags = crate::workbench::terminal_command::apply_permission_mode(
+            Some("codex"),
+            Some("edit"),
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let (approval, sandbox) = codex::codex_policy_for_mode("edit", false).unwrap();
+        assert_eq!(
+            flags,
+            [
+                "--sandbox",
+                sandbox.as_wire_str(),
+                "--ask-for-approval",
+                approval.as_wire_str()
+            ]
+        );
+        assert_eq!(sandbox.as_wire_str(), "workspace-write");
+        assert_eq!(approval.as_wire_str(), "on-request");
+    }
+
     #[test]
     fn a_reconnect_runs_in_the_threads_current_mode_not_its_start_mode() {
         let mut start = request("edit", false);
