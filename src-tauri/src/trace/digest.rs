@@ -116,6 +116,7 @@ pub fn is_digest(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     #[test]
     fn a_digest_depends_on_key_kind_content_and_split_and_survives_redaction() {
@@ -137,7 +138,7 @@ mod tests {
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .unwrap();
         assert!(init.success());
         assert!(TraceKey::load(repo).is_err(), "a read makes no key");
