@@ -76,11 +76,16 @@ export type RunningWorker = Awaited<ReturnType<typeof startWorker>>;
 
 /** The rows of text the last frame shows: what its instances name in the atlas, where its uniforms put them. */
 export function screen(gl: FakeGl): string[] {
-  const glyphs = gl.draws.filter((one) => one.instanced && "slotPx" in one.uniforms).at(-1);
+  const glyphs = gl.draws.filter((one) => one.instanced && "slotRects" in one.uniforms).at(-1);
   const atlas = gl.textures.find((one) => one.format === "R8" && !one.deleted);
-  if (!glyphs || !atlas) return [];
+  const rects = gl.textures.find((one) => one.format === "RG16UI" && !one.deleted);
+  if (!glyphs || !atlas || !rects) return [];
   const { uniforms, instances } = glyphs;
-  const [slotRow, [cols], [slotW, slotH], [perRow]] = [uniforms.slotRow[0] as Int32Array, uniforms.cols as number[], uniforms.slotPx as number[], uniforms.perRow as number[]];
+  const [slotRow, [cols]] = [uniforms.slotRow[0] as Int32Array, uniforms.cols as number[]];
+  const slotOrigins = new Map<number, [number, number]>();
+  for (const upload of rects.uploads) {
+    slotOrigins.set((upload.y << 8) | upload.x, [upload.bytes[0], upload.bytes[1]]);
+  }
   const words = new Uint32Array(instances.slice().buffer);
   const rows: string[] = [];
   for (let slot = 0; slot < glyphs.count / cols; slot += 1) {
@@ -89,8 +94,9 @@ export function screen(gl: FakeGl): string[] {
     let text = "";
     for (let col = 0; col < cols; col += 1) {
       const at = words[(slot * cols + col) * 4] & 0xffff;
-      const [x, y] = [(at % perRow) * slotW, Math.floor(at / perRow) * slotH];
-      const code = at === 0 ? 32 : atlas.uploads.findLast((one) => one.x === x && one.y === y)?.bytes[0];
+      if (at === 0) { text += " "; continue; }
+      const origin = slotOrigins.get(at);
+      const code = origin && atlas.uploads.findLast((one) => one.x === origin[0] && one.y === origin[1])?.bytes[0];
       text += code === undefined ? "?" : String.fromCharCode(code);
     }
     rows[row] = text.trimEnd();

@@ -194,9 +194,17 @@ exports! { plain
 
     fn pane_metrics(pane, cell_w: u32, cell_h: u32, atlas_px: u32) -> u32 { u32::from(pane.set_metrics(cell_w, cell_h, atlas_px)) }
 
-    /// `flags`: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac.
+    /// `flags`: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac, 8 programming font ligatures.
     fn pane_options(pane, flags: u32, history: usize) {
-        pane.set_options(Options { meta_is_alt: flags & 1 != 0, smooth: flags & 2 != 0, mac: flags & 4 != 0 }, history);
+        pane.set_options(
+            Options {
+                meta_is_alt: flags & 1 != 0,
+                smooth: flags & 2 != 0,
+                mac: flags & 4 != 0,
+                ligatures: flags & 8 != 0,
+            },
+            history,
+        );
     }
 
     fn pane_focus(pane, focused: u32, now: f64) { pane.set_focus(focused != 0, now) }

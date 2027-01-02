@@ -62,47 +62,58 @@ export function measureCell(font: FontSpec, atlasPx = ATLAS_PX): { metrics: Metr
 
 export type Raster = { kind: "mask"; bytes: Uint8Array } | { kind: "ink"; bytes: Uint8Array };
 
-/** Draws glyphs of one font at one size. */
+/** Draws glyphs and multi-cell runs of one font at one size. */
 export function createRasteriser(font: FontSpec, metrics: Metrics, baseline: number) {
   const { slotW, slotH, padX, padY, cellW } = metrics;
-  const ctx = context(slotW, slotH);
+  const canvas = new OffscreenCanvas(slotW, slotH);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("no 2D canvas to draw glyphs with");
   ctx.textBaseline = "alphabetic";
-  const mask = new Uint8Array(slotW * slotH);
-  const ink = new Uint8Array(slotW * slotH * 4);
-  return (text: string, flags: number): Raster => {
-    ctx.clearRect(0, 0, slotW, slotH);
+  let mask = new Uint8Array(slotW * slotH);
+  let ink = new Uint8Array(slotW * slotH * 4);
+  return (text: string, flags: number, span = flags & GLYPH_WIDE ? 2 : 1): Raster => {
+    const cells = Math.max(1, span);
+    const room = cells * cellW;
+    const width = room + 2 * padX;
+    if (width > canvas.width) {
+      canvas.width = width;
+      ctx.textBaseline = "alphabetic";
+      mask = new Uint8Array(width * slotH);
+      ink = new Uint8Array(width * slotH * 4);
+    }
+    ctx.clearRect(0, 0, width, slotH);
     ctx.font = fontOf(font, flags);
     ctx.fillStyle = "#fff";
-    const room = flags & GLYPH_WIDE ? 2 * cellW : cellW;
     const advance = ctx.measureText(text).width;
-    // A fallback face is seldom the cell's width: centre a wide glyph, and shrink one that would run past the slot.
+    // A fallback face is seldom the cell's width: centre a wide glyph, and shrink one that would run past its rect.
     const scale = advance > room + padX ? (room + padX) / advance : 1;
     const x = padX + (flags & GLYPH_WIDE ? Math.max(0, Math.round((room - advance * scale) / 2)) : 0);
     ctx.save();
-    // A narrow glyph's quad ends one pad past its cell; ink further right would never be drawn, nor may it reach the next slot.
     ctx.beginPath();
-    ctx.rect(0, 0, room + 2 * padX, slotH);
+    ctx.rect(0, 0, width, slotH);
     ctx.clip();
     ctx.translate(x, padY + baseline);
     ctx.scale(scale, 1);
     ctx.fillText(text, 0, 0);
     ctx.restore();
-    const { data } = ctx.getImageData(0, 0, slotW, slotH);
+    const pixels = width * slotH;
+    const { data } = ctx.getImageData(0, 0, width, slotH);
     let coloured = false;
-    for (let i = 0, p = 0; p < mask.length; i += 4, p += 1) {
+    for (let i = 0, p = 0; p < pixels; i += 4, p += 1) {
       const a = data[i + 3];
       mask[p] = a;
       // White ink comes back white, give or take unpremultiply rounding at low alpha.
       if (a > 32 && (data[i] < 224 || data[i + 1] < 224 || data[i + 2] < 224)) coloured = true;
     }
-    if (!coloured) return { kind: "mask", bytes: mask };
-    for (let i = 0; i < ink.length; i += 4) {
+    if (!coloured) return { kind: "mask", bytes: mask.subarray(0, pixels) };
+    const inkBytes = pixels * 4;
+    for (let i = 0; i < inkBytes; i += 4) {
       const a = data[i + 3];
       ink[i] = (data[i] * a + 127) / 255;
       ink[i + 1] = (data[i + 1] * a + 127) / 255;
       ink[i + 2] = (data[i + 2] * a + 127) / 255;
       ink[i + 3] = a;
     }
-    return { kind: "ink", bytes: ink };
+    return { kind: "ink", bytes: ink.subarray(0, inkBytes) };
   };
 }

@@ -27,7 +27,7 @@ export interface EngineExports {
   pane_resize(p: Pane, cols: number, rows: number): void;
   pane_metrics(p: Pane, cellW: number, cellH: number, atlasPx: number): number;
   pane_theme(p: Pane, len: number): void;
-  /** Bits: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac. */
+  /** Bits: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac, 8 programming font ligatures. */
   pane_options(p: Pane, flags: number, history: number): void;
   pane_focus(p: Pane, focused: number, now: number): void;
   pane_key(p: Pane, len: number, keyLen: number, codeLen: number, mods: number, shiftedKey: number, baseLayoutKey: number, now: number): number;
@@ -68,7 +68,10 @@ const CURSORS: readonly (CursorShape | null)[] = [null, null, "underline", "bar"
 export const EVENT = { data: 1, binary: 2, osc: 3, title: 4, bell: 5, anchor: 6, selection: 7, found: 8 } as const;
 
 export interface EngineEvent { kind: number; a: number; b: number; range: [number, number, number, number] | null; bytes: Uint8Array }
-export interface GlyphRequest { slot: number; flags: number; bytes: Uint8Array }
+export interface GlyphRequest { slot: number; flags: number; x: number; y: number; w: number; h: number; span: number; bytes: Uint8Array }
+
+/** Bytes per `GlyphRequest` in `crates/waylode-term/core/src/atlas.rs`. */
+const REQUEST_BYTES = 24;
 
 export class Engine {
   constructor(readonly x: EngineExports) {}
@@ -100,17 +103,26 @@ export class Engine {
   }
 
   /** The glyphs this frame needs drawn. Copies: serving them calls back into the module. */
-  requests(p: Pane, metrics: Metrics): { epoch: number; crowded: boolean; glyphs: GlyphRequest[] } {
+  requests(p: Pane, _metrics?: Metrics): { epoch: number; crowded: boolean; glyphs: GlyphRequest[] } {
     const { buffer } = this.x.memory;
     const w = new Uint32Array(buffer, this.x.pane_table(p), T.words);
     const glyphs: GlyphRequest[] = [];
-    const list = new DataView(buffer, w[T.requests], w[T.requestCount] * 12);
+    const list = new DataView(buffer, w[T.requests], w[T.requestCount] * REQUEST_BYTES);
     for (let i = 0; i < w[T.requestCount]; i += 1) {
-      const flags = list.getUint16(i * 12 + 2, true);
-      const len = flags & 8 ? metrics.slotW * metrics.slotH : list.getUint32(i * 12 + 8, true);
+      const off = i * REQUEST_BYTES;
+      const slot = list.getUint16(off, true);
+      const flags = list.getUint16(off + 2, true);
+      const x = list.getUint16(off + 4, true);
+      const y = list.getUint16(off + 6, true);
+      const gw = list.getUint16(off + 8, true);
+      const gh = list.getUint16(off + 10, true);
+      const span = list.getUint16(off + 12, true);
+      const textOff = list.getUint32(off + 16, true);
+      const textLen = list.getUint32(off + 20, true);
+      const len = flags & 8 ? gw * gh : textLen;
       glyphs.push({
-        slot: list.getUint16(i * 12, true), flags,
-        bytes: new Uint8Array(buffer, w[T.arena] + list.getUint32(i * 12 + 4, true), len).slice(),
+        slot, flags, x, y, w: gw, h: gh, span,
+        bytes: new Uint8Array(buffer, w[T.arena] + textOff, len).slice(),
       });
     }
     return { epoch: w[T.epoch], crowded: w[T.crowded] !== 0, glyphs };

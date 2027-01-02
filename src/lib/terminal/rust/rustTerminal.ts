@@ -17,7 +17,7 @@ import { isWheelNotch } from "../scrollFeel";
 import { ATLAS_PX, measureCell, type FontSpec } from "./glyphs";
 import type { Metrics } from "./gl";
 import {
-  MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS,
+  MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, OPTION_LIGATURES, OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS,
   type FromWorker, type PaneState, type RowText, type ThemeWords, type ToWorker,
 } from "./protocol";
 import { associatedKeyText, baseLayoutCodepoint, shiftedCodepoint } from "../kittyKeyboard";
@@ -32,6 +32,7 @@ export interface RustTerminalOptions {
   macOptionIsMeta: boolean;
   smooth: boolean;
   mac: boolean;
+  ligatures?: boolean;
   /** A link the program marked itself (OSC 8) is under the pointer, or no more. Its text can say anything. */
   hoverLink: (link: { uri: string; range: LinkRange } | null) => void;
   /** Such a link was clicked. Only web addresses get here. */
@@ -283,6 +284,8 @@ export class RustTerminal {
     set macOptionIsMeta(value: boolean) { term.settings.macOptionIsMeta = value; term.sendOptions(); },
     get smooth() { return term.settings.smooth; },
     set smooth(value: boolean) { term.settings.smooth = value; term.sendOptions(); },
+    get ligatures() { return Boolean(term.settings.ligatures); },
+    set ligatures(value: boolean) { if (Boolean(term.settings.ligatures) !== value) { term.settings.ligatures = value; term.sendOptions(); } },
     /** Always off: a session that needs a screen reader is given xterm. */
     screenReaderMode: false,
   }))(this);
@@ -655,9 +658,9 @@ export class RustTerminal {
   }
 
   private optionBits() {
-    const { macOptionIsMeta, smooth, mac } = this.settings;
+    const { macOptionIsMeta, smooth, mac, ligatures } = this.settings;
     // Alt is always Meta off the Mac, as xterm has it.
-    return (macOptionIsMeta || !mac ? OPTION_META_IS_ALT : 0) | (smooth ? OPTION_SMOOTH : 0) | (mac ? OPTION_MAC : 0);
+    return (macOptionIsMeta || !mac ? OPTION_META_IS_ALT : 0) | (smooth ? OPTION_SMOOTH : 0) | (mac ? OPTION_MAC : 0) | (ligatures ? OPTION_LIGATURES : 0);
   }
 
   // ---- Pointer --------------------------------------------------------------

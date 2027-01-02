@@ -21,6 +21,7 @@ fn pane() -> Pane {
             meta_is_alt: false,
             smooth: false,
             mac: true,
+            ligatures: false,
         },
         1000,
     );

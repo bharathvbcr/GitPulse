@@ -194,11 +194,12 @@ class Pane {
       this.drawnAt = now;
       const { epoch, crowded, glyphs } = this.engine.requests(this.at, this.metrics);
       if (epoch !== this.epoch) { this.epoch = epoch; this.gl.setMetrics(this.metrics, this.baseline); }
-      for (const { slot, flags, bytes } of glyphs) {
-        if (flags & 8) { this.gl.uploadMask(slot, bytes); continue; }
-        const made = this.raster(decoder.decode(bytes), flags);
-        if (made.kind === "mask") this.gl.uploadMask(slot, made.bytes);
-        else { this.gl.uploadInk(slot, made.bytes); x.pane_glyph_is_colour(this.at, slot); }
+      for (const { slot, flags, x: gx, y: gy, w: gw, h: gh, span, bytes } of glyphs) {
+        const rect = { x: gx, y: gy, w: gw, h: gh };
+        if (flags & 8) { this.gl.uploadMask(slot, bytes, rect); continue; }
+        const made = this.raster(decoder.decode(bytes), flags, span);
+        if (made.kind === "mask") this.gl.uploadMask(slot, made.bytes, rect);
+        else { this.gl.uploadInk(slot, made.bytes, rect); x.pane_glyph_is_colour(this.at, slot); }
       }
       this.gl.draw(this.engine.frame(this.at));
       // One screen needs more glyphs than the atlas has room for: draw it again with a larger one.

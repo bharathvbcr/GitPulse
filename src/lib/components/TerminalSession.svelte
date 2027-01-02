@@ -1622,6 +1622,7 @@
       fontFamily: resolvedTermFontFamily(), fontSize, lineHeight: TERM_LINE_HEIGHT, scrollback: sessionScrollback(), theme: termTheme(),
       macOptionIsMeta: macOptionOptions(os, prefs.terminalOptionAsMeta).macOptionIsMeta,
       smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
+      ligatures: prefs.terminalLigatures,
       openLink: (event, uri) => { void activateLink(uri, event); },
       hoverLink: (link) => hoverLink(link?.uri ?? null, link?.range),
     });
@@ -4099,12 +4100,16 @@
     untrack(() => void applyLigatures());
   });
   /**
-   * Puts the setting on the xterm on screen. The addon can only join a terminal
-   * that is open, and is read when it is first wanted: it brings a font parser,
-   * which nobody who leaves this off should load, or depend on to get a terminal.
+   * Applies the programming font ligatures setting to whichever engine is live:
+   * updates `RustTerminal` options directly, or lazily loads/disposes
+   * `@xterm/addon-ligatures` on fallback xterm.js panes.
    */
   async function applyLigatures(): Promise<void> {
     const wanted = () => get(interfaceStore).terminalLigatures;
+    if (term instanceof RustTerminal) {
+      term.options.ligatures = wanted();
+      return;
+    }
     if (!wanted()) {
       ligaturesAddon?.dispose();
       ligaturesAddon = null;
