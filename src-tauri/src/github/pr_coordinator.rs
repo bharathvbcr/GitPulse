@@ -149,6 +149,10 @@ pub enum PrGateAction {
         number: u64,
         expected_head_oid: String,
     },
+    AutoMerge {
+        number: u64,
+        expected_head_oid: String,
+    },
 }
 
 /// The pull request [`PrCoordinator::enforce_create_gate`] is asked about.
@@ -303,12 +307,20 @@ pub fn evaluate_preflight_gate(
     let mut warnings: Vec<String> = report.warnings.clone();
     let mut downgraded_to_advisory = false;
 
-    // 1. Empty or stale head_oid check (merge only).
+    // 1. Empty or stale head_oid check (merge and auto-merge).
     if let PrGateAction::Merge {
+        number,
+        expected_head_oid,
+    }
+    | PrGateAction::AutoMerge {
         number,
         expected_head_oid,
     } = action
     {
+        let op = match action {
+            PrGateAction::AutoMerge { .. } => "auto-merge",
+            _ => "merge",
+        };
         // A preflight that could not read the pull request (gh missing or
         // signed out) has no head to compare with the pin and no mergeability
         // to judge. That is a check that did not run, so it refuses rather
@@ -323,12 +335,12 @@ pub fn evaluate_preflight_gate(
                 .or(report.warnings.first().map(String::as_str))
                 .unwrap_or("no reason given");
             blockers.push(format!(
-                "preflight could not read the head commit of PR #{number} ({why}), so the merge cannot be checked"
+                "preflight could not read the head commit of PR #{number} ({why}), so the {op} cannot be checked"
             ));
         }
         if expected_head_oid.trim().is_empty() {
             blockers.push(format!(
-                "merge for PR #{number} names no reviewed head commit to pin"
+                "{op} for PR #{number} names no reviewed head commit to pin"
             ));
         }
         if policy.block_on_stale_head
@@ -345,11 +357,11 @@ pub fn evaluate_preflight_gate(
     }
 
     // 2. Mergeability check (conflict OR any non-clean state such as "unknown").
-    let has_gh_conflict = report
+    let forge_conflict = report
         .blockers
         .iter()
-        .any(|b| b.contains("GitHub reports merge conflicts"));
-    if report.mergeability.state == "conflict" || has_gh_conflict {
+        .find(|b| b.contains("reports merge conflicts on this"));
+    if report.mergeability.state == "conflict" || forge_conflict.is_some() {
         let msg = if report.mergeability.state == "conflict" {
             let preview = report
                 .mergeability
@@ -371,7 +383,7 @@ pub fn evaluate_preflight_gate(
                 )
             }
         } else {
-            "GitHub reports merge conflicts on this pull request".to_string()
+            forge_conflict.cloned().unwrap_or_default()
         };
         if policy.block_on_merge_conflict {
             blockers.push(msg);
@@ -392,7 +404,11 @@ pub fn evaluate_preflight_gate(
             "mergeability state is '{}' against {}{detail}",
             report.mergeability.state, report.base_ref
         );
-        if matches!(action, PrGateAction::Merge { .. }) || policy.block_on_merge_conflict {
+        if matches!(
+            action,
+            PrGateAction::Merge { .. } | PrGateAction::AutoMerge { .. }
+        ) || policy.block_on_merge_conflict
+        {
             blockers.push(msg);
         } else {
             downgraded_to_advisory = true;
@@ -432,16 +448,21 @@ pub fn evaluate_preflight_gate(
         }
     }
 
-    // 4b. Branch protection, review decision, CODEOWNERS, and unresolved review threads (merge only).
-    if matches!(action, PrGateAction::Merge { .. }) {
+    // 4b. Branch protection, review decision, CODEOWNERS, and unresolved review threads (merge and auto-merge).
+    if matches!(
+        action,
+        PrGateAction::Merge { .. } | PrGateAction::AutoMerge { .. }
+    ) {
+        let is_auto_merge = matches!(action, PrGateAction::AutoMerge { .. });
         let mut bp_issues: Vec<String> = Vec::new();
+        let mut waiting_issues: Vec<String> = Vec::new();
         match report.merge_state.trim().to_ascii_uppercase().as_str() {
             "BLOCKED" => {
-                bp_issues
+                waiting_issues
                     .push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
             }
             "BEHIND" => {
-                bp_issues.push(
+                waiting_issues.push(
                     "pull request branch is behind its base branch (merge state: BEHIND)".into(),
                 );
             }
@@ -449,7 +470,7 @@ pub fn evaluate_preflight_gate(
         }
         match report.review_decision.trim().to_ascii_uppercase().as_str() {
             "REVIEW_REQUIRED" => {
-                bp_issues.push(
+                waiting_issues.push(
                     "required approving review is missing (review decision: REVIEW_REQUIRED)"
                         .into(),
                 );
@@ -462,7 +483,7 @@ pub fn evaluate_preflight_gate(
         }
         if let Some(ref bp) = report.branch_protection {
             if let Some(required) = bp.approvals_missing(&report.review_decision) {
-                bp_issues.push(format!(
+                waiting_issues.push(format!(
                     "branch protection requires {required} approving review(s) ({} approved)",
                     bp.approving_review_count
                 ));
@@ -470,7 +491,7 @@ pub fn evaluate_preflight_gate(
             if bp.requires_code_owner_reviews == Some(true)
                 && bp.code_owner_approval_satisfied != Some(true)
             {
-                bp_issues.push("CODEOWNERS review approval is required before merging".into());
+                waiting_issues.push("CODEOWNERS review approval is required before merging".into());
             }
             if bp.unresolved_threads_block() {
                 let plus = if bp.unresolved_threads_truncated {
@@ -478,20 +499,34 @@ pub fn evaluate_preflight_gate(
                 } else {
                     ""
                 };
-                bp_issues.push(format!(
+                waiting_issues.push(format!(
                     "{}{plus} unresolved review thread(s) must be resolved before merging",
                     bp.unresolved_thread_count
                 ));
             }
         }
         // Only the preflight knew every check, so its finding is taken over.
-        bp_issues.extend(
+        waiting_issues.extend(
             report
                 .blockers
                 .iter()
                 .filter(|b| b.contains(REQUIRED_CHECKS_UNMET))
                 .cloned(),
         );
+        // `gh pr merge --auto` merges on the spot in these states, as it finds
+        // nothing to wait for. What this gate would only wait on blocks then.
+        let merges_at_once = matches!(
+            report.merge_state.trim().to_ascii_uppercase().as_str(),
+            "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+        );
+        if is_auto_merge && !merges_at_once {
+            for msg in waiting_issues {
+                downgraded_to_advisory = true;
+                warnings.push(format!("Advisory auto-merge wait: {msg}"));
+            }
+        } else {
+            bp_issues.extend(waiting_issues);
+        }
         for msg in bp_issues {
             if policy.block_on_branch_protection {
                 blockers.push(msg);
@@ -508,7 +543,7 @@ pub fn evaluate_preflight_gate(
         let already_classified = b.contains("check run(s) failed")
             || b.contains("ci_local verification note")
             || b.contains("conflicting path")
-            || b.contains("GitHub reports merge conflicts")
+            || b.contains("reports merge conflicts on this")
             || b.contains("merge state: BLOCKED")
             || b.contains("merge state: BEHIND")
             || b.contains("review decision: REVIEW_REQUIRED")
@@ -556,6 +591,7 @@ pub fn evaluate_preflight_gate(
     let action_desc = match action {
         PrGateAction::Create { base_ref, .. } => format!("PR creation into {base_ref}"),
         PrGateAction::Merge { number, .. } => format!("merge for PR #{number}"),
+        PrGateAction::AutoMerge { number, .. } => format!("auto-merge for PR #{number}"),
     };
     let refusal_code = if !matches!(report.verdict.as_str(), "ready" | "warn" | "blocked")
         || report.mergeability.state != "clean" && report.mergeability.state != "conflict"
@@ -957,9 +993,12 @@ impl PrCoordinator {
         Ok((report, eval))
     }
 
-    /// [`Self::enforce_merge_gate`] for turning auto-merge on, where the
-    /// repository's policy allows that at all. The gate is the same because gh
-    /// merges on the spot when GitHub's own requirements are already met.
+    /// Evaluates [`PrGateAction::AutoMerge`] against [`PrGatePolicy`] before
+    /// `gh pr merge --auto`, where the repository's policy allows auto-merge.
+    /// Waiting states (branch protection, pending reviews/checks) are advisory,
+    /// unless GitHub reports a state that gh merges on the spot,
+    /// while hard blockers (draft, conflicts, failing checks, stale head,
+    /// requested changes) and the merge review gate are still enforced.
     pub fn enforce_auto_merge_gate(
         &self,
         repo_path: &str,
@@ -968,19 +1007,43 @@ impl PrCoordinator {
         override_preflight: bool,
         override_reason: Option<&str>,
     ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
-        if !self.gate_policy().allow_auto_merge {
+        let policy = self.gate_policy();
+        if !policy.allow_auto_merge {
             return Err(
                 "Auto-merge is off for this repository, so nothing was sent. Set \"allow_auto_merge\": true in .gitpulse/pr-gate-policy.json to allow it."
                     .into(),
             );
         }
-        self.enforce_merge_gate(
-            repo_path,
+        let report = preflight_pull_request(repo_path, Some(number), None)?;
+        let action = PrGateAction::AutoMerge {
             number,
-            expected_head_oid,
+            expected_head_oid: expected_head_oid.to_string(),
+        };
+        let eval = evaluate_preflight_gate(
+            &report,
+            &policy,
+            &action,
             override_preflight,
             override_reason,
-        )
+        )?;
+        // After the preflight verdict and outside it: `override_preflight`
+        // admits a blocked preflight, never an unreviewed agent attempt.
+        let landing_oid = if expected_head_oid.trim().is_empty() {
+            report.head_oid.as_str()
+        } else {
+            expected_head_oid
+        };
+        enforce_merge_review_gate(repo_path, number, &report.head_ref, landing_oid)?;
+        if eval.overridden {
+            self.record_override(
+                "auto_merge",
+                &format!("#{number}"),
+                &report.head_oid,
+                &eval.blockers,
+                eval.override_reason.as_deref(),
+            );
+        }
+        Ok((report, eval))
     }
 
     /// Returns recorded override justifications for this repository.
@@ -1749,6 +1812,7 @@ mod tests {
             branch_protection: None,
             auto_merge_allowed: false,
             merge_gate_passes: false,
+            auto_merge_gate_passes: false,
             warnings: Vec::new(),
             blockers: Vec::new(),
         }
@@ -1861,6 +1925,183 @@ mod tests {
                 .unwrap()
                 .allowed
         );
+    }
+
+    #[test]
+    fn auto_merge_gate_downgrades_waiting_states_and_keeps_hard_blockers() {
+        let policy = PrGatePolicy::default();
+        let mut waiting = sample_preflight();
+        waiting.verdict = "blocked".into();
+        waiting.merge_state = "BLOCKED".into();
+        waiting.review_decision = "REVIEW_REQUIRED".into();
+        waiting.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+            available: true,
+            required_checks: vec!["CI / test".into()],
+            required_approving_review_count: Some(2),
+            approving_review_count: 1,
+            requires_code_owner_reviews: Some(true),
+            code_owner_approval_satisfied: Some(false),
+            requires_conversation_resolution: Some(true),
+            unresolved_thread_count: 2,
+            unresolved_threads_truncated: false,
+            fallback_notice: None,
+        });
+        waiting.blockers = vec![
+            "GitHub branch protection blocks merge (merge state: BLOCKED)".into(),
+            "Required approving review is missing (review decision: REVIEW_REQUIRED)".into(),
+            "Branch protection requires 2 approving review(s) (1 approved)".into(),
+            "CODEOWNERS review approval is required before merging".into(),
+            format!("{REQUIRED_CHECKS_UNMET}: CI / test"),
+            "2 unresolved review thread(s) must be resolved before merging".into(),
+        ];
+
+        // Immediate Merge still refuses waiting states.
+        let merge_action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: waiting.head_oid.clone(),
+        };
+        assert!(evaluate_preflight_gate(&waiting, &policy, &merge_action, false, None).is_err());
+
+        // AutoMerge downgrades waiting states to advisory warnings and allows without override.
+        let auto_action = PrGateAction::AutoMerge {
+            number: 42,
+            expected_head_oid: waiting.head_oid.clone(),
+        };
+        let eval = evaluate_preflight_gate(&waiting, &policy, &auto_action, false, None)
+            .expect("auto-merge should allow waiting states without override");
+        assert!(eval.allowed);
+        assert!(!eval.overridden);
+        assert!(eval.blockers.is_empty(), "{:?}", eval.blockers);
+        assert!(
+            eval.warnings.iter().any(|w| w.contains("BLOCKED")),
+            "{:?}",
+            eval.warnings
+        );
+        assert!(
+            eval.warnings.iter().any(|w| w.contains("REVIEW_REQUIRED")),
+            "{:?}",
+            eval.warnings
+        );
+        assert!(
+            eval.warnings.iter().any(|w| w.contains("CODEOWNERS")),
+            "{:?}",
+            eval.warnings
+        );
+        assert!(
+            eval.warnings
+                .iter()
+                .any(|w| w.contains(REQUIRED_CHECKS_UNMET)),
+            "{:?}",
+            eval.warnings
+        );
+
+        // BEHIND alone is also downgraded for AutoMerge.
+        let mut behind = sample_preflight();
+        behind.verdict = "blocked".into();
+        behind.merge_state = "BEHIND".into();
+        behind.blockers =
+            vec!["Pull request branch is behind its base branch (merge state: BEHIND)".into()];
+        let eval = evaluate_preflight_gate(&behind, &policy, &auto_action, false, None)
+            .expect("auto-merge should allow BEHIND without override");
+        assert!(eval.allowed);
+        assert!(eval.warnings.iter().any(|w| w.contains("BEHIND")));
+
+        // In a state that gh merges on the spot, there is no wait: it refuses.
+        for merge_state in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+            let mut at_once = waiting.clone();
+            at_once.merge_state = merge_state.into();
+            assert!(
+                evaluate_preflight_gate(&at_once, &policy, &auto_action, false, None).is_err(),
+                "{merge_state}"
+            );
+        }
+
+        // Hard blockers still refuse AutoMerge:
+        // 1. Stale head
+        let stale_action = PrGateAction::AutoMerge {
+            number: 42,
+            expected_head_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        };
+        let err = evaluate_preflight_gate(&waiting, &policy, &stale_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("stale"), "{err}");
+
+        // 2. Empty expected_head_oid
+        let unpinned_action = PrGateAction::AutoMerge {
+            number: 42,
+            expected_head_oid: String::new(),
+        };
+        assert!(evaluate_preflight_gate(&waiting, &policy, &unpinned_action, false, None).is_err());
+
+        // 3. CHANGES_REQUESTED
+        let mut changes_req = waiting.clone();
+        changes_req.review_decision = "CHANGES_REQUESTED".into();
+        let err = evaluate_preflight_gate(&changes_req, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("CHANGES_REQUESTED"), "{err}");
+
+        // 4. Failing CI check (even when REQUIRED_CHECKS_UNMET is downgraded)
+        let mut failing_ci = waiting.clone();
+        failing_ci.failing_checks.push(PullRequestCheckRun {
+            name: "CI / test".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            check_run_id: Some(1),
+            workflow_run_id: Some(1),
+            is_actions_job: true,
+            details_url: String::new(),
+            workflow_name: "CI".into(),
+            bucket: "fail".into(),
+        });
+        let err = evaluate_preflight_gate(&failing_ci, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("CI / test"), "{err}");
+
+        // 5. Failed local ci_local note
+        let mut failed_local = waiting.clone();
+        failed_local.ci_note.status = "failed".into();
+        let err = evaluate_preflight_gate(&failed_local, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("ci_local"), "{err}");
+
+        // 6. Merge conflict
+        let mut conflict = waiting.clone();
+        conflict.mergeability.state = "conflict".into();
+        conflict.mergeability.conflict_paths = vec!["src/lib.rs".into()];
+        conflict.mergeability.conflict_paths_total = 1;
+        let err = evaluate_preflight_gate(&conflict, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("conflict"), "{err}");
+
+        // 7. Non-clean mergeability ("unknown")
+        let mut unknown_merge = waiting.clone();
+        unknown_merge.mergeability.state = "unknown".into();
+        assert!(
+            evaluate_preflight_gate(&unknown_merge, &policy, &auto_action, false, None).is_err()
+        );
+
+        // 8. Draft PR (structural blocker)
+        let mut draft = waiting.clone();
+        draft
+            .blockers
+            .push("Pull request is still marked as draft".into());
+        let err = evaluate_preflight_gate(&draft, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("draft"), "{err}");
+
+        // 9. Non-open PR (structural blocker)
+        let mut closed = waiting.clone();
+        closed.blockers.push("Pull request state is CLOSED".into());
+        let err = evaluate_preflight_gate(&closed, &policy, &auto_action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("CLOSED"), "{err}");
     }
 
     #[test]

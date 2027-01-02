@@ -46,7 +46,7 @@
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { isCaseInsensitiveFs } from "../repos/paths";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
@@ -150,8 +150,16 @@
   let showCampaigns = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
+  let prevForgeRepoPath: string | null | undefined = undefined;
   $effect(() => {
     if (forgeImportOpen) forgeImportMounted = true;
+  });
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (prevForgeRepoPath !== undefined && prevForgeRepoPath !== repo) {
+      forgeImportOpen = false;
+    }
+    prevForgeRepoPath = repo;
   });
 
   let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
@@ -3812,17 +3820,19 @@
   />
 {/if}
 {#if forgeImportMounted}
-  <LazyMount
-    load={loadForgeImportModal}
-    name="Import Issues"
-    props={{
-      isOpen: forgeImportOpen,
-      initialTab: "trackers",
-      repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
-      onClose: () => (forgeImportOpen = false),
-      onImported: () => void loadBoard(),
-    }}
-  />
+  {#key $currentRepoPath ?? ""}
+    <LazyMount
+      load={loadForgeImportModal}
+      name="Import Issues"
+      props={{
+        isOpen: forgeImportOpen,
+        initialTab: "trackers",
+        repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
+        onClose: () => (forgeImportOpen = false),
+        onImported: () => void loadBoard(),
+      }}
+    />
+  {/key}
 {/if}
 
 <style>

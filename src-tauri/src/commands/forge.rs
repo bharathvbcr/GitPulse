@@ -49,6 +49,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
         releases_truncated: false,
         warnings: Vec::new(),
         remotes: Vec::new(),
+        forge_kind: crate::github::forge::ForgeKind::GitHub,
+        capabilities: crate::github::forge::ForgeCapabilities::github(),
     })
 }
 
@@ -317,6 +319,30 @@ pub async fn cmd_github_manvi_review(
     off_thread(move || {
         crate::github::manvi_review::review_pull_request(
             &workbench, &repo_path, number, &head_oid, consent, &confirmed,
+        )
+    })
+    .await
+}
+
+/// Has Manvi review a local `base..head` branch range before opening a pull
+/// request. Enforces the same opt-in setting, policy lock, egress consent,
+/// model confirmation, and secret scan as [`cmd_github_manvi_review`].
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_manvi_review_branch(
+    repo_path: String,
+    base_ref: String,
+    head_ref: String,
+    title: String,
+    body: String,
+    consent: bool,
+    confirmed: crate::github::manvi_review::ManviReviewTarget,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_review::ManviReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_review::review_local_branch(
+            &workbench, &repo_path, &base_ref, &head_ref, &title, &body, consent, &confirmed,
         )
     })
     .await
@@ -680,6 +706,252 @@ pub async fn cmd_github_pr_viewed_files(
     off_thread(move || crate::github::fetch_pull_request_viewed_files(&repo_path, number)).await
 }
 
+/// Verifies that the non-GitHub forge repository shown on screen still matches
+/// the checkout's active non-GitHub remote, mirroring `shown_github_remote`.
+fn verify_shown_non_github_forge(
+    repo: &crate::github::forge::ForgeRepoRef,
+    shown: &str,
+) -> Result<(), CommandError> {
+    let shown = shown.trim();
+    let expected_full = format!("{}/{}", repo.host, repo.full_path);
+    let expected_owner_name = format!("{}/{}/{}", repo.host, repo.owner, repo.name);
+    if shown.is_empty() {
+        return Err(CommandError::plain(format!(
+            "Waylode doesn't know which {} repository this page was showing, so nothing was sent. Refresh and try again.",
+            repo.kind.label()
+        )));
+    }
+    if !expected_full.eq_ignore_ascii_case(shown)
+        && !expected_owner_name.eq_ignore_ascii_case(shown)
+    {
+        return Err(CommandError::plain(format!(
+            "This page shows {shown}, but this checkout's {} repository is now {expected_full}, so nothing was sent. Refresh and try again.",
+            repo.kind.label()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves the local source branch for creating a non-GitHub PR/MR.
+fn resolve_non_github_source_branch(
+    repo_path: &str,
+    head: Option<&str>,
+) -> Result<String, CommandError> {
+    if let Some(branch) = head.map(str::trim).filter(|b| !b.is_empty()) {
+        return Ok(branch.to_string());
+    }
+    crate::engine::GitReader::current_branch(repo_path)?.ok_or_else(|| {
+        CommandError::plain("Check out a local branch before opening a pull or merge request.")
+    })
+}
+
+/// Executes a write action on a non-GitHub forge (GitLab/Bitbucket) with the
+/// same `PrCoordinator` preflight gates, live head SHA verification, and policy
+/// gate checks used by GitHub actions.
+fn run_non_github_pr_action(
+    repo_path: &str,
+    repo: &crate::github::forge::ForgeRepoRef,
+    action: &crate::github::PrAction,
+    shown_repository: &str,
+) -> Result<Guarded<String>, CommandError> {
+    verify_shown_non_github_forge(repo, shown_repository)?;
+    let provider = crate::github::forge::non_github_provider(repo.kind)?;
+    let caps = provider.capabilities();
+    let coordinator = crate::github::PrCoordinator::for_repo(repo_path);
+
+    let (policy, output) = match action {
+        crate::github::PrAction::Create {
+            title,
+            body,
+            base,
+            draft,
+            override_preflight,
+            override_reason,
+            head,
+            labels,
+            ..
+        } => {
+            if !caps.create {
+                return Err(CommandError::plain(format!(
+                    "{} does not support creating {}s yet.",
+                    repo.kind.label(),
+                    repo.kind.pr_noun().to_ascii_lowercase()
+                )));
+            }
+            let source_branch = resolve_non_github_source_branch(repo_path, head.as_deref())?;
+            coordinator.enforce_create_gate(
+                repo_path,
+                &crate::github::PrCreateGate {
+                    head_ref: Some(&source_branch),
+                    base_ref: base,
+                    base_source: BaseSource::Read,
+                    is_draft: *draft,
+                    override_preflight: *override_preflight,
+                    override_reason: override_reason.as_deref(),
+                },
+            )?;
+            let argv = crate::github::forge::forge_create_pr_argv(repo, &source_branch, base)?;
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(repo_path, &words)?;
+            let created = provider.create_pull_request(
+                repo,
+                &crate::github::forge::ForgeCreatePrInput {
+                    title: title.clone(),
+                    body: body.clone(),
+                    source_branch,
+                    target_branch: base.clone(),
+                    draft: *draft,
+                    labels: labels.clone(),
+                },
+            )?;
+            (policy, created.url)
+        }
+        crate::github::PrAction::Review {
+            number,
+            verdict,
+            body,
+            commit_id,
+            comments,
+        } => match verdict {
+            // Sent as a plain note, either would look done and not be.
+            crate::github::PrReviewVerdict::RequestChanges => {
+                return Err(CommandError::plain(format!(
+                    "Requesting changes is not supported on {} yet, so nothing was sent.",
+                    repo.kind.label()
+                )));
+            }
+            _ if !comments.is_empty() => {
+                return Err(CommandError::plain(format!(
+                    "Inline comments are not supported on {} yet, so nothing was sent.",
+                    repo.kind.label()
+                )));
+            }
+            crate::github::PrReviewVerdict::Approve => {
+                if !caps.approve {
+                    return Err(CommandError::plain(format!(
+                        "{} does not support approving {}s yet.",
+                        repo.kind.label(),
+                        repo.kind.pr_noun().to_ascii_lowercase()
+                    )));
+                }
+                let expected_sha = commit_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::plain(format!(
+                            "Refusing to approve {} #{number} without a reviewed head commit SHA.",
+                            repo.kind.pr_noun().to_ascii_lowercase()
+                        ))
+                    })?;
+                // Verify live head SHA before asking the policy gate, mirroring
+                // GitHub's `ensure_approval_head` so a moved head leaves no gate record.
+                let live_detail = provider.view_pull_request(repo, *number)?;
+                if live_detail.head_oid.trim().is_empty()
+                    || !live_detail.head_oid.eq_ignore_ascii_case(expected_sha)
+                {
+                    return Err(CommandError::plain(format!(
+                        "{} #{number} head moved to {} (expected {}); refresh and review the new commits before approving.",
+                        repo.kind.pr_noun(),
+                        live_detail.head_oid.get(..7).unwrap_or("an unknown commit"),
+                        expected_sha.get(..7).unwrap_or(expected_sha),
+                    )));
+                }
+                let argv = crate::github::forge::forge_approve_pr_argv(repo, *number)?;
+                let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(repo_path, &words)?;
+                // The note is judged before the approval is sent, so a refused
+                // note does not leave an approval behind.
+                let with_note = !body.trim().is_empty();
+                if with_note {
+                    crate::github::forge::validate_forge_note_body(body)?;
+                    let note_argv = crate::github::forge::forge_post_note_argv(repo, *number)?;
+                    let note_words: Vec<&str> = note_argv.iter().map(String::as_str).collect();
+                    guard(repo_path, &note_words)?;
+                }
+                let mut output = provider.approve_pull_request(repo, *number, expected_sha)?;
+                if with_note {
+                    // Approved already: a note that failed must not read as no approval.
+                    match provider.post_note(repo, *number, body) {
+                        Ok(_) => output.push_str(" (with note)"),
+                        Err(err) => output
+                            .push_str(&format!(" (the note was not posted: {})", err.message())),
+                    }
+                }
+                (policy, output)
+            }
+            crate::github::PrReviewVerdict::Comment => {
+                crate::github::forge::validate_forge_note_body(body)?;
+                let argv = crate::github::forge::forge_post_note_argv(repo, *number)?;
+                let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(repo_path, &words)?;
+                let receipt = provider.post_note(repo, *number, body)?;
+                (policy, receipt.url.unwrap_or(receipt.id))
+            }
+        },
+        crate::github::PrAction::Comment { number, body } => {
+            crate::github::forge::validate_forge_note_body(body)?;
+            let argv = crate::github::forge::forge_post_note_argv(repo, *number)?;
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(repo_path, &words)?;
+            let receipt = provider.post_note(repo, *number, body)?;
+            (policy, receipt.url.unwrap_or(receipt.id))
+        }
+        crate::github::PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            head_oid,
+            override_preflight,
+            override_reason,
+        } => {
+            if !caps.merge {
+                return Err(CommandError::plain(format!(
+                    "{} does not support merging {}s yet.",
+                    repo.kind.label(),
+                    repo.kind.pr_noun().to_ascii_lowercase()
+                )));
+            }
+            let expected_sha = head_oid.trim();
+            if expected_sha.is_empty() {
+                return Err(CommandError::plain(format!(
+                    "Refusing to merge {} #{number} without a reviewed head commit SHA.",
+                    repo.kind.pr_noun().to_ascii_lowercase()
+                )));
+            }
+            coordinator.enforce_merge_gate(
+                repo_path,
+                *number,
+                expected_sha,
+                *override_preflight,
+                override_reason.as_deref(),
+            )?;
+            let argv = crate::github::forge::forge_merge_pr_argv(repo, *number)?;
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(repo_path, &words)?;
+            let output = provider.merge_pull_request(
+                repo,
+                *number,
+                &crate::github::forge::ForgeMergePrInput {
+                    head_oid: expected_sha.to_string(),
+                    method: *method,
+                    delete_branch: *delete_branch,
+                },
+            )?;
+            (policy, output)
+        }
+        _ => {
+            return Err(CommandError::plain(format!(
+                "This action is not supported on {} yet.",
+                repo.kind.label()
+            )));
+        }
+    };
+
+    crate::lappi::pr_triage::record_pr_triage_outcome(repo_path, action);
+    Ok(Guarded { policy, output })
+}
+
 /// Creates, reviews, comments on, edits, answers review threads of, closes,
 /// reopens, updates or merges a pull request through gh. Each is published on
 /// GitHub, so the frontend confirms first; the reader's own viewed mark on a
@@ -694,6 +966,13 @@ pub async fn cmd_github_pr_action(
     repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if crate::github::discover_github_remote(&repo_path)?.is_none() {
+            if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+                if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                    return run_non_github_pr_action(&repo_path, &named.repo, &action, &repository);
+                }
+            }
+        }
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let mut created_from = None;
         let argv = match &action {
@@ -838,6 +1117,53 @@ pub async fn cmd_github_pr_create_check(
     base_in_stack: Option<bool>,
 ) -> Result<(), IpcError> {
     off_thread(move || {
+        if crate::github::discover_github_remote(&repo_path)?.is_none() {
+            if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+                if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                    verify_shown_non_github_forge(&named.repo, &repository)?;
+                    let provider = crate::github::forge::non_github_provider(named.repo.kind)?;
+                    if !provider.capabilities().create {
+                        return Err(CommandError::plain(format!(
+                            "{} does not support creating {}s yet.",
+                            named.repo.kind.label(),
+                            named.repo.kind.pr_noun().to_ascii_lowercase()
+                        )));
+                    }
+                    let crate::github::PrAction::Create {
+                        base,
+                        draft,
+                        override_preflight,
+                        override_reason,
+                        head,
+                        ..
+                    } = &action
+                    else {
+                        return Err("Only a new pull request is checked before it is sent".into());
+                    };
+                    let branch = resolve_non_github_source_branch(&repo_path, head.as_deref())?;
+                    crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
+                        &repo_path,
+                        &crate::github::PrCreateGate {
+                            head_ref: Some(&branch),
+                            base_ref: base,
+                            base_source: if base_is_pushed {
+                                BaseSource::Local
+                            } else {
+                                BaseSource::Read
+                            },
+                            is_draft: *draft,
+                            override_preflight: *override_preflight,
+                            override_reason: override_reason.as_deref(),
+                        },
+                    )?;
+                    let argv =
+                        crate::github::forge::forge_create_pr_argv(&named.repo, &branch, base)?;
+                    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    guard(&repo_path, &words)?;
+                    return Ok(());
+                }
+            }
+        }
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let check_base = |base: &str| match base_remote.as_deref() {
             None if !base_in_stack.unwrap_or(false) => Ok(()),

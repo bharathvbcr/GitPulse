@@ -186,8 +186,8 @@ describe("GitHubPanel's pull requests", () => {
     expect(source.indexOf("takePullRequestFocus(repo)")).toBeGreaterThan(source.indexOf("void loadFor(repo, false);"));
   });
 
-  it("offers one New pull request, and names the browser one for what it does", () => {
-    expect(source.match(/New pull request\s*</g)).toHaveLength(1);
+  it("offers one New pull/merge request button, and names the browser one for what it does", () => {
+    expect(source.match(/New \{prNounLower\}\s*</g)).toHaveLength(1);
     expect(source).toContain("Compare on GitHub");
   });
 
@@ -234,6 +234,18 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
     expect(source).toContain("<PrOrchestrationPanel");
     expect(source).toContain("sharedPrOrder={prOrder}");
     expect(source).toContain("onRefreshPrOrder={loadPrOrder}");
+  });
+
+  it("keys PrOrchestrationPanel on $currentRepoPath and guards onExecuted against repository switches", () => {
+    const mountSite = source.slice(
+      source.indexOf('data-testid="repo-merge-queue-orchestration"'),
+      source.indexOf("</div>", source.indexOf('data-testid="repo-merge-queue-orchestration"')),
+    );
+    expect(mountSite).toContain("{#key $currentRepoPath}");
+    expect(mountSite).toContain("{/key}");
+    expect(mountSite).toContain("onExecuted={(message, executedRepo) => {");
+    expect(mountSite).toContain("if ($repoStore.currentPath !== executedRepo) return;");
+    expect(mountSite).toContain("void reloadThenNotice(message);");
   });
 
   it("wires batch PR triage, risk chips, risk sorting, and pre-creation branch triage", () => {

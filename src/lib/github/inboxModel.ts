@@ -29,3 +29,46 @@ export function groupReviewRequests(rows: readonly ReviewRequest[]): ReviewReque
   }
   return [...groups].map(([repoSlug, grouped]) => ({ repoSlug, rows: grouped }));
 }
+
+export interface ReviewRequestOpenActions {
+  readonly openPullRequest: (number: number, options: { repoPath: string; url: string }) => Promise<unknown>;
+  readonly openExternal: (url: string) => Promise<unknown>;
+}
+
+/**
+ * Open checkout paths with the active repository first so `checkoutsByRepository`
+ * prefers the current checkout when two open tabs belong to the same repository.
+ */
+export function openCheckoutPaths(
+  currentPath: string | null,
+  openTabs: readonly { readonly path: string }[],
+): string[] {
+  const open = openTabs.map((tab) => tab.path);
+  return currentPath ? [currentPath, ...open.filter((path) => path !== currentPath)] : open;
+}
+
+/** The local checkout path for a review request's repository, matched case-insensitively. */
+export function checkoutForReviewRequest(
+  row: Pick<ReviewRequest, "repo_slug">,
+  checkouts: ReadonlyMap<string, string>,
+): string | null {
+  return checkouts.get(row.repo_slug.toLowerCase()) ?? null;
+}
+
+/**
+ * Opens a review request inside Waylode when a local checkout matches its
+ * repository; otherwise opens its GitHub URL directly so `openPullRequest`
+ * never falls back to an unrelated active checkout.
+ */
+export async function openReviewRequest(
+  row: Pick<ReviewRequest, "number" | "repo_slug" | "url">,
+  checkouts: ReadonlyMap<string, string>,
+  actions: ReviewRequestOpenActions,
+): Promise<void> {
+  const localPath = checkoutForReviewRequest(row, checkouts);
+  if (localPath) {
+    await actions.openPullRequest(row.number, { repoPath: localPath, url: row.url });
+    return;
+  }
+  await actions.openExternal(row.url);
+}

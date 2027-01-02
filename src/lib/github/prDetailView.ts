@@ -114,18 +114,85 @@ export function detailBlocksMerge(
   return branchProtectionBlocks(detail.merge_state, detail.review_decision, null);
 }
 
-/** Whether preflight, run for `headOid`, says this must not be merged without an override. */
+/**
+ * Whether preflight, run for `headOid`, says this must not be merged without an override.
+ *
+ * Mirrors the fail-closed backend merge gate (`evaluate_preflight_gate`), which
+ * blocks any non-`"clean"` mergeability state (including `"unknown"`) and any
+ * report whose `merge_gate_passes` is `false`.
+ */
 export function preflightBlocks(preflight: PrPreflightReport, headOid: string): boolean {
   if (preflight.head_oid !== "" && preflight.head_oid !== headOid) return true;
   // The host applies the repository's gate policy; what it lets through is advisory.
   if (preflight.merge_gate_passes === true) return false;
+  if (preflight.merge_gate_passes === false) return true;
   return (
-    preflight.verdict === "blocked" ||
-    preflight.mergeability.state === "conflict" ||
+    (preflight.verdict !== "ready" && preflight.verdict !== "warn") ||
+    preflight.mergeability?.state !== "clean" ||
     preflight.failing_checks.length > 0 ||
     preflight.ci_note.status === "failed" ||
     branchProtectionBlocks(preflight.merge_state, preflight.review_decision, preflight.branch_protection)
   );
+}
+
+/**
+ * Whether the loaded PR detail itself has a hard blocker that GitHub
+ * auto-merge cannot wait out (conflicts or requested changes). Waiting states
+ * like BLOCKED, BEHIND, or REVIEW_REQUIRED do not block enabling auto-merge.
+ */
+export function detailBlocksAutoMerge(
+  detail: Pick<PullRequestDetail, "mergeable" | "merge_state" | "review_decision">,
+  preflight: PrPreflightReport | null = null,
+): boolean {
+  const mergeable = detail.mergeable.trim().toUpperCase();
+  const mergeState = detail.merge_state.trim().toUpperCase();
+  if (mergeable === "CONFLICTING" || mergeState === "DIRTY") return true;
+  if (
+    preflight?.auto_merge_gate_passes === true &&
+    preflight.merge_state === detail.merge_state &&
+    preflight.review_decision === detail.review_decision
+  ) {
+    return false;
+  }
+  return detail.review_decision.trim().toUpperCase() === "CHANGES_REQUESTED";
+}
+
+/**
+ * Whether preflight, run for `headOid`, blocks enabling GitHub auto-merge
+ * without an override. Trusts `auto_merge_gate_passes` for matching head, and
+ * otherwise blocks only on hard blockers rather than branch-protection waiting
+ * states.
+ */
+export function preflightBlocksAutoMerge(preflight: PrPreflightReport, headOid: string): boolean {
+  if (preflight.head_oid !== "" && preflight.head_oid !== headOid) return true;
+  if (preflight.auto_merge_gate_passes === true) return false;
+  if (preflight.auto_merge_gate_passes === false) return true;
+  const ms = (preflight.merge_state ?? "").trim().toUpperCase();
+  const rd = (preflight.review_decision ?? "").trim().toUpperCase();
+  return (
+    (preflight.verdict !== "ready" && preflight.verdict !== "warn") ||
+    preflight.mergeability.state !== "clean" ||
+    preflight.failing_checks.length > 0 ||
+    preflight.ci_note.status === "failed" ||
+    ms === "DIRTY" ||
+    rd === "CHANGES_REQUESTED"
+  );
+}
+
+/**
+ * Explains why an unverified/unknown local preflight blocks merge so the UI can
+ * tell the reviewer why Merge is disabled and why Override preflight is offered.
+ */
+export function preflightUnknownMergeabilityReason(preflight: PrPreflightReport): string | null {
+  if (preflight.merge_gate_passes === true) return null;
+  const state = preflight.mergeability?.state;
+  const unverifiedState = state !== "clean" && state !== "conflict";
+  if (preflight.verdict !== "unknown" && !unverifiedState) return null;
+  const detail = preflight.mergeability?.reason?.trim();
+  const stateLabel = state && state !== "clean" ? state : "unknown";
+  return detail
+    ? `Local preflight could not verify mergeability (${stateLabel}: ${detail}). Re-run preflight or check "Override preflight" to merge.`
+    : `Local preflight could not verify mergeability (${stateLabel}). Re-run preflight or check "Override preflight" to merge.`;
 }
 
 /**

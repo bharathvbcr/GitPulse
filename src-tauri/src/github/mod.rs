@@ -316,6 +316,16 @@ pub struct GitHubContext {
     /// remotes for more than one GitHub repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<GitHubRemoteOption>,
+    /// Which Git hosting forge this context belongs to (`git_hub`, `git_lab`, `bitbucket`).
+    #[serde(default = "default_forge_kind_github")]
+    pub forge_kind: forge::ForgeKind,
+    /// Lifecycle operations supported by the active forge provider.
+    #[serde(default = "forge::ForgeCapabilities::github")]
+    pub capabilities: forge::ForgeCapabilities,
+}
+
+fn default_forge_kind_github() -> forge::ForgeKind {
+    forge::ForgeKind::GitHub
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -4938,12 +4948,20 @@ pub(crate) fn fetch_pr_branch_protection(
     }
 }
 
-/// Reads one pull request with `gh pr view`. Read-only, like the listings.
+/// Reads one pull request with `gh pr view`, or via the active non-GitHub
+/// [`forge::ForgeProvider`] when the checkout has a GitLab or Bitbucket remote.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    if discover_github_remote(repo_path)?.is_none() {
+        if let Some(named) = forge::discover_named_forge_remote(repo_path)? {
+            if named.repo.kind != forge::ForgeKind::GitHub {
+                return forge::view_non_github_pr(&named.repo, number);
+            }
+        }
+    }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
@@ -6223,11 +6241,22 @@ fn parse_pr_head_oid(stdout: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Fetches the unified diff for one pull request via `gh pr diff`, or via the
+/// active non-GitHub [`forge::ForgeProvider`] for GitLab/Bitbucket remotes.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if discover_github_remote(repo_path)?.is_none() {
+        if let Some(named) = forge::discover_named_forge_remote(repo_path)? {
+            if named.repo.kind != forge::ForgeKind::GitHub {
+                return forge::fetch_non_github_pr_diff(&named.repo, number);
+            }
+        }
+    }
     let mut diff = parse_pr_diff(number, &read_pull_request_diff(repo_path, number)?);
     // After the patch, never before: a push between the two then shows as a
     // newer head here, not as an old head vouching for a newer patch. It can
@@ -8784,6 +8813,13 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
     } = match discover_named_github_remote(repo_path) {
         Ok(Some(r)) => r,
         Ok(None) => {
+            if let Ok(Some(named_forge)) = forge::discover_named_forge_remote(repo_path) {
+                if named_forge.repo.kind != forge::ForgeKind::GitHub {
+                    let mut ctx = forge::load_non_github_forge_context(&named_forge.repo);
+                    ctx.remote_name = named_forge.remote_name;
+                    return ctx;
+                }
+            }
             return GitHubContext {
                 available: false,
                 cli_present,
@@ -8810,6 +8846,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
                 remotes: Vec::new(),
+                forge_kind: forge::ForgeKind::GitHub,
+                capabilities: forge::ForgeCapabilities::github(),
             };
         }
         Err(e) => {
@@ -8839,6 +8877,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
                 remotes: Vec::new(),
+                forge_kind: forge::ForgeKind::GitHub,
+                capabilities: forge::ForgeCapabilities::github(),
             };
         }
     };
@@ -8870,6 +8910,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             error: Some(reason),
             warnings: Vec::new(),
             remotes: Vec::new(),
+            forge_kind: forge::ForgeKind::GitHub,
+            capabilities: forge::ForgeCapabilities::github(),
         };
     }
 
@@ -9031,6 +9073,8 @@ fn assemble_github_context(
         error: error.map(CommandError::into_message),
         warnings,
         remotes: Vec::new(),
+        forge_kind: forge::ForgeKind::GitHub,
+        capabilities: forge::ForgeCapabilities::github(),
     }
 }
 

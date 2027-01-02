@@ -3,6 +3,12 @@
 
 <script lang="ts">
   import { preflightForMerge, type MergePreflight } from "./mergePreflight";
+  import {
+    defaultForgeCapabilities,
+    forgeKindLabel,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../../forge/client";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -84,14 +90,26 @@
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
   import { afterPrEditSaved, announcePrEditSaved, beginPrEditSave, onPrEditSaved, samePrEditText } from "../../github/prEditDraft";
+  import type { AiReviewSeverity } from "../../diff/aiReview";
+  import { filterManviFindings } from "../../diff/manviFindings";
+  import {
+    findingPlace,
+    formatManviReviewComment,
+    manviFindingAgentMessage,
+    type ManviReview,
+    type ManviReviewFinding,
+  } from "../../github/manviReview";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
     checksSummary,
+    detailBlocksAutoMerge,
     detailBlocksMerge,
     newCommitsArrived,
     patchHeadState,
     preflightBlocks,
+    preflightBlocksAutoMerge,
+    preflightUnknownMergeabilityReason,
     type CheckRow,
   } from "../../github/prDetailView";
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
@@ -162,6 +180,8 @@
     initialTab = undefined,
     listHeadOid = undefined,
     showTitle = false,
+    forgeKind = "git_hub",
+    capabilities = undefined,
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
@@ -186,6 +206,10 @@
     listHeadOid?: string;
     /** Set when it stands without the list row that already carries its title. */
     showTitle?: boolean;
+    /** Active forge kind (`git_hub`, `git_lab`, `bitbucket`). */
+    forgeKind?: ForgeKind;
+    /** Capability matrix declared by the active forge provider. */
+    capabilities?: ForgeCapabilities;
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -210,6 +234,9 @@
      */
     revision?: string;
   } = $props();
+
+  const effectiveCapabilities = $derived(capabilities ?? defaultForgeCapabilities(forgeKind));
+  const isGitHub = $derived(forgeKind === "git_hub");
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
   let detail = $state<PullRequestDetail | null>(null);
@@ -245,6 +272,21 @@
   let checkActionNotice = $state<string | null>(null);
   let checkActionError = $state<string | null>(null);
   let annotationJumpTarget = $state<DiffJumpTarget | null>(null);
+  let manviReview = $state<ManviReview | null>(null);
+  let manviDismissedIds = $state<Set<string>>(new Set());
+  let manviSeverityFilter = $state<AiReviewSeverity | "all">("all");
+  let manviPersonaFilter = $state<string>("all");
+
+  const visibleManviFindings = $derived(
+    manviReview
+      ? filterManviFindings(
+          manviReview.findings,
+          manviDismissedIds,
+          manviSeverityFilter,
+          manviPersonaFilter,
+        )
+      : [],
+  );
   /** One pull request's diagnostics; replaced when the detail shows another. */
   let diagnosticsScope = createAsyncGuard();
   let showPassing = $state(false);
@@ -476,6 +518,35 @@
     selectTab("files");
   }
 
+  function dismissManviFinding(id: string) {
+    const next = new Set(manviDismissedIds);
+    next.add(id);
+    manviDismissedIds = next;
+  }
+
+  function postManviFindingToReview(finding: ManviReviewFinding) {
+    const place = findingPlace(finding);
+    if (!place || !canPostFinding) return;
+    addPrComment({
+      filePath: place.path,
+      startLine: place.line,
+      endLine: place.line,
+      side: "new",
+      snippet: finding.quote || "",
+      note: formatManviReviewComment(finding),
+    });
+    toastStore.success("Queued Manvi finding as a draft review comment.");
+  }
+
+  async function sendManviFindingToAgent(finding: ManviReviewFinding) {
+    if (!detail) return;
+    const text = manviFindingAgentMessage(
+      { number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid },
+      finding,
+    );
+    await handOver(text, "terminal");
+  }
+
   async function runCheckAction(action: CheckAction) {
     if (busyCheckAction || busy || locked || !detail) return;
     const from = detailKey;
@@ -549,6 +620,7 @@
   }
 
   function toggleCheckDiagnostics(row: CheckRow) {
+    if (!effectiveCapabilities.check_logs) return;
     if (expandedCheckKey === row.key) {
       expandedCheckKey = null;
       return;
@@ -576,7 +648,7 @@
         listHeadAtRead = listHead;
         if (next.state === "OPEN") {
           void loadPreflight();
-          if (sharedPrOrder === undefined) {
+          if (isGitHub && sharedPrOrder === undefined) {
             void loadPrOrder();
           }
         }
@@ -646,6 +718,10 @@
     checkActionNotice = null;
     checkActionError = null;
     annotationJumpTarget = null;
+    manviReview = null;
+    manviDismissedIds = new Set();
+    manviSeverityFilter = "all";
+    manviPersonaFilter = "all";
     preflight = null;
     preflightError = null;
     prOrder = null;
@@ -658,6 +734,20 @@
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
     };
+  });
+
+  // Clear Manvi review and dismissed IDs whenever the PR head commit changes.
+  $effect(() => {
+    const currentHead = detail?.head_oid;
+    if (!currentHead) return;
+    untrack(() => {
+      if (manviReview && manviReview.head_oid !== currentHead) {
+        manviReview = null;
+        manviDismissedIds = new Set();
+        manviSeverityFilter = "all";
+        manviPersonaFilter = "all";
+      }
+    });
   });
 
   // A moved listing revision reloads in place: no reset of the open tab, the
@@ -717,10 +807,20 @@
   );
   const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
   const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail, preflight)));
+  const autoMergeBlocked = $derived(
+    (preflight !== null && detail !== null && preflightBlocksAutoMerge(preflight, detail.head_oid)) ||
+      (detail !== null && detailBlocksAutoMerge(detail, preflight)),
+  );
   /** Overriding is offered when preflight/branch protection said no, and when preflight could not say anything. */
   const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));
   const mergeDisabled = $derived(
     busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight),
+  );
+  const autoMergeDisabled = $derived(
+    busy || locked || Boolean(detail?.is_draft) || (autoMergeBlocked && !overridePreflight),
+  );
+  const unknownMergeabilityReason = $derived(
+    preflightBlocked && preflight ? preflightUnknownMergeabilityReason(preflight) : null,
   );
   const branchProtectionChecklist = $derived(
     detail ? buildBranchProtectionChecklist(detail, preflight) : null,
@@ -888,14 +988,21 @@
     }
     const hasStaleHead =
       Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
-    const isBlocked = latestPreflight !== null && preflightBlocks(latestPreflight, target.headOid);
+    const isBlocked =
+      latestPreflight !== null &&
+      (when === "auto"
+        ? preflightBlocksAutoMerge(latestPreflight, target.headOid)
+        : preflightBlocks(latestPreflight, target.headOid));
     if (isBlocked && !overridePreflight) {
+      const actionLabel = when === "auto" ? "auto-merge" : "merge";
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
-        actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
+      } else if (latestPreflight && preflightUnknownMergeabilityReason(latestPreflight)) {
+        actionError = `Preflight blocked ${actionLabel}: ${preflightUnknownMergeabilityReason(latestPreflight)}`;
       } else {
-        actionError = `Preflight blocked merge: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
+        actionError = `Preflight blocked ${actionLabel}: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
       }
       return;
     }
@@ -911,6 +1018,15 @@
     else void run({ kind: "merge", ...pinned, delete_branch: deleteBranch }, `Merged #${target.number}.`);
   }
   const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
+  const visibleTabs = $derived<readonly PullRequestTab[]>(
+    TABS.filter((id) =>
+      id === "conversation"
+        ? effectiveCapabilities.inline_threads
+        : id === "files"
+          ? effectiveCapabilities.view_diff
+          : true,
+    ),
+  );
   /** Unique per instance: a pinned detail can stand beside the same number's row. */
   const uid = $props.id();
   const tabGroup = $derived(`pr-${number}-${uid}`);
@@ -918,6 +1034,13 @@
   let tablist = $state<HTMLElement | null>(null);
   /** The conversation is read when its tab is first opened, and then kept. */
   let conversationOpened = $state(false);
+  /** The files tab stays mounted after first open so AI and Manvi reviews survive tab switches. */
+  let filesOpened = $state(false);
+  /**
+   * Counts the visits to the files tab. The diff is made anew on each: its thread
+   * cards read a reply draft once, and the conversation's cards write the same ones.
+   */
+  let filesVisit = $state(0);
   /** Comments GitHub hides that the reader opened, by id. */
   const shownHidden = new SvelteSet<string>();
 
@@ -1088,6 +1211,8 @@
           ? patchHeadState(diff.head_oid, detail.head_oid)
           : "unknown",
   );
+  /** A comment can only be placed on the whole diff of the commit on screen. */
+  const canPostFinding = $derived(effectiveCapabilities.inline_threads && Boolean(diff || prFiles) && patchHead !== "other" && !diffLoading && !rangeFiles);
   /** Read from checks of the commit the files are of: after a push, the old ones name other lines. */
   const loadedAnnotations = $derived(
     patchHead === "other"
@@ -1105,6 +1230,7 @@
   }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
+    if (!effectiveCapabilities.inline_threads) return;
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
 
@@ -1194,6 +1320,7 @@
   }
 
   async function loadThreads(force = false) {
+    if (!effectiveCapabilities.inline_threads) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key && threads !== null) return;
     threadsGuard?.cancel();
@@ -1216,6 +1343,7 @@
 
   /** Reads the viewed marks of the head on screen; a moved head starts over with its own. */
   function loadViewed() {
+    if (!isGitHub) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (viewedKey === key) return;
     viewedSync?.dispose();
@@ -1241,6 +1369,7 @@
   }
 
   async function loadCommits() {
+    if (!isGitHub) return;
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (commitsLoadedKey === key) return;
     commitsGuard?.cancel();
@@ -1392,10 +1521,11 @@
       } catch (error) {
         // GitHub refuses a very large diff as a whole and still lists its files.
         if (!guard.isLive()) return;
+        if (!isGitHub) throw error;
         firstPage = await readFilesPage(1).catch(() => null);
         if (!firstPage?.files.length) throw error;
       }
-      if (next?.truncated && guard.isLive()) {
+      if (isGitHub && next?.truncated && guard.isLive()) {
         try {
           firstPage = await readFilesPage(1);
         } catch (error) {
@@ -1504,6 +1634,7 @@
   }
 
   async function loadTimeline(options: { append?: boolean; force?: boolean; pageSize?: number } = {}) {
+    if (!effectiveCapabilities.inline_threads) return;
     const { append = false, force = false, pageSize = 25 } = options;
     if (!append && !force && (timelineLoaded || timelineLoading)) return;
     if (append && !timelineCursor) return;
@@ -1543,7 +1674,15 @@
   }
 
   function selectTab(tab: PullRequestTab) {
+    // A tab the forge does not offer leads to the overview.
+    if (!visibleTabs.includes(tab)) tab = "overview";
+    const from = activeTab;
     activeTab = tab;
+    if (tab === "files") {
+      if (from !== "files") filesVisit += 1;
+      filesOpened = true;
+      return;
+    }
     if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
@@ -1551,10 +1690,10 @@
   }
 
   function onTabKeydown(event: KeyboardEvent) {
-    const move = handleTablistKeydown(event.key, TABS.indexOf(activeTab), TABS.length);
+    const move = handleTablistKeydown(event.key, visibleTabs.indexOf(activeTab), visibleTabs.length);
     if (!move) return;
     event.preventDefault();
-    selectTab(TABS[move.index]);
+    selectTab(visibleTabs[move.index]);
     void tick().then(() => focusTabAt(tablist, move.index));
   }
 
@@ -1567,6 +1706,7 @@
     commitsGuard?.cancel();
     rangeGuard?.cancel();
     conversationOpened = false;
+    filesOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
     includeInlineComments = true;
@@ -1715,6 +1855,7 @@
       <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
         {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
       </span>
+      {#if effectiveCapabilities.check_logs}
       <button
         type="button"
         class="gp-btn"
@@ -1725,6 +1866,7 @@
       >
         {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
       </button>
+      {/if}
       {#if offers.rerun}
         {@const rerun = offers.rerun}
         <button
@@ -2017,7 +2159,7 @@
               class="gp-btn"
               data-size="sm"
               onclick={() => detail && void openWebAddress(detail.url)}
-            >Open on GitHub</button>
+            >Open on {forgeKindLabel(forgeKind)}</button>
           {/if}
         </span>
       </div>
@@ -2079,7 +2221,7 @@
       role="tablist"
       aria-label="Pull request view"
     >
-      {#each TABS as id (id)}{@render tab(id)}{/each}
+      {#each visibleTabs as id (id)}{@render tab(id)}{/each}
     </div>
     <div role="tabpanel" id={panelId(tabGroup, "conversation")} aria-labelledby="{tabGroup}-tab-conversation" hidden={activeTab !== "conversation"}>
       {#if conversationOpened}
@@ -2246,7 +2388,7 @@
       {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "files")} aria-labelledby="{tabGroup}-tab-files" hidden={activeTab !== "files"}>
-    {#if activeTab === "files"}
+    {#if filesOpened}
       <!-- Outside the diff: threads are shown nowhere else, and are read on their own. -->
       {#if threadsError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
@@ -2293,13 +2435,32 @@
           target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
           subject={`#${number}`}
         />
-        <ManviReviewSection
-          {repoPath}
-          {number}
-          headOid={detail.head_oid}
-          onJump={patchHead === "other" ? undefined : jumpToLine}
-        />
+        {#if isGitHub}
+          <ManviReviewSection
+            {repoPath}
+            {number}
+            headOid={detail.head_oid}
+            compact={Boolean(diff || prFiles) && patchHead !== "other" && !rangeFiles}
+            review={manviReview}
+            onReview={(next) => {
+              manviReview = next;
+              manviDismissedIds = new Set();
+              manviSeverityFilter = "all";
+              manviPersonaFilter = "all";
+            }}
+            dismissedIds={manviDismissedIds}
+            onDismissFinding={dismissManviFinding}
+            severityFilter={manviSeverityFilter}
+            onSeverityFilter={(next) => (manviSeverityFilter = next)}
+            personaFilter={manviPersonaFilter}
+            onPersonaFilter={(next) => (manviPersonaFilter = next)}
+            onJump={patchHead === "other" ? undefined : jumpToLine}
+            onPostFindingToReview={canPostFinding ? postManviFindingToReview : undefined}
+            onSendFindingToAgent={(finding) => void sendManviFindingToAgent(finding)}
+          />
+        {/if}
       {/if}
+      {#key filesVisit}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -2530,17 +2691,17 @@
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
-          onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}
+          onAddComment={patchHead === "other" || diffLoading || rangeFiles || !effectiveCapabilities.inline_threads ? undefined : addPrComment}
           onRemoveComment={removePrComment}
-          reviewThreads={threads?.threads ?? []}
+          reviewThreads={effectiveCapabilities.inline_threads ? (threads?.threads ?? []) : []}
           threadsBusy={busy || locked}
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
-          onReplyThread={replyToThread}
-          onResolveThread={resolveThread}
+          onReplyThread={effectiveCapabilities.inline_threads ? replyToThread : undefined}
+          onResolveThread={effectiveCapabilities.inline_threads ? resolveThread : undefined}
           onApplySuggestion={applySuggestion}
-          viewedPaths={viewedFiles?.viewed}
-          changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={rangeFiles ? undefined : (path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
+          viewedPaths={isGitHub ? viewedFiles?.viewed : undefined}
+          changedSinceViewed={isGitHub ? viewedFiles?.changed : undefined}
+          onToggleViewed={rangeFiles || !isGitHub ? undefined : (path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
@@ -2550,10 +2711,17 @@
           {rangeLoading}
           onSelectRange={(selection) => void selectCommitRange(selection)}
           annotations={loadedAnnotations}
+          manviFindings={patchHead === "other" ? [] : visibleManviFindings}
+          manviUnanchoredIds={manviReview?.unanchored_findings ?? []}
+          onDismissManviFinding={dismissManviFinding}
+          onPostManviFinding={canPostFinding ? postManviFindingToReview : undefined}
+          onSendManviFinding={(finding) => void sendManviFindingToAgent(finding)}
+          onJumpToManviFinding={jumpToLine}
           jumpTarget={annotationJumpTarget}
           onJumpHandled={() => (annotationJumpTarget = null)}
         />
       {/if}
+      {/key}
     {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "overview")} aria-labelledby="{tabGroup}-tab-overview" hidden={activeTab !== "overview"}>
@@ -2565,7 +2733,7 @@
             truncated={detail.body_truncated}
             {repoPath}
             what="description"
-            onToggleCheckbox={!detail.body_truncated ? toggleChecklistItem : undefined}
+            onToggleCheckbox={isGitHub && !detail.body_truncated ? toggleChecklistItem : undefined}
           />
         </div>
       {/key}
@@ -2658,6 +2826,11 @@
               This repository's gate policy makes these findings advisory, so Waylode does not hold the merge back.
             </div>
           {/if}
+          {#if unknownMergeabilityReason}
+            <div class="text-warn text-meta" data-testid="pr-preflight-unknown-block">
+              {unknownMergeabilityReason}
+            </div>
+          {/if}
           {#each preflight.warnings as warning, wIdx (wIdx)}
             <div class="text-warn text-meta">• {warning}</div>
           {/each}
@@ -2687,6 +2860,7 @@
         {/if}
       </div>
 
+      {#if isGitHub}
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-order-panel">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -2741,8 +2915,10 @@
           <div class="text-meta text-textMuted">Not analyzed: the open pull requests haven't been listed. Refresh to analyze them now.</div>
         {/if}
       </div>
+      {/if}
     {/if}
 
+    {#if isGitHub}
     <div class="flex flex-wrap gap-1.5">
       <button
         type="button"
@@ -2759,6 +2935,7 @@
         onclick={() => void checkoutInPlace()}
       >Checkout in place</button>
     </div>
+    {/if}
 
     <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-2" data-testid="pr-local-triage">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2877,18 +3054,25 @@
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("request_changes")}>Request changes…</button>
+          {#if effectiveCapabilities.approve}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-approve-btn" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+          {/if}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-comment-btn" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("comment")}>Comment…</button>
+          {#if isGitHub}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="pr-request-changes-btn" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("request_changes")}>Request changes…</button>
+          {/if}
         </div>
       </div>
+      {#if effectiveCapabilities.merge}
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
           <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
+            {#if isGitHub}
             <option value="rebase">rebase</option>
+            {/if}
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
@@ -2921,12 +3105,13 @@
           title={detail.is_draft
             ? "A draft cannot be merged"
             : mergeBlocked && !overridePreflight
-              ? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight"
+              ? (unknownMergeabilityReason ?? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight")
               : `Merge, pinned to ${shortHash(detail.head_oid)}`}
           onclick={() => void merge("now")}
         >Merge…</button>
       </div>
-      {#if editing}
+      {/if}
+      {#if isGitHub && editing}
         <PullRequestEditForm
           {detail}
           draftKey={editDraftKey}
@@ -2935,49 +3120,57 @@
           onCancel={() => (editing = false)}
         />
       {/if}
+      {#if isGitHub || effectiveCapabilities.update_branch}
       <div class="flex flex-wrap gap-1.5" data-testid="pr-lifecycle">
-        {#if !editing}
+        {#if isGitHub && !editing}
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => (editing = true)}>Edit</button>
         {/if}
-        {#if detail.is_draft}
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
-        {:else}
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+        {#if isGitHub}
+          {#if detail.is_draft}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
+          {:else}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+          {/if}
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
-        {#if detail.auto_merge_enabled}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="pr-auto-merge-btn"
-            disabled={busy || locked}
-            onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
-          >Disable auto-merge…</button>
-        {:else if preflight?.auto_merge_allowed}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="pr-auto-merge-btn"
-            disabled={mergeDisabled}
-            title={detail.is_draft
-              ? "Mark ready for review before enabling auto-merge"
-              : mergeDisabled
-                ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
-                : "GitHub merges it once the base branch's requirements are met"}
-            onclick={() => void merge("auto")}
-          >Enable auto-merge…</button>
+        {#if effectiveCapabilities.update_branch}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on {forgeKindLabel(forgeKind)}" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on {forgeKindLabel(forgeKind)}" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
         {/if}
-        <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+        {#if isGitHub}
+          {#if detail.auto_merge_enabled}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-auto-merge-btn"
+              disabled={busy || locked}
+              onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
+            >Disable auto-merge…</button>
+          {:else if preflight?.auto_merge_allowed}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-auto-merge-btn"
+              disabled={autoMergeDisabled}
+              title={detail.is_draft
+                ? "Mark ready for review before enabling auto-merge"
+                : autoMergeDisabled
+                  ? "Auto-merge is blocked by a conflict, failing check, requested changes, or stale head; resolve blockers or check Override preflight"
+                  : "GitHub merges it once the base branch's requirements are met"}
+              onclick={() => void merge("auto")}
+            >Enable auto-merge…</button>
+          {/if}
+          <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+        {/if}
       </div>
-      {#if preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
+      {/if}
+      {#if isGitHub && preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
         <div class="text-meta text-textMuted" data-testid="pr-auto-merge-off">
           Auto-merge is off for this repository. Its <code>.gitpulse/pr-gate-policy.json</code> can allow it.
         </div>
       {/if}
-    {:else if detail.state === "CLOSED"}
+    {:else if isGitHub && detail.state === "CLOSED"}
       <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
     </div>

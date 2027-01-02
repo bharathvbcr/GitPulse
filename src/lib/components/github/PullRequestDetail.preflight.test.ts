@@ -197,6 +197,8 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(source).toContain("busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight)");
     expect(source).toContain('data-testid="pr-merge-btn"');
     expect(source).toContain("disabled={mergeDisabled}");
+    expect(source).toContain("preflightUnknownMergeabilityReason");
+    expect(source).toContain('data-testid="pr-preflight-unknown-block"');
   });
 
   // Both run in harness/pull-requests.html, which this suite does not load.
@@ -239,10 +241,14 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(autoMergeAction.kind).toBe("enable_auto_merge");
   });
 
-  it("offers auto-merge only where the policy allows it, behind the same preflight as Merge", () => {
+  it("offers auto-merge only where the policy allows it, behind its own auto-merge gate", () => {
     expect(source).toContain("{:else if preflight?.auto_merge_allowed}");
     expect(source).toContain('onclick={() => void merge("auto")}');
     expect(source).toContain('onclick={() => void merge("now")}');
-    expect(source.match(/disabled=\{mergeDisabled\}/g)).toHaveLength(2);
+    expect(source).toContain("preflightBlocksAutoMerge");
+    expect(source).toContain("detailBlocksAutoMerge");
+    expect(source).toContain("const autoMergeDisabled = $derived(");
+    expect(source.match(/disabled=\{mergeDisabled\}/g)).toHaveLength(1);
+    expect(source.match(/disabled=\{autoMergeDisabled\}/g)).toHaveLength(1);
   });
 });
