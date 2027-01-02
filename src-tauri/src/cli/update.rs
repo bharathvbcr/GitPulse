@@ -17,10 +17,10 @@ use crate::desktop::updater::{
     collect_host_busy_workload_snapshot, compiled_updater_keyring, configured_broker_origin,
     current_updater_target, default_staging_dir, detect_install_method,
     download_and_extract_verified_suite_asset_async, download_and_stage_update_with_keyring,
-    evaluate_channel_manifest_with_keyring, fetch_and_verify_headless_suite_asset_async,
+    evaluate_channel_manifest_with_keyring, fetch_and_verify_suite_lock_async,
     headless_suite_archive_name, load_channel, local_install_id, parse_and_validate_suite_lockfile,
-    resolve_headless_suite_target_key, rollback_last_swap, stage_verified_payload,
-    updater_http_client, updates_disabled_by_policy, validate_updater_url,
+    persist_staged_suite_lock, resolve_headless_suite_target_key, rollback_last_swap,
+    stage_verified_payload, updater_http_client, updates_disabled_by_policy, validate_updater_url,
     verify_minisign_signature, ApplySwapOutcome, BusyWorkloadSnapshot, ChannelCheckMode,
     ChannelManifest, DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel,
     StagedUpdate, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION,
@@ -118,6 +118,9 @@ pub struct UpdateApplyReport {
     pub delegated_to_daemon: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// A credential broker started with the suite's pin manifest refuses the new
+    /// binaries until it is restarted.
+    pub broker_restart_needed: bool,
     pub error: Option<String>,
 }
 
@@ -147,6 +150,7 @@ impl UpdateApplyReport {
             daemon_restarted: false,
             delegated_to_daemon: None,
             daemon_version: None,
+            broker_restart_needed: false,
             error: Some(error),
         }
     }
@@ -761,6 +765,12 @@ fn emit_apply_report(report: &UpdateApplyReport, json: bool) -> i32 {
                 report.target_version
             );
         }
+        if report.broker_restart_needed {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "Restart waylode-cred-broker if it was started with --pin-manifest: it refuses the new binaries until then."
+            );
+        }
     }
     if report.ok {
         0
@@ -1358,6 +1368,7 @@ fn run_apply(
                 daemon_restarted: false,
                 delegated_to_daemon: None,
                 daemon_version: None,
+                broker_restart_needed: false,
                 error: None,
             },
             json,
@@ -1557,7 +1568,7 @@ fn run_apply(
                 .map_err(|e| UpdaterError::Network(format!("failed to create async runtime: {e}")))
                 .and_then(|rt| {
                     rt.block_on(async {
-                        let asset = fetch_and_verify_headless_suite_asset_async(
+                        let lock = fetch_and_verify_suite_lock_async(
                             &decision.validated.version,
                             std::env::consts::ARCH,
                             effective_channel,
@@ -1567,13 +1578,15 @@ fn run_apply(
                         .await?;
                         let extracted_dir = download_and_extract_verified_suite_asset_async(
                             &staging_dir,
-                            &asset,
+                            &lock.asset,
                             effective_channel,
                             custom_base,
                             None,
                         )
                         .await?;
-                        Ok((asset, extracted_dir))
+                        // A `wayloded` that makes the swap verifies them itself.
+                        persist_staged_suite_lock(&staging_dir, &lock)?;
+                        Ok((lock.asset, extracted_dir))
                     })
                 });
             match res {
@@ -1677,6 +1690,7 @@ fn run_apply(
         target_version: outcome.version,
         bin_dir: outcome.install_target,
         backup_path: Some(outcome.backup_path),
+        broker_restart_needed: outcome.broker_pins_updated,
         error: None,
         ..failed(String::new())
     };
@@ -1733,6 +1747,7 @@ fn run_apply(
                         ok: false,
                         applied: !rolled_back,
                         rolled_back,
+                        broker_restart_needed: outcome.broker_pins_updated && !rolled_back,
                         delegated_to_daemon: Some(true),
                         error: Some(format!("the suite was swapped, but {wait_err}; {story}")),
                         ..swapped(outcome)

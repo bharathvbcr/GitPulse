@@ -471,6 +471,12 @@ pub async fn cmd_updater_apply(
             .map(std::path::Path::to_path_buf)
             .ok_or_else(|| CommandError::from("the running program has no folder".to_string()))?;
         let policy = load_enterprise_policy();
+        // `staged` was read back from disk, and this app stages only signed payloads.
+        if staged.signature.trim().is_empty() {
+            return Err(CommandError::from(
+                "the staged update carries no signature".to_string(),
+            ));
+        }
         apply_staged_update_with_health_check(
             &staging_dir,
             &staged,

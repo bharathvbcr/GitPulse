@@ -113,12 +113,41 @@ fn parse_env_opt_in(raw: &str) -> bool {
 static BROKER_READER: AtomicBool = AtomicBool::new(false);
 
 /// Declares this process authorized to read scoped credentials from the
-/// per-VM ephemeral credential broker and loads + scrubs broker role token
-/// environment variables into [`Zeroizing`] memory. Called ONLY by `wayloded`
-/// and `waylode-mcp` (pinned by contract test).
+/// per-VM ephemeral credential broker, loads + scrubs broker role token
+/// environment variables into [`Zeroizing`] memory, and takes an inherited
+/// broker descriptor over, so that no child started before the first request
+/// inherits it. Called ONLY by `wayloded` and `waylode-mcp` (pinned by contract
+/// test).
 pub fn declare_broker_reader() {
     BROKER_READER.store(true, Ordering::SeqCst);
     let _ = load_and_scrub_env_tokens();
+    #[cfg(unix)]
+    if let Some(fd_raw) = env_non_empty(BROKER_FD_ENV) {
+        // A descriptor that cannot be claimed is reported by the first request.
+        let _ = unix_transport::claim_inherited_fd(&fd_raw);
+    }
+}
+
+/// Gives this process's broker access to the program `cmd` is about to replace
+/// it with: the role tokens scrubbed from the environment, and the inherited
+/// descriptor, which closes on exec otherwise. Only for a daemon that restarts
+/// itself by `exec`; this process sends nothing over the descriptor afterwards.
+#[cfg(unix)]
+pub fn hand_over_to_exec(cmd: &mut std::process::Command) {
+    let tokens = load_and_scrub_env_tokens();
+    for (key, token) in [
+        (BROKER_TOKEN_TRUST_ANCHOR_ENV, &tokens.trust_anchor),
+        (BROKER_TOKEN_CLAUDE_KEY_ENV, &tokens.claude_key),
+        (BROKER_TOKEN_FORGE_TOKEN_ENV, &tokens.forge_token),
+        (BROKER_TOKEN_ENV, &tokens.fallback),
+    ] {
+        if let Some(token) = token {
+            cmd.env(key, token.as_str());
+        }
+    }
+    if let Some(fd_raw) = env_non_empty(BROKER_FD_ENV) {
+        unix_transport::keep_inherited_fd_for_exec(&fd_raw, cmd);
+    }
 }
 
 /// Whether [`declare_broker_reader`] ran in this process.
@@ -554,17 +583,41 @@ fn decode_32_bytes(raw: &str, account: &str) -> Result<Zeroizing<[u8; 32]>, Stri
 #[cfg(unix)]
 mod unix_transport {
     use super::{BrokerRequest, BrokerResponse};
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::Shutdown;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
-    use zeroize::Zeroizing;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+    use zeroize::{Zeroize, Zeroizing};
 
     /// Maximum serialized JSON frame size accepted from the broker (64 KiB).
     const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+    /// How long a restart waits for a reply the broker still owes. Longer than
+    /// the 2 s the broker may spend on another client's unfinished frame.
+    const OWED_REPLY_WAIT: Duration = Duration::from_secs(3);
+
+    /// The process's one connection to the broker over an inherited descriptor.
+    ///
+    /// Replies carry no request id. What ties one to its request is that the
+    /// broker answers each request once and in order, so a reply that came too
+    /// late for its request is read and dropped before the next one is sent.
+    struct InheritedConnection {
+        fd: i32,
+        stream: UnixStream,
+        /// The part of the next reply already read: a timeout may fall inside one.
+        inbox: Zeroizing<Vec<u8>>,
+        /// Whether a request was sent whose reply was not read.
+        reply_owed: bool,
+        /// Why nothing may be sent any more. The stream is kept all the same:
+        /// another file must not get a number the environment still names.
+        unusable: Option<&'static str>,
+    }
+
+    static INHERITED: Mutex<Option<InheritedConnection>> = Mutex::new(None);
 
     /// Verifies that `path` is a real Unix socket owned by the current effective
     /// UID with mode `0600`, inside a `0700` directory owned by the same UID.
@@ -649,88 +702,239 @@ mod unix_transport {
         round_trip(&mut stream, req)
     }
 
-    pub(super) fn send_over_inherited_fd(
-        fd_raw: &str,
-        req: &BrokerRequest<'_>,
-        timeout: Duration,
-    ) -> Result<BrokerResponse, String> {
-        static INHERITED: OnceLock<Mutex<Option<(i32, UnixStream)>>> = OnceLock::new();
+    /// Takes ownership of the descriptor `fd_raw` names and sets `FD_CLOEXEC` on
+    /// it, so children spawned by wayloded/waylode-mcp can never inherit the
+    /// socketpair. Does nothing for the descriptor already held.
+    fn claim(fd_raw: &str) -> Result<MutexGuard<'static, Option<InheritedConnection>>, String> {
         let fd: i32 = fd_raw
             .parse()
             .ok()
             .filter(|&n| n >= 3)
             .ok_or_else(|| "invalid WAYLODE_CRED_BROKER_FD descriptor number".to_string())?;
-
-        let lock = INHERITED.get_or_init(|| Mutex::new(None));
-        let mut guard = lock
+        let mut guard = INHERITED
             .lock()
             .map_err(|_| "credential broker FD lock poisoned".to_string())?;
-
-        if guard.as_ref().is_none_or(|(existing, _)| *existing != fd) {
-            // Verify the descriptor is open and enforce FD_CLOEXEC so children
-            // spawned by wayloded/waylode-mcp can never inherit the socketpair.
-            // SAFETY: `fcntl(F_GETFD)` safely probes whether `fd` is open.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags < 0 {
-                return Err(format!(
-                    "credential broker: inherited descriptor {fd} is not open: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            if (flags & libc::FD_CLOEXEC) == 0 {
-                // SAFETY: `fd` was verified open above.
-                if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-                    return Err(format!(
-                        "credential broker: failed to enforce FD_CLOEXEC on descriptor {fd}: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-            }
-            // SAFETY: caller/supervisor passed an inherited connected socketpair FD >= 3
-            // verified open with FD_CLOEXEC above.
-            let stream = unsafe { UnixStream::from_raw_fd(fd) };
-            *guard = Some((fd, stream));
+        if guard.as_ref().is_some_and(|held| held.fd == fd) {
+            return Ok(guard);
         }
 
-        let (_, stream) = guard.as_mut().expect("populated above");
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        round_trip(stream, req)
+        // SAFETY: `fcntl(F_GETFD)` safely probes whether `fd` is open.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(format!(
+                "credential broker: inherited descriptor {fd} is not open: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `fd` was verified open above.
+        if (flags & libc::FD_CLOEXEC) == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(format!(
+                "credential broker: failed to enforce FD_CLOEXEC on descriptor {fd}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: caller/supervisor passed an inherited connected socketpair FD >= 3
+        // verified open with FD_CLOEXEC above.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        *guard = Some(InheritedConnection {
+            fd,
+            stream,
+            inbox: Zeroizing::new(Vec::new()),
+            reply_owed: false,
+            unusable: None,
+        });
+        Ok(guard)
     }
 
-    fn round_trip(
-        stream: &mut UnixStream,
+    /// Claims the inherited descriptor without sending anything over it.
+    pub(super) fn claim_inherited_fd(fd_raw: &str) -> Result<(), String> {
+        claim(fd_raw).map(drop)
+    }
+
+    pub(super) fn send_over_inherited_fd(
+        fd_raw: &str,
         req: &BrokerRequest<'_>,
+        timeout: Duration,
     ) -> Result<BrokerResponse, String> {
+        claim(fd_raw)?
+            .as_mut()
+            .expect("populated by claim")
+            .round_trip(req, timeout)
+    }
+
+    /// Lets the descriptor outlive the `exec` of `cmd`, and ends this process's
+    /// use of it. One this process never claimed was never made close-on-exec,
+    /// and is left as it is.
+    pub(super) fn keep_inherited_fd_for_exec(fd_raw: &str, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+
+        let mut guard = INHERITED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(held) = guard
+            .as_mut()
+            .filter(|held| fd_raw.parse::<i32>().ok() == Some(held.fd) && held.unusable.is_none())
+        else {
+            return;
+        };
+        // The new program would read an owed reply as the answer to its own
+        // first request.
+        if held.reply_owed && held.read_reply(Instant::now() + OWED_REPLY_WAIT).is_err() {
+            held.give_up("the broker did not answer before the restart");
+            return;
+        }
+        held.unusable = Some("the descriptor was handed to the restarted daemon");
+        let fd = held.fd;
+        // SAFETY: runs right before `execve` and only calls `fcntl`, which is
+        // async-signal-safe, on a descriptor `INHERITED` keeps open.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    impl InheritedConnection {
+        fn round_trip(
+            &mut self,
+            req: &BrokerRequest<'_>,
+            timeout: Duration,
+        ) -> Result<BrokerResponse, String> {
+            if let Some(why) = self.unusable {
+                return Err(format!("credential broker connection is closed: {why}"));
+            }
+            let payload = encode_request(req)?;
+            let deadline = Instant::now() + timeout;
+            if self.reply_owed {
+                self.read_reply(deadline)?;
+            }
+            let _ = self.stream.set_write_timeout(Some(timeout));
+            if let Err(e) = write_request(&mut self.stream, &payload) {
+                // Part of the request may be on its way: no later one can follow it.
+                self.give_up("an earlier request could not be sent");
+                return Err(e);
+            }
+            self.reply_owed = true;
+            let reply = self.read_reply(deadline)?;
+            decode_response(&reply)
+        }
+
+        /// Reads the one reply the broker owes. After a timeout it is still owed,
+        /// and what was read of it is kept; any other error ends the connection.
+        fn read_reply(&mut self, deadline: Instant) -> Result<Zeroizing<Vec<u8>>, String> {
+            loop {
+                let mut wanted = 4;
+                if let Some(hdr) = self.inbox.first_chunk::<4>() {
+                    match response_len(*hdr) {
+                        Ok(len) => wanted += len,
+                        Err(e) => {
+                            self.give_up("the broker sent a malformed reply");
+                            return Err(e);
+                        }
+                    }
+                    if self.inbox.len() == wanted {
+                        let reply = Zeroizing::new(self.inbox[4..].to_vec());
+                        self.inbox.zeroize();
+                        self.reply_owed = false;
+                        return Ok(reply);
+                    }
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("read from credential broker failed: timed out".to_string());
+                }
+                let _ = self.stream.set_read_timeout(Some(left));
+                let mut chunk = Zeroizing::new(vec![0u8; wanted - self.inbox.len()]);
+                let failed = match self.stream.read(&mut chunk) {
+                    Ok(0) => "connection closed".to_string(),
+                    Ok(n) => {
+                        // Grown by hand: a plain reallocation would leave a copy
+                        // of a secret in freed memory.
+                        let mut inbox =
+                            Zeroizing::new(Vec::<u8>::with_capacity(self.inbox.len() + n));
+                        inbox.extend_from_slice(&self.inbox);
+                        inbox.extend_from_slice(&chunk[..n]);
+                        self.inbox = inbox;
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => e.to_string(),
+                };
+                self.give_up("the broker closed it");
+                return Err(format!("read from credential broker failed: {failed}"));
+            }
+        }
+
+        fn give_up(&mut self, why: &'static str) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            self.inbox.zeroize();
+            self.unusable = Some(why);
+        }
+    }
+
+    fn encode_request(req: &BrokerRequest<'_>) -> Result<Zeroizing<Vec<u8>>, String> {
         let payload = Zeroizing::new(
             serde_json::to_vec(req).map_err(|e| format!("serialize broker request: {e}"))?,
         );
         if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
             return Err("credential broker request exceeds maximum frame size".into());
         }
+        Ok(payload)
+    }
+
+    fn write_request(stream: &mut UnixStream, payload: &[u8]) -> Result<(), String> {
         let len_be = (payload.len() as u32).to_be_bytes();
         stream
             .write_all(&len_be)
-            .and_then(|()| stream.write_all(&payload))
+            .and_then(|()| stream.write_all(payload))
             .and_then(|()| stream.flush())
-            .map_err(|e| format!("write to credential broker failed: {e}"))?;
+            .map_err(|e| format!("write to credential broker failed: {e}"))
+    }
 
-        let mut hdr = [0u8; 4];
-        stream
-            .read_exact(&mut hdr)
-            .map_err(|e| format!("read from credential broker failed: {e}"))?;
+    fn response_len(hdr: [u8; 4]) -> Result<usize, String> {
         let resp_len = u32::from_be_bytes(hdr) as usize;
         if resp_len == 0 || resp_len > MAX_FRAME_BYTES {
             return Err(format!(
                 "credential broker response length {resp_len} outside 1..={MAX_FRAME_BYTES}"
             ));
         }
-        let mut buf = Zeroizing::new(vec![0u8; resp_len]);
+        Ok(resp_len)
+    }
+
+    fn decode_response(buf: &[u8]) -> Result<BrokerResponse, String> {
+        serde_json::from_slice::<BrokerResponse>(buf)
+            .map_err(|_| "credential broker returned malformed JSON".to_string())
+    }
+
+    /// One request over a connection made for it alone.
+    fn round_trip(
+        stream: &mut UnixStream,
+        req: &BrokerRequest<'_>,
+    ) -> Result<BrokerResponse, String> {
+        write_request(stream, &encode_request(req)?)?;
+
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("read from credential broker failed: {e}"))?;
+        let mut buf = Zeroizing::new(vec![0u8; response_len(hdr)?]);
         stream
             .read_exact(&mut buf)
             .map_err(|e| format!("read credential broker body failed: {e}"))?;
-        serde_json::from_slice::<BrokerResponse>(&buf)
-            .map_err(|_| "credential broker returned malformed JSON".to_string())
+        decode_response(&buf)
     }
 }
 
@@ -902,6 +1106,151 @@ mod tests {
                 "{var} is scrubbed from this process but not stripped from agent-lane children"
             );
         }
+    }
+
+    /// Reads one request frame and returns its JSON.
+    #[cfg(unix)]
+    fn read_request(server: &mut std::os::unix::net::UnixStream) -> serde_json::Value {
+        use std::io::Read;
+        let mut hdr = [0u8; 4];
+        server.read_exact(&mut hdr).unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(hdr) as usize];
+        server.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn reply_frame(value: &str) -> Vec<u8> {
+        let body = format!(r#"{{"ok":true,"value":"{value}"}}"#);
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body.as_bytes());
+        frame
+    }
+
+    /// The far end of a socketpair, and the number of the near one, which a child
+    /// would inherit.
+    #[cfg(unix)]
+    fn inheritable_pair() -> (std::os::unix::net::UnixStream, i32) {
+        use std::os::unix::io::IntoRawFd;
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = client.into_raw_fd();
+        // SAFETY: `fd` was just taken out of an open stream.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        }
+        (server, fd)
+    }
+
+    #[cfg(unix)]
+    fn closes_on_exec(fd: i32) -> bool {
+        // SAFETY: `fcntl(F_GETFD)` only reads the flags of `fd`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0, "descriptor {fd} is not open");
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// A reply that missed its request must not answer the next one: the Claude
+    /// key would be sent to a Git host as its token.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_reply_over_the_inherited_descriptor_never_answers_the_next_request() {
+        use std::io::Write;
+
+        let serial = crate::test_support::env::env_serial();
+        let (mut server, fd) = inheritable_pair();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(BROKER_FD_ONLY_ENV)
+            .remove(BROKER_SOCKET_ENV)
+            .set(BROKER_FD_ENV, fd.to_string());
+        clear_cached_env_tokens();
+        let client = BrokerClient::from_env();
+
+        let late = reply_frame("sk-ant-late");
+        // Times out with only a part of its reply there.
+        server.write_all(&late[..7]).unwrap();
+        assert!(client.fetch_claude_key("api_key").is_err());
+        assert_eq!(read_request(&mut server)["scope"], "claude_key");
+
+        // Still owed: nothing more is asked before it came.
+        assert!(client.fetch_forge_token("github", "me").is_err());
+
+        server.write_all(&late[7..]).unwrap();
+        server.write_all(&reply_frame("ghp-right")).unwrap();
+        let token = client.fetch_forge_token("github", "me").unwrap().unwrap();
+        assert_eq!(token.as_str(), "ghp-right");
+        assert_eq!(read_request(&mut server)["scope"], "forge_token");
+
+        // A broker that went away is not asked again.
+        drop(server);
+        assert!(client.fetch_forge_token("github", "me").is_err());
+        let err = client.fetch_forge_token("github", "me").unwrap_err();
+        assert!(err.contains("connection is closed"), "{err}");
+    }
+
+    /// A child started before the first broker request must not inherit the
+    /// descriptor.
+    #[cfg(unix)]
+    #[test]
+    fn declaring_a_reader_makes_the_inherited_descriptor_close_on_exec() {
+        let serial = crate::test_support::env::env_serial();
+        let (_server, fd) = inheritable_pair();
+        let _env = crate::test_support::env::bind_env(&serial).set(BROKER_FD_ENV, fd.to_string());
+        assert!(!closes_on_exec(fd));
+
+        let was_reader = is_broker_reader();
+        declare_broker_reader();
+        BROKER_READER.store(was_reader, Ordering::SeqCst);
+
+        assert!(closes_on_exec(fd));
+    }
+
+    /// The program a daemon restarts itself as gets the role tokens and the
+    /// descriptor back. `pre_exec` and the environment are the same for a child,
+    /// which is what a test can start.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_by_exec_keeps_the_role_tokens_and_the_descriptor() {
+        use crate::procguard::LockedSpawn;
+        use std::io::Write;
+
+        let serial = crate::test_support::env::env_serial();
+        let (mut server, fd) = inheritable_pair();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(BROKER_FD_ONLY_ENV)
+            .remove(BROKER_SOCKET_ENV)
+            .remove(BROKER_TOKEN_ENV)
+            .remove(BROKER_TOKEN_CLAUDE_KEY_ENV)
+            .set(BROKER_TOKEN_TRUST_ANCHOR_ENV, "anchor-token")
+            .set(BROKER_TOKEN_FORGE_TOKEN_ENV, "forge-token")
+            .set(BROKER_FD_ENV, fd.to_string());
+        clear_cached_env_tokens();
+        let client = BrokerClient::from_env();
+        assert!(std::env::var_os(BROKER_TOKEN_FORGE_TOKEN_ENV).is_none());
+        server.write_all(&reply_frame("ghp-first")).unwrap();
+        client.fetch_forge_token("github", "me").unwrap();
+        assert!(closes_on_exec(fd));
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s|' \
+                \"$WAYLODE_CRED_BROKER_TOKEN_TRUST_ANCHOR\" \
+                \"$WAYLODE_CRED_BROKER_TOKEN_FORGE_TOKEN\" \
+                \"${WAYLODE_CRED_BROKER_TOKEN_CLAUDE_KEY-unset}\"; \
+             if [ -e \"/dev/fd/$WAYLODE_CRED_BROKER_FD\" ]; then printf open; fi",
+        ]);
+        hand_over_to_exec(&mut cmd);
+        let out = cmd.output_locked().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "anchor-token|forge-token|unset|open"
+        );
+        // This process still holds them scrubbed, and no longer uses the stream.
+        assert!(std::env::var_os(BROKER_TOKEN_FORGE_TOKEN_ENV).is_none());
+        assert!(closes_on_exec(fd));
+        assert!(client.fetch_forge_token("github", "me").is_err());
+        clear_cached_env_tokens();
     }
 
     #[cfg(unix)]

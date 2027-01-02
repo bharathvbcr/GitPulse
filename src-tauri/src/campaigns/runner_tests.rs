@@ -1415,3 +1415,16 @@ fn diamond_dag_routes_parallel_authors_through_study_010() {
         "expected Study 010 campaign.ready_nodes soak record, got: {records:?}"
     );
 }
+
+#[test]
+fn a_headless_agent_gets_no_credential_broker_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = agent_command("claude", &["-p".to_string()], dir.path());
+    for var in crate::cred_broker::ALL_BROKER_ENV_VARS {
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == std::ffi::OsStr::new(var) && value.is_none()),
+            "{var} reaches the agent"
+        );
+    }
+}

@@ -111,6 +111,8 @@ export interface ApplySwapOutcome {
   /** Present only for a Windows installer swap. */
   windows_metadata?: WindowsInstallerMetadata;
   ptyd_preserves_terminals: boolean;
+  /** Present when a credential broker started with the pin manifest needs a restart. */
+  broker_pins_updated?: boolean;
 }
 
 export interface RollbackOutcome {
