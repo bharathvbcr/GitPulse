@@ -631,9 +631,16 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.terminal_rows_updated,
                             report.devmap_stores_rebound,
                             report.stack_lease_rebound,
-                            report.campaigns_rebound,
+                            report.campaign_rows_updated + report.campaigns_rebound,
                             report.restacks_rebound,
                         );
+                        if report.records_left_at_old_root > 0 {
+                            let _ = writeln!(
+                                out,
+                                "Left {} campaign and restack files of {} in place: a repository is still there.",
+                                report.records_left_at_old_root, report.old_root
+                            );
+                        }
                     }
                     0
                 }

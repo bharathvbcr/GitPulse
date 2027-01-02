@@ -41,7 +41,7 @@ use crate::engine::land_queue::PostLandRestackMode;
 use crate::engine::restack_facts;
 use crate::engine::stack_restack::{marks_the_same, stacked_on};
 use crate::engine::GitWriter;
-use crate::fs_entry::{ensure_private_dir, read_bounded_nofollow};
+use crate::fs_entry::read_bounded_nofollow;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::path_layout::{repo_records_dir, RESTACK_RECORDS};
@@ -1573,10 +1573,12 @@ fn validate_record(record: &RestackRecord) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The records of one repository, a file each, in Waylode's own state folder
-/// (`<state_dir>/restacks/<repository key>/`), which no contained agent can write.
+/// The records of one repository, stored in Waylode's unified SQLite database
+/// (`<state_dir>/repo-records.v1.sqlite`) keyed by `portable_repo_id`, which no
+/// contained agent can write.
 struct Store {
-    dir: PathBuf,
+    db_path: PathBuf,
+    common_git_dir: PathBuf,
     /// [`OLD_RECORDS_DIR`] of this repository.
     old: PathBuf,
 }
@@ -1584,18 +1586,19 @@ struct Store {
 impl Store {
     fn open(repo: &Path) -> Result<Self, CommandError> {
         let common = resolve_git_common_dir(repo)?;
+        let db_path = crate::repo_records_store::db_path()?;
         Ok(Self {
-            dir: repo_records_dir(RESTACK_RECORDS, &common)?,
+            db_path,
+            common_git_dir: common.clone(),
             old: common.join(OLD_RECORDS_DIR),
         })
     }
 
     fn write(&self, record: &RestackRecord) -> Result<(), CommandError> {
         validate_record(record)?;
-        ensure_private_dir(&self.dir)?;
         let pid = std::process::id();
         let stamp = crate::workbench::process_birth::stamp(pid);
-        let bytes = serde_json::to_vec_pretty(&Stored {
+        let json = serde_json::to_string_pretty(&Stored {
             record: record.clone(),
             stack_before: record.stack_before.clone(),
             pid,
@@ -1604,13 +1607,28 @@ impl Store {
         })
         .map_err(|e| format!("cannot serialize the restack record: {e}"))?;
         // One that cannot be read again would hide every other one as well.
-        if bytes.len() > RECORD_CAP_BYTES {
+        if json.len() > RECORD_CAP_BYTES {
             return Err("the restack record is too large to be read again".into());
         }
-        let path = self.dir.join(format!("{}.json", record.id));
-        crate::engine::agent_bus::write_durable_atomic_0600(&path, &bytes)
-            .map_err(|e| format!("cannot write the restack record: {e}"))?;
-        self.prune();
+        let repo_id = crate::repo_records_store::resolve_repo_id_for_write(&self.common_git_dir)?;
+        let mut conn = crate::repo_records_store::open_db(&self.db_path)?;
+        // Reading the records reports this one; writing a new record must not wait for it.
+        if let Err(error) = crate::repo_records_store::import_legacy_restacks(
+            &mut conn,
+            &repo_id,
+            &self.common_git_dir,
+        ) {
+            log::warn!(target: "restack", "earlier records are not imported: {error}");
+        }
+        crate::repo_records_store::put_restack(
+            &conn,
+            &repo_id,
+            &record.id,
+            &json,
+            record.created_at_ms,
+        )
+        .map_err(|e| format!("cannot write the restack record: {e}"))?;
+        self.prune_with(&conn, &repo_id);
         Ok(())
     }
 
@@ -1627,15 +1645,73 @@ impl Store {
             log::warn!(target: "restack", "not removing a record: {}", error.message());
             return;
         }
-        let path = self.dir.join(format!("{id}.json"));
-        if let Err(error) = std::fs::remove_file(&path) {
-            log::warn!(target: "restack", "cannot remove {}: {error}", path.display());
+        let repo_id =
+            match crate::repo_records_store::resolve_repo_id_for_write(&self.common_git_dir) {
+                Ok(id) => id,
+                Err(error) => {
+                    log::warn!(target: "restack", "cannot resolve repo id to remove {id}: {error}");
+                    return;
+                }
+            };
+        let conn = match crate::repo_records_store::open_db(&self.db_path) {
+            Ok(conn) => conn,
+            Err(error) => {
+                log::warn!(target: "restack", "cannot open store to remove {id}: {error}");
+                return;
+            }
+        };
+        if let Err(error) = crate::repo_records_store::delete_restack(&conn, &repo_id, id) {
+            log::warn!(target: "restack", "cannot remove {id}: {error}");
         }
     }
 
     /// Newest first. A record that cannot be read is an error, not a gap.
     fn read_all(&self) -> Result<Vec<RestackRecord>, CommandError> {
-        self.files()?.iter().map(|path| read_record(path)).collect()
+        match crate::repo_records_store::resolve_repo_id_for_read(&self.common_git_dir) {
+            crate::repo_records_store::ReadRepoIdentity::Portable(repo_id) => {
+                let mut conn = crate::repo_records_store::open_db(&self.db_path)?;
+                let outcome = crate::repo_records_store::import_legacy_restacks(
+                    &mut conn,
+                    &repo_id,
+                    &self.common_git_dir,
+                )?;
+                if let Some((path, err)) = outcome.errors.first() {
+                    return Err(format!("cannot read {}: {err}", path.display()).into());
+                }
+                let rows = crate::repo_records_store::list_restacks(&conn, &repo_id)?;
+                rows.into_iter()
+                    .map(|(id, raw)| parse_stored_record(&id, raw.as_bytes()))
+                    .collect()
+            }
+            crate::repo_records_store::ReadRepoIdentity::ReadOnlyFallback => {
+                let legacy_dir = repo_records_dir(RESTACK_RECORDS, &self.common_git_dir)?;
+                json_files(&legacy_dir)?
+                    .iter()
+                    .map(|path| read_record(path))
+                    .collect()
+            }
+        }
+    }
+
+    fn has_record_in_store(&self, id: &str) -> bool {
+        match crate::repo_records_store::resolve_repo_id_for_read(&self.common_git_dir) {
+            crate::repo_records_store::ReadRepoIdentity::Portable(repo_id) => {
+                if let Ok(mut conn) = crate::repo_records_store::open_db(&self.db_path) {
+                    let _ = crate::repo_records_store::import_legacy_restacks(
+                        &mut conn,
+                        &repo_id,
+                        &self.common_git_dir,
+                    );
+                    return crate::repo_records_store::has_restack(&conn, &repo_id, id)
+                        .unwrap_or(false);
+                }
+                false
+            }
+            crate::repo_records_store::ReadRepoIdentity::ReadOnlyFallback => {
+                repo_records_dir(RESTACK_RECORDS, &self.common_git_dir)
+                    .is_ok_and(|dir| dir.join(format!("{id}.json")).exists())
+            }
+        }
     }
 
     /// The restacks that a crash cut short in a version that kept its records in the
@@ -1659,8 +1735,9 @@ impl Store {
             .iter()
             .take(MAX_RECORDS)
             .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| !self.dir.join(name).exists())
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|id| !self.has_record_in_store(id))
             })
             .filter_map(|path| {
                 read_record(path)
@@ -1682,22 +1759,16 @@ impl Store {
             .collect()
     }
 
-    fn files(&self) -> Result<Vec<PathBuf>, CommandError> {
-        json_files(&self.dir)
-    }
-
     /// Drops the oldest records past [`MAX_RECORDS`], and with each the reason to keep
     /// its snapshot. The newest are the ones an undo is for. One that was never
     /// finished stays until somebody has seen it.
-    fn prune(&self) {
-        for old in self
-            .files()
-            .unwrap_or_default()
-            .into_iter()
-            .skip(MAX_RECORDS)
-        {
-            if read_record(&old).is_ok_and(|record| record.finished) {
-                let _ = std::fs::remove_file(old);
+    fn prune_with(&self, conn: &rusqlite::Connection, repo_id: &str) {
+        let Ok(rows) = crate::repo_records_store::list_restacks(conn, repo_id) else {
+            return;
+        };
+        for (id, raw) in rows.into_iter().skip(MAX_RECORDS) {
+            if parse_stored_record(&id, raw.as_bytes()).is_ok_and(|record| record.finished) {
+                let _ = crate::repo_records_store::delete_restack(conn, repo_id, &id);
             }
         }
     }
@@ -1716,6 +1787,22 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, CommandError> {
         .collect();
     files.sort_unstable_by(|a, b| b.cmp(a));
     Ok(files)
+}
+
+fn parse_stored_record(expected_id: &str, bytes: &[u8]) -> Result<RestackRecord, CommandError> {
+    let unreadable = |why: String| format!("cannot read restack record {expected_id}: {why}");
+    if bytes.len() > RECORD_CAP_BYTES {
+        return Err(unreadable("record exceeds maximum allowed size".to_string()).into());
+    }
+    let mut stored: Stored =
+        serde_json::from_slice(bytes).map_err(|e| unreadable(e.to_string()))?;
+    stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
+    stored.record.stack_before = stored.stack_before;
+    validate_record(&stored.record).map_err(|e| unreadable(e.message().to_string()))?;
+    if expected_id != stored.record.id.as_str() {
+        return Err(unreadable("record id does not match stored key".to_string()).into());
+    }
+    Ok(stored.record)
 }
 
 fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {

@@ -3020,3 +3020,373 @@ fn unpack_rejects_corrupt_json_and_path_traversal_for_campaign_and_restack_recor
     assert!(!profile_b.join("campaigns").exists());
     assert!(!profile_b.join("restacks").exists());
 }
+
+#[test]
+fn export_import_rebind_roundtrips_campaign_and_restack_sqlite_store() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("host-a").join("repo");
+    let repo_b = tmp.path().join("host-b").join("moved-repo");
+    let cfg_a = tmp.path().join("cfg-a");
+    let cfg_b = tmp.path().join("cfg-b");
+    fs::create_dir_all(&cfg_a).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_a);
+    create_minimal_git_repo(&repo_b);
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let repo_id =
+        waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).expect("portable_repo_id");
+    let db_a = waylode_lib::repo_records_store::db_path_in(&cfg_a);
+    let conn = waylode_lib::repo_records_store::open_db(&db_a).unwrap();
+    let camp_payload = serde_json::json!({
+        "dag": {
+            "id": "camp-migrate",
+            "title": "Migrate",
+            "repo_path": repo_a.to_string_lossy(),
+            "base_oid": "a".repeat(40),
+            "max_concurrency": 2,
+            "nodes": [
+                {
+                    "id": "n1",
+                    "worktree_path": repo_a.join(".worktrees/n1").to_string_lossy()
+                }
+            ],
+            "created_at_ms": 1,
+            "updated_at_ms": 2
+        }
+    })
+    .to_string();
+    waylode_lib::repo_records_store::put_campaign(
+        &conn,
+        &repo_id,
+        "camp-migrate",
+        &camp_payload,
+        2,
+    )
+    .unwrap();
+    waylode_lib::repo_records_store::put_restack(
+        &conn,
+        &repo_id,
+        "1000-1",
+        r#"{"record":{"id":"1000-1","created_at_ms":1000}}"#,
+        1000,
+    )
+    .unwrap();
+    drop(conn);
+
+    let archive = tmp.path().join("records-roundtrip.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert!(
+        export_rep
+            .included_stores
+            .iter()
+            .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "expected repo-records.v1.sqlite in {:?}",
+        export_rep.included_stores
+    );
+
+    // `no_replace: true` must refuse to overwrite an existing profile's repo-records DB.
+    let existing_cfg = tmp.path().join("existing-cfg");
+    fs::create_dir_all(&existing_cfg).unwrap();
+    let existing_db = waylode_lib::repo_records_store::db_path_in(&existing_cfg);
+    let _ = waylode_lib::repo_records_store::open_db(&existing_db).unwrap();
+    let err = import_workspace(&ImportOptions {
+        archive_path: archive.clone(),
+        repo_root: repo_b.clone(),
+        config_dir: existing_cfg,
+        no_replace: true,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains(waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "{err}"
+    );
+
+    // Clean import into cfg_b restores both DB and portable_repo_id.
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert!(import_rep
+        .restored_stores
+        .iter()
+        .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE));
+    assert_eq!(
+        waylode_lib::portable_repo_id::read_for_checkout(&repo_b).as_deref(),
+        Some(repo_id.as_str())
+    );
+
+    // Rebind updates repo_path and in-repo worktree_path atomically.
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: repo_a,
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert!(rebind_rep.ok);
+    assert_eq!(rebind_rep.campaign_rows_updated, 1);
+
+    let db_b = waylode_lib::repo_records_store::db_path_in(&cfg_b);
+    let conn_b = waylode_lib::repo_records_store::open_db(&db_b).unwrap();
+    let raw = waylode_lib::repo_records_store::get_campaign(&conn_b, &repo_id, "camp-migrate")
+        .unwrap()
+        .expect("campaign must survive roundtrip");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["dag"]["repo_path"].as_str().unwrap(),
+        repo_b.to_string_lossy()
+    );
+    assert_eq!(
+        parsed["dag"]["nodes"][0]["worktree_path"].as_str().unwrap(),
+        repo_b.join(".worktrees/n1").to_string_lossy()
+    );
+    assert!(
+        waylode_lib::repo_records_store::has_restack(&conn_b, &repo_id, "1000-1").unwrap(),
+        "restack record must survive roundtrip"
+    );
+}
+
+/// The records store of `config_dir`, opened as Waylode opens it.
+fn records_store(config_dir: &Path) -> rusqlite::Connection {
+    use waylode_lib::repo_records_store::{db_path_in, open_db};
+    open_db(&db_path_in(config_dir)).unwrap()
+}
+
+/// `dag.repo_path` of a stored campaign.
+fn stored_campaign_root(conn: &rusqlite::Connection, repo_id: &str, id: &str) -> Option<String> {
+    let raw = waylode_lib::repo_records_store::get_campaign(conn, repo_id, id).unwrap()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    Some(value["dag"]["repo_path"].as_str().unwrap().to_owned())
+}
+
+/// A store takes in the files found by the old path, which no later open would look for,
+/// and a campaign of its own with the same ID stops the rebind with nothing changed.
+#[test]
+fn rebind_takes_unimported_records_into_the_store_and_refuses_a_collision() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_old, repo_new) = (tmp.path().join("old/repo"), tmp.path().join("new/repo"));
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo_old);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo_old = repo_old.canonicalize().unwrap();
+    let outside = tmp.path().join("outside");
+    let campaign =
+        seed_campaign_supervisor(&cfg, &repo_old, "camp-1", &repo_old.join("wt"), &outside);
+    let restack = seed_restack_record(&cfg, &repo_old, "1700000001-2");
+    let repo_id = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_old).unwrap();
+    let conn = records_store(&cfg);
+    let other = r#"{"dag":{"repo_path":"/elsewhere"}}"#;
+    waylode_lib::repo_records_store::put_campaign(&conn, &repo_id, "camp-1", other, 1).unwrap();
+
+    fs::create_dir_all(repo_new.parent().unwrap()).unwrap();
+    fs::rename(&repo_old, &repo_new).unwrap();
+    let repo_new = repo_new.canonicalize().unwrap();
+    let options = RebindOptions {
+        old_root: repo_old,
+        new_root: repo_new.clone(),
+        config_dir: cfg.clone(),
+        old_common_git_dir: None,
+    };
+    let error = rebind_workspace(&options).unwrap_err();
+    assert!(error.contains("camp-1"), "{error}");
+    assert_eq!(
+        stored_campaign_root(&conn, &repo_id, "camp-1").as_deref(),
+        Some("/elsewhere")
+    );
+    assert!(campaign.is_file() && restack.is_file());
+
+    conn.execute("DELETE FROM campaigns", []).unwrap();
+    drop(conn);
+    let report = rebind_workspace(&options).unwrap();
+    assert_eq!((report.campaigns_rebound, report.restacks_rebound), (1, 1));
+    let conn = records_store(&cfg);
+    assert_eq!(
+        stored_campaign_root(&conn, &repo_id, "camp-1").as_deref(),
+        repo_new.to_str()
+    );
+    let has_restack = waylode_lib::repo_records_store::has_restack;
+    assert!(has_restack(&conn, &repo_id, "1700000001-2").unwrap());
+    assert!(
+        campaign.is_file() && restack.is_file(),
+        "originals are kept"
+    );
+
+    // Taken in once: a record removed since does not come back.
+    conn.execute("DELETE FROM restacks", []).unwrap();
+    drop(conn);
+    let report = rebind_workspace(&options).unwrap();
+    assert_eq!((report.campaigns_rebound, report.restacks_rebound), (0, 0));
+    assert!(!has_restack(&records_store(&cfg), &repo_id, "1700000001-2").unwrap());
+}
+
+/// Records at the old path belong to the repository that is still there.
+#[test]
+fn rebind_leaves_the_records_of_a_repository_still_at_the_old_root() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_old, repo_new) = (tmp.path().join("old/repo"), tmp.path().join("new/repo"));
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo_old);
+    create_minimal_git_repo(&repo_new);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo_old = repo_old.canonicalize().unwrap();
+    let restack = seed_restack_record(&cfg, &repo_old, "1700000001-2");
+    let report = rebind_workspace(&RebindOptions {
+        old_root: repo_old,
+        new_root: repo_new,
+        config_dir: cfg,
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert_eq!(report.restacks_rebound, 0);
+    assert_eq!(report.records_left_at_old_root, 1);
+    assert!(restack.is_file());
+}
+
+/// An archive carries the files that the store has not imported, and only those: the
+/// originals of imported ones would bring back what was removed since.
+#[test]
+fn export_carries_unimported_records_and_import_puts_them_in_the_store() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_a, repo_b) = (tmp.path().join("a/repo"), tmp.path().join("b/repo"));
+    let (cfg_a, cfg_b) = (tmp.path().join("cfg-a"), tmp.path().join("cfg-b"));
+    for dir in [&repo_a, &repo_b] {
+        create_minimal_git_repo(dir);
+    }
+    for dir in [&cfg_a, &cfg_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+    let id_a = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).unwrap();
+    let id_b = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_b).unwrap();
+    assert_ne!(id_a, id_b);
+
+    let imported = seed_restack_record(&cfg_a, &repo_a, "1700000001-1");
+    let key = imported.parent().unwrap().file_name().unwrap();
+    records_store(&cfg_a)
+        .execute(
+            "INSERT INTO legacy_imports (repo_id, kind, legacy_key, imported_at_ms)
+             VALUES (?1, 'restacks', ?2, 1)",
+            [id_a.as_str(), key.to_str().unwrap()],
+        )
+        .unwrap();
+    seed_campaign_supervisor(
+        &cfg_a,
+        &repo_a,
+        "camp-1",
+        &repo_a.join("wt"),
+        &tmp.path().join("outside"),
+    );
+
+    let archive = tmp.path().join("records.tar");
+    let export = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert_eq!(
+        (export.campaigns_exported, export.restacks_exported),
+        (1, 0)
+    );
+
+    // The destination keeps the ID it has, and the records are stored under it.
+    let import = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert_eq!(import.campaigns_imported, 1);
+    assert_eq!(
+        waylode_lib::portable_repo_id::read_for_checkout(&repo_b),
+        Some(id_b.clone())
+    );
+    let conn = records_store(&cfg_b);
+    assert!(stored_campaign_root(&conn, &id_b, "camp-1").is_some());
+    assert!(stored_campaign_root(&conn, &id_a, "camp-1").is_none());
+    drop(conn);
+
+    let report = rebind_workspace(&RebindOptions {
+        old_root: repo_a,
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert_eq!(report.campaign_rows_updated, 1);
+    assert_eq!(
+        stored_campaign_root(&records_store(&cfg_b), &id_b, "camp-1").as_deref(),
+        repo_b.to_str()
+    );
+}
+
+/// A pack of files only, unpacked where a store already is, goes into that store, and the
+/// records the repository had there follow it to the archive's ID.
+#[test]
+fn unpack_adds_records_to_the_store_that_is_there() {
+    use waylode_lib::repo_records_store::{has_restack, put_restack};
+    use waylode_lib::workspace_pack::{
+        pack_workspace, unpack_workspace, PackOptions, UnpackOptions,
+    };
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_a, repo_b) = (tmp.path().join("a/repo"), tmp.path().join("b/repo"));
+    let (cfg_a, cfg_b) = (tmp.path().join("cfg-a"), tmp.path().join("cfg-b"));
+    for dir in [&repo_a, &repo_b] {
+        create_minimal_git_repo(dir);
+    }
+    for dir in [&cfg_a, &cfg_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+    let outside = tmp.path().join("outside");
+    seed_campaign_supervisor(&cfg_a, &repo_a, "camp-1", &repo_a.join("wt"), &outside);
+    let id_a = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).unwrap();
+    let id_b = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_b).unwrap();
+    let conn = records_store(&cfg_b);
+    put_restack(&conn, &id_b, "1000-1", "{}", 1000).unwrap();
+    drop(conn);
+
+    let archive = tmp.path().join("records.wpack");
+    let pack = pack_workspace(&PackOptions {
+        repo_path: repo_a,
+        out_path: archive.clone(),
+        profile_dir: cfg_a,
+        include_refs: false,
+    })
+    .unwrap();
+    assert_eq!(pack.campaigns_packed, 1);
+    let unpack = unpack_workspace(&UnpackOptions {
+        archive_path: archive,
+        dest_repo_path: repo_b.clone(),
+        profile_dir: cfg_b.clone(),
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(unpack.campaigns_unpacked, 1);
+    let conn = records_store(&cfg_b);
+    assert_eq!(
+        stored_campaign_root(&conn, &id_a, "camp-1").as_deref(),
+        repo_b.to_str()
+    );
+    assert!(has_restack(&conn, &id_a, "1000-1").unwrap());
+}
