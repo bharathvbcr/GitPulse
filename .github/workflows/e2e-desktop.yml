@@ -12,7 +12,7 @@ on:
     branches: [main]
   # Two release-sized builds, so only for pull requests that change what this
   # workflow alone checks: the desktop shell, its drivers and its dependencies.
-  # Everything else is covered by the run on main and the nightly one.
+  # Everything else is covered by the run on main and the weekly one.
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -31,8 +31,9 @@ on:
       - 'scripts/e2e-driver-smoke.mjs'
       - '.github/workflows/e2e-desktop.yml'
   schedule:
-    # Nightly, off the hour (offset from test-parallel.yml).
-    - cron: "37 4 * * *"
+    # Weekly, Monday, off the hour (offset from test-parallel.yml). Every push to
+    # main runs the same full suite, so a night repeated a day that had it already.
+    - cron: "37 4 * * 1"
   workflow_dispatch:
     inputs:
       harnesses:

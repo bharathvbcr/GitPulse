@@ -56,6 +56,7 @@ export const MAX_WIPE_PASSES = 5;
 export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   "ci.yml": Object.freeze([
     "Plan",
+    "Merge gate",
     "Frontend (ubuntu-latest)",
     "Frontend (macos-latest)",
     "Frontend (windows-latest)",
