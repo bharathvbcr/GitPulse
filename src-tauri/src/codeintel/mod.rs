@@ -1651,6 +1651,21 @@ fn evaluate_zero_copy_status(
 
 /// Reports the availability and metrics of the repository's code intelligence graph.
 pub fn status(repo_path: &str) -> CodeintelStatus {
+    status_with(repo_path, false, false)
+}
+
+/// [`status`] with optional `no_freshness_walk` and `summary` flags matching the
+/// canonical `devmap_status` MCP contract.
+///
+/// When `no_freshness_walk` is true, skips the whole-tree filesystem freshness
+/// walk (`Store::status_without_freshness_walk`) so callers can inspect index
+/// counts without paying disk walk latency. When `summary` is true, omits
+/// verbose coverage-gap detail from the returned status payload.
+pub fn status_with(
+    repo_path: &str,
+    no_freshness_walk: bool,
+    summary_only: bool,
+) -> CodeintelStatus {
     // A repository path we refused to resolve has no map path to report. The
     // empty string is what `HealthPanel` already renders as "unknown"; echoing
     // the joined candidate instead would print a relative
@@ -1679,9 +1694,13 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
         }
     };
 
-    match opened {
+    let mut out = match opened {
         OpenedRepoStore::Local(store) => {
-            let summary = match store.status(&default_db_str) {
+            let summary = match if no_freshness_walk {
+                store.status_without_freshness_walk(&default_db_str)
+            } else {
+                store.status(&default_db_str)
+            } {
                 Ok(summary) => summary,
                 Err(e) => {
                     return status_unavailable(default_db_str, format!("Database error: {e}"))
@@ -1719,20 +1738,31 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
             stacked,
         } => {
             let db_str = meta.base_db_path;
-            let summary = match store.status(&db_str) {
+            let summary = match if no_freshness_walk {
+                store.status_without_freshness_walk(&db_str)
+            } else {
+                store.status(&db_str)
+            } {
                 Ok(summary) => summary,
                 Err(e) => return status_unavailable(db_str, format!("Database error: {e}")),
             };
             let Some(gen_id) = summary.latest_generation else {
                 return status_unavailable(db_str, "No generation indexed in database".into());
             };
-            let (wt_fresh, combined_reason) = evaluate_zero_copy_status(
-                &repo,
-                &meta.anchor_repo_root,
-                &store,
-                &summary,
-                Some(stacked.as_ref()),
-            );
+            let (wt_fresh, combined_reason) = if no_freshness_walk {
+                (
+                    None,
+                    Some("freshness walk skipped by no_freshness_walk".to_string()),
+                )
+            } else {
+                evaluate_zero_copy_status(
+                    &repo,
+                    &meta.anchor_repo_root,
+                    &store,
+                    &summary,
+                    Some(stacked.as_ref()),
+                )
+            };
             let is_fresh = summary.pending_count == 0
                 && summary.analyzer_freshness == Some(true)
                 && wt_fresh == Some(true)
@@ -1757,7 +1787,11 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 quarantined_count: Some(summary.quarantined_count),
             }
         }
+    };
+    if summary_only {
+        out.coverage_gaps = None;
     }
+    out
 }
 
 /// Files in generation `gen_id`, without reading the generation's file rows.
@@ -2350,6 +2384,35 @@ pub fn impact_at_rung(
     bounds: WalkBounds,
     cancel: Option<Cancel>,
 ) -> CodeintelResponse<CodeintelEdge> {
+    impact_with_access_modes(
+        repo_path,
+        target,
+        token_budget,
+        min_rung,
+        None,
+        bounds,
+        cancel,
+    )
+}
+
+/// [`impact_at_rung`] narrowed by optional `access_modes` (`read`, `write`,
+/// `read_write`, `unrecorded`).
+pub fn impact_with_access_modes(
+    repo_path: &str,
+    target: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    let parsed_modes = match access_modes {
+        Some(raw) => match devmap_query::parse_access_modes(raw) {
+            Ok(modes) => Some(modes),
+            Err(e) => return CodeintelResponse::unavailable(e),
+        },
+        None => None,
+    };
     at_rung_query(
         AtRungQuery {
             repo_path,
@@ -2361,7 +2424,7 @@ pub fn impact_at_rung(
             cancel,
             failure: "Impact computation failed",
         },
-        |engine, req, rung| engine.impact_at_rung(req, rung, None),
+        |engine, req, rung| engine.impact_at_rung(req, rung, parsed_modes.as_deref()),
     )
 }
 
@@ -2390,6 +2453,35 @@ pub fn dependencies_at_rung(
     bounds: WalkBounds,
     cancel: Option<Cancel>,
 ) -> CodeintelResponse<CodeintelEdge> {
+    dependencies_with_access_modes(
+        repo_path,
+        file_path,
+        token_budget,
+        min_rung,
+        None,
+        bounds,
+        cancel,
+    )
+}
+
+/// [`dependencies_at_rung`] narrowed by optional `access_modes` (`read`,
+/// `write`, `read_write`, `unrecorded`).
+pub fn dependencies_with_access_modes(
+    repo_path: &str,
+    file_path: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    let parsed_modes = match access_modes {
+        Some(raw) => match devmap_query::parse_access_modes(raw) {
+            Ok(modes) => Some(modes),
+            Err(e) => return CodeintelResponse::unavailable(e),
+        },
+        None => None,
+    };
     at_rung_query(
         AtRungQuery {
             repo_path,
@@ -2401,7 +2493,7 @@ pub fn dependencies_at_rung(
             cancel,
             failure: "Dependencies lookup failed",
         },
-        |engine, req, rung| engine.dependencies_at_rung(req, rung, None),
+        |engine, req, rung| engine.dependencies_at_rung(req, rung, parsed_modes.as_deref()),
     )
 }
 
@@ -2468,14 +2560,39 @@ pub fn dead_symbols(
     repo_path: &str,
     token_budget: Option<u32>,
 ) -> CodeintelResponse<CodeintelDeadSymbol> {
+    dead_symbols_with_options(repo_path, token_budget, &[], &[], &[], None, None, false)
+}
+
+/// [`dead_symbols`] with canonical scope, confidence, and delta filters.
+#[allow(clippy::too_many_arguments)]
+pub fn dead_symbols_with_options(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    paths: &[String],
+    languages: &[String],
+    kinds: &[String],
+    min_confidence: Option<f32>,
+    since: Option<&str>,
+    delta: bool,
+) -> CodeintelResponse<CodeintelDeadSymbol> {
+    let filter = match NameQueryFilter::new(paths, languages, kinds) {
+        Ok(filter) => filter,
+        Err(e) => return CodeintelResponse::unavailable(e.to_string()),
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(e) => return CodeintelResponse::unavailable(e.into_message()),
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    let opts = devmap_query::DeadQueryOptions {
+        filter: filter.as_ref(),
+        min_confidence: min_confidence.unwrap_or(0.0),
+        since,
+        delta,
+    };
 
-    match engine.dead_symbols(budget) {
+    match engine.dead_symbols_with_options(budget, &opts) {
         Ok(res) => from_engine(res, |dead| {
             // No `..`, for the reason `from_engine` has none.
             let DeadSymbolReport {
@@ -2487,7 +2604,6 @@ pub fn dead_symbols(
                 evidence,
                 test_reachability,
                 test_caller_count,
-                // Set only by a comparison with a base, which is not asked for.
                 delta_status: _,
             } = dead;
             CodeintelDeadSymbol {
@@ -2503,6 +2619,31 @@ pub fn dead_symbols(
         }),
         Err(e) => CodeintelResponse::unavailable(format!("Dead symbols analysis failed: {e}")),
     }
+}
+
+/// Outgoing trace from `from` (when `devmap_trace` omits optional `to`),
+/// narrowed to a named resolution rung.
+pub fn trace_from_at_rung(
+    repo_path: &str,
+    from: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    at_rung_query(
+        AtRungQuery {
+            repo_path,
+            label: "from",
+            query: from,
+            token_budget,
+            min_rung,
+            bounds,
+            cancel,
+            failure: "Trace computation failed",
+        },
+        |engine, req, rung| engine.trace_at_rung(req, rung),
+    )
 }
 
 /// Traces path between two symbols.
@@ -2716,18 +2857,42 @@ pub fn neighbors(
     min_rung: Option<&str>,
     bounds: WalkBounds,
 ) -> Result<Vec<CodeintelNeighbors>, CommandError> {
+    neighbors_with_access_modes(repo_path, targets, token_budget, min_rung, None, bounds)
+}
+
+/// [`neighbors`] narrowed by optional `access_modes` (`read`, `write`,
+/// `read_write`, `unrecorded`).
+pub fn neighbors_with_access_modes(
+    repo_path: &str,
+    targets: &[String],
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+) -> Result<Vec<CodeintelNeighbors>, CommandError> {
     if targets.is_empty() {
         return Err("neighbors requires at least one target".into());
     }
     let (min_confidence, max_depth) = bounds.resolve()?;
     let rung = parse_min_rung(min_rung)?;
+    let parsed_modes = match access_modes {
+        Some(raw) => Some(devmap_query::parse_access_modes(raw).map_err(CommandError::from)?),
+        None => None,
+    };
     let (store, stacked) = open_repo_map_with_stacked(repo_path)?;
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
     let mut out = Vec::new();
     for chunk in targets.chunks(MAX_NEIGHBOR_TARGETS) {
         let report = engine
-            .neighbors_at_rung(chunk, budget, min_confidence, max_depth, rung, None)
+            .neighbors_at_rung(
+                chunk,
+                budget,
+                min_confidence,
+                max_depth,
+                rung,
+                parsed_modes.as_deref(),
+            )
             .map_err(|e| format!("neighbors failed: {e}"))?;
         for entry in report {
             out.push(CodeintelNeighbors {
@@ -2981,7 +3146,18 @@ pub fn affected_tests(
     token_budget: Option<u32>,
     bounds: WalkBounds,
 ) -> CodeintelAffectedTests {
-    affected_tests_checked(repo_path, targets, token_budget, bounds, None)
+    affected_tests_checked(repo_path, targets, token_budget, bounds, None, None)
+}
+
+/// [`affected_tests`] with optional deterministic `BlastBandCursor` pagination.
+pub fn affected_tests_with_cursor(
+    repo_path: &str,
+    targets: &[String],
+    token_budget: Option<u32>,
+    bounds: WalkBounds,
+    cursor: Option<&devmap_query::BlastBandCursor>,
+) -> CodeintelAffectedTests {
+    affected_tests_checked(repo_path, targets, token_budget, bounds, None, cursor)
 }
 
 /// [`affected_tests`] for a change that will be applied on top of `base`.
@@ -2996,7 +3172,7 @@ pub(crate) fn affected_tests_on_base(
     bounds: WalkBounds,
     base: &str,
 ) -> CodeintelAffectedTests {
-    affected_tests_checked(repo_path, targets, None, bounds, Some(base))
+    affected_tests_checked(repo_path, targets, None, bounds, Some(base), None)
 }
 
 /// Why the map in `store`, already found equal to the checkout at `repo`, does
@@ -3083,6 +3259,7 @@ fn affected_tests_checked(
     token_budget: Option<u32>,
     bounds: WalkBounds,
     base: Option<&str>,
+    cursor: Option<&devmap_query::BlastBandCursor>,
 ) -> CodeintelAffectedTests {
     if targets.is_empty() {
         return CodeintelAffectedTests {
@@ -3195,13 +3372,14 @@ fn affected_tests_checked(
                     && summary.pending_count == 0
                     && summary.analyzer_freshness == Some(true)
                 {
-                    let mut candidate = affected_tests_from_store(
+                    let mut candidate = affected_tests_from_store_with_cursor(
                         store,
                         Some(stacked.as_ref()),
                         targets,
                         budget,
                         min_confidence,
                         max_depth,
+                        cursor,
                     );
                     let sf = SourceFreshness {
                         fresh: wt_fresh,
@@ -3256,13 +3434,14 @@ fn affected_tests_checked(
             fail_closed_reason: Some(reason),
         };
     }
-    let answer = affected_tests_from_store(
+    let answer = affected_tests_from_store_with_cursor(
         opened.store(),
         opened.stacked(),
         targets,
         budget,
         min_confidence,
         max_depth,
+        cursor,
     );
     // The checkout or the map may have moved while the answer was read.
     if let Some(base) = base {
@@ -3352,6 +3531,7 @@ pub(crate) fn map_gaps(
     })
 }
 
+#[cfg(test)]
 fn affected_tests_from_store(
     store: &Store,
     stacked: Option<&devmap_query::StackedStore>,
@@ -3359,6 +3539,26 @@ fn affected_tests_from_store(
     budget: u32,
     min_confidence: f32,
     depth: usize,
+) -> CodeintelAffectedTests {
+    affected_tests_from_store_with_cursor(
+        store,
+        stacked,
+        targets,
+        budget,
+        min_confidence,
+        depth,
+        None,
+    )
+}
+
+fn affected_tests_from_store_with_cursor(
+    store: &Store,
+    stacked: Option<&devmap_query::StackedStore>,
+    targets: &[String],
+    budget: u32,
+    min_confidence: f32,
+    depth: usize,
+    cursor: Option<&devmap_query::BlastBandCursor>,
 ) -> CodeintelAffectedTests {
     let engine = StoreQueryEngine::new(store).with_stacked(stacked);
     let mut tests = None;
@@ -3372,7 +3572,8 @@ fn affected_tests_from_store(
         // One caller budget across all batches, including the remainder.
         let chunk_budget =
             budget / chunk_count + u32::from(index < (budget % chunk_count) as usize);
-        match engine.affected_tests(chunk, chunk_budget, min_confidence, depth) {
+        match engine.affected_tests_with_cursor(chunk, chunk_budget, min_confidence, depth, cursor)
+        {
             Ok(report) => {
                 unmatched.extend(report.blast_radius.unmatched_targets);
                 seeds.extend(report.blast_radius.seeds);
@@ -3949,6 +4150,19 @@ pub fn explore_with(
     bounds: WalkBounds,
     options: &NameQueryOptions,
 ) -> CodeintelExplore {
+    explore_with_cursor(repo_path, query, token_budget, limit, bounds, options, None)
+}
+
+/// [`explore_with`] with optional deterministic `BlastBandCursor` pagination.
+pub fn explore_with_cursor(
+    repo_path: &str,
+    query: &str,
+    token_budget: Option<u32>,
+    limit: Option<u32>,
+    bounds: WalkBounds,
+    options: &NameQueryOptions,
+    cursor: Option<&devmap_query::BlastBandCursor>,
+) -> CodeintelExplore {
     let filter = match options.filter() {
         Ok(filter) => filter,
         Err(e) => return explore_unavailable(query, e),
@@ -3979,13 +4193,14 @@ pub fn explore_with(
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
     let limit = limit.unwrap_or(20) as usize;
-    match engine.explore_filtered(
+    match engine.explore_filtered_with_cursor(
         query,
         limit,
         budget,
         min_confidence,
         max_depth,
         filter.as_ref(),
+        cursor,
     ) {
         Ok(report) => {
             let unrun = opened.unrun.as_deref();
@@ -4101,6 +4316,41 @@ pub fn clones(
     min_nodes: Option<u32>,
     path: Option<&str>,
 ) -> CodeintelClones {
+    clones_with_options(
+        repo_path,
+        token_budget,
+        kind,
+        min_nodes,
+        path,
+        &[],
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+}
+
+/// [`clones`] with all canonical `devmap_clones` filter options forwarded to
+/// `devmap_query::StoreQueryEngine::clones_with_options`.
+#[allow(clippy::too_many_arguments)]
+pub fn clones_with_options(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    clone_kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+    paths: &[String],
+    include_tests: bool,
+    cross_file_only: bool,
+    min_similarity: Option<f32>,
+    min_confidence: Option<f32>,
+    granularity: Option<&str>,
+    since: Option<&str>,
+    delta: bool,
+) -> CodeintelClones {
     let refused = |reason: String| CodeintelClones {
         available: false,
         reason: Some(reason.clone()),
@@ -4108,7 +4358,7 @@ pub fn clones(
         signed_symbols: 0,
         unsigned_symbols: 0,
     };
-    let kind = match kind {
+    let kind = match clone_kind {
         None => None,
         Some(name) => match devmap_query::parse_clone_kind(name) {
             Some(kind) => Some(kind),
@@ -4119,13 +4369,38 @@ pub fn clones(
             }
         },
     };
+    let granularity = match granularity {
+        None => devmap_query::devmap_analyze::CloneGranularity::Symbols,
+        Some(name) => match devmap_query::parse_clone_granularity(name) {
+            Some(g) => g,
+            None => {
+                return refused(format!(
+                    "granularity must be symbols, blocks or all, got {name:?}"
+                ))
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => return refused(e.into_message()),
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, kind, min_nodes.unwrap_or(0), path) {
+    let opts = devmap_query::CloneQueryOptions {
+        kind,
+        min_nodes: min_nodes.unwrap_or(0),
+        under: path,
+        paths,
+        include_tests,
+        cross_file_only,
+        min_similarity: min_similarity
+            .unwrap_or(devmap_query::devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+        min_confidence: min_confidence.unwrap_or(0.0),
+        granularity,
+        since,
+        delta,
+    };
+    match engine.clones_with_options(budget, &opts) {
         Ok(report) => {
             let mut groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),

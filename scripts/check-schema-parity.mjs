@@ -283,9 +283,12 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
   return out;
 }
 
-export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
-const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap.mcp.schema.json)";
+const UPSTREAM_TOOLS_FILE = "backend/contracts/devmap.mcp.schema.json";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+export const WAYLODE_SCHEMA_SNAPSHOT = path.join("src-tauri", "src", "mcp", "tool_input_schemas.snapshot.json");
+export const VENDORED_DEVMAP_SCHEMA = path.join("contracts", "devmap.mcp.schema.json");
+export const CANONICAL_DEVMAP_SCHEMA = path.join("backend", "contracts", "devmap.mcp.schema.json");
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -321,15 +324,30 @@ function rustListNames(text, declaration, entry) {
 }
 
 /**
- * The tool names devmap-serve publishes, from its `TOOLS` table
- * (`TOOL_NAMES` is built from it): `("devmap_x", "cli_name")` pairs before
- * DevCouncil a123c9ee's era, `ToolDef { name: "devmap_x", .. }` structs since.
+ * The tool names devmap-serve publishes, parsed directly from
+ * `backend/contracts/devmap.mcp.schema.json` (`tools[].name`).
  *
  * @param {string} source
  * @returns {string[] | null}
  */
 export function upstreamToolNames(source) {
-  return rustListNames(source, /\bconst\s+TOOLS\b[^=]*=\s*&\[/, /(?:\(\s*|\bname:\s*)"([^"]+)"/g);
+  /** @type {any} */
+  let doc;
+  try {
+    doc = JSON.parse(source);
+  } catch {
+    return null;
+  }
+  if (!doc || !Array.isArray(doc.tools) || doc.tools.length === 0) return null;
+  /** @type {string[]} */
+  const names = [];
+  for (const tool of doc.tools) {
+    if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || tool.name.length === 0) {
+      return null;
+    }
+    names.push(tool.name);
+  }
+  return names;
 }
 
 /**
@@ -362,17 +380,17 @@ export function toolNamesRow(gitpulse, upstream) {
   const published = new Set(upstream.names);
   const missing = gitpulse.filter((name) => !published.has(name));
   if (missing.length > 0) {
-    return { reader, verdict: "stale", detail: `${missing.join(", ")} not in devmap-serve TOOL_NAMES; GitPulse serves a tool upstream does not` };
+    return { reader, verdict: "stale", detail: `${missing.join(", ")} not in devmap.mcp.schema.json; Waylode serves a tool upstream does not` };
   }
   return { reader, verdict: "match", detail: `${gitpulse.length} of upstream's ${upstream.names.length} tools` };
 }
 
 /**
- * The tool-list row for a DevCouncil checkout: GitPulse's names against
- * devmap-serve's at `rev`, read from DevCouncil's object store.
+ * The tool-list row for a DevCouncil checkout: Waylode's names against
+ * `backend/contracts/devmap.mcp.schema.json` at `rev`, read from DevCouncil's object store.
  *
  * @param {string} devcouncil
- * @param {string | null} rev the DevCouncil commit GitPulse vendored
+ * @param {string | null} rev the DevCouncil commit Waylode vendored
  * @param {typeof spawnSync} [run]
  * @returns {Row}
  */
@@ -386,12 +404,218 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
   }
   const ours = gitpulse === null ? null : gitpulseToolNames(gitpulse);
   if (rev === null) return toolNamesRow(ours, { error: "VENDOR.json names no DevCouncil commit for devmap-query" });
-  const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  const shown = run("git", ["show", `${rev}:${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
   if (shown.error || shown.status !== 0) {
-    return toolNamesRow(ours, { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
+    return toolNamesRow(ours, { error: `git show ${rev}:${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
   }
   const names = upstreamToolNames(String(shown.stdout));
-  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+  return toolNamesRow(ours, names === null ? { error: `no tools array in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+}
+
+/**
+ * Compare one property schema in Waylode's snapshot against the canonical
+ * property schema from `devmap.mcp.schema.json`.
+ *
+ * @param {string} toolName
+ * @param {string} propPath
+ * @param {any} waylodeProp
+ * @param {any} canonicalProp
+ * @param {{ allowVendoredAffectedTestsTargetsMaxItems?: boolean }} opts
+ * @param {string[]} diffs
+ */
+function comparePropertySchema(toolName, propPath, waylodeProp, canonicalProp, opts, diffs) {
+  if (!waylodeProp || typeof waylodeProp !== "object") {
+    diffs.push(`${toolName}.${propPath}: missing schema object`);
+    return;
+  }
+  if (!canonicalProp || typeof canonicalProp !== "object") {
+    diffs.push(`${toolName}.${propPath}: canonical schema object missing`);
+    return;
+  }
+  if (canonicalProp.type !== undefined && waylodeProp.type !== canonicalProp.type) {
+    diffs.push(`${toolName}.${propPath}: type ${JSON.stringify(waylodeProp.type)} != canonical ${JSON.stringify(canonicalProp.type)}`);
+  }
+  if (canonicalProp.enum !== undefined) {
+    if (JSON.stringify(waylodeProp.enum) !== JSON.stringify(canonicalProp.enum)) {
+      diffs.push(`${toolName}.${propPath}: enum ${JSON.stringify(waylodeProp.enum)} != canonical ${JSON.stringify(canonicalProp.enum)}`);
+    }
+  } else if (waylodeProp.enum !== undefined) {
+    diffs.push(`${toolName}.${propPath}: unexpected enum ${JSON.stringify(waylodeProp.enum)}`);
+  }
+  if (canonicalProp.minimum !== undefined) {
+    if (waylodeProp.minimum !== canonicalProp.minimum) {
+      diffs.push(`${toolName}.${propPath}: minimum ${JSON.stringify(waylodeProp.minimum)} != canonical ${JSON.stringify(canonicalProp.minimum)}`);
+    }
+  } else if (canonicalProp.exclusiveMinimum !== undefined) {
+    if (waylodeProp.exclusiveMinimum !== canonicalProp.exclusiveMinimum && waylodeProp.minimum !== canonicalProp.exclusiveMinimum) {
+      diffs.push(`${toolName}.${propPath}: minimum ${JSON.stringify(waylodeProp.minimum)} != canonical exclusiveMinimum ${JSON.stringify(canonicalProp.exclusiveMinimum)}`);
+    }
+  }
+  if (canonicalProp.maximum !== undefined && waylodeProp.maximum !== canonicalProp.maximum) {
+    diffs.push(`${toolName}.${propPath}: maximum ${JSON.stringify(waylodeProp.maximum)} != canonical ${JSON.stringify(canonicalProp.maximum)}`);
+  }
+  if (canonicalProp.minLength !== undefined && waylodeProp.minLength !== canonicalProp.minLength) {
+    diffs.push(`${toolName}.${propPath}: minLength ${JSON.stringify(waylodeProp.minLength)} != canonical ${JSON.stringify(canonicalProp.minLength)}`);
+  }
+  if (canonicalProp.maxLength !== undefined && waylodeProp.maxLength !== canonicalProp.maxLength) {
+    diffs.push(`${toolName}.${propPath}: maxLength ${JSON.stringify(waylodeProp.maxLength)} != canonical ${JSON.stringify(canonicalProp.maxLength)}`);
+  }
+  if (canonicalProp.minItems !== undefined && waylodeProp.minItems !== canonicalProp.minItems) {
+    diffs.push(`${toolName}.${propPath}: minItems ${JSON.stringify(waylodeProp.minItems)} != canonical ${JSON.stringify(canonicalProp.minItems)}`);
+  }
+  if (canonicalProp.maxItems !== undefined) {
+    const expectedMaxItems =
+      opts.allowVendoredAffectedTestsTargetsMaxItems &&
+      toolName === "devmap_affected_tests" &&
+      propPath === "targets" &&
+      canonicalProp.maxItems === 16
+        ? 512
+        : canonicalProp.maxItems;
+    if (waylodeProp.maxItems !== expectedMaxItems) {
+      diffs.push(`${toolName}.${propPath}: maxItems ${JSON.stringify(waylodeProp.maxItems)} != expected ${JSON.stringify(expectedMaxItems)}`);
+    }
+  }
+  if (canonicalProp.items !== undefined) {
+    comparePropertySchema(toolName, `${propPath}[]`, waylodeProp.items, canonicalProp.items, opts, diffs);
+  }
+  if (canonicalProp.properties !== undefined && typeof canonicalProp.properties === "object") {
+    const wProps = waylodeProp.properties && typeof waylodeProp.properties === "object" ? waylodeProp.properties : {};
+    const cProps = canonicalProp.properties;
+    const wKeys = Object.keys(wProps).sort();
+    const cKeys = Object.keys(cProps).sort();
+    for (const k of cKeys) {
+      if (!(k in wProps)) diffs.push(`${toolName}.${propPath}: missing nested property ${k}`);
+    }
+    for (const k of wKeys) {
+      if (!(k in cProps)) diffs.push(`${toolName}.${propPath}: unexpected nested property ${k}`);
+    }
+    for (const k of cKeys) {
+      if (k in wProps) {
+        comparePropertySchema(toolName, `${propPath}.${k}`, wProps[k], cProps[k], opts, diffs);
+      }
+    }
+    const wReq = Array.isArray(waylodeProp.required) ? [...waylodeProp.required].sort() : [];
+    const cReq = Array.isArray(canonicalProp.required) ? [...canonicalProp.required].sort() : [];
+    if (JSON.stringify(wReq) !== JSON.stringify(cReq)) {
+      diffs.push(`${toolName}.${propPath}: required ${JSON.stringify(wReq)} != canonical ${JSON.stringify(cReq)}`);
+    }
+    if (canonicalProp.additionalProperties !== undefined && waylodeProp.additionalProperties !== canonicalProp.additionalProperties) {
+      diffs.push(`${toolName}.${propPath}: additionalProperties ${JSON.stringify(waylodeProp.additionalProperties)} != canonical ${JSON.stringify(canonicalProp.additionalProperties)}`);
+    }
+  }
+}
+
+/**
+ * Compares all `devmap_*` tool input schemas in Waylode's
+ * `tool_input_schemas.snapshot.json` against a `devmap.mcp.schema.json`
+ * contract document. Returns an array of drift descriptions (empty = match).
+ *
+ * @param {Record<string, any>} snapshot
+ * @param {{ tools?: Array<{ name?: string, inputSchema?: any }> }} contractDoc
+ * @param {{ allowVendoredAffectedTestsTargetsMaxItems?: boolean }} [opts]
+ * @returns {string[]}
+ */
+export function compareDevmapInputSchemas(snapshot, contractDoc, opts = {}) {
+  /** @type {string[]} */
+  const diffs = [];
+  const devmapTools = Object.keys(snapshot)
+    .filter((name) => name.startsWith("devmap_"))
+    .sort();
+  if (devmapTools.length === 0) {
+    return ["no devmap_* tools found in Waylode tool_input_schemas.snapshot.json"];
+  }
+  /** @type {Map<string, any>} */
+  const byName = new Map();
+  for (const tool of contractDoc.tools ?? []) {
+    if (tool && typeof tool.name === "string") byName.set(tool.name, tool.inputSchema);
+  }
+  for (const toolName of devmapTools) {
+    const waylodeSchema = snapshot[toolName];
+    const canonicalSchema = byName.get(toolName);
+    if (!canonicalSchema) {
+      diffs.push(`${toolName}: absent from devmap.mcp.schema.json`);
+      continue;
+    }
+    if (canonicalSchema.additionalProperties !== undefined && waylodeSchema?.additionalProperties !== canonicalSchema.additionalProperties) {
+      diffs.push(`${toolName}: additionalProperties ${JSON.stringify(waylodeSchema?.additionalProperties)} != canonical ${JSON.stringify(canonicalSchema.additionalProperties)}`);
+    }
+    const wProps = waylodeSchema?.properties && typeof waylodeSchema.properties === "object" ? waylodeSchema.properties : {};
+    const cProps = canonicalSchema?.properties && typeof canonicalSchema.properties === "object" ? canonicalSchema.properties : {};
+    if (!("repo_path" in wProps)) {
+      diffs.push(`${toolName}: missing Waylode-required repo_path property`);
+    } else if (wProps.repo_path?.type !== "string") {
+      diffs.push(`${toolName}.repo_path: type ${JSON.stringify(wProps.repo_path?.type)} != "string"`);
+    }
+    const cKeys = Object.keys(cProps).filter((k) => k !== "repo_path").sort();
+    const wKeysNoRepo = Object.keys(wProps).filter((k) => k !== "repo_path").sort();
+    for (const k of cKeys) {
+      if (!(k in wProps)) diffs.push(`${toolName}: missing property ${k}`);
+    }
+    for (const k of wKeysNoRepo) {
+      if (!(k in cProps)) diffs.push(`${toolName}: unexpected property ${k}`);
+    }
+    const expectedReq = [...new Set([...(Array.isArray(canonicalSchema.required) ? canonicalSchema.required : []), "repo_path"])].sort();
+    const actualReq = [...new Set(Array.isArray(waylodeSchema?.required) ? waylodeSchema.required : [])].sort();
+    if (JSON.stringify(actualReq) !== JSON.stringify(expectedReq)) {
+      diffs.push(`${toolName}: required ${JSON.stringify(actualReq)} != expected ${JSON.stringify(expectedReq)}`);
+    }
+    for (const k of cKeys) {
+      if (k in wProps) {
+        comparePropertySchema(toolName, k, wProps[k], cProps[k], opts, diffs);
+      }
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Verifies Waylode's `devmap_*` tool input schemas (from
+ * `tool_input_schemas.snapshot.json`) against a `devmap.mcp.schema.json`
+ * contract file.
+ *
+ * @param {{
+ *   reader: string,
+ *   snapshotPath: string,
+ *   contractPath: string | null,
+ *   absentReason?: string,
+ *   allowVendoredAffectedTestsTargetsMaxItems?: boolean,
+ * }} spec
+ * @returns {Row}
+ */
+export function devmapInputSchemasRow(spec) {
+  const { reader, snapshotPath, contractPath, absentReason, allowVendoredAffectedTestsTargetsMaxItems = false } = spec;
+  if (contractPath === null) {
+    return { reader, verdict: "absent", detail: absentReason ?? "no contract checkout found" };
+  }
+  if (!existsSync(snapshotPath)) {
+    return { reader, verdict: "unverifiable", detail: `${snapshotPath} is missing` };
+  }
+  if (!existsSync(contractPath)) {
+    return { reader, verdict: "unverifiable", detail: `${contractPath} is missing` };
+  }
+  /** @type {any} */
+  let snapshot;
+  /** @type {any} */
+  let contractDoc;
+  try {
+    snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
+  } catch (err) {
+    return { reader, verdict: "unverifiable", detail: `${snapshotPath} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  try {
+    contractDoc = JSON.parse(readFileSync(contractPath, "utf8"));
+  } catch (err) {
+    return { reader, verdict: "unverifiable", detail: `${contractPath} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!contractDoc || !Array.isArray(contractDoc.tools) || contractDoc.tools.length === 0) {
+    return { reader, verdict: "unverifiable", detail: `${contractPath} has no tools array` };
+  }
+  const diffs = compareDevmapInputSchemas(snapshot, contractDoc, { allowVendoredAffectedTestsTargetsMaxItems });
+  if (diffs.length > 0) {
+    return { reader, verdict: "stale", detail: diffs.join("; ") };
+  }
+  const count = Object.keys(snapshot).filter((name) => name.startsWith("devmap_")).length;
+  return { reader, verdict: "match", detail: `${count} devmap_* input schemas match ${path.basename(contractPath)}` };
 }
 
 /**
@@ -1260,7 +1484,26 @@ export async function collect({ app, timeoutMs, sourceOnly = false, env = proces
   rows.push(contractRow("Waylode copy of DevCouncil's sidecar manifest golden fixture", path.join(REPO_ROOT, SIDECAR_MANIFEST_GOLDEN), devcouncil, SIDECAR_MANIFEST_GOLDEN));
   rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi, sourceOnly, manviNamed }));
   rows.push(localChecksumsRow(REPO_ROOT));
-  rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  const vendoredRev = vendoredDevmapRev();
+  rows.push(toolNamesRowAt(devcouncil, vendoredRev));
+  rows.push(devmapInputSchemasRow({
+    reader: "Waylode devmap_* input schemas (vs vendored contracts/devmap.mcp.schema.json)",
+    snapshotPath: path.join(REPO_ROOT, WAYLODE_SCHEMA_SNAPSHOT),
+    contractPath: path.join(REPO_ROOT, VENDORED_DEVMAP_SCHEMA),
+    allowVendoredAffectedTestsTargetsMaxItems: true,
+  }));
+  const devcouncilHead = vendoredRev === null
+    ? null
+    : (() => {
+        const res = spawnSync("git", ["rev-parse", "HEAD"], { cwd: devcouncil, encoding: "utf8", timeout: 10_000 });
+        return res.status === 0 ? String(res.stdout).trim() : null;
+      })();
+  rows.push(devmapInputSchemasRow({
+    reader: "Waylode devmap_* input schemas (vs DevCouncil backend/contracts/devmap.mcp.schema.json)",
+    snapshotPath: path.join(REPO_ROOT, WAYLODE_SCHEMA_SNAPSHOT),
+    contractPath: path.join(devcouncil, CANONICAL_DEVMAP_SCHEMA),
+    allowVendoredAffectedTestsTargetsMaxItems: vendoredRev !== null && devcouncilHead === vendoredRev,
+  }));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

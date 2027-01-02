@@ -19612,18 +19612,20 @@ mod tests {
                     Some("array") => {
                         path.push(Seg::First);
                         match prop["items"]["type"].as_str() {
-                            Some("string") => out.push(Bounded {
-                                tool: tool.to_string(),
-                                path: path.clone(),
-                                name: name.clone(),
-                                min: prop["items"]["minLength"].as_u64().unwrap_or(0),
-                                max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
-                                description: prop["description"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .into(),
-                                in_array: true,
-                            }),
+                            Some("string") if prop["items"]["enum"].is_null() => {
+                                out.push(Bounded {
+                                    tool: tool.to_string(),
+                                    path: path.clone(),
+                                    name: name.clone(),
+                                    min: prop["items"]["minLength"].as_u64().unwrap_or(0),
+                                    max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
+                                    description: prop["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .into(),
+                                    in_array: true,
+                                })
+                            }
                             Some("object") => walk(tool, &prop["items"], path, out),
                             _ => {}
                         }
@@ -20240,13 +20242,13 @@ mod tests {
             ("waylode_thread_wait", threads::ThreadWaitArgs),
             ("waylode_thread_message", threads::ThreadMessageArgs),
             ("waylode_thread_stop", threads::ThreadStopArgs),
-            ("devmap_status", RepoArgs),
+            ("devmap_status", dm::StatusArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
             ("devmap_impact", dm::ImpactArgs),
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
-            ("devmap_dead_symbols", BudgetArgs),
+            ("devmap_dead_symbols", dm::DeadSymbolsArgs),
             ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
@@ -20419,13 +20421,13 @@ mod tests {
                 ("waylode_thread_wait", threads::ThreadWaitArgs),
                 ("waylode_thread_message", threads::ThreadMessageArgs),
                 ("waylode_thread_stop", threads::ThreadStopArgs),
-                ("devmap_status", RepoArgs),
+                ("devmap_status", dm::StatusArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
                 ("devmap_impact", dm::ImpactArgs),
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
-                ("devmap_dead_symbols", BudgetArgs),
+                ("devmap_dead_symbols", dm::DeadSymbolsArgs),
                 ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),

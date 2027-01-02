@@ -402,6 +402,57 @@ pub fn blast_report(
     at: Option<&str>,
     depth: Option<u32>,
 ) -> CodeintelBlastPayload {
+    blast_report_with_budget(repo_path, since, at, depth, None)
+}
+
+/// [`blast_report`] with an optional token budget cap.
+///
+/// When `budget` is `Some`, impacted items beyond the token budget are trimmed
+/// and both `response.truncated` and `complete` are updated honestly so a
+/// budgeted answer never claims completeness.
+pub fn blast_report_with_budget(
+    repo_path: &str,
+    since: Option<&str>,
+    at: Option<&str>,
+    depth: Option<u32>,
+    budget: Option<u32>,
+) -> CodeintelBlastPayload {
+    let mut payload = blast_report_inner(repo_path, since, at, depth);
+    if let Some(budget_tokens) = budget {
+        if payload.response.available {
+            let max_bytes =
+                (budget_tokens as usize).saturating_mul(devmap_query::BYTES_PER_TOKEN as usize);
+            let mut used = 0usize;
+            let mut keep = 0usize;
+            for item in &payload.impacted {
+                let item_bytes = item.qualified_name.len() + item.file_path.len() + 32;
+                if used.saturating_add(item_bytes) > max_bytes && keep > 0 {
+                    break;
+                }
+                used = used.saturating_add(item_bytes);
+                keep += 1;
+                if used >= max_bytes {
+                    break;
+                }
+            }
+            if keep < payload.impacted.len() {
+                payload.impacted.truncate(keep);
+                payload.response.items.truncate(keep);
+                payload.response.shown = payload.response.items.len() as u32;
+                payload.response.truncated = true;
+                payload.complete = false;
+            }
+        }
+    }
+    payload
+}
+
+fn blast_report_inner(
+    repo_path: &str,
+    since: Option<&str>,
+    at: Option<&str>,
+    depth: Option<u32>,
+) -> CodeintelBlastPayload {
     let since_trimmed = since.map(str::trim).filter(|s| !s.is_empty());
     let at_trimmed = at.map(str::trim).filter(|s| !s.is_empty());
     match (since_trimmed, at_trimmed) {
