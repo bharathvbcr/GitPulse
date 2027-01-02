@@ -1792,7 +1792,7 @@ mod cross_platform_tests {
         OutputSink, Place, SessionEnded, SessionEvents, SpawnRequest, TerminalExitPayload,
         TerminalListing, TerminalLossPayload, TerminalSpawned,
     };
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -2057,6 +2057,27 @@ mod cross_platform_tests {
         }
     }
 
+    /// The writer half of a socket, which ends the stream when it is dropped as
+    /// a closed pipe to `ssh` does. Dropping a plain `TcpStream` does not: the
+    /// reader's clone keeps the socket open, and the server waits for good.
+    struct EndsStreamOnDrop(TcpStream);
+
+    impl Write for EndsStreamOnDrop {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Drop for EndsStreamOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
     #[test]
     fn remote_ptyd_client_round_trip_lifecycle_over_loopback_tcp_and_from_streams() {
         let remote_sid = "wl-0123456789abcdef";
@@ -2121,9 +2142,13 @@ mod cross_platform_tests {
         let (addr2, server2) = spawn_mock_ptyd_tcp_server();
         let stream = TcpStream::connect(addr2).unwrap();
         let reader = stream.try_clone().unwrap();
-        let client2 =
-            RemotePtydClient::from_streams("win-streams", "/opt/waylode-ptyd", reader, stream)
-                .unwrap();
+        let client2 = RemotePtydClient::from_streams(
+            "win-streams",
+            "/opt/waylode-ptyd",
+            reader,
+            EndsStreamOnDrop(stream),
+        )
+        .unwrap();
         assert!(client2.list().unwrap().is_empty());
         client2.close();
         server2.join().unwrap();
