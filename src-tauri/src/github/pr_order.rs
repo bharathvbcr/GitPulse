@@ -1380,7 +1380,7 @@ fn wal_artifact_fingerprint(path: &Path) -> String {
     if len <= MAX_DEVMAP_FINGERPRINT_HASH_BYTES {
         if let Ok(bytes) = std::fs::read(path) {
             let digest = Sha256::digest(&bytes);
-            return format!("{len}:{digest:x}");
+            return format!("{len}:{}", waylode_protocol::canonical::hex_encode(&digest));
         }
     }
     let mtime = meta

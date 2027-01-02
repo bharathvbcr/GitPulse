@@ -62,7 +62,7 @@ pub(crate) struct DispatchOutcome {
     pub should_exit: bool,
     /// Keeps the request counted as running until its reply was written, so a
     /// drain never cuts one off. Dropped with the outcome.
-    pub active: Option<ActiveRpcGuard>,
+    pub _active: Option<ActiveRpcGuard>,
 }
 
 /// Dispatches a parsed [`RpcRequest`] against `config` and returns the
@@ -79,7 +79,7 @@ pub(crate) fn dispatch_request(
             return DispatchOutcome {
                 response: RpcResponse::err(req.id, RpcError::protocol_mismatch(proto)),
                 should_exit: false,
-                active: None,
+                _active: None,
             };
         }
     }
@@ -98,7 +98,7 @@ pub(crate) fn dispatch_request(
         return DispatchOutcome {
             response: RpcResponse::err(id, RpcError::person_only(refusal)),
             should_exit: false,
-            active: None,
+            _active: None,
         };
     }
 
@@ -122,7 +122,7 @@ pub(crate) fn dispatch_request(
         return DispatchOutcome {
             response,
             should_exit,
-            active: None,
+            _active: None,
         };
     }
 
@@ -132,7 +132,7 @@ pub(crate) fn dispatch_request(
             return DispatchOutcome {
                 response: RpcResponse::err(id, err),
                 should_exit: false,
-                active: None,
+                _active: None,
             };
         }
     };
@@ -172,7 +172,7 @@ pub(crate) fn dispatch_request(
     DispatchOutcome {
         response,
         should_exit,
-        active,
+        _active: active,
     }
 }
 

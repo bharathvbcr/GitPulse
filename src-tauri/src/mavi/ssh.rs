@@ -453,7 +453,7 @@ pub(crate) fn remote_relay_command(
             quote(pipe)
         )
     });
-    let wait_signin = signin_pipe.map_or_else(String::new, signin_script);
+    let wait_signin = signin_pipe.map_or_else(String::new, |pipe| signin_script(pipe, program));
     let up = if announce {
         format!(r#"printf '%s\n' {REMOTE_UP_MARK}; "#)
     } else {

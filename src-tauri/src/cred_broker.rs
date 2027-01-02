@@ -811,15 +811,15 @@ mod tests {
         use std::os::unix::io::{AsRawFd, IntoRawFd};
         use std::os::unix::net::UnixStream;
 
-        let _env_guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
 
         // 1. WAYLODE_CRED_BROKER_FD_ONLY=1 with missing FD (and even with SOCKET set)
         //    must mark broker configured and fail closed without touching the socket.
-        let _fd_only = crate::test_support::env::bind_env(BROKER_FD_ONLY_ENV, Some("1"));
-        let _fd_unset = crate::test_support::env::bind_env(BROKER_FD_ENV, None);
-        let _sock_set =
-            crate::test_support::env::bind_env(BROKER_SOCKET_ENV, Some("/tmp/ignored.sock"));
-        let _tok_unset = crate::test_support::env::bind_env(BROKER_TOKEN_ENV, None);
+        let env = crate::test_support::env::bind_env(&serial)
+            .set(BROKER_FD_ONLY_ENV, "1")
+            .remove(BROKER_FD_ENV)
+            .set(BROKER_SOCKET_ENV, "/tmp/ignored.sock")
+            .remove(BROKER_TOKEN_ENV);
         clear_cached_env_tokens();
 
         assert!(is_broker_fd_only());
@@ -871,9 +871,9 @@ mod tests {
             server_end.flush().unwrap();
         });
 
-        drop(_sock_set);
-        let _sock_unset = crate::test_support::env::bind_env(BROKER_SOCKET_ENV, None);
-        let _fd_set = crate::test_support::env::bind_env(BROKER_FD_ENV, Some(&raw_fd.to_string()));
+        let _env = env
+            .remove(BROKER_SOCKET_ENV)
+            .set(BROKER_FD_ENV, raw_fd.to_string());
 
         let client = BrokerClient::from_env();
         let key = client

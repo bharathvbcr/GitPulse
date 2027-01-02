@@ -598,7 +598,7 @@ fn updater_apply_staged_enforces_disabled_enterprise_policy_even_with_force() {
         r#"{"updates_disabled": true}"#,
     )
     .unwrap();
-    let _policy_guard = crate::enterprise_policy::test_managed::override_dir(&policy_dir);
+    let _policy_guard = crate::enterprise_policy::test_managed::Managed::at(&policy_dir);
 
     let lc = Arc::new(DaemonLifecycle::new());
     let cfg = DaemonConfig::default();
