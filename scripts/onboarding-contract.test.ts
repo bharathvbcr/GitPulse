@@ -2,9 +2,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { svelteFiles } from "../src/lib/stores/sourceScan";
+import { TOUR_STEPS } from "../src/lib/tools/productTour";
+import { selectorForStep } from "../src/lib/tools/productTourTarget";
 
+const ROOT = resolve(import.meta.dirname, "..");
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+/** Collect every declared `data-tour` target value in `src/` Svelte components,
+ *  including data-driven surface tabs (`tour: "..."` paired with `data-tour={...tour}`). */
+function declaredTourTargets(): Set<string> {
+  const targets = new Set<string>();
+  for (const file of svelteFiles(resolve(ROOT, "src"))) {
+    const content = readFileSync(file, "utf8");
+    for (const match of content.matchAll(/data-tour=["']([^"']+)["']/g)) {
+      targets.add(match[1]);
+    }
+    if (/data-tour=\{[^}]*\.tour\}/.test(content)) {
+      for (const match of content.matchAll(/\btour:\s*["']([^"']+)["']/g)) {
+        targets.add(match[1]);
+      }
+    }
+  }
+  return targets;
+}
 describe("onboarding integration and native permission purposes", () => {
   it.each(["Desktop", "Documents", "Downloads"])("explains repository access to %s", folder => {
     const plist = read("src-tauri/Info.plist");
@@ -70,5 +93,56 @@ describe("onboarding integration and native permission purposes", () => {
     expect(settings).toMatch(
       /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
     );
+  });
+
+  it("wires every selectorForStep target and the replay target in src/ and derives Settings step count dynamically", () => {
+    const tourSource = read("src/lib/components/onboarding/ProductTour.svelte");
+    expect(tourSource).toContain("selectorForStep(");
+
+    const declared = declaredTourTargets();
+    const stateVariants = [
+      { repositoryVisible: true, agentsOpen: false, fleetOpen: false },
+      { repositoryVisible: false, agentsOpen: false, fleetOpen: false },
+      { repositoryVisible: true, agentsOpen: true, fleetOpen: false },
+      { repositoryVisible: true, agentsOpen: true, fleetOpen: true },
+    ];
+    const queriedSelectors = new Set<string>(["[data-tour='replay']"]);
+    for (const step of TOUR_STEPS) {
+      for (const state of stateVariants) {
+        const selector = selectorForStep(step, state);
+        if (selector && selector !== "[data-tour='unavailable']") {
+          queriedSelectors.add(selector);
+        }
+      }
+    }
+
+    for (const selector of queriedSelectors) {
+      const match = selector.match(/^\[data-tour='([^']+)'\]$/);
+      expect(match, `unexpected selector format: ${selector}`).not.toBeNull();
+      const targetName = match![1];
+      expect(declared.has(targetName), `missing data-tour="${targetName}" in src/`).toBe(true);
+    }
+
+    const app = read("src/App.svelte");
+    const titlebarActions = app.slice(
+      app.indexOf('class="gp-titlebar-actions'),
+      app.indexOf("</header>"),
+    );
+    const settingsIdx = titlebarActions.indexOf('data-tour="settings"');
+    const diagnosticsIdx = titlebarActions.indexOf('badgedIconLabel("Open Diagnostics"');
+    expect(settingsIdx).toBeGreaterThan(-1);
+    expect(diagnosticsIdx).toBeGreaterThan(-1);
+    expect(settingsIdx).toBeLessThan(diagnosticsIdx);
+    const settingsTagStart = titlebarActions.lastIndexOf("<button", settingsIdx);
+    const settingsTagEnd = titlebarActions.indexOf(">", settingsIdx);
+    expect(titlebarActions.slice(settingsTagStart, settingsTagEnd + 1)).toContain(
+      'data-waylode-protected="true"',
+    );
+
+    const appearance = read("src/lib/components/AppearanceSettings.svelte");
+    expect(appearance).toContain('import { TOUR_STEPS } from "../tools/productTour";');
+    expect(appearance).toContain("{TOUR_STEPS.length}-step");
+    expect(appearance).not.toContain("six-step");
+    expect(appearance).toContain('data-tour="replay"');
   });
 });
