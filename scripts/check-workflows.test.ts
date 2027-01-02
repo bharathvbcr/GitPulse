@@ -479,7 +479,7 @@ describe("check:workflows", () => {
       expect(smoke, `${name} runs Rung 3 compatibility smoke check`).toBeGreaterThan(manviCheckout);
       expect(nextest, `${name} runs nextest after Rung 3 smoke check`).toBeGreaterThan(smoke);
       const smokeBlock = job!.slice(smoke, nextest);
-      expect(smokeBlock, `${name} smoke check invokes check-sidecar-smoke.mjs`).toContain("node scripts/check-sidecar-smoke.mjs");
+      expect(smokeBlock, `${name} smoke check invokes check-sidecar-smoke.mjs`).toContain("bun scripts/check-sidecar-smoke.mjs");
       expect(smokeBlock, `${name} smoke check scans pinned manvi/go.mod`).toContain("--manvi-go-mod");
       expect(smokeBlock, `${name} smoke check verifies Manvi shared contracts`).toContain("--manvi-root");
       expect(smokeBlock, `${name} smoke check verifies DevCouncil schema manifest`).toContain("--schema-manifest");
@@ -608,8 +608,8 @@ describe("check:workflows", () => {
     expect(prepare).toContain("GITPULSE_GSUDO_PROBE");
     expect(prepare).toContain("gsudo changed the working directory");
     // gsudo by name: a `sudo` alias can resolve to Windows' own sudo.exe.
-    expect(smoke).toContain("gsudo --integrity Medium node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-windows");
-    expect(smoke).not.toMatch(/^\s*node scripts\/e2e-driver-smoke\.mjs/m);
+    expect(smoke).toContain("gsudo --integrity Medium bun scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-windows");
+    expect(smoke).not.toMatch(/^\s*(?:node|bun) scripts\/e2e-driver-smoke\.mjs/m);
     // gsudo returned 0 for a child that exited 7: the step's verdict is the
     // smoke's own summary, removed first so a stale one cannot pass the step.
     expect(smoke).not.toContain("exit $LASTEXITCODE");
@@ -627,7 +627,7 @@ describe("check:workflows", () => {
     expect(write).toBeGreaterThan(verdict);
   });
 
-  it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, manifests, package.json, and Containerfile.linux-test", () => {
+  it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, and BUN_VERSION identical across workflows, manifests, package.json, and Containerfile.linux-test", () => {
     const readWf = (name: string) =>
       readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
     const containerfile = readFileSync(fileURLToPath(new URL("../Containerfile.linux-test", import.meta.url)), "utf8");
@@ -706,15 +706,38 @@ describe("check:workflows", () => {
         expect(step, `${wfName} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
       }
     }
+  });
 
-    // Node major version between Containerfile.linux-test and core workflows.
-    const cfNodeMajor = /^ARG NODE_VERSION=(\d+)\.\d+\.\d+$/m.exec(containerfile)?.[1];
-    expect(cfNodeMajor, "Containerfile.linux-test missing ARG NODE_VERSION").toBeDefined();
-    for (const wfName of ["ci.yml", "release.yml", "e2e-desktop.yml"]) {
-      const majors = [...readWf(wfName).matchAll(/node-version:\s*(\d+)/g)].map((m) => m[1]);
-      expect(majors.length, `${wfName} setup-node`).toBeGreaterThan(0);
-      expect([...new Set([...majors, cfNodeMajor!])]).toHaveLength(1);
+  it("runs every script on Bun: no workflow installs or calls Node, and a job that calls Bun sets it up first", () => {
+    // A hosted runner ships a Node of its own, so a leftover `node` would pass
+    // there and run on a version nothing in this repository pins.
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const callsNode = /(?<![\w./:-])(?:node|npx|npm)(?:\.exe|\.cmd)?(?=\s)/;
+    const callsBun = /(?<![\w./:-])bunx?(?:\.exe)?(?=\s)/;
+    expect("          node scripts/x.mjs").toMatch(callsNode);
+    expect('  A="$(node -p 1)"').toMatch(callsNode);
+    expect('run: "npm ci"').toMatch(callsNode);
+    expect("  npx vitest run").toMatch(callsNode);
+    expect("  node.exe scripts/x.mjs").toMatch(callsNode);
+    expect("run: 'bun scripts/x.mjs'").toMatch(callsBun);
+    expect("  gsudo --integrity Medium bun $probe").toMatch(callsBun);
+    let jobsOnBun = 0;
+    for (const name of workflowFiles(dir)) {
+      const text = readFileSync(path.join(dir, name), "utf8").replace(/^\s*#.*$/gm, "");
+      expect(text, name).not.toContain("actions/setup-node@");
+      expect(text, name).not.toMatch(callsNode);
+      const jobs = text.slice(text.indexOf("\njobs:\n") + 7).split(/\n(?= {2}[\w-]+:\n)/);
+      for (const job of jobs) {
+        const first = job.search(callsBun);
+        if (first < 0) continue;
+        jobsOnBun += 1;
+        const setup = job.indexOf("oven-sh/setup-bun@");
+        const where = `${name} / ${job.trim().split(":")[0]}`;
+        expect(setup, `${where} calls bun without Setup Bun`).toBeGreaterThan(-1);
+        expect(setup, `${where} calls bun before Setup Bun`).toBeLessThan(first);
+      }
     }
+    expect(jobsOnBun).toBeGreaterThan(30);
   });
 
   it("names the tool on every taiki-e/install-action step, so a re-pinned ref still installs it", () => {

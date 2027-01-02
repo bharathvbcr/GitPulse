@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServer } from "vite";
+import { exemptLoopbackFromProxy } from "./loopback-proxy.mjs";
 
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -744,6 +745,7 @@ export function annotation(title, message) {
  * was runnable and failing for a release while no caller named it.
  */
 async function main() {
+  exemptLoopbackFromProxy();
   const engine = resolveEngine(process.argv.slice(2));
   const nativeBinary = engine === "webview" ? await ensureNativeRunner(process.argv.includes("--rebuild-native")) : null;
   if (engine === "webkit") await warmSwift();

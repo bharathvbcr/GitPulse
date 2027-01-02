@@ -239,7 +239,7 @@ describe("installer manifest follows the release matrix", () => {
     const arm = Object.keys(PLATFORM_INSTALLERS).filter((platform) => platform.endsWith("-arm")).sort();
     expect(arm).toHaveLength(2);
     expect(legs).toEqual(arm);
-    expect(job).toContain("node scripts/check-release-assets.mjs --bundles");
+    expect(job).toContain("bun scripts/check-release-assets.mjs --bundles");
   });
 
   it("passes each runner's bundle args to tauri build, in build-installers.yml (release and nightly) and in ci.yml's arm-bundle job", () => {
@@ -257,7 +257,7 @@ describe("installer manifest follows the release matrix", () => {
       const build = job.indexOf("uses: tauri-apps/tauri-action@");
       expect(step).toBeGreaterThan(0);
       expect(build).toBeGreaterThan(step);
-      expect(job).toContain('node scripts/check-release-assets.mjs --bundle-args "$PLATFORM"');
+      expect(job).toContain('bun scripts/check-release-assets.mjs --bundle-args "$PLATFORM"');
       expect(job).toContain("PLATFORM: ${{ matrix.platform }}");
       expect(job.slice(build)).toMatch(/args: [^\n]*\$\{\{ steps\.bundle_args\.outputs\.args \}\} -- --locked/);
     }
@@ -1891,7 +1891,7 @@ describe("Windows declared-unsigned verification", () => {
   });
 
   it("the CLI flag passes an unsigned set and fails a signed one", async () => {
-    const run = (dir: string) => execFileAsync("node", [scriptPath, "--verify-signatures", dir, "--tag", `v${stable}`, "--scope", "windows", "--windows-declared-unsigned"]).then(() => 0, (e: { code: number }) => e.code);
+    const run = (dir: string) => execFileAsync(process.execPath, [scriptPath, "--verify-signatures", dir, "--tag", `v${stable}`, "--scope", "windows", "--windows-declared-unsigned"]).then(() => 0, (e: { code: number }) => e.code);
     expect(await run(stage(pe(0, 0), msi(false)))).toBe(0);
     expect(await run(stage(pe(0x180, 0x40), msi(false)))).toBe(1);
   });

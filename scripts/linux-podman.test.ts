@@ -67,14 +67,14 @@ describe("linux-podman harness", () => {
     expect(webview).toContain("WEBKIT_DMABUF_RENDERER_FORCE_SHM=");
     expect(webview).toContain("WEBKIT_SKIA_ENABLE_CPU_RENDERING=");
     expect(webview).toContain("GITPULSE_VITE_CACHE_DIR=/tmp/gp-web/.vite-cache");
-    expect(webview).toContain("with-display x11 node scripts/browser-regressions.mjs --native --harness 'terminal'");
+    expect(webview).toContain("with-display x11 bun scripts/browser-regressions.mjs --native --harness 'terminal'");
 
     const webviewAll = buildContainerScript(parseArgs(["webview", "--all"]), "wayland");
     expect(webviewAll).toContain("--native --all");
 
     const e2e = buildContainerScript(parseArgs(["e2e"]), "wayland");
     expect(e2e).toContain("--features tauri/custom-protocol --bin waylode --bin waylode-ptyd --example e2e_seed_trust");
-    expect(e2e).toContain("with-display wayland node scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-wayland");
+    expect(e2e).toContain("with-display wayland bun scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-wayland");
 
     const test = buildContainerScript(parseArgs(["rust-test", "--lib", "--test", "git_environment_pins", "--shard", "2/3", "--filter", "test(foo)"]), "x11");
     expect(test).toContain("--lib");

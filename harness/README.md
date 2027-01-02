@@ -148,7 +148,7 @@ open drafts, including their original repository selection.
 
 ## Agentic task boards
 
-Run `node scripts/workbench-preview.mjs /absolute/path/to/dcstore` using the built
+Run `bun scripts/workbench-preview.mjs /absolute/path/to/dcstore` using the built
 Manvi `dcstore` binary. The script prints an ephemeral loopback URL ending in
 `/harness/workbench.html`. It creates a disposable profile database with three
 repositories, a shared workspace and six tasks through the public workbench API;
@@ -282,7 +282,7 @@ the console.
 
 For interactive inspection:
 
-Run `node node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --port 5189 --strictPort`
+Run `bun node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --port 5189 --strictPort`
 and open `http://127.0.0.1:5189/harness/diagnostics.html`. This harness needs the
 production Vite configuration so Tailwind compiles the real layout styles.
 
@@ -396,7 +396,7 @@ presented).
   the identity fix (`git checkout 55d605b8 -- src/lib/components/files/FileTreePanel.svelte
   src/lib/files/fileStatus.ts src/lib/files/fileQuery.ts`, then back with
   `git checkout HEAD -- …`): 1, 1, 1.
-- Run it with `node scripts/stress-probe.mjs "<query>"` (the browser
+- Run it with `bun scripts/stress-probe.mjs "<query>"` (the browser
   runner cannot select a stress.html scenario), e.g.
   `"c=FileTreePanel&scenario=treebuilds&paths=20000&dirty=20&tabs=1&cycles=8"`.
   The cost of one build is `bun scripts/tree-build-bench.ts` (skips itself above
@@ -474,7 +474,7 @@ list lacks is flagged.
 ## Terminal
 
 The real-store workbench fixture also exposes **Activity inbox**. Use
-`node scripts/workbench-preview.mjs /absolute/path/to/dcstore` with a freshly
+`bun scripts/workbench-preview.mjs /absolute/path/to/dcstore` with a freshly
 built Manvi store binary. The printed profile path is disposable. Create
 enhancement/run outcomes through that profile's store API, then check the
 global, workspace and repository scopes, read/unread filters, snooze,
@@ -500,7 +500,7 @@ The fixture isolates its Vite cache and cleans it after cancelled optimizer
 writes drain; its lifecycle regression checks both SIGTERM and failed startup.
 
 `task-runs` runs with the other browser regressions
-(`node scripts/browser-regressions.mjs --harness task-runs`), and the same page
+(`bun scripts/browser-regressions.mjs --harness task-runs`), and the same page
 still answers **Run handoff checks** when opened by hand on the development
 server. It exercises `TaskAgentPanel`, the shared `TaskHandoffForm`, repository
 opening and the terminal dock. Its 36 interaction checks cover checkout
@@ -603,7 +603,7 @@ allow-list by `scripts/browser-regressions.test.ts`). Run it with the measuremen
 runner, from the checkout whose code it should test:
 
 ```bash
-node harness/runPage.mjs chrome /harness/appearance.html   # or: webkit
+bun harness/runPage.mjs chrome /harness/appearance.html   # or: webkit
 ```
 
 `frame-rate.html` takes `?blur=<0..40>` to measure the float at a chosen blur radius
@@ -611,7 +611,7 @@ the way Settings sets it (`--gp-float-blur`, or `data-float-blur="off"` at 0).
 
 ## Slow-switching context bench
 
-`node scripts/churn-bench.mjs --tier compact|roomy --output idle|stream [--phases 20:600,30:600] [--out result.json]`
+`bun scripts/churn-bench.mjs --tier compact|roomy --output idle|stream [--phases 20:600,30:600] [--out result.json]`
 runs `harness/churn-bench.html` in WebKit for twenty minutes by default. It is not part of `test:browser` or CI.
 One idle on-screen pane and five docks, on the real pool and hold of the chosen tier, switched at a human pace
 (a dock every 20 s for 10 minutes, then every 30 s for 10 minutes). It records each context creation and each
@@ -631,7 +631,7 @@ one agent and starts the other with a recap that is not sent. The Agents window
 part mounts only its Manvi table, not the whole window.
 
 ```bash
-node scripts/browser-regressions.mjs --harness mavi
+bun scripts/browser-regressions.mjs --harness mavi
 ```
 
 ## Host load: Settings and Health

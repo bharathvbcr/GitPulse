@@ -1,0 +1,9 @@
+# Bun reads only the bunfig.toml of the folder it runs in. The root's rules,
+# less `[run] bun`: the Expo commands (start, ios, android, prebuild) are the one
+# thing here that still runs on Node. Expo loads app.config.ts through
+# TypeScript 7's sync API, which needs a Node-internal pipe handle, and React
+# Native's Xcode and Gradle steps start a `node` of their own.
+env = false
+
+[install]
+auto = "disable"

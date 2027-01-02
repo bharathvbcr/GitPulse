@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Post-wave idle CPU, memory, and hibernation soak benchmark runner.
  *
@@ -15,7 +15,7 @@
  *      and pre/post hibernation memory and idle CPU.
  *
  * Usage:
- *   node scripts/bench-idle-soak.mjs [--smoke] [--soak-ms 250]
+ *   bun scripts/bench-idle-soak.mjs [--smoke] [--soak-ms 250]
  *     [--footprint-before <file>] [--footprint-after <file>]
  *     [--json <path>]
  */

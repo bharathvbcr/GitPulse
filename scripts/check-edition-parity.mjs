@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -464,7 +464,7 @@ function walkRepoTree(root) {
   const dirs = new Set();
   /** @param {string} dir @param {string} relPrefix */
   const walk = (dir, relPrefix) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (entry.isDirectory()) {
         if (DENYLIST_IGNORED_DIRS.has(entry.name)) continue;
         const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -492,7 +492,7 @@ function walkRepoTree(root) {
  * @returns {string[]}
  */
 function listAllFiles(root, prefix = "") {
-  return readdirSync(path.join(root, prefix), { withFileTypes: true }).flatMap((entry) => {
+  return readdirSync(path.join(root, prefix), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).flatMap((entry) => {
     if (entry.name === ".git") return [];
     const rel = `${prefix}${entry.name}`;
     return entry.isDirectory() ? listAllFiles(root, `${rel}/`) : [rel];
@@ -966,7 +966,7 @@ export function checkPrimaryLabsSymbolScan(repoRoot) {
   const filesToScan = [];
   /** @param {string} dir */
   const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (SYMBOL_SCAN_SKIP_DIRS.has(entry.name)) continue;

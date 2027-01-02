@@ -373,7 +373,7 @@ describe("[Tier 1] [R1] F1 — Notification & Plugin Logo Assets", () => {
   });
 
   it("passes strict design-lint with zero raw #hex/rgb color literals in notification components", () => {
-    const lint = spawnSync("node", ["scripts/design-lint.mjs", "--strict"], {
+    const lint = spawnSync(process.execPath, ["scripts/design-lint.mjs", "--strict"], {
       cwd: REPO_ROOT,
       encoding: "utf8",
     });

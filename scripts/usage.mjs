@@ -31,7 +31,7 @@ export function wantsHelp(argv) {
  * @returns {string}
  */
 export function formatUsage({ name, summary, usage, flags, environment, exits }) {
-  const lines = [summary, "", `Usage: ${usage ?? `node scripts/${name}.mjs [options]`}`, ""];
+  const lines = [summary, "", `Usage: ${usage ?? `bun scripts/${name}.mjs [options]`}`, ""];
   lines.push(...alignFlags(flags));
   if (environment?.length) lines.push("", "Environment:", ...alignFlags(environment));
   if (exits) lines.push("", `Exit codes: ${exits}`);

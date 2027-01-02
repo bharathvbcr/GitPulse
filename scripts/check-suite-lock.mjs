@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Builds and validates `suite-lock.json` for unified 14-binary `waylode-suite-*`
  * release archives: structural integrity, HTTPS-only GitHub Release URLs,

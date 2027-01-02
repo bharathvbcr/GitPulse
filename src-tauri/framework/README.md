@@ -154,7 +154,7 @@ refresh them with the sibling repository vendor command. For an update:
 3. Review and reapply the consumer changes in `changes.patch`. Record changed
    file hashes and the full file inventory in `PATCHES.json`. Regenerate the
    review patch against the corresponding standalone upstream snapshots.
-4. Run `node scripts/vendor-crates.mjs --check --allow-drift`, the strict Cargo
+4. Run `bun scripts/vendor-crates.mjs --check --allow-drift`, the strict Cargo
    audit, and the platform checks in `docs/DEPENDENCY_HEALTH.md`. The vendor
    check verifies local file integrity. It reports live upstream comparison
    as unavailable for these local ports, rather than claiming they match.

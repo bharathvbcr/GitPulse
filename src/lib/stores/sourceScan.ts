@@ -6,9 +6,9 @@ import { join } from "node:path";
 
 /** Shared by the source-scanning contract tests; keep one copy of each helper. */
 
-/** Every file under `dir` whose name `accept`s. */
+/** Every file under `dir` whose name `accept`s, in name order (Bun lists a folder in disk order). */
 export function filesUnder(dir: string, accept: (name: string) => boolean): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+  return readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).flatMap((entry) => {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) return filesUnder(path, accept);
     return accept(entry.name) ? [path] : [];

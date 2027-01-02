@@ -3,7 +3,7 @@
 
 // Slow-switching WebGL context bench (WebKit). Not part of CI or `test:browser`.
 //
-//   node scripts/churn-bench.mjs --tier compact|roomy --output idle|stream [--phases 20:600,30:600] [--out file.json]
+//   bun scripts/churn-bench.mjs --tier compact|roomy --output idle|stream [--phases 20:600,30:600] [--out file.json]
 //
 // Serves `harness/churn-bench.html` from a throwaway Vite server, loads it in a
 // WKWebView (`scripts/churn-bench.swift`), prints each switch as it happens and

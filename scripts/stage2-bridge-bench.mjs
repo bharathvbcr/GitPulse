@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -11,7 +11,7 @@
  *   - `docs/perf-data/stage2-gpui-shell-bench.md`
  *
  * Usage:
- *   node scripts/stage2-bridge-bench.mjs [--runs 9] [--iterations 5000] [--idle-ms 100]
+ *   bun scripts/stage2-bridge-bench.mjs [--runs 9] [--iterations 5000] [--idle-ms 100]
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -148,7 +148,7 @@ function renderMarkdown(report) {
     "## Reproducing",
     "",
     "```bash",
-    "node scripts/stage2-bridge-bench.mjs --runs 9 --iterations 5000",
+    "bun scripts/stage2-bridge-bench.mjs --runs 9 --iterations 5000",
     "```",
     "",
   ];

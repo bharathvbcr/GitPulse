@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -2635,7 +2635,7 @@ export function lintFiles(entries, rules = RULES, extraText = "") {
  */
 
 export const RETAKE_NOTE =
-  "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`node scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.";
+  "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`bun scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.";
 
 /** @param {Violation[]} violations @returns {Counts} */
 export function countViolations(violations) {

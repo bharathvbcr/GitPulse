@@ -1,8 +1,8 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Does the compiler cache pay for itself? For someone holding the build slot.
  *
- *   node scripts/bench-compiler-cache.mjs --wrapper <waylode-rustc> \
+ *   bun scripts/bench-compiler-cache.mjs --wrapper <waylode-rustc> \
  *     [--repo .] [--manifest src-tauri/Cargo.toml] [--touch src-tauri/src/lib.rs] \
  *     [--rounds 5] [--lanes 8] [--cargo "check --locked"] [--out results.json]
  *

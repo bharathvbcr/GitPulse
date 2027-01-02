@@ -815,7 +815,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
 
       let rawLint = "";
       try {
-        rawLint = execFileSync("node", ["scripts/design-lint.mjs", "--strict", "--json"], {
+        rawLint = execFileSync(process.execPath, ["scripts/design-lint.mjs", "--strict", "--json"], {
           cwd: repoPath("."),
           encoding: "utf8",
         });

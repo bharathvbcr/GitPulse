@@ -5342,9 +5342,9 @@ mod tests {
     fn clamp_failure_message_keeps_the_failing_tail() {
         let chatter = "stderr | Received `false` for a non-boolean attribute\n".repeat(200);
         let diagnosis =
-            format!("$ node scripts/local-ci.js\n{chatter}FAIL src/a.test.ts > breaks\nerror: failed to push some refs");
+            format!("$ bun scripts/local-ci.js\n{chatter}FAIL src/a.test.ts > breaks\nerror: failed to push some refs");
         let clamped = clamp_failure_message(&diagnosis, "push");
-        assert!(clamped.starts_with("$ node scripts/local-ci.js"));
+        assert!(clamped.starts_with("$ bun scripts/local-ci.js"));
         assert!(clamped.ends_with("FAIL src/a.test.ts > breaks\nerror: failed to push some refs"));
         let elided: usize = clamped
             .split("… ")

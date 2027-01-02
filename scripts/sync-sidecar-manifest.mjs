@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Offline sync & validation tool for `waylode-dist-manifest.json`.
  *
@@ -522,7 +522,7 @@ function parseCliArgs(argv) {
     else if (arg === "--help" || arg === "-h") {
       console.log(
         [
-          "Usage: node scripts/sync-sidecar-manifest.mjs [options]",
+          "Usage: bun scripts/sync-sidecar-manifest.mjs [options]",
           "  --check                     Validate committed waylode-dist-manifest.json against vendored schemas",
           "  --devmap-manifest FILE      Path to signed DevCouncil waylode-sidecar-manifest.json",
           "  --manvi-manifest FILE       Path to signed Manvi waylode-sidecar-manifest.json",

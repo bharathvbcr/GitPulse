@@ -14,8 +14,7 @@ Ensure you have the following tools installed on your development machine:
 
 | Tool | Version | Why this floor |
 | --- | --- | --- |
-| **Bun** | `1.4.2` | Installs dependencies from `bun.lock` and runs the package scripts; `packageManager` in `package.json` names the version CI uses. |
-| **Node.js** | `22.x`, at least `22.12` | CI uses Node 22. Vite, Vitest and svelte-check still run on Node; the locked Vite/Vitest engines require at least 22.12 on that line; check `bun.lock` before using another major. |
+| **Bun** | `1.5.0` | The only JavaScript runtime. It installs dependencies from `bun.lock`, runs the package scripts and executes the tools they start (Vite, Vitest, svelte-check, `tsc`, the Tauri CLI): `[run] bun = true` in `bunfig.toml` overrides their `node` shebangs, so Node.js is neither needed nor used. `packageManager` in `package.json` names the version CI uses. |
 | **Rust** | `1.100+` (`stable`, edition 2021) | Matches `rust-version = "1.100"` in `src-tauri/Cargo.toml`; needs the `clippy` and `rustfmt` components — CI fails on either. `rustup component add clippy rustfmt` |
 | **cargo-llvm-cov** | latest | Generates the Rust LCOV report that `bun run ci:local` enforces coverage floors against. `rustup component add llvm-tools-preview` then `cargo install cargo-llvm-cov --locked` |
 | **cargo-nextest** | latest | Runs the Rust suites in `bun run ci:local` (through `cargo llvm-cov nextest`), one process per test, four at a time (`src-tauri/.config/nextest.toml`). CI still runs them under `cargo test`. `cargo install cargo-nextest --locked` |
@@ -201,7 +200,7 @@ before building; sharing that directory can remove another run's still-running
 test executable and cause cascading process-directory and harness-copy errors.
 Use a separate `CARGO_TARGET_DIR` for builds as well. For standalone coverage,
 write each report to its own `--output-path` and pass that exact file to
-`node scripts/check-coverage-floor.mjs --rust <report>`; never treat a report
+`bun scripts/check-coverage-floor.mjs --rust <report>`; never treat a report
 left by a different run as verification of the current one.
 
 While iterating you will usually want the narrower commands instead:

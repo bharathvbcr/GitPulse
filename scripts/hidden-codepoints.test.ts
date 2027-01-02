@@ -3,14 +3,14 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { TABLE_PATH, generate } from "./hidden-codepoints.mjs";
+import { TABLE_PATH, generate, regexUnicode } from "./hidden-codepoints.mjs";
 
 /**
  * The one table of hidden code points (`fixtures/hidden-codepoints.json`) is
  * what Rust's `alerts::text` and the renderer's `clean` both read. It is
  * generated, never edited; this compares it with the `\p{Cf}`, `\p{Co}`,
- * `\p{Cc}` and `\s` classes of the Node running the tests, so a Unicode update
- * fails here and is fixed by `node scripts/hidden-codepoints.mjs`.
+ * `\p{Cc}` and `\s` classes of the Bun running the tests, so a Unicode update
+ * fails here and is fixed by `bun scripts/hidden-codepoints.mjs`.
  */
 /** `17.0` < `18.0`, compared as numbers per dotted part. */
 function compareUnicode(a: string, b: string): number {
@@ -24,15 +24,14 @@ function compareUnicode(a: string, b: string): number {
 }
 
 const committedTable = JSON.parse(readFileSync(TABLE_PATH, "utf8")) as { unicode: string };
-const runningUnicode = String(process.versions.unicode);
+const runningUnicode = regexUnicode();
 /**
- * A Node older than the table cannot reproduce it: its regex classes predate
+ * A runtime older than the table cannot reproduce it: its regex classes predate
  * the table's code points. That is not drift, so the comparison is skipped,
- * and reported as skipped (never as passed). CI pins an older Node than the
- * machines that regenerate the table, which is how this test came to be red
- * everywhere at once.
+ * and reported as skipped (never as passed). Bun 1.5.0 is one: its regular
+ * expressions match as Unicode 17.0 (see `regexUnicode`).
  */
-const nodeIsOlder = compareUnicode(runningUnicode, committedTable.unicode) < 0;
+const runtimeIsOlder = compareUnicode(runningUnicode, committedTable.unicode) < 0;
 
 describe("hidden code point table", () => {
   it("compares Unicode versions numerically", () => {
@@ -42,8 +41,8 @@ describe("hidden code point table", () => {
     expect(compareUnicode("9.0", "10.0")).toBeLessThan(0);
   });
 
-  it.skipIf(nodeIsOlder)(
-    `is what this Node's Unicode data generates (skipped on a Node older than table's Unicode ${committedTable.unicode}; this Node has ${runningUnicode})`,
+  it.skipIf(runtimeIsOlder)(
+    `is what this runtime's Unicode data generates (skipped on one older than the table's Unicode ${committedTable.unicode}; this runtime has ${runningUnicode})`,
     () => {
       // Same version: the table must be exactly what it generates. Newer: the
       // table is stale, and regenerating is the fix — a Unicode update still
@@ -51,7 +50,7 @@ describe("hidden code point table", () => {
       const fresh = generate() as { unicode: string };
       expect(
         committedTable,
-        `committed table is Unicode ${committedTable.unicode}, this Node has ${fresh.unicode}: run node scripts/hidden-codepoints.mjs and commit the result`,
+        `committed table is Unicode ${committedTable.unicode}, this runtime has ${fresh.unicode}: run bun scripts/hidden-codepoints.mjs and commit the result`,
       ).toEqual(fresh);
     },
   );

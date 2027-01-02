@@ -43,10 +43,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: "22"
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Verify upstream release assets and sync vendored stack manifest
         shell: bash
@@ -97,9 +98,9 @@ jobs:
           if [[ -n "$RELEASE_TRAIN_DIGEST" ]]; then
             sync_args+=(--expected-release-train-digest "$RELEASE_TRAIN_DIGEST")
           fi
-          node scripts/sync-release-train-contracts.mjs "${sync_args[@]}"
-          node scripts/check-contracts.mjs
-          node --input-type=module <<'NODE'
+          bun scripts/sync-release-train-contracts.mjs "${sync_args[@]}"
+          bun scripts/check-contracts.mjs
+          bun - <<'JS'
             import fs from "node:fs";
             import { spawnSync } from "node:child_process";
             const train = JSON.parse(fs.readFileSync("protocols/release-train/v1.json", "utf8"));
@@ -119,7 +120,7 @@ jobs:
             if (missing.length > 0) {
               throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
             }
-          NODE
+          JS
           # Pin the release's helpers for the next app build, but only after their
           # signed manifest was checked. Without keys nothing can be checked, so
           # nothing is pinned; with keys, a manifest that is missing or does not
@@ -130,12 +131,12 @@ jobs:
             else
               tool_tag=--devmap-tag
               if [[ "$UPSTREAM_REPO" == "Manvi" ]]; then tool_tag=--manvi-tag; fi
-              node scripts/sync-sidecar-manifest.mjs "$tool_tag" "$UPSTREAM_TAG"
-              node scripts/sync-sidecar-manifest.mjs --check
+              bun scripts/sync-sidecar-manifest.mjs "$tool_tag" "$UPSTREAM_TAG"
+              bun scripts/sync-sidecar-manifest.mjs --check
             fi
           fi
-          node scripts/gen-docs.mjs
-          node scripts/gen-docs.mjs --check
+          bun scripts/gen-docs.mjs
+          bun scripts/gen-docs.mjs --check
 
       - name: Open or update release-train sync PR
         shell: bash

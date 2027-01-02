@@ -5,7 +5,7 @@
  * Runs one harness page that is not (yet) in BROWSER_HARNESSES, in headless
  * Chrome or the system WKWebView, and prints its verdict.
  *
- *   node harness/runPage.mjs <chrome|webkit> /harness/appearance.html [query]
+ *   bun harness/runPage.mjs <chrome|webkit> /harness/appearance.html [query]
  *
  * Run it from the checkout whose code should be tested: Vite serves cwd. Set
  * SHOW_ALL=1 to list every check, not only the failures.

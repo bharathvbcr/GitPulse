@@ -42,8 +42,8 @@ describe("disposable Manvi preview lifecycle", () => {
     const host = join(fixture, "manvi");
     // This test exercises server disposal only; real-store workflows use the
     // browser integration harness and explicit native integration test.
-    await writeFile(store, '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true}));\n', { mode: 0o700 });
-    await writeFile(host, `#!/usr/bin/env node
+    await writeFile(store, '#!/usr/bin/env bun\nconsole.log(JSON.stringify({ok:true}));\n', { mode: 0o700 });
+    await writeFile(host, `#!/usr/bin/env bun
 const { createInterface } = require('node:readline');
 const lines = createInterface({input:process.stdin});
 lines.on('line', line => { const request = JSON.parse(line); console.log(JSON.stringify({id:request.id,ok:true,result:{ops:['work.enhancements.generate']}})); });

@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -118,7 +118,7 @@ export function isPermanentDownloadFailure(detail, errorCode) {
  * name instead of the job being killed. release.yml's verify job has
  * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
  * worst:
- *   3 min  checkout, setup-node and the tool check;
+ *   3 min  checkout, setup-bun and the tool check;
  *   10 min the ten bounded `gh`/`git` calls finalize makes outside the check,
  *          each capped at COMMAND_TIMEOUT_MS (60 s) by `runCommand`: three tag
  *          checks (each a `git rev-parse` and a `git ls-remote`) and four

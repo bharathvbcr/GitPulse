@@ -1358,7 +1358,7 @@ pub(crate) mod diskio {
                             "\nDISK WRITE BUDGET EXCEEDED: {why}. A test is writing far more than any \
                              measured test does; aborting the run. The \
                              [gitpulse-write-watchdog] lines above mark where the total grew; \
-                             find single tests with `node scripts/test-disk-writes.mjs`; set \
+                             find single tests with `bun scripts/test-disk-writes.mjs`; set \
                              {BUDGET_ENV}=0 to disable."
                         );
                         std::process::abort();

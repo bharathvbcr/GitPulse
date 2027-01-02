@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -11,7 +11,7 @@
  * moved, and the frames that did not move between the first move and the
  * last: the stalls).
  *
- *   node scripts/terminal-scroll-bench.mjs <chrome|webkit> [rounds] [deadlineSeconds] [extra query]
+ *   bun scripts/terminal-scroll-bench.mjs <chrome|webkit> [rounds] [deadlineSeconds] [extra query]
  *
  * Arms are renderer (webgl, dom) x input (wheel, wheel-fast, pixel, pixel-int) x output
  * (idle, streaming) x xterm's smoothScrollDuration (0 = its default, then

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { readFile, readlink } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -272,36 +271,39 @@ export function attachChildLifetime(child, hooks = process) {
   });
 }
 
+/** The entry file of each local tool the launchers start. @type {Readonly<Record<string, string>>} */
+const LOCAL_BINS = Object.freeze({
+  vite: "vite/bin/vite.js",
+  tauri: "@tauri-apps/cli/tauri.js",
+});
+
 /**
- * The installed shim for a local bin. On Windows, Bun links
- * `node_modules/.bin/<name>.exe` (with a `.bunx` sidecar) and writes no
- * `.cmd`; npm wrote `<name>.cmd`. Prefer a `.cmd` that exists, else the `.exe`.
+ * The installed entry file of a local tool. The `node_modules/.bin` links are
+ * not used: they carry a `node` shebang (an `.exe` shim that looks for `node`
+ * on Windows), and this repository runs on Bun alone.
  *
  * @param {string} repoRoot
  * @param {string} name
- * @param {NodeJS.Platform} [platform]
- * @param {(file: string) => boolean} [exists]
  */
-export function localBinPath(repoRoot, name, platform = process.platform, exists = existsSync) {
-  const dir = path.join(repoRoot, "node_modules", ".bin");
-  if (platform !== "win32") return path.join(dir, name);
-  const cmd = path.join(dir, `${name}.cmd`);
-  return exists(cmd) ? cmd : path.join(dir, `${name}.exe`);
+export function localBinPath(repoRoot, name) {
+  const entry = LOCAL_BINS[name];
+  if (!entry) throw new Error(`no local tool named ${name}`);
+  return path.join(repoRoot, "node_modules", ...entry.split("/"));
 }
 
 /**
+ * Starts a local tool on the runtime that is running this script.
+ *
  * @param {string} repoRoot
  * @param {string} name
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} [env]
  */
 export function spawnLocalBin(repoRoot, name, args, env = process.env) {
-  const bin = localBinPath(repoRoot, name);
-  const child = spawn(bin, args, {
+  const child = spawn(process.execPath, [localBinPath(repoRoot, name), ...args], {
     cwd: repoRoot,
     env,
     stdio: "inherit",
-    shell: process.platform === "win32",
   });
   attachChildLifetime(child);
   return child;
