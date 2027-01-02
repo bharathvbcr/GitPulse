@@ -254,7 +254,14 @@
   let copiedShaTimer: ReturnType<typeof setTimeout> | null = null;
   let listHasKeyboardFocus = $state(false);
   let activeCursorIndex = $state(-1);
+  /** The commit at `activeCursorIndex`; null while that row is not loaded. */
+  let activeCursorId: string | null = null;
 
+  let contextMenuOpen = $state(false);
+  /**
+   * What the row menu is about. Kept when the menu closes: an item closes the
+   * menu first and then reads the row it acts on through this.
+   */
   let contextMenuState = $state<{
     row: VisualCommitRow;
     anchor: { x: number; y: number };
@@ -670,6 +677,42 @@
       ? orderedReplayCommitIds(filteredRows, selectedCommitIds)
       : [],
   );
+
+  function setActiveCursor(absIndex: number) {
+    activeCursorIndex = absIndex;
+    activeCursorId = rowAt(absIndex)?.id ?? null;
+  }
+
+  // The keyboard row is a commit, not a place in the list: new history, a
+  // filter and the topological order all move rows under the index, and Enter
+  // or the menu would act on another commit. Before the DOM update, so
+  // `aria-activedescendant` never names that other commit either.
+  let cursorRepoPath: string | null | undefined;
+  $effect.pre(() => {
+    const path = $currentRepoPath;
+    const rows = filteredRows;
+    const start = sliceStart;
+    void graphRowWindow;
+    untrack(() => {
+      const switched = cursorRepoPath !== undefined && path !== cursorRepoPath;
+      cursorRepoPath = path;
+      if (switched) {
+        setActiveCursor(-1);
+        return;
+      }
+      if (activeCursorIndex < 0) return;
+      const there = rowAt(activeCursorIndex);
+      if (there && there.id === activeCursorId) return;
+      if (activeCursorId === null) {
+        activeCursorId = there?.id ?? null;
+        return;
+      }
+      const local = rows.findIndex((r) => r.id === activeCursorId);
+      if (local >= 0) setActiveCursor(start + local);
+      // A row that is not loaded may still hold it: only its index is known.
+      else if (there) setActiveCursor(-1);
+    });
+  });
 
   // Active row for the minimal accessible DOM overlay (`aria-activedescendant`).
   let activeRowAbsIndex = $derived.by(() => {
@@ -1235,7 +1278,7 @@
       const hit = hitGraphAt(e.clientX, e.clientY);
       if (hit) {
         const localIdx = filteredRows.findIndex((r) => r.id === hit.row.id);
-        if (localIdx >= 0) activeCursorIndex = sliceStart + localIdx;
+        if (localIdx >= 0) setActiveCursor(sliceStart + localIdx);
         activateRow(hit.row, modifiers);
       }
       return;
@@ -1243,7 +1286,7 @@
 
     const rowHit = hitRowAt(e.clientX, e.clientY);
     if (!rowHit) return;
-    activeCursorIndex = rowHit.rowIndex;
+    setActiveCursor(rowHit.rowIndex);
     chipCursor = null;
 
     if (rowHit.kind === "sha") {
@@ -1270,8 +1313,9 @@
     tooltipRow = null;
     tooltipMergeTarget = null;
     tooltipPointer = null;
-    activeCursorIndex = absIdx;
+    setActiveCursor(absIdx);
     contextMenuState = { row, anchor: { x: e.clientX, y: e.clientY } };
+    contextMenuOpen = true;
   }
 
   function handleTablePointerMove(e: PointerEvent) {
@@ -1425,7 +1469,7 @@
     listHasKeyboardFocus = keyboardVisible;
     if (activeCursorIndex < 0 && totalCommits > 0) {
       const curLocal = currentId ? filteredRows.findIndex((r) => r.id === currentId) : -1;
-      activeCursorIndex = curLocal >= 0 ? sliceStart + curLocal : startIndex;
+      setActiveCursor(curLocal >= 0 ? sliceStart + curLocal : startIndex);
     }
     const row = activeCursorIndex >= 0 ? rowAt(activeCursorIndex) : null;
     if (row) handleRowFocus(row, activeCursorIndex, keyboardVisible);
@@ -1440,7 +1484,7 @@
   function moveActiveCursor(nextAbsIndex: number, keyboardVisible = true): boolean {
     if (totalCommits === 0) return false;
     const clamped = Math.max(0, Math.min(totalCommits - 1, nextAbsIndex));
-    activeCursorIndex = clamped;
+    setActiveCursor(clamped);
     if (container) {
       const targetTop = clamped * rowHeight;
       if (targetTop < container.scrollTop) {
@@ -1478,12 +1522,13 @@
           row,
           anchor: { x: rect.left + rowContentX + 32, y: rect.top + rowY },
         };
+        contextMenuOpen = true;
       }
       return;
     }
     if (e.key === "Escape") {
-      if (contextMenuState) {
-        contextMenuState = null;
+      if (contextMenuOpen) {
+        contextMenuOpen = false;
         e.preventDefault();
         return;
       }
@@ -1635,7 +1680,7 @@
     const nextRow = filteredRows[nextIndex];
     if (!nextRow) return false;
     clearMultiSelection();
-    activeCursorIndex = sliceStart + nextIndex;
+    setActiveCursor(sliceStart + nextIndex);
     repoStore.selectHistoryCommit(nextRow.id);
     if (container) {
       const nextScrollTop = scrollTopForSteppedCommit({
@@ -2086,12 +2131,12 @@
     />
   </div>
 
-  {#if contextMenuState}
+  {#if contextMenuOpen && contextMenuState}
     <CommitContextMenu
       row={contextMenuState.row}
       anchor={contextMenuState.anchor}
       batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(contextMenuState.row.id) ? orderedSelectedCommitIds : []}
-      onClose={() => (contextMenuState = null)}
+      onClose={() => (contextMenuOpen = false)}
       onCopySha={copyRowSha}
     />
   {/if}

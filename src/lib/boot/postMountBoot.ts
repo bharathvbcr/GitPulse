@@ -26,6 +26,7 @@ import { repoStore } from "../stores/repoStore";
 import { startResourceBudgets } from "../stores/resourceBudgetWiring";
 import { toastStore } from "../stores/toastStore";
 import { formatError } from "../ui/formatError";
+import { carryBetaPreference } from "../updates/betaCarryOver";
 import {
   checkForAppUpdate,
   createRecheckGate,
@@ -149,6 +150,15 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
 
   let prevCheckForUpdates = get(interfaceStore).checkForUpdates;
   let prevIncludeBetaUpdates = get(interfaceStore).includeBetaUpdates;
+  /** Null when the channel was not read, or the old preference not yet carried to it. */
+  const readChannelStatus = (): Promise<UpdaterChannelStatus | null> =>
+    Promise.resolve(getUpdaterChannelStatus())
+      .catch(() => null)
+      .then((status) => (status ? carryBetaPreference(status) : null))
+      .catch((error) => {
+        diagnostics.warn("update:carry-beta", error);
+        return null;
+      });
   const syncChannelFromStatus = (
     status: UpdaterChannelStatus | null | undefined,
     silent = false,
@@ -198,8 +208,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
       },
       notify: (result) => {
         if (!stillValid()) return;
-        void Promise.resolve(getUpdaterChannelStatus())
-          .catch(() => null)
+        void readChannelStatus()
           .then((channelStatus) => {
             syncChannelFromStatus(channelStatus, true);
             if (!stillValid()) return;
@@ -242,8 +251,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     });
   };
 
-  void Promise.resolve(getUpdaterChannelStatus())
-    .catch(() => null)
+  void readChannelStatus()
     .then((channelStatus) => {
       if (isDisposed()) return;
       syncChannelFromStatus(channelStatus, true);
@@ -254,8 +262,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     if (isDisposed()) return;
     if (ev.phase === "staged" && ev.stagedVersion && ev.readyToRestart) {
       const stagedVersion = ev.stagedVersion;
-      void Promise.resolve(getUpdaterChannelStatus())
-        .catch(() => null)
+      void readChannelStatus()
         .then((channelStatus) => {
           syncChannelFromStatus(channelStatus, true);
           // Elsewhere an update is never applied from here, so nothing is ready.

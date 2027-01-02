@@ -12,6 +12,7 @@
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import SearchCode from "@lucide/svelte/icons/search-code";
   import Filter from "@lucide/svelte/icons/filter";
+  import Archive from "@lucide/svelte/icons/archive";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -19,11 +20,14 @@
   import { filterStore } from "../stores/filterStore";
   import {
     createBranchAt,
+    exportArchiveAction,
     forceMoveBranchTo,
     replayCommit,
     resetKeepTo,
     startBisectFrom,
+    suggestedArchiveName,
   } from "../branches/commitActions";
+  import { shortHash } from "../format";
   import { MAX_REPLAY_COMMITS } from "../graph/commitSelection";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -104,6 +108,13 @@
   async function bisectHere() {
     onClose();
     await startBisectFrom(row.id);
+  }
+
+  async function exportArchiveHere() {
+    const id = row.id;
+    const repoPath = $repoStore.currentPath;
+    onClose();
+    await exportArchiveAction(id, suggestedArchiveName(repoPath, shortHash(id)));
   }
 
   function cherryPickSelection(recordOrigin = false) {
@@ -196,6 +207,28 @@
     class="gp-menu-item"
     onclick={() => {
       onClose();
+      repoStore.setCommitTarget({ kind: "fixup-amend", commitId: row.id, summary: row.summary });
+    }}
+  >
+    <GitCommit size={12} class="text-textMuted" />
+    <span>Create fixup=amend! commit</span>
+  </button>
+  <button
+    role="menuitem"
+    class="gp-menu-item"
+    onclick={() => {
+      onClose();
+      repoStore.setCommitTarget({ kind: "fixup-reword", commitId: row.id, summary: row.summary });
+    }}
+  >
+    <GitCommit size={12} class="text-textMuted" />
+    <span>Create fixup=reword! commit</span>
+  </button>
+  <button
+    role="menuitem"
+    class="gp-menu-item"
+    onclick={() => {
+      onClose();
       repoStore.setCommitTarget({ kind: "squash", commitId: row.id, summary: row.summary });
     }}
   >
@@ -221,5 +254,10 @@
   <button role="menuitem" class="gp-menu-item" onclick={filterByAuthor}>
     <Filter size={12} class="text-textMuted" />
     <span>Filter by this author</span>
+  </button>
+  <div class="gp-menu-sep" role="separator"></div>
+  <button role="menuitem" class="gp-menu-item" onclick={() => void exportArchiveHere()}>
+    <Archive size={12} class="text-textMuted" />
+    <span>Export archive…</span>
   </button>
 </div>

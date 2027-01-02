@@ -96,6 +96,7 @@
     type UpdateReadiness,
   } from "../updates/updaterClient";
   import { updateRestriction } from "../enterprise/restrictions";
+  import { carryBetaPreference } from "../updates/betaCarryOver";
   import { enterprisePolicyStore, loadEnterprisePolicy } from "../stores/enterprisePolicyStore";
   import { isTauri } from "../platform";
   import { openExternal } from "../desktop/openExternal";
@@ -925,7 +926,7 @@
     // A plain browser has no updater to ask, which is not a failure to report.
     if (!isTauri()) return;
     try {
-      const info = await getUpdaterChannelStatus();
+      const info = await carryBetaPreference(await getUpdaterChannelStatus());
       updaterChannelError = null;
       updaterChannelStatus.set(info);
       const isBeta = info.channel.endsWith("beta");

@@ -894,7 +894,7 @@
               onClearAll={() => maviStore.clearRules(record.key)}
             />
           {/if}
-          {#if running}
+          {#if running || disconnected}
             <button
               class="mavi-head-extra gp-btn"
               data-variant="ghost"
@@ -1182,6 +1182,10 @@
                   onclick={reconnectNow}
                 >
                   <RotateCcw size={12} aria-hidden="true" /> {reconnecting ? "Reconnecting…" : "Reconnect"}
+                </button>
+                <!-- A host that is gone for good never reconnects; ending is the way to resume. -->
+                <button type="button" class="gp-btn" onclick={openEndDialog}>
+                  <Square size={12} aria-hidden="true" /> End agent
                 </button>
                 {#if reconnectError}<span class="w-full text-center text-danger" role="alert">{reconnectError}</span>{/if}
               </div>
