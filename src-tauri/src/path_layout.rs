@@ -403,7 +403,9 @@ pub fn repo_records_dir_lexical_in(state_dir: &Path, kind: &str, git_common_dir:
         None => git_common_dir.to_path_buf(),
     };
     let key = Sha256::digest(plain.as_os_str().as_encoded_bytes());
-    state_dir.join(kind).join(format!("{key:x}"))
+    state_dir
+        .join(kind)
+        .join(waylode_protocol::canonical::hex_encode(&key))
 }
 
 /// Where the locks live that let one process at a time own a profile: the

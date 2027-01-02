@@ -779,7 +779,7 @@ fn repo_cache_hash(repo_root: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(repo_root.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
-    format!("{digest:x}")[..16].to_string()
+    waylode_protocol::canonical::hex_encode(&digest)[..16].to_string()
 }
 
 fn default_cache_dir_for_repo(repo_root: &Path) -> PathBuf {
@@ -1271,7 +1271,7 @@ impl PrCoordinator {
     fn log_cache_key(check_run_id: u64, head_oid: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(head_oid.as_bytes());
-        let head_hash = format!("{:x}", hasher.finalize());
+        let head_hash = waylode_protocol::canonical::hex_encode(&hasher.finalize());
         format!("{check_run_id}-{}", &head_hash[..16])
     }
 

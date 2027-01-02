@@ -93,6 +93,14 @@ pub(crate) fn rustls_http_client_builder() -> Result<reqwest::ClientBuilder, Str
     Ok(reqwest::Client::builder().use_preconfigured_tls(rustls::ClientConfig::clone(&tls)))
 }
 
+/// The one crypto provider Waylode's TLS uses (spec 004 T-26). rustls deprecates it since
+/// 0.23.48 because ring has no post-quantum key exchange. The other provider it offers is
+/// aws-lc-rs, another crypto library, and changing to that is a decision of its own.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Builds the config for a given root set, split from the OS lookup so the fail-closed
 /// refusal is testable on every host. `load_errors` is only described in the refusal, and
 /// it is taken unformatted so the refusal cannot repeat file content a caller put in text.
@@ -108,13 +116,11 @@ pub(super) fn client_config_from_roots(
             describe_load_errors(load_errors)
         ));
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("protocol versions: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -144,7 +150,7 @@ mod tests {
     fn tls_client_config_uses_ring_and_the_os_roots() {
         let config = client_config()
             .unwrap_or_else(|e| panic!("this host has no OS root certificates to test with: {e}"));
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = ring_provider();
         assert_eq!(
             config.crypto_provider().cipher_suites,
             ring.cipher_suites,

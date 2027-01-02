@@ -1332,7 +1332,8 @@ fn file_artifact_fingerprint(path: &Path) -> String {
     if len <= MAX_DEVMAP_FINGERPRINT_HASH_BYTES {
         if let Ok(bytes) = std::fs::read(path) {
             let digest = Sha256::digest(&bytes);
-            return format!("{mtime}:{len}:{digest:x}");
+            let digest = waylode_protocol::canonical::hex_encode(&digest);
+            return format!("{mtime}:{len}:{digest}");
         }
     }
     format!("{mtime}:{len}")
@@ -1392,7 +1393,8 @@ fn wal_artifact_fingerprint(path: &Path) -> String {
     if len <= MAX_DEVMAP_FINGERPRINT_HASH_BYTES {
         if let Ok(bytes) = std::fs::read(path) {
             let digest = Sha256::digest(&bytes);
-            return format!("{len}:{digest:x}");
+            let digest = waylode_protocol::canonical::hex_encode(&digest);
+            return format!("{len}:{digest}");
         }
     }
     let mtime = meta
@@ -1462,7 +1464,7 @@ pub(crate) fn build_snapshot_key(
     for (num, head_oid, base_oid) in entries {
         hasher.update(format!("{num}:{head_oid}:{base_oid};").as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    waylode_protocol::canonical::hex_encode(&hasher.finalize())
 }
 
 fn changed_files_for_pr_with_base(
