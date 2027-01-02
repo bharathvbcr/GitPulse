@@ -29,6 +29,8 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.handshake",
     "daemon.ping",
     "daemon.capabilities",
+    "daemon.workload_status",
+    "daemon.drain_and_shutdown",
     "daemon.shutdown",
     "workspace.insights",
     "workspace.worktrees",
@@ -180,6 +182,15 @@ impl RpcError {
         }
     }
 
+    pub fn draining(message: impl Into<String>) -> Self {
+        Self {
+            code: -32003,
+            kind: "daemon_draining".to_string(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             code: -32000,
@@ -217,6 +228,36 @@ pub struct PingResult {
     pub version: String,
     pub uptime_ms: u64,
     pub timestamp_ms: u64,
+}
+
+/// Reply returned by `daemon.workload_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadStatusResult {
+    pub ok: bool,
+    pub version: String,
+    pub pid: u32,
+    pub active_rpc_count: usize,
+    pub active_git_mutations: usize,
+    #[serde(default)]
+    pub draining: bool,
+}
+
+/// Optional parameters for `daemon.drain_and_shutdown`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownParams {
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Reply returned by `daemon.drain_and_shutdown`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainAndShutdownResult {
+    pub ok: bool,
+    pub draining: bool,
+    pub drained: bool,
+    pub shutting_down: bool,
+    pub remaining_active_rpcs: usize,
+    pub remaining_git_mutations: usize,
 }
 
 /// Availability status for a companion CLI tool on the daemon host.

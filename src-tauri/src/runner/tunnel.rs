@@ -964,9 +964,11 @@ mod tests {
                         let w = Arc::clone(&writer);
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(60));
+                            let runtime = crate::daemon::DaemonRuntime::default();
                             let resp = crate::daemon::handlers::dispatch_request(
                                 req,
                                 &DaemonConfig::default(),
+                                &runtime,
                                 started,
                             )
                             .response;
@@ -979,7 +981,9 @@ mod tests {
                         continue;
                     }
 
-                    let outcome = crate::daemon::handlers::dispatch_request(req, &cfg, started);
+                    let runtime = crate::daemon::DaemonRuntime::default();
+                    let outcome =
+                        crate::daemon::handlers::dispatch_request(req, &cfg, &runtime, started);
                     let line = serde_json::to_string(&outcome.response).unwrap();
                     let mut guard = writer.lock().unwrap();
                     if guard.write_all(line.as_bytes()).is_err()

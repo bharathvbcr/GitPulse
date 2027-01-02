@@ -8,11 +8,12 @@
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
     clamp_timeout_ms, BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams,
-    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    DaemonCapabilities, DrainAndShutdownParams, DrainAndShutdownResult, HandshakeParams,
+    HandshakeResult, HostPressureSummary, PingResult, PtydAvailability, PtydSessionsResult,
+    RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability, WorkloadStatusResult,
+    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
-use super::DaemonConfig;
+use super::{DaemonConfig, DaemonRuntime};
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
 use crate::engine::best_of_n::{person_only_race_refusal, BestOfNCoordinator, BestOfNRaceView};
 use crate::engine::git_cli::validate_repo;
@@ -32,11 +33,17 @@ pub(crate) struct DispatchOutcome {
     pub should_exit: bool,
 }
 
+/// Default drain wait timeout for `daemon.drain_and_shutdown` when omitted.
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5_000;
+/// Maximum allowed drain wait timeout for `daemon.drain_and_shutdown`.
+const MAX_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
 /// Dispatches a parsed [`RpcRequest`] against `config` and returns the
 /// JSON-RPC response plus whether the daemon should terminate cleanly.
 pub(crate) fn dispatch_request(
     req: RpcRequest,
     config: &DaemonConfig,
+    runtime: &DaemonRuntime,
     started: Instant,
 ) -> DispatchOutcome {
     if let Some(proto) = req.protocol.as_deref() {
@@ -52,6 +59,21 @@ pub(crate) fn dispatch_request(
     let timeout = clamp_timeout_ms(req.timeout_ms);
     let mut should_exit = false;
 
+    let is_control_method = matches!(
+        req.method.as_str(),
+        "daemon.ping" | "daemon.workload_status" | "daemon.shutdown" | "daemon.drain_and_shutdown"
+    );
+
+    if runtime.is_draining() && !is_control_method {
+        return DispatchOutcome {
+            response: RpcResponse::err(
+                id,
+                RpcError::draining("wayloded is draining for shutdown; retry after restart"),
+            ),
+            should_exit: false,
+        };
+    }
+
     // Decided from the method name alone, before the params are looked at. Every
     // transport (stdio and the socket) comes through here.
     if let Some(refusal) = req
@@ -65,10 +87,17 @@ pub(crate) fn dispatch_request(
         };
     }
 
+    let _active_guard = (!is_control_method).then(|| runtime.enter_rpc());
+
     let result = match req.method.as_str() {
         "daemon.handshake" => handle_handshake(req.params, config),
         "daemon.ping" => handle_ping(started),
         "daemon.capabilities" => Ok(json!(collect_capabilities(config))),
+        "daemon.workload_status" => handle_workload_status(runtime),
+        "daemon.drain_and_shutdown" => {
+            should_exit = true;
+            handle_drain_and_shutdown(req.params, runtime)
+        }
         "daemon.shutdown" => {
             should_exit = true;
             Ok(json!({ "ok": true, "shutting_down": true }))
@@ -143,6 +172,45 @@ fn handle_ping(started: Instant) -> Result<Value, RpcError> {
         timestamp_ms,
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_workload_status(runtime: &DaemonRuntime) -> Result<Value, RpcError> {
+    let reply = WorkloadStatusResult {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        active_rpc_count: runtime.active_rpcs(),
+        active_git_mutations: crate::engine::git_writer::active_git_mutation_count(),
+        draining: runtime.is_draining(),
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_drain_and_shutdown(params: Value, runtime: &DaemonRuntime) -> Result<Value, RpcError> {
+    let req: DrainAndShutdownParams = parse_params(params, true)?;
+    let wait_ms = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS)
+        .clamp(super::protocol::MIN_TIMEOUT_MS, MAX_DRAIN_TIMEOUT_MS);
+    runtime.begin_drain();
+
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let active_rpcs = runtime.active_rpcs();
+        let active_git_mutations = crate::engine::git_writer::active_git_mutation_count();
+        if (active_rpcs == 0 && active_git_mutations == 0) || Instant::now() >= deadline {
+            let reply = DrainAndShutdownResult {
+                ok: true,
+                draining: true,
+                drained: active_rpcs == 0 && active_git_mutations == 0,
+                shutting_down: true,
+                remaining_active_rpcs: active_rpcs,
+                remaining_git_mutations: active_git_mutations,
+            };
+            return serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Whether `raw` has a `..` segment, split at every separator a path of this
