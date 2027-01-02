@@ -873,7 +873,8 @@ where
 }
 
 /// What `collision-guard` does when another live session holds a fresh
-/// (< 5 min) claim on the same file in a shared worktree (>= 2 live sessions).
+/// (< 5 min) claim on the same file in a shared worktree (>= 2 live sessions,
+/// by the process scan or by the peer store).
 /// Stored as its own top-level key, `shared_checkout_guard`, so an older build
 /// keeps it in `unknown`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

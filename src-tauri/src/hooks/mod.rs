@@ -2395,13 +2395,54 @@ fn is_peer_live(
     })
 }
 
+/// Whether the peer store says `a` and `b` are one agent: one record names both,
+/// or their records name one process (the session id changes on `/clear`).
+fn is_same_peer(
+    peers: &mut Option<Option<Vec<HookPeerRecord>>>,
+    root: &Path,
+    a: &str,
+    b: &str,
+) -> bool {
+    let loaded = peers.get_or_insert_with(|| read_hook_peers(root));
+    let Some(records) = loaded.as_deref() else {
+        return false;
+    };
+    let named = |peer: &HookPeerRecord, id: &str| {
+        [&peer.provider_session_id, &peer.terminal_session_id]
+            .into_iter()
+            .flatten()
+            .any(|sid| sid.eq_ignore_ascii_case(id))
+    };
+    records.iter().filter(|peer| named(peer, a)).any(|one| {
+        records.iter().filter(|peer| named(peer, b)).any(|other| {
+            std::ptr::eq(one, other)
+                || (one.pid.is_some()
+                    && one.proc_start_ns.is_some()
+                    && one.pid == other.pid
+                    && one.proc_start_ns == other.proc_start_ns)
+        })
+    })
+}
+
+/// Whether the session `candidate_id`, which holds a claim in this checkout, is
+/// live beside `session_id`, which asks.
+///
+/// `shared` is this checkout in the process scan, when that saw two sessions in
+/// it. The scan can miss one, so a holder the peer store shows running counts
+/// without it, unless it may be the asking session under another name.
 fn is_session_live_in_shared(
-    shared: &insights::SharedWorktree,
+    shared: Option<&insights::SharedWorktree>,
     peers: &mut Option<Option<Vec<HookPeerRecord>>>,
     agy_homes: &mut Option<Vec<PathBuf>>,
     root: &Path,
     candidate_id: &str,
+    session_id: &str,
 ) -> bool {
+    let Some(shared) = shared else {
+        return !session_id.is_empty()
+            && is_peer_live(peers, agy_homes, root, candidate_id)
+            && !is_same_peer(peers, root, candidate_id, session_id);
+    };
     if shared.sessions.iter().any(|s| {
         s.session_id
             .as_deref()
@@ -2538,22 +2579,22 @@ fn claim_notices_beside(
                     lines.push(format!("holder: session {id}, {age_s} s ago"));
                 }
                 if same_path(&claim.worktree, root) {
-                    if shared_holder.is_none() && age_ms < SHARED_CHECKOUT_CLAIM_TTL_MS {
-                        if let Some(shared) = shared_wt {
-                            if is_session_live_in_shared(
-                                shared,
-                                &mut cached_peers,
-                                &mut cached_agy_homes,
-                                root,
-                                id,
-                            ) {
-                                shared_holder = Some(SharedClaimHolder {
-                                    session_id: id.to_string(),
-                                    age_secs: age_s,
-                                    lane_agent: None,
-                                });
-                            }
-                        }
+                    if shared_holder.is_none()
+                        && age_ms < SHARED_CHECKOUT_CLAIM_TTL_MS
+                        && is_session_live_in_shared(
+                            shared_wt,
+                            &mut cached_peers,
+                            &mut cached_agy_homes,
+                            root,
+                            id,
+                            session_id,
+                        )
+                    {
+                        shared_holder = Some(SharedClaimHolder {
+                            session_id: id.to_string(),
+                            age_secs: age_s,
+                            lane_agent: None,
+                        });
                     }
                 } else if cross_worktree_holder.is_none()
                     && age_ms < SHARED_CHECKOUT_CLAIM_TTL_MS
@@ -2630,22 +2671,21 @@ fn claim_notices_beside(
                         && age_ms < SHARED_CHECKOUT_CLAIM_TTL_MS
                     {
                         if same_path(&claim.worktree, root) {
-                            if shared_holder.is_none() {
-                                if let Some(shared) = shared_wt {
-                                    if is_session_live_in_shared(
-                                        shared,
-                                        &mut cached_peers,
-                                        &mut cached_agy_homes,
-                                        root,
-                                        holder_sid,
-                                    ) {
-                                        shared_holder = Some(SharedClaimHolder {
-                                            session_id: holder_sid.to_string(),
-                                            age_secs: age_ms / 1000,
-                                            lane_agent: Some(agent.to_string()),
-                                        });
-                                    }
-                                }
+                            if shared_holder.is_none()
+                                && is_session_live_in_shared(
+                                    shared_wt,
+                                    &mut cached_peers,
+                                    &mut cached_agy_homes,
+                                    root,
+                                    holder_sid,
+                                    session_id,
+                                )
+                            {
+                                shared_holder = Some(SharedClaimHolder {
+                                    session_id: holder_sid.to_string(),
+                                    age_secs: age_ms / 1000,
+                                    lane_agent: Some(agent.to_string()),
+                                });
                             }
                         } else if cross_worktree_holder.is_none()
                             && is_session_live_in_repo(
@@ -19736,6 +19776,84 @@ done
                 "{mode} does not name who holds the file: {}",
                 said(&out)
             );
+        }
+    }
+
+    /// A lone agent's own claim, left under the other name it has in the peer
+    /// store, is not another session's, however the store names the two.
+    #[cfg(unix)]
+    #[test]
+    fn a_lone_agent_is_not_held_by_a_claim_under_its_other_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = crate::test_support::git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let lanes = crate::engine::git_cli::resolve_git_common_dir(&root)
+            .unwrap()
+            .join("gitpulse")
+            .join("lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let now = crate::insights::claims::now_ms();
+        let pid = std::process::id();
+        let held_by = "33333333-4444-4555-8666-777777777777";
+        crate::insights::claims::record_observed(
+            &root,
+            held_by,
+            "held.rs",
+            root.to_str().unwrap(),
+            now,
+        )
+        .unwrap();
+        let peer = |session: &str, terminal: Option<&str>, start: u64| {
+            serde_json::json!({
+                "peer_id": format!("claude:{session}"),
+                "provider": "claude",
+                "surface": "cli",
+                "provider_session_id": session,
+                "terminal_session_id": terminal,
+                "worktree_path": root,
+                "turn_state": "working",
+                "pid": pid,
+                "proc_start_ns": start,
+                "updated_at_ms": now,
+            })
+        };
+        let start = crate::workbench::process_birth::started_unix_nanos(pid)
+            .expect("this process has a start time");
+        let risk = clean_risk(Vec::new());
+        for (what, peers, asking, held) in [
+            (
+                "one record with both names",
+                vec![peer(held_by, Some("session-b"), start)],
+                "session-b",
+                false,
+            ),
+            (
+                "one process before and after /clear",
+                vec![peer(held_by, None, start), peer("session-b", None, start)],
+                "session-b",
+                false,
+            ),
+            (
+                "a session that gives no name",
+                vec![peer(held_by, None, start)],
+                "",
+                false,
+            ),
+            (
+                "another process",
+                vec![peer(held_by, None, start), peer("session-b", None, 1)],
+                "session-b",
+                true,
+            ),
+        ] {
+            std::fs::write(
+                lanes.join("peers.json"),
+                serde_json::json!({ "peers": peers }).to_string(),
+            )
+            .unwrap();
+            let notices = claim_notices(&root, &risk, "held.rs", asking);
+            assert_eq!(notices.shared_holder.is_some(), held, "{what}: {notices:?}");
         }
     }
 
