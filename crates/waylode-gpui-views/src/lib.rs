@@ -20,6 +20,7 @@ mod hermetic_env;
 pub mod bench;
 pub mod diff;
 pub mod explorer;
+pub mod kit;
 pub mod lappi_settings;
 pub mod repo_tabs;
 pub mod sidebar;

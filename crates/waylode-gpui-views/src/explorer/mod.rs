@@ -17,7 +17,7 @@ pub mod editor;
 pub(crate) mod filter_input;
 pub mod guards;
 pub mod history;
-mod input;
+pub(crate) mod input;
 pub mod margin;
 mod margin_view;
 pub mod preview_pane;
