@@ -1112,6 +1112,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
     expect(nonComments).toContain("rust:1.100-bookworm");
+    expect(nonComments).toContain("debian:trixie-slim");
+    expect(nonComments).not.toContain("debian:bookworm-slim");
+    expect(nonComments).toContain("trixie-backports");
+    expect(nonComments).toMatch(/dpkg --compare-versions .* ge 2\.50\.1/);
     for (const dir of [
       "src-tauri/crates",
       "src-tauri/vendored",
@@ -1169,6 +1173,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     );
     expect(wf).not.toContain("{{is_default_branch}}");
     expect(wf).not.toContain("waylode-headless-*.tar.gz");
+    expect(wf).toContain("target: runtime-base");
+    expect(wf).toContain("dpkg --compare-versions");
+    expect(wf).toContain("ge 2.50.1");
+    expect(wf).toContain("worktree add -q --relative-paths");
+    expect(wf.indexOf("worktree add -q --relative-paths")).toBeLessThan(wf.indexOf("Build and push multi-arch headless OCI image"));
   });
 });
 
