@@ -1291,10 +1291,15 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
             "cmd_set_auto_resolve_conflicts",
             &["commands/restack.rs", "lib.rs"][..],
         ),
-        // The save that asks, and the tests of the unasked one.
+        // The save that asks, the tests of the unasked one, and the
+        // administrator's lock, which can only turn it off.
         (
             "land_queue.auto_resolve_conflicts = ",
-            &["tool_config.rs"][..],
+            &["tool_config.rs", "enterprise_policy/locks.rs"][..],
+        ),
+        (
+            "cfg.land_queue.auto_resolve_conflicts = false",
+            &["enterprise_policy/locks.rs"][..],
         ),
         (
             "cmd_worktree_merge_batch",
