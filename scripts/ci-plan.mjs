@@ -11,8 +11,10 @@
  *
  * - `rust`: the Linux Rust suite and the musl build.
  * - `ui`: the Chrome sweep.
- * - `full`: the Windows and macOS Rust suites and the WKWebView sweep. On a pull
- *   request only when it changes how those jobs themselves run.
+ * - `webkit`: the WKWebView sweep. It holds a macOS runner for 40 minutes, so a
+ *   pull request gets it only when it changes the program that runs it.
+ * - `full`: the Windows and macOS Rust suites. On a pull request only when it
+ *   changes how those jobs themselves run.
  *
  * It errs towards running. A path is left out only when it is under a root
  * listed below as inert, and a path inert for Rust still counts when some `.rs`
@@ -29,10 +31,13 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** @typedef {{ rust: boolean, ui: boolean, full: boolean }} Plan */
+/** @typedef {{ rust: boolean, ui: boolean, webkit: boolean, full: boolean }} Plan */
 
 /** How the jobs themselves run: a mistake here shows only by running them all. */
 const PIPELINE = /^(?:\.github\/workflows\/ci\.yml|scripts\/(?:ci-plan|check-shard-coverage)\.mjs|scripts\/ci-linux-rust-build\.sh|src-tauri\/\.config\/|\.cargo\/|rust-toolchain\.toml$)/;
+
+/** The WKWebView sweep's own programs. */
+const WEBKIT = /^scripts\/(?:browser-regressions\.mjs|harness-page-runner\.mjs|webkit-[^/]+\.(?:swift|mjs))$/;
 
 /** Prose, which neither suite reads unless a `.rs` file names it. */
 const PROSE = /^(?:docs|wiki|specs|brand)\/|^[^/]+\.md$|^LICENSE/;
@@ -55,15 +60,28 @@ export const UI_INERT = /^(?:src-tauri\/(?!vendored\/|src\/github\/run_outcome_c
  */
 export function planPullRequest(files, namedInRust, draft) {
   // No file at all is a change that could not be read, not one with nothing to test.
-  if (files.length === 0) return { rust: true, ui: true, full: true };
+  if (files.length === 0) return { rust: true, ui: true, webkit: true, full: true };
   const full = files.some((file) => PIPELINE.test(file));
   // A draft cannot be merged; the checks and clippy still run on it.
-  if (draft) return { rust: false, ui: false, full: false };
+  if (draft) return { rust: false, ui: false, webkit: false, full: false };
   return {
     full,
+    webkit: full || files.some((file) => WEBKIT.test(file)),
     rust: full || files.some((file) => !(PROSE.test(file) || RUST_INERT.test(file)) || namedInRust(file)),
     ui: full || files.some((file) => !(PROSE.test(file) || UI_INERT.test(file))),
   };
+}
+
+/**
+ * Whether a diff of Rust sources touches code for Windows or macOS alone. A hint,
+ * not a rule: a change inside a long `cfg` block shows neither sign.
+ * @param {string} diff
+ */
+export function touchesPlatformCode(diff) {
+  return (
+    /^\+\+\+ b\/.*(?:^|[/_])(?:windows|win32|macos)(?:[/_.]|$).*$/m.test(diff) ||
+    /^[+-].*\b(?:cfg(?:_attr)?!?\s*\(.*\bwindows\b|target_os\s*=\s*"(?:windows|macos)")/m.test(diff)
+  );
 }
 
 /** @param {string[]} args */
@@ -97,10 +115,13 @@ function main() {
   const files = pullRequest ? changedFiles() : [];
   const plan = pullRequest
     ? planPullRequest(files, namedInRustSources, process.env.DRAFT === "true")
-    : { rust: true, ui: true, full: true };
+    : { rust: true, ui: true, webkit: true, full: true };
   const lines = Object.entries(plan).map(([lane, run]) => `${lane}=${run}`);
   console.log(lines.join("\n"));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
+  // `main` would be the first to compile this change for the other two systems' tests.
+  const platform = pullRequest && !plan.full && touchesPlatformCode(git(["diff", "-U0", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"]).stdout);
+  if (platform) console.log("::notice title=Windows or macOS code changed::This pull request does not run those Rust suites. To run them before the merge, start the CI workflow by hand on the branch (docs/CI.md).");
   if (pullRequest && process.env.GITHUB_STEP_SUMMARY) {
     /** @param {boolean} run */
     const say = (run) => (run ? "runs" : `**not run here**, runs ${process.env.DRAFT === "true" ? "once this is no longer a draft, or on main" : "on main after the merge"}`);
@@ -111,7 +132,8 @@ function main() {
         `- Checks, unit tests and clippy on Linux, macOS and Windows: runs`,
         `- Linux Rust suite: ${say(plan.rust)}`,
         `- Chrome sweep: ${say(plan.ui)}`,
-        `- Windows and macOS Rust suites, WKWebView sweep: ${say(plan.full)}`,
+        `- WKWebView sweep: ${say(plan.webkit)}`,
+        `- Windows and macOS Rust suites: ${say(plan.full)}${platform ? " **This change touches code for those systems.**" : ""}`,
         "",
         "The whole matrix on a branch: `gh workflow run ci.yml --ref <branch>`",
         "",

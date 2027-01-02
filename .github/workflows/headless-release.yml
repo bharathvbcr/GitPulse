@@ -13,12 +13,14 @@ on:
         required: true
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'Containerfile.headless'
       - 'sidecar-pins.json'
       - 'scripts/cloud/**'
       - '.github/workflows/headless-release.yml'
 
+# A tag has a group of its own, so a release build is never replaced.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -32,6 +34,7 @@ env:
 jobs:
   oci-image:
     name: Build & Publish Headless OCI Image
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # Three projects for two platforms, built one after another on one runner.
     # A tag restores no cache (below). Runs that reused no layer took 69 to 94

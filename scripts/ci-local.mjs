@@ -357,7 +357,7 @@ export const GATES = [
     ],
     covers: [
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/3`,
-      `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/4`,
+      `cargo nextest run --archive-file nextest-archive-windows.tar.zst --extract-to src-tauri --extract-overwrite --profile ci --no-fail-fast --partition slice:\${{ matrix.shard }}/4`,
       `cargo test --manifest-path ${CARGO_MANIFEST} --locked --no-fail-fast -- --nocapture --test-threads=1`,
     ],
     produces: ["lcov.info"],
