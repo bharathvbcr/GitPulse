@@ -10,6 +10,7 @@
    * - Requires explicit human approval receipt + pinned `plan_hash` + `expected_head_shas`
    *   before submitting remote mutations via `cmd_github_pr_execute_plan`.
    */
+  import { untrack } from "svelte";
   import { MANVI_REFUSED, changePage, offerPage } from "../../github/manviRefusal";
   import type { GitHubWriteTarget } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
@@ -19,6 +20,7 @@
   import { shortHash } from "../../format";
   import { elsewhereNotice, readWriteTarget } from "../../github/prActions";
   import { DEPENDENCY_POLICY_HELP, ignoredDependencyLines, receiptNamesPlan } from "../../github/mergePlan";
+  import { toastStore } from "../../stores/toastStore";
   import type {
     PrClusterMatchKind,
     PrClusterResult,
@@ -50,7 +52,7 @@
     sharedPrOrderLoading?: boolean;
     sharedPrOrderError?: string | null;
     onRefreshPrOrder?: () => Promise<PrOrderReport | null>;
-    onExecuted?: (message: string) => void;
+    onExecuted?: (message: string, repoPath: string) => void;
   } = $props();
 
   const policyHelpId = $props.id();
@@ -59,11 +61,13 @@
   let syncLoading = $state(false);
   let syncError = $state<string | null>(null);
   let syncResult = $state<PrSyncResult | null>(null);
+  let syncGuard: AsyncGuard | null = null;
 
   let analyzeLoading = $state(false);
   let analyzeError = $state<string | null>(null);
   let clusterResult = $state<PrClusterResult | null>(null);
   let dryRunPlan = $state<PrDryRunPlan | null>(null);
+  let planRepoPath = $state<string | null>(null);
   let analyzeGuard: AsyncGuard | null = null;
 
   let approvalReceipt = $state("");
@@ -72,6 +76,54 @@
   let executeLoading = $state(false);
   let executeError = $state<string | null>(null);
   let executeResult = $state<PrExecuteResult | null>(null);
+  let executeGuard: AsyncGuard | null = null;
+
+  /** Where the plan's merges and closes go, read when the plan is shown. */
+  let writeTarget = $state<{ repo: string; target: GitHubWriteTarget } | null>(null);
+
+  function cancelPendingRequests() {
+    syncGuard?.cancel();
+    syncGuard = null;
+    analyzeGuard?.cancel();
+    analyzeGuard = null;
+    executeGuard?.cancel();
+    executeGuard = null;
+  }
+
+  /**
+   * Clears every repository- and base-scoped orchestration field so cached
+   * repository switches or base-branch changes never carry a stale plan,
+   * approval receipt, or execution confirmation into another target.
+   */
+  function resetOrchestrationState() {
+    cancelPendingRequests();
+    syncLoading = false;
+    syncError = null;
+    syncResult = null;
+    analyzeLoading = false;
+    analyzeError = null;
+    clusterResult = null;
+    dryRunPlan = null;
+    planRepoPath = null;
+    approvalReceipt = "";
+    approvedBy = "";
+    executeConfirmed = false;
+    executeLoading = false;
+    executeError = null;
+    executeResult = null;
+    writeTarget = null;
+  }
+
+  $effect(() => {
+    void repoPath;
+    void baseRef;
+    untrack(() => {
+      resetOrchestrationState();
+    });
+    return () => {
+      cancelPendingRequests();
+    };
+  });
 
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -94,6 +146,7 @@
   function choosePolicy(value: string) {
     dependencyPolicy = value === "stacked_only" ? "stacked_only" : "strict";
     dryRunPlan = null;
+    planRepoPath = null;
     approvalReceipt = "";
     executeConfirmed = false;
     executeError = null;
@@ -139,23 +192,32 @@
   }
 
   async function runSync() {
+    const targetRepo = repoPath;
+    syncGuard?.cancel();
+    const guard = createAsyncGuard();
+    syncGuard = guard;
     syncLoading = true;
     syncError = null;
     try {
-      syncResult = await invoke<PrSyncResult>("cmd_github_pr_sync_refs", {
-        repoPath,
+      const synced = await invoke<PrSyncResult>("cmd_github_pr_sync_refs", {
+        repoPath: targetRepo,
         remote: null,
         prNumbers: null,
         offline: offlineSync,
       });
+      if (!guard.isLive() || repoPath !== targetRepo) return;
+      syncResult = synced;
     } catch (error) {
-      syncError = failure("sync PR refs for", repoPath, error);
+      if (!guard.isLive() || repoPath !== targetRepo) return;
+      syncError = failure("sync PR refs for", targetRepo, error);
     } finally {
-      syncLoading = false;
+      if (guard.isLive()) syncLoading = false;
     }
   }
 
   async function runAnalyzeAndPlan() {
+    const targetRepo = repoPath;
+    const targetBaseRef = baseRef;
     analyzeGuard?.cancel();
     const guard = createAsyncGuard();
     analyzeGuard = guard;
@@ -167,34 +229,31 @@
     try {
       const [clustered, planned] = await Promise.all([
         invoke<PrClusterResult>("cmd_github_pr_cluster", {
-          repoPath,
-          baseRef,
+          repoPath: targetRepo,
+          baseRef: targetBaseRef,
           lockedBranches: null,
         }),
         invoke<PrDryRunPlan>("cmd_github_pr_plan_dry_run", {
-          repoPath,
-          baseRef,
+          repoPath: targetRepo,
+          baseRef: targetBaseRef,
           mergeMethod,
           deleteBranch,
           lockedBranches: null,
           dependencyPolicy,
         }),
       ]);
-      if (guard.isLive()) {
-        clusterResult = clustered;
-        dryRunPlan = planned;
-      }
+      if (!guard.isLive() || repoPath !== targetRepo || baseRef !== targetBaseRef) return;
+      clusterResult = clustered;
+      dryRunPlan = planned;
+      planRepoPath = targetRepo;
     } catch (error) {
-      if (guard.isLive()) {
-        analyzeError = failure("run PR orchestration dry-run for", repoPath, error);
-      }
+      if (!guard.isLive() || repoPath !== targetRepo || baseRef !== targetBaseRef) return;
+      analyzeError = failure("run PR orchestration dry-run for", targetRepo, error);
     } finally {
       if (guard.isLive()) analyzeLoading = false;
     }
   }
 
-  /** Where the plan's merges and closes go, read when the plan is shown. */
-  let writeTarget = $state<{ repo: string; target: GitHubWriteTarget } | null>(null);
   $effect(() => {
     const repo = repoPath;
     if (!dryRunPlan) return;
@@ -212,6 +271,16 @@
 
   async function runExecutePlan() {
     if (!dryRunPlan) return;
+    const targetRepo = repoPath;
+    const targetBaseRef = baseRef;
+    const target = executeTarget;
+    if (planRepoPath !== targetRepo) {
+      executeError = `Refused to execute stale PR plan: plan belongs to ${planRepoPath ?? "another repository"}, not ${targetRepo}. Re-run dry-run for this repository.`;
+      return;
+    }
+    executeGuard?.cancel();
+    const guard = createAsyncGuard();
+    executeGuard = guard;
     executeLoading = true;
     executeError = null;
     try {
@@ -220,12 +289,12 @@
         expectedHeadShas[step.pr_number] = step.head_sha;
       }
       const res = await invoke<PrExecuteResult>("cmd_github_pr_execute_plan", {
-        repoPath,
-        repository: executeTarget?.repository ?? null,
+        repoPath: targetRepo,
+        repository: target?.repository ?? null,
         planHash: dryRunPlan.plan_hash,
         approvalReceipt: approvalReceipt.trim(),
         approvedBy: approvedBy.trim() || null,
-        baseRef,
+        baseRef: targetBaseRef,
         mergeMethod: dryRunPlan.merge_method,
         deleteBranch,
         lockedBranches: null,
@@ -234,21 +303,40 @@
         rateLimitDelayMs: null,
         admin: false,
       });
+      if (!guard.isLive() || repoPath !== targetRepo) {
+        // The execution already ran on GitHub for `targetRepo`; report its outcome
+        // via toastStore without writing into the newly active repository's panel.
+        if (res.ok) {
+          toastStore.success(
+            `Executed PR plan ${shortHash(res.plan_hash)} in ${targetRepo}: ${res.executed_count} completed, ${res.skipped_count} skipped.`,
+          );
+        } else {
+          const reason = res.refusal?.message ?? "execution did not complete";
+          toastStore.error(`PR plan ${shortHash(res.plan_hash)} failed in ${targetRepo}: ${reason}`);
+        }
+        return;
+      }
       if (res.refusal?.code === "manvi_refused") {
         const number = res.refusal.pr_number;
-        offerPage(executeTarget && number ? changePage(executeTarget.repository, { kind: "merge", number }) : null);
+        offerPage(target && number ? changePage(target.repository, { kind: "merge", number }) : null);
         res.refusal.message = `${MANVI_REFUSED}\n\n${res.refusal.message}`;
       }
       executeResult = res;
       if (res.ok) {
         onExecuted?.(
           `Executed PR plan ${shortHash(res.plan_hash)}: ${res.executed_count} completed, ${res.skipped_count} skipped.`,
+          targetRepo,
         );
       }
     } catch (error) {
-      executeError = failure("execute PR plan for", repoPath, error);
+      const msg = failure("execute PR plan for", targetRepo, error);
+      if (!guard.isLive() || repoPath !== targetRepo) {
+        toastStore.error(msg);
+        return;
+      }
+      executeError = msg;
     } finally {
-      executeLoading = false;
+      if (guard.isLive()) executeLoading = false;
     }
   }
 

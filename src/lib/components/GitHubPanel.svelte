@@ -2231,15 +2231,20 @@
 
           {#if prState === "open" && ctx.pull_requests.length > 0 && $currentRepoPath}
             <div class="mb-3" data-testid="repo-merge-queue-orchestration">
-              <PrOrchestrationPanel
-                repoPath={$currentRepoPath}
-                baseRef={ctx.pull_requests[0]?.base_ref ?? $repoStore.defaultBranch ?? null}
-                sharedPrOrder={prOrder}
-                sharedPrOrderLoading={prOrderLoading}
-                sharedPrOrderError={prOrderError}
-                onRefreshPrOrder={loadPrOrder}
-                onExecuted={(message) => void reloadThenNotice(message)}
-              />
+              {#key $currentRepoPath}
+                <PrOrchestrationPanel
+                  repoPath={$currentRepoPath}
+                  baseRef={ctx.pull_requests[0]?.base_ref ?? $repoStore.defaultBranch ?? null}
+                  sharedPrOrder={prOrder}
+                  sharedPrOrderLoading={prOrderLoading}
+                  sharedPrOrderError={prOrderError}
+                  onRefreshPrOrder={loadPrOrder}
+                  onExecuted={(message, executedRepo) => {
+                    if ($repoStore.currentPath !== executedRepo) return;
+                    void reloadThenNotice(message);
+                  }}
+                />
+              {/key}
             </div>
           {/if}
 

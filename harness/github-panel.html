@@ -151,6 +151,10 @@
       let actionGate = null;
       /** A held cmd_github_pr_order: resolves when released. */
       let orderGate = null;
+      /** Held PR orchestration commands for repo-switch race checks. */
+      let prSyncGate = null;
+      let prPlanGate = null;
+      let prExecuteGate = null;
       let contextMode = "ok";
       const holdContext = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
       /** Pending cmd_ci_local calls, resolved by the checks. */
@@ -287,6 +291,98 @@
           unindexed_files: [],
           warnings: [],
           from_cache: true,
+          };
+        },
+        cmd_github_pr_sync_refs: async (a) => {
+          if (prSyncGate) await prSyncGate.promise;
+          const isA = a.repoPath === A;
+          return {
+            ok: true,
+            repo_path: a.repoPath,
+            remote: isA ? "origin-acme" : "origin-delta",
+            offline: Boolean(a.offline),
+            forge: null,
+            synced_prs: isA ? [1, 2] : [31],
+            total_local_refs: isA ? 7 : 1,
+            warnings: [],
+          };
+        },
+        cmd_github_pr_cluster: async (a) => {
+          if (prPlanGate) await prPlanGate.promise;
+          const isA = a.repoPath === A;
+          return {
+            ok: true,
+            repo_path: a.repoPath,
+            base_ref: a.baseRef ?? "main",
+            total_prs: isA ? 2 : 1,
+            unique_clusters: isA ? 1 : 1,
+            duplicate_count: isA ? 1 : 0,
+            clusters: [],
+            advisory_clusters: [],
+          };
+        },
+        cmd_github_pr_plan_dry_run: async (a) => {
+          if (prPlanGate) await prPlanGate.promise;
+          const isA = a.repoPath === A;
+          const planHash = isA ? "aaaa1111222233334444555566667777888899990000aaaabbbbccccddddeeee" : "dddd1111222233334444555566667777888899990000aaaabbbbccccddddeeee";
+          return {
+            ok: true,
+            repo_path: a.repoPath,
+            base_ref: a.baseRef ?? "main",
+            base_sha: "b".repeat(40),
+            merge_method: a.mergeMethod ?? "squash",
+            dependency_policy: a.dependencyPolicy ?? "strict",
+            plan_hash: planHash,
+            total_prs: 1,
+            ready_to_merge: 1,
+            duplicate_closures: 0,
+            skipped: 0,
+            actions: [{
+              order: 1,
+              pr_number: isA ? 1 : 31,
+              action: "merge",
+              head_sha: (isA ? "a" : "d").repeat(40),
+              base_ref: a.baseRef ?? "main",
+              merge_method: a.mergeMethod ?? "squash",
+              stacked_on: null,
+              duplicate_of: null,
+              patch_id: "p".repeat(40),
+              has_conflicts: false,
+              conflict_files: [],
+              is_locked_in: false,
+              delete_branch: false,
+              reason: isA ? "acme plan ready" : "delta plan ready",
+              depends_on: [],
+              conflicts_with: [],
+              in_cycle: false,
+              blocked_by: [],
+              ignored_dependencies: [],
+            }],
+            devmap_available: false,
+            dependencies: [],
+            conflicts: [],
+            cycles: [],
+            truncated: false,
+            warnings: [],
+            order_from_cache: false,
+          };
+        },
+        cmd_github_pr_execute_plan: async (a) => {
+          if (prExecuteGate) await prExecuteGate.promise;
+          return {
+            ok: true,
+            repo_path: a.repoPath,
+            plan_hash: a.planHash,
+            approval_receipt: a.approvalReceipt,
+            executed_count: 1,
+            skipped_count: 0,
+            actions: [{
+              pr_number: a.repoPath === A ? 1 : 31,
+              action: "merge",
+              head_sha: "a".repeat(40),
+              status: "merged",
+              detail: "merged cleanly",
+            }],
           };
         },
         cmd_github_pr_preflight: (a) => ({
@@ -432,6 +528,7 @@
       const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
       const { filterStore } = await import("../src/lib/stores/filterStore.ts");
       const { harnessStore } = await import("../src/lib/stores/harnessStore.ts");
+      const { toastStore } = await import("../src/lib/stores/toastStore.ts");
       const { isMacOS } = await import("../src/lib/platform.ts");
       const { requestPullRequestFocus } = await import("../src/lib/github/pullRequestFocus.ts");
       const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
@@ -1248,6 +1345,80 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- PR orchestration resets across cached repository switches ------------------
+          // Both A (acme/app) and D (acme/delta) are cached and have open PRs, so switching
+          // between them keeps the orchestration slot mounted unless keyed and guarded.
+          const orch = () => $('[data-testid="pr-orchestration-panel"]', stage);
+          check("orchestration panel is mounted on repo A", () => !!orch());
+          $('[data-testid="pr-orchestrate-sync"]', orch()).click();
+          await until(() => words(orch()).includes("origin-acme"));
+          $('[data-testid="pr-orchestrate-plan"]', orch()).click();
+          await until(() => !!$('[data-testid="pr-orchestrate-dry-run"]', orch()));
+          $('[data-testid="pr-approval-receipt-fill"]', orch()).click();
+          await input($('input[aria-label="Approved by"]', orch()), "Ada");
+          $('input[aria-label="Confirm batch execution"]', orch()).click();
+          await settle();
+          check("repo A orchestration shows sync, dry-run plan, receipt, and enabled execute", () =>
+            words(orch()).includes("origin-acme") &&
+            words(orch()).includes("aaaa111") &&
+            $('[data-testid="pr-approval-receipt-input"]', orch())?.value.startsWith("aaaa111") &&
+            !($('[data-testid="pr-orchestrate-execute"]', orch())?.disabled));
+
+          await activate(D);
+          await until(() => text().includes("PR 31") && !!orch());
+          await settle();
+          check("switching to cached repo D clears A's sync result, clusters, dry-run plan, and approval", () =>
+            !words(orch()).includes("origin-acme") &&
+            !$('[data-testid="pr-orchestrate-clusters"]', orch()) &&
+            !$('[data-testid="pr-orchestrate-dry-run"]', orch()) &&
+            !$('[data-testid="pr-orchestrate-approval"]', orch()) &&
+            !$('[data-testid="pr-orchestrate-result"]', orch()));
+
+          // Late sync and dry-run responses started on A must be dropped after switching to D.
+          await activate(A);
+          await until(() => text().includes("PR 1") && !!orch());
+          prSyncGate = holdContext();
+          prPlanGate = holdContext();
+          $('[data-testid="pr-orchestrate-sync"]', orch()).click();
+          $('[data-testid="pr-orchestrate-plan"]', orch()).click();
+          await settle();
+          await activate(D);
+          await until(() => text().includes("PR 31") && !!orch());
+          prSyncGate.release();
+          prSyncGate = null;
+          prPlanGate.release();
+          prPlanGate = null;
+          await settle();
+          check("late sync and dry-run responses from A never overwrite cached repo D", () =>
+            !words(orch()).includes("origin-acme") &&
+            !words(orch()).includes("aaaa111") &&
+            !$('[data-testid="pr-orchestrate-dry-run"]', orch()));
+
+          // Late execution started on A must not display a completion banner on D,
+          // and must report the off-repo outcome via toastStore naming A.
+          await activate(A);
+          await until(() => text().includes("PR 1") && !!orch());
+          $('[data-testid="pr-orchestrate-plan"]', orch()).click();
+          await until(() => !!$('[data-testid="pr-orchestrate-dry-run"]', orch()));
+          $('[data-testid="pr-approval-receipt-fill"]', orch()).click();
+          $('input[aria-label="Confirm batch execution"]', orch()).click();
+          await settle();
+          toastStore.clear();
+          prExecuteGate = holdContext();
+          $('[data-testid="pr-orchestrate-execute"]', orch()).click();
+          await until(() => count("cmd_github_pr_execute_plan") === 1);
+          await activate(D);
+          await until(() => text().includes("PR 31") && !!orch());
+          prExecuteGate.release();
+          prExecuteGate = null;
+          await until(() => get(toastStore).length > 0, 3000);
+          await settle();
+          check("a late execution from A shows no completion banner on D and reports via toastStore", () =>
+            !text().includes("Executed PR plan aaaa111") &&
+            !$('[data-testid="pr-orchestrate-result"]', orch()) &&
+            get(toastStore).some((t) => t.kind === "success" && t.message.includes("aaaa111") && t.message.includes(A)));
+          toastStore.clear();
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

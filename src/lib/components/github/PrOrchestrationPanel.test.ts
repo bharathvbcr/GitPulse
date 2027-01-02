@@ -61,3 +61,62 @@ describe("PrOrchestrationPanel dependency choice", () => {
     expect(source).toContain("onclick={() => (approvalReceipt = planHash)}");
   });
 });
+
+describe("PrOrchestrationPanel repository switch and async guards", () => {
+  it("creates async guards for sync, analyze, and execute and cancels them on repo/baseRef switch or unmount", () => {
+    expect(source).toContain("let syncGuard: AsyncGuard | null = null;");
+    expect(source).toContain("let analyzeGuard: AsyncGuard | null = null;");
+    expect(source).toContain("let executeGuard: AsyncGuard | null = null;");
+    expect(source).toContain("syncGuard?.cancel();");
+    expect(source).toContain("analyzeGuard?.cancel();");
+    expect(source).toContain("executeGuard?.cancel();");
+
+    const resetEffect = source.slice(source.indexOf("void repoPath;"));
+    expect(resetEffect).toContain("void baseRef;");
+    expect(resetEffect).toContain("resetOrchestrationState()");
+    expect(resetEffect).toContain("return () => {");
+    expect(resetEffect).toContain("cancelPendingRequests();");
+  });
+
+  it("clears all local orchestration state on repository or baseRef change", () => {
+    const resetFn = source.slice(
+      source.indexOf("function resetOrchestrationState()"),
+      source.indexOf("$effect(() => {\n    void repoPath;"),
+    );
+    for (const field of [
+      "syncLoading = false;",
+      "syncError = null;",
+      "syncResult = null;",
+      "analyzeLoading = false;",
+      "analyzeError = null;",
+      "clusterResult = null;",
+      "dryRunPlan = null;",
+      "planRepoPath = null;",
+      'approvalReceipt = "";',
+      'approvedBy = "";',
+      "executeConfirmed = false;",
+      "executeLoading = false;",
+      "executeError = null;",
+      "executeResult = null;",
+    ]) {
+      expect(resetFn).toContain(field);
+    }
+  });
+
+  it("records planRepoPath when storing dryRunPlan and fails closed before executing a stale plan", () => {
+    expect(source).toContain("planRepoPath = targetRepo;");
+    const execFn = source.slice(source.indexOf("async function runExecutePlan()"));
+    expect(execFn).toContain("if (planRepoPath !== targetRepo)");
+    expect(execFn).toContain("executeError =");
+  });
+
+  it("scopes onExecuted to targetRepo and reports off-repo execution outcomes via toastStore", () => {
+    expect(source).toContain("onExecuted?: (message: string, repoPath: string) => void;");
+    const execFn = source.slice(source.indexOf("async function runExecutePlan()"));
+    expect(execFn).toContain("const targetRepo = repoPath;");
+    expect(execFn).toContain("if (!guard.isLive() || repoPath !== targetRepo)");
+    expect(execFn).toContain("toastStore.success(");
+    expect(execFn).toContain("toastStore.error(");
+    expect(execFn).toMatch(/onExecuted\?\.\([\s\S]*?targetRepo,?\s*\);/);
+  });
+});
