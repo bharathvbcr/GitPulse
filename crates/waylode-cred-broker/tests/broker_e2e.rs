@@ -912,7 +912,7 @@ fn cli_rejects_missing_trusted_dir_and_pin_binary_values() {
     let dir = TestTempDir::new();
     let sock_path = dir.path().join("broker.sock");
 
-    for flag in ["--trusted-dir", "--pin-binary"] {
+    for flag in ["--trusted-dir", "--pin-binary", "--pin-manifest"] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylode-cred-broker"))
             .args(["--socket", sock_path.to_str().unwrap(), "--stdin", flag])
             .output()
@@ -923,4 +923,193 @@ fn cli_rejects_missing_trusted_dir_and_pin_binary_values() {
             "{flag} without a value must exit with status 2"
         );
     }
+
+    let version_out = std::process::Command::new(env!("CARGO_BIN_EXE_waylode-cred-broker"))
+        .arg("--version")
+        .output()
+        .expect("spawn waylode-cred-broker --version");
+    assert!(version_out.status.success());
+    let stdout = String::from_utf8_lossy(&version_out.stdout);
+    assert!(
+        stdout.starts_with("waylode-cred-broker "),
+        "unexpected --version output: {stdout}"
+    );
+}
+
+#[test]
+fn pin_manifest_accepts_pinned_user_owned_binaries_rejects_tampering_and_denied_binaries() {
+    use waylode_cred_broker::peer::load_pin_manifest;
+    use waylode_cred_broker::sha256::sha256_reader;
+
+    fn sha256_hex(path: &Path) -> String {
+        let mut f = std::fs::File::open(path).unwrap();
+        let digest = sha256_reader(&mut f).unwrap();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    let dir = TestTempDir::new();
+    let user_bin_dir = dir.path().join("local-bin");
+    let cellar_dir = dir.path().join("cellar");
+    let shim_dir = dir.path().join("shims");
+    std::fs::create_dir_all(&user_bin_dir).unwrap();
+    std::fs::create_dir_all(&cellar_dir).unwrap();
+    std::fs::create_dir_all(&shim_dir).unwrap();
+
+    // User-owned regular binaries and a Homebrew-style symlinked install.
+    let wayloded_bin = user_bin_dir.join("wayloded");
+    std::fs::write(&wayloded_bin, b"#!/bin/sh\necho wayloded-v1\n").unwrap();
+
+    let cellar_mcp = cellar_dir.join("waylode-mcp");
+    std::fs::write(&cellar_mcp, b"#!/bin/sh\necho waylode-mcp-v1\n").unwrap();
+    let symlinked_mcp = shim_dir.join("waylode-mcp");
+    std::os::unix::fs::symlink(&cellar_mcp, &symlinked_mcp).unwrap();
+
+    let denied_hook = user_bin_dir.join("waylode-hook");
+    std::fs::write(&denied_hook, b"#!/bin/sh\necho hook\n").unwrap();
+
+    // Write pin manifest including wayloded, symlinked waylode-mcp, and denied waylode-hook.
+    let manifest_path = dir.path().join("cred-broker-pins.sha256");
+    let manifest_content = format!(
+        "# Waylode credential broker pin manifest\n{}  {}\n{}  {}\n{}  {}\n",
+        sha256_hex(&wayloded_bin),
+        wayloded_bin.display(),
+        sha256_hex(&cellar_mcp),
+        symlinked_mcp.display(),
+        sha256_hex(&denied_hook),
+        denied_hook.display(),
+    );
+    std::fs::write(&manifest_path, manifest_content).unwrap();
+
+    let bundle =
+        SecretBundle::read_once(&mut Cursor::new(sample_bundle_without_role_tokens_json()))
+            .unwrap();
+    let store = SecretStore::new(bundle);
+
+    let mut policy = PeerPolicy::for_current_user();
+    policy.pinned_binary_digests = load_pin_manifest(&manifest_path).unwrap();
+
+    // 1. Pinned regular binary in user-owned directory succeeds for allowed scopes.
+    let wayloded_peer = PeerIdentity {
+        uid: policy.expected_uid,
+        gid: 0,
+        pid: Some(9201),
+        exe_path: Some(wayloded_bin.clone()),
+        exe_name: Some("wayloded".into()),
+    };
+    let anchor_ok = handle_request(
+        Request::Get {
+            scope: Scope::TrustAnchor,
+            key: "account-identity-ed25519-pub".into(),
+            role_token: None,
+        },
+        &wayloded_peer,
+        &policy,
+        &store,
+    );
+    assert!(
+        anchor_ok.ok,
+        "manifest-pinned wayloded should succeed: {:?}",
+        anchor_ok.error
+    );
+
+    // 2. Symlinked install (manifest listed shim path; kernel reports canonical target path) succeeds
+    // for its allowed scope and remains blocked from disallowed scopes.
+    let mcp_peer = PeerIdentity {
+        uid: policy.expected_uid,
+        gid: 0,
+        pid: Some(9202),
+        exe_path: Some(cellar_mcp.clone()),
+        exe_name: Some("waylode-mcp".into()),
+    };
+    let mcp_claude_ok = handle_request(
+        Request::Get {
+            scope: Scope::ClaudeKey,
+            key: "api_key".into(),
+            role_token: None,
+        },
+        &mcp_peer,
+        &policy,
+        &store,
+    );
+    assert!(
+        mcp_claude_ok.ok,
+        "manifest-pinned symlink target waylode-mcp should succeed for claude_key: {:?}",
+        mcp_claude_ok.error
+    );
+    let mcp_trust_denied = handle_request(
+        Request::Get {
+            scope: Scope::TrustAnchor,
+            key: "account-identity-ed25519-pub".into(),
+            role_token: None,
+        },
+        &mcp_peer,
+        &policy,
+        &store,
+    );
+    assert!(!mcp_trust_denied.ok);
+    assert_eq!(mcp_trust_denied.code.as_deref(), Some("forbidden_scope"));
+
+    // 3. Modifying the binary after manifest load invalidates its SHA-256 and fails closed.
+    std::fs::write(&wayloded_bin, b"#!/bin/sh\necho wayloded-TAMPERED\n").unwrap();
+    let tampered_resp = handle_request(
+        Request::Get {
+            scope: Scope::TrustAnchor,
+            key: "account-identity-ed25519-pub".into(),
+            role_token: None,
+        },
+        &wayloded_peer,
+        &policy,
+        &store,
+    );
+    assert!(
+        !tampered_resp.ok,
+        "modified binary with changed SHA-256 must be rejected"
+    );
+    assert_eq!(tampered_resp.code.as_deref(), Some("forbidden_scope"));
+    assert!(tampered_resp.value.is_none());
+
+    // 4. DENIED_BINARIES are rejected even when listed in the pin manifest with a valid digest.
+    let hook_peer = PeerIdentity {
+        uid: policy.expected_uid,
+        gid: 0,
+        pid: Some(9203),
+        exe_path: Some(denied_hook),
+        exe_name: Some("waylode-hook".into()),
+    };
+    let hook_resp = handle_request(
+        Request::Get {
+            scope: Scope::ClaudeKey,
+            key: "api_key".into(),
+            role_token: None,
+        },
+        &hook_peer,
+        &policy,
+        &store,
+    );
+    assert!(!hook_resp.ok, "waylode-hook must be denied even if pinned");
+    assert_eq!(hook_resp.code.as_deref(), Some("forbidden_scope"));
+
+    // 5. Role tokens still take fail-closed precedence over --pin-manifest.
+    let tokenized_bundle = SecretBundle::read_once(&mut Cursor::new(sample_bundle_json())).unwrap();
+    let tokenized_store = SecretStore::new(tokenized_bundle);
+    let tokenless_rejected = handle_request(
+        Request::Get {
+            scope: Scope::ClaudeKey,
+            key: "api_key".into(),
+            role_token: None,
+        },
+        &mcp_peer,
+        &policy,
+        &tokenized_store,
+    );
+    assert!(
+        !tokenless_rejected.ok,
+        "configured role_tokens must fail closed even with a valid pin manifest"
+    );
+    assert_eq!(tokenless_rejected.code.as_deref(), Some("forbidden_scope"));
 }

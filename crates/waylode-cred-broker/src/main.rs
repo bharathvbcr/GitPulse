@@ -15,7 +15,7 @@ fn main() {
     use std::os::unix::io::FromRawFd;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use waylode_cred_broker::peer::PeerPolicy;
+    use waylode_cred_broker::peer::{load_pin_manifest, PeerPolicy};
     use waylode_cred_broker::server::{install_signal_handlers, BrokerServer};
     use waylode_cred_broker::store::{try_lock_memory, SecretBundle, SecretStore};
 
@@ -27,6 +27,7 @@ fn main() {
     let mut extra_binaries: Vec<String> = Vec::new();
     let mut trusted_dirs: Vec<PathBuf> = Vec::new();
     let mut pinned_binaries: Vec<PathBuf> = Vec::new();
+    let mut pin_manifests: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -73,9 +74,20 @@ fn main() {
                 };
                 pinned_binaries.push(PathBuf::from(path));
             }
+            "--pin-manifest" => {
+                let Some(path) = args.next().filter(|p| !p.is_empty()) else {
+                    eprintln!("waylode-cred-broker: --pin-manifest requires a file path");
+                    std::process::exit(2);
+                };
+                pin_manifests.push(PathBuf::from(path));
+            }
+            "--version" | "-V" => {
+                println!("waylode-cred-broker {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--help" | "-h" => {
                 println!(
-                    "waylode-cred-broker --socket <PATH> (--stdin | --bundle-fd <FD>) [--require-mlock] [--allow-binary <NAME>] [--trusted-dir <DIR>] [--pin-binary <PATH>]"
+                    "waylode-cred-broker --socket <PATH> (--stdin | --bundle-fd <FD>) [--require-mlock] [--allow-binary <NAME>] [--trusted-dir <DIR>] [--pin-binary <PATH>] [--pin-manifest <PATH>]"
                 );
                 return;
             }
@@ -127,6 +139,15 @@ fn main() {
     policy.extra_allowed_binaries = extra_binaries;
     policy.trusted_binary_dirs.extend(trusted_dirs);
     policy.pinned_binary_paths = pinned_binaries;
+    for manifest_path in &pin_manifests {
+        match load_pin_manifest(manifest_path) {
+            Ok(entries) => policy.pinned_binary_digests.extend(entries),
+            Err(err) => {
+                eprintln!("waylode-cred-broker: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let store = Arc::new(SecretStore::new(bundle));
     let server = match BrokerServer::bind(socket_path, store, Arc::new(policy)) {
