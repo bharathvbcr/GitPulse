@@ -80,7 +80,7 @@ fn sanitize_lane_leaf(lane_id: &str) -> String {
 /// Precedence:
 /// 1. Explicit lane-root override (`WAYLODE_CONTAINER_LANE_ROOT` / `GITPULSE_CONTAINER_LANE_ROOT`) -> `<override>/<leaf>`
 /// 2. `WAYLODE_CONFIG_DIR` / `GITPULSE_CONFIG_DIR` -> `<config_dir>/container-lanes/<leaf>`
-/// 3. `path_layout::state_dir()` (`WAYLODE_STATE_DIR` / `<WAYLODE_HOME>/state` / platform state dir) -> `<state_dir>/container-lanes/<leaf>`
+/// 3. `WAYLODE_STATE_DIR` or `<WAYLODE_HOME>/state` ([`relocated_state_dir`]) -> `<state_dir>/container-lanes/<leaf>`
 /// 4. `XDG_STATE_HOME` -> `<xdg_state>/waylode/container-lanes/<leaf>`
 /// 5. `XDG_DATA_HOME` -> `<xdg_data>/waylode/container-lanes/<leaf>`
 /// 6. `$HOME` (via `env_compat::xdg_base`) -> `<home>/.waylode/container-lanes/<leaf>`
@@ -141,6 +141,19 @@ pub fn container_lane_root_from_env(
     PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
 }
 
+/// The state directory, when the environment moves it. Without that the lanes stay where
+/// they have always been, since those already made would not be found anywhere else.
+fn relocated_state_dir() -> Option<PathBuf> {
+    [
+        crate::path_layout::WAYLODE_STATE_DIR_ENV,
+        crate::path_layout::WAYLODE_HOME_ENV,
+    ]
+    .into_iter()
+    .any(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()))
+    .then(crate::path_layout::state_dir)
+    .flatten()
+}
+
 /// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
 /// container workspace clones do not sit inside sandboxed temp paths, respecting
 /// Waylode and XDG base directory overrides.
@@ -152,7 +165,7 @@ pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
             "GITPULSE_CONTAINER_LANE_ROOT",
         ),
         env_compat::var_os_compat("WAYLODE_CONFIG_DIR", "GITPULSE_CONFIG_DIR"),
-        crate::path_layout::state_dir().map(PathBuf::into_os_string),
+        relocated_state_dir().map(PathBuf::into_os_string),
         std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("XDG_DATA_HOME"),
         std::env::var_os("HOME"),
@@ -1625,7 +1638,7 @@ mod tests {
             ),
             PathBuf::from("/cfg/waylode/container-lanes/lane-1")
         );
-        // 3. path_layout::state_dir() wins over XDG and HOME.
+        // 3. A relocated state directory wins over XDG and HOME.
         assert_eq!(
             resolve_container_lane_root(
                 "lane-1",
@@ -1686,6 +1699,24 @@ mod tests {
         let wl_cfg = root.path().join("wl-cfg");
         let wl_lanes = root.path().join("wl-lanes");
         let host = root.path().join("host-sentinel");
+
+        // With neither, the lanes made before stay where they are found.
+        {
+            let _env = bind_env(&serial)
+                .remove(crate::path_layout::WAYLODE_HOME_ENV)
+                .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+                .remove("WAYLODE_CONTAINER_LANE_ROOT")
+                .remove("GITPULSE_CONTAINER_LANE_ROOT")
+                .remove("WAYLODE_CONFIG_DIR")
+                .remove("GITPULSE_CONFIG_DIR")
+                .remove("XDG_STATE_HOME")
+                .remove("XDG_DATA_HOME")
+                .set("HOME", &host);
+            assert_eq!(
+                default_container_lane_root("lane-a"),
+                host.join(".waylode").join("container-lanes").join("lane-a")
+            );
+        }
 
         // WAYLODE_HOME alone routes to <WAYLODE_HOME>/state/container-lanes/<leaf>.
         {

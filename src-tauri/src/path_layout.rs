@@ -228,15 +228,15 @@ pub(crate) fn platform_log_dir(app_name: &str, linux_name: &str) -> Option<PathB
 /// set and non-empty. Legacy `GitPulse` fallbacks and automatic Linux state
 /// migrations are suppressed whenever this returns `true` so hermetic tests and
 /// portable volumes never touch host OS profiles.
+///
+/// Caches and logs do not count: moving only those leaves the profile where it is, and it
+/// must still be migrated and still be checked for a running legacy daemon.
 pub fn any_override_active() -> bool {
     [
         WAYLODE_HOME_ENV,
         WAYLODE_CONFIG_DIR_ENV,
         WAYLODE_STATE_DIR_ENV,
         WAYLODE_RUNTIME_DIR_ENV,
-        WAYLODE_CACHE_DIR_ENV,
-        WAYLODE_LOG_DIR_ENV,
-        LEGACY_LOG_DIR_ENV,
     ]
     .into_iter()
     .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
@@ -856,9 +856,16 @@ mod tests {
                 None,
                 "relative {var} must be rejected"
             );
-            assert!(
+            let moves_the_profile = ![
+                WAYLODE_CACHE_DIR_ENV,
+                WAYLODE_LOG_DIR_ENV,
+                LEGACY_LOG_DIR_ENV,
+            ]
+            .contains(&var);
+            assert_eq!(
                 any_override_active(),
-                "relative {var} must still suppress legacy fallback"
+                moves_the_profile,
+                "only a variable that moves the profile suppresses the legacy fallback: {var}"
             );
         }
     }
