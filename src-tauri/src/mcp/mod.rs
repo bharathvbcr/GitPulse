@@ -1961,7 +1961,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         title: String = Spec::chars("Human-readable campaign title", 1, 256),
         max_parallel: Option<u32> = Spec::int(
-            "Maximum parallel steps per wave (1..=16, default 2)",
+            "Maximum parallel steps per wave (1..=128, default 2; fleet_limits.max_campaign_concurrency may set a lower maximum)",
             1,
             crate::campaigns::MAX_CAMPAIGN_CONCURRENCY as u64,
         ),
@@ -6307,10 +6307,10 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
-        mutating_tool(
+        destructive_tool(
             "waylode_campaign_cancel",
             "Cancel a Campaign DAG",
-            "Cancel a Campaign DAG that is not running, marking its unfinished steps cancelled. Refused while another process runs or lands it: a person cancels it there.",
+            "Cancel a Campaign DAG that is not running, marking its unfinished steps cancelled. A cancelled campaign cannot be resumed or landed; its branches and worktrees are kept. Refused while another process runs or lands it: a person cancels it there.",
             CampaignCancelArgs::properties(),
             &CampaignCancelArgs::required(),
             json!({
@@ -6322,7 +6322,6 @@ fn build_tools() -> Vec<Value> {
                 },
                 "required": ["ok", "repo_path", "campaign"]
             }),
-            true,
         ),
         mutating_tool(
             "waylode_worktree_overlay_sync",
@@ -7886,6 +7885,42 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+/// The tools whose `kind` and `kinds` name symbol kinds.
+const SYMBOL_KIND_TOOLS: [&str; 3] = ["devmap_search", "devmap_explore", "devmap_dead_symbols"];
+
+/// `arguments` with each symbol kind in the spelling the advertised enum lists.
+///
+/// Kinds are matched ignoring case, as the tools say, but an enum is compared
+/// exactly: without this the schema would refuse `Function` before the query
+/// reads it. A kind that is not known is left as it was sent, and refused.
+fn with_canonical_symbol_kinds<'a>(
+    name: &str,
+    arguments: &'a Value,
+) -> std::borrow::Cow<'a, Value> {
+    if !SYMBOL_KIND_TOOLS.contains(&canonical_tool_name(name).as_ref()) {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    let listed = |sent: &Value| -> Option<Value> {
+        let sent = sent.as_str()?;
+        let label = devmap_query::SYMBOL_KIND_LABELS
+            .iter()
+            .find(|label| label.eq_ignore_ascii_case(sent.trim()))?;
+        (*label != sent).then(|| json!(label))
+    };
+    let mut canonical = std::borrow::Cow::Borrowed(arguments);
+    if let Some(label) = arguments.get("kind").and_then(listed) {
+        canonical.to_mut()["kind"] = label;
+    }
+    if let Some(kinds) = arguments.get("kinds").and_then(Value::as_array) {
+        for (index, sent) in kinds.iter().enumerate() {
+            if let Some(label) = listed(sent) {
+                canonical.to_mut()["kinds"][index] = label;
+            }
+        }
+    }
+    canonical
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
@@ -7905,6 +7940,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         return Err(refusal.to_string());
     }
     let arguments = &*with_current_board_status(name, arguments);
+    let arguments = &*with_canonical_symbol_kinds(name, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the
     // schema cannot (a number that is not exactly an integer). Neither step
@@ -9889,6 +9925,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: CampaignCreateArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             let specs: Vec<crate::campaigns::CampaignNodeSpec> = a
                 .nodes
                 .into_iter()
@@ -9920,6 +9957,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: CampaignCancelArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             let runner = crate::campaigns::shared_campaign_runner();
             let sup = runner
                 .cancel_node(&a.repo_path, &a.campaign_id, a.node_id.as_deref(), a.reason)
@@ -13578,6 +13616,8 @@ mod tests {
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
+                            | "waylode_campaign_create"
+                            | "waylode_campaign_cancel"
                             | "waylode_awake_session"
                             | "waylode_thread_delegate"
                             | "waylode_thread_message"
@@ -13592,7 +13632,8 @@ mod tests {
                 );
                 // Deleting a card, alone or by merging it into another, or
                 // pruning/merging worktrees and branches, restoring checkpoints,
-                // or tearing down sessions is destructive, and must say so:
+                // tearing down sessions, or cancelling a campaign (which can
+                // never be resumed or landed after) is destructive, and must say so:
                 // clients gate their approval prompt on this hint.
                 assert_eq!(
                     tool["annotations"]["destructiveHint"],
@@ -13605,6 +13646,7 @@ mod tests {
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
                             | "waylode_session_teardown"
+                            | "waylode_campaign_cancel"
                             | "waylode_pr_merge"
                             | "waylode_pr_execute_plan"
                     ),
@@ -14711,10 +14753,6 @@ mod tests {
             "asked without the branch it needs, so it refuses before any plan; what a proposal lists is held by the stack_restack tests",
         ),
         (
-            "waylode_checkpoint_restore",
-            "no fixture repository holds an op snapshot unless recorded; op snapshot bounds are held by git_writer tests",
-        ),
-        (
             "waylode_import_tasks",
             "no briefs to import, so no imported list",
         ),
@@ -15010,6 +15048,126 @@ mod tests {
         )
         .expect("cancel");
         assert_eq!(cancelled["campaign"]["status"], json!("cancelled"));
+    }
+
+    fn campaign_draft(repo: &str) -> Value {
+        json!({
+            "repo_path": repo,
+            "title": "Draft",
+            "nodes": [
+                { "id": "a1", "title": "A1", "launcher": "claude", "role": "author" },
+                { "id": "v1", "title": "V1", "depends_on": ["a1"], "launcher": "codex", "role": "verifier" }
+            ]
+        })
+    }
+
+    /// Trust is asked before anything is stored: no lock folder in the
+    /// repository, and no campaign to find once a person approves it.
+    #[test]
+    fn a_campaign_refused_for_trust_leaves_nothing_behind() {
+        let (dir, _profile, repo) = task_fixture();
+        for (name, arguments) in [
+            ("waylode_campaign_create", campaign_draft(&repo)),
+            (
+                "waylode_campaign_cancel",
+                json!({ "repo_path": repo, "campaign_id": "probe" }),
+            ),
+        ] {
+            let refusal = handle_tool_call(name, &arguments).expect_err(name);
+            assert!(
+                refusal.contains(crate::repository_trust::REQUIRED),
+                "{name}: {refusal}"
+            );
+        }
+        assert!(!dir.path().join(".git/gitpulse").exists());
+        crate::test_support::trust_repo(dir.path());
+        let listed =
+            handle_tool_call("waylode_campaign_list", &json!({ "repo_path": repo })).expect("list");
+        assert_eq!(listed["total"], 0, "{listed}");
+    }
+
+    /// A policy that refuses stops a campaign from being drafted or cancelled,
+    /// as it stops the other tools that write Waylode's records.
+    #[cfg(unix)]
+    #[test]
+    fn a_campaign_is_not_created_or_cancelled_when_the_policy_gate_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, repo) = best_of_n_repo();
+        let serial = crate::harness::sidecar::test_serial();
+        let id = {
+            let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+            let created = handle_tool_call("waylode_campaign_create", &campaign_draft(&repo))
+                .expect("create");
+            created["campaign"]["id"].as_str().expect("id").to_string()
+        };
+
+        let gate = tempfile::tempdir().expect("gate tempdir");
+        let script = gate.path().join("fake-manvi");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+while IFS= read -r line; do
+  reply "$line" '{"action":"deny","rule":"probe","severity":"hard","reason":"refused by the probe policy","target":"","task_id":"","demoted":"","degraded":[]}'
+done
+"#,
+        )
+        .expect("write fake manvi");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        {
+            let _binding = crate::harness::sidecar::bind_test_binary(
+                &serial,
+                script.to_string_lossy().into_owned(),
+            );
+            for (name, arguments) in [
+                ("waylode_campaign_create", campaign_draft(&repo)),
+                (
+                    "waylode_campaign_cancel",
+                    json!({ "repo_path": repo, "campaign_id": id }),
+                ),
+            ] {
+                let refusal = handle_tool_call(name, &arguments).expect_err(name);
+                assert!(
+                    refusal.contains("refused by the probe policy"),
+                    "{name}: {refusal}"
+                );
+            }
+        }
+
+        let listed =
+            handle_tool_call("waylode_campaign_list", &json!({ "repo_path": repo })).expect("list");
+        assert_eq!(listed["total"], 1, "{listed}");
+        assert_eq!(listed["campaigns"][0]["id"], json!(id), "{listed}");
+        assert_eq!(listed["campaigns"][0]["status"], "pending", "{listed}");
+    }
+
+    /// The enum lists one spelling of each symbol kind and the tools match
+    /// ignoring case, so the other spellings reach the query too.
+    #[test]
+    fn a_symbol_kind_passes_the_schema_in_any_case_and_an_unknown_one_does_not() {
+        for name in SYMBOL_KIND_TOOLS {
+            let mut arguments =
+                json!({ "repo_path": "/tmp/r", "kind": "Function", "kinds": ["STRUCT", "enum"] });
+            if name != "devmap_dead_symbols" {
+                arguments["query"] = json!("probe");
+            }
+            let read = with_canonical_symbol_kinds(name, &arguments);
+            assert_eq!(read["kind"], "function", "{name}");
+            assert_eq!(read["kinds"], json!(["struct", "enum"]), "{name}");
+            validate_arguments(name, &read).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            arguments["kinds"] = json!(["no-such-kind"]);
+            let read = with_canonical_symbol_kinds(name, &arguments);
+            let refusal = validate_arguments(name, &read).expect_err(name);
+            assert!(refusal.contains("kinds[0]"), "{name}: {refusal}");
+        }
     }
 
     /// Choosing which dependencies a merge plan ignores is a person's step in
@@ -16183,6 +16341,37 @@ mod tests {
                 &mut validated,
             )
             .expect("waylode_best_of_n_list succeeds");
+        }
+
+        // A campaign, drafted, read both ways and cancelled. None of it runs an agent.
+        {
+            let created = call_writer(
+                "waylode_campaign_create",
+                json!({
+                    "repo_path": wt_repo,
+                    "title": "Schema campaign",
+                    "nodes": [
+                        { "id": "a1", "title": "A1", "launcher": "claude", "role": "author" },
+                        { "id": "v1", "title": "V1", "depends_on": ["a1"], "launcher": "codex", "role": "verifier" }
+                    ],
+                }),
+                &mut validated,
+            )
+            .expect("waylode_campaign_create succeeds");
+            call_writer(
+                "waylode_campaign_list",
+                json!({ "repo_path": wt_repo }),
+                &mut validated,
+            )
+            .expect("waylode_campaign_list succeeds");
+            for name in ["waylode_campaign_status", "waylode_campaign_cancel"] {
+                call_writer(
+                    name,
+                    json!({ "repo_path": wt_repo, "campaign_id": created["campaign"]["id"] }),
+                    &mut validated,
+                )
+                .unwrap_or_else(|| panic!("{name} succeeds"));
+            }
         }
 
         // The pull request tools ask `gh`, so they get one that answers for a
@@ -19129,6 +19318,21 @@ mod tests {
                     json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b" }),
                 ),
                 (
+                    "waylode_campaign_create",
+                    json!({
+                        "repo_path": repo,
+                        "title": "probe",
+                        "nodes": [
+                            { "id": "a1", "title": "A1", "launcher": "claude", "role": "author" },
+                            { "id": "v1", "title": "V1", "depends_on": ["a1"], "launcher": "codex", "role": "verifier" }
+                        ]
+                    }),
+                ),
+                (
+                    "waylode_campaign_cancel",
+                    json!({ "repo_path": repo, "campaign_id": "probe" }),
+                ),
+                (
                     "waylode_session_teardown",
                     json!({ "repo_path": repo, "dry_run": true }),
                 ),
@@ -21078,7 +21282,8 @@ mod tests {
             }
         }
 
-        /// Every string argument and every string-array item of every tool.
+        /// Every string argument and every string-array item of every tool, but
+        /// for one an enum holds: what it accepts is its list, not any text.
         fn string_fields() -> Vec<(&'static str, Extract, String, Value, bool)> {
             let mut out = Vec::new();
             for (name, extract) in extractors() {
@@ -21088,7 +21293,10 @@ mod tests {
                         Some("string") if prop["enum"].is_null() => {
                             out.push((name, extract, field.clone(), prop.clone(), false));
                         }
-                        Some("array") if prop["items"]["type"] == "string" => {
+                        Some("array")
+                            if prop["items"]["type"] == "string"
+                                && prop["items"]["enum"].is_null() =>
+                        {
                             let mut shaped = prop.clone();
                             shaped["maxLength"] = prop["items"]["maxLength"].clone();
                             out.push((name, extract, field.clone(), shaped, true));

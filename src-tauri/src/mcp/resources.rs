@@ -1069,6 +1069,8 @@ mod tests {
                 "waylode_agent_inbox",
                 "waylode_agent_wait",
                 "waylode_claim_transfer",
+                "waylode_campaign_create",
+                "waylode_campaign_cancel",
                 "waylode_worktree_overlay_sync",
                 "waylode_session_teardown",
                 "waylode_worktree_merge_batch",

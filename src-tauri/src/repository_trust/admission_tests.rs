@@ -1256,12 +1256,19 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // `waylode_best_of_n_list` and `waylode_best_of_n_compare` show races between
     // agents, which only a trusted repository can start. They keep the approval
     // they were merged with.
+    //
+    // `waylode_campaign_list` and `waylode_campaign_status` show campaigns, which
+    // only a trusted repository can draft or run. Their store takes the full
+    // trust check before it is opened (`campaigns::dag::list_supervisor_records`,
+    // `load_supervisor`), and opening it copies an earlier version's records in.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
         "waylode_best_of_n_compare",
         "waylode_best_of_n_list",
+        "waylode_campaign_list",
+        "waylode_campaign_status",
         "waylode_pr_checks",
         "waylode_pr_list",
         "waylode_pr_order",

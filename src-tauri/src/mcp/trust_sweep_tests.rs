@@ -98,6 +98,13 @@ fn hand_arguments(name: &str) -> Option<Value> {
         "waylode_agent_result" => json!({
             "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe"
         }),
+        // The list holds objects, which the placeholder is not.
+        "waylode_campaign_create" => json!({
+            "nodes": [
+                { "id": "a1", "title": "A1", "launcher": "claude", "role": "author" },
+                { "id": "v1", "title": "V1", "depends_on": ["a1"], "launcher": "codex", "role": "verifier" }
+            ]
+        }),
         "waylode_land_proposals" => json!({ "action": "list" }),
         "waylode_merge_tasks" => json!({
             "into_task_id": "gp-into", "reason": "probe", "sources": [{ "task_id": "gp-from" }]
@@ -277,6 +284,7 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         "devmap_blast",
         "waylode_agent_handoff",
         "waylode_agent_result",
+        "waylode_campaign_create",
         "waylode_land_proposals",
         "waylode_merge_tasks",
         "waylode_terminal_adopt_pool",

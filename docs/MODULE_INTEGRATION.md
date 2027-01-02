@@ -69,7 +69,7 @@ flowchart TD
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
         WorkbenchCmd["Workbench Bridge<br/>(<code>src-tauri/src/workbench.rs</code>)"]
-        HeadlessBins["<code>wl</code> · <code>waylode-mcp</code> (113 tools)<br/><code>waylode-ptyd</code> (proto 6) · <code>waylode-hook</code> · <code>wayloded</code>"]
+        HeadlessBins["<code>wl</code> · <code>waylode-mcp</code> (118 tools)<br/><code>waylode-ptyd</code> (proto 6) · <code>waylode-hook</code> · <code>wayloded</code>"]
 
         UIHost --> RustIPC
         RustIPC --> InProcessReaders

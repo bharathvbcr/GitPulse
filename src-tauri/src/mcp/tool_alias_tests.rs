@@ -177,7 +177,7 @@ fn no_devmap_and_expose_legacy_combined_lists_150_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        200,
+        210,
         "expected 105 canonical waylode_* + 105 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
