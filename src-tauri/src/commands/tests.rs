@@ -3032,3 +3032,90 @@ fn every_sync_command_is_in_memory_work_on_an_explicit_list() {
         "these listed commands are no longer sync commands; take them off the list: {stale:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cmd_github_pr_sync_refs_gates_online_fetches_and_skips_offline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = repo_with_tracked_and_untracked();
+    let repo_buf = dir
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| dir.path().to_path_buf());
+    let repo = repo_buf.to_str().expect("utf8").to_string();
+
+    let sidecar_dir = tempfile::tempdir().expect("sidecar tempdir");
+    let requests = sidecar_dir.path().join("requests.jsonl");
+    let script = sidecar_dir.path().join("deny-fetch-manvi");
+    let body = format!(
+        r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{requests}"
+  reply "$line" '{{"action":"deny","rule":"command.not_allowed","severity":"hard","reason":"git fetch blocked by policy","target":"git fetch","task_id":"","demoted":"","degraded":[]}}'
+done
+"#,
+        requests = requests.display()
+    );
+    std::fs::write(&script, body).expect("write fake sidecar");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let serial = crate::harness::sidecar::test_serial();
+    let _binary = crate::harness::sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+    // 1. Malformed remote names are rejected before policy::guard is invoked.
+    let bad = tauri::async_runtime::block_on(cmd_github_pr_sync_refs(
+        repo.clone(),
+        Some("--upload-pack=evil".to_string()),
+        Some(vec![1]),
+        Some(false),
+    ))
+    .expect_err("malformed remote must be rejected");
+    assert!(
+        bad.message.contains("Unsafe remote name"),
+        "unexpected error: {}",
+        bad.message
+    );
+    assert!(
+        !requests.exists(),
+        "malformed remote must not reach policy::guard"
+    );
+
+    // 2. Online sync fails closed when policy::guard blocks `git fetch`, and
+    //    the judged command line includes `--` before the remote name.
+    let blocked = tauri::async_runtime::block_on(cmd_github_pr_sync_refs(
+        repo.clone(),
+        Some("origin".to_string()),
+        Some(vec![1]),
+        Some(false),
+    ))
+    .expect_err("online sync must fail closed when policy::guard blocks git fetch");
+    assert!(
+        blocked.message.contains("git fetch blocked by policy"),
+        "unexpected refusal message: {}",
+        blocked.message
+    );
+    let sent = std::fs::read_to_string(&requests).expect("sidecar requests");
+    assert!(
+        sent.contains("git fetch --no-tags -- origin"),
+        "judged command line must include `--` before remote: {sent}"
+    );
+    std::fs::remove_file(&requests).ok();
+
+    // 3. Offline sync skips policy::guard and succeeds even without remotes.
+    let offline_res =
+        tauri::async_runtime::block_on(cmd_github_pr_sync_refs(repo, None, None, Some(true)))
+            .expect("offline sync must skip policy::guard and succeed");
+    assert!(offline_res.ok);
+    assert!(offline_res.offline);
+    assert!(
+        !requests.exists(),
+        "offline sync must not invoke policy::guard"
+    );
+}

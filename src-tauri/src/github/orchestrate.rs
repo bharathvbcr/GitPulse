@@ -18,7 +18,7 @@ use crate::engine::git_cli::{
     git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
     without_lazy_fetch,
 };
-use crate::engine::git_writer::is_full_oid;
+use crate::engine::git_writer::{is_full_oid, validate_ref_name};
 use crate::engine::object_quarantine::{
     refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
 };
@@ -725,6 +725,37 @@ fn run_gh_mutation(
     })
 }
 
+/// Validates a PR-sync remote name so option-like flags (`--upload-pack=...`)
+/// and URL/path-shaped inputs (`https://...`, `file:///...`) are rejected
+/// before reaching `policy::guard` or `git fetch`.
+pub(crate) fn validate_sync_remote_name(remote_name: &str) -> Result<(), CommandError> {
+    if remote_name.starts_with('-') {
+        return Err(format!("Unsafe remote name: {remote_name:?}").into());
+    }
+    validate_ref_name(remote_name)
+}
+
+/// Resolves and validates the effective remote name for [`sync_pr_refs`].
+///
+/// Callers that gate `git fetch` through policy run this first so malformed
+/// remote names are refused before emitting a judged command line.
+pub(crate) fn resolve_sync_remote(
+    repo_path: &str,
+    requested: Option<&str>,
+) -> Result<String, CommandError> {
+    let remote_name = if let Some(explicit) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        explicit.to_string()
+    } else {
+        discover_named_forge_remote(repo_path)
+            .ok()
+            .flatten()
+            .map(|found| found.remote_name)
+            .unwrap_or_else(|| "origin".to_string())
+    };
+    validate_sync_remote_name(&remote_name)?;
+    Ok(remote_name)
+}
+
 /// Syncs PR head refs (`refs/pull/<n>/head`) into `refs/waylode/pr/<n>/head`.
 pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
     let repo = if req.offline {
@@ -743,6 +774,7 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
         .or(discovered.as_ref().map(|found| found.remote_name.as_str()))
         .unwrap_or("origin")
         .to_string();
+    validate_sync_remote_name(&remote_name)?;
 
     let forge = discovered.map(|found| found.repo);
 
@@ -750,6 +782,8 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
     let mut synced_prs = Vec::new();
 
     if !req.offline {
+        crate::engine::remotes::require_configured(&repo, &remote_name)?;
+
         let refspecs: Vec<String> = if req.pr_numbers.is_empty() {
             let remote_prefix = match forge.as_ref().map(|f| f.kind) {
                 Some(ForgeKind::GitLab) => "+refs/merge-requests/*/head",
@@ -773,7 +807,7 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
         };
 
         if !refspecs.is_empty() {
-            let mut argv: Vec<&str> = vec!["fetch", "--no-tags", remote_name.as_str()];
+            let mut argv: Vec<&str> = vec!["fetch", "--no-tags", "--", remote_name.as_str()];
             for spec in &refspecs {
                 argv.push(spec.as_str());
             }
@@ -4778,5 +4812,114 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
                 .expect_err("stacked_only must refuse merge after skipped stacked parent");
         assert_eq!(err.code, PrRefusalCode::DependencyOrderViolation);
         assert_eq!(err.pr_number, Some(21));
+    }
+
+    #[test]
+    fn sync_pr_refs_rejects_flag_url_and_unconfigured_remotes() {
+        let dir = init_repo();
+        let repo_path = dir.path().to_string_lossy().to_string();
+
+        for bad_remote in [
+            "--upload-pack=touch /tmp/pwned",
+            "-o",
+            "https://example.com/owner/repo.git",
+            "file:///tmp/some-repo",
+            "unconfigured-remote",
+        ] {
+            let req = PrSyncRequest {
+                repo_path: repo_path.clone(),
+                remote: Some(bad_remote.to_string()),
+                pr_numbers: vec![1],
+                offline: false,
+            };
+            let err = sync_pr_refs(&req)
+                .expect_err(&format!("sync_pr_refs must reject remote {bad_remote:?}"));
+            let msg = err.into_message();
+            assert!(
+                !msg.is_empty(),
+                "expected descriptive rejection for {bad_remote:?}"
+            );
+        }
+
+        // Defaulting to "origin" in a repo with no remotes must also fail online.
+        let default_req = PrSyncRequest {
+            repo_path,
+            remote: None,
+            pr_numbers: vec![],
+            offline: false,
+        };
+        assert!(
+            sync_pr_refs(&default_req).is_err(),
+            "online sync must reject unconfigured default remote 'origin'"
+        );
+    }
+
+    #[test]
+    fn sync_pr_refs_fetches_from_configured_remote() {
+        let upstream = TempDir::new().expect("upstream tempdir");
+        run_git(upstream.path(), &["init", "--bare", "-b", "main"]);
+
+        let seed = init_repo();
+        let upstream_str = upstream.path().to_string_lossy().to_string();
+        run_git(seed.path(), &["remote", "add", "origin", &upstream_str]);
+        run_git(seed.path(), &["push", "origin", "main"]);
+
+        // Create a PR head commit on the bare remote under refs/pull/7/head.
+        run_git(seed.path(), &["checkout", "-b", "pr-7"]);
+        fs::write(seed.path().join("pr7.txt"), "from pr 7\n").unwrap();
+        run_git(seed.path(), &["add", "pr7.txt"]);
+        run_git(seed.path(), &["commit", "-m", "pr 7"]);
+        let pr7_sha = run_git(seed.path(), &["rev-parse", "HEAD"]);
+        run_git(seed.path(), &["push", "origin", "HEAD:refs/pull/7/head"]);
+
+        // Sync into a separate local repository configured with that remote.
+        let local = init_repo();
+        run_git(local.path(), &["remote", "add", "origin", &upstream_str]);
+        let req = PrSyncRequest {
+            repo_path: local.path().to_string_lossy().to_string(),
+            remote: Some("origin".to_string()),
+            pr_numbers: vec![7],
+            offline: false,
+        };
+        let res = sync_pr_refs(&req).expect("sync_pr_refs must succeed for configured remote");
+        assert!(res.ok);
+        assert_eq!(res.remote, "origin");
+        assert_eq!(res.synced_prs, vec![7]);
+        assert_eq!(res.total_local_refs, 1);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+
+        let fetched_sha = run_git(
+            local.path(),
+            &["rev-parse", "--verify", "refs/waylode/pr/7/head"],
+        );
+        assert_eq!(fetched_sha, pr7_sha);
+    }
+
+    #[test]
+    fn sync_pr_refs_offline_works_without_configured_remotes() {
+        let dir = init_repo();
+        let base_sha = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        create_pr_ref(
+            dir.path(),
+            &base_sha,
+            42,
+            "pr42.txt",
+            "offline pr\n",
+            "pr 42",
+        );
+
+        let req = PrSyncRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            remote: None,
+            pr_numbers: vec![],
+            offline: true,
+        };
+        let res = sync_pr_refs(&req).expect("offline sync must succeed without configured remotes");
+        assert!(res.ok);
+        assert!(res.offline);
+        assert_eq!(res.remote, "origin");
+        assert_eq!(res.synced_prs, vec![42]);
+        assert_eq!(res.total_local_refs, 1);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
     }
 }
