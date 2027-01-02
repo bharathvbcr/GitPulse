@@ -141,17 +141,24 @@ export function notificationPermissionHint(os: HostOS): string {
 /**
  * Why closed-app cleanup scheduling is unavailable.
  *
- * The backend reports one boolean for two causes — wrong platform, or a macOS
- * build that is not an installed app bundle. Telling a Windows reader to
- * install a macOS application bundle is the collapse this separates.
+ * The backend reports one boolean for host-specific prerequisites — an
+ * installed macOS app bundle, an active Linux `systemd --user` session, or
+ * Windows Task Scheduler (`schtasks`).
  */
 export function closedAppSchedulingReason(os: HostOS, supported: boolean): string {
   if (supported) {
     return "Closed-app mode uses a per-user background job and the same saved limits.";
   }
-  return os === "macos"
-    ? "Closed-app mode is available from an installed macOS application bundle."
-    : `Closed-app mode is only available on macOS, not on ${osDisplayName(os)}.`;
+  switch (os) {
+    case "macos":
+      return "Closed-app mode is available from an installed macOS application bundle.";
+    case "linux":
+      return "Closed-app mode on Linux requires an active systemd --user session.";
+    case "windows":
+      return "Closed-app mode on Windows requires Windows Task Scheduler (schtasks).";
+    default:
+      return `Closed-app mode is unavailable on ${osDisplayName(os)}.`;
+  }
 }
 
 /** How this host starts an app at sign-in, for the launch-at-login note. */
