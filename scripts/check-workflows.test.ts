@@ -465,7 +465,15 @@ describe("check:workflows", () => {
     for (const name of ["rust-test-linux", "rust-test-windows", "rust-test-macos"]) {
       const job = jobs.get(name);
       expect(job, name).toBeDefined();
-      const install = job!.indexOf("- name: Install devmap");
+      // The Windows shards get the devmap their extras job built and checked.
+      if (name === "rust-test-windows") {
+        const builder = jobs.get("rust-test-windows-extras")!;
+        const built = builder.indexOf("- name: Install devmap");
+        expect(built, "the extras job installs devmap").toBeGreaterThan(-1);
+        expect(builder.indexOf("run: bun run check:vendor-schema"), "and checks its schema").toBeGreaterThan(built);
+        expect(builder.indexOf("name: devmap-windows\n"), "and hands it over").toBeGreaterThan(built);
+      }
+      const install = job!.indexOf(name === "rust-test-windows" ? "- name: Download the devmap the extras job built" : "- name: Install devmap");
       const schema = job!.indexOf("run: bun run check:vendor-schema");
       const nextest = job!.indexOf("- name: Rust Unit & Integration Tests (nextest shard)");
       expect(install, `${name} installs devmap`).toBeGreaterThan(-1);
