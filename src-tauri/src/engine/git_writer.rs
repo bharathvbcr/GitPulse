@@ -6526,7 +6526,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(repository) = repository {
             crate::engine::remotes::require_configured(&repo, repository)?;
         }
-        guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
+        let sent = if args.iter().any(|arg| arg == "--follow-tags") {
+            PushRefs::BranchFollowingTags(branch)
+        } else {
+            PushRefs::Branch(branch)
+        };
+        guard_pushed_secrets(&repo, repository, sent, secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut output = git_text_network(&repo, &refs).map_err(explain_remote_failure)?;
         let went_to = repository

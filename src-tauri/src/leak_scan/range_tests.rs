@@ -812,6 +812,51 @@ fn a_secret_in_a_pushed_tag_message_is_refused() {
 }
 
 #[test]
+fn a_push_that_follows_tags_reads_the_messages_of_the_tags_it_adds() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let message = format!("release\n\nkey {}", github_pat());
+    let push = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        GitWriter::push_planned(&pair.path(), &args)
+    };
+    let refused = |args: &[&str], at: &str| {
+        let err = push(args).expect_err("the tag is part of what the push sends");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(err.message().contains(at), "expected {at}");
+        assert!(out(pair.origin.path(), &["tag", "--list"]).is_empty());
+    };
+    let follow = ["push", "--follow-tags", "origin", "main"];
+
+    // A tag on a branch this push does not send is not sent, so not read.
+    git_in(repo, &["checkout", "-q", "-b", "side"]);
+    pair.commit("side.txt", "side\n", "side");
+    git_in(repo, &["tag", "-a", "aside", "-m", &message]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    push(&follow).expect("the tag is not reachable from main");
+
+    // Git also follows tags on what the remote's other branches hold.
+    git_in(repo, &["push", "-q", "origin", "side"]);
+    refused(&follow, "tag:aside:3");
+    git_in(repo, &["tag", "-d", "aside"]);
+
+    // A tag on a commit the remote already has, named and by default.
+    git_in(repo, &["tag", "-a", "leaky", "-m", &message]);
+    refused(&follow, "tag:leaky:3");
+    refused(&["push", "--follow-tags"], "tag:leaky:3");
+    push(&["push", "origin", "main"]).expect("without the flag no tag is sent");
+    git_in(repo, &["tag", "-a", "outer", "-m", "outer", "leaky"]);
+    git_in(repo, &["tag", "-d", "leaky"]);
+    refused(&follow, "tag:outer:3");
+    git_in(repo, &["tag", "-d", "outer"]);
+
+    git_in(repo, &["tag", "-a", "clean", "-m", "release"]);
+    git_in(repo, &["tag", "-a", "nested", "-m", "nested", "clean"]);
+    push(&follow).expect("nothing to find");
+    assert_eq!(out(pair.origin.path(), &["tag", "--list"]), "clean\nnested");
+}
+
+#[test]
 fn a_tag_of_a_tag_is_read_through_to_the_inner_message() {
     let pair = Pair::new();
     let repo = pair.work.path();
