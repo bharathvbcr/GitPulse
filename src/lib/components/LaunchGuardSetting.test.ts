@@ -12,18 +12,18 @@ const { default: LaunchGuardSetting } = await import("./LaunchGuardSetting.svelt
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
 describe("LaunchGuardSetting", () => {
-  it("compiles without warnings and reads only an explicit true as on", () => {
+  it("compiles without warnings and treats omitted launch_guard as on by default", () => {
     const source = read("./LaunchGuardSetting.svelte");
     const { warnings } = compile(source, { generate: "client", filename: "LaunchGuardSetting.svelte" });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
-    expect(source).toContain("view?.config?.launch_guard === true");
+    expect(source).toContain("view ? view.config.launch_guard !== false : false");
     expect(source).toContain("saveToolConfig({ ...base, launch_guard: next }, base)");
   });
 
   it("is off until the settings are read, and says what it refuses", () => {
     const body = render(LaunchGuardSetting, { props: { active: false } }).body.replace(/\s+/g, " ");
     expect(body).toContain('aria-checked="false"');
-    expect(body).toContain("Off by default.");
+    expect(body).toContain("On by default.");
     expect(body).toContain("doesn't start");
     expect(body).toContain("are refused");
   });

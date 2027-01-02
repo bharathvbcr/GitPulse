@@ -401,7 +401,7 @@ pub(crate) fn collision_guard_transport(provider: &str) -> Option<CollisionGuard
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(CollisionGuardTransport::ClaudeSettings),
         "cursor" | "cursor-agent" => Some(CollisionGuardTransport::CursorPluginAndPrePush),
-        "agy" | "antigravity" | "codex" | "gemini" | "gemini-cli" | "opencode" => {
+        "agy" | "antigravity" | "codex" | "gemini" | "gemini-cli" | "opencode" | "acp" => {
             Some(CollisionGuardTransport::LocalPrePushGate)
         }
         _ => None,

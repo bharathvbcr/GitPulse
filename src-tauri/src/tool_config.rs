@@ -2984,13 +2984,13 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cursor_command_gate: bool,
-    /// Whether the agents of a race or campaign, and Codex threads, are checked
-    /// against other agents' work as a Claude thread is. Off by default, as it
-    /// refuses starts, edits and pushes; only a real `true` turns it on.
+    /// Whether races, campaigns, Codex, ACP, and SSH remote agents are checked
+    /// against other agents' work as a local Claude thread is. On by default;
+    /// only an explicit `false` opts out.
     #[serde(
-        default,
-        deserialize_with = "lenient_opt_in",
-        skip_serializing_if = "std::ops::Not::not"
+        default = "bool_true",
+        deserialize_with = "lenient_opt_out",
+        skip_serializing_if = "is_true"
     )]
     pub launch_guard: bool,
     /// What an agent may start on its own. By default nothing that may do more
@@ -3385,7 +3385,7 @@ impl Default for ToolConfig {
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
-            launch_guard: false,
+            launch_guard: true,
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
@@ -6526,10 +6526,44 @@ pub fn cursor_command_gate() -> bool {
     load_or_default().cursor_command_gate
 }
 
-/// Whether races, campaigns and Codex threads are checked against other agents'
-/// work ([`crate::mavi`] starts them). Off on any read error, as an unreadable
-/// file must not start refusing anything; a value the organization policy locks
-/// holds either way.
+/// The resolved `launch_guard` setting together with any config read problem
+/// that callers should surface as a startup notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchGuardSetting {
+    pub enabled: bool,
+    pub problem: Option<String>,
+}
+
+/// Whether races, campaigns, Codex, ACP, and SSH threads are checked against
+/// other agents' work ([`crate::mavi`] starts them), along with a startup
+/// notice whenever `tools.json` could not be read.
+pub fn launch_guard_with_notice() -> LaunchGuardSetting {
+    match load() {
+        Ok(cfg) => LaunchGuardSetting {
+            enabled: cfg.launch_guard,
+            problem: None,
+        },
+        Err(why) => {
+            let enabled = load_or_default().launch_guard;
+            log::warn!(
+                target: "tool_config",
+                "tools.json could not be read ({why}); launch_guard defaulting to {enabled}"
+            );
+            LaunchGuardSetting {
+                enabled,
+                problem: Some(format!(
+                    "Could not read tools.json ({why}); using default collision guard ({}).",
+                    if enabled { "on" } else { "off" }
+                )),
+            }
+        }
+    }
+}
+
+/// Whether races, campaigns, Codex, ACP, and SSH threads are checked against
+/// other agents' work ([`crate::mavi`] starts them). Defaults to `true` on a
+/// missing or unreadable file; a value the organization policy locks holds
+/// either way.
 pub fn launch_guard() -> bool {
     load_or_default().launch_guard
 }
@@ -8740,18 +8774,51 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_guard_is_on_only_for_a_real_true() {
+    fn the_launch_guard_defaults_on_and_preserves_explicit_opt_out() {
         for (field, on) in [
-            ("", false),
+            ("", true),
             (r#","launch_guard":true"#, true),
             (r#","launch_guard":false"#, false),
-            (r#","launch_guard":"yes""#, false),
+            (r#","launch_guard":"yes""#, true),
+            (r#","launch_guard":"no""#, true),
         ] {
             let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
             assert_eq!(cfg.launch_guard, on, "{field}");
         }
+        // Default `true` is omitted from serialized JSON; explicit `false` is kept.
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("launch_guard").is_none());
+        let opted_out = ToolConfig {
+            launch_guard: false,
+            ..ToolConfig::default()
+        };
+        let opted_out_json = serde_json::to_value(opted_out).unwrap();
+        assert_eq!(
+            opted_out_json.get("launch_guard"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn launch_guard_with_notice_reports_config_read_errors_and_keeps_default_on() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("tools.json");
+        std::fs::write(&config, "{ not valid json").unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(TOOL_CONFIG_ENV, &config)
+            .invalidating(invalidate_cache);
+        invalidate_cache();
+
+        let setting = launch_guard_with_notice();
+        assert!(setting.enabled, "read error should keep default-on guard");
+        let problem = setting
+            .problem
+            .expect("config read error must emit a startup notice");
+        assert!(
+            problem.contains("tools.json"),
+            "notice should name tools.json: {problem}"
+        );
     }
 
     #[test]
