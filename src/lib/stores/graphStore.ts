@@ -1060,6 +1060,7 @@ export function createGraphStore(
     if (cached && cached.refiningTopo) {
       cached.refiningTopo = false;
     }
+    if (visiblePath === path) update((s) => ({ ...s, refiningTopo: false }));
   }
 
   const api = {
@@ -1108,6 +1109,18 @@ export function createGraphStore(
           isLoading: false,
           visiblePath: path,
         }));
+        // Coming back to a page whose refinement was cancelled or failed asks
+        // again: activation loads nothing itself, so the page would otherwise
+        // stay short and date-ordered. A load still out starts its own.
+        if (cached.provisional && !refinements.has(path) && !loads.has(path)) {
+          void api.loadGraph(path, cached.query, cached.revision, {
+            refScope: cached.refScope,
+            refCap: cached.refCap,
+            collapseLinearRuns: cached.collapseLinearRuns,
+            graphOrder: cached.graphOrder,
+            laneLayout: cached.laneLayout,
+          });
+        }
         return;
       }
       update(() => emptyVisible(path, limitFor(path), true));
@@ -1342,6 +1355,7 @@ export function createGraphStore(
           ? await decodeCommitGraphBinary(rawPayload)
           : rawPayload;
         if (!isCurrent(repoPath, token)) return;
+        loads.delete(repoPath);
         decodeCounters.answers += 1;
         decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
         decodeCounters.refsDecoded += payload.refs?.length ?? 0;
@@ -1488,7 +1502,11 @@ export function createGraphStore(
         // when it was stored, and the new entry keeps this one.
         const rowsSignature = graphRowsSignature(payload.rows);
         const signature = graphSignatureFrom(payload, rowsSignature);
+        // A provisional page is never settled here: it has no token, so every
+        // reload of it is provisional and identical too, and this load has
+        // already cancelled the refinement that would have replaced it.
         if (
+          payload.provisional !== true &&
           previous &&
           previous.query === query &&
           previous.revision === revision &&
@@ -1791,6 +1809,7 @@ export function createGraphStore(
         }
       } catch (err: unknown) {
         if (!isCurrent(repoPath, token)) return;
+        loads.delete(repoPath);
         // A failed load is reported, not laundered into an empty graph: the
         // last good cache stays intact so switching tabs serves real history.
         // A background load has no pane to raise an error banner, so leave a

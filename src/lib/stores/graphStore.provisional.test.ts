@@ -277,4 +277,94 @@ describe("graphStore two-phase provisional date-order with background topo-order
     expect(get(store).refiningTopo).toBe(false);
     expect(get(store).commitGraphState).toBe("present");
   });
+
+  describe("a provisional page whose refinement did not finish", () => {
+    /** Phase 1 answers at once, always the same; each Phase 2 waits for the test. */
+    function provisionalRepo() {
+      const phase2: Array<ReturnType<typeof deferred<CommitGraphPayload>>> = [];
+      const phase1: Array<Record<string, unknown> | undefined> = [];
+      const invoke: InvokeFn = (cmd, args) => {
+        if (cmd !== "cmd_get_commit_graph") return Promise.resolve(null) as never;
+        if (args?.allowProvisional === true) {
+          phase1.push(args);
+          return Promise.resolve({
+            rows: [makeRow("p1"), makeRow("p2")],
+            head_id: "p1",
+            refs: [],
+            has_more: true,
+            provisional: true,
+            commit_graph_state: "missing",
+          } satisfies CommitGraphPayload) as never;
+        }
+        const next = deferred<CommitGraphPayload>();
+        phase2.push(next);
+        return next.promise as never;
+      };
+      const store = createGraphStore({ invoke });
+      store.showRepo("/repo/a");
+      return { store, phase1, phase2 };
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const topo = (): CommitGraphPayload => ({
+      rows: [makeRow("p1"), makeRow("t1"), makeRow("p2")],
+      head_id: "p1",
+      refs: [],
+      has_more: false,
+      provisional: false,
+    });
+    const shown = (store: ReturnType<typeof createGraphStore>) => get(store).rows.map((r) => r.id);
+
+    it("is refined by an identical reload that cancelled it", async () => {
+      const { store, phase2 } = provisionalRepo();
+      await store.loadGraph("/repo/a");
+      await store.loadGraph("/repo/a");
+      expect(phase2).toHaveLength(2);
+      expect(get(store).refiningTopo).toBe(true);
+      phase2[1].resolve(topo());
+      await settle();
+      expect(shown(store)).toEqual(["p1", "t1", "p2"]);
+      expect(get(store).provisional).toBe(false);
+    });
+
+    it("is refined by the next reload after Phase 2 failed", async () => {
+      const { store, phase2 } = provisionalRepo();
+      await store.loadGraph("/repo/a");
+      phase2[0].reject(new Error("git log timed out"));
+      await settle();
+      expect(get(store).refiningTopo).toBe(false);
+      await store.loadGraph("/repo/a");
+      phase2[1].resolve(topo());
+      await settle();
+      expect(shown(store)).toEqual(["p1", "t1", "p2"]);
+    });
+
+    it("is refined on coming back to its tab, with the view it had", async () => {
+      const { store, phase1, phase2 } = provisionalRepo();
+      await store.loadGraph("/repo/a", "", null, { refScope: "all" });
+      store.showRepo("/repo/b");
+      store.showRepo("/repo/a");
+      // Shown again while that load is still out: it is not asked twice.
+      store.showRepo("/repo/a");
+      await settle();
+      expect(phase1).toHaveLength(2);
+      expect(phase1[1]).toEqual(phase1[0]);
+      expect(phase2).toHaveLength(2);
+      phase2[1].resolve(topo());
+      await settle();
+      expect(shown(store)).toEqual(["p1", "t1", "p2"]);
+      // Settled, so another visit asks for nothing.
+      store.showRepo("/repo/b");
+      store.showRepo("/repo/a");
+      await settle();
+      expect(phase1).toHaveLength(2);
+    });
+
+    it("no longer says it is refining while the load that cancelled it is out", async () => {
+      const { store } = provisionalRepo();
+      await store.loadGraph("/repo/a");
+      const reload = store.loadGraph("/repo/a");
+      expect(get(store).refiningTopo).toBe(false);
+      await reload;
+    });
+  });
 });
