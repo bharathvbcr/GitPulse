@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
+import { policyStatus } from "../enterprise/testStatus";
 import type { UpdaterStatusEvent } from "../updates/updaterClient";
 
 vi.mock("../desktop/openExternal", () => ({ openExternal: vi.fn(async () => {}) }));
@@ -24,6 +26,7 @@ let statusListener: ((event: UpdaterStatusEvent) => void) | undefined;
 vi.mock("../updates/updaterClient", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../updates/updaterClient")>()),
   getUpdaterChannelStatus: vi.fn(),
+  setUpdaterChannel: vi.fn(),
   onUpdaterStatusChanged: vi.fn(async (handler?: (event: UpdaterStatusEvent) => void) => {
     statusListener = handler;
     return () => {
@@ -35,9 +38,10 @@ vi.mock("../updates/updaterClient", async (importOriginal) => ({
 const { openExternal } = await import("../desktop/openExternal");
 const { installWindowStatePersistence } = await import("../desktop/windowState");
 const { checkForAppUpdate } = await import("../updates/updateCheck");
-const { getUpdaterChannelStatus, resetUpdaterStateForTests, updaterChannelStatus } = await import("../updates/updaterClient");
+const { getUpdaterChannelStatus, resetUpdaterStateForTests, setUpdaterChannel, updaterChannelStatus } = await import("../updates/updaterClient");
 const { interfaceStore } = await import("../stores/interfaceStore");
 const { toastStore } = await import("../stores/toastStore");
+const { enterprisePolicyStore, resetEnterprisePolicyStore } = await import("../stores/enterprisePolicyStore");
 const { startPostMountBoot } = await import("./postMountBoot");
 
 const openMock = vi.mocked(openExternal);
@@ -221,7 +225,6 @@ describe("startPostMountBoot updater notifications", () => {
   });
 
   it("hydrates updaterChannelStatus on boot and syncs interfaceStore.includeBetaUpdates from Rust", async () => {
-    const { get } = await import("svelte/store");
     interfaceStore.setCheckForUpdates(true);
     interfaceStore.setIncludeBetaUpdates(false);
     checkMock.mockResolvedValue({ ...sampleUpdate(), updateAvailable: false, channel: "oss-beta" });
@@ -247,5 +250,90 @@ describe("startPostMountBoot updater notifications", () => {
     expect(get(updaterChannelStatus)?.channel).toBe("oss-beta");
     expect(get(interfaceStore).includeBetaUpdates).toBe(true);
     expect(checkMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe("with betas chosen before Rust kept the channel", () => {
+    const rust = (channel: "oss-stable" | "oss-beta") => ({
+      current_version: "1.0.0",
+      channel,
+      track: "oss" as const,
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_app_image" as const,
+      self_swap_supported: false,
+      rollback_available: false,
+    });
+    const setChannelMock = vi.mocked(setUpdaterChannel);
+    const boot = async () => {
+      startPostMountBoot({
+        track: (fn) => disposers.push(fn),
+        isDisposed: () => disposed,
+        hasOpenModal: () => false,
+        onFlushBeforeHibernate: () => {},
+      });
+      await flush();
+    };
+    const betasOn = () => get(interfaceStore).includeBetaUpdates;
+
+    beforeEach(() => {
+      const kept = new Map<string, string>();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => kept.get(key) ?? null,
+        setItem: (key: string, value: string) => void kept.set(key, value),
+      });
+      interfaceStore.setIncludeBetaUpdates(true);
+      checkMock.mockResolvedValue({ ...sampleUpdate(), updateAvailable: false });
+      channelStatusMock.mockResolvedValue(rust("oss-stable"));
+      setChannelMock.mockReset();
+      resetEnterprisePolicyStore();
+    });
+
+    it("tells Rust once, and follows Rust from then on", async () => {
+      setChannelMock.mockResolvedValue(rust("oss-beta"));
+      await boot();
+      expect(setChannelMock.mock.calls).toEqual([["oss-beta"]]);
+      expect(betasOn()).toBe(true);
+      expect(get(updaterChannelStatus)?.channel).toBe("oss-beta");
+
+      // Later the channel is set back to stable outside this window.
+      await boot();
+      expect(setChannelMock).toHaveBeenCalledTimes(1);
+      expect(betasOn()).toBe(false);
+    });
+
+    it("keeps the preference when Rust could not save it, and tries again", async () => {
+      setChannelMock.mockRejectedValueOnce(new Error("read-only file system"));
+      await boot();
+      expect(betasOn()).toBe(true);
+
+      setChannelMock.mockResolvedValue(rust("oss-beta"));
+      await boot();
+      expect(setChannelMock).toHaveBeenCalledTimes(2);
+      expect(get(updaterChannelStatus)?.channel).toBe("oss-beta");
+    });
+
+    it("leaves the channel an organization fixed", async () => {
+      vi.stubGlobal("window", {
+        __TAURI_INTERNALS__: {
+          invoke: async (command: string) =>
+            command === "cmd_enterprise_policy_status"
+              ? policyStatus({ state: "managed", pinned_channel: "oss-stable" })
+              : null,
+        },
+      });
+      await boot();
+      expect(get(enterprisePolicyStore).status?.pinned_channel).toBe("oss-stable");
+      expect(setChannelMock).not.toHaveBeenCalled();
+      expect(betasOn()).toBe(false);
+    });
+
+    it("never overrides a stable channel on an install that had no betas chosen", async () => {
+      interfaceStore.setIncludeBetaUpdates(false);
+      await boot();
+      interfaceStore.setIncludeBetaUpdates(true);
+      await boot();
+      expect(setChannelMock).not.toHaveBeenCalled();
+      expect(betasOn()).toBe(false);
+    });
   });
 });

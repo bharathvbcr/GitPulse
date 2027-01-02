@@ -441,11 +441,15 @@
             if (window.__gpPolicy.state === "throw") throw "the policy reader stopped";
             return structuredClone(policyAnswers[window.__gpPolicy.state]);
           }
+          if (cmd === "cmd_updater_set_channel") {
+            window.__gpChannel = args.channel;
+            return window.__TAURI_INTERNALS__.invoke("cmd_updater_channel_status");
+          }
           if (cmd === "cmd_updater_channel_status") {
             const { state } = window.__gpPolicy;
             if (state === "rejected") throw `updates are disabled by enterprise policy: ${policyAnswers.rejected.reason}`;
             return {
-              current_version: "1.0.0", channel: "oss-stable", track: "oss", config_path: "/home/u/.config/waylode/channel.json",
+              current_version: "1.0.0", channel: window.__gpChannel ?? "oss-stable", track: "oss", config_path: "/home/u/.config/waylode/channel.json",
               ptyd_preserves_terminals: true, install_kind: state === "managed" ? "linux_headless_suite" : "linux_app_image", self_swap_supported: state === "managed",
             };
           }
@@ -838,6 +842,16 @@
             && channelButtons().every((b) => b.disabled && b.getAttribute("aria-pressed") === "false") && checkButton().disabled);
           const action = (name) => updates.querySelector(`[data-updater-action="${name}"]`);
           check("a rejected policy leaves going back possible, and nothing that installs", action("rollback") && !action("rollback").disabled && !action("stage") && !action("apply"));
+          // Betas chosen before Rust kept the channel: the page tells Rust rather than turning them off.
+          tab("permissions").click();
+          window.__gpPolicy.state = "unmanaged";
+          localStorage.removeItem("gitpulse.updates.beta-carried");
+          interfaceStore.setIncludeBetaUpdates(true);
+          tab("updates").click();
+          check("betas chosen in an older version stay on, and Rust is told", await until(() => window.__gpChannel === "oss-beta")
+            && await until(() => updates.querySelector('[data-updater-channel="oss-beta"]')?.getAttribute("aria-pressed") === "true"));
+          window.__gpChannel = undefined;
+          interfaceStore.setIncludeBetaUpdates(false);
           window.__gpPolicy.state = "managed";
           tab("agents").click();
           const isolation = row("agent-isolation");
