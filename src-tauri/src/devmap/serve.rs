@@ -116,9 +116,10 @@ impl Default for MergeQueuePlanRequest {
     }
 }
 
+/// A relative name is looked up in `repo` and never in the directory this
+/// process was started in: a folder there says nothing about a branch here.
 fn is_unconfined_merge_queue_path(repo: &Path, trimmed: &str) -> bool {
-    let raw = Path::new(trimmed);
-    if raw.is_absolute()
+    if Path::new(trimmed).is_absolute()
         || trimmed == "."
         || trimmed == ".."
         || trimmed.starts_with("./")
@@ -138,18 +139,6 @@ fn is_unconfined_merge_queue_path(repo: &Path, trimmed: &str) -> bool {
         }
         if meta.is_dir() && std::fs::symlink_metadata(joined.join(".git")).is_ok() {
             return true;
-        }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(raw) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            let inside_repo = repo
-                .canonicalize()
-                .ok()
-                .zip(raw.canonicalize().ok())
-                .is_some_and(|(canon_repo, canon_raw)| canon_raw.starts_with(&canon_repo));
-            if !inside_repo || meta.file_type().is_symlink() {
-                return true;
-            }
         }
     }
     false
@@ -2099,6 +2088,19 @@ done
         assert!(report.verified);
         assert_eq!(report.status, "clean");
         assert_eq!(report.compatible_batches.len(), 1);
+    }
+
+    /// The folder a process starts in must not decide which branches it can
+    /// plan. Cargo runs the tests in the package folder, which holds `src`.
+    #[test]
+    fn a_branch_named_like_a_folder_of_the_working_directory_is_a_valid_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "src";
+        assert!(Path::new(name).is_dir(), "the working directory has {name}");
+        assert!(!dir.path().join(name).exists());
+
+        assert!(!is_unconfined_merge_queue_path(dir.path(), name));
+        assert!(!validate_merge_queue_target(dir.path(), name).unwrap());
     }
 
     #[test]
