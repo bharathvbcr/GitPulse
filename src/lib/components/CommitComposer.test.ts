@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
+import CommitOptionsPopover from "./CommitOptionsPopover.svelte";
 import { preloadMountForTests } from "./LazyMount.svelte";
 import { loadAgentCommitMenu } from "./lazyLoaders";
 import { functionBody } from "../stores/sourceScan";
@@ -18,7 +19,48 @@ const source = readFileSync(
   "utf8",
 );
 
+/** The options panel as it opens: nothing chosen, no agent session running. */
+function renderOptions(overrides: Record<string, unknown> = {}): string {
+  const noop = () => {};
+  return render(CommitOptionsPopover, {
+    props: {
+      id: "options",
+      anchor: null,
+      skipHooks: false,
+      signOff: false,
+      signing: "git",
+      attribution: { context: null, selectedSession: null, ambiguous: false, candidates: [] },
+      chips: "",
+      onSkipHooks: noop,
+      onSignOff: noop,
+      onSigning: noop,
+      onSession: noop,
+      onClose: noop,
+      ...overrides,
+    },
+  }).body;
+}
+
 describe("CommitComposer", () => {
+  it("keeps the rare options behind one button and out of the resting composer", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain('aria-label="Commit options"');
+    expect(body).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-haspopup="dialog"[^>]*aria-label="Commit options"/);
+    expect(body).not.toContain("<select");
+    for (const label of ["Skip hooks", "Sign off", "Unattributed"]) expect(body).not.toContain(label);
+    expect(body.match(/<input[^>]*type="checkbox"/g)).toHaveLength(2);
+    // Nothing chosen, so no chip row either.
+    expect(body).not.toContain('data-testid="commit-active-options"');
+  });
+
+  it("names every option in effect beside Commit, since the panel that set it is closed", () => {
+    expect(source).toContain('{#if skipHooks || signOff || signing !== "git" || sessionChip}');
+    const row = source.slice(source.indexOf('data-testid="commit-active-options"'), source.indexOf("<!-- The two toggles"));
+    for (const id of ["skip-hooks-badge", "sign-off-chip", "signing-chip", "commit-session-chip"]) expect(row).toContain(id);
+    const scope = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("async function generateMessage()"));
+    expect(scope).toContain("optionsOpen = false;");
+  });
+
   it("renders the include-unstaged option and staged-only commit by default", () => {
     const { body } = render(CommitComposer);
     expect(body).toContain("Include unstaged");
@@ -120,7 +162,7 @@ describe("CommitComposer", () => {
   });
 
   it("renders the commit session attribution picker and forwards selection changes to repoStore", () => {
-    const { body } = render(CommitComposer);
+    const body = renderOptions();
     expect(body).toContain('data-testid="commit-session-picker"');
     expect(body).toContain('aria-label="Commit session attribution"');
     expect(body).toContain("Unattributed");
@@ -312,7 +354,7 @@ describe("CommitComposer", () => {
     expect(source).toContain("(!commitMessage.trim() && !isAmending && commitTarget === null)");
     expect(source).toContain("if (!message && !isAmending && activeTarget === null) return;");
     expect(source).toContain("isTrailerOnlyAmend");
-    expect(source).toContain("Keep existing message (--no-edit), or type a new message");
+    expect(source).toContain("Keep existing message (<code");
     expect(source).toContain('data-testid="amend-no-edit-hint"');
     expect(source).toContain('data-testid="amend-trailer-only-warning"');
   });
@@ -329,13 +371,13 @@ describe("CommitComposer", () => {
 
   it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {
     const { body } = render(CommitComposer);
-    expect(body).toContain("Skip hooks");
-    expect(body).toContain('aria-label="Skip Git hooks (--no-verify)"');
+    expect(renderOptions()).toContain("Skip hooks");
+    expect(renderOptions()).toContain('aria-label="Skip Git hooks (--no-verify)"');
     expect(body).not.toContain('data-testid="skip-hooks-badge"');
 
     expect(source).toContain("let skipHooks = $state(false);");
-    expect(source).toContain('data-testid="skip-hooks-badge"');
-    expect(source).toContain("text-warn");
+    // Warn-toned: the `true` before the test id.
+    expect(source).toMatch(/optionChip\("--no-verify",[^\n]*, true, "skip-hooks-badge"\)/);
 
     const tabScopeBlock = source.slice(
       source.indexOf("const tabScope = repoScope("),
@@ -352,12 +394,12 @@ describe("CommitComposer", () => {
   });
 
   it("offers sign-off and a signing choice that both start as Git is configured", () => {
-    const { body } = render(CommitComposer);
+    const body = renderOptions();
     const signOff = body.match(/<input[^>]*aria-label="Add a Signed-off-by trailer \(--signoff\)"[^>]*>/)?.[0];
     expect(signOff).toBeDefined();
     expect(signOff).not.toContain(" checked");
     expect(body).toContain('aria-label="Commit signing"');
-    expect(body).toMatch(/<option value="git" selected[^>]*>Signing: Git default/);
+    expect(body).toMatch(/<option value="git" selected[^>]*>Git default/);
 
     // Neither follows the person into another repository, and only the
     // per-commit choice ends with the commit.

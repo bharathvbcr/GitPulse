@@ -19,9 +19,11 @@
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Loader from "@lucide/svelte/icons/loader";
   import Users from "@lucide/svelte/icons/users";
   import Bot from "@lucide/svelte/icons/bot";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import X from "@lucide/svelte/icons/x";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
@@ -33,6 +35,7 @@
   } from "../commit/sessionAttribution";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import Checkbox from "./Checkbox.svelte";
+  import CommitOptionsPopover from "./CommitOptionsPopover.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
@@ -88,10 +91,13 @@
   let sessionAttribution = $derived(
     resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath),
   );
-  let pickerValue = $derived(
-    selectedCommitSession === "unattributed"
-      ? "unattributed"
-      : sessionAttribution.selectedSession?.sessionId ?? "unattributed",
+  /** What the session chip says, or null when this commit goes unattributed by default or by choice. */
+  let sessionChip = $derived(
+    sessionAttribution.ambiguous
+      ? "Pick agent session"
+      : sessionAttribution.selectedSession
+        ? sessionDisplayLabel(sessionAttribution.selectedSession)
+        : null,
   );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
@@ -102,6 +108,8 @@
   /** What `commit.template` starts a new message with, once it has been read. */
   let commitTemplate = $state<string | null>(null);
   let coAuthorsOpen = $state(false);
+  let optionsOpen = $state(false);
+  let optionsTrigger = $state<HTMLButtonElement | null>(null);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -109,6 +117,7 @@
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
+  const optionsId = `${instanceId}-commit-options`;
   let commitError = $state<{ message: string; kind: IpcErrorKind; shown: ShownFindings | null } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
@@ -241,6 +250,7 @@
       signing = "git";
       commitTemplate = null;
       coAuthorsOpen = false;
+      optionsOpen = false;
       repoStore.setCommitTarget(null);
       isGenerating = false;
       generation = null;
@@ -335,6 +345,7 @@
     skipHooks = false;
     signing = "git";
     coAuthorsOpen = false;
+    optionsOpen = false;
     generation = null;
   }
 
@@ -413,75 +424,37 @@
 <div
   role="region"
   aria-label="Commit changes"
-  class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0"
+  class="rounded-t-xl px-3 pt-2 pb-3 bg-surface flex flex-col gap-1.5 shrink-0"
   onfocusin={() => ensureHarnessProbed()}
 >
-  <div class="flex items-center justify-between gap-2">
-    <span class="gp-label">Commit</span>
-    <div class="flex items-center gap-1.5">
-      <button
-        type="button"
-        onclick={() => { coAuthorsOpen = !coAuthorsOpen; }}
-        aria-expanded={coAuthorsOpen}
-        aria-label="Co-authors"
-        title="Insert Co-authored-by: trailers from recent authors or a custom Name <email>"
-        class="gp-btn"
-        data-size="sm"
-        data-variant="ghost"
-        data-testid="co-authors-toggle"
-      >
-        <Users size={12} />
-        <span>Co-authors</span>
-      </button>
-      <button
-        type="button"
-        onclick={generateMessage}
-        disabled={isGenerating || stagedFiles.length === 0}
-        title={stagedFiles.length === 0
-          ? "Stage a change to describe"
-          : aiReady
-            ? `Write a message for the staged diff with ${aiTarget}`
-            : $aiReadiness.target === "cloud"
-              ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
-            : appleReady(apple)
-              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
-              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
-        class="gp-btn"
-        data-size="sm"
-      >
-        {#if isGenerating}
-          <Loader size={12} class="animate-spin" />
-          <span>Writing…</span>
-        {:else}
-          <Sparkles size={12} />
-          <span>Generate</span>
-        {/if}
-      </button>
-    </div>
-  </div>
-
   {#if stagedFiles.length > 0}
     <!-- A1: what this commit breaks — every PreviewReport honesty field. -->
-    <div
-      class="flex flex-col gap-1 rounded-lg bg-background p-2"
-      data-testid="commit-preview-breaks"
-    >
-      <div class="flex items-center justify-between gap-2">
-        <span class="gp-label">What this commit breaks</span>
-        {#if $previewStore.loading}
-          <span class="text-micro text-textMuted" role="status">Checking…</span>
-        {/if}
-      </div>
-      {#if $previewSummary}
-        <p
-          class="text-meta leading-snug {$previewSummary.unreliableFiles > 0 ||
-          $previewSummary.unavailableFiles > 0 ||
-          $previewSummary.brokenCallerTotal > 0
-            ? 'text-warn'
-            : 'text-textMuted'}"
+    {#if $previewSummary}
+      {@const caution =
+        $previewSummary.unreliableFiles > 0 ||
+        $previewSummary.unavailableFiles > 0 ||
+        $previewSummary.brokenCallerTotal > 0}
+      <!-- Green only when every file earned it: a capped or canceled preview is neither. -->
+      {@const clean = !caution && $previewSummary.claimCleanCount === $previewSummary.fileCount && !$previewSummary.outcomeReason}
+      <!-- One line, like the blast radius under it: the finding and its
+           caution stay on the row, the files behind it open on request. -->
+      <details
+        class="preview overflow-hidden rounded-lg border bg-background/50 {caution ? 'border-warn' : 'border-edge'}"
+        data-testid="commit-preview-breaks"
+      >
+        <summary
+          aria-label="What this commit breaks: {$previewSummary.headline}"
+          title={$previewSummary.headline}
+          class="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-meta transition-colors hover:bg-surfaceHover/60"
         >
-          {$previewSummary.headline}
-        </p>
+          <span class="size-1.5 shrink-0 rounded-full {caution ? 'bg-warn' : clean ? 'bg-ok' : 'bg-accent/70'}" aria-hidden="true"></span>
+          <span class="min-w-0 flex-1 truncate {caution ? 'text-warn' : 'text-textPrimary'}">{$previewSummary.headline}</span>
+          {#if $previewStore.loading}
+            <span class="shrink-0 text-micro text-textMuted" role="status">Checking…</span>
+          {/if}
+          <ChevronRight size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+        </summary>
+        <div class="flex flex-col gap-1 px-2 pb-2">
         {#if $previewSummary.outcomeReason}
           <p class="text-micro text-textMuted">{$previewSummary.outcomeReason}</p>
         {/if}
@@ -569,8 +542,11 @@
             </ul>
           </details>
         {/if}
-      {/if}
-    </div>
+        </div>
+      </details>
+    {:else if $previewStore.loading}
+      <p class="px-1 text-micro text-textMuted" role="status">Checking what this commit breaks…</p>
+    {/if}
 
     <LazyMount
       load={loadBlastRadiusPanel}
@@ -611,23 +587,97 @@
     </div>
   {/if}
 
-  <textarea
-    bind:this={messageEl}
-    value={commitMessage}
-    oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
-    onkeydown={onMessageKeydown}
-    aria-label="Commit message"
-    aria-describedby={describedBy}
-    placeholder={commitTarget
-      ? commitTarget.kind === "fixup"
-        ? "Optional note (leave empty for automatic fixup! message)…"
-        : "Optional additional message (leave empty for --no-edit)…"
-      : isAmending
-        ? "Keep existing message (--no-edit), or type a new message…"
-        : "Commit message (e.g. feat: add auth)…"}
-    rows="3"
-    class="gp-field-multi w-full resize-none font-mono"
-  ></textarea>
+  <!-- One card: the message, and under it the tools that write into it. -->
+  <div class="message-card border border-edge bg-background">
+    <textarea
+      bind:this={messageEl}
+      value={commitMessage}
+      oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
+      onkeydown={onMessageKeydown}
+      aria-label="Commit message"
+      aria-describedby={describedBy}
+      placeholder={commitTarget
+        ? commitTarget.kind === "fixup"
+          ? "Optional note (leave empty for automatic fixup! message)…"
+          : "Optional additional message (leave empty for --no-edit)…"
+        : isAmending
+          ? "New message…"
+          : `Commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)} to commit)`}
+      rows="2"
+      class="gp-scroll block w-full bg-transparent px-3 pt-2 font-mono text-xs text-textPrimary outline-hidden placeholder:text-faint"
+    ></textarea>
+    <div class="flex items-center gap-0.5 px-1.5 pb-1" data-commit-tools>
+      <button
+        type="button"
+        onclick={generateMessage}
+        disabled={isGenerating || stagedFiles.length === 0}
+        title={stagedFiles.length === 0
+          ? "Stage a change to describe"
+          : aiReady
+            ? `Write a message for the staged diff with ${aiTarget}`
+            : $aiReadiness.target === "cloud"
+              ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
+            : appleReady(apple)
+              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
+              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
+        class="gp-btn"
+        data-size="sm"
+        data-variant="ghost"
+      >
+        {#if isGenerating}
+          <Loader size={12} class="animate-spin" />
+          <span>Writing…</span>
+        {:else}
+          <Sparkles size={12} />
+          <span>Generate</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        onclick={() => { coAuthorsOpen = !coAuthorsOpen; }}
+        aria-expanded={coAuthorsOpen}
+        aria-label="Co-authors"
+        title="Add co-authors: insert Co-authored-by: trailers from recent authors or a custom Name <email>"
+        class="gp-icon-btn ml-auto {coAuthorsOpen ? 'text-accent' : ''}"
+        data-size="sm"
+        data-testid="co-authors-toggle"
+      >
+        <Users size={13} />
+      </button>
+      <button
+        bind:this={optionsTrigger}
+        type="button"
+        onclick={() => { optionsOpen = !optionsOpen; }}
+        aria-expanded={optionsOpen}
+        aria-haspopup="dialog"
+        aria-controls={optionsOpen ? optionsId : undefined}
+        aria-label="Commit options"
+        title="Commit options: hooks, sign-off, signature and agent session"
+        class="gp-icon-btn {optionsOpen ? 'text-accent' : ''}"
+        data-size="sm"
+        data-commit-options-trigger
+        data-testid="commit-options-toggle"
+      >
+        <SlidersHorizontal size={13} />
+      </button>
+    </div>
+  </div>
+  {#if optionsOpen}
+    <CommitOptionsPopover
+      id={optionsId}
+      anchor={optionsTrigger}
+      {skipHooks}
+      {signOff}
+      {signing}
+      attribution={sessionAttribution}
+      chips={`${skipHooks}|${signOff}|${signing}|${sessionChip ?? ""}`}
+      onSkipHooks={(next) => (skipHooks = next)}
+      onSignOff={(next) => (signOff = next)}
+      onSigning={(next) => (signing = next)}
+      onSession={(next) => repoStore.setSelectedCommitSession(next)}
+      onClose={() => { optionsOpen = false; }}
+    />
+  {/if}
   <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
 
   {#if isAmending && !commitMessage.trim()}
@@ -750,12 +800,61 @@
     </div>
   {/if}
 
+  <!-- Each option that changes this commit, named while it does. The panel
+       that sets them is closed most of the time, so this row is what keeps a
+       skipped hook or an attributed session from being a surprise. -->
+  {#snippet optionChip(label: string, title: string, clearLabel: string, clear: () => void, warn: boolean, testId: string)}
+    <span class="gp-chip min-w-0" data-kind="removable" data-tone={warn ? "warn" : "neutral"} {title} data-testid={testId}>
+      <span class="min-w-0 truncate">{label}</span>
+      <button type="button" class="gp-icon-btn shrink-0" data-size="sm" aria-label={clearLabel} onclick={() => { clear(); void focusMessage(); }}>
+        <X size={10} />
+      </button>
+    </span>
+  {/snippet}
+  {#if skipHooks || signOff || signing !== "git" || sessionChip}
+    <div class="flex min-w-0 flex-wrap items-center gap-1" data-testid="commit-active-options">
+      {#if skipHooks}
+        {@render optionChip("--no-verify", "Git hooks are skipped for this commit", "Run Git hooks again", () => (skipHooks = false), true, "skip-hooks-badge")}
+      {/if}
+      {#if signOff}
+        {@render optionChip("Sign-off", "A Signed-off-by trailer is added", "Stop signing off", () => (signOff = false), false, "sign-off-chip")}
+      {/if}
+      {#if signing !== "git"}
+        {@render optionChip(
+          signing === "sign" ? "Signed" : "Not signed",
+          signing === "sign" ? "This commit is signed with your Git signing key" : "This commit is not signed, whatever Git is configured to do",
+          "Use Git's signing default",
+          () => (signing = "git"),
+          signing === "unsigned",
+          "signing-chip",
+        )}
+      {/if}
+      {#if sessionChip}
+        <button
+          type="button"
+          class="gp-chip min-w-0 cursor-pointer"
+          data-kind="label"
+          data-tone={sessionAttribution.ambiguous ? "warn" : "neutral"}
+          title={sessionAttribution.ambiguous
+            ? "Multiple agent sessions are running in this checkout — pick one or leave unattributed"
+            : `Commits will be attributed to ${sessionChip}`}
+          data-commit-options-trigger
+          data-testid="commit-session-chip"
+          onclick={() => { optionsOpen = !optionsOpen; }}
+        >
+          <Bot size={11} class="shrink-0" aria-hidden="true" />
+          <span class="min-w-0 truncate">{sessionChip}</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   <!-- The two toggles keep their own text on one line and their row wraps
        when the sidebar is too narrow. Commit and Ask agent are one split pill
        as wide as the message box: Commit takes the width, the sparkle stays a
        fixed icon segment that opens the same agent dialog. -->
-  <div class="flex flex-col gap-1.5">
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
+  <div class="flex flex-col gap-1">
+    <div class="flex flex-wrap items-center gap-x-3 min-w-0">
       <span class="shrink-0 whitespace-nowrap">
         <Checkbox
           label="Amend"
@@ -779,87 +878,6 @@
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
-      <span
-        class="shrink-0 whitespace-nowrap"
-        title="Bypass pre-commit and commit-msg Git hooks (--no-verify). Resets after commit."
-      >
-        <Checkbox
-          label="Skip hooks"
-          ariaLabel="Skip Git hooks (--no-verify)"
-          checked={skipHooks}
-          onchange={(next) => (skipHooks = next)}
-        />
-      </span>
-      {#if skipHooks}
-        <span
-          class="shrink-0 whitespace-nowrap font-mono text-micro text-warn"
-          data-testid="skip-hooks-badge"
-        >
-          --no-verify
-        </span>
-      {/if}
-      <span
-        class="shrink-0 whitespace-nowrap"
-        title="Add a Signed-off-by trailer with your Git name and email (--signoff). Stays on for this repository until you turn it off or switch."
-      >
-        <Checkbox
-          label="Sign off"
-          ariaLabel="Add a Signed-off-by trailer (--signoff)"
-          checked={signOff}
-          onchange={(next) => (signOff = next)}
-        />
-      </span>
-      <select
-        aria-label="Commit signing"
-        title="Whether to sign this commit with your Git signing key. Resets after commit."
-        data-testid="commit-signing"
-        class="gp-select min-w-0 max-w-full text-micro"
-        data-size="sm"
-        value={signing}
-        onchange={(e) => {
-          const next = e.currentTarget.value;
-          signing = next === "sign" || next === "unsigned" ? next : "git";
-        }}
-      >
-        <option value="git">Signing: Git default</option>
-        <option value="sign">Sign this commit</option>
-        <option value="unsigned">Don't sign this commit</option>
-      </select>
-      <label
-        class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background px-2 py-0.5 text-micro {sessionAttribution.ambiguous
-          ? 'text-warn'
-          : sessionAttribution.context
-            ? 'text-textPrimary'
-            : 'text-textMuted'}"
-        title={sessionAttribution.ambiguous
-          ? "Multiple agent sessions are running in this checkout — pick one or leave unattributed"
-          : sessionAttribution.context
-            ? `Commits will be attributed to ${sessionAttribution.selectedSession ? sessionDisplayLabel(sessionAttribution.selectedSession) : sessionAttribution.context.sessionId}`
-            : "Commits will be recorded without agent session attribution"}
-        data-testid="commit-session-chip"
-      >
-        <Bot size={11} class="shrink-0" aria-hidden="true" />
-        <select
-          aria-label="Commit session attribution"
-          data-testid="commit-session-picker"
-          class="gp-select min-w-0 max-w-44 truncate text-micro"
-          data-size="sm"
-          value={pickerValue}
-          onchange={(e) => {
-            const next = (e.currentTarget as HTMLSelectElement).value;
-            repoStore.setSelectedCommitSession(next === "unattributed" ? "unattributed" : next);
-          }}
-        >
-          <option value="unattributed">
-            {sessionAttribution.ambiguous ? "Unattributed (ambiguous)" : "Unattributed"}
-          </option>
-          {#each sessionAttribution.candidates as candidate (candidate.sessionId)}
-            <option value={candidate.sessionId}>
-              {sessionDisplayLabel(candidate)}
-            </option>
-          {/each}
-        </select>
-      </label>
     </div>
     <div
       role="group"
@@ -893,3 +911,46 @@
     </div>
   </div>
 </div>
+
+<!-- Scoped rather than utilities: this chunk is lazy, and the eager stylesheet
+     is at its byte budget. -->
+<style>
+  .preview > summary {
+    list-style: none;
+  }
+  .preview > summary::-webkit-details-marker {
+    display: none;
+  }
+  .preview[open] > summary > :global(svg) {
+    transform: rotate(90deg);
+  }
+  .message-card {
+    border-radius: var(--gp-r-md);
+  }
+  .message-card:has(textarea:focus) {
+    border-color: var(--field-focus-edge);
+  }
+  @media (prefers-contrast: more) {
+    .message-card:has(textarea:focus) {
+      box-shadow: var(--ring-focus);
+    }
+  }
+  /* Two lines at rest, and it grows with the message. A WebView without
+     `field-sizing` keeps the two lines, scrolls, and can be dragged taller. */
+  textarea {
+    resize: vertical;
+    max-height: 30vh;
+    /* WKWebView ignores `color` on form controls in a transparent window. */
+    -webkit-text-fill-color: rgb(var(--c-text));
+  }
+  textarea::placeholder {
+    -webkit-text-fill-color: rgb(var(--c-text-faint));
+  }
+  @supports (field-sizing: content) {
+    textarea {
+      field-sizing: content;
+      min-height: calc(2lh + var(--gp-space-2));
+      resize: none;
+    }
+  }
+</style>
