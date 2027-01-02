@@ -59,6 +59,15 @@ fn add_mod_m61(a: u64, b: u64) -> u64 {
 }
 
 #[inline]
+fn sub_mod_m61(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        POLY_M61 - (b - a)
+    }
+}
+
+#[inline]
 fn mul_mod_m61(a: u64, b: u64) -> u64 {
     let prod = (a as u128) * (b as u128);
     let lo = (prod as u64) & POLY_M61;
@@ -69,6 +78,26 @@ fn mul_mod_m61(a: u64, b: u64) -> u64 {
     } else {
         s
     }
+}
+
+#[inline]
+fn pow_mod_m61(mut base: u64, mut exp: u64) -> u64 {
+    let mut acc = 1u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = mul_mod_m61(acc, base);
+        }
+        base = mul_mod_m61(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Multiplicative inverse in `GF(2^61 - 1)` via Fermat's Little Theorem.
+#[inline]
+fn inv_mod_m61(a: u64) -> u64 {
+    debug_assert!(a != 0 && a < POLY_M61);
+    pow_mod_m61(a, POLY_M61 - 2)
 }
 
 #[inline]
@@ -217,6 +246,58 @@ impl CommitSequenceDigest {
         }
     }
 
+    /// Removes a known leading prefix digest `prefix` from `self = prefix.combine(suffix)`
+    /// in `O(1)` time over `GF(2^61 - 1)`.
+    pub fn strip_prefix(self, prefix: Self) -> Option<Self> {
+        if prefix.len > self.len {
+            return None;
+        }
+        if prefix.len == 0 {
+            return Some(self);
+        }
+        if prefix.len == self.len {
+            return (self == prefix).then_some(Self::EMPTY);
+        }
+        let pow1 = mul_mod_m61(self.pow1, inv_mod_m61(prefix.pow1));
+        let pow2 = mul_mod_m61(self.pow2, inv_mod_m61(prefix.pow2));
+        let poly1 = sub_mod_m61(self.poly1, mul_mod_m61(prefix.poly1, pow1));
+        let poly2 = sub_mod_m61(self.poly2, mul_mod_m61(prefix.poly2, pow2));
+        Some(Self {
+            len: self.len - prefix.len,
+            poly1,
+            pow1,
+            poly2,
+            pow2,
+        })
+    }
+
+    /// Removes a known trailing suffix digest `suffix` from `self = prefix.combine(suffix)`
+    /// in `O(1)` time over `GF(2^61 - 1)`.
+    pub fn strip_suffix(self, suffix: Self) -> Option<Self> {
+        if suffix.len > self.len {
+            return None;
+        }
+        if suffix.len == 0 {
+            return Some(self);
+        }
+        if suffix.len == self.len {
+            return (self == suffix).then_some(Self::EMPTY);
+        }
+        let inv1 = inv_mod_m61(suffix.pow1);
+        let inv2 = inv_mod_m61(suffix.pow2);
+        let pow1 = mul_mod_m61(self.pow1, inv1);
+        let pow2 = mul_mod_m61(self.pow2, inv2);
+        let poly1 = mul_mod_m61(sub_mod_m61(self.poly1, suffix.poly1), inv1);
+        let poly2 = mul_mod_m61(sub_mod_m61(self.poly2, suffix.poly2), inv2);
+        Some(Self {
+            len: self.len - suffix.len,
+            poly1,
+            pow1,
+            poly2,
+            pow2,
+        })
+    }
+
     /// Feeds the canonical digest state into an arbitrary [`Hasher`].
     #[inline]
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
@@ -281,7 +362,13 @@ pub fn window_key_from_session(
     if let Some(probe) = session.metadata.probe_tail.as_ref() {
         seq_digest = seq_digest.combine(CommitSequenceDigest::from_raw_commit(probe));
     }
-    finalize_window_key(seq_digest, refs, default_branch, head_id, None)
+    finalize_window_key(
+        seq_digest,
+        refs,
+        default_branch,
+        head_id,
+        session.metadata.pinned_ref_digest,
+    )
 }
 
 /// A non-dangling edge crossing either boundary of a viewport slice:
@@ -351,6 +438,107 @@ pub struct SessionKey {
     pub graph_token: Option<String>,
 }
 
+/// Maximum number of leading raw commits retained on a condensed
+/// [`SolvedGraphSession`] for bounded boundary re-condensation (`MAX_SIDE_BRANCH_SCAN` + margin).
+pub const HEAD_RAW_BUFFER_CAPACITY: usize = crate::graph::coarsen::MAX_SIDE_BRANCH_SCAN + 1_024;
+
+/// Maximum number of trailing raw commits retained on a condensed
+/// [`SolvedGraphSession`] for incremental `max_commits` tail truncation.
+pub const TAIL_RAW_BUFFER_CAPACITY: usize = 2_048;
+
+/// Which condensation pass produced a condensed [`SolvedGraphSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondensationKind {
+    Coarsen,
+    LinearCollapse,
+}
+
+/// Bounded raw-commit head/tail buffers and aggregate span counters retained on
+/// a condensed [`SolvedGraphSession`] so forward tip updates can re-condense
+/// only the boundary zone without a full `git log` walk.
+#[derive(Debug, Clone)]
+pub struct CondensationState {
+    pub kind: CondensationKind,
+    /// Total raw commits in the loaded window (excluding `probe_tail`).
+    pub raw_len: usize,
+    /// Total collapsed spans (`coarsen_history`) or runs (`collapse_linear_runs`).
+    pub collapsed_spans: usize,
+    /// Total raw commits folded into those collapsed spans/runs.
+    pub collapsed_commits: usize,
+    /// Bounded prefix of raw commits (`0..min(raw_len, HEAD_RAW_BUFFER_CAPACITY)`).
+    pub head_raw_buffer: Vec<RawCommitNode>,
+    /// Bounded suffix of raw commits (`raw_len.saturating_sub(TAIL_RAW_BUFFER_CAPACITY)..raw_len`).
+    pub tail_raw_buffer: Vec<RawCommitNode>,
+    /// Sorted, deduplicated commit IDs pinned by refs, HEAD, or mainline anchor.
+    pub pinned_commit_ids: Vec<String>,
+}
+
+fn raw_commit_heap_bytes(c: &RawCommitNode) -> usize {
+    c.id.capacity()
+        + c.summary.capacity()
+        + c.author_name.capacity()
+        + c.author_email.capacity()
+        + c.parent_ids.capacity() * std::mem::size_of::<String>()
+        + c.parent_ids.iter().map(String::capacity).sum::<usize>()
+}
+
+impl CondensationState {
+    pub fn approx_heap_bytes(&self) -> usize {
+        let head_bytes = self.head_raw_buffer.capacity() * std::mem::size_of::<RawCommitNode>()
+            + self
+                .head_raw_buffer
+                .iter()
+                .map(raw_commit_heap_bytes)
+                .sum::<usize>();
+        let tail_bytes = self.tail_raw_buffer.capacity() * std::mem::size_of::<RawCommitNode>()
+            + self
+                .tail_raw_buffer
+                .iter()
+                .map(raw_commit_heap_bytes)
+                .sum::<usize>();
+        let pinned_bytes = self.pinned_commit_ids.capacity() * std::mem::size_of::<String>()
+            + self
+                .pinned_commit_ids
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        head_bytes + tail_bytes + pinned_bytes
+    }
+}
+
+/// Raw-commit digest information for updating per-block `block_hash` during
+/// condensed incremental prefix updates.
+#[derive(Debug, Clone)]
+pub struct CondensedFrontRawPatch {
+    /// Raw commits covering `new_prefix ++ old_head_raw[0..c_raw_idx]`.
+    pub new_front_raw: Vec<RawCommitNode>,
+    /// For each row in `solved.prefix_rows`, its starting raw index in `new_front_raw`.
+    pub new_front_emit_raw_indices: Vec<usize>,
+    /// Old raw commits covering `old_head_raw[0..c_raw_idx]`.
+    pub old_head_raw_to_c: Vec<RawCommitNode>,
+}
+
+/// Optional tail-zone replacement applied when `max_commits` truncation
+/// reshapes condensed rows near the bottom of a [`SolvedGraphSession`].
+#[derive(Debug, Clone)]
+pub struct CondensedTailPatch {
+    /// Old logical row index where the tail replacement starts.
+    pub tail_cut_old_row: usize,
+    /// Newly condensed & lane-solved tail rows replacing `prior[tail_cut_old_row..m]`.
+    pub tail_rows: Vec<SolvedCommitRow>,
+    /// Starting raw index inside `new_tail_raw` for each row in `tail_rows`.
+    pub tail_emit_raw_indices: Vec<usize>,
+    /// Raw commits covered by `tail_rows`.
+    pub new_tail_raw: Vec<RawCommitNode>,
+    /// Old raw commits replaced (`old_raw[tail_raw_cut..old_raw_len]`).
+    pub old_tail_raw: Vec<RawCommitNode>,
+    /// Lane segments originating inside `tail_rows` (relative to `0..tail_rows.len()`).
+    pub tail_segments: Vec<LaneSegment>,
+    /// New `end_row_excl` offset relative to `tail_cut_old_row` for each active
+    /// lane crossing `tail_cut_old_row` from above (`0` drops the segment).
+    pub crossing_lane_ends: BTreeMap<u32, usize>,
+}
+
 /// Unified persistent session metadata retained alongside solved rows.
 ///
 /// Replaces the separate `GraphWindowCache` so tip IDs, rewrite stamps,
@@ -375,6 +563,8 @@ pub struct SessionMetadata {
     pub assembly_notices: Vec<String>,
     pub window_hash: u64,
     pub frontier: Option<SolverFrontier>,
+    /// Bounded raw head/tail buffers and span counters when condensed.
+    pub condensation: Option<CondensationState>,
 }
 
 impl SessionMetadata {
@@ -389,15 +579,12 @@ impl SessionMetadata {
                 .iter()
                 .map(String::capacity)
                 .sum::<usize>();
-        let probe_bytes = self.probe_tail.as_ref().map_or(0, |c| {
-            c.id.capacity()
-                + c.summary.capacity()
-                + c.author_name.capacity()
-                + c.author_email.capacity()
-                + c.parent_ids.capacity() * std::mem::size_of::<String>()
-                + c.parent_ids.iter().map(String::capacity).sum::<usize>()
-        });
-        tip_bytes + mainline_bytes + notice_bytes + probe_bytes
+        let probe_bytes = self.probe_tail.as_ref().map_or(0, raw_commit_heap_bytes);
+        let condensation_bytes = self
+            .condensation
+            .as_ref()
+            .map_or(0, CondensationState::approx_heap_bytes);
+        tip_bytes + mainline_bytes + notice_bytes + probe_bytes + condensation_bytes
     }
 }
 
@@ -469,8 +656,19 @@ impl GraphBlock {
     fn build(
         start_vrow: i64,
         rows: Vec<SolvedCommitRow>,
+        segments: Vec<BlockLaneSegment>,
+        window_end_vrow: i64,
+    ) -> Self {
+        let block_hash = CommitSequenceDigest::from_solved_rows(&rows);
+        Self::build_with_hash(start_vrow, rows, segments, window_end_vrow, block_hash)
+    }
+
+    fn build_with_hash(
+        start_vrow: i64,
+        rows: Vec<SolvedCommitRow>,
         mut segments: Vec<BlockLaneSegment>,
         window_end_vrow: i64,
+        block_hash: CommitSequenceDigest,
     ) -> Self {
         segments.sort_unstable_by_key(|s| (s.start_vrow, s.column));
         let mut span_edges = Vec::new();
@@ -494,7 +692,6 @@ impl GraphBlock {
                 }
             }
         }
-        let block_hash = CommitSequenceDigest::from_solved_rows(&rows);
         let mut block = Self {
             start_vrow,
             rows,
@@ -554,10 +751,28 @@ impl GraphBlock {
 /// tiny blocks or causing periodic compaction spikes.
 fn partition_into_blocks(
     start_vrow: i64,
+    rows: Vec<SolvedCommitRow>,
+    segments: Vec<BlockLaneSegment>,
+    window_end_vrow: i64,
+    pack_from_back: bool,
+) -> Vec<Arc<GraphBlock>> {
+    partition_into_blocks_with_raw(
+        start_vrow,
+        rows,
+        segments,
+        window_end_vrow,
+        pack_from_back,
+        None,
+    )
+}
+
+fn partition_into_blocks_with_raw(
+    start_vrow: i64,
     mut rows: Vec<SolvedCommitRow>,
     mut segments: Vec<BlockLaneSegment>,
     window_end_vrow: i64,
     pack_from_back: bool,
+    raw_source: Option<(&[RawCommitNode], &[usize])>,
 ) -> Vec<Arc<GraphBlock>> {
     let total = rows.len();
     if total == 0 {
@@ -589,6 +804,7 @@ fn partition_into_blocks(
     let mut row_iter = rows.drain(..);
     let mut seg_idx = 0usize;
     let mut cur_vrow = start_vrow;
+    let mut row_offset = 0usize;
     for chunk_len in chunk_lens {
         let chunk_end = cur_vrow + chunk_len as i64;
         let chunk_rows: Vec<SolvedCommitRow> = row_iter.by_ref().take(chunk_len).collect();
@@ -597,13 +813,33 @@ fn partition_into_blocks(
             seg_idx += 1;
         }
         let chunk_segs = segments[seg_start..seg_idx].to_vec();
-        blocks.push(Arc::new(GraphBlock::build(
-            cur_vrow,
-            chunk_rows,
-            chunk_segs,
-            window_end_vrow,
-        )));
+        let block = if let Some((raw_commits, emit_raw_indices)) = raw_source {
+            let raw_start = if row_offset == 0 {
+                0
+            } else {
+                emit_raw_indices[row_offset]
+            };
+            let next_offset = row_offset + chunk_len;
+            let raw_end = if next_offset >= total {
+                raw_commits.len()
+            } else {
+                emit_raw_indices[next_offset]
+            };
+            let block_hash =
+                CommitSequenceDigest::from_raw_commits(&raw_commits[raw_start..raw_end]);
+            GraphBlock::build_with_hash(
+                cur_vrow,
+                chunk_rows,
+                chunk_segs,
+                window_end_vrow,
+                block_hash,
+            )
+        } else {
+            GraphBlock::build(cur_vrow, chunk_rows, chunk_segs, window_end_vrow)
+        };
+        blocks.push(Arc::new(block));
         cur_vrow = chunk_end;
+        row_offset += chunk_len;
     }
     blocks
 }
@@ -694,6 +930,20 @@ impl SolvedGraphSession {
         graph: SolvedGraph,
         metadata: SessionMetadata,
     ) -> Self {
+        Self::from_solved_graph_with_raw_digests(handle, key, graph, metadata, None)
+    }
+
+    /// Builds an indexed solved session directly from a sparse [`SolvedGraph`]
+    /// with per-block raw commit digests when `raw_source` is supplied (used
+    /// for coarsened and linear-collapsed sessions so `window_key_from_session`
+    /// folds exact raw commit digests in `O(N / B)`).
+    pub fn from_solved_graph_with_raw_digests(
+        handle: String,
+        key: SessionKey,
+        graph: SolvedGraph,
+        metadata: SessionMetadata,
+        raw_source: Option<(&[RawCommitNode], &[usize])>,
+    ) -> Self {
         let SolvedGraph { rows, segments, .. } = graph;
         let total_rows = rows.len();
         let block_segs: Vec<BlockLaneSegment> = segments
@@ -706,8 +956,15 @@ impl SolvedGraphSession {
                 color: s.color,
             })
             .collect();
-        let blocks: VecDeque<Arc<GraphBlock>> =
-            partition_into_blocks(0, rows, block_segs, total_rows as i64, false).into();
+        let blocks: VecDeque<Arc<GraphBlock>> = partition_into_blocks_with_raw(
+            0,
+            rows,
+            block_segs,
+            total_rows as i64,
+            false,
+            raw_source,
+        )
+        .into();
         let max_lane = blocks.iter().map(|b| b.block_max_lane).max().unwrap_or(0);
         let approx_bytes = Self::compute_approx_bytes(&blocks, &metadata);
 
@@ -911,25 +1168,61 @@ impl SolvedGraphSession {
         new_handle: String,
         new_key: SessionKey,
         solved: PrefixSolveResult,
+        new_metadata: SessionMetadata,
+    ) -> Result<Self, Arc<Self>> {
+        Self::apply_incremental_prefix_condensed(
+            prior,
+            new_handle,
+            new_key,
+            solved,
+            new_metadata,
+            None,
+            None,
+        )
+    }
+
+    /// Generalized counterpart to [`Self::apply_incremental_prefix`] that also
+    /// supports replacing `0..solved.replaced_old_prefix`, maintaining exact
+    /// per-block raw commit digests via [`CondensedFrontRawPatch`], and
+    /// applying an optional [`CondensedTailPatch`] when `max_commits`
+    /// truncation reshapes condensed tail spans.
+    pub fn apply_incremental_prefix_condensed(
+        prior: Arc<Self>,
+        new_handle: String,
+        new_key: SessionKey,
+        solved: PrefixSolveResult,
         mut new_metadata: SessionMetadata,
+        front_raw_patch: Option<CondensedFrontRawPatch>,
+        tail_patch: Option<CondensedTailPatch>,
     ) -> Result<Self, Arc<Self>> {
         let k = solved.added_count;
+        let r = solved.replaced_old_prefix;
         let c = solved.converged_at_old_row;
         let m_kept = solved.kept_suffix_end;
         let m = prior.total_rows;
-        if c > m_kept || m_kept > m || solved.prefix_rows.len() != k + c {
+        if r > c || c > m_kept || m_kept > m || solved.prefix_rows.len() != k + (c - r) {
             return Err(prior);
         }
-        let new_total = k + m_kept;
+        if let Some(tp) = tail_patch.as_ref() {
+            if tp.tail_cut_old_row < c || tp.tail_cut_old_row > m || m_kept != m {
+                return Err(prior);
+            }
+        }
+        let delta: isize = (k as isize) - (r as isize);
+        let effective_suffix_end = tail_patch.as_ref().map_or(m_kept, |tp| tp.tail_cut_old_row);
+        let new_tail_len = tail_patch.as_ref().map_or(0, |tp| tp.tail_rows.len());
+        let new_total = ((effective_suffix_end as isize + delta) as usize) + new_tail_len;
         let old_origin = prior.row_origin;
-        let new_origin = old_origin - k as i64;
+        let new_origin = old_origin - delta as i64;
         let c_vrow = old_origin + c as i64;
-        let m_kept_vrow = old_origin + m_kept as i64;
+        let m_kept_vrow = old_origin + effective_suffix_end as i64;
+        let new_window_end_vrow = m_kept_vrow + new_tail_len as i64;
 
-        // 1. Check tail truncation (`m_kept < m`): find every edge in `prior`
-        //    crossing `m_kept` so edges whose target was dropped become dangling
-        //    and their segments are trimmed or dropped cleanly.
-        let truncated_edges = if m_kept < m {
+        // 1. Check tail truncation (`m_kept < m` without a `tail_patch`): find
+        //    every edge in `prior` crossing `m_kept` so edges whose target was
+        //    dropped become dangling and their segments are trimmed or dropped cleanly.
+        let pure_tail_trunc = tail_patch.is_none() && m_kept < m;
+        let truncated_edges = if pure_tail_trunc {
             prior.crossing_edges_at(m_kept)
         } else {
             Vec::new()
@@ -940,7 +1233,7 @@ impl SolvedGraphSession {
         let mut trunc_cont_end: BTreeMap<u32, i64> = BTreeMap::new();
         let mut trunc_merge_spawns: BTreeSet<(u32, i64)> = BTreeSet::new();
 
-        if m_kept < m {
+        if pure_tail_trunc {
             // Track per-row conflict checks (deduplicated by child_row).
             let mut checked_rows: BTreeSet<usize> = BTreeSet::new();
             for edge in &truncated_edges {
@@ -1002,21 +1295,29 @@ impl SolvedGraphSession {
             }
         }
 
+        let tail_crossing_ends = tail_patch.as_ref().map(|tp| &tp.crossing_lane_ends);
         let adjusted_end_for_seg = |seg: &BlockLaneSegment| -> Option<i64> {
-            if m_kept == m || seg.end_vrow_excl <= m_kept_vrow {
+            if let Some(lane_ends) = tail_crossing_ends {
+                if seg.end_vrow_excl <= m_kept_vrow {
+                    return Some(seg.end_vrow_excl);
+                }
+                let offset = *lane_ends.get(&seg.column)?;
+                if offset == 0 {
+                    return None;
+                }
+                return Some(m_kept_vrow + offset as i64);
+            }
+            if !pure_tail_trunc || seg.end_vrow_excl <= m_kept_vrow {
                 return Some(seg.end_vrow_excl);
             }
             if let Some(&new_end) = trunc_cont_end.get(&seg.column) {
                 if new_end > seg.start_vrow {
                     return Some(new_end);
                 }
-                // Continuation ended before this segment started (shouldn't happen
-                // for a live continuation, fall through to spawn check).
             }
             if trunc_merge_spawns.contains(&(seg.column, seg.start_vrow)) {
                 return None;
             }
-            // Coalesced with a tip starting at `m_kept_vrow`: clamp cleanly to `m_kept_vrow`.
             Some(m_kept_vrow)
         };
 
@@ -1025,7 +1326,7 @@ impl SolvedGraphSession {
         //    coalesce cleanly while prefix-originated truncated segments are suppressed.
         let mut crossing_c_end: BTreeMap<(u32, u32), i64> = BTreeMap::new();
         let mut starting_at_c: BTreeMap<(u32, u32), i64> = BTreeMap::new();
-        if c < m_kept {
+        if c < effective_suffix_end {
             if let Some(c_block_idx) = prior.block_index_for_vrow(c_vrow) {
                 for b in (0..=c_block_idx).rev() {
                     let block = &prior.blocks[b];
@@ -1092,6 +1393,40 @@ impl SolvedGraphSession {
 
         new_metadata.frontier = Some(solved.frontier);
 
+        // Pre-validate straddling block raw-digest arithmetic before consuming `prior`.
+        if let Some(patch) = front_raw_patch.as_ref() {
+            if patch.new_front_emit_raw_indices.len() != compact_prefix.len() {
+                return Err(prior);
+            }
+            let mut popped_raw = 0usize;
+            for b in &prior.blocks {
+                if b.end_vrow() <= c_vrow {
+                    popped_raw += b.block_hash.len;
+                } else {
+                    if b.start_vrow < c_vrow && patch.old_head_raw_to_c.len() < popped_raw {
+                        return Err(prior);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(tp) = tail_patch.as_ref() {
+            if tp.tail_emit_raw_indices.len() != tp.tail_rows.len() {
+                return Err(prior);
+            }
+            let mut popped_tail_raw = 0usize;
+            for b in prior.blocks.iter().rev() {
+                if b.start_vrow >= m_kept_vrow {
+                    popped_tail_raw += b.block_hash.len;
+                } else {
+                    if b.end_vrow() > m_kept_vrow && tp.old_tail_raw.len() < popped_tail_raw {
+                        return Err(prior);
+                    }
+                    break;
+                }
+            }
+        }
+
         // 4. Take ownership of `blocks` VecDeque if unshared, or clone only the
         //    `Arc<GraphBlock>` pointers (`O(N/B)`) so untouched middle blocks are
         //    shared by reference with concurrent readers.
@@ -1100,11 +1435,13 @@ impl SolvedGraphSession {
             Err(shared) => shared.blocks.clone(),
         };
 
-        // 5. Tail truncation: drop blocks past `m_kept_vrow` and CoW-truncate
-        //    the straddling tail block if needed.
-        if m_kept < m {
+        // 5. Tail truncation or replacement: drop blocks past `m_kept_vrow` and
+        //    CoW-truncate the straddling tail block if needed.
+        if pure_tail_trunc || tail_patch.is_some() {
+            let mut popped_tail_raw = 0usize;
             while let Some(back) = new_blocks.back() {
                 if back.start_vrow >= m_kept_vrow {
+                    popped_tail_raw += back.block_hash.len;
                     new_blocks.pop_back();
                 } else {
                     break;
@@ -1116,10 +1453,22 @@ impl SolvedGraphSession {
                     let mut cloned = (**back).clone();
                     cloned.rows.truncate(keep_len);
                     cloned.segments.retain(|s| s.start_vrow < m_kept_vrow);
-                    cloned
-                        .span_edges
-                        .retain(|e| e.child_vrow < m_kept_vrow && e.target_vrow < m_kept_vrow);
-                    cloned.recompute_summaries(true);
+                    cloned.span_edges.retain(|e| {
+                        e.child_vrow < m_kept_vrow && e.target_vrow < new_window_end_vrow
+                    });
+                    if let Some(tp) = tail_patch.as_ref() {
+                        let trimmed_raw_len = tp.old_tail_raw.len() - popped_tail_raw;
+                        let trimmed_digest = CommitSequenceDigest::from_raw_commits(
+                            &tp.old_tail_raw[..trimmed_raw_len],
+                        );
+                        cloned.block_hash = cloned
+                            .block_hash
+                            .strip_suffix(trimmed_digest)
+                            .expect("pre-validated tail strip_suffix");
+                        cloned.recompute_summaries(false);
+                    } else {
+                        cloned.recompute_summaries(true);
+                    }
                     *new_blocks.back_mut().unwrap() = Arc::new(cloned);
                 }
             }
@@ -1129,67 +1478,160 @@ impl SolvedGraphSession {
         //    merge any straddling front block (or small adjacent front block)
         //    with `compact_prefix`, and pack full-sized chunks toward the back
         //    so repeated single-commit prepends stay `O(B + k + c)`.
-        if c == m_kept {
+        if c == effective_suffix_end {
             new_blocks.clear();
-            let front_blocks = partition_into_blocks(
-                new_origin,
-                compact_prefix,
-                prefix_segments,
-                m_kept_vrow,
-                true,
-            );
+            let front_blocks = if let Some(patch) = front_raw_patch.as_ref() {
+                partition_into_blocks_with_raw(
+                    new_origin,
+                    compact_prefix,
+                    prefix_segments,
+                    new_window_end_vrow,
+                    true,
+                    Some((&patch.new_front_raw, &patch.new_front_emit_raw_indices)),
+                )
+            } else {
+                partition_into_blocks(
+                    new_origin,
+                    compact_prefix,
+                    prefix_segments,
+                    new_window_end_vrow,
+                    true,
+                )
+            };
             for b in front_blocks.into_iter().rev() {
                 new_blocks.push_front(b);
             }
         } else {
+            let mut popped_front_raw = 0usize;
             while let Some(front) = new_blocks.front() {
                 if front.end_vrow() <= c_vrow {
+                    popped_front_raw += front.block_hash.len;
                     new_blocks.pop_front();
                 } else {
                     break;
                 }
             }
 
-            let mut front_rows = compact_prefix;
-            let mut front_segs = prefix_segments;
-
-            // Merge the first surviving block into the rebuilt front if it
-            // straddles `c_vrow`, if we need to strip absorbed `start_vrow == c_vrow`
-            // segments, or if combining keeps total front rows small (`<= B`).
             let should_absorb_front = new_blocks.front().is_some_and(|front| {
                 front.start_vrow < c_vrow
                     || !absorbed_at_c.is_empty()
-                    || front_rows.len() + front.rows.len() <= GRAPH_BLOCK_TARGET_ROWS
+                    || compact_prefix.len() + front.rows.len() <= GRAPH_BLOCK_TARGET_ROWS
             });
 
-            if should_absorb_front {
-                if let Some(front) = new_blocks.pop_front() {
-                    let skip = (c_vrow - front.start_vrow).max(0) as usize;
-                    front_rows.extend_from_slice(&front.rows[skip..]);
-                    for seg in &front.segments {
-                        if seg.start_vrow < c_vrow {
-                            continue;
+            if let Some(patch) = front_raw_patch.as_ref() {
+                if should_absorb_front {
+                    if let Some(front) = new_blocks.pop_front() {
+                        let skip = (c_vrow - front.start_vrow).max(0) as usize;
+                        let dropped_digest = CommitSequenceDigest::from_raw_commits(
+                            &patch.old_head_raw_to_c[popped_front_raw..],
+                        );
+                        let surviving_digest = front
+                            .block_hash
+                            .strip_prefix(dropped_digest)
+                            .expect("pre-validated front strip_prefix");
+                        let surviving_rows = &front.rows[skip..];
+                        let mut surviving_segs = Vec::new();
+                        for seg in &front.segments {
+                            if seg.start_vrow < c_vrow {
+                                continue;
+                            }
+                            if seg.start_vrow == c_vrow
+                                && absorbed_at_c.contains(&(seg.column, seg.color))
+                            {
+                                continue;
+                            }
+                            surviving_segs.push(*seg);
                         }
-                        if seg.start_vrow == c_vrow
-                            && absorbed_at_c.contains(&(seg.column, seg.color))
-                        {
-                            continue;
+
+                        if compact_prefix.len() + surviving_rows.len() <= GRAPH_BLOCK_TARGET_ROWS {
+                            let mut combined_rows = compact_prefix;
+                            combined_rows.extend_from_slice(surviving_rows);
+                            let mut combined_segs = prefix_segments;
+                            combined_segs.extend(surviving_segs);
+                            let combined_hash =
+                                CommitSequenceDigest::from_raw_commits(&patch.new_front_raw)
+                                    .combine(surviving_digest);
+                            let merged = Arc::new(GraphBlock::build_with_hash(
+                                new_origin,
+                                combined_rows,
+                                combined_segs,
+                                new_window_end_vrow,
+                                combined_hash,
+                            ));
+                            new_blocks.push_front(merged);
+                        } else {
+                            if !surviving_rows.is_empty() {
+                                let trimmed = Arc::new(GraphBlock::build_with_hash(
+                                    c_vrow,
+                                    surviving_rows.to_vec(),
+                                    surviving_segs,
+                                    new_window_end_vrow,
+                                    surviving_digest,
+                                ));
+                                new_blocks.push_front(trimmed);
+                            }
+                            let front_blocks = partition_into_blocks_with_raw(
+                                new_origin,
+                                compact_prefix,
+                                prefix_segments,
+                                new_window_end_vrow,
+                                true,
+                                Some((&patch.new_front_raw, &patch.new_front_emit_raw_indices)),
+                            );
+                            for b in front_blocks.into_iter().rev() {
+                                new_blocks.push_front(b);
+                            }
                         }
-                        front_segs.push(*seg);
+                    }
+                } else {
+                    let front_blocks = partition_into_blocks_with_raw(
+                        new_origin,
+                        compact_prefix,
+                        prefix_segments,
+                        new_window_end_vrow,
+                        true,
+                        Some((&patch.new_front_raw, &patch.new_front_emit_raw_indices)),
+                    );
+                    for b in front_blocks.into_iter().rev() {
+                        new_blocks.push_front(b);
                     }
                 }
-            }
-
-            let front_blocks =
-                partition_into_blocks(new_origin, front_rows, front_segs, m_kept_vrow, true);
-            for b in front_blocks.into_iter().rev() {
-                new_blocks.push_front(b);
+            } else {
+                let mut front_rows = compact_prefix;
+                let mut front_segs = prefix_segments;
+                if should_absorb_front {
+                    if let Some(front) = new_blocks.pop_front() {
+                        let skip = (c_vrow - front.start_vrow).max(0) as usize;
+                        front_rows.extend_from_slice(&front.rows[skip..]);
+                        for seg in &front.segments {
+                            if seg.start_vrow < c_vrow {
+                                continue;
+                            }
+                            if seg.start_vrow == c_vrow
+                                && absorbed_at_c.contains(&(seg.column, seg.color))
+                            {
+                                continue;
+                            }
+                            front_segs.push(*seg);
+                        }
+                    }
+                }
+                let front_blocks = partition_into_blocks(
+                    new_origin,
+                    front_rows,
+                    front_segs,
+                    new_window_end_vrow,
+                    true,
+                );
+                for b in front_blocks.into_iter().rev() {
+                    new_blocks.push_front(b);
+                }
             }
         }
 
-        // 7. Apply tail-truncation segment trims/drops and connection/span_edge
-        //    patches via copy-on-write ONLY to the blocks actually touched.
-        if m_kept < m {
+        // 7. Apply tail-truncation / tail-replacement segment trims and patches
+        //    via copy-on-write ONLY to the blocks actually touched.
+        if pure_tail_trunc || tail_patch.is_some() {
             // 7a. Patch any block with a segment extending past `m_kept_vrow`.
             for b_idx in (0..new_blocks.len()).rev() {
                 if new_blocks[b_idx].block_max_end <= m_kept_vrow {
@@ -1219,49 +1661,75 @@ impl SolvedGraphSession {
             }
 
             // 7b. Patch suffix rows whose connections were truncated (`child_row >= c`).
-            //     Group by block index so each touched block is cloned at most once.
-            let mut patch_rows_by_block: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
-            for edge in &truncated_edges {
-                if edge.child_row >= c {
-                    let child_vrow = old_origin + edge.child_row as i64;
-                    let idx = new_blocks.partition_point(|b| b.start_vrow <= child_vrow);
-                    if idx > 0 {
-                        let b_idx = idx - 1;
-                        if child_vrow < new_blocks[b_idx].end_vrow() {
-                            patch_rows_by_block
-                                .entry(b_idx)
-                                .or_default()
-                                .push(child_vrow);
+            if pure_tail_trunc {
+                let mut patch_rows_by_block: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+                for edge in &truncated_edges {
+                    if edge.child_row >= c {
+                        let child_vrow = old_origin + edge.child_row as i64;
+                        let idx = new_blocks.partition_point(|b| b.start_vrow <= child_vrow);
+                        if idx > 0 {
+                            let b_idx = idx - 1;
+                            if child_vrow < new_blocks[b_idx].end_vrow() {
+                                patch_rows_by_block
+                                    .entry(b_idx)
+                                    .or_default()
+                                    .push(child_vrow);
+                            }
                         }
                     }
+                }
+                for (b_idx, mut child_vrows) in patch_rows_by_block {
+                    child_vrows.sort_unstable();
+                    child_vrows.dedup();
+                    let mut cloned = (*new_blocks[b_idx]).clone();
+                    let b_start = cloned.start_vrow;
+                    for child_vrow in child_vrows {
+                        let local_idx = (child_vrow - b_start) as usize;
+                        let row = &mut cloned.rows[local_idx];
+                        let lane = row.lane;
+                        let color = row.color_index;
+                        for conn in &mut row.connections {
+                            if !conn.is_dangling
+                                && child_vrow + conn.to_row_offset as i64 >= m_kept_vrow
+                            {
+                                conn.is_dangling = true;
+                                conn.to_lane = lane;
+                                conn.to_row_offset = 1;
+                                conn.color_index = color;
+                            }
+                        }
+                    }
+                    cloned.span_edges.retain(|e| e.target_vrow < m_kept_vrow);
+                    cloned.recompute_summaries(false);
+                    new_blocks[b_idx] = Arc::new(cloned);
                 }
             }
-            for (b_idx, mut child_vrows) in patch_rows_by_block {
-                child_vrows.sort_unstable();
-                child_vrows.dedup();
-                let mut cloned = (*new_blocks[b_idx]).clone();
-                let b_start = cloned.start_vrow;
-                for child_vrow in child_vrows {
-                    let local_idx = (child_vrow - b_start) as usize;
-                    let row = &mut cloned.rows[local_idx];
-                    let lane = row.lane;
-                    let color = row.color_index;
-                    for conn in &mut row.connections {
-                        if !conn.is_dangling
-                            && child_vrow + conn.to_row_offset as i64 >= m_kept_vrow
-                        {
-                            conn.is_dangling = true;
-                            conn.to_lane = lane;
-                            conn.to_row_offset = 1;
-                            conn.color_index = color;
-                        }
+
+            // 7c. Append newly condensed tail blocks when `tail_patch` is present.
+            if let Some(tp) = tail_patch {
+                if !tp.tail_rows.is_empty() {
+                    let tail_segs: Vec<BlockLaneSegment> = tp
+                        .tail_segments
+                        .into_iter()
+                        .map(|s| BlockLaneSegment {
+                            start_vrow: m_kept_vrow + s.start_row as i64,
+                            end_vrow_excl: m_kept_vrow + s.end_row_excl as i64,
+                            column: s.column,
+                            color: s.color,
+                        })
+                        .collect();
+                    let tail_blocks = partition_into_blocks_with_raw(
+                        m_kept_vrow,
+                        tp.tail_rows,
+                        tail_segs,
+                        new_window_end_vrow,
+                        false,
+                        Some((&tp.new_tail_raw, &tp.tail_emit_raw_indices)),
+                    );
+                    for b in tail_blocks {
+                        new_blocks.push_back(b);
                     }
                 }
-                cloned.span_edges.retain(|e| e.target_vrow < m_kept_vrow);
-                // `block_hash` only hashes raw commit fields, so patching connections
-                // does not change `block_hash`.
-                cloned.recompute_summaries(false);
-                new_blocks[b_idx] = Arc::new(cloned);
             }
         }
 
@@ -2507,6 +2975,53 @@ mod tests {
                     is_merge: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn commit_sequence_digest_strip_prefix_and_suffix_round_trip() {
+        let commits: Vec<RawCommitNode> = (0..64usize)
+            .map(|i| RawCommitNode {
+                id: format!("{i:040x}"),
+                parent_ids: if i + 1 < 64 {
+                    vec![format!("{:040x}", i + 1)]
+                } else {
+                    Vec::new()
+                },
+                timestamp: 1_700_000_000 + i as i64,
+                author_name: "Test".to_string(),
+                author_email: "test@example.com".to_string(),
+                summary: format!("commit {i}"),
+            })
+            .collect();
+
+        let full = CommitSequenceDigest::from_raw_commits(&commits);
+        for split in [0usize, 1, 2, 7, 15, 32, 63, 64] {
+            let left = CommitSequenceDigest::from_raw_commits(&commits[..split]);
+            let right = CommitSequenceDigest::from_raw_commits(&commits[split..]);
+            assert_eq!(
+                left.combine(right),
+                full,
+                "combine mismatch at split {split}"
+            );
+            assert_eq!(
+                full.strip_prefix(left),
+                Some(right),
+                "strip_prefix mismatch at split {split}"
+            );
+            assert_eq!(
+                full.strip_suffix(right),
+                Some(left),
+                "strip_suffix mismatch at split {split}"
+            );
+        }
+        assert_eq!(
+            CommitSequenceDigest::from_raw_commits(&commits[..5]).strip_prefix(full),
+            None
+        );
+        assert_eq!(
+            CommitSequenceDigest::from_raw_commits(&commits[..5]).strip_suffix(full),
+            None
         );
     }
 }

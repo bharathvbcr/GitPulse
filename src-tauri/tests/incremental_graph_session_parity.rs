@@ -32,8 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use waylode_lib::commands::{
-    cmd_get_commit_graph, decode_commit_graph_payload, window_key_from_session,
-    window_key_with_digest,
+    cmd_get_commit_graph, commit_graph_full_walk_count_for_repo, commit_graph_slice,
+    decode_commit_graph_payload, window_key_from_session, window_key_with_digest,
 };
 use waylode_lib::graph::{
     CoarsenMode, GraphSessionCache, LaneHint, LaneSolver, MainlineHint, RawCommitNode, SessionKey,
@@ -1172,4 +1172,410 @@ fn sixteen_lane_saturated_palette_incremental_matches_full_solve() {
 
         assert_rows_and_crossings_match(&updated, &fresh, "16-lane new side branch");
     }
+}
+
+fn assert_payloads_equal(
+    inc: &waylode_lib::graph::CommitGraphPayload,
+    fresh: &waylode_lib::graph::CommitGraphPayload,
+    label: &str,
+) {
+    assert!(!inc.unchanged, "{label}: expected changed payload");
+    assert!(
+        !inc.window_unchanged,
+        "{label}: expected updated window, not window_unchanged"
+    );
+    assert_eq!(inc.has_more, fresh.has_more, "{label}: has_more mismatch");
+    assert_eq!(
+        inc.mainline_id, fresh.mainline_id,
+        "{label}: mainline_id mismatch"
+    );
+    assert_eq!(
+        inc.mainline_name, fresh.mainline_name,
+        "{label}: mainline_name mismatch"
+    );
+    assert_eq!(inc.notices, fresh.notices, "{label}: notices mismatch");
+    assert_eq!(
+        inc.rows.len(),
+        fresh.rows.len(),
+        "{label}: row count mismatch"
+    );
+    for (idx, (a, b)) in inc.rows.iter().zip(&fresh.rows).enumerate() {
+        assert_eq!(a.id, b.id, "{label}: row {idx} id");
+        assert_eq!(a.parent_ids, b.parent_ids, "{label}: row {idx} parent_ids");
+        assert_eq!(a.lane, b.lane, "{label}: row {idx} lane");
+        assert_eq!(
+            a.color_index, b.color_index,
+            "{label}: row {idx} color_index"
+        );
+        assert_eq!(
+            a.active_lanes, b.active_lanes,
+            "{label}: row {idx} active_lanes"
+        );
+        assert_eq!(
+            a.active_lane_colors, b.active_lane_colors,
+            "{label}: row {idx} active_lane_colors"
+        );
+        assert_eq!(
+            a.connections, b.connections,
+            "{label}: row {idx} connections"
+        );
+        assert_eq!(
+            a.is_mainline, b.is_mainline,
+            "{label}: row {idx} is_mainline"
+        );
+        assert_eq!(a.supernode, b.supernode, "{label}: row {idx} supernode");
+        assert_eq!(
+            a.collapsed_run, b.collapsed_run,
+            "{label}: row {idx} collapsed_run"
+        );
+    }
+}
+
+#[test]
+fn coarsened_auto_and_linear_collapse_incremental_splice_match_fresh_load() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("condensed-inc");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Parity Test"]);
+    git(&repo, &["config", "user.email", "parity@example.com"]);
+
+    let total = DEFAULT_COARSEN_THRESHOLD + 200; // 5,200 commits
+    fast_import_chain(&repo, total, "main");
+    // Pin realistic release boundaries so head/tail condensed spans lie within
+    // the bounded head/tail buffers while the 5,200-commit history stays heavily
+    // condensed under both CoarsenMode::Auto and LinearRunCollapseOptions::auto().
+    git(&repo, &["tag", "release-head", "HEAD~100"]);
+    git(&repo, &["tag", "release-mid", "HEAD~400"]);
+    git(&repo, &["tag", "release-tail-prev", "HEAD~4800"]);
+    git(&repo, &["tag", "release-tail", "HEAD~4950"]);
+    grant_trust(&repo);
+    std::thread::sleep(Duration::from_secs(3));
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let load = |max_commits: usize,
+                token: Option<String>,
+                coarsen_mode: CoarsenMode,
+                collapse_linear: Option<bool>| {
+        decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                max_commits,
+                None,
+                None,
+                None,
+                None,
+                None,
+                token,
+                Some(coarsen_mode),
+                None,
+                None,
+                None,
+                collapse_linear,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .expect("cmd_get_commit_graph"),
+        )
+    };
+
+    let mut next_ts: i64 = 1_700_010_000;
+    let mut dated_commit = |msg: &str| {
+        next_ts += 10;
+        let date = format!("{next_ts} +0000");
+        let output = Command::new("git")
+            .args(["commit", "--allow-empty", "-q", "-m", msg])
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Parity Test")
+            .env("GIT_AUTHOR_EMAIL", "parity@example.com")
+            .env("GIT_COMMITTER_NAME", "Parity Test")
+            .env("GIT_COMMITTER_EMAIL", "parity@example.com")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output_locked()
+            .expect("spawn dated commit");
+        assert!(
+            output.status.success(),
+            "dated commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    // --- 1. CoarsenMode::Auto (non-truncating): single-tip, non-newest-parent, multi-tip ---
+    let initial = load(total + 50, None, CoarsenMode::Auto, Some(false));
+    assert!(
+        initial.rows.iter().any(|r| r.supernode.is_some()),
+        "expected supernode coarsening on {total}-commit repo"
+    );
+    let mut token = initial.graph_token.clone().expect("initial token");
+
+    // 1a. Single-tip advance on main (must hit incremental splice with ZERO full git log walks)
+    dated_commit("coarsen single tip");
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let inc_single = load(total + 50, Some(token), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "coarsen single-tip reload must hit incremental path with zero full git log walks"
+    );
+    let fresh_single = load(total + 50, None, CoarsenMode::Auto, Some(false));
+    assert_payloads_equal(&inc_single, &fresh_single, "coarsen single-tip");
+    token = inc_single.graph_token.clone().expect("single-tip token");
+
+    // Verify window_hash parity via a ref-only move on an already-pinned tip.
+    git(&repo, &["tag", "tip-alias-1", "HEAD"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let ref_only_1 = load(total + 50, Some(token), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "coarsen ref-only reload must execute zero full git log walks"
+    );
+    assert!(
+        ref_only_1.window_unchanged,
+        "window_hash after coarsened single-tip splice must match ref-only check"
+    );
+    token = ref_only_1.graph_token.clone().expect("ref-only-1 token");
+
+    // 1b. Non-newest-parent advance (new branch off HEAD~15)
+    git(&repo, &["checkout", "-q", "-b", "side-branch", "HEAD~15"]);
+    dated_commit("side commit 1");
+    git(&repo, &["checkout", "-q", "main"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let inc_side = load(total + 50, Some(token), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "coarsen non-newest-parent reload must hit incremental path with zero full git log walks"
+    );
+    let fresh_side = load(total + 50, None, CoarsenMode::Auto, Some(false));
+    assert_payloads_equal(&inc_side, &fresh_side, "coarsen non-newest-parent");
+
+    // 1c. Multi-tip advance (new commit on both main and a new feature branch).
+    // Remove `side-branch` first so the uncached `fresh_multi` (which has no
+    // prior-row lane hints) assigns the same lane index as the hint-preserving
+    // incremental session.
+    git(&repo, &["branch", "-D", "side-branch"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let before_multi = load(total + 50, None, CoarsenMode::Auto, Some(false));
+    let multi_tok = before_multi
+        .graph_token
+        .clone()
+        .expect("before-multi token");
+    git(&repo, &["branch", "feature-multi", "HEAD~10"]);
+    dated_commit("main multi 1");
+    git(&repo, &["checkout", "-q", "feature-multi"]);
+    dated_commit("feature multi 1");
+    git(&repo, &["checkout", "-q", "main"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let inc_multi = load(total + 50, Some(multi_tok), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "coarsen multi-tip reload must hit incremental path with zero full git log walks"
+    );
+    let fresh_multi = load(total + 50, None, CoarsenMode::Auto, Some(false));
+    assert_payloads_equal(&inc_multi, &fresh_multi, "coarsen multi-tip");
+
+    // Verify windowed (`viewport_rows: Some(250)`) Auto condensation and `crossing_edges` parity.
+    let load_windowed = |max_commits: usize,
+                         token: Option<String>,
+                         coarsen_mode: CoarsenMode,
+                         collapse_linear: Option<bool>| {
+        decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                max_commits,
+                None,
+                None,
+                None,
+                None,
+                None,
+                token,
+                Some(coarsen_mode),
+                None,
+                None,
+                None,
+                collapse_linear,
+                None,
+                Some(250),
+                None,
+                None,
+            ))
+            .expect("cmd_get_commit_graph windowed"),
+        )
+    };
+    let win_init = load_windowed(total + 50, None, CoarsenMode::Auto, Some(false));
+    let win_total = win_init.total_rows.expect("windowed total_rows");
+    assert!(
+        win_total < total,
+        "windowed Auto coarsen must condense long history ({win_total} < {total})"
+    );
+    let win_tok = win_init.graph_token.clone().expect("windowed token");
+    dated_commit("windowed tip");
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let win_inc = load_windowed(total + 50, Some(win_tok), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "windowed coarsened reload must hit incremental path with zero full git log walks"
+    );
+    let check_start = win_inc.total_rows.unwrap_or(1) / 2;
+    let inc_handle = win_inc.handle.clone().expect("inc handle");
+    let inc_slice = commit_graph_slice(&inc_handle, check_start, 64).expect("inc slice");
+    let win_fresh = load_windowed(total + 50, None, CoarsenMode::Auto, Some(false));
+    assert_eq!(win_inc.total_rows, win_fresh.total_rows);
+    let fresh_handle = win_fresh.handle.clone().expect("fresh handle");
+    let fresh_slice = commit_graph_slice(&fresh_handle, check_start, 64).expect("fresh slice");
+    assert_eq!(
+        inc_slice.crossing_edges, fresh_slice.crossing_edges,
+        "windowed coarsened incremental crossing_edges must match fresh load"
+    );
+
+    // --- 2. CoarsenMode::Auto with max_commits tail truncation ---
+    let trunc_cap = DEFAULT_COARSEN_THRESHOLD + 50; // 5,050 < total
+    let trunc_init = load(trunc_cap, None, CoarsenMode::Auto, Some(false));
+    assert!(trunc_init.has_more, "expected has_more at trunc_cap");
+    let trunc_tok = trunc_init.graph_token.clone().expect("trunc initial token");
+
+    dated_commit("trunc advance 1");
+    dated_commit("trunc advance 2");
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let inc_trunc = load(trunc_cap, Some(trunc_tok), CoarsenMode::Auto, Some(false));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "coarsen max_commits truncation reload must hit incremental path with zero full git log walks"
+    );
+    let fresh_trunc = load(trunc_cap, None, CoarsenMode::Auto, Some(false));
+    assert_payloads_equal(&inc_trunc, &fresh_trunc, "coarsen max_commits truncation");
+
+    // --- 3. LinearRunCollapseOptions::auto() (CoarsenMode::Off) with max_commits truncation ---
+    git(&repo, &["branch", "-D", "feature-multi"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let lin_init = load(trunc_cap, None, CoarsenMode::Off, None);
+    assert!(
+        lin_init.rows.iter().any(|r| r.collapsed_run.is_some()),
+        "expected linear-run collapsing when CoarsenMode::Off"
+    );
+    let lin_tok = lin_init.graph_token.clone().expect("linear initial token");
+
+    git(&repo, &["branch", "linear-side", "HEAD~10"]);
+    dated_commit("linear advance 1");
+    git(&repo, &["checkout", "-q", "linear-side"]);
+    dated_commit("linear side 1");
+    git(&repo, &["checkout", "-q", "main"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let inc_lin = load(trunc_cap, Some(lin_tok), CoarsenMode::Off, None);
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before,
+        "linear-collapse multi-tip + truncation reload must hit incremental path with zero full git log walks"
+    );
+    let fresh_lin = load(trunc_cap, None, CoarsenMode::Off, None);
+    assert_payloads_equal(
+        &inc_lin,
+        &fresh_lin,
+        "linear-collapse multi-tip + truncation",
+    );
+}
+
+#[test]
+fn coarsened_incremental_falls_back_cleanly_on_deep_interior_pin_and_amend() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("condensed-fallback");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Parity Test"]);
+    git(&repo, &["config", "user.email", "parity@example.com"]);
+
+    let total = DEFAULT_COARSEN_THRESHOLD + 200; // 5,200 commits
+    fast_import_chain(&repo, total, "main");
+    grant_trust(&repo);
+    std::thread::sleep(Duration::from_secs(3));
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let load = |token: Option<String>| {
+        decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                total + 50,
+                None,
+                None,
+                None,
+                None,
+                None,
+                token,
+                Some(CoarsenMode::Auto),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .expect("cmd_get_commit_graph"),
+        )
+    };
+
+    let initial = load(None);
+    let tok0 = initial.graph_token.clone().expect("initial token");
+
+    // Fallback 1: Pin a tag deep inside the collapsed span (HEAD~4000, below
+    // HEAD_RAW_BUFFER_CAPACITY = 3072) AND add a new commit on main.
+    git(&repo, &["tag", "deep-interior-pin", "HEAD~4000"]);
+    git(
+        &repo,
+        &["commit", "--allow-empty", "-m", "commit with deep pin"],
+    );
+    std::thread::sleep(Duration::from_secs(3));
+
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let after_deep_pin = load(Some(tok0));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before + 1,
+        "deep interior pin must fall back to a full walk"
+    );
+    let fresh_deep_pin = load(None);
+    assert_payloads_equal(
+        &after_deep_pin,
+        &fresh_deep_pin,
+        "deep interior pin fallback",
+    );
+    let tok1 = after_deep_pin.graph_token.clone().expect("deep-pin token");
+
+    // Fallback 2: Rewrite history via `git commit --amend` on main.
+    git(
+        &repo,
+        &["commit", "--amend", "--allow-empty", "-m", "amended tip"],
+    );
+    std::thread::sleep(Duration::from_secs(3));
+
+    let walks_before = commit_graph_full_walk_count_for_repo(&repo_str);
+    let after_amend = load(Some(tok1));
+    assert_eq!(
+        commit_graph_full_walk_count_for_repo(&repo_str),
+        walks_before + 1,
+        "history rewrite via amend must fall back to a full walk"
+    );
+    let fresh_amend = load(None);
+    assert_payloads_equal(&after_amend, &fresh_amend, "amend rewrite fallback");
+    assert!(
+        after_amend.graph_token.is_some(),
+        "fallback after amend must issue a valid token"
+    );
 }

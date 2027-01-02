@@ -43,7 +43,7 @@ pub const DEFAULT_MIN_LINEAR_RUN: usize = 3;
 /// Upper bound on nodes explored per merge when searching for a single-entry
 /// single-exit merged side-branch span, keeping worst-case runtime linear even
 /// on pathological DAGs.
-const MAX_SIDE_BRANCH_SCAN: usize = 2_048;
+pub const MAX_SIDE_BRANCH_SCAN: usize = 2_048;
 
 /// Which structural pattern was collapsed into a supernode row.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -124,6 +124,8 @@ impl CoarsenOptions {
 pub struct CoarsenedHistory {
     /// Topological commit list ready for [`super::LaneSolver::solve_with_mainline`].
     pub commits: Vec<RawCommitNode>,
+    /// Raw input index corresponding to each emitted row in `commits`.
+    pub emit_raw_indices: Vec<usize>,
     /// Metadata keyed by supernode row `id` (`span_id`), attached to solved
     /// [`super::VisualCommitRow`] entries after lane solving.
     pub supernodes: HashMap<String, SupernodeMetadata>,
@@ -138,20 +140,27 @@ pub struct CoarsenedHistory {
 }
 
 impl CoarsenedHistory {
-    /// Completeness disclosure for [`crate::commands::CommitGraphPayload::notices`],
+    /// Formats the completeness disclosure for [`crate::commands::CommitGraphPayload::notices`],
     /// or `None` when no spans were collapsed.
-    pub fn notice(&self) -> Option<String> {
-        (self.collapsed_spans > 0).then(|| {
+    pub fn format_notice(collapsed_spans: usize, collapsed_commits: usize) -> Option<String> {
+        let rows_saved = collapsed_commits.saturating_sub(collapsed_spans);
+        (collapsed_spans > 0).then(|| {
             format!(
                 "Coarsened {} commits into {} expandable span{} ({} row{} hidden). \
                  Click a span pill to expand it, or switch to Full view to show every commit.",
-                self.collapsed_commits,
-                self.collapsed_spans,
-                if self.collapsed_spans == 1 { "" } else { "s" },
-                self.rows_saved,
-                if self.rows_saved == 1 { "" } else { "s" },
+                collapsed_commits,
+                collapsed_spans,
+                if collapsed_spans == 1 { "" } else { "s" },
+                rows_saved,
+                if rows_saved == 1 { "" } else { "s" },
             )
         })
+    }
+
+    /// Completeness disclosure for [`crate::commands::CommitGraphPayload::notices`],
+    /// or `None` when no spans were collapsed.
+    pub fn notice(&self) -> Option<String> {
+        Self::format_notice(self.collapsed_spans, self.collapsed_commits)
     }
 }
 
@@ -227,6 +236,7 @@ pub fn coarsen_history(
     if n == 0 || !options.should_activate(n) {
         return CoarsenedHistory {
             commits: commits.to_vec(),
+            emit_raw_indices: (0..n).collect(),
             supernodes: HashMap::new(),
             collapsed_spans: 0,
             collapsed_commits: 0,
@@ -520,6 +530,7 @@ pub fn coarsen_history(
     if plans.is_empty() {
         return CoarsenedHistory {
             commits: commits.to_vec(),
+            emit_raw_indices: (0..n).collect(),
             supernodes: HashMap::new(),
             collapsed_spans: 0,
             collapsed_commits: 0,
@@ -544,6 +555,7 @@ pub fn coarsen_history(
     let rows_saved = collapsed_commits.saturating_sub(collapsed_spans);
 
     let mut out_commits = Vec::with_capacity(n - rows_saved);
+    let mut emit_raw_indices = Vec::with_capacity(n - rows_saved);
     for (i, commit) in commits.iter().enumerate() {
         if let Some(&plan_idx) = emit_at.get(&i) {
             let plan = &plans[plan_idx];
@@ -570,6 +582,7 @@ pub fn coarsen_history(
                 author_email: String::new(),
                 summary,
             });
+            emit_raw_indices.push(i);
         } else if !claimed[i] {
             let mut rewritten = commit.clone();
             for p in &mut rewritten.parent_ids {
@@ -578,6 +591,7 @@ pub fn coarsen_history(
                 }
             }
             out_commits.push(rewritten);
+            emit_raw_indices.push(i);
         }
     }
 
@@ -588,12 +602,514 @@ pub fn coarsen_history(
 
     CoarsenedHistory {
         commits: out_commits,
+        emit_raw_indices,
         supernodes,
         collapsed_spans,
         collapsed_commits,
         rows_saved,
         active: true,
     }
+}
+
+/// Description of an external in-window commit sitting strictly below the
+/// boundary cut, supplied to [`coarsen_history_bounded`] so commits inside the
+/// local boundary see exact parent visibility and rewrite targets.
+#[derive(Debug, Clone)]
+pub(crate) struct CoarsenBoundarySentinel {
+    /// Raw commit ID (for supernodes, `head_commit_id`).
+    pub raw_id: String,
+    /// Condensed row ID to rewrite outgoing parent pointers to when this
+    /// sentinel is the entry commit of a surviving supernode below the cut.
+    pub rewrite_to_id: Option<String>,
+    /// True when this sentinel is guaranteed unabsorbable by Pattern 1
+    /// (`MergedSideBranch`) in the full graph (protected, mainline, or dangling).
+    pub cannot_absorb_branch: bool,
+    /// True when this sentinel is guaranteed unabsorbable by Pattern 2
+    /// (`LinearRun`) in the full graph (protected, non-single-parent,
+    /// `MergedSideBranch`, or dangling).
+    pub cannot_absorb_linear: bool,
+}
+
+/// Outcome of bounded boundary coarsening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundedCoarsenOutcome {
+    /// Boundary was provably safe; condensed prefix matches full `coarsen_history`.
+    Condensed(CoarsenedHistory),
+    /// A Pattern 1 or Pattern 2 span tried to absorb a sentinel that is not
+    /// guaranteed unabsorbable; caller must advance the cut past this commit ID.
+    BoundaryTouched(String),
+}
+
+enum SideBranchScan {
+    Found(Vec<usize>, usize),
+    None,
+    BoundaryTouched(String),
+}
+
+/// Runs supernode coarsening on `local_commits` with `sentinels` representing
+/// external in-window parents below the boundary cut. Always evaluates with
+/// coarsening active (caller already checked `options.should_activate(full_len)`).
+pub(crate) fn coarsen_history_bounded(
+    local_commits: &[RawCommitNode],
+    sentinels: &[CoarsenBoundarySentinel],
+    refs: &[RefDecoration],
+    head_id: Option<&str>,
+    mainline_hint: &MainlineHint,
+    options: &CoarsenOptions,
+) -> BoundedCoarsenOutcome {
+    let local_n = local_commits.len();
+    if local_n == 0 {
+        return BoundedCoarsenOutcome::Condensed(CoarsenedHistory {
+            commits: Vec::new(),
+            emit_raw_indices: Vec::new(),
+            supernodes: HashMap::new(),
+            collapsed_spans: 0,
+            collapsed_commits: 0,
+            rows_saved: 0,
+            active: true,
+        });
+    }
+    let total_n = local_n + sentinels.len();
+
+    // 1. Index first occurrence per commit ID across `local_commits ++ sentinels`.
+    let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(total_n);
+    let mut is_duplicate_id = vec![false; total_n];
+    for (i, c) in local_commits.iter().enumerate() {
+        if c.id.is_empty() {
+            is_duplicate_id[i] = true;
+            continue;
+        }
+        if let Some(&first) = row_of.get(c.id.as_str()) {
+            is_duplicate_id[i] = true;
+            is_duplicate_id[first] = true;
+        } else {
+            row_of.insert(c.id.as_str(), i);
+        }
+    }
+    for (s_idx, s) in sentinels.iter().enumerate() {
+        let idx = local_n + s_idx;
+        if !s.raw_id.is_empty() {
+            row_of.entry(s.raw_id.as_str()).or_insert(idx);
+        }
+    }
+
+    let id_at = |idx: usize| -> &str {
+        if idx < local_n {
+            local_commits[idx].id.as_str()
+        } else {
+            sentinels[idx - local_n].raw_id.as_str()
+        }
+    };
+
+    // 2. Build in-window adjacency lists.
+    let mut parents_in_window: Vec<Vec<usize>> = vec![Vec::new(); total_n];
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); total_n];
+    let mut has_external_or_bad_parent = vec![false; total_n];
+
+    for (i, c) in local_commits.iter().enumerate() {
+        if is_duplicate_id[i] {
+            has_external_or_bad_parent[i] = true;
+        }
+        let mut seen_parents: Vec<usize> = Vec::with_capacity(c.parent_ids.len());
+        for p in &c.parent_ids {
+            if p.is_empty() {
+                has_external_or_bad_parent[i] = true;
+                continue;
+            }
+            match row_of.get(p.as_str()) {
+                Some(&r) if r > i => {
+                    if seen_parents.contains(&r) {
+                        has_external_or_bad_parent[i] = true;
+                    } else {
+                        seen_parents.push(r);
+                        parents_in_window[i].push(r);
+                        children_of[r].push(i);
+                    }
+                }
+                _ => {
+                    has_external_or_bad_parent[i] = true;
+                }
+            }
+        }
+    }
+    has_external_or_bad_parent[local_n..total_n].fill(true);
+
+    // 3. Identify protected commits and the pinned mainline chain.
+    let mut protected = vec![false; total_n];
+    for (i, &dup) in is_duplicate_id.iter().enumerate() {
+        if dup {
+            protected[i] = true;
+        }
+    }
+    protected[local_n..total_n].fill(true);
+    if let Some(h) = head_id {
+        if let Some(&idx) = row_of.get(h) {
+            protected[idx] = true;
+        }
+    }
+    for r in refs {
+        if let Some(&idx) = row_of.get(r.commit_id.as_str()) {
+            protected[idx] = true;
+        }
+    }
+
+    let mainline_ids = mainline_chain_ids(local_commits, mainline_hint);
+    let mut mainline_set: HashSet<usize> = HashSet::with_capacity(mainline_ids.len());
+    for (pos, id) in mainline_ids.iter().enumerate() {
+        if let Some(&idx) = row_of.get(id.as_str()) {
+            mainline_set.insert(idx);
+            if pos == 0 {
+                protected[idx] = true;
+            }
+        }
+    }
+
+    let expanded_set: HashSet<&str> = options
+        .expanded_span_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut claimed = vec![false; total_n];
+    let mut expanded_locked = vec![false; total_n];
+    let mut plans: Vec<SpanPlan> = Vec::new();
+
+    // 4. Pattern 1: Merged side-branch spans.
+    for m in 0..local_n {
+        if claimed[m] || expanded_locked[m] {
+            continue;
+        }
+        if local_commits[m].parent_ids.len() < 2 || parents_in_window[m].len() < 2 {
+            continue;
+        }
+        let first_parent = parents_in_window[m][0];
+        let merge_parents_snapshot = parents_in_window[m].clone();
+        for &tip in &merge_parents_snapshot[1..] {
+            if claimed[m] || expanded_locked[m] {
+                break;
+            }
+            if tip >= local_n {
+                if !sentinels[tip - local_n].cannot_absorb_branch {
+                    return BoundedCoarsenOutcome::BoundaryTouched(id_at(tip).to_string());
+                }
+                continue;
+            }
+            if tip == first_parent
+                || protected[tip]
+                || mainline_set.contains(&tip)
+                || claimed[tip]
+                || expanded_locked[tip]
+                || has_external_or_bad_parent[tip]
+                || parents_in_window[tip].is_empty()
+                || children_of[tip].len() != 1
+                || children_of[tip][0] != m
+            {
+                continue;
+            }
+
+            let (members, fork_ancestor) = match find_side_branch_span_bounded(
+                tip,
+                local_n,
+                sentinels,
+                &parents_in_window,
+                &children_of,
+                &protected,
+                &mainline_set,
+                &claimed,
+                &expanded_locked,
+                &has_external_or_bad_parent,
+            ) {
+                SideBranchScan::Found(members, fork) => (members, fork),
+                SideBranchScan::None => continue,
+                SideBranchScan::BoundaryTouched(id) => {
+                    return BoundedCoarsenOutcome::BoundaryTouched(id);
+                }
+            };
+
+            let fold_merge = !protected[m]
+                && !has_external_or_bad_parent[m]
+                && local_commits[m].parent_ids.len() == 2
+                && first_parent == fork_ancestor;
+
+            let total_commits = if fold_merge {
+                1 + members.len()
+            } else {
+                members.len()
+            };
+
+            if total_commits < 2 {
+                continue;
+            }
+
+            let emit_row = if fold_merge { m } else { tip };
+            let tail_row = *members.iter().max().expect("non-empty side branch");
+            let head_commit_id = local_commits[emit_row].id.clone();
+            let tail_commit_id = local_commits[tail_row].id.clone();
+            let span_id = make_span_id(
+                SupernodeKind::MergedSideBranch,
+                &head_commit_id,
+                &tail_commit_id,
+                total_commits,
+                &row_of,
+            );
+
+            if expanded_set.contains(span_id.as_str()) {
+                if fold_merge {
+                    expanded_locked[m] = true;
+                }
+                for &u in &members {
+                    expanded_locked[u] = true;
+                }
+                continue;
+            }
+
+            if fold_merge {
+                claimed[m] = true;
+            }
+            for &u in &members {
+                claimed[u] = true;
+            }
+
+            plans.push(SpanPlan {
+                emit_row,
+                entry_commit_id: head_commit_id.clone(),
+                exit_parent_id: id_at(fork_ancestor).to_string(),
+                metadata: SupernodeMetadata {
+                    span_id,
+                    commit_count: total_commits,
+                    head_commit_id,
+                    tail_commit_id,
+                    kind: SupernodeKind::MergedSideBranch,
+                },
+            });
+        }
+    }
+
+    // 5. Pattern 2: Unlabelled linear runs.
+    let min_run = options.min_linear_run.max(2);
+    let mut linear_eligible = vec![false; total_n];
+    for u in 0..local_n {
+        linear_eligible[u] = !protected[u]
+            && !claimed[u]
+            && !expanded_locked[u]
+            && !has_external_or_bad_parent[u]
+            && local_commits[u].parent_ids.len() == 1
+            && parents_in_window[u].len() == 1
+            && children_of[u].len() == 1;
+    }
+
+    let mut visited_linear = vec![false; total_n];
+    for i in 0..local_n {
+        if visited_linear[i] || !linear_eligible[i] {
+            continue;
+        }
+        let child = children_of[i][0];
+        if linear_eligible[child] && parents_in_window[child][0] == i {
+            continue;
+        }
+
+        let mut run = vec![i];
+        visited_linear[i] = true;
+        let mut curr = i;
+        loop {
+            let next = parents_in_window[curr][0];
+            if next >= local_n {
+                if !sentinels[next - local_n].cannot_absorb_linear {
+                    return BoundedCoarsenOutcome::BoundaryTouched(id_at(next).to_string());
+                }
+                break;
+            }
+            if !visited_linear[next] && linear_eligible[next] && children_of[next][0] == curr {
+                run.push(next);
+                visited_linear[next] = true;
+                curr = next;
+            } else {
+                break;
+            }
+        }
+
+        if run.len() < min_run {
+            continue;
+        }
+
+        let head = run[0];
+        let tail = *run.last().expect("non-empty run");
+        let exit_parent = parents_in_window[tail][0];
+        let head_commit_id = local_commits[head].id.clone();
+        let tail_commit_id = local_commits[tail].id.clone();
+        let span_id = make_span_id(
+            SupernodeKind::LinearRun,
+            &head_commit_id,
+            &tail_commit_id,
+            run.len(),
+            &row_of,
+        );
+
+        if expanded_set.contains(span_id.as_str()) {
+            for &u in &run {
+                expanded_locked[u] = true;
+            }
+            continue;
+        }
+
+        for &u in &run {
+            claimed[u] = true;
+        }
+
+        plans.push(SpanPlan {
+            emit_row: head,
+            entry_commit_id: head_commit_id.clone(),
+            exit_parent_id: id_at(exit_parent).to_string(),
+            metadata: SupernodeMetadata {
+                span_id,
+                commit_count: run.len(),
+                head_commit_id,
+                tail_commit_id,
+                kind: SupernodeKind::LinearRun,
+            },
+        });
+    }
+
+    // 6. Materialize coarsened commit list (for `0..local_n` only), applying
+    //    both internal span rewrites and external sentinel supernode rewrites.
+    let mut emit_at: HashMap<usize, usize> = HashMap::with_capacity(plans.len());
+    let mut parent_rewrite: HashMap<&str, &str> =
+        HashMap::with_capacity(plans.len() + sentinels.len());
+    for s in sentinels {
+        if let Some(target) = s.rewrite_to_id.as_deref() {
+            parent_rewrite.insert(s.raw_id.as_str(), target);
+        }
+    }
+    for (idx, plan) in plans.iter().enumerate() {
+        emit_at.insert(plan.emit_row, idx);
+        parent_rewrite.insert(
+            plan.entry_commit_id.as_str(),
+            plan.metadata.span_id.as_str(),
+        );
+    }
+
+    let collapsed_spans = plans.len();
+    let collapsed_commits: usize = plans.iter().map(|p| p.metadata.commit_count).sum();
+    let rows_saved = collapsed_commits.saturating_sub(collapsed_spans);
+
+    let mut out_commits = Vec::with_capacity(local_n - rows_saved);
+    let mut emit_raw_indices = Vec::with_capacity(local_n - rows_saved);
+    for (i, commit) in local_commits.iter().enumerate() {
+        if let Some(&plan_idx) = emit_at.get(&i) {
+            let plan = &plans[plan_idx];
+            let exit_parent = parent_rewrite
+                .get(plan.exit_parent_id.as_str())
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| plan.exit_parent_id.clone());
+            let summary = match plan.metadata.kind {
+                SupernodeKind::LinearRun => {
+                    format!("{} commits", plan.metadata.commit_count)
+                }
+                SupernodeKind::MergedSideBranch => {
+                    format!("{} merged commits", plan.metadata.commit_count)
+                }
+            };
+            out_commits.push(RawCommitNode {
+                id: plan.metadata.span_id.clone(),
+                parent_ids: vec![exit_parent],
+                timestamp: commit.timestamp,
+                author_name: String::new(),
+                author_email: String::new(),
+                summary,
+            });
+            emit_raw_indices.push(i);
+        } else if !claimed[i] {
+            let mut rewritten = commit.clone();
+            for p in &mut rewritten.parent_ids {
+                if let Some(&target) = parent_rewrite.get(p.as_str()) {
+                    *p = target.to_string();
+                }
+            }
+            out_commits.push(rewritten);
+            emit_raw_indices.push(i);
+        }
+    }
+
+    let mut supernodes = HashMap::with_capacity(plans.len());
+    for plan in plans {
+        supernodes.insert(plan.metadata.span_id.clone(), plan.metadata);
+    }
+
+    BoundedCoarsenOutcome::Condensed(CoarsenedHistory {
+        commits: out_commits,
+        emit_raw_indices,
+        supernodes,
+        collapsed_spans,
+        collapsed_commits,
+        rows_saved,
+        active: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_side_branch_span_bounded(
+    tip: usize,
+    local_n: usize,
+    sentinels: &[CoarsenBoundarySentinel],
+    parents_in_window: &[Vec<usize>],
+    children_of: &[Vec<usize>],
+    protected: &[bool],
+    mainline_set: &HashSet<usize>,
+    claimed: &[bool],
+    expanded_locked: &[bool],
+    has_external_or_bad_parent: &[bool],
+) -> SideBranchScan {
+    let mut members_vec = vec![tip];
+    let mut members_set = HashSet::new();
+    members_set.insert(tip);
+
+    let mut exits: BTreeSet<usize> = BTreeSet::new();
+    for &p in &parents_in_window[tip] {
+        exits.insert(p);
+    }
+
+    while !exits.is_empty() {
+        let u = *exits.iter().next().expect("non-empty exits");
+        exits.remove(&u);
+
+        let all_children_inside =
+            !children_of[u].is_empty() && children_of[u].iter().all(|c| members_set.contains(c));
+        if u >= local_n {
+            let sentinel = &sentinels[u - local_n];
+            if !sentinel.cannot_absorb_branch && all_children_inside {
+                return SideBranchScan::BoundaryTouched(sentinel.raw_id.clone());
+            }
+            if exits.is_empty() {
+                return SideBranchScan::Found(members_vec, u);
+            }
+            return SideBranchScan::None;
+        }
+
+        let can_absorb = !protected[u]
+            && !mainline_set.contains(&u)
+            && !claimed[u]
+            && !expanded_locked[u]
+            && !has_external_or_bad_parent[u]
+            && !parents_in_window[u].is_empty()
+            && all_children_inside;
+
+        if can_absorb {
+            if members_vec.len() >= MAX_SIDE_BRANCH_SCAN {
+                return SideBranchScan::None;
+            }
+            members_vec.push(u);
+            members_set.insert(u);
+            for &p in &parents_in_window[u] {
+                exits.insert(p);
+            }
+        } else if exits.is_empty() {
+            return SideBranchScan::Found(members_vec, u);
+        } else {
+            return SideBranchScan::None;
+        }
+    }
+
+    SideBranchScan::None
 }
 
 /// Walks down from `tip` in topological order to find a closed single-entry
