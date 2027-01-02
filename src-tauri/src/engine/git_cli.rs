@@ -2334,13 +2334,12 @@ fn lock_is_in_this_repository(repo: &Path, diagnosis: &str) -> bool {
     ) else {
         return false;
     };
-    let named = Path::new(named);
-    // A lock file that is gone by now is compared through its directory.
-    let named = named.canonicalize().ok().or_else(|| {
-        let parent = named.parent()?.canonicalize().ok()?;
-        Some(parent.join(named.file_name()?))
-    });
-    let Some(named) = named else {
+    // Only the directory is resolved, never the lock itself: its owner may be
+    // removing it, and Windows can then resolve it to where it keeps deleted files.
+    let Some(directory) = Path::new(named)
+        .parent()
+        .and_then(|directory| directory.canonicalize().ok())
+    else {
         return false;
     };
     dirs.lines().any(|dir| {
@@ -2350,7 +2349,8 @@ fn lock_is_in_this_repository(repo: &Path, diagnosis: &str) -> bool {
         } else {
             repo.join(dir)
         };
-        dir.canonicalize().is_ok_and(|dir| named.starts_with(dir))
+        dir.canonicalize()
+            .is_ok_and(|dir| directory.starts_with(dir))
     })
 }
 
