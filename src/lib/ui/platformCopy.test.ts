@@ -109,10 +109,13 @@ describe("notification availability reasons", () => {
 });
 
 describe("closed-app scheduling reason", () => {
-  it("distinguishes a missing app bundle from an unsupported platform", () => {
+  it("names each platform's native scheduler prerequisite when unavailable", () => {
     expect(closedAppSchedulingReason("macos", false)).toMatch(/application bundle/);
+    const linux = closedAppSchedulingReason("linux", false);
+    expect(linux).toMatch(/systemd --user/);
+    expect(linux).not.toMatch(/application bundle/);
     const windows = closedAppSchedulingReason("windows", false);
-    expect(windows).toMatch(/only available on macOS/);
+    expect(windows).toMatch(/Task Scheduler/);
     expect(windows).toMatch(/Windows/);
     expect(windows).not.toMatch(/application bundle/);
   });

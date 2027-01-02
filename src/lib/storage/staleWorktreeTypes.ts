@@ -32,6 +32,10 @@ export interface StaleWorktreeReport {
   listed: number;
   /** Of those, how many were examined. */
   examined: number;
+  /** Whether linked worktree examination was cut off by the scan cap. */
+  truncated: boolean;
+  /** Linked worktrees past the scan cap that were not examined. */
+  unexamined: number;
   worktrees: StaleWorktree[];
   issues: string[];
 }

@@ -1477,6 +1477,8 @@ pub struct FleetLimits {
     pub max_merge_worktrees: usize,
     /// Maximum worktrees dirty-scanned during worktree listing.
     pub max_dirty_scans: usize,
+    /// Maximum linked worktrees examined by stale-worktree scans.
+    pub max_stale_worktree_scans: usize,
     /// Maximum pairwise ODB merge-tree checks run by `waylode_worktree_radar`.
     pub max_odb_radar_pairs: usize,
     /// Maximum pairwise ODB merge-tree checks run by `waylode_merge_conflicts`.
@@ -1492,6 +1494,7 @@ impl Default for FleetLimits {
             max_snapshot_worktrees: crate::insights::MAX_SNAPSHOT_WORKTREES,
             max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
             max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
+            max_stale_worktree_scans: crate::storage::stale_worktrees::MAX_EXAMINED,
             max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
             max_merge_pairs: crate::insights::merge_conflicts::DEFAULT_FLEET_MERGE_PAIRS,
         }
@@ -1566,6 +1569,11 @@ impl FleetLimits {
             &mut limits.max_dirty_scans,
         );
         read_bounded(
+            "max_stale_worktree_scans",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_stale_worktree_scans,
+        );
+        read_bounded(
             "max_odb_radar_pairs",
             FLEET_PAIR_CAP_MAX,
             &mut limits.max_odb_radar_pairs,
@@ -1611,6 +1619,12 @@ impl FleetLimits {
         }
         if self.max_dirty_scans != default.max_dirty_scans {
             object.insert("max_dirty_scans".into(), self.max_dirty_scans.into());
+        }
+        if self.max_stale_worktree_scans != default.max_stale_worktree_scans {
+            object.insert(
+                "max_stale_worktree_scans".into(),
+                self.max_stale_worktree_scans.into(),
+            );
         }
         if self.max_odb_radar_pairs != default.max_odb_radar_pairs {
             object.insert(
@@ -12599,6 +12613,7 @@ mod model_setting_tests {
         assert_eq!(defaults.max_snapshot_worktrees, 128);
         assert_eq!(defaults.max_merge_worktrees, 128);
         assert_eq!(defaults.max_dirty_scans, 128);
+        assert_eq!(defaults.max_stale_worktree_scans, 128);
         assert_eq!(defaults.max_odb_radar_pairs, 512);
         assert_eq!(defaults.max_merge_pairs, 128 * 127 / 2);
         assert!(defaults.is_default());
@@ -12612,6 +12627,7 @@ mod model_setting_tests {
             "max_snapshot_worktrees": "not-a-number",
             "max_merge_worktrees": 200,
             "max_dirty_scans": -5,
+            "max_stale_worktree_scans": 777,
             "max_odb_radar_pairs": 256,
             "max_merge_pairs": 100000
         }));
@@ -12621,8 +12637,14 @@ mod model_setting_tests {
         assert_eq!(parsed.max_snapshot_worktrees, 128);
         assert_eq!(parsed.max_merge_worktrees, 200);
         assert_eq!(parsed.max_dirty_scans, 128);
+        assert_eq!(parsed.max_stale_worktree_scans, FLEET_WORKTREE_CAP_MAX);
         assert_eq!(parsed.max_odb_radar_pairs, 256);
         assert_eq!(parsed.max_merge_pairs, FLEET_MERGE_PAIR_CAP_MAX);
+        assert_eq!(
+            FleetLimits::from_stored(serde_json::json!({ "max_stale_worktree_scans": 0 }))
+                .max_stale_worktree_scans,
+            FLEET_LIMIT_MIN
+        );
 
         // Non-object falls back to defaults.
         assert_eq!(
