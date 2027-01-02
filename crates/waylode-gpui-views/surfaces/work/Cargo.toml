@@ -18,6 +18,8 @@ waylode = { workspace = true, optional = true }
 gpui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Days in the time zone of the person. Already in the workspace lockfile.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

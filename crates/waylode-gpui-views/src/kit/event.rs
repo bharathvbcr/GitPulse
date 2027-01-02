@@ -68,6 +68,15 @@ pub enum Destination {
     Settings {
         section: Option<String>,
     },
+    /// What may have caused a symbol to change, ready to ask about `symbol`.
+    Suspects {
+        repo: PathBuf,
+        symbol: String,
+    },
+    /// Where a missing tool is installed or an index is built, by tool name.
+    ToolSetup {
+        tool: String,
+    },
     Fleet,
     Agents,
     Diagnostics,
@@ -97,6 +106,12 @@ pub enum SurfaceEvent {
     OpenUrl(String),
     /// A folder or file for the system's file manager.
     Reveal(PathBuf),
+    /// Text for an agent. The window asks which one and puts the text in its
+    /// box: nothing is sent unasked.
+    HandToAgent {
+        repo: PathBuf,
+        text: String,
+    },
     /// The view changed this repository; what shows it should read it again.
     RepositoryChanged(PathBuf),
 }
