@@ -1627,7 +1627,7 @@ jobs:
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           SIGNED_MANIFESTS_DIR: ${{ runner.temp }}/signed-manifests
         run: |
-          node --input-type=module - <<'NODE'
+          bun - <<'JS'
           import { spawnSync } from "node:child_process";
           import { existsSync } from "node:fs";
           import path from "node:path";
@@ -1674,4 +1674,4 @@ jobs:
           ]);
           if (!uploaded.ok) throw new Error(`Failed to upload ${name} (HTTP ${uploaded.status}: ${uploaded.stderr})`);
           console.log(`Uploaded ${name} (HTTP ${uploaded.status})`);
-          NODE
+          JS

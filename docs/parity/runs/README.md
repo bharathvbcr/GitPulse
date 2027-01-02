@@ -50,7 +50,7 @@ An app without a graph on its first screen stays **?** for the graph row. A time
 - Start from `scripts/bench-head-to-head.macos.json`, pointing each repository to local clones at the pinned commits and confirming each installed app's licence permits benchmarking before publishing results:
 
 ```sh
-node scripts/bench-head-to-head.mjs \
+bun scripts/bench-head-to-head.mjs \
   --config scripts/bench-head-to-head.macos.json \
   --json docs/parity/runs/<YYYY-MM-DD>-macos.json \
   --rounds 5 \

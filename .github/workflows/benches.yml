@@ -237,7 +237,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
-          node scripts/bench-waylode-term.mjs --smoke --out-dir "$GITPULSE_BENCH_JSON_DIR"
+          bun scripts/bench-waylode-term.mjs --smoke --out-dir "$GITPULSE_BENCH_JSON_DIR"
 
       - name: Build schema-2 CI-attested telemetry snapshot
         if: ${{ !cancelled() }}
@@ -246,7 +246,7 @@ jobs:
           set -euo pipefail
           mkdir -p bench-snapshots
           if [[ "${{ matrix.runner_class }}" == "macos-latest" ]]; then
-            node scripts/perf-snapshot.mjs \
+            bun scripts/perf-snapshot.mjs \
               --results "$GITPULSE_BENCH_JSON_DIR" \
               --out "bench-snapshots/${{ matrix.runner_class }}.json" \
               --counter-only \
@@ -255,7 +255,7 @@ jobs:
               --runner-name "${{ runner.name }}" \
               --runner-class "${{ matrix.runner_class }}"
           else
-            node scripts/perf-snapshot.mjs \
+            bun scripts/perf-snapshot.mjs \
               --results "$GITPULSE_BENCH_JSON_DIR" \
               --out "bench-snapshots/${{ matrix.runner_class }}.json" \
               --github-run-id "${{ github.run_id }}" \
@@ -448,7 +448,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
-          node scripts/bench-waylode-term.mjs --out-dir "$GITPULSE_BENCH_JSON_DIR"
+          bun scripts/bench-waylode-term.mjs --out-dir "$GITPULSE_BENCH_JSON_DIR"
 
       - name: Run browser terminal parity benchmark (Chrome + WebKit)
         if: ${{ !cancelled() }}
@@ -462,7 +462,7 @@ jobs:
           status=0
           while [[ "$attempt" -le "$max_attempts" ]]; do
             echo "::group::terminal-engines-bench (attempt $attempt/$max_attempts)"
-            node scripts/terminal-engines-bench.mjs both 5 --json "$report"
+            bun scripts/terminal-engines-bench.mjs both 5 --json "$report"
             status=$?
             echo "::endgroup::"
             if [[ "$status" -eq 0 ]]; then
@@ -496,7 +496,7 @@ jobs:
           bun scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
           echo "::endgroup::"
           echo "::group::bench-terminal-e2e (release, 60 Hz)"
-          node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 60 --json "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.md" --compare docs/perf-data/waylode-term-e2e-release-60hz.json || failed=1
+          bun scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 60 --json "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.md" --compare docs/perf-data/waylode-term-e2e-release-60hz.json || failed=1
           echo "::endgroup::"
           exit "$failed"
 
@@ -505,7 +505,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/perf-snapshot.mjs \
+          bun scripts/perf-snapshot.mjs \
             --results "$GITPULSE_BENCH_JSON_DIR" \
             --parity "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" \
             --require-parity \
@@ -613,11 +613,6 @@ jobs:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2

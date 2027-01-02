@@ -3606,7 +3606,7 @@ Now against before: 5.5 ms less in the median round, less in 13 of 13.
 
 ```bash
 # Tier 2 dedicated macOS release capture (default 60 Hz, 7 interleaved rounds)
-node scripts/bench-terminal-e2e.mjs \
+bun scripts/bench-terminal-e2e.mjs \
   --binary "$RUNNER_TEMP/desktop/waylode" \
   --rounds 7 \
   --refresh 60 \
@@ -3615,10 +3615,10 @@ node scripts/bench-terminal-e2e.mjs \
   --compare docs/perf-data/waylode-term-e2e-release-60hz.json
 
 # Optional 120 Hz secondary arm (macOS ProMotion display)
-node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 120
+bun scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 120
 
 # Refresh committed baseline after a clean dedicated-macos-aarch64 run
-node scripts/bench-terminal-e2e.mjs \
+bun scripts/bench-terminal-e2e.mjs \
   --binary "$RUNNER_TEMP/desktop/waylode" \
   --rounds 7 \
   --refresh 60 \

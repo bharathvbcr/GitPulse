@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -12,7 +12,7 @@
  *   - `waylode_term_wasm_size`    (`src/lib/terminal/rust/waylode_term.wasm` + staleness check)
  *
  * Usage:
- *   node scripts/bench-waylode-term.mjs [--smoke] [--out-dir <dir>] [--only <names>] [--skip-build]
+ *   bun scripts/bench-waylode-term.mjs [--smoke] [--out-dir <dir>] [--only <names>] [--skip-build]
  */
 
 import { execFileSync } from "node:child_process";

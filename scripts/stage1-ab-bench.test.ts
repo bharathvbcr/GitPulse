@@ -1779,7 +1779,7 @@ describe("stage1-ab-bench: full process-tree discovery & multi-PID sampling", ()
       "  101     1 systemd          /sbin/init",
       " 2000   101 waylode-ptyd     /app/src-tauri/target/release/waylode-ptyd --dir /tmp/ptyd",
       " 2001   101 waylode-gpui-ter /app/crates/waylode-gpui-term/target/release/waylode-gpui-term --socket /tmp/ptyd-v6.sock --session sess-1 --agent",
-      " 2002  2000 node             /usr/bin/node /app/scripts/stage1-ab-bench.mjs --workload-child --mode idle",
+      " 2002  2000 bun              /usr/local/bin/bun /app/scripts/stage1-ab-bench.mjs --workload-child --mode idle",
     ].join("\n");
 
     const tree = discoverProcessTree("gpui", psOut, {
@@ -1804,7 +1804,7 @@ describe("stage1-ab-bench: full process-tree discovery & multi-PID sampling", ()
       " 5003  5001 WebKitWebProces  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess 11 21",
       " 5004  5001 WebKitGPUProces  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess 12 22",
       " 5005  5001 waylode-ptyd     /app/src-tauri/target/release/waylode-ptyd --dir /tmp/ptyd",
-      " 5006  5005 node             /usr/bin/node scripts/stage1-ab-bench.mjs --workload-child --mode redraw",
+      " 5006  5005 bun              /usr/local/bin/bun scripts/stage1-ab-bench.mjs --workload-child --mode redraw",
     ].join("\n");
 
     const tree = discoverProcessTree("xterm-webgl", psLinux, { parentPid: 5001 });

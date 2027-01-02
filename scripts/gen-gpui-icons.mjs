@@ -5,8 +5,8 @@
  * Writes the icons of the native (GPUI) views from the Lucide package the
  * Svelte app uses, so both draw the same glyphs:
  *
- *   node scripts/gen-gpui-icons.mjs            # rewrite the module
- *   node scripts/gen-gpui-icons.mjs --check    # fail if it is out of date
+ *   bun scripts/gen-gpui-icons.mjs            # rewrite the module
+ *   bun scripts/gen-gpui-icons.mjs --check    # fail if it is out of date
  *
  * The list is every icon `src/` imports, read from the sources.
  */
@@ -78,7 +78,7 @@ ${rows.join("\n")}
 
 if (process.argv.includes("--check")) {
   if (readFileSync(OUT, "utf8") !== text) {
-    console.error("icon_data.rs is out of date: run node scripts/gen-gpui-icons.mjs");
+    console.error("icon_data.rs is out of date: run bun scripts/gen-gpui-icons.mjs");
     process.exit(1);
   }
 } else {

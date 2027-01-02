@@ -272,14 +272,20 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
       - name: Read Companion Pins
         id: pins
         shell: bash
         run: |
           set -euo pipefail
-          DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
-          DC_COMPAT_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
-          MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          DEVMAP_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          DC_COMPAT_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
+          MANVI_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
           if [ "$DC_COMPAT_REV" != "$DEVMAP_REV" ]; then
             echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
             exit 1
@@ -562,10 +568,11 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Download Headless Suite Archive (x86_64-unknown-linux-musl)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -605,7 +612,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
-          node --input-type=module - <<'NODE'
+          bun - <<'JS'
           import { spawnSync } from "node:child_process";
           import { existsSync } from "node:fs";
           import path from "node:path";
@@ -752,5 +759,5 @@ jobs:
               deleteAssetByName(name);
             }
           }
-          NODE
+          JS
 

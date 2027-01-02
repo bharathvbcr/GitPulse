@@ -69,7 +69,7 @@ To run the same audit locally:
 3. Print total, per-area, and per-product-group verified/unverified coverage counts:
 
    ```sh
-   node scripts/parity-matrix.mjs --coverage
+   bun scripts/parity-matrix.mjs --coverage
    ```
 
 4. Read each vendor's changelog since the last check, and change the cells it affects. Move a source's `checked` date only after opening it.
