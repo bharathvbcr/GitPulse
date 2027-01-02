@@ -810,7 +810,7 @@ export const RELEASE_GATE_ALLOWLIST = [
     job: "merge-gate",
     key: "if",
     reason:
-      "Its `if` is `always()`, which cannot skip it: the job exists to fail when a job it needs did, and with no condition it would be skipped then and count as a pass. ci-plan.test.ts holds it to exactly that.",
+      "Its `if` is `!cancelled()`, which cannot skip it in a run that finishes: the job exists to fail when a job it needs did, and with no condition it would be skipped then and count as a pass. ci-plan.test.ts holds it to exactly that.",
   },
   {
     workflow: "ci.yml",
