@@ -33,7 +33,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -58,8 +58,15 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
 const WAIT_POLL: Duration = Duration::from_millis(50);
 /// Supervisor name for every thread a Mavi session runs.
 const SUBSYSTEM: &str = "mavi";
-/// The longest a new turn waits for the previous turn's closing fingerprint.
+/// The longest a turn that has to wait for it (see [`Session::settle_last_turn`])
+/// waits for the previous turn's closing fingerprint.
 const FINISH_WAIT: Duration = Duration::from_secs(25);
+/// How long a startup-warmed baseline fingerprint stays fresh before a turn
+/// takes a new one on the background worker.
+const STARTUP_CACHE_FRESHNESS: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
+/// How long a turn-end fingerprint stays fresh for an immediate back-to-back
+/// turn when the previous turn's closing fingerprint already finished.
+const BACK_TO_BACK_CACHE_FRESHNESS: Duration = Duration::from_millis(500);
 /// How long a turn waits for the checkpoint of the files it starts from, and how
 /// long the next one may be held up by the checkpoint of the files this one left.
 /// Only while the person has Mavi threads captured. A test is about what is
@@ -424,7 +431,7 @@ struct LineOutcome {
     /// content block start, or assistant chunk) eligible for immediate
     /// first-token flush.
     streamed_content: bool,
-    turn_ended: Option<(Option<Fingerprint>, u32)>,
+    turn_ended: Option<(Option<BaselineHandle>, u32)>,
     switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
     mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)>,
     gate: Option<GateJob>,
@@ -453,6 +460,132 @@ struct Gate {
 #[cfg(test)]
 type Judge = Arc<dyn Fn(&str, &str, &Value) -> ApprovalVerdict + Send + Sync>;
 
+/// Result of reading a worktree fingerprint (`Ok(None)` outside Git).
+type FingerprintResult = Result<Option<Fingerprint>, String>;
+
+/// Reads a worktree fingerprint in place of [`take_fingerprint`].
+#[cfg(test)]
+type FingerprintProvider = Arc<dyn Fn(&MaviTarget) -> FingerprintResult + Send + Sync>;
+
+/// Async handle to a turn's baseline fingerprint, resolved on the session's
+/// serialized background fingerprint worker so prompt dispatch never blocks.
+#[derive(Clone)]
+struct BaselineHandle {
+    state: Arc<(Mutex<Option<FingerprintResult>>, Condvar)>,
+}
+
+impl BaselineHandle {
+    fn ready(result: FingerprintResult) -> Self {
+        Self {
+            state: Arc::new((Mutex::new(Some(result)), Condvar::new())),
+        }
+    }
+
+    fn pending() -> (Self, BaselineSender) {
+        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            BaselineSender {
+                state,
+                resolved: false,
+            },
+        )
+    }
+
+    fn wait(&self) -> FingerprintResult {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(result) = guard.as_ref() {
+                return result.clone();
+            }
+            guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+struct BaselineSender {
+    state: Arc<(Mutex<Option<FingerprintResult>>, Condvar)>,
+    resolved: bool,
+}
+
+impl BaselineSender {
+    fn resolve(mut self, result: FingerprintResult) {
+        self.resolved = true;
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(result);
+        cvar.notify_all();
+    }
+}
+
+impl Drop for BaselineSender {
+    fn drop(&mut self) {
+        if !self.resolved {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err("The baseline fingerprint was cancelled.".to_owned()));
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Latest completed fingerprint from session startup or a finished turn.
+struct CachedBaseline {
+    result: Option<Fingerprint>,
+    taken_at: std::time::Instant,
+    from_startup: bool,
+}
+
+impl CachedBaseline {
+    fn is_fresh(&self) -> bool {
+        let limit = if self.from_startup {
+            STARTUP_CACHE_FRESHNESS
+        } else {
+            BACK_TO_BACK_CACHE_FRESHNESS
+        };
+        self.taken_at.elapsed() <= limit
+    }
+}
+
+/// Where a turn's baseline fingerprint comes from.
+enum TurnBaseline {
+    /// Nowhere: the turn has none.
+    #[cfg(test)]
+    None,
+    /// The session's fingerprint worker, while the prompt is already on its way.
+    Worker,
+    /// It was read before the turn began.
+    Read(FingerprintResult),
+}
+
+/// Work serialized on one session's background fingerprint thread.
+enum FingerprintJob {
+    /// Warms `Core::cached_baseline` asynchronously on session spawn.
+    Warm,
+    /// Resolves a turn's pending baseline handle, optionally reusing the
+    /// immediately preceding `Warm` or `FinishTurn` fingerprint. Either may be
+    /// read while the agent already works, so what changed from `began_ns` on
+    /// is taken out of it: an edit of this turn is never in its own baseline.
+    ResolveBaseline {
+        sender: BaselineSender,
+        reuse_cached: bool,
+        began_ns: u128,
+    },
+    /// Awaits a turn's baseline handle, takes its closing fingerprint, emits
+    /// `mavi_turn_files`, and caches the closing fingerprint.
+    FinishTurn {
+        session: Arc<Session>,
+        baseline: BaselineHandle,
+        turn: u32,
+        _work: AtWork,
+    },
+}
+
 struct Core {
     mode: String,
     /// The model asked for; `None` is the agent's own default.
@@ -471,8 +604,15 @@ struct Core {
     cost_usd: f64,
     touched: Vec<String>,
     background: HashSet<String>,
-    /// The worktree's fingerprint when the running turn was sent.
-    baseline: Option<Fingerprint>,
+    /// Async handle to the worktree's fingerprint for the running turn.
+    baseline: Option<BaselineHandle>,
+    /// Latest completed fingerprint from session startup or `finish_turn`.
+    cached_baseline: Option<CachedBaseline>,
+    /// Startup warm-up fingerprint is queued or running on the worker.
+    warming: bool,
+    /// When each turn that is not closed yet began (nanoseconds since the
+    /// epoch), so a closing fingerprint read late leaves out the next one's edits.
+    turn_starts: Vec<(u32, u128)>,
     /// The thread's remote directory is outside Git, so its turns have no
     /// fingerprint by design: no "not tracked" note each turn.
     no_repo: bool,
@@ -511,9 +651,10 @@ struct Core {
     exit_ok: bool,
     /// An interrupt was sent during the running turn.
     interrupting: bool,
-    /// The turn-end fingerprint is being taken; a new turn waits for it, so
-    /// none of its edits are counted in the turn that just ended.
+    /// Whether any turn-end fingerprint is currently queued or running.
     finishing: bool,
+    /// Number of turn-end fingerprint jobs currently queued or running.
+    finishing_count: usize,
     /// Transient SSH transport reconnect is in progress (phase stays non-Ended).
     reconnecting: bool,
     /// The connection just came back and its agent has not said anything yet.
@@ -770,6 +911,11 @@ pub struct Session {
     last_relay_seq: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     judge: Mutex<Option<Judge>>,
+    #[cfg(test)]
+    fingerprint_provider: Mutex<Option<FingerprintProvider>>,
+    /// Serialized background worker channel for pre-turn and post-turn
+    /// worktree fingerprints.
+    fingerprint_tx: Mutex<Option<mpsc::Sender<FingerprintJob>>>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
@@ -1459,6 +1605,9 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                cached_baseline: None,
+                warming: false,
+                turn_starts: Vec::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -1478,6 +1627,7 @@ impl Session {
                 exit_ok: false,
                 interrupting: false,
                 finishing: false,
+                finishing_count: 0,
                 reconnecting: false,
                 fresh_connection: false,
                 last_turn: None,
@@ -1493,6 +1643,9 @@ impl Session {
             last_relay_seq: Arc::clone(&last_relay_seq),
             #[cfg(test)]
             judge: Mutex::new(None),
+            #[cfg(test)]
+            fingerprint_provider: Mutex::new(None),
+            fingerprint_tx: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
@@ -1546,6 +1699,7 @@ impl Session {
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
+        session.start_fingerprint_worker()?;
         Ok(session)
     }
 
@@ -1684,6 +1838,9 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                cached_baseline: None,
+                warming: false,
+                turn_starts: Vec::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -1703,6 +1860,7 @@ impl Session {
                 exit_ok: false,
                 interrupting: false,
                 finishing: false,
+                finishing_count: 0,
                 reconnecting: false,
                 fresh_connection: false,
                 last_turn: None,
@@ -1718,6 +1876,9 @@ impl Session {
             last_relay_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             judge: Mutex::new(None),
+            #[cfg(test)]
+            fingerprint_provider: Mutex::new(None),
+            fingerprint_tx: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
@@ -1733,6 +1894,7 @@ impl Session {
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
+        session.start_fingerprint_worker()?;
         Ok((session, tx))
     }
 
@@ -2340,8 +2502,9 @@ impl Session {
         })
     }
 
-    /// Sends one user turn. The turn's baseline fingerprint is taken first, so
-    /// it describes the worktree before the agent could touch it.
+    /// Sends one user turn. The turn's baseline fingerprint is resolved
+    /// asynchronously on the session's serialized fingerprint worker so prompt
+    /// dispatch never blocks on `git status` or remote SSH.
     #[allow(dead_code)]
     pub fn send(&self, text: &str) -> Result<u64, String> {
         self.send_with_attachments(text, &[])
@@ -2591,22 +2754,16 @@ impl Session {
             };
             (Some(line), None, Vec::new(), timeline)
         };
-        let started = std::time::Instant::now();
-        loop {
-            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            Self::may_start_turn(&core)?;
-            // The last turn's closing fingerprint first, so this turn's edits
-            // are never counted in it.
-            if !core.finishing || started.elapsed() > FINISH_WAIT {
-                break;
-            }
-            drop(core);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        self.settle_last_turn()?;
+        let baseline = match &self.target {
+            MaviTarget::Local { .. } => TurnBaseline::Worker,
+            // The host's clock is not this Mac's, so edits made while it was
+            // being read could not be told apart from earlier ones.
+            MaviTarget::Ssh { .. } => TurnBaseline::Read(self.read_fingerprint()),
+        };
         let next = self.core.lock().unwrap_or_else(|p| p.into_inner()).turns + 1;
         self.checkpoint_turn(TurnEvent::TurnStart, next, START_CHECKPOINT_WAIT);
-        let turn = self.begin_turn(baseline, baseline_note, host.as_ref())?;
+        let (turn, baseline_note) = self.begin_turn(host.as_ref(), baseline)?;
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -2641,6 +2798,7 @@ impl Session {
             // landed meanwhile stays ended.
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Idle;
+                core.baseline = None;
             }
             drop(core);
             self.emit_status();
@@ -2718,15 +2876,34 @@ impl Session {
         answer.map(drop).map_err(|refusal| refusal.reason)
     }
 
-    /// Opens the next turn, unless the thread moved on while its worktree was
-    /// read or, for a turn the person did not send, it is not free for it.
-    /// Returns the turn's number.
+    /// Refuses a turn the thread has no room for, and holds one up until the
+    /// last turn's closing fingerprint and checkpoint are done where this turn's
+    /// edits could otherwise be counted in them: over ssh, whose clock this Mac
+    /// does not share, and with turn checkpoints of Mavi threads on.
+    fn settle_last_turn(&self) -> Result<(), String> {
+        let waits = matches!(self.target, MaviTarget::Ssh { .. })
+            || crate::tool_config::turn_checkpoint_settings().captures_mavi();
+        let started = std::time::Instant::now();
+        loop {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            Self::may_start_turn(&core)?;
+            if !waits || !core.finishing || started.elapsed() > FINISH_WAIT {
+                return Ok(());
+            }
+            drop(core);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Opens the next turn without blocking on worktree fingerprinting, unless
+    /// the thread moved on or, for a turn the person did not send, it is not
+    /// free for it. Returns the turn's number and any immediately known
+    /// baseline note.
     fn begin_turn(
         &self,
-        baseline: Option<Fingerprint>,
-        baseline_note: Option<&'static str>,
         host: Option<&HostTurn<'_>>,
-    ) -> Result<u32, String> {
+        baseline: TurnBaseline,
+    ) -> Result<(u32, Option<&'static str>), String> {
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(
             core.phase,
@@ -2734,7 +2911,6 @@ impl Session {
         ) {
             return Err("The thread changed state; try again.".into());
         }
-        // The link can drop while the fingerprint is read over it.
         if core.reconnecting {
             return Err(RECONNECTING.into());
         }
@@ -2746,7 +2922,43 @@ impl Session {
         core.worked = true;
         core.phase = MaviPhase::Working;
         core.own_turn = false;
-        core.baseline = baseline;
+        let turn = core.turns;
+        let began_ns = worktree::now_ns();
+        core.turn_starts.push((turn, began_ns));
+        // Resolve the baseline asynchronously on the serialized fingerprint
+        // worker (or immediately from a fresh cached baseline). Enqueuing while
+        // `core` is held guarantees `ResolveBaseline` precedes any subsequent
+        // `FinishTurn` in the worker's FIFO queue.
+        let (baseline_handle, baseline_note) = match baseline {
+            #[cfg(test)]
+            TurnBaseline::None => (None, None),
+            TurnBaseline::Read(read) => {
+                let note = turn_baseline(read.clone()).1;
+                (Some(BaselineHandle::ready(read)), note)
+            }
+            TurnBaseline::Worker => {
+                let busy = core.finishing || core.warming;
+                let cached = if busy {
+                    None
+                } else {
+                    core.cached_baseline.take().filter(CachedBaseline::is_fresh)
+                };
+                if let Some(cached) = cached {
+                    let read = Ok(cached.result);
+                    let note = turn_baseline(read.clone()).1;
+                    (Some(BaselineHandle::ready(read)), note)
+                } else {
+                    let (handle, sender) = BaselineHandle::pending();
+                    self.enqueue_fingerprint(FingerprintJob::ResolveBaseline {
+                        sender,
+                        reuse_cached: busy,
+                        began_ns,
+                    });
+                    (Some(handle), None)
+                }
+            }
+        };
+        core.baseline = baseline_handle;
         core.no_repo = baseline_note == Some("no_repo");
         core.interrupting = false;
         core.reply = ReplyTracker::default();
@@ -2755,7 +2967,7 @@ impl Session {
             host.is_some_and(|host| host.origin == Some(usage_limit::ORIGIN)),
             host.is_none(),
         );
-        Ok(core.turns)
+        Ok((core.turns, baseline_note))
     }
 
     /// Whether this thread may continue by itself after a usage limit. Not one
@@ -4119,6 +4331,7 @@ impl Session {
                     } else {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
+                        core.cached_baseline = None;
                         core.close_requests();
                         // They ran on the connection that is gone.
                         core.background.clear();
@@ -4237,7 +4450,10 @@ impl Session {
                         core.reconnecting = false;
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            if baseline.is_some() {
+                                core.finishing_count += 1;
+                                core.finishing = true;
+                            }
                             Some((baseline, core.turns))
                         } else {
                             None
@@ -4257,6 +4473,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.cached_baseline = None;
                         core.limit.clear();
                         core.close_requests();
                         core.allowlist.clear();
@@ -4358,12 +4575,15 @@ impl Session {
 
     /// Closes the running turn, if there is one, as interrupted: its agent is
     /// gone with the connection. Returns what [`Session::finish_turn`] takes.
-    fn drop_turn(core: &mut Core) -> Option<(Option<Fingerprint>, u32)> {
+    fn drop_turn(core: &mut Core) -> Option<(Option<BaselineHandle>, u32)> {
         if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
             return None;
         }
         let baseline = core.baseline.take();
-        core.finishing = baseline.is_some();
+        if baseline.is_some() {
+            core.finishing_count += 1;
+            core.finishing = true;
+        }
         core.last_turn = Some("interrupted".to_owned());
         core.phase = MaviPhase::Idle;
         Some((baseline, core.turns))
@@ -4554,7 +4774,10 @@ impl Session {
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
                 let baseline = core.baseline.take();
-                core.finishing = baseline.is_some();
+                if baseline.is_some() {
+                    core.finishing_count += 1;
+                    core.finishing = true;
+                }
                 turn_ended = Some((baseline, core.turns));
                 if let Some(cost) = prepared
                     .value
@@ -4964,9 +5187,220 @@ impl Session {
         }
     }
 
+    /// Spawns the session's serialized background fingerprint worker and
+    /// enqueues an initial warm-up fingerprint so fast turns have a ready
+    /// baseline without blocking prompt dispatch.
+    fn start_fingerprint_worker(self: &Arc<Self>) -> Result<(), String> {
+        let warm_local = matches!(self.target, MaviTarget::Local { .. });
+        let (tx, rx) = mpsc::channel::<FingerprintJob>();
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.warming = warm_local;
+            *self
+                .fingerprint_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
+        }
+        let weak = Arc::downgrade(self);
+        crate::supervisor::spawn_one_of_many("mavi-fingerprint", SUBSYSTEM, move || {
+            Self::fingerprint_loop(weak, rx);
+        })
+        .map_err(|e| e.to_string())?;
+        if warm_local {
+            let _ = tx.send(FingerprintJob::Warm);
+        }
+        Ok(())
+    }
+
+    fn enqueue_fingerprint(&self, job: FingerprintJob) {
+        let tx = self
+            .fingerprint_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(job);
+        }
+    }
+
+    /// `print` without what changed in the worktree from `began_ns` on. Only a
+    /// local one is read while the agent works.
+    fn as_of(&self, print: Fingerprint, began_ns: u128) -> Fingerprint {
+        match &self.target {
+            MaviTarget::Local { root } => {
+                print.changed_before(std::path::Path::new(root), began_ns)
+            }
+            MaviTarget::Ssh { .. } => print,
+        }
+    }
+
+    fn read_fingerprint(&self) -> FingerprintResult {
+        #[cfg(test)]
+        if let Some(provider) = self
+            .fingerprint_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return provider(&self.target);
+        }
+        take_fingerprint(&self.target)
+    }
+
+    fn fingerprint_loop(weak: Weak<Session>, rx: mpsc::Receiver<FingerprintJob>) {
+        while let Ok(job) = rx.recv() {
+            match job {
+                FingerprintJob::Warm => {
+                    let Some(me) = weak.upgrade() else {
+                        break;
+                    };
+                    if me.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                        || (me.exited.load(std::sync::atomic::Ordering::SeqCst)
+                            && me.core.lock().unwrap_or_else(|p| p.into_inner()).turns == 0)
+                    {
+                        me.core.lock().unwrap_or_else(|p| p.into_inner()).warming = false;
+                        continue;
+                    }
+                    let _work = AtWork::begin(&me.at_work);
+                    let result = me.read_fingerprint();
+                    let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.warming = false;
+                    if let Ok(print) = result {
+                        core.cached_baseline = Some(CachedBaseline {
+                            result: print,
+                            taken_at: std::time::Instant::now(),
+                            from_startup: true,
+                        });
+                    }
+                }
+                FingerprintJob::ResolveBaseline {
+                    sender,
+                    reuse_cached,
+                    began_ns,
+                } => {
+                    let Some(me) = weak.upgrade() else {
+                        break;
+                    };
+                    if reuse_cached {
+                        let cached = me
+                            .core
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .cached_baseline
+                            .take();
+                        if let Some(cached) = cached {
+                            sender
+                                .resolve(Ok(cached.result.map(|print| me.as_of(print, began_ns))));
+                            continue;
+                        }
+                    }
+                    if me.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        sender
+                            .resolve(Err("The session ended before the baseline was read.".into()));
+                        continue;
+                    }
+                    let _work = AtWork::begin(&me.at_work);
+                    sender.resolve(
+                        me.read_fingerprint()
+                            .map(|print| print.map(|print| me.as_of(print, began_ns))),
+                    );
+                }
+                FingerprintJob::FinishTurn {
+                    session: me,
+                    baseline,
+                    turn,
+                    _work,
+                } => {
+                    match baseline.wait() {
+                        Ok(Some(before)) => {
+                            match me.read_fingerprint().and_then(|print| {
+                                print.ok_or_else(|| {
+                                    "The directory is no longer in a Git repository.".to_string()
+                                })
+                            }) {
+                                Ok(after) => {
+                                    let next_began = {
+                                        let mut core =
+                                            me.core.lock().unwrap_or_else(|p| p.into_inner());
+                                        core.no_repo = false;
+                                        core.cached_baseline = Some(CachedBaseline {
+                                            result: Some(after.clone()),
+                                            taken_at: std::time::Instant::now(),
+                                            from_startup: false,
+                                        });
+                                        core.turn_starts
+                                            .iter()
+                                            .find(|(later, _)| *later > turn)
+                                            .map(|(_, at)| *at)
+                                    };
+                                    let after = match (next_began, &me.target) {
+                                        (Some(at), MaviTarget::Local { root }) => {
+                                            worktree::without_later_edits(
+                                                &before,
+                                                after,
+                                                std::path::Path::new(root),
+                                                at,
+                                            )
+                                        }
+                                        _ => after,
+                                    };
+                                    let moved = worktree::moved(&before, &after);
+                                    me.note(
+                                        "mavi_turn_files",
+                                        json!({"turn": turn, "available": true, "partial": before.partial || after.partial, "moved": moved}),
+                                    );
+                                }
+                                Err(reason) => {
+                                    me.core
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .cached_baseline = None;
+                                    me.note(
+                                        "mavi_turn_files",
+                                        json!({"turn": turn, "available": false, "reason": reason}),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            {
+                                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                                core.no_repo = true;
+                                core.cached_baseline = Some(CachedBaseline {
+                                    result: None,
+                                    taken_at: std::time::Instant::now(),
+                                    from_startup: false,
+                                });
+                            }
+                            if let Some(files) = unbaselined_turn_files(true, turn) {
+                                me.note("mavi_turn_files", files);
+                            }
+                        }
+                        Err(reason) => {
+                            {
+                                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                                core.no_repo = false;
+                                core.cached_baseline = None;
+                            }
+                            me.note(
+                                "mavi_turn_files",
+                                json!({"turn": turn, "available": false, "reason": reason}),
+                            );
+                        }
+                    }
+                    me.checkpoint_turn(TurnEvent::TurnEnd, turn, END_CHECKPOINT_WAIT);
+                    let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.turn_starts.retain(|(later, _)| *later > turn);
+                    core.finishing_count = core.finishing_count.saturating_sub(1);
+                    core.finishing = core.finishing_count > 0;
+                }
+            }
+        }
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
-    /// off the processor thread (git status can take seconds).
-    fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
+    /// serialized on the background fingerprint worker (git status can take seconds).
+    fn finish_turn(self: &Arc<Self>, baseline: Option<BaselineHandle>, turn: u32) {
         let Some(baseline) = baseline else {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
@@ -4974,31 +5408,29 @@ impl Session {
             }
             return;
         };
-        let target = self.target.clone();
-        let me = Arc::clone(self);
         let work = AtWork::begin(&self.at_work);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            let _work = work;
-            match take_fingerprint(&target).and_then(|print| {
-                print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
-            }) {
-                Ok(after) => {
-                    let moved = worktree::moved(&baseline, &after);
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
-                    );
-                }
-                Err(reason) => {
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": false, "reason": reason}),
-                    );
-                }
+        let tx = self
+            .fingerprint_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            if tx
+                .send(FingerprintJob::FinishTurn {
+                    session: Arc::clone(self),
+                    baseline,
+                    turn,
+                    _work: work,
+                })
+                .is_ok()
+            {
+                return;
             }
-            me.checkpoint_turn(TurnEvent::TurnEnd, turn, END_CHECKPOINT_WAIT);
-            me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
-        });
+        }
+        // Fallback if the worker channel is unavailable: clear finishing state.
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.finishing_count = core.finishing_count.saturating_sub(1);
+        core.finishing = core.finishing_count > 0;
     }
 
     /// Takes a turn checkpoint of a local thread's worktree when the person asked
@@ -5623,10 +6055,10 @@ mod tests {
             partial: true,
             ..Fingerprint::default()
         };
-        let turn = session
-            .begin_turn(Some(baseline.clone()), None, None)
+        let (turn, note) = session
+            .begin_turn(None, TurnBaseline::Read(Ok(Some(baseline.clone()))))
             .unwrap();
-        assert_eq!(turn, 1);
+        assert_eq!((turn, note), (1, Some("partial")));
 
         // A steered message takes no attachments, though a turn does.
         let att = wire::MaviAttachmentInput {
@@ -5662,7 +6094,8 @@ mod tests {
         {
             let core = session.core.lock().unwrap();
             assert_eq!(core.turns, 1);
-            assert_eq!(core.baseline, Some(baseline));
+            let kept = core.baseline.as_ref().expect("the baseline is kept");
+            assert_eq!(kept.wait(), Ok(Some(baseline)));
             assert_eq!(core.phase, MaviPhase::Working);
         }
 
@@ -5726,7 +6159,7 @@ mod tests {
                 ThreadTies::default(),
             )
             .unwrap();
-            other.begin_turn(None, None, None).unwrap();
+            other.begin_turn(None, TurnBaseline::None).unwrap();
             assert!(
                 other
                     .steer("redirect", &[])
@@ -6954,7 +7387,10 @@ read hold
 
         // The check ends by taking this lock, so it cannot be done before.
         let core = session.core.lock().unwrap();
-        session.finish_turn(Some(Fingerprint::default()), 1);
+        session.finish_turn(
+            Some(BaselineHandle::ready(Ok(Some(Fingerprint::default())))),
+            1,
+        );
         let why = watch.wait(Duration::ZERO).unwrap_err();
         assert!(why.contains("still checking"), "{why}");
         drop(core);
@@ -7271,7 +7707,7 @@ echo MAVI_UP; echo MAVI_UP; read next; echo "$next" > got; read hold"#,
             lines_of(s).iter().any(|l| l["type"] == "mavi_reconnecting")
         });
         assert_eq!(
-            session.begin_turn(None, None, None).unwrap_err(),
+            session.begin_turn(None, TurnBaseline::None).unwrap_err(),
             RECONNECTING
         );
         assert_eq!(session.summary().turns, 0);
@@ -7346,7 +7782,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             Duration::from_millis(10),
         );
         session.set_remote_end(Box::new(|_| Ok(())));
-        session.begin_turn(None, None, None).unwrap();
+        session.begin_turn(None, TurnBaseline::None).unwrap();
         // Holds the stop just after it closed the agent's input.
         let held = session.remote_end.lock().unwrap();
         let stopping = {
@@ -7398,7 +7834,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                 })
             });
             if sent {
-                session.begin_turn(None, None, None).unwrap(); // no real ssh
+                session.begin_turn(None, TurnBaseline::None).unwrap(); // no real ssh
             }
             session.stop();
             session.stop();
@@ -7491,7 +7927,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         session.set_remote_end(Box::new(move |uploads: Option<&str>| {
             super::super::ssh::end_remote_agents_with(&program, host, "owner-of-this", uploads)
         }));
-        session.begin_turn(None, None, None).unwrap();
+        session.begin_turn(None, TurnBaseline::None).unwrap();
         (session, seen)
     }
 
@@ -7629,7 +8065,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             session.set_remote_end(Box::new(move |uploads: Option<&str>| {
                 super::super::ssh::end_remote_agents_with(&program, "devbox", "owner", uploads)
             }));
-            session.begin_turn(None, None, None).unwrap();
+            session.begin_turn(None, TurnBaseline::None).unwrap();
             session.write("go".into()).unwrap();
             wait_for(&seen, |s| {
                 lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
@@ -9019,6 +9455,310 @@ echo '{"type":"result","subtype":"success","is_error":false}'
         session.answer("r2", AnswerDecision::Deny, None).unwrap();
         wait_for(&seen, |_| session.summary().phase == MaviPhase::Ended);
         assert!(session.active_rules().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_does_not_block_on_slow_fingerprint_and_still_reports_moved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r _line; do
+  printf '{"type":"result","subtype":"success","is_error":false}\n'
+done
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "async-fp-delay".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                !session
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .warming
+            }
+        ));
+        session
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_baseline = None;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_provider = Arc::clone(&calls);
+        *session.fingerprint_provider.lock().unwrap() = Some(Arc::new(move |_target| {
+            let n = calls_provider.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            let mut fp = Fingerprint::default();
+            if n >= 1 {
+                fp.paths.insert(
+                    "a.txt".to_owned(),
+                    worktree::State {
+                        code: " M".to_owned(),
+                        len: Some(12),
+                        mtime_ns: Some(2),
+                    },
+                );
+            }
+            Ok(Some(fp))
+        }));
+
+        let started = Instant::now();
+        let turn = session.send("edit a.txt").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(turn, 1);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "send blocked on 300ms fingerprint: {elapsed:?}"
+        );
+
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_turn_files")
+        });
+        let lines = lines_of(&seen.lock().unwrap());
+        let files = lines
+            .iter()
+            .find(|l| l["type"] == "mavi_turn_files")
+            .unwrap();
+        assert_eq!(files["turn"], 1);
+        assert_eq!(files["available"], true);
+        let moved: Vec<&str> = files["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(moved, vec!["a.txt"]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rapid_back_to_back_turns_serialize_fingerprints_and_reuse_closing_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r _line; do
+  printf '{"type":"result","subtype":"success","is_error":false}\n'
+done
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "async-fp-back-to-back".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                !session
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .warming
+            }
+        ));
+        session
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_baseline = None;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_provider = Arc::clone(&calls);
+        *session.fingerprint_provider.lock().unwrap() = Some(Arc::new(move |_target| {
+            let n = calls_provider.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            let mut fp = Fingerprint::default();
+            if n >= 1 {
+                fp.paths.insert(
+                    "a.txt".to_owned(),
+                    worktree::State {
+                        code: " M".to_owned(),
+                        len: Some(12),
+                        mtime_ns: Some(2),
+                    },
+                );
+            }
+            if n >= 2 {
+                fp.paths.insert(
+                    "b.txt".to_owned(),
+                    worktree::State {
+                        code: "??".to_owned(),
+                        len: Some(24),
+                        mtime_ns: Some(3),
+                    },
+                );
+            }
+            Ok(Some(fp))
+        }));
+
+        assert_eq!(session.send("turn 1").unwrap(), 1);
+        // Wait for turn 1 to enter Idle while its closing fingerprint is still running.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.phase == MaviPhase::Idle && core.finishing
+            }
+        ));
+
+        let started = Instant::now();
+        assert_eq!(session.send("turn 2").unwrap(), 2);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "back-to-back send blocked on Turn 1 finishing fingerprint: {elapsed:?}"
+        );
+
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .filter(|l| l["type"] == "mavi_turn_files")
+                .count()
+                >= 2
+        });
+        let lines = lines_of(&seen.lock().unwrap());
+        let turn_files: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["type"] == "mavi_turn_files")
+            .collect();
+        assert_eq!(turn_files.len(), 2);
+        assert_eq!(turn_files[0]["turn"], 1);
+        assert_eq!(turn_files[0]["moved"][0]["path"], "a.txt");
+        assert_eq!(turn_files[1]["turn"], 2);
+        let turn2_moved: Vec<&str> = turn_files[1]["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(turn2_moved, vec!["b.txt"]);
+        // Call 0: turn 1 baseline, Call 1: turn 1 closing (reused as turn 2 baseline), Call 2: turn 2 closing.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_baseline_error_and_no_repo_are_handled_in_finish_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r _line; do
+  printf '{"type":"result","subtype":"success","is_error":false}\n'
+done
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "async-fp-err-norepo".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                !session
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .warming
+            }
+        ));
+
+        // 1. Baseline error surfaces via mavi_turn_files with available: false and reason.
+        session
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_baseline = None;
+        *session.fingerprint_provider.lock().unwrap() =
+            Some(Arc::new(|_| Err("ssh: unreachable".to_owned())));
+        assert_eq!(session.send("err turn").unwrap(), 1);
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .any(|l| l["type"] == "mavi_turn_files" && l["turn"] == 1)
+        });
+        {
+            let lines = lines_of(&seen.lock().unwrap());
+            let files = lines
+                .iter()
+                .find(|l| l["type"] == "mavi_turn_files" && l["turn"] == 1)
+                .unwrap();
+            assert_eq!(files["available"], false);
+            assert_eq!(files["reason"], "ssh: unreachable");
+        }
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+
+        // 2. Ok(None) (outside Git) omits mavi_turn_files.
+        session
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_baseline = None;
+        *session.fingerprint_provider.lock().unwrap() = Some(Arc::new(|_| Ok(None)));
+        assert_eq!(session.send("no repo turn").unwrap(), 2);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.turns == 2 && core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+        // Drain processor events before asserting no mavi_turn_files for turn 2.
+        let (tx, rx) = mpsc::channel();
+        if let Some(ev) = session.events.lock().unwrap().clone() {
+            let _ = ev.send(Msg::Drained(tx));
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+        let lines = lines_of(&seen.lock().unwrap());
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l["type"] == "mavi_turn_files" && l["turn"] == 2),
+            "no_repo turn should omit mavi_turn_files: {lines:?}"
+        );
+        session.stop();
     }
 }
 
