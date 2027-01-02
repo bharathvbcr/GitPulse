@@ -852,24 +852,24 @@ describe("channel-manifests.yml", () => {
   });
 
   it("keeps the default release repository aligned across release.yml, channel-manifests.yml, publish-channel-manifests.mjs, tauri.conf.json, and updater.rs", () => {
-    const canonicalRepo = "bharathvbcr/GitPulse";
+    const canonicalRepo = "bharathvbcr/WayLode";
     const canonicalUrl = `https://github.com/${canonicalRepo}`;
 
-    // release.yml publishes all assets to github.repository (bharathvbcr/GitPulse).
+    // release.yml publishes all assets to github.repository (bharathvbcr/WayLode).
     for (const id of ["prepare", "publish", "attest", "sign-manifests", "verify"]) {
       expect(job(release, id), `release.yml job ${id}`).toContain("GH_REPO: ${{ github.repository }}");
     }
 
-    // channel-manifests.yml defaults both workflow_dispatch input and job GH_REPO to bharathvbcr/GitPulse.
-    expect(manifests).toMatch(/\n\s+repo:\n[\s\S]*?\n\s+default:\s*bharathvbcr\/GitPulse\n/);
+    // channel-manifests.yml defaults both workflow_dispatch input and job GH_REPO to bharathvbcr/WayLode.
+    expect(manifests).toMatch(/\n\s+repo:\n[\s\S]*?\n\s+default:\s*bharathvbcr\/WayLode\n/);
     expect(manifests).toContain(`GH_REPO: \${{ inputs.repo || '${canonicalRepo}' }}`);
 
-    // scripts/publish-channel-manifests.mjs defaults RELEASE_REPO to bharathvbcr/GitPulse while allowlisting waylode-releases.
+    // scripts/publish-channel-manifests.mjs defaults RELEASE_REPO to bharathvbcr/WayLode while allowlisting waylode-releases.
     expect(RELEASE_REPO).toBe(canonicalRepo);
     expect(ALLOWED_RELEASE_REPOS).toContain(canonicalRepo);
     expect(ALLOWED_RELEASE_REPOS).toContain("bharathvbcr/waylode-releases");
 
-    // src-tauri/tauri.conf.json points all updater endpoints at bharathvbcr/GitPulse.
+    // src-tauri/tauri.conf.json points all updater endpoints at bharathvbcr/WayLode.
     const tauriConf = JSON.parse(
       readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
     ) as { plugins?: { updater?: { endpoints?: string[] } } };
@@ -879,7 +879,7 @@ describe("channel-manifests.yml", () => {
       expect(endpoint.startsWith(`${canonicalUrl}/releases/download/update-channels/`), endpoint).toBe(true);
     }
 
-    // src-tauri/src/desktop/updater.rs resolves REPOSITORY_URL to https://github.com/bharathvbcr/GitPulse.
+    // src-tauri/src/desktop/updater.rs resolves REPOSITORY_URL to https://github.com/bharathvbcr/WayLode.
     const updaterRs = readFileSync(new URL("../src-tauri/src/desktop/updater.rs", import.meta.url), "utf8");
     const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
     const directRepoMatch = /pub const REPOSITORY_URL: &str = "([^"]+)";/.exec(updaterRs);
@@ -889,6 +889,23 @@ describe("channel-manifests.yml", () => {
       expect(directRepoMatch[1]).toBe(canonicalUrl);
     } else {
       expect(cargoToml).toMatch(new RegExp(`^repository\\s*=\\s*"${canonicalUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`, "m"));
+    }
+
+    // The signature checks compare the address as text, so every copy has the same spelling.
+    const copies: Record<string, string> = {
+      "distribution/install.sh": `REPO="\${WAYLODE_REPO:-${canonicalRepo}}"`,
+      "distribution/install.ps1": `{ $env:WAYLODE_REPO } else { "${canonicalRepo}" }`,
+      "distribution/homebrew/waylode.rb": `url "${canonicalUrl}/releases/download/`,
+      "scripts/sign-manifest.mjs": `repo = "${canonicalRepo}"`,
+      "src-tauri/src/github/upstream.rs": `const UPSTREAM_SLUG: &str = "${canonicalRepo}";`,
+      "src-tauri/src/desktop/bridge_migration.rs": `"${canonicalUrl}/releases"`,
+      "src-tauri/src/agent_connect.rs": `marketplace add ${canonicalRepo}"`,
+      "src/lib/updates/repoUrl.ts": `REPOSITORY_URL = "${canonicalUrl}"`,
+    };
+    for (const [file, text] of Object.entries(copies)) {
+      const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+      expect(source, file).toContain(text);
+      expect(source, file).not.toContain("bharathvbcr/GitPulse");
     }
   });
 });
@@ -1011,8 +1028,8 @@ describe("nightly.yml", () => {
   });
 
   it("runs only in the owner's repository, never a fork", () => {
-    expect(job(nightly, "plan")).toContain("if: github.repository == 'bharathvbcr/GitPulse'");
-    expect(job(nightly, "cleanup")).toContain("github.repository == 'bharathvbcr/GitPulse'");
+    expect(job(nightly, "plan")).toContain("if: github.repository == 'bharathvbcr/WayLode'");
+    expect(job(nightly, "cleanup")).toContain("github.repository == 'bharathvbcr/WayLode'");
   });
 
   it("skips every later job when the plan decides not to cut", () => {

@@ -273,19 +273,20 @@ export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; fo
 
 /**
  * The remote each branch of the plan is pushed to, by branch, asked before the
- * first push. `destination` rejects for a branch the host would not push; those
- * refusals are told together, so that one round of settings answers them all.
+ * first push. A force push names the remote it rewrites, and is asked about too.
+ * `destination` rejects for a branch the host would not push; those refusals are
+ * told together, so that one round of settings answers them all.
  */
 export async function stackPushRemotes(
   plan: StackPrPlan,
-  destination: (branch: string) => Promise<{ remote: string }>,
+  destination: (branch: string, remote?: string) => Promise<{ remote: string }>,
 ): Promise<Map<string, string>> {
   const remotes = new Map<string, string>();
   const refused = new Map<string, unknown>();
   for (const { branch, needsPush, rewrites } of plan.items) {
     if (!needsPush) continue;
     try {
-      remotes.set(branch, rewrites ? rewrites.remote : (await destination(branch)).remote);
+      remotes.set(branch, (await destination(branch, rewrites?.remote)).remote);
     } catch (error) {
       refused.set(formatError(error, "stack"), error);
     }

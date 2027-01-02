@@ -286,10 +286,14 @@ describe("stack sync of rewritten branches", () => {
   it("opens each pull request from the remote its branch is pushed to", async () => {
     const published = { ...item("feat/d", null), needsPush: false };
     const plan = { rootBranch: "main", items: [...rewritten.items, published] };
-    const asked = vi.fn(async (_branch: string) => ({ remote: "fork" }));
+    const asked = vi.fn(async (_branch: string, remote?: string) => ({ remote: remote ?? "fork" }));
     const remotes = await stackPushRemotes(plan, asked);
-    // A force push goes to the remote it rewrites, and is not asked about.
-    expect(asked.mock.calls).toEqual([["feat/a"]]);
+    // A force push goes to the remote it rewrites; the host can refuse it too.
+    expect(asked.mock.calls).toEqual([
+      ["feat/a", undefined],
+      ["feat/b", "team"],
+      ["feat/c", "origin"],
+    ]);
     const actions = plan.items.map((each) =>
       stackCreateAction(plan, each, new Map(), { draft: false, pushedTo: remotes.get(each.branch) }),
     );

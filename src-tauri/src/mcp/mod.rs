@@ -13875,8 +13875,9 @@ mod tests {
         assert_eq!(none["ok"], true);
         assert_eq!(none["returned"], 0);
         // A syntactically valid but impossible timestamp is accepted and simply
-        // orders after every real one.
-        let impossible = call(json!({ "since_ts": "2026-13-45T99:99:99.999Z" })).unwrap();
+        // orders after every real one. The year is the last one that fits: with
+        // the year of writing, real events overtook it at the next New Year.
+        let impossible = call(json!({ "since_ts": "9999-13-45T99:99:99.999Z" })).unwrap();
         assert_eq!(impossible["returned"], 0);
     }
 

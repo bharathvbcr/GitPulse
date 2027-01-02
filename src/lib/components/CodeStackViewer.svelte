@@ -266,7 +266,7 @@
     try {
       // One branch that would be refused refuses the sync, before any is pushed.
       const pushedTo = push
-        ? await stackPushRemotes(plan, (branch) => readPushDestination(repoPath, branch, true))
+        ? await stackPushRemotes(plan, (branch, remote) => readPushDestination(repoPath, branch, true, remote))
         : new Map<string, string>();
       const createAction = (item: StackPrPlanItem) =>
         stackCreateAction(plan, item, created, {

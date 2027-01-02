@@ -1098,7 +1098,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
     );
     expect(bad.status).not.toBe(0);
-    expect(bad.stderr).toMatch(/could not clone https:\/\/github\.com\/bharathvbcr\/GitPulse\.git at the pinned ref v0\.0\.0-missing/);
+    expect(bad.stderr).toMatch(/could not clone https:\/\/github\.com\/bharathvbcr\/WayLode\.git at the pinned ref v0\.0\.0-missing/);
     const clones = readFileSync(gitLog, "utf8").trim().split("\n");
     expect(clones).toHaveLength(1);
     expect(clones[0]).toContain("--branch v0.0.0-missing");

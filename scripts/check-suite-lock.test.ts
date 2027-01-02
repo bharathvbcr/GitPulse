@@ -32,7 +32,7 @@ function makeValidLock() {
     return { name, digest: `sha256:${digest}` };
   });
   return buildSuiteLock({
-    repo: "bharathvbcr/GitPulse",
+    repo: "bharathvbcr/WayLode",
     tag,
     assets,
     schemas: readSuiteSchemas(REPO_ROOT),
@@ -48,7 +48,8 @@ describe("suite-lock.json contract and validator", () => {
     expect(SUITE_BINARIES).toContain("waylode-rustc");
     expect(SUITE_BINARIES).toContain("dc-compat");
     expect(LINUX_SUITE_BINARIES).toEqual(["manvi-proxy-bridge"]);
-    expect(REQUIRED_TARGETS).toHaveLength(6);
+    expect(REQUIRED_TARGETS).toHaveLength(5);
+    expect(REQUIRED_TARGETS.filter((target) => target.endsWith("-apple-darwin"))).toEqual(["aarch64-apple-darwin"]);
     for (const target of REQUIRED_TARGETS) {
       const bins = lock.targets[target].assets[0].binaries;
       if (target.includes("linux")) {
@@ -113,7 +114,7 @@ describe("suite-lock.json contract and validator", () => {
 
     const lock = makeValidLock();
     lock.targets["x86_64-unknown-linux-musl"].assets[0].url =
-      "http://github.com/bharathvbcr/GitPulse/releases/download/v0.2.0-beta.2/waylode-suite-0.2.0-beta.2-x86_64-unknown-linux-musl.tar.gz";
+      "http://github.com/bharathvbcr/WayLode/releases/download/v0.2.0-beta.2/waylode-suite-0.2.0-beta.2-x86_64-unknown-linux-musl.tar.gz";
     const errors = validateSuiteLock(lock);
     expect(errors.some((e) => e.includes("must be an https:// URL"))).toBe(true);
   });
