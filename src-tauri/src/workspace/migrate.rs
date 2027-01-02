@@ -76,6 +76,10 @@ pub struct ExportReport {
     pub entries_exported: usize,
     pub total_bytes: u64,
     pub included_stores: Vec<String>,
+    #[serde(default)]
+    pub campaigns_exported: usize,
+    #[serde(default)]
+    pub restacks_exported: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +105,10 @@ pub struct ImportReport {
     pub restored_stores: Vec<String>,
     /// Approvals the archive held, none of which was read or stored.
     pub trust_entries_ignored: usize,
+    #[serde(default)]
+    pub campaigns_imported: usize,
+    #[serde(default)]
+    pub restacks_imported: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +130,10 @@ pub struct RebindReport {
     pub terminal_rows_updated: usize,
     pub stack_lease_rebound: bool,
     pub devmap_stores_rebound: usize,
+    #[serde(default)]
+    pub campaigns_rebound: usize,
+    #[serde(default)]
+    pub restacks_rebound: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +156,10 @@ pub enum StoreKind {
     DevmapSqlite,
     /// An approval, in archives written before 2026-12-22. Never installed.
     TrustRecord,
+    /// A persisted Campaign DAG supervisor JSON record (`<state_dir>/campaigns/<repo-key>/<id>.json`).
+    CampaignRecordJson,
+    /// A persisted post-land restack rollback JSON record (`<state_dir>/restacks/<repo-key>/<id>.json`).
+    RestackRecordJson,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -459,6 +475,87 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         included_stores.push("devmap.sqlite".to_string());
     }
 
+    // 6. Campaign DAG records (`<state_dir>/campaigns/<repo-key>/*.json`)
+    let common_git_dir = resolve_common_git_dir_offline(&repo_root)?;
+    let campaigns_src_dir = crate::path_layout::repo_records_dir_in(
+        &opts.config_dir,
+        crate::path_layout::CAMPAIGN_RECORDS,
+        &common_git_dir,
+    )?;
+    let mut campaigns_exported = 0usize;
+    let campaign_records = collect_record_files_in_dir(
+        &campaigns_src_dir,
+        "campaign",
+        crate::campaigns::dag::MAX_RECORD_BYTES,
+        crate::campaigns::dag::validate_identifier,
+    )?;
+    if !campaign_records.is_empty() {
+        let staged_campaigns_dir = staging.path().join("campaigns");
+        fs::create_dir_all(&staged_campaigns_dir).map_err(|e| {
+            format!(
+                "cannot create staged campaigns directory {}: {e}",
+                staged_campaigns_dir.display()
+            )
+        })?;
+        for (filename, id, bytes) in campaign_records {
+            crate::campaigns::dag::validate_campaign_record_bytes(&bytes, &id)?;
+            let staged = staged_campaigns_dir.join(&filename);
+            fs::write(&staged, &bytes)
+                .map_err(|e| format!("cannot stage campaign record {filename}: {e}"))?;
+            let (size_bytes, sha256) = hash_file(&staged)?;
+            let archive_path = format!("profile/campaigns/{filename}");
+            manifest.entries.push(ManifestEntry {
+                archive_path: archive_path.clone(),
+                kind: StoreKind::CampaignRecordJson,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push((archive_path, staged));
+            campaigns_exported += 1;
+        }
+        included_stores.push("campaigns".to_string());
+    }
+
+    // 7. Post-land restack rollback records (`<state_dir>/restacks/<repo-key>/*.json`)
+    let restacks_src_dir = crate::path_layout::repo_records_dir_in(
+        &opts.config_dir,
+        crate::path_layout::RESTACK_RECORDS,
+        &common_git_dir,
+    )?;
+    let mut restacks_exported = 0usize;
+    let restack_records = collect_record_files_in_dir(
+        &restacks_src_dir,
+        "restack",
+        crate::engine::post_land_restack::RECORD_CAP_BYTES,
+        |id| crate::engine::post_land_restack::validate_record_id(id).is_ok(),
+    )?;
+    if !restack_records.is_empty() {
+        let staged_restacks_dir = staging.path().join("restacks");
+        fs::create_dir_all(&staged_restacks_dir).map_err(|e| {
+            format!(
+                "cannot create staged restacks directory {}: {e}",
+                staged_restacks_dir.display()
+            )
+        })?;
+        for (filename, id, bytes) in restack_records {
+            crate::engine::post_land_restack::validate_restack_record_bytes(&bytes, &id)?;
+            let staged = staged_restacks_dir.join(&filename);
+            fs::write(&staged, &bytes)
+                .map_err(|e| format!("cannot stage restack record {filename}: {e}"))?;
+            let (size_bytes, sha256) = hash_file(&staged)?;
+            let archive_path = format!("profile/restacks/{filename}");
+            manifest.entries.push(ManifestEntry {
+                archive_path: archive_path.clone(),
+                kind: StoreKind::RestackRecordJson,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push((archive_path, staged));
+            restacks_exported += 1;
+        }
+        included_stores.push("restacks".to_string());
+    }
+
     // Write manifest.json into staging, then pack into a temporary tar archive
     // beside opts.output_archive and atomically rename into place.
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -503,6 +600,8 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         entries_exported: manifest.entries.len(),
         total_bytes,
         included_stores,
+        campaigns_exported,
+        restacks_exported,
     })
 }
 
@@ -583,9 +682,23 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
 
     // 4. Validate integrity and format of every staged store BEFORE touching
     //    any live destination file.
+    let common_git_dir = resolve_common_git_dir_offline(&repo_root)?;
+    let campaigns_dst_dir = crate::path_layout::repo_records_dir_in(
+        &opts.config_dir,
+        crate::path_layout::CAMPAIGN_RECORDS,
+        &common_git_dir,
+    )?;
+    let restacks_dst_dir = crate::path_layout::repo_records_dir_in(
+        &opts.config_dir,
+        crate::path_layout::RESTACK_RECORDS,
+        &common_git_dir,
+    )?;
+
     let mut install_plan: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
     let mut restored_stores: Vec<String> = Vec::new();
     let mut trust_entries_ignored = 0usize;
+    let mut campaigns_imported = 0usize;
+    let mut restacks_imported = 0usize;
     let mut staged_stack = StagedStackImport::default();
 
     for entry in &manifest.entries {
@@ -663,7 +776,52 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 restored_stores.push("devmap.sqlite".to_string());
             }
             StoreKind::TrustRecord => trust_entries_ignored += 1,
+            StoreKind::CampaignRecordJson => {
+                let (filename, id) = parse_record_archive_filename(
+                    &entry.archive_path,
+                    "profile/campaigns/",
+                    crate::campaigns::dag::validate_identifier,
+                )?;
+                let max_bytes = crate::campaigns::dag::MAX_RECORD_BYTES;
+                if entry.size_bytes > max_bytes as u64 {
+                    return Err(format!(
+                        "campaign record {} exceeds maximum size ({max_bytes} bytes)",
+                        entry.archive_path
+                    ));
+                }
+                let bytes = crate::fs_entry::read_bounded_nofollow(staged_path, max_bytes)
+                    .map_err(|e| format!("cannot read staged campaign record {filename}: {e}"))?;
+                crate::campaigns::dag::validate_campaign_record_bytes(&bytes, id)?;
+                let dst = campaigns_dst_dir.join(filename);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                campaigns_imported += 1;
+            }
+            StoreKind::RestackRecordJson => {
+                let (filename, id) =
+                    parse_record_archive_filename(&entry.archive_path, "profile/restacks/", |s| {
+                        crate::engine::post_land_restack::validate_record_id(s).is_ok()
+                    })?;
+                let max_bytes = crate::engine::post_land_restack::RECORD_CAP_BYTES;
+                if entry.size_bytes > max_bytes as u64 {
+                    return Err(format!(
+                        "restack record {} exceeds maximum size ({max_bytes} bytes)",
+                        entry.archive_path
+                    ));
+                }
+                let bytes = crate::fs_entry::read_bounded_nofollow(staged_path, max_bytes)
+                    .map_err(|e| format!("cannot read staged restack record {filename}: {e}"))?;
+                crate::engine::post_land_restack::validate_restack_record_bytes(&bytes, id)?;
+                let dst = restacks_dst_dir.join(filename);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                restacks_imported += 1;
+            }
         }
+    }
+    if campaigns_imported > 0 {
+        restored_stores.push("campaigns".to_string());
+    }
+    if restacks_imported > 0 {
+        restored_stores.push("restacks".to_string());
     }
 
     // Every stack file is checked against the lease, and a Format-3 base is
@@ -716,6 +874,15 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 }
             }
         }
+        if campaigns_imported > 0 {
+            refuse_existing_json_records(
+                &campaigns_dst_dir,
+                "nothing was imported (--no-replace)",
+            )?;
+        }
+        if restacks_imported > 0 {
+            refuse_existing_json_records(&restacks_dst_dir, "nothing was imported (--no-replace)")?;
+        }
     }
 
     // 5. Commit phase, under the shared bases lock for a Format-3 base: the
@@ -755,6 +922,8 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         entries_imported: manifest.entries.len(),
         restored_stores,
         trust_entries_ignored,
+        campaigns_imported,
+        restacks_imported,
     })
 }
 
@@ -824,10 +993,15 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
         terminal_rows_updated: 0,
         stack_lease_rebound: false,
         devmap_stores_rebound: 0,
+        campaigns_rebound: 0,
+        restacks_rebound: 0,
     };
 
     // Pending atomic swaps: (staged_file, live_dst, optional_mode, is_sqlite)
     let mut staged_swaps: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
+    // Old re-keyed record files and directories to remove AFTER all swaps commit.
+    let mut post_commit_removals: Vec<PathBuf> = Vec::new();
+    let mut post_commit_rmdirs: Vec<PathBuf> = Vec::new();
 
     // 1. workbench.sqlite
     let workbench_live = if index_only {
@@ -927,6 +1101,180 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
         staged_swaps.push((staged, devmap_live, None, true));
     }
 
+    // 6. Campaign DAG records & 7. Post-land restack rollback records
+    if !index_only {
+        let old_common_git_dir = old_root.join(".git");
+        let old_campaigns_dir = crate::path_layout::repo_records_dir_lexical_in(
+            &opts.config_dir,
+            crate::path_layout::CAMPAIGN_RECORDS,
+            &old_common_git_dir,
+        );
+        let new_campaigns_dir = crate::path_layout::repo_records_dir_in(
+            &opts.config_dir,
+            crate::path_layout::CAMPAIGN_RECORDS,
+            &new_common_git_dir,
+        )?;
+        let staged_campaigns_dir = staging.path().join("campaigns");
+        let same_campaigns_dir = old_campaigns_dir == new_campaigns_dir;
+
+        let old_campaign_files = if same_campaigns_dir {
+            Vec::new()
+        } else {
+            collect_record_files_in_dir(
+                &old_campaigns_dir,
+                "campaign",
+                crate::campaigns::dag::MAX_RECORD_BYTES,
+                crate::campaigns::dag::validate_identifier,
+            )?
+        };
+        let new_campaign_files = collect_record_files_in_dir(
+            &new_campaigns_dir,
+            "campaign",
+            crate::campaigns::dag::MAX_RECORD_BYTES,
+            crate::campaigns::dag::validate_identifier,
+        )?;
+
+        if !old_campaign_files.is_empty() {
+            let new_names: HashSet<&str> = new_campaign_files
+                .iter()
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            for (filename, _, _) in &old_campaign_files {
+                if new_names.contains(filename.as_str()) {
+                    return Err(format!(
+                        "campaign record {filename} already exists at {}; refusing to overwrite during rebind",
+                        new_campaigns_dir.display()
+                    ));
+                }
+            }
+            fs::create_dir_all(&staged_campaigns_dir).map_err(|e| {
+                format!(
+                    "cannot create staged campaigns directory {}: {e}",
+                    staged_campaigns_dir.display()
+                )
+            })?;
+            for (filename, id, bytes) in old_campaign_files {
+                let mut sup = crate::campaigns::dag::validate_campaign_record_bytes(&bytes, &id)?;
+                let _ = rewrite_campaign_paths(&mut sup, &old_root, &new_root)?;
+                let encoded = serde_json::to_vec_pretty(&sup)
+                    .map_err(|e| format!("failed to serialize rebound campaign {id}: {e}"))?;
+                if encoded.len() > crate::campaigns::dag::MAX_RECORD_BYTES {
+                    return Err(format!(
+                        "rebound campaign record {id:?} exceeds maximum size ({} bytes)",
+                        crate::campaigns::dag::MAX_RECORD_BYTES
+                    ));
+                }
+                let staged = staged_campaigns_dir.join(&filename);
+                fs::write(&staged, &encoded)
+                    .map_err(|e| format!("cannot stage rebound campaign {filename}: {e}"))?;
+                staged_swaps.push((
+                    staged,
+                    new_campaigns_dir.join(&filename),
+                    Some(0o600),
+                    false,
+                ));
+                post_commit_removals.push(old_campaigns_dir.join(&filename));
+                report.campaigns_rebound += 1;
+            }
+            post_commit_rmdirs.push(old_campaigns_dir);
+        }
+
+        // Rewrite campaign records already at the destination key (e.g. just imported
+        // by `import_workspace` in `portable.sh up`, or during a same-path rebuild).
+        for (filename, id, bytes) in new_campaign_files {
+            let mut sup = crate::campaigns::dag::validate_campaign_record_bytes(&bytes, &id)?;
+            if rewrite_campaign_paths(&mut sup, &old_root, &new_root)? {
+                fs::create_dir_all(&staged_campaigns_dir).map_err(|e| {
+                    format!(
+                        "cannot create staged campaigns directory {}: {e}",
+                        staged_campaigns_dir.display()
+                    )
+                })?;
+                let encoded = serde_json::to_vec_pretty(&sup)
+                    .map_err(|e| format!("failed to serialize rebound campaign {id}: {e}"))?;
+                if encoded.len() > crate::campaigns::dag::MAX_RECORD_BYTES {
+                    return Err(format!(
+                        "rebound campaign record {id:?} exceeds maximum size ({} bytes)",
+                        crate::campaigns::dag::MAX_RECORD_BYTES
+                    ));
+                }
+                let staged = staged_campaigns_dir.join(format!("new-{filename}"));
+                fs::write(&staged, &encoded)
+                    .map_err(|e| format!("cannot stage rebound campaign {filename}: {e}"))?;
+                staged_swaps.push((
+                    staged,
+                    new_campaigns_dir.join(&filename),
+                    Some(0o600),
+                    false,
+                ));
+                report.campaigns_rebound += 1;
+            }
+        }
+
+        // Restack rollback records have no embedded host paths; only re-keyed files
+        // under `old_restacks_dir` need to move to `new_restacks_dir`.
+        let old_restacks_dir = crate::path_layout::repo_records_dir_lexical_in(
+            &opts.config_dir,
+            crate::path_layout::RESTACK_RECORDS,
+            &old_common_git_dir,
+        );
+        let new_restacks_dir = crate::path_layout::repo_records_dir_in(
+            &opts.config_dir,
+            crate::path_layout::RESTACK_RECORDS,
+            &new_common_git_dir,
+        )?;
+        if old_restacks_dir != new_restacks_dir {
+            let old_restack_files = collect_record_files_in_dir(
+                &old_restacks_dir,
+                "restack",
+                crate::engine::post_land_restack::RECORD_CAP_BYTES,
+                |id| crate::engine::post_land_restack::validate_record_id(id).is_ok(),
+            )?;
+            if !old_restack_files.is_empty() {
+                let new_restack_files = collect_record_files_in_dir(
+                    &new_restacks_dir,
+                    "restack",
+                    crate::engine::post_land_restack::RECORD_CAP_BYTES,
+                    |id| crate::engine::post_land_restack::validate_record_id(id).is_ok(),
+                )?;
+                let new_names: HashSet<&str> = new_restack_files
+                    .iter()
+                    .map(|(name, _, _)| name.as_str())
+                    .collect();
+                for (filename, _, _) in &old_restack_files {
+                    if new_names.contains(filename.as_str()) {
+                        return Err(format!(
+                            "restack record {filename} already exists at {}; refusing to overwrite during rebind",
+                            new_restacks_dir.display()
+                        ));
+                    }
+                }
+                let staged_restacks_dir = staging.path().join("restacks");
+                fs::create_dir_all(&staged_restacks_dir).map_err(|e| {
+                    format!(
+                        "cannot create staged restacks directory {}: {e}",
+                        staged_restacks_dir.display()
+                    )
+                })?;
+                for (filename, id, bytes) in old_restack_files {
+                    crate::engine::post_land_restack::validate_restack_record_bytes(&bytes, &id)?;
+                    let staged = staged_restacks_dir.join(&filename);
+                    fs::write(&staged, &bytes)
+                        .map_err(|e| format!("cannot stage restack record {filename}: {e}"))?;
+                    staged_swaps.push((
+                        staged,
+                        new_restacks_dir.join(&filename),
+                        Some(0o600),
+                        false,
+                    ));
+                    post_commit_removals.push(old_restacks_dir.join(&filename));
+                    report.restacks_rebound += 1;
+                }
+                post_commit_rmdirs.push(old_restacks_dir);
+            }
+        }
+    }
+
     for (_, live_dst, _, _) in &staged_swaps {
         check_store_file(&new_root, &opts.config_dir, live_dst)?;
     }
@@ -966,6 +1314,20 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
     if let Some(stack_plan) = staged_stack {
         commit_rebind_stack_lease(stack_plan, &new_root, &opts.config_dir)?;
         report.stack_lease_rebound = true;
+    }
+
+    for old_file in &post_commit_removals {
+        if let Err(e) = fs::remove_file(old_file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "rebound records installed, but failed to remove old record {}: {e}",
+                    old_file.display()
+                ));
+            }
+        }
+    }
+    for old_dir in &post_commit_rmdirs {
+        let _ = fs::remove_dir(old_dir);
     }
 
     report.ok = true;
@@ -2571,7 +2933,7 @@ fn resolve_stack_lease_dest(repo_root: &Path, named: Option<&str>) -> Result<Pat
     known_place(repo_root, named, stack_lease_path(repo_root), &places)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -2583,6 +2945,197 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Enumerates and reads `.json` record files in `dir`, rejecting symlinks,
+/// non-regular files, path-traversal or invalid record IDs, and oversized files.
+/// Returns sorted `(filename, id_stem, bytes)` triples.
+pub(crate) fn collect_record_files_in_dir(
+    dir: &Path,
+    kind_label: &str,
+    max_bytes: usize,
+    validate_id: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect {kind_label} records directory {}: {e}",
+                dir.display()
+            ))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "{kind_label} records directory {} is a symbolic link; refusing to read",
+                dir.display()
+            ))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "{kind_label} records path {} is not a directory",
+                dir.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+
+    let entries = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "cannot read {kind_label} records directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "cannot read entry in {kind_label} records directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return Err(format!(
+                "non-UTF-8 filename in {kind_label} records directory {}",
+                dir.display()
+            ));
+        };
+        if !name_str.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot inspect {kind_label} record {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{kind_label} record {} is a symbolic link; refusing to read",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "{kind_label} record {} is not a regular file",
+                path.display()
+            ));
+        }
+        names.push(name_str.to_owned());
+    }
+    names.sort_unstable();
+
+    let mut out = Vec::with_capacity(names.len());
+    for filename in names {
+        let stem = filename
+            .strip_suffix(".json")
+            .ok_or_else(|| format!("invalid {kind_label} record filename {filename:?}"))?;
+        if filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains('\0')
+            || filename == ".."
+            || !validate_id(stem)
+        {
+            return Err(format!(
+                "unsafe or invalid {kind_label} record filename {filename:?}"
+            ));
+        }
+        let id = stem.to_owned();
+        let path = dir.join(&filename);
+        let bytes = crate::fs_entry::read_bounded_nofollow(&path, max_bytes)
+            .map_err(|e| format!("cannot read {kind_label} record {}: {e}", path.display()))?;
+        out.push((filename, id, bytes));
+    }
+    Ok(out)
+}
+
+/// Validates an archive entry path for a campaign or restack record, returning
+/// `(filename, id_stem)` when it sits directly under `expected_prefix` with a valid ID.
+pub(crate) fn parse_record_archive_filename<'a>(
+    archive_path: &'a str,
+    expected_prefix: &str,
+    validate_id: impl Fn(&str) -> bool,
+) -> Result<(&'a str, &'a str), String> {
+    let filename = archive_path.strip_prefix(expected_prefix).ok_or_else(|| {
+        format!("unexpected archive path {archive_path:?} (expected prefix {expected_prefix:?})")
+    })?;
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename == "."
+        || filename == ".."
+    {
+        return Err(format!(
+            "unsafe archive record filename in {archive_path:?}"
+        ));
+    }
+    let id = filename
+        .strip_suffix(".json")
+        .ok_or_else(|| format!("archive record {archive_path:?} must end with .json"))?;
+    if !validate_id(id) {
+        return Err(format!("invalid record id {id:?} in {archive_path:?}"));
+    }
+    Ok((filename, id))
+}
+
+/// Fails if `dir` already contains any `.json` record file (or is unreadable/symlinked).
+pub(crate) fn refuse_existing_json_records(dir: &Path, reason: &str) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot look at {}: {e}", dir.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{} is a symbolic link; {reason}", dir.display()))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{} already exists; {reason}", dir.display()))
+        }
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read entry in {}: {e}", dir.display()))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".json"))
+        {
+            return Err(format!(
+                "{} already exists; {reason}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites `CampaignDag.repo_path` and any `CampaignNode.worktree_path` rooted
+/// under `old_root` to `new_root`. Leaves external worktree paths outside
+/// `old_root` unchanged. Returns `true` if any field changed.
+pub(crate) fn rewrite_campaign_paths(
+    sup: &mut crate::campaigns::dag::CampaignDagSupervisor,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<bool, String> {
+    let mut changed = false;
+    let current_repo = normalize_lexical_path(Path::new(&sup.dag.repo_path));
+    if let Some(rewritten) = rewrite_path_prefix(&current_repo, old_root, new_root) {
+        let new_str = path_to_utf8(&rewritten, "rewritten campaign repo_path")?;
+        if new_str != sup.dag.repo_path {
+            sup.dag.repo_path = new_str;
+            changed = true;
+        }
+    }
+    for node in &mut sup.dag.nodes {
+        if let Some(ref wt) = node.worktree_path {
+            let wt_path = normalize_lexical_path(Path::new(wt));
+            if let Some(rewritten) = rewrite_path_prefix(&wt_path, old_root, new_root) {
+                let new_str = path_to_utf8(&rewritten, "rewritten campaign worktree_path")?;
+                if new_str != *wt {
+                    node.worktree_path = Some(new_str);
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {

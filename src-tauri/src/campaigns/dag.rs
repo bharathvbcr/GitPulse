@@ -1237,6 +1237,38 @@ fn read_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, Campaig
         .map_err(|e| io_error(format!("parse {}: {e}", path.display())))
 }
 
+/// Validates raw JSON bytes of a persisted [`CampaignDagSupervisor`] against its
+/// size bound, expected record ID, DAG structural invariants, and bulletin integrity.
+pub(crate) fn validate_campaign_record_bytes(
+    bytes: &[u8],
+    expected_id: &str,
+) -> Result<CampaignDagSupervisor, String> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(format!(
+            "campaign record {expected_id:?} exceeds maximum size ({MAX_RECORD_BYTES} bytes)"
+        ));
+    }
+    if !validate_identifier(expected_id) {
+        return Err(format!("invalid campaign record id {expected_id:?}"));
+    }
+    let sup: CampaignDagSupervisor = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid campaign record JSON for {expected_id:?}: {e}"))?;
+    if sup.dag.id != expected_id {
+        return Err(format!(
+            "campaign record id {:?} does not match filename stem {expected_id:?}",
+            sup.dag.id
+        ));
+    }
+    sup.dag
+        .validate()
+        .map_err(|e| format!("invalid campaign DAG {expected_id:?}: {e}"))?;
+    sup.controller
+        .bulletin()
+        .verify_integrity()
+        .map_err(|e| format!("invalid campaign bulletin for {expected_id:?}: {e:?}"))?;
+    Ok(sup)
+}
+
 /// [`read_supervisor`] for a file in [`old_campaign_dir`], whatever the file itself
 /// says about where it comes from.
 fn read_old_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {

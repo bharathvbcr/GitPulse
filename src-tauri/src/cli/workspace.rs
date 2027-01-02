@@ -612,7 +612,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(
                             out,
-                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {})\n{APPROVE_AGAIN}",
+                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {}, campaigns: {}, restacks: {})\n{APPROVE_AGAIN}",
                             report.old_root,
                             report.new_root,
                             report.workbench_rows_updated,
@@ -620,6 +620,8 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.terminal_rows_updated,
                             report.devmap_stores_rebound,
                             report.stack_lease_rebound,
+                            report.campaigns_rebound,
+                            report.restacks_rebound,
                         );
                     }
                     0
