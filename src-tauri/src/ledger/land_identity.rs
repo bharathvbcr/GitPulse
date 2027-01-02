@@ -299,6 +299,11 @@ pub fn check_already_landed(
 /// Stage-2 `type1_hash` with equal `non_ast_digest`) has already been landed
 /// onto `target_ref` and is still reachable from `tip`.
 ///
+/// A match is a hint and not proof that the change is on the target: different
+/// changes can share a Type-1 key, and a later commit can undo the landing
+/// without saying so. The caller must compare the content before it treats the
+/// source as landed.
+///
 /// Preserves full `is_ancestor` and [`find_revert_of`] semantics: if a matching
 /// landed commit was later reverted, `reverted_by` is populated rather than
 /// silently hiding a valid re-land.

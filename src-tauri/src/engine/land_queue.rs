@@ -6962,9 +6962,11 @@ impl LandQueueRegistry {
 
             // Deterministic local deduplication (Stage-1 patch-id and Stage-2
             // Type-1 exact AST match with equal non_ast_digest). Advisory
-            // Type-2/Type-3 matches are intentionally excluded.
+            // Type-2/Type-3 matches are intentionally excluded. A match only
+            // names the landing: two changes can share a fingerprint, and the
+            // target can have lost the change since, so its content decides.
             let land_fingerprint = compute_land_fingerprint(repo, tip, &req.source_oid);
-            if let Some(prev_tip) = land_fingerprint
+            let batch_twin = land_fingerprint
                 .patch_id
                 .as_ref()
                 .and_then(|pid| landed_by_patch_id.get(pid))
@@ -6976,18 +6978,19 @@ impl LandQueueRegistry {
                         (Some(t1), Some(na)) => landed_by_type1.get(&(t1.clone(), na.clone())),
                         _ => None,
                     }
-                })
-            {
-                steps.push((
-                    orig_idx,
-                    StepResult::AlreadyLanded {
-                        landed_oid: prev_tip.clone(),
-                        reverted_by: None,
-                    },
-                ));
-                continue;
-            }
-            if let Some(matched) = check_already_landed_by_fingerprint(
+                });
+            if let Some(prev_tip) = batch_twin {
+                if merge_changes_nothing(&mut quarantine, &cur, &req.source_oid)? {
+                    steps.push((
+                        orig_idx,
+                        StepResult::AlreadyLanded {
+                            landed_oid: prev_tip.clone(),
+                            reverted_by: None,
+                        },
+                    ));
+                    continue;
+                }
+            } else if let Some(matched) = check_already_landed_by_fingerprint(
                 repo,
                 &target_ref,
                 land_fingerprint.patch_id.as_deref(),
@@ -6998,18 +7001,22 @@ impl LandQueueRegistry {
             .map_err(|e| LandError::Failed {
                 message: e.into_message(),
             })? {
-                if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
-                    steps.push((orig_idx, behind));
+                // A revert of that landing does not refuse this one: these are
+                // other commits, and bringing the change back is their purpose.
+                if merge_changes_nothing(&mut quarantine, &cur, &req.source_oid)? {
+                    if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
+                        steps.push((orig_idx, behind));
+                        continue;
+                    }
+                    steps.push((
+                        orig_idx,
+                        StepResult::AlreadyLanded {
+                            landed_oid: matched.landed_oid,
+                            reverted_by: None,
+                        },
+                    ));
                     continue;
                 }
-                steps.push((
-                    orig_idx,
-                    StepResult::AlreadyLanded {
-                        landed_oid: matched.landed_oid,
-                        reverted_by: matched.reverted_by,
-                    },
-                ));
-                continue;
             }
 
             if let Some(message) = batch[orig_idx].secret_refusal(target_branch) {
@@ -7886,6 +7893,20 @@ fn left_behind_step(repo: &Path, target: &str, tip: &str) -> Result<Option<StepR
         },
         tip_independent: true,
     }))
+}
+
+/// Whether the target at `cur` holds all of `source_oid` already: merging it is
+/// clean and leaves the tree as it is. A merge that cannot be made says no, and
+/// the landing that follows makes it again and reports why.
+fn merge_changes_nothing(
+    quarantine: &mut QuarantineSession,
+    cur: &str,
+    source_oid: &str,
+) -> Result<bool, LandError> {
+    match quarantine.merge_tree(cur, source_oid) {
+        Ok(MergeOutcome::Clean { tree }) => Ok(tree == quarantine.tree_of(cur)?),
+        _ => Ok(false),
+    }
 }
 
 enum StepResult {
@@ -12823,36 +12844,31 @@ mod tests {
     fn equivalent_worktree_commits_deduplicate_in_batch_and_across_batches() {
         let dir = init_repo();
         let repo = dir.path();
-        std::fs::write(
-            repo.join("calc.rs"),
-            "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x + 1\n}\n",
-        )
-        .unwrap();
-        git(repo, &["add", "calc.rs"]);
-        git(repo, &["commit", "-q", "-m", "add calc.rs"]);
-        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let source = |note: &str, sum: &str| {
+            format!(
+                "pub fn compute(x: i64) -> i64 {{\n    // {note}\n    let y = x;\n    {sum}\n}}\n"
+            )
+        };
+        let commit = |note: &str| {
+            std::fs::write(repo.join("calc.rs"), source(note, "y + 1")).unwrap();
+            git(repo, &["add", "calc.rs"]);
+            git(repo, &["commit", "-q", "-m", note]);
+            git(repo, &["rev-parse", "refs/heads/main"])
+        };
+        let old_base = commit("adds");
+        let base = commit("adds one");
 
-        // Two distinct commits with equivalent Type-1 changes (comments & formatting differ).
-        let lane_a = make_branch_commit(
-            repo,
-            "lane-dup-a",
-            "calc.rs",
-            "pub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1\n}\n",
-            &base,
-        );
-        let lane_b = make_branch_commit(
-            repo,
-            "lane-dup-b",
-            "calc.rs",
-            "// comment-only and formatting variant\npub fn unrelated() -> i64 {\n    1\n}\n\npub fn compute(\n    x: i64\n) -> i64 {\n    x * 2 /* double */ + 1\n}\n",
-            &base,
-        );
+        // The same change three times. The third starts where the comment beside
+        // it was another, so its patch-id differs and only Type-1 matches.
+        let changed = source("adds one", "y * 2 + 1");
+        let lane_a = make_branch_commit(repo, "lane-dup-a", "calc.rs", &changed, &base);
+        let lane_b = make_branch_commit(repo, "lane-dup-b", "calc.rs", &changed, &base);
         let lane_c = make_branch_commit(
             repo,
             "lane-dup-c",
             "calc.rs",
-            "pub fn unrelated() -> i64 {\n    1\n}\n\n/* third worktree */\npub fn compute(x: i64) -> i64 {\n    x * 2 + 1 // same logic\n}\n",
-            &base,
+            &source("adds", "y * 2 + 1"),
+            &old_base,
         );
         assert_ne!(lane_a, lane_b);
         assert_ne!(lane_a, lane_c);
@@ -12888,8 +12904,7 @@ mod tests {
         let landed_oid = res_a.landed_oid.clone();
 
         // 2) Cross-batch deduplication via persisted `land_identities` fingerprints.
-        let mut req_c = app_request(repo, "lane-dup-c", "main", &lane_c);
-        req_c.squash = true;
+        let req_c = app_request(repo, "lane-dup-c", "main", &lane_c);
         let res_c = registry.submit(req_c).unwrap();
         assert!(
             res_c.already_landed,
@@ -12897,6 +12912,134 @@ mod tests {
         );
         assert_eq!(res_c.landed_oid, landed_oid);
         assert_eq!(res_c.reverted_by, None);
+    }
+
+    /// A Type-1 fingerprint leaves comments out and names only the outermost
+    /// symbol, so different changes can share one. Both are landed.
+    #[test]
+    fn lanes_that_share_a_fingerprint_but_not_a_change_both_land() {
+        let source = |[doc_a, attr_a, doc_b, attr_b]: [&str; 4]| {
+            format!(
+                "pub struct Foo;\n\nimpl Foo {{\n    /// {doc_a}\n{attr_a}    pub fn a(&self) -> i64 {{\n        \
+                 1\n    }}\n\n    /// {doc_b}\n{attr_b}    pub fn b(&self) -> i64 {{\n        2\n    }}\n}}\n"
+            )
+        };
+        let inline = "    #[inline]\n";
+        let base_src = source(["First.", "", "Second.", ""]);
+        let cases = [
+            (
+                "docs",
+                source(["The first.", "", "Second.", ""]),
+                source(["First.", "", "The second.", ""]),
+                source(["The first.", "", "The second.", ""]),
+            ),
+            (
+                "attrs",
+                source(["First.", inline, "Second.", ""]),
+                source(["First.", "", "Second.", inline]),
+                source(["First.", inline, "Second.", inline]),
+            ),
+        ];
+        let dir = init_repo();
+        let repo = dir.path();
+        for (kind, src_a, src_b, both) in &cases {
+            for together in [true, false] {
+                let name = format!("{kind}-{together}");
+                let file = format!("{}.rs", name.replace('-', "_"));
+                std::fs::write(repo.join(&file), &base_src).unwrap();
+                git(repo, &["add", &file]);
+                git(repo, &["commit", "-q", "-m", "add the file"]);
+                let base = git(repo, &["rev-parse", "refs/heads/main"]);
+                let requests: Vec<LandRequest> = [("a", src_a), ("b", src_b)]
+                    .into_iter()
+                    .map(|(lane, src)| {
+                        let branch = format!("{name}-{lane}");
+                        let oid = make_branch_commit(repo, &branch, &file, src, &base);
+                        let mut req = app_request(repo, &branch, "main", &oid);
+                        req.squash = true;
+                        req
+                    })
+                    .collect();
+                // The fixture is what it says: the two lanes cannot be told
+                // apart by this key.
+                let keys: Vec<_> = requests
+                    .iter()
+                    .map(|req| compute_land_fingerprint(repo, &base, &req.source_oid))
+                    .collect();
+                assert!(keys[0].type1_hash.is_some(), "{name}");
+                assert_eq!(keys[0].type1_hash, keys[1].type1_hash, "{name}");
+                assert_eq!(keys[0].non_ast_digest, keys[1].non_ast_digest, "{name}");
+
+                let registry = Arc::new(LandQueueRegistry::with_verifier(
+                    LandQueueConfig {
+                        window: Duration::from_millis(if together { 60_000 } else { 1 }),
+                        initial_max_size: 2,
+                        ..LandQueueConfig::default()
+                    },
+                    passing_scratch_verifier(),
+                ));
+                let results = if together {
+                    submit_in_turn(&registry, requests)
+                } else {
+                    requests
+                        .into_iter()
+                        .map(|req| registry.submit(req))
+                        .collect()
+                };
+                for result in results {
+                    let landed = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(!landed.already_landed, "{name}: {landed:?}");
+                    let members = if together { 2 } else { 1 };
+                    assert_eq!(landed.telemetry.batch_members, members, "{name}");
+                }
+                assert_eq!(
+                    &std::fs::read_to_string(repo.join(&file)).unwrap(),
+                    both,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// A change that landed and was undone is not on the target. New commits
+    /// that make it again land, whether or not the undo says what it reverts.
+    #[test]
+    fn a_change_made_again_after_it_was_undone_lands() {
+        for with_git_revert in [true, false] {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig::default(),
+                passing_scratch_verifier(),
+            ));
+            let land = |branch: &str, from: &str| {
+                let oid = make_branch_commit(repo, branch, "feature.txt", "feature\n", from);
+                let mut req = app_request(repo, branch, "main", &oid);
+                req.squash = true;
+                registry.submit(req).unwrap()
+            };
+            let first = land("lane-first", &base);
+            assert!(!first.already_landed);
+            if with_git_revert {
+                git(repo, &["revert", "--no-edit", &first.landed_oid]);
+            } else {
+                git(repo, &["rm", "-q", "feature.txt"]);
+                git(repo, &["commit", "-q", "-m", "tidy up"]);
+            }
+            let undone = git(repo, &["rev-parse", "refs/heads/main"]);
+
+            let again = land("lane-again", &undone);
+            assert!(!again.already_landed, "{with_git_revert}: {again:?}");
+            assert_eq!(again.reverted_by, None);
+            assert_ne!(again.landed_oid, first.landed_oid);
+            assert_eq!(git(repo, &["show", "main:feature.txt"]), "feature");
+
+            // It is there now, so one more lane with it has nothing to land.
+            let third = land("lane-third", &undone);
+            assert!(third.already_landed, "{with_git_revert}: {third:?}");
+            assert_eq!(third.reverted_by, None);
+        }
     }
 
     /// A landing cut off after the branch moved leaves the checkout behind. The
