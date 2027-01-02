@@ -12,6 +12,7 @@
 //! - Wheel/trackpad scrollback navigation with bottom-pin guard and in-pane Find Bar.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
@@ -36,8 +37,9 @@ use gpui::{
 
 use crate::osc52::Osc52Answer;
 use crate::terminal::{
-    AbsoluteGridPoint, AbsoluteSelectionRange, CellStyle, GridPoint, HighlightKind, RgbColor,
-    StyledCell, StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    AbsoluteGridPoint, AbsoluteSelectionRange, CachedViewportSnapshot, CellStyle, GridPoint,
+    HighlightKind, RgbColor, StyledCell, TerminalPaneState, DEFAULT_BG, DEFAULT_FG,
+    SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -71,6 +73,9 @@ pub const MAX_TERMINAL_FONT_SIZE_PX: f32 = 72.0;
 
 /// Default maximum number of cached `(grapheme, style, metrics)` shaped cells.
 pub const DEFAULT_SHAPED_CELL_CACHE_CAPACITY: usize = 4_096;
+
+/// Default maximum number of cached full-row [`ShapedRow`] buffers.
+pub const DEFAULT_SHAPED_ROW_CACHE_CAPACITY: usize = 512;
 
 /// Explicit monospace typography configuration for [`TerminalPaneView`].
 #[derive(Debug, Clone, PartialEq)]
@@ -608,6 +613,435 @@ impl<V> BoundedCellCache<V> {
 
 /// Bounded cache of GPUI [`ShapedLine`] instances keyed by `(grapheme_text, CellStyle, font_id, font_size, scale_factor)`.
 pub type ShapedCellCache = BoundedCellCache<ShapedLine>;
+
+/// Cache key for a full-row shaped buffer:
+/// `(row_content_and_style_hash, font_id, font_size, scale_factor, ligatures)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapedRowKey {
+    pub content_hash: u64,
+    pub font_id: FontId,
+    pub font_size_bits: u32,
+    pub scale_factor_bits: u32,
+    pub ligatures: bool,
+}
+
+impl ShapedRowKey {
+    #[inline]
+    pub fn new(
+        content_hash: u64,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+        ligatures: bool,
+    ) -> Self {
+        Self {
+            content_hash,
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            ligatures,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShapedRowMetricsKey {
+    font_id: FontId,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+    ligatures: bool,
+}
+
+/// Bounded row-level cache with O(1) amortized second-chance clock eviction,
+/// single-lookup hits, and automatic invalidation on font, size, DPI, or ligature changes.
+pub struct BoundedRowCache<V> {
+    capacity: usize,
+    active_metrics: Option<ShapedRowMetricsKey>,
+    entries: HashMap<ShapedRowKey, (V, bool)>,
+    order: VecDeque<ShapedRowKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    invalidations: u64,
+}
+
+impl<V> BoundedRowCache<V> {
+    /// Creates a bounded row cache with `capacity.max(1)` maximum entries.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            active_metrics: None,
+            entries: HashMap::with_capacity(capacity.min(512)),
+            order: VecDeque::with_capacity(capacity.min(512)),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn stats(&self) -> ShapedCellCacheStats {
+        ShapedCellCacheStats {
+            entries: self.entries.len(),
+            capacity: self.capacity,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            invalidations: self.invalidations,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Synchronizes the cache with the active `(font_id, font_size_px, scale_factor, ligatures)`.
+    ///
+    /// Clears all cached entries and increments `invalidations` whenever any of those
+    /// parameters change from a previously recorded value.
+    pub fn sync_metrics(
+        &mut self,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+        ligatures: bool,
+    ) -> bool {
+        let next = ShapedRowMetricsKey {
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            ligatures,
+        };
+        match self.active_metrics {
+            Some(prev) if prev == next => false,
+            Some(_) => {
+                self.clear();
+                self.active_metrics = Some(next);
+                self.invalidations += 1;
+                true
+            }
+            None => {
+                self.active_metrics = Some(next);
+                false
+            }
+        }
+    }
+
+    /// Returns a cached value for `key` with a single hash lookup on hits when below capacity,
+    /// or computes and inserts it via `build`, evicting one cold entry if at capacity.
+    pub fn get_or_insert_with<F>(&mut self, key: ShapedRowKey, build: F) -> &V
+    where
+        F: FnOnce() -> V,
+    {
+        if self.entries.len() < self.capacity {
+            return match self.entries.entry(key) {
+                Entry::Occupied(occ) => {
+                    self.hits += 1;
+                    let entry = occ.into_mut();
+                    entry.1 = true;
+                    &entry.0
+                }
+                Entry::Vacant(vac) => {
+                    self.misses += 1;
+                    let val = build();
+                    self.order.push_back(key);
+                    &vac.insert((val, true)).0
+                }
+            };
+        }
+
+        if self.entries.contains_key(&key) {
+            self.hits += 1;
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("verified row key exists in cache");
+            entry.1 = true;
+            return &entry.0;
+        }
+
+        self.misses += 1;
+        self.evict_one();
+        let val = build();
+        self.order.push_back(key);
+        match self.entries.entry(key) {
+            Entry::Occupied(occ) => {
+                let entry = occ.into_mut();
+                *entry = (val, true);
+                &entry.0
+            }
+            Entry::Vacant(vac) => &vac.insert((val, true)).0,
+        }
+    }
+
+    fn evict_one(&mut self) {
+        while let Some(candidate) = self.order.pop_front() {
+            let should_evict = match self.entries.get_mut(&candidate) {
+                Some((_, used)) if *used => {
+                    *used = false;
+                    false
+                }
+                Some(_) => true,
+                None => continue,
+            };
+            if should_evict {
+                self.entries.remove(&candidate);
+                self.evictions += 1;
+                return;
+            } else {
+                self.order.push_back(candidate);
+            }
+        }
+    }
+}
+
+/// Column-anchored [`ShapedLine`] segment belonging to a [`ShapedRow`].
+///
+/// Pure-ASCII rows contain exactly one segment covering the entire row (1 `ShapedLine::paint()`
+/// call). Rows containing wide CJK, ZWJ emoji, combining marks, or non-ASCII fallback glyphs
+/// split at non-ASCII column anchors so subsequent ASCII columns remain locked to exact
+/// `cell_origin()` coordinates.
+#[derive(Clone, Debug)]
+pub struct AnchoredShapedSegment {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub shaped: ShapedLine,
+}
+
+/// Cached shaped representation of a single visible terminal row.
+#[derive(Clone, Debug, Default)]
+pub struct ShapedRow {
+    pub segments: Vec<AnchoredShapedSegment>,
+}
+
+impl ShapedRow {
+    /// Number of `ShapedLine::paint()` calls required to render this row.
+    #[inline]
+    pub fn paint_call_count(&self) -> usize {
+        self.segments.len()
+    }
+}
+
+/// Bounded cache of full-row [`ShapedRow`] buffers keyed by [`ShapedRowKey`].
+pub type ShapedRowCache = BoundedRowCache<ShapedRow>;
+
+/// Pre-shaping plan for one column-anchored segment of a terminal row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapedRowSegmentSpec {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub text: String,
+    /// Contiguous `(byte_len, CellStyle)` spans summing to `text.len()`.
+    pub runs: Vec<(usize, CellStyle)>,
+    pub is_ascii_only: bool,
+}
+
+const PLAIN_SPACE_STYLE: CellStyle = CellStyle {
+    fg: DEFAULT_FG,
+    bold: false,
+    italic: false,
+    dim: false,
+    underline: false,
+    undercurl: false,
+    strikeout: false,
+};
+
+#[inline]
+fn is_plain_ascii_cell(cell: &StyledCell) -> bool {
+    !cell.is_wide && cell.text.len() == 1 && cell.text.is_ascii()
+}
+
+#[inline]
+fn style_can_absorb_blank_spaces(style: CellStyle) -> bool {
+    !style.underline && !style.undercurl && !style.strikeout && !style.bold && !style.italic
+}
+
+/// Plans how a terminal row's occupied [`StyledCell`]s are packed into multi-run
+/// [`ShapedRowSegmentSpec`] segments.
+///
+/// - A pure-ASCII row (even with many ANSI color/style transitions and interior spaces)
+///   produces **1 segment** covering the entire row.
+/// - Any wide CJK, ZWJ emoji, combining-mark, or non-ASCII fallback cell is isolated at its
+///   exact `cell.col` anchor so proportional fallback advances cannot drift subsequent ASCII
+///   columns out of alignment with selection, search, or cursor quads.
+pub fn build_row_shaping_plan(cells: &[StyledCell]) -> Vec<ShapedRowSegmentSpec> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+
+    let mut segments: Vec<ShapedRowSegmentSpec> = Vec::with_capacity(1);
+    let mut cur_ascii: Option<ShapedRowSegmentSpec> = None;
+
+    for cell in cells {
+        if is_plain_ascii_cell(cell) {
+            match cur_ascii.as_mut() {
+                Some(seg) => {
+                    let expected_col = seg.start_col + seg.col_len;
+                    if cell.col > expected_col {
+                        let gap = cell.col - expected_col;
+                        for _ in 0..gap {
+                            seg.text.push(' ');
+                        }
+                        if let Some(last_run) = seg.runs.last_mut() {
+                            if style_can_absorb_blank_spaces(last_run.1) {
+                                last_run.0 += gap;
+                            } else {
+                                seg.runs.push((gap, PLAIN_SPACE_STYLE));
+                            }
+                        } else {
+                            seg.runs.push((gap, PLAIN_SPACE_STYLE));
+                        }
+                        seg.col_len += gap;
+                    }
+                    seg.text.push_str(&cell.text);
+                    seg.col_len += 1;
+                    if let Some(last_run) = seg.runs.last_mut() {
+                        if last_run.1 == cell.style {
+                            last_run.0 += cell.text.len();
+                        } else {
+                            seg.runs.push((cell.text.len(), cell.style));
+                        }
+                    } else {
+                        seg.runs.push((cell.text.len(), cell.style));
+                    }
+                }
+                None => {
+                    let mut text = String::with_capacity(32);
+                    text.push_str(&cell.text);
+                    cur_ascii = Some(ShapedRowSegmentSpec {
+                        start_col: cell.col,
+                        col_len: 1,
+                        text,
+                        runs: vec![(cell.text.len(), cell.style)],
+                        is_ascii_only: true,
+                    });
+                }
+            }
+        } else {
+            if let Some(seg) = cur_ascii.take() {
+                segments.push(seg);
+            }
+            segments.push(ShapedRowSegmentSpec {
+                start_col: cell.col,
+                col_len: if cell.is_wide { 2 } else { 1 },
+                text: cell.text.clone(),
+                runs: vec![(cell.text.len(), cell.style)],
+                is_ascii_only: false,
+            });
+        }
+    }
+
+    if let Some(seg) = cur_ascii.take() {
+        segments.push(seg);
+    }
+
+    segments
+}
+
+/// Shapes a visible terminal row into a cached [`ShapedRow`] using GPUI's [`WindowTextSystem`].
+///
+/// - Pure-ASCII rows invoke `WindowTextSystem::shape_line()` **once** with contiguous
+///   `Vec<TextRun>` spans and `FontFeatures::disable_ligatures()` when `ligatures` is `false`.
+/// - Rows with wide CJK, ZWJ emoji, combining marks, or non-ASCII fallback glyphs split at
+///   non-ASCII column anchors.
+/// - As an additional column-alignment safeguard, if a multi-column ASCII segment's shaped
+///   advance drifts from `col_len * cell_w` beyond tolerance, it falls back to column-anchored
+///   per-cell shaping so selection and cursor quads never misalign.
+pub fn shape_terminal_row(
+    text_system: &WindowTextSystem,
+    base_font: &Font,
+    font_size: Pixels,
+    cell_w: f32,
+    cells: &[StyledCell],
+    ligatures: bool,
+) -> ShapedRow {
+    let plan = build_row_shaping_plan(cells);
+    if plan.is_empty() {
+        return ShapedRow::default();
+    }
+
+    let mut segments = Vec::with_capacity(plan.len());
+    let drift_tolerance = (cell_w * 0.45).max(1.0);
+
+    for spec in plan {
+        let seg_ligatures = ligatures && spec.is_ascii_only && spec.col_len > 1;
+        let text_runs: Vec<TextRun> = spec
+            .runs
+            .iter()
+            .map(|&(byte_len, style)| {
+                build_cell_text_run_with_ligatures(base_font, style, byte_len, seg_ligatures)
+            })
+            .collect();
+        let shaped = text_system.shape_line(
+            SharedString::from(spec.text.clone()),
+            font_size,
+            &text_runs,
+            None,
+        );
+
+        // Column-alignment safeguard: verify multi-column ASCII advance stays locked to `cell_w`.
+        let expected_w = spec.col_len as f32 * cell_w;
+        let drifted = spec.is_ascii_only
+            && spec.col_len > 1
+            && cell_w.is_finite()
+            && cell_w > 0.0
+            && (f32::from(shaped.width()) - expected_w).abs() > drift_tolerance;
+
+        if drifted {
+            let mut byte_offset = 0usize;
+            for (run_len, style) in &spec.runs {
+                let slice = &spec.text[byte_offset..byte_offset + *run_len];
+                for (i, ch) in slice.char_indices() {
+                    if ch != ' ' || style.underline || style.strikeout {
+                        let col = spec.start_col + byte_offset + i;
+                        let mut ch_buf = [0u8; 4];
+                        let ch_str = ch.encode_utf8(&mut ch_buf);
+                        let run = build_cell_text_run_with_ligatures(
+                            base_font,
+                            *style,
+                            ch_str.len(),
+                            false,
+                        );
+                        let cell_shaped = text_system.shape_line(
+                            SharedString::from(ch_str.to_owned()),
+                            font_size,
+                            &[run],
+                            None,
+                        );
+                        segments.push(AnchoredShapedSegment {
+                            start_col: col,
+                            col_len: 1,
+                            shaped: cell_shaped,
+                        });
+                    }
+                }
+                byte_offset += *run_len;
+            }
+        } else {
+            segments.push(AnchoredShapedSegment {
+                start_col: spec.start_col,
+                col_len: spec.col_len,
+                shaped,
+            });
+        }
+    }
+
+    ShapedRow { segments }
+}
 
 /// Converts viewport pixel bounds and measured floating-point cell metrics into `(rows, cols)`.
 ///
@@ -1861,11 +2295,14 @@ fn plan_sync_expiry(
 }
 
 /// GPUI view owning a `TerminalPaneState`, explicit monospace font configuration,
-/// bounded shaped-cell cache, focus handle, and PTY write/resize callbacks.
+/// cached resolved [`Font`] and [`MeasuredCellMetrics`], bounded row-level [`ShapedRowCache`],
+/// focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
     font_config: TerminalFontConfig,
-    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
+    cached_base_font: Font,
+    cached_metrics: Option<MeasuredCellMetrics>,
+    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     focus_handle: FocusHandle,
     focus_subscriptions: Vec<Subscription>,
     pty_write: PtyWriteCallback,
@@ -1991,11 +2428,14 @@ impl TerminalPaneView {
             })
             .detach();
         }
+        let cached_base_font = font_config.to_gpui_font();
         let mut view = Self {
             state,
             font_config,
-            shaped_cell_cache: Rc::new(RefCell::new(ShapedCellCache::new(
-                DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+            cached_base_font,
+            cached_metrics: None,
+            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new(
+                DEFAULT_SHAPED_ROW_CACHE_CAPACITY,
             ))),
             focus_handle: cx.focus_handle(),
             focus_subscriptions: Vec::new(),
@@ -2068,25 +2508,33 @@ impl TerminalPaneView {
         &self.font_config
     }
 
-    /// Updates the active monospace font configuration, clears cached shaped cells,
-    /// and schedules a repaint so metrics and grid dimensions re-measure immediately.
+    /// Updates the active monospace font configuration, rebuilds the cached [`Font`],
+    /// invalidates cached metrics and shaped rows, and schedules a repaint.
     pub fn set_font_config(&mut self, font_config: TerminalFontConfig, cx: &mut Context<Self>) {
         if self.font_config != font_config {
             self.font_config = font_config;
-            self.shaped_cell_cache.borrow_mut().clear();
+            self.cached_base_font = self.font_config.to_gpui_font();
+            self.cached_metrics = None;
+            self.shaped_row_cache.borrow_mut().clear();
             cx.notify();
         }
     }
 
     /// Updates the terminal font size in logical pixels, invalidating cached glyphs.
     pub fn set_font_size_px(&mut self, font_size_px: f32, cx: &mut Context<Self>) {
-        let next = TerminalFontConfig::new(self.font_config.family.clone(), font_size_px);
+        let next = TerminalFontConfig::new(self.font_config.family.clone(), font_size_px)
+            .with_ligatures(self.font_config.ligatures);
         self.set_font_config(next, cx);
     }
 
-    /// Returns current shaped-cell cache diagnostics.
+    /// Returns current row-level shaped-line cache diagnostics.
+    pub fn shaped_row_cache_stats(&self) -> ShapedCellCacheStats {
+        self.shaped_row_cache.borrow().stats()
+    }
+
+    /// Returns current shaped cache diagnostics (delegates to the row-level cache).
     pub fn shaped_cell_cache_stats(&self) -> ShapedCellCacheStats {
-        self.shaped_cell_cache.borrow().stats()
+        self.shaped_row_cache.borrow().stats()
     }
 
     fn apply_measured_metrics_and_resize(
@@ -2095,10 +2543,12 @@ impl TerminalPaneView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.shaped_cell_cache.borrow_mut().sync_metrics(
+        self.cached_metrics = Some(metrics);
+        self.shaped_row_cache.borrow_mut().sync_metrics(
             metrics.font_id,
             metrics.font_size_px,
             metrics.scale_factor,
+            self.font_config.ligatures,
         );
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2732,7 +3182,10 @@ impl Render for TerminalPaneView {
             view: view_entity,
             state: Arc::clone(&self.state),
             font_config: self.font_config.clone(),
-            shaped_cell_cache: Rc::clone(&self.shaped_cell_cache),
+            base_font: self.cached_base_font.clone(),
+            cached_metrics: self.cached_metrics,
+            last_bounds: self.last_bounds,
+            shaped_row_cache: Rc::clone(&self.shaped_row_cache),
             focus_handle: self.focus_handle.clone(),
         };
 
@@ -2961,12 +3414,15 @@ pub struct TerminalGridElement {
     view: Entity<TerminalPaneView>,
     state: Arc<Mutex<TerminalPaneState>>,
     font_config: TerminalFontConfig,
-    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
+    base_font: Font,
+    cached_metrics: Option<MeasuredCellMetrics>,
+    last_bounds: Bounds<Pixels>,
+    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     focus_handle: FocusHandle,
 }
 
 pub struct TerminalGridPrepaint {
-    snapshot: StyledViewportSnapshot,
+    snapshot: CachedViewportSnapshot,
     base_font: Font,
     metrics: MeasuredCellMetrics,
     ime_preedit: String,
@@ -3006,25 +3462,40 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let base_font = self.font_config.to_gpui_font();
-        let font_size = px(self.font_config.font_size_px);
+        let font_size_px = self.font_config.font_size_px;
         let scale_factor = window.scale_factor();
-        let metrics = measure_monospace_cell_metrics(
-            window.text_system(),
-            &base_font,
-            font_size,
-            scale_factor,
-        );
+        let (metrics, metrics_changed) = match self.cached_metrics {
+            Some(cached)
+                if cached.font_size_px.to_bits() == font_size_px.to_bits()
+                    && cached.scale_factor.to_bits() == scale_factor.to_bits() =>
+            {
+                (cached, false)
+            }
+            _ => (
+                measure_monospace_cell_metrics(
+                    window.text_system(),
+                    &self.base_font,
+                    px(font_size_px),
+                    scale_factor,
+                ),
+                true,
+            ),
+        };
 
-        self.view.update(cx, |view, cx| {
-            view.apply_measured_metrics_and_resize(metrics, bounds, cx);
-        });
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if metrics_changed || bounds != self.last_bounds {
+            self.view.update(cx, |view, cx| {
+                view.apply_measured_metrics_and_resize(metrics, bounds, cx);
+            });
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = state.cached_viewport_snapshot();
+        let ime_preedit = state.ime.preedit.clone();
         TerminalGridPrepaint {
-            snapshot: state.styled_viewport_snapshot(),
-            base_font,
+            snapshot,
+            base_font: self.base_font.clone(),
             metrics,
-            ime_preedit: state.ime.preedit.clone(),
+            ime_preedit,
         }
     }
 
@@ -3083,49 +3554,45 @@ impl Element for TerminalGridElement {
             window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
         }
 
-        // 5. Cached glyph placement locked to exact (col * cell_w, row * cell_h) origins.
-        //    When ligatures are disabled, shapes per cell; when enabled, groups contiguous
-        //    same-style narrow ASCII cells into multi-cell runs with OpenType calt/liga
-        //    while keeping wide emoji/CJK/fallback boundaries column-locked.
+        // 5. Row-level cached ShapedLine painting (at most 1 ShapedLine::paint() call per
+        //    pure-ASCII row, with column-anchored segments for wide CJK/emoji/combining rows).
         {
             let ligatures = self.font_config.ligatures;
-            let mut cache = self.shaped_cell_cache.borrow_mut();
+            let mut cache = self.shaped_row_cache.borrow_mut();
             cache.sync_metrics(
                 prepaint.metrics.font_id,
                 prepaint.metrics.font_size_px,
                 prepaint.metrics.scale_factor,
+                ligatures,
             );
             for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
                 if row.cells.is_empty() {
                     continue;
                 }
-                for run_group in group_row_shaping_runs(&row.cells, ligatures) {
+                let key = ShapedRowKey::new(
+                    row.content_hash,
+                    prepaint.metrics.font_id,
+                    prepaint.metrics.font_size_px,
+                    prepaint.metrics.scale_factor,
+                    ligatures,
+                );
+                let shaped_row = cache.get_or_insert_with(key, || {
+                    shape_terminal_row(
+                        window.text_system(),
+                        &prepaint.base_font,
+                        font_size,
+                        cell_w,
+                        &row.cells,
+                        ligatures,
+                    )
+                });
+                for segment in &shaped_row.segments {
                     let origin =
-                        cell_origin(bounds.origin, run_group.start_col, row_idx, cell_w, cell_h);
-                    let run_ligatures = ligatures && run_group.col_len > 1;
-                    let key = ShapedCellKey::with_ligatures(
-                        SharedString::from(run_group.text.clone()),
-                        run_group.style,
-                        prepaint.metrics.font_id,
-                        prepaint.metrics.font_size_px,
-                        prepaint.metrics.scale_factor,
-                        run_ligatures,
-                    );
-                    let shaped = cache.get_or_insert_with(key, || {
-                        let run = build_cell_text_run_with_ligatures(
-                            &prepaint.base_font,
-                            run_group.style,
-                            run_group.text.len(),
-                            run_ligatures,
-                        );
-                        window.text_system().shape_line(
-                            SharedString::from(run_group.text.clone()),
-                            font_size,
-                            &[run],
-                            None,
-                        )
-                    });
-                    let _ = shaped.paint(origin, px(cell_h), TextAlign::Left, None, window, cx);
+                        cell_origin(bounds.origin, segment.start_col, row_idx, cell_w, cell_h);
+                    let _ =
+                        segment
+                            .shaped
+                            .paint(origin, px(cell_h), TextAlign::Left, None, window, cx);
                 }
             }
         }
@@ -3187,9 +3654,6 @@ impl Element for TerminalGridElement {
         if probe_running {
             window.request_animation_frame();
         }
-
-        // Keep prepaint.snapshot.a11y live for accessibility inspection.
-        let _ = prepaint.snapshot.a11y.cursor_row_1based;
     }
 
     fn a11y_role(&self) -> Option<A11yRole> {
@@ -4707,5 +5171,258 @@ mod tests {
             ImeCommitAction::WriteToPty("日本語".as_bytes().to_vec())
         );
         assert_eq!(state.display_offset(), 0);
+    }
+
+    #[test]
+    fn row_shaping_packs_multicolor_ascii_row_into_single_paint_call() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+        let mut pane = TerminalPaneState::new(4, 80, false, Some(200));
+        // Pure-ASCII row with multiple ANSI colors, bold, underline, and interior spaces.
+        pane.feed(
+            b"\x1b[31mRED\x1b[0m  \x1b[1;32mGREEN\x1b[0m  \x1b[4;34mBLUE\x1b[0m  \x1b[38;2;255;128;0mRGB\x1b[0m",
+        );
+        let snap = pane.cached_viewport_snapshot();
+        let row = &snap.rows[0];
+
+        let plan = build_row_shaping_plan(&row.cells);
+        assert_eq!(
+            plan.len(),
+            1,
+            "pure-ASCII multi-color row must pack into 1 segment"
+        );
+        assert!(plan[0].is_ascii_only);
+        assert_eq!(plan[0].start_col, 0);
+        assert_eq!(plan[0].text, "RED  GREEN  BLUE  RGB");
+        // Verify blank spaces after underlined "BLUE" do NOT inherit underline.
+        let total_run_bytes: usize = plan[0].runs.iter().map(|(len, _)| *len).sum();
+        assert_eq!(total_run_bytes, plan[0].text.len());
+        let mut offset = 0usize;
+        for (len, style) in &plan[0].runs {
+            let slice = &plan[0].text[offset..offset + *len];
+            if slice.trim().is_empty() {
+                assert!(
+                    !style.underline && !style.strikeout,
+                    "blank gap '{slice}' must not inherit text decoration"
+                );
+            }
+            offset += *len;
+        }
+
+        let shaped_row = shape_terminal_row(
+            &window_text_system,
+            &base_font,
+            font_size,
+            metrics.cell_width_px,
+            &row.cells,
+            false,
+        );
+        assert_eq!(
+            shaped_row.paint_call_count(),
+            1,
+            "pure-ASCII multi-color row must submit exactly 1 ShapedLine::paint() call"
+        );
+    }
+
+    #[test]
+    fn row_cache_reuses_unchanged_rows_with_zero_reshaping_and_invalidates_cleanly() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+        let mut pane = TerminalPaneState::new(8, 60, false, Some(200));
+        for r in 0..8 {
+            pane.feed(
+                format!("\x1b[{};1H\x1b[32mline-{r:02}\x1b[0m static content", r + 1).as_bytes(),
+            );
+        }
+
+        let mut cache = ShapedRowCache::new(64);
+        cache.sync_metrics(
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+            false,
+        );
+
+        // Frame 1 (cold): shapes all 8 rows once.
+        let mut shape_calls = 0usize;
+        let snap1 = pane.cached_viewport_snapshot();
+        for row in &snap1.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(shape_calls, 8);
+        assert_eq!(cache.stats().misses, 8);
+        assert_eq!(cache.stats().hits, 0);
+
+        // Frame 2 (unchanged): zero shape_line() calls, 100% cache hits.
+        let snap2 = pane.cached_viewport_snapshot();
+        assert_eq!(snap2.dirty_row_count, 0);
+        for row in &snap2.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(
+            shape_calls, 8,
+            "unchanged frame must perform zero re-shaping"
+        );
+        assert_eq!(cache.stats().hits, 8);
+
+        // Frame 3 (incremental update to bottom row only): only 1 shape_line() call.
+        pane.feed(b"\x1b[8;1H\x1b[33mline-07\x1b[0m progress 42%");
+        let snap3 = pane.cached_viewport_snapshot();
+        assert_eq!(snap3.dirty_row_count, 1);
+        for row in &snap3.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(shape_calls, 9, "only the single dirty row should re-shape");
+        assert_eq!(cache.stats().hits, 15);
+
+        // Invalidation checks: ligature toggle, DPI scale, font size, font ID.
+        assert!(cache.sync_metrics(
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+            true
+        ));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().invalidations, 1);
+
+        assert!(cache.sync_metrics(metrics.font_id, metrics.font_size_px, 2.0, true));
+        assert_eq!(cache.stats().invalidations, 2);
+
+        assert!(cache.sync_metrics(metrics.font_id, metrics.font_size_px + 2.0, 2.0, true));
+        assert_eq!(cache.stats().invalidations, 3);
+
+        assert!(cache.sync_metrics(
+            FontId(metrics.font_id.0 + 1),
+            metrics.font_size_px + 2.0,
+            2.0,
+            true
+        ));
+        assert_eq!(cache.stats().invalidations, 4);
+    }
+
+    #[test]
+    fn mixed_ascii_cjk_zwj_emoji_and_combining_marks_maintain_column_alignment() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+        let cell_w = metrics.cell_width_px;
+        let cell_h = metrics.cell_height_px;
+        let origin = point(px(12.0), px(24.0));
+
+        let mut pane = TerminalPaneState::new(4, 60, false, Some(200));
+        // Enable Mode 2027 grapheme clustering for ZWJ emoji parity.
+        pane.feed(b"\x1b[?2027h");
+        pane.feed("abc 世 def 👨‍👩‍👧‍👦 ghi e\u{0301} jkl".as_bytes());
+        let snap = pane.cached_viewport_snapshot();
+        let row = &snap.rows[0];
+
+        let shaped_row = shape_terminal_row(
+            &window_text_system,
+            &base_font,
+            font_size,
+            cell_w,
+            &row.cells,
+            false,
+        );
+
+        // Verify exact column anchors for every segment:
+        // "abc" (col 0..3), "世" (col 4..6), "def" (col 7..10),
+        // "👨‍👩‍👧‍👦" (col 11..13), "ghi" (col 14..17), "e\u{0301}" (col 18..19), "jkl" (col 20..23)
+        let anchors: Vec<(usize, usize)> = shaped_row
+            .segments
+            .iter()
+            .map(|s| (s.start_col, s.col_len))
+            .collect();
+        assert_eq!(
+            anchors,
+            vec![(0, 3), (4, 2), (7, 3), (11, 2), (14, 3), (18, 1), (20, 3)]
+        );
+
+        // Every ASCII segment's origin matches cell_origin() and its advance width matches col_len * cell_w.
+        for seg in &shaped_row.segments {
+            let seg_origin = cell_origin(origin, seg.start_col, 0, cell_w, cell_h);
+            assert!(
+                (f32::from(seg_origin.x) - (12.0 + seg.start_col as f32 * cell_w)).abs() < 1e-4
+            );
+            if seg.col_len == 3 {
+                let expected_w = seg.col_len as f32 * cell_w;
+                let actual_w = f32::from(seg.shaped.width());
+                assert!(
+                    (actual_w - expected_w).abs() <= (cell_w * 0.45).max(1.0),
+                    "ASCII segment at col {} drifted: actual={actual_w:.3}px expected={expected_w:.3}px",
+                    seg.start_col
+                );
+            }
+        }
     }
 }

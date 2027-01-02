@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::terminal::TerminalPaneState;
 use crate::view::{
     build_cell_text_run, build_cell_text_run_with_ligatures, group_row_shaping_runs,
-    measure_monospace_cell_metrics, ShapedCellCache, ShapedCellKey, TerminalFontConfig,
-    DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+    measure_monospace_cell_metrics, shape_terminal_row, ShapedCellCache, ShapedCellKey,
+    ShapedRowCache, ShapedRowKey, TerminalFontConfig, DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+    DEFAULT_SHAPED_ROW_CACHE_CAPACITY,
 };
 
 /// Full distribution spread for a metric across repeated runs.
@@ -826,6 +827,187 @@ pub fn run_per_cell_shaping_bench_with_ligatures(
     }
 }
 
+/// Stage 1 full-row `ShapedLine` cache and dirty-row tracking benchmark report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowShapingBenchReport {
+    pub frames: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub ligatures: bool,
+    pub font_family: String,
+    pub font_size_px: f32,
+    pub measured_cell_width_px: f32,
+    pub measured_cell_height_px: f32,
+    pub cold_full_screen_ms: f64,
+    pub incremental_dirty_p50_ms: f64,
+    pub incremental_dirty_p95_ms: f64,
+    pub dirty_rows_per_incremental_frame: usize,
+    pub row_cache_entries: usize,
+    pub row_cache_capacity: usize,
+    pub row_cache_hits: u64,
+    pub row_cache_misses: u64,
+    pub row_cache_evictions: u64,
+    pub row_cache_hit_rate: f64,
+    pub paint_calls_per_ascii_frame: usize,
+    pub legacy_per_cell_paint_calls_per_frame: usize,
+    pub paint_call_reduction_ratio: f64,
+}
+
+fn build_multicolor_ascii_frame(cols: usize, rows: usize) -> String {
+    let mut out = String::with_capacity(rows * (cols + 32));
+    for r in 0..rows {
+        out.push_str(&format!("\x1b[{};1H", r + 1));
+        for c in 0..cols {
+            if c % 10 == 0 {
+                let color = 31 + ((r + c / 10) % 6);
+                out.push_str(&format!("\x1b[{color}m"));
+            }
+            let ch = (b'a' + ((r * 7 + c) % 26) as u8) as char;
+            out.push(ch);
+        }
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+/// Benchmarks full-row `ShapedLine` caching with dirty-row tracking across a cold
+/// full-screen multi-color ASCII frame followed by `frames` incremental frames where
+/// only the bottom 2 rows change while upper rows remain static.
+pub fn run_row_shaping_bench(
+    frames: usize,
+    cols: usize,
+    rows: usize,
+    ligatures: bool,
+) -> RowShapingBenchReport {
+    let frames = frames.max(2);
+    let platform = gpui_platform::current_platform(true);
+    let text_system = Arc::new(TextSystem::new(platform.text_system()));
+    let window_text_system = WindowTextSystem::new(text_system);
+
+    let font_cfg = TerminalFontConfig::default().with_ligatures(ligatures);
+    let base_font = font_cfg.to_gpui_font();
+    let font_size = px(font_cfg.font_size_px);
+    let metrics = measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+    let mut pane = TerminalPaneState::new(rows, cols, true, None);
+    pane.set_cell_metrics(metrics.cell_width_px, metrics.cell_height_px);
+    let mut cache = ShapedRowCache::new(DEFAULT_SHAPED_ROW_CACHE_CAPACITY);
+    cache.sync_metrics(
+        metrics.font_id,
+        metrics.font_size_px,
+        metrics.scale_factor,
+        ligatures,
+    );
+
+    // Frame 0: Cold full-screen multi-color ASCII frame.
+    let initial_seq = build_multicolor_ascii_frame(cols, rows);
+    let _ = pane.feed(initial_seq.as_bytes());
+    let t0 = Instant::now();
+    let snap0 = pane.cached_viewport_snapshot();
+    let mut paint_calls_per_ascii_frame = 0usize;
+    let mut legacy_per_cell_paint_calls_per_frame = 0usize;
+    for row in &snap0.rows {
+        if row.cells.is_empty() {
+            continue;
+        }
+        legacy_per_cell_paint_calls_per_frame += row.cells.len();
+        let key = ShapedRowKey::new(
+            row.content_hash,
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+            ligatures,
+        );
+        let shaped_row = cache.get_or_insert_with(key, || {
+            shape_terminal_row(
+                &window_text_system,
+                &base_font,
+                font_size,
+                metrics.cell_width_px,
+                &row.cells,
+                ligatures,
+            )
+        });
+        paint_calls_per_ascii_frame += shaped_row.paint_call_count();
+    }
+    let cold_full_screen_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+
+    // Frames 1..frames: Incremental output updating only the bottom 2 rows.
+    let dirty_target_rows = rows.min(2);
+    let mut incremental_times_ms = Vec::with_capacity(frames);
+    let mut last_dirty_count = 0usize;
+    for idx in 0..frames {
+        let mut update = String::with_capacity(dirty_target_rows * (cols + 24));
+        for offset in 0..dirty_target_rows {
+            let row_1based = rows - offset;
+            let color = 31 + ((idx + offset) % 6);
+            update.push_str(&format!(
+                "\x1b[{row_1based};1H\x1b[{color}mframe={idx:04} row={row_1based:02} status=running\x1b[0m\x1b[K"
+            ));
+        }
+        let _ = pane.feed(update.as_bytes());
+
+        let t_inc = Instant::now();
+        let snap = pane.cached_viewport_snapshot();
+        last_dirty_count = snap.dirty_row_count;
+        for row in &snap.rows {
+            if row.cells.is_empty() {
+                continue;
+            }
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                ligatures,
+            );
+            let _shaped_row = cache.get_or_insert_with(key, || {
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    ligatures,
+                )
+            });
+        }
+        incremental_times_ms.push(t_inc.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    incremental_times_ms.sort_by(|a, b| a.total_cmp(b));
+    let stats = cache.stats();
+    let paint_call_reduction_ratio = if paint_calls_per_ascii_frame > 0 {
+        round4(legacy_per_cell_paint_calls_per_frame as f64 / paint_calls_per_ascii_frame as f64)
+    } else {
+        0.0
+    };
+
+    RowShapingBenchReport {
+        frames,
+        cols,
+        rows,
+        ligatures,
+        font_family: font_cfg.family.to_string(),
+        font_size_px: font_cfg.font_size_px,
+        measured_cell_width_px: metrics.cell_width_px,
+        measured_cell_height_px: metrics.cell_height_px,
+        cold_full_screen_ms,
+        incremental_dirty_p50_ms: round4(percentile_sorted(&incremental_times_ms, 0.50)),
+        incremental_dirty_p95_ms: round4(percentile_sorted(&incremental_times_ms, 0.95)),
+        dirty_rows_per_incremental_frame: last_dirty_count,
+        row_cache_entries: stats.entries,
+        row_cache_capacity: stats.capacity,
+        row_cache_hits: stats.hits,
+        row_cache_misses: stats.misses,
+        row_cache_evictions: stats.evictions,
+        row_cache_hit_rate: round4(stats.hit_rate()),
+        paint_calls_per_ascii_frame,
+        legacy_per_cell_paint_calls_per_frame,
+        paint_call_reduction_ratio,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,6 +1078,38 @@ mod tests {
             report.cache_hit_rate * 100.0,
             report.cache_entries,
             report.cache_capacity,
+        );
+    }
+
+    #[test]
+    fn stage1_dirty_row_shaping_benchmark_reports_cache_hits_and_paint_call_reduction() {
+        let report = run_row_shaping_bench(30, 80, 24, false);
+        assert!(report.measured_cell_width_px > 1.0);
+        assert!(report.row_cache_entries <= report.row_cache_capacity);
+        assert_eq!(
+            report.paint_calls_per_ascii_frame, 24,
+            "80x24 multi-color ASCII frame must submit exactly 24 ShapedLine::paint() calls"
+        );
+        assert_eq!(report.legacy_per_cell_paint_calls_per_frame, 80 * 24);
+        assert!(report.paint_call_reduction_ratio >= 80.0);
+        assert_eq!(report.dirty_rows_per_incremental_frame, 2);
+        assert!(
+            report.row_cache_hit_rate >= 0.85,
+            "expected >=85% row cache hit rate on 2-dirty-row incremental output, got {:.4}",
+            report.row_cache_hit_rate
+        );
+        eprintln!(
+            "Stage 1 row shaping bench (80x24 x {} frames): cold={:.3}ms inc_p50={:.3}ms inc_p95={:.3}ms paint_calls={}/{} ({:.1}x reduction) row_hit_rate={:.2}% entries={}/{}",
+            report.frames,
+            report.cold_full_screen_ms,
+            report.incremental_dirty_p50_ms,
+            report.incremental_dirty_p95_ms,
+            report.paint_calls_per_ascii_frame,
+            report.legacy_per_cell_paint_calls_per_frame,
+            report.paint_call_reduction_ratio,
+            report.row_cache_hit_rate * 100.0,
+            report.row_cache_entries,
+            report.row_cache_capacity,
         );
     }
 }
