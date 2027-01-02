@@ -61,6 +61,7 @@ pub enum Notice {
         index: i32,
         count: u32,
         range: Option<Range>,
+        invalid: bool,
     },
 }
 
@@ -788,15 +789,23 @@ impl Pane {
         case_sensitive: bool,
         backwards: bool,
         incremental: bool,
+        regex: bool,
+        whole_word: bool,
         now: f64,
     ) {
         let Found {
             index,
             count,
             range: found,
-        } = self
-            .term
-            .find(query, case_sensitive, backwards, incremental);
+            invalid,
+        } = self.term.find(
+            query,
+            case_sensitive,
+            backwards,
+            incremental,
+            regex,
+            whole_word,
+        );
         if let Some((row, ..)) = found {
             self.view
                 .reveal_line(&self.term, row as i32 - self.history());
@@ -806,6 +815,7 @@ impl Pane {
             index,
             count,
             range: found.map(range),
+            invalid,
         });
     }
 

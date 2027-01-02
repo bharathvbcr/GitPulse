@@ -72,8 +72,20 @@ describe("a session's Rust terminal", () => {
     await until(() => t.active.baseY === 45);
     const found = await t.term.find("line 12", { caseSensitive: false, backwards: false, incremental: false });
     expect(found?.count).toBe(1);
+    expect(found?.invalid).toBe(false);
     expect(t.term.getSelectionPosition()?.start.y).toBe(12);
     await until(() => screen(t.gl()).includes("line 12"));
+
+    const wholeWord = await t.term.find("line 1", { caseSensitive: false, backwards: false, incremental: false, wholeWord: true });
+    expect(wholeWord?.count).toBe(1);
+    expect(wholeWord?.invalid).toBe(false);
+
+    const regexFound = await t.term.find("line 1[0-4]", { caseSensitive: false, backwards: false, incremental: false, regex: true, wholeWord: true });
+    expect(regexFound?.count).toBe(5);
+    expect(regexFound?.invalid).toBe(false);
+
+    const invalid = await t.term.find("[unclosed", { caseSensitive: false, backwards: false, incremental: false, regex: true });
+    expect(invalid).toMatchObject({ index: -1, count: 0, range: null, invalid: true });
   });
 
   it("reads back what was printed, across a resize and a clear", async () => {

@@ -12,7 +12,7 @@ use crate::cell::Line;
 use crate::screen::Screen;
 
 /// What ends a word, xterm.js's default.
-const SEPARATORS: &str = " ()[]{}',\"`";
+pub(crate) const SEPARATORS: &str = " ()[]{}',\"`";
 
 /// A place between cells: absolute row and column.
 type Point = (u64, usize);

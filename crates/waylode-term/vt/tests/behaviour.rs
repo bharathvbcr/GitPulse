@@ -243,7 +243,7 @@ fn selection_and_search_ask_for_a_new_frame() {
     assert!(moved(&t));
     t.select_none();
     assert!(moved(&t));
-    t.find("one", true, false, false);
+    t.find("one", true, false, false, false, false);
     assert!(moved(&t));
     assert!(!moved(&t));
 }
@@ -253,10 +253,10 @@ fn selection_and_search_ask_for_a_new_frame() {
 #[test]
 fn matches_show_on_every_row_they_touch() {
     let mut t = term(4, 3, "xxabcdefab");
-    let found = t.find("abcdef", true, false, false);
+    let found = t.find("abcdef", true, false, false, false, false);
     assert_eq!(
-        (found.index, found.count, found.range),
-        (0, 1, Some((0, 2, 1, 4)))
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 2, 1, 4)), false)
     );
     let on = |t: &Terminal, line| {
         let mut out = Vec::new();
@@ -268,25 +268,133 @@ fn matches_show_on_every_row_they_touch() {
         (vec![(2, 4, true)], vec![(0, 4, true)], vec![])
     );
     // Another query starts from where the last one was found; the next one back is the last of all.
-    assert_eq!(t.find("ab", true, true, false).index, 0);
-    assert_eq!(t.find("ab", true, true, false).index, 1);
+    assert_eq!(t.find("ab", true, true, false, false, false).index, 0);
+    assert_eq!(t.find("ab", true, true, false, false, false).index, 1);
     assert_eq!(
         (on(&t, 0), on(&t, 2)),
         (vec![(2, 4, false)], vec![(0, 2, true)])
     );
-    let found = t.find("", true, false, false);
-    assert_eq!((found.index, found.count, found.range), (-1, 0, None));
+    let found = t.find("", true, false, false, false, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
     assert!(on(&t, 0).is_empty());
 }
 
 #[test]
 fn typing_on_keeps_the_match_it_still_fits() {
     let mut t = term(20, 2, "car cat cats");
-    assert_eq!(t.find("ca", true, false, true).index, 0);
-    assert_eq!(t.find("cat", true, false, true).range, Some((0, 4, 0, 7)));
-    assert_eq!(t.find("cat", true, false, true).range, Some((0, 4, 0, 7)));
-    assert_eq!(t.find("cat", true, false, false).range, Some((0, 8, 0, 11)));
-    assert_eq!(t.find("cats", true, true, true).range, Some((0, 8, 0, 12)));
+    assert_eq!(t.find("ca", true, false, true, false, false).index, 0);
+    assert_eq!(
+        t.find("cat", true, false, true, false, false).range,
+        Some((0, 4, 0, 7))
+    );
+    assert_eq!(
+        t.find("cat", true, false, true, false, false).range,
+        Some((0, 4, 0, 7))
+    );
+    assert_eq!(
+        t.find("cat", true, false, false, false, false).range,
+        Some((0, 8, 0, 11))
+    );
+    assert_eq!(
+        t.find("cats", true, true, true, false, false).range,
+        Some((0, 8, 0, 12))
+    );
+}
+
+#[test]
+fn regex_and_whole_word_search_respect_case_boundaries_wrapping_and_wide_chars() {
+    // Regex matching + case sensitivity.
+    let mut t = term(30, 3, "err 404 WARN 500\r\nerr 200");
+    let found = t.find(r"err \d+", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 2, Some((0, 0, 0, 7)), false)
+    );
+    let found = t.find(r"warn \d+", false, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 8, 0, 16)), false)
+    );
+    let found = t.find(r"warn \d+", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
+
+    // Whole-word boundaries using xterm SEPARATORS (space, parens, quotes, etc.).
+    let mut t = term(40, 2, "cat caterpillar (cat) foo_cat 'cat'");
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 3, Some((0, 0, 0, 3)), false)
+    );
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(found.range, Some((0, 17, 0, 20)));
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(found.range, Some((0, 31, 0, 34)));
+
+    // Combined regex + whole-word.
+    let found = t.find(r"c.t", true, false, false, true, true);
+    assert_eq!((found.count, found.invalid), (3, false));
+
+    // Wrapped line regex + whole-word.
+    let mut t = term(6, 3, "hi abcdef ok");
+    let found = t.find(r"abc[a-z]+", true, false, false, true, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 3, 1, 3)), false)
+    );
+
+    // Wide characters: end column must cover both cells of the wide character.
+    let mut t = term(20, 2, "a \u{4e2d}\u{6587} b");
+    let found = t.find(r"\u{4e2d}.", true, false, false, true, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 2, 0, 6)), false)
+    );
+}
+
+#[test]
+fn regex_zero_length_and_invalid_patterns_never_panic() {
+    let mut t = term(20, 2, "baab");
+    // Zero-length matches are skipped; non-empty matches from the same pattern still work.
+    let found = t.find("^", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
+    let found = t.find("a*", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 1, 0, 3)), false)
+    );
+
+    // Invalid syntax clears prior matches and flags `invalid`.
+    let found = t.find("[unclosed", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, true)
+    );
+    let mut remaining = Vec::new();
+    t.matches_on(0, |from, to, active| remaining.push((from, to, active)));
+    assert!(remaining.is_empty());
+
+    // Size-limit exceeded is also reported as invalid instead of panicking or OOMing.
+    let found = t.find("a{100000}", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, true)
+    );
+
+    // Returning to a valid query clears `invalid`.
+    let found = t.find("aa", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 1, 0, 3)), false)
+    );
 }
 
 /* -------------------------------------------------------- events and rows */

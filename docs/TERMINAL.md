@@ -103,9 +103,10 @@ Find and the terminal grid remain usable. **Close split view** preserves both
 sessions. Selecting a third tab replaces the second pane.
 
 **Find** searches the active session's retained output, including wrapped lines and
-Unicode text. It supports next/previous matches and case sensitivity. Search is
-literal, limited to 256 characters, and searches whatever scrollback the session keeps
-(see **Scrollback** below).
+Unicode text. It supports next/previous matches, case sensitivity (`Aa`), whole-word
+boundaries (`Ab`), and linear-time regular expressions (`.*`) with invalid-pattern
+feedback. Queries are limited to 256 characters and search whatever scrollback the
+session keeps (see **Scrollback** below).
 At 1,000 highlighted results the UI reports **1000+ matches**, not an exact total.
 
 Use **Latest output** to return from scrollback. Scrolling back while a session

@@ -134,7 +134,14 @@ fn run(input: &mut Input<'_>) -> Result<String, Box<dyn Error>> {
             3 => {
                 let options = input.u8();
                 let query = text(input)?;
-                let found = term.find(query, options & 1 != 0, options & 2 != 0, false);
+                let found = term.find(
+                    query,
+                    options & 1 != 0,
+                    options & 2 != 0,
+                    false,
+                    false,
+                    false,
+                );
                 write!(log, "found {} of {}", found.index, found.count)?;
                 if let Some((row, col, last_row, end)) = found.range {
                     write!(log, " at {row} {col} to {last_row} {end}")?;

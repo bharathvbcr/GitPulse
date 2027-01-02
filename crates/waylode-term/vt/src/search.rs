@@ -10,9 +10,13 @@
 
 use crate::api::{CellRange, Found};
 use crate::screen::Screen;
+use crate::selection::SEPARATORS;
 
 /// Most matches kept, and so most counted.
 const MAX_MATCHES: usize = 100_000;
+
+/// Cap compiled regex size so pathological patterns cannot exhaust worker memory.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// Start and end as absolute row and column, the end excluded.
 type Match = ((u64, usize), (u64, usize));
@@ -21,6 +25,9 @@ type Match = ((u64, usize), (u64, usize));
 pub(crate) struct Search {
     query: String,
     case_sensitive: bool,
+    regex: bool,
+    whole_word: bool,
+    invalid: bool,
     /// In reading order, none overlapping.
     matches: Vec<Match>,
     active: Option<Match>,
@@ -40,12 +47,27 @@ struct Haystack {
     places: Vec<(usize, u64, usize)>,
 }
 
+enum Matcher {
+    Literal(String),
+    Regex(regex_lite::Regex),
+}
+
 fn fold(ch: char, case_sensitive: bool) -> char {
     if case_sensitive {
         ch
     } else {
         ch.to_lowercase().next().unwrap_or(ch)
     }
+}
+
+fn is_separator(ch: char) -> bool {
+    ch == '\0' || SEPARATORS.contains(ch)
+}
+
+fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back().is_none_or(is_separator);
+    let after = text[end..].chars().next().is_none_or(is_separator);
+    before && after
 }
 
 impl Screen {
@@ -57,16 +79,46 @@ impl Screen {
         case_sensitive: bool,
         backwards: bool,
         incremental: bool,
+        regex: bool,
+        whole_word: bool,
     ) -> Found {
         if query.is_empty() {
             self.search.clear();
             return self.found();
         }
-        let same = self.search.query == query && self.search.case_sensitive == case_sensitive;
+        let matcher = if regex {
+            match regex_lite::RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .build()
+            {
+                Ok(re) => Matcher::Regex(re),
+                Err(_) => {
+                    self.search.query = query.to_owned();
+                    self.search.case_sensitive = case_sensitive;
+                    self.search.regex = regex;
+                    self.search.whole_word = whole_word;
+                    self.search.invalid = true;
+                    self.search.matches.clear();
+                    self.search.active = None;
+                    return self.found();
+                }
+            }
+        } else {
+            Matcher::Literal(query.chars().map(|ch| fold(ch, case_sensitive)).collect())
+        };
+        let same = self.search.query == query
+            && self.search.case_sensitive == case_sensitive
+            && self.search.regex == regex
+            && self.search.whole_word == whole_word
+            && !self.search.invalid;
         let from = self.search.active;
-        self.search.matches = self.matches_of(query, case_sensitive);
+        self.search.matches = self.matches_of(&matcher, case_sensitive, whole_word);
         self.search.query = query.to_owned();
         self.search.case_sensitive = case_sensitive;
+        self.search.regex = regex;
+        self.search.whole_word = whole_word;
+        self.search.invalid = false;
         let matches = &self.search.matches;
         let stays = incremental || !same;
         let at = match from {
@@ -113,6 +165,7 @@ impl Screen {
             index: index.map_or(-1, |index| index as i32),
             count: kept.len() as u32,
             range: active.map(range),
+            invalid: self.search.invalid,
         }
     }
 
@@ -136,14 +189,14 @@ impl Screen {
         }
     }
 
-    fn matches_of(&self, query: &str, case_sensitive: bool) -> Vec<Match> {
-        let query: String = query.chars().map(|ch| fold(ch, case_sensitive)).collect();
+    fn matches_of(&self, matcher: &Matcher, case_sensitive: bool, whole_word: bool) -> Vec<Match> {
+        let fold_chars = matches!(matcher, Matcher::Literal(_)) && !case_sensitive;
         let mut matches = Vec::new();
         let mut line = Haystack::default();
         let total = self.total_rows();
         for index in 0..=total {
             if index == total || !self.is_wrapped(index) {
-                self.search_line(&line, &query, &mut matches);
+                self.search_line(&line, matcher, whole_word, &mut matches);
                 line.text.clear();
                 line.places.clear();
                 if matches.len() >= MAX_MATCHES {
@@ -167,26 +220,59 @@ impl Screen {
             for (col, cell) in row.characters(0, to.min(self.cols)) {
                 for ch in std::iter::once(cell.text()).chain(row.marks(cell).chars()) {
                     line.places.push((line.text.len(), absolute, col));
-                    line.text.push(fold(ch, case_sensitive));
+                    line.text
+                        .push(if fold_chars { fold(ch, false) } else { ch });
                 }
             }
         }
         matches
     }
 
-    fn search_line(&self, line: &Haystack, query: &str, matches: &mut Vec<Match>) {
-        for (start, found) in line.text.match_indices(query) {
-            if matches.len() >= MAX_MATCHES {
-                return;
+    fn push_match(
+        &self,
+        line: &Haystack,
+        start: usize,
+        end: usize,
+        whole_word: bool,
+        matches: &mut Vec<Match>,
+    ) {
+        if start == end || (whole_word && !is_whole_word(&line.text, start, end)) {
+            return;
+        }
+        let place = |byte: usize| line.places.partition_point(|p| p.0 < byte);
+        let (_, row, col) = line.places[place(start)];
+        let (_, last_row, last_col) = line.places[place(end) - 1];
+        // The end is past both halves of a wide character.
+        let wide = self
+            .row((last_row - self.evicted) as usize)
+            .is_some_and(|line| line.cell(last_col).width() == 2);
+        matches.push(((row, col), (last_row, last_col + 1 + usize::from(wide))));
+    }
+
+    fn search_line(
+        &self,
+        line: &Haystack,
+        matcher: &Matcher,
+        whole_word: bool,
+        matches: &mut Vec<Match>,
+    ) {
+        match matcher {
+            Matcher::Literal(query) => {
+                for (start, found) in line.text.match_indices(query.as_str()) {
+                    if matches.len() >= MAX_MATCHES {
+                        return;
+                    }
+                    self.push_match(line, start, start + found.len(), whole_word, matches);
+                }
             }
-            let place = |byte: usize| line.places.partition_point(|p| p.0 < byte);
-            let (_, row, col) = line.places[place(start)];
-            let (_, last_row, last_col) = line.places[place(start + found.len()) - 1];
-            // The end is past both halves of a wide character.
-            let wide = self
-                .row((last_row - self.evicted) as usize)
-                .is_some_and(|line| line.cell(last_col).width() == 2);
-            matches.push(((row, col), (last_row, last_col + 1 + usize::from(wide))));
+            Matcher::Regex(re) => {
+                for found in re.find_iter(&line.text) {
+                    if matches.len() >= MAX_MATCHES {
+                        return;
+                    }
+                    self.push_match(line, found.start(), found.end(), whole_word, matches);
+                }
+            }
         }
     }
 }

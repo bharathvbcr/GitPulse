@@ -840,6 +840,9 @@
   let findInput = $state<HTMLInputElement | null>(null);
   let query = $state("");
   let caseSensitive = $state(false);
+  let wholeWord = $state(false);
+  let regex = $state(false);
+  let invalidPattern = $state(false);
   let resultIndex = $state(-1);
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
@@ -3403,16 +3406,18 @@
   }
 
   function clearFind() {
+    invalidPattern = false;
     searchAddon?.clearDecorations();
-    if (term instanceof RustTerminal) void term.find("", { caseSensitive, backwards: false, incremental: false });
+    if (term instanceof RustTerminal) void term.find("", { caseSensitive, backwards: false, incremental: false, regex, wholeWord });
   }
 
   /** The Rust engine finds, highlights and scrolls to the match; the counts come back. */
   async function findInRust(t: RustTerminal, backwards: boolean, incremental: boolean) {
     suppressSelectToCopy = true;
     try {
-      const found = await t.find(query, { caseSensitive, backwards, incremental });
+      const found = await t.find(query, { caseSensitive, backwards, incremental, regex, wholeWord });
       if (!found || term !== t) return;
+      invalidPattern = found.invalid;
       resultCount = found.count;
       resultIndex = found.index;
       if (found.range) {
@@ -3430,17 +3435,30 @@
   function runFind(backwards = false, incremental = false) {
     if (term instanceof RustTerminal) { void findInRust(term, backwards, incremental); return; }
     if (!searchAddon) return;
-    const nextKey = JSON.stringify([query, caseSensitive]);
+    const nextKey = JSON.stringify([query, caseSensitive, wholeWord, regex]);
     // addon-search 0.16 assigns its options before comparing them, so a case
     // toggle alone leaves old highlights/counts cached. Invalidate at this seam.
     if (searchKey !== nextKey) searchAddon.clearDecorations();
     searchKey = nextKey;
     if (!query) {
+      invalidPattern = false;
       searchAddon.clearDecorations();
       resultCount = 0;
       resultIndex = -1;
       return;
     }
+    if (regex) {
+      try {
+        new RegExp(query, caseSensitive ? "" : "i");
+      } catch {
+        invalidPattern = true;
+        searchAddon.clearDecorations();
+        resultCount = 0;
+        resultIndex = -1;
+        return;
+      }
+    }
+    invalidPattern = false;
     // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
     // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
     // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
@@ -3448,7 +3466,7 @@
     const resumePin = revealPin.suspend();
     const viewportBefore = term?.buffer.active.viewportY;
     const options = {
-      caseSensitive, incremental,
+      caseSensitive, wholeWord, regex, incremental,
       decorations: buildSearchDecorations(tokenReader()),
     };
     let found = false;
@@ -4450,6 +4468,8 @@
   $effect(() => {
     query;
     caseSensitive;
+    wholeWord;
+    regex;
     if (!findOpen || !active) return;
     const timer = setTimeout(() => runFind(false, true), 120);
     return () => clearTimeout(timer);
@@ -4781,10 +4801,12 @@
         <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
           <Search size={13} class="text-textMuted shrink-0" />
           <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
+          <span role="status" class="text-micro whitespace-nowrap tabular-nums {invalidPattern ? 'text-danger' : 'text-textMuted'}">{query ? (invalidPattern ? "Invalid pattern" : terminalSearchSummary(resultIndex, resultCount)) : ""}</span>
           <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
+          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={wholeWord} aria-label="Match whole word" aria-pressed={wholeWord} title="Match whole word" onclick={() => (wholeWord = !wholeWord)}>Ab</button>
+          <button type="button" class="gp-icon-btn font-mono text-meta!" class:text-accent={regex} aria-label="Regular expression" aria-pressed={regex} title="Regular expression" onclick={() => (regex = !regex)}>.*</button>
+          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query || invalidPattern} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query || invalidPattern} onclick={() => runFind()}><ChevronDown size={13} /></button>
           <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
         </div>
       {/if}

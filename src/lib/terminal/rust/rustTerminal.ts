@@ -442,8 +442,18 @@ export class RustTerminal {
   /** The pixel ratio may have changed: cells are cut again, and glyphs drawn again. */
   clearTextureAtlas() { this.refont(); }
 
-  async find(query: string, options: { caseSensitive: boolean; backwards: boolean; incremental: boolean }) {
-    const answer = await this.ask((request) => ({ t: "find", id: this.id, query, ...options, request }));
+  async find(query: string, options: { caseSensitive: boolean; backwards: boolean; incremental: boolean; regex?: boolean; wholeWord?: boolean }) {
+    const answer = await this.ask((request) => ({
+      t: "find",
+      id: this.id,
+      query,
+      caseSensitive: options.caseSensitive,
+      backwards: options.backwards,
+      incremental: options.incremental,
+      regex: options.regex ?? false,
+      wholeWord: options.wholeWord ?? false,
+      request,
+    }));
     return answer?.t === "found" ? answer : null;
   }
 

@@ -169,7 +169,7 @@ class Pane {
       else if (kind === EVENT.bell) send({ t: "bell", id });
       else if (kind === EVENT.anchor) send({ t: "anchors", id, moved: new Int32Array(bytes.buffer) });
       else if (kind === EVENT.selection) send({ t: "selection", id, text: decoder.decode(bytes), range });
-      else if (kind === EVENT.found) send({ t: "found", id, request: this.finding, index: a, count: b, range });
+      else if (kind === EVENT.found) send({ t: "found", id, request: this.finding, index: a, count: b, range, invalid: bytes.length > 0 });
     }
     if (withState) this.reportState();
   }
@@ -415,7 +415,16 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
     case "select": x.pane_select(at, SELECT[message.what], message.from, message.to); break;
     case "find":
       pane.finding = message.request;
-      x.pane_find(at, engine.put(encoder.encode(message.query)), Number(message.caseSensitive) | Number(message.backwards) << 1 | Number(message.incremental) << 2, now);
+      x.pane_find(
+        at,
+        engine.put(encoder.encode(message.query)),
+        Number(message.caseSensitive)
+          | (Number(message.backwards) << 1)
+          | (Number(message.incremental) << 2)
+          | (Number(message.regex) << 3)
+          | (Number(message.wholeWord) << 4),
+        now,
+      );
       break;
     case "underline": x.pane_underline(at, message.line, message.from, message.endLine, message.to); break;
     case "rows": pane.report(true); send({ t: "rows", id, request: message.request, ...engine.rows(at, message.from, message.to, message.normal, message.links) }); return;

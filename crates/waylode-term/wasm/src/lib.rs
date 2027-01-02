@@ -132,9 +132,17 @@ exports! {
     /// `bracketed`: how the page thinks the program takes it. 0 when that is wrong, and nothing was pasted.
     fn pane_paste(pane, bytes: len, bracketed: u32, now: f64) -> u32 { u32::from(pane.paste(text(bytes), bracketed != 0, now)) }
 
-    /// `flags`: 1 case-sensitive, 2 backwards, 4 incremental.
+    /// `flags`: 1 case-sensitive, 2 backwards, 4 incremental, 8 regex, 16 whole-word.
     fn pane_find(pane, bytes: len, flags: u32, now: f64) {
-        pane.find(text(bytes), flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, now);
+        pane.find(
+            text(bytes),
+            flags & 1 != 0,
+            flags & 2 != 0,
+            flags & 4 != 0,
+            flags & 8 != 0,
+            flags & 16 != 0,
+            now,
+        );
     }
 
     /// The scratch buffer holds `key` (`key_len` bytes), `code` (`code_len` bytes), and associated
@@ -370,7 +378,14 @@ pub unsafe extern "C" fn pane_events(pane: *mut Pane) -> usize {
                     index,
                     count,
                     range,
-                } => (8, *index, *count as i32, *range, &[]),
+                    invalid,
+                } => (
+                    8,
+                    *index,
+                    *count as i32,
+                    *range,
+                    if *invalid { &[1] } else { &[] },
+                ),
             };
             for value in [kind, a, b, i32::from(range.is_some())] {
                 word(&mut io.out, value);
