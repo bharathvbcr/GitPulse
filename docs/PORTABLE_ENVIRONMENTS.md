@@ -73,9 +73,10 @@ scripts/cloud/portable.sh pack --out env.tar \
 An archive is checked against `Waylode_<version>_SHA256SUMS.txt` when that file is in
 the same folder; otherwise `pack` says it is unverified. The signature beside it
 (`.asc`) is carried too, and a target that has the release key asks for it: there, a
-suite taken from a machine needs `--allow-unsigned-suite`. No release has published
-these archives yet, so for now build the suite with
-`scripts/cloud/bootstrap.sh --from-source`.
+suite taken from a machine needs `--allow-unsigned-suite`. By default,
+`scripts/cloud/bootstrap.sh` downloads the prebuilt signed Linux musl suite archive
+and checksums from GitHub Releases; pass `scripts/cloud/bootstrap.sh --from-source`
+when building offline or from a custom revision.
 
 ## Which programs it uses
 
