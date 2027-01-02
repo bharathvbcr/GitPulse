@@ -485,7 +485,8 @@ pub async fn cmd_list_submodules(repo_path: String) -> Result<SubmoduleList, Ipc
     off_thread(move || crate::engine::submodules::list(&repo_path)).await
 }
 
-/// Adds, initializes, updates from the remote, syncs, or deinitializes submodules.
+/// Adds, initializes, updates from the remote, syncs, deinitializes, or updates
+/// the tracked branch or URL of submodules.
 #[tauri::command(async)]
 pub async fn cmd_submodule_change(
     repo_path: String,

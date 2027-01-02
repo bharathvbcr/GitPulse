@@ -200,6 +200,13 @@
   let addSubPath = $state("");
   let addSubBranch = $state("");
   let addSubError = $state<string | null>(null);
+  let editingSubBranch = $state<string | null>(null);
+  let editSubBranchValue = $state("");
+  let editSubBranchError = $state<string | null>(null);
+  let editingSubUrl = $state<string | null>(null);
+  let editSubUrlValue = $state("");
+  let editSubUrlSync = $state(true);
+  let editSubUrlError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
   let editPush = $state(false);
@@ -234,6 +241,13 @@
     addSubPath = "";
     addSubBranch = "";
     addSubError = null;
+    editingSubBranch = null;
+    editSubBranchValue = "";
+    editSubBranchError = null;
+    editingSubUrl = null;
+    editSubUrlValue = "";
+    editSubUrlSync = true;
+    editSubUrlError = null;
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
@@ -605,6 +619,54 @@
         addSubUrl = "";
         addSubPath = "";
         addSubBranch = "";
+      }
+      return outcome;
+    });
+  }
+
+  function submitSubmoduleBranch(path: string) {
+    const branch = editSubBranchValue.trim();
+    if (!branch) {
+      editSubBranchError = "Enter a branch name, '.' to track the superproject branch, or use Reset to default.";
+      return;
+    }
+    editSubBranchError = null;
+    void run(`submodule-setbranch-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "setbranch", path, branch });
+      if (outcome.ok && editingSubBranch === path) {
+        editingSubBranch = null;
+        editSubBranchValue = "";
+      }
+      return outcome;
+    });
+  }
+
+  function resetSubmoduleBranch(path: string) {
+    editSubBranchError = null;
+    void run(`submodule-setbranch-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "setbranch", path, branch: null });
+      if (outcome.ok && editingSubBranch === path) {
+        editingSubBranch = null;
+        editSubBranchValue = "";
+      }
+      return outcome;
+    });
+  }
+
+  function submitSubmoduleUrl(path: string) {
+    const urlErr = validateRemoteUrl(editSubUrlValue);
+    if (urlErr) {
+      editSubUrlError = urlErr;
+      return;
+    }
+    editSubUrlError = null;
+    const url = editSubUrlValue.trim();
+    const sync = editSubUrlSync;
+    void run(`submodule-seturl-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "seturl", path, url, sync });
+      if (outcome.ok && editingSubUrl === path) {
+        editingSubUrl = null;
+        editSubUrlValue = "";
       }
       return outcome;
     });
@@ -1195,12 +1257,20 @@
                 <span class="gp-chip" data-tone={needsAttention(sub) ? "warn" : "ok"}>
                   {submoduleStateLabel(sub.state)}
                 </span>
+                {#if sub.branch}
+                  <span class="gp-chip font-mono" title="Tracked branch in .gitmodules">
+                    {sub.branch}
+                  </span>
+                {/if}
                 {#if sub.orphaned}
                   <span class="gp-chip" data-tone="danger">
                     not in .gitmodules
                   </span>
                 {/if}
               </div>
+              {#if sub.url}
+                <p class="mt-0.5 break-all font-mono text-meta text-textMuted">{sub.url}</p>
+              {/if}
               {#if needsAttention(sub)}
                 <p class="mt-1 text-meta leading-relaxed text-textMuted">
                   {submoduleStateExplanation(sub.state)}
@@ -1224,6 +1294,39 @@
                 </button>
               {/if}
               <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy !== null || sub.orphaned}
+                  onclick={() => {
+                    editingSubBranch = editingSubBranch === sub.path ? null : sub.path;
+                    editSubBranchValue = sub.branch ?? "";
+                    editSubBranchError = null;
+                    editingSubUrl = null;
+                    editSubUrlError = null;
+                    armed = null;
+                  }}
+                >
+                  Set branch
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy !== null || sub.orphaned}
+                  onclick={() => {
+                    editingSubUrl = editingSubUrl === sub.path ? null : sub.path;
+                    editSubUrlValue = sub.url ?? "";
+                    editSubUrlSync = true;
+                    editSubUrlError = null;
+                    editingSubBranch = null;
+                    editSubBranchError = null;
+                    armed = null;
+                  }}
+                >
+                  Set URL
+                </button>
                 {#if canSync(sub)}
                   <button
                     type="button"
@@ -1270,6 +1373,93 @@
                   </button>
                 {/if}
               </div>
+              {#if editingSubBranch === sub.path}
+                <form
+                  class="mt-2 flex flex-wrap items-center gap-1.5"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    submitSubmoduleBranch(sub.path);
+                  }}
+                >
+                  <input
+                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                    bind:value={editSubBranchValue}
+                    aria-label="Tracked branch for {sub.path}"
+                    placeholder="main (or . for superproject branch)"
+                  />
+                  <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
+                    {#if busy === `submodule-setbranch-${sub.path}`}<Loader2 size={11} class="animate-spin" />{/if}
+                    Apply branch
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => resetSubmoduleBranch(sub.path)}
+                  >
+                    Reset to default
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => {
+                      editingSubBranch = null;
+                      editSubBranchError = null;
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                {#if editSubBranchError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editSubBranchError}</p>
+                {/if}
+              {/if}
+              {#if editingSubUrl === sub.path}
+                <form
+                  class="mt-2 flex flex-wrap items-center gap-1.5"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    submitSubmoduleUrl(sub.path);
+                  }}
+                >
+                  <input
+                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                    bind:value={editSubUrlValue}
+                    aria-label="Remote URL for {sub.path}"
+                    placeholder="https://github.com/owner/repo.git"
+                  />
+                  <div class="w-full">
+                    <Checkbox
+                      label="Sync submodule URL recursively"
+                      checked={editSubUrlSync}
+                      disabled={busy !== null}
+                      onchange={(next) => (editSubUrlSync = next)}
+                    />
+                  </div>
+                  <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
+                    {#if busy === `submodule-seturl-${sub.path}`}<Loader2 size={11} class="animate-spin" />{/if}
+                    Apply URL
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => {
+                      editingSubUrl = null;
+                      editSubUrlError = null;
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                {#if editSubUrlError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editSubUrlError}</p>
+                {/if}
+              {/if}
               {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {submoduleChangeConsequence(armed.change)}
