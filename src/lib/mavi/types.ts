@@ -74,6 +74,8 @@ export interface MaviSummary {
   readonly resume?: MaviResume;
   /** Runtime capabilities advertised by this thread's backend. */
   readonly capabilities?: MaviCapabilities;
+  /** True when pre-execution command gating could not be attached (e.g., SSH or failed shim injection). */
+  readonly commands_unchecked?: boolean;
 }
 
 /** `MaviResume` in usage_limit.rs. */

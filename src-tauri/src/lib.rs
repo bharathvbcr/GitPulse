@@ -456,6 +456,9 @@ fn install_lease_links(login_path: Option<std::thread::JoinHandle<()>>) {
     if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
         log::warn!(target: "provenance", "git wrapper link not installed: {error}");
     }
+    if let Err(error) = hooks::shell_gate::ensure_link(&config, &hook) {
+        log::warn!(target: "workbench", "shell gate link not installed: {error}");
+    }
 }
 
 /// Brings the GitPulse profile over before anything opens the Waylode one, asks

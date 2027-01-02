@@ -306,6 +306,7 @@ mod tests {
             limit_resets_at_ms: None,
             resume: None,
             capabilities: crate::mavi::session::MaviCapabilities::default(),
+            commands_unchecked: false,
         }
     }
 

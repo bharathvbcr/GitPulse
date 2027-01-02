@@ -64,6 +64,10 @@ fn main() {
     if let Some(code) = hooks::git_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    #[cfg(unix)]
+    if let Some(code) = hooks::shell_gate::maybe_run() {
+        std::process::exit(code);
+    }
     // Thin Git signing helper (`waylode-hook git-sign ...`) invoked by Git via
     // `gpg.ssh.program` or `gpg.program` inside opt-in sandboxed lanes.
     {

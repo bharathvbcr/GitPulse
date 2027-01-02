@@ -144,6 +144,12 @@ pub struct AgentDefaults {
     /// the same command, a prefix that ends at a word, or `*` wildcards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_deny_rules: Vec<String>,
+    /// When `true`, `waylode-hook command-gate` and Mavi's approval gate fail
+    /// closed (deny/refuse) on unreadable payloads, missing command/cwd,
+    /// harness timeouts, and gate errors instead of failing open with a notice.
+    /// Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_gate_fail_closed: Option<bool>,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -463,6 +469,8 @@ pub struct StoredAgentLaunch {
     /// are reported ([`command_deny_rules`]) and a later save does not drop them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command_deny_rules: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_gate_fail_closed: Option<bool>,
 }
 
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
@@ -547,6 +555,7 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
                 Some(serde_json::Value::Array(rules)) => rules.clone(),
                 Some(other) => vec![other.clone()],
             },
+            command_gate_fail_closed: field(&fields, "command_gate_fail_closed"),
         })
     }
 }
@@ -4964,6 +4973,7 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
     let mut cfg = ToolConfig {
         agent_launch: StoredAgentLaunch {
             command_deny_rules: own.agent_launch.command_deny_rules.clone(),
+            command_gate_fail_closed: own.agent_launch.command_gate_fail_closed,
             ..StoredAgentLaunch::default()
         },
         ..ToolConfig::default()
@@ -6259,6 +6269,7 @@ fn agent_defaults_of(cfg: ToolConfig) -> AgentDefaults {
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
         command_deny_rules: split_deny_rules(cfg.agent_launch.command_deny_rules).0,
+        command_gate_fail_closed: cfg.agent_launch.command_gate_fail_closed,
         extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
@@ -6397,6 +6408,7 @@ pub fn set_agent_defaults_from(
                 .map(serde_json::Value::String)
                 .chain(unread)
                 .collect(),
+            command_gate_fail_closed: next.command_gate_fail_closed,
         };
         Ok(())
     })
@@ -6464,6 +6476,17 @@ pub fn command_deny_rules() -> CommandDenyRules {
         })
     });
     CommandDenyRules { rules, problem }
+}
+
+/// Whether `waylode-hook command-gate` and Mavi's approval gate fail closed on
+/// unreadable payloads, missing command/cwd, gate failures, and short timeouts.
+/// Defaults to `false` unless explicitly enabled in `tools.json`.
+pub fn command_gate_fail_closed() -> bool {
+    let cfg = match load() {
+        Ok(cfg) => cfg,
+        Err(_) => load_or_default(),
+    };
+    cfg.agent_launch.command_gate_fail_closed == Some(true)
 }
 
 pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {

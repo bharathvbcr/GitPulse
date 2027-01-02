@@ -253,6 +253,10 @@ pub struct MaviSummary {
     pub resume: Option<MaviResume>,
     /// Capabilities advertised by this thread's backend.
     pub capabilities: MaviCapabilities,
+    /// True when pre-execution command gating could not be attached (e.g., SSH
+    /// sessions without a remote hook binary or failed local wrapper injection).
+    #[serde(default)]
+    pub commands_unchecked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2089,6 +2093,7 @@ impl Session {
             limit_resets_at_ms: core.limit.resets_at_ms(),
             resume: core.limit.shown(),
             capabilities: core.capabilities.clone(),
+            commands_unchecked: self.commands_unchecked(),
         }
     }
 
@@ -10047,5 +10052,36 @@ done
             "turn 2 first token took {:?}",
             t2_at.saturating_duration_since(t2_sent)
         );
+    }
+
+    #[test]
+    fn summary_exposes_commands_unchecked_for_ssh_and_uninjected_sessions() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 0.05"]);
+        let emit: Emit = Arc::new(|_, _| {});
+        let session = Session::spawn_with_reconnect(
+            "mavi-unchecked-test".to_owned(),
+            MaviTarget::Ssh {
+                host: "remote-box".to_owned(),
+                dir: "~/repo".to_owned(),
+                runner_id: None,
+            },
+            "ask".to_owned(),
+            None,
+            cmd,
+            emit,
+            crate::mavi::history::History::default(),
+            None,
+            ThreadTies::default(),
+        )
+        .expect("spawn dummy session");
+
+        assert!(!session.summary().commands_unchecked);
+        session.set_commands_unchecked();
+        let summary = session.summary();
+        assert!(summary.commands_unchecked);
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert_eq!(serialized["commands_unchecked"], serde_json::json!(true));
+        session.stop();
     }
 }
