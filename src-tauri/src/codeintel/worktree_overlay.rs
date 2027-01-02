@@ -504,6 +504,17 @@ pub fn provision_worktree_devmap(
                 worktree.display()
             )));
         }
+    } else if fs::symlink_metadata(&target_state).is_ok() {
+        // The same rule for a lane whose state lives outside it: nothing may
+        // lead out of the directory that is the lane's own.
+        for path in [
+            target_state.join("codeintel"),
+            devmap_query::paths::store_path(&worktree),
+        ] {
+            if let Some(reason) = super::leads_outside(&target_state, &path) {
+                return Ok(DevmapWorktreeProvision::skipped(reason, start));
+            }
+        }
     }
 
     // The lane's own map, when it is already there and readable.
@@ -5200,5 +5211,139 @@ mod tests {
             overlap.is_empty(),
             "disjoint hunk edits to alpha and beta in src/shared.rs must produce zero CSR overlap, got {overlap:?}"
         );
+    }
+
+    #[test]
+    fn provision_worktree_devmap_succeeds_under_state_root_and_skips_flat_home() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let lock = crate::test_support::env::env_serial();
+        let state_root_dir = tempfile::tempdir().unwrap();
+        let state_root = state_root_dir.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .remove(devmap_extract::paths::HOME_ENV)
+            .set(devmap_extract::paths::STATE_ROOT_ENV, &state_root);
+
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("lane-cow-ext");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/cow-ext",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt);
+
+        // Record info/exclude contents before provisioning.
+        let common = crate::engine::git_cli::resolve_git_common_dir(anchor).unwrap();
+        let exclude_path = common.join("info/exclude");
+        let exclude_before = fs::read_to_string(&exclude_path).unwrap_or_default();
+
+        let report =
+            provision_worktree_devmap(anchor, &wt).expect("CoW provision under STATE_ROOT");
+        assert!(
+            report.seeded,
+            "expected seeded under DEVMAP_STATE_ROOT: {report:?}"
+        );
+        assert!(!report.zero_copy_base_ref);
+        assert!(devmap_query::paths::store_path(&wt).is_file());
+        let scoped = state_root.join(devmap_extract::paths::SCOPED_WORKTREES_SUBDIR);
+        let target_state = devmap_query::paths::state_dir(&wt);
+        assert_ne!(devmap_query::paths::state_dir(anchor), target_state);
+        assert!(
+            target_state.starts_with(&scoped),
+            "target state dir {} must live under {}",
+            target_state.display(),
+            scoped.display()
+        );
+        assert!(
+            !wt.join(".devmap").exists(),
+            "no in-repo .devmap directory should be created under DEVMAP_STATE_ROOT"
+        );
+
+        let exclude_after = fs::read_to_string(&exclude_path).unwrap_or_default();
+        assert_eq!(
+            exclude_before, exclude_after,
+            "external DEVMAP_STATE_ROOT must not write info/exclude entries"
+        );
+
+        // Now verify flat DEVMAP_HOME still skips provisioning cleanly.
+        let flat_home = state_root_dir.path().join("flat-home");
+        fs::create_dir_all(&flat_home).unwrap();
+        let _flat_env = crate::test_support::env::bind_env(&lock)
+            .set(devmap_extract::paths::HOME_ENV, &flat_home);
+        let anchor_flat_db = devmap_query::paths::store_path(anchor);
+        fs::create_dir_all(anchor_flat_db.parent().unwrap()).unwrap();
+        fs::write(&anchor_flat_db, b"placeholder").unwrap();
+        let skipped = provision_worktree_devmap(anchor, &wt).expect("flat DEVMAP_HOME should skip");
+        assert!(!skipped.seeded, "flat DEVMAP_HOME must skip: {skipped:?}");
+    }
+
+    #[test]
+    fn provision_worktree_devmap_zero_copy_succeeds_under_state_root_and_skips_flat_home() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let lock = crate::test_support::env::env_serial();
+        let state_root_dir = tempfile::tempdir().unwrap();
+        let state_root = state_root_dir.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .remove(devmap_extract::paths::HOME_ENV)
+            .set(devmap_extract::paths::STATE_ROOT_ENV, &state_root);
+
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("lane-zc-ext");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "lane/zc-ext", wt.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt);
+
+        let common = crate::engine::git_cli::resolve_git_common_dir(anchor).unwrap();
+        let exclude_path = common.join("info/exclude");
+        let exclude_before = fs::read_to_string(&exclude_path).unwrap_or_default();
+
+        let report = provision_worktree_devmap_zero_copy(anchor, &wt)
+            .expect("zero-copy provision under STATE_ROOT");
+        assert!(report.seeded, "expected zero-copy seeded: {report:?}");
+        assert!(report.zero_copy_base_ref, "{report:?}");
+        assert!(!report.is_cow);
+        let lease_path = devmap_extract::paths::stack_lease_path(&wt);
+        assert!(
+            lease_path.is_file(),
+            "stack_lease.json must exist at {}",
+            lease_path.display()
+        );
+        assert!(
+            lease_path.starts_with(state_root.join(devmap_extract::paths::SCOPED_WORKTREES_SUBDIR)),
+            "stack_lease.json must live under DEVMAP_STATE_ROOT"
+        );
+        assert!(
+            !wt.join(".devmap").exists(),
+            "no in-repo .devmap directory should be created under DEVMAP_STATE_ROOT"
+        );
+
+        let exclude_after = fs::read_to_string(&exclude_path).unwrap_or_default();
+        assert_eq!(
+            exclude_before, exclude_after,
+            "external DEVMAP_STATE_ROOT must not write info/exclude entries"
+        );
+
+        // Flat DEVMAP_HOME still skips zero-copy provisioning cleanly.
+        let flat_home = state_root_dir.path().join("flat-home-zc");
+        fs::create_dir_all(&flat_home).unwrap();
+        let _flat_env = crate::test_support::env::bind_env(&lock)
+            .set(devmap_extract::paths::HOME_ENV, &flat_home);
+        let anchor_flat_db = devmap_query::paths::store_path(anchor);
+        fs::create_dir_all(anchor_flat_db.parent().unwrap()).unwrap();
+        fs::write(&anchor_flat_db, b"placeholder").unwrap();
+        let skipped = provision_worktree_devmap_zero_copy(anchor, &wt)
+            .expect("flat DEVMAP_HOME zero-copy should skip");
+        assert!(!skipped.seeded, "flat DEVMAP_HOME must skip: {skipped:?}");
     }
 }
