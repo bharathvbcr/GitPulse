@@ -2351,12 +2351,18 @@ pub fn verify_connected(tool: ExternalTool) -> VerifyReport {
     }
 }
 
-/// Expected `@bharathvbcr/shared-contracts` version and canonical SHA-256
-/// digest for this Waylode build.
+/// Expected `@bharathvbcr/shared-contracts` version, canonical bundle digest,
+/// and per-owner file digests for this Waylode build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExpectedContractManifest {
     version: String,
     digest: String,
+    /// DevCouncil-owned `schema-versions/v1.json` SHA-256 digest.
+    schema_versions_digest: String,
+    /// DevCouncil-owned `devmap-tools.json` SHA-256 digest.
+    devmap_tools_digest: String,
+    /// Manvi-owned `serve.ops.schema.json` SHA-256 digest.
+    serve_ops_digest: String,
 }
 
 /// Resolves the expected shared contracts manifest locally without network
@@ -2380,6 +2386,9 @@ fn expected_contract_manifest() -> ExpectedContractManifest {
     ExpectedContractManifest {
         version: env!("WAYLODE_CONTRACT_PACKAGE_VERSION").to_string(),
         digest: env!("WAYLODE_CONTRACT_MANIFEST_DIGEST").to_string(),
+        schema_versions_digest: env!("WAYLODE_COMPAT_MANIFEST_DIGEST").to_string(),
+        devmap_tools_digest: env!("WAYLODE_DEVMAP_TOOLS_DIGEST").to_string(),
+        serve_ops_digest: env!("WAYLODE_SERVE_CONTRACT_DIGEST").to_string(),
     }
 }
 
@@ -2398,7 +2407,28 @@ fn read_local_contract_manifest(path: &Path) -> Option<ExpectedContractManifest>
         .map(str::trim)
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
         .to_string();
-    Some(ExpectedContractManifest { version, digest })
+    let file_digest = |key: &str, fallback: &str| -> String {
+        doc.get("files")
+            .and_then(|files| files.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    Some(ExpectedContractManifest {
+        version,
+        digest,
+        schema_versions_digest: file_digest(
+            "schema-versions/v1.json",
+            env!("WAYLODE_COMPAT_MANIFEST_DIGEST"),
+        ),
+        devmap_tools_digest: file_digest("devmap-tools.json", env!("WAYLODE_DEVMAP_TOOLS_DIGEST")),
+        serve_ops_digest: file_digest(
+            "serve.ops.schema.json",
+            env!("WAYLODE_SERVE_CONTRACT_DIGEST"),
+        ),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2480,6 +2510,97 @@ fn evaluate_contract_compatibility(
     }
 }
 
+/// Validates `devmap` against DevCouncil-owned file digests (`schema-versions/v1.json`
+/// and `devmap-tools.json`) rather than the combined monolithic bundle digest so edits
+/// to Manvi's `serve.ops.schema.json` never invalidate `devmap` handshakes.
+///
+/// Falls back to [`evaluate_contract_compatibility`] only when a legacy `devmap` binary
+/// omits both per-owner file digest fields.
+fn evaluate_devmap_contract_compatibility(
+    expected: &ExpectedContractManifest,
+    actual_schema_versions_digest: Option<&str>,
+    actual_devmap_tools_digest: Option<&str>,
+    actual_version: Option<&str>,
+    actual_bundle_digest: Option<&str>,
+    strict: bool,
+) -> ContractCheck {
+    fn norm(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    match (
+        norm(actual_schema_versions_digest),
+        norm(actual_devmap_tools_digest),
+    ) {
+        (Some(sv), Some(tools)) => {
+            let mut mismatches = Vec::new();
+            if sv != expected.schema_versions_digest {
+                mismatches.push(format!(
+                    "schema-versions/v1.json expected {}, got {}",
+                    short_digest(&expected.schema_versions_digest),
+                    short_digest(sv),
+                ));
+            }
+            if tools != expected.devmap_tools_digest {
+                mismatches.push(format!(
+                    "devmap-tools.json expected {}, got {}",
+                    short_digest(&expected.devmap_tools_digest),
+                    short_digest(tools),
+                ));
+            }
+            if mismatches.is_empty() {
+                ContractCheck::Match
+            } else {
+                ContractCheck::Mismatch(format!(
+                    "incompatible devmap DevCouncil contract digest: {}; upgrade devmap to match Waylode",
+                    mismatches.join("; "),
+                ))
+            }
+        }
+        (Some(sv), None) => ContractCheck::Mismatch(format!(
+            "incompatible devmap DevCouncil contract digest: got schema_versions_digest {} without devmap_tools_digest (expected {}); upgrade devmap to match Waylode",
+            short_digest(sv),
+            short_digest(&expected.devmap_tools_digest),
+        )),
+        (None, Some(tools)) => ContractCheck::Mismatch(format!(
+            "incompatible devmap DevCouncil contract digest: got devmap_tools_digest {} without schema_versions_digest (expected {}); upgrade devmap to match Waylode",
+            short_digest(tools),
+            short_digest(&expected.schema_versions_digest),
+        )),
+        (None, None) => evaluate_contract_compatibility(
+            "devmap",
+            expected,
+            actual_version,
+            actual_bundle_digest,
+            strict,
+        ),
+    }
+}
+
+/// Validates `manvi serve` against Manvi's `serve.ops.schema.json` digest
+/// (`expected.serve_ops_digest` / `COMPILED_CONTRACT_DIGEST`) independently of
+/// DevCouncil schema bumps, while retaining `contract_package_version` reporting
+/// for diagnostics.
+fn evaluate_manvi_contract_compatibility(
+    expected: &ExpectedContractManifest,
+    hello: &crate::harness::protocol::HelloResult,
+    strict: bool,
+) -> ContractCheck {
+    use crate::harness::protocol::ContractDigestStatus;
+    match hello.contract_digest_status(&expected.serve_ops_digest) {
+        ContractDigestStatus::Matched => ContractCheck::Match,
+        ContractDigestStatus::Mismatch { expected, actual } => ContractCheck::Mismatch(format!(
+            "contract digest mismatch: manvi advertised {actual}, Waylode expects {expected}; upgrade manvi or rebuild Waylode"
+        )),
+        ContractDigestStatus::Missing => evaluate_contract_compatibility(
+            "manvi",
+            expected,
+            hello.contract_package_version.as_deref(),
+            hello.contract_manifest_digest.as_deref(),
+            strict,
+        ),
+    }
+}
+
 /// Fields GitPulse needs from `devmap doctor --json`.
 ///
 /// Contract (DevCouncil `doctor_report`): `schema_version` (on disk, may be
@@ -2500,6 +2621,8 @@ struct DoctorSchemas {
     code_graph_schema_version: Option<u32>,
     contract_package_version: Option<String>,
     contract_manifest_digest: Option<String>,
+    schema_versions_digest: Option<String>,
+    devmap_tools_digest: Option<String>,
     csr_graph_version: Option<u32>,
     extraction_schema_version: Option<String>,
     resolution_reuse_epoch: Option<String>,
@@ -2576,6 +2699,8 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
         code_graph_schema_version: u32_field(&["code_graph_schema_version", "code_graph_schema"]),
         contract_package_version: str_field(&["contract_package_version"]),
         contract_manifest_digest: str_field(&["contract_manifest_digest"]),
+        schema_versions_digest: str_field(&["schema_versions_digest"]),
+        devmap_tools_digest: str_field(&["devmap_tools_digest"]),
         csr_graph_version: u32_field(&["csr_graph_version"]),
         extraction_schema_version: string_or_int_field(&["extraction_schema_version"]),
         resolution_reuse_epoch: string_or_int_field(&["resolution_reuse_epoch"]),
@@ -2667,13 +2792,14 @@ fn devmap_too_old(spoken: Option<i32>) -> Option<String> {
 }
 
 fn verify_devmap() -> VerifyReport {
-    let expected_store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
-    let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+    let expected_schemas = compat::expected_devmap_schemas();
+    let expected_store = expected_schemas.store_schema;
+    let expected_cg = expected_schemas.code_graph_schema;
     let expected_contract = expected_contract_manifest();
     let strict = strict_contracts_enabled();
-    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
-    let expected_extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
-    let expected_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+    let expected_csr = expected_schemas.csr_graph_version;
+    let expected_extraction = expected_schemas.extraction_schema.as_str();
+    let expected_epoch = expected_schemas.resolution_reuse_epoch.as_str();
     let binary = match crate::devmap::cli::resolve_binary() {
         Ok(r) => r.path,
         Err(e) => {
@@ -2748,13 +2874,16 @@ fn verify_devmap() -> VerifyReport {
             };
             let reported_version = reported_str("contract_package_version");
             let reported_digest = reported_str("contract_manifest_digest");
+            let reported_schema_versions_digest = reported_str("schema_versions_digest");
+            let reported_devmap_tools_digest = reported_str("devmap_tools_digest");
             let mut detail = match devmap_too_old(spoken) {
                 Some(reason) => format!("{reason}; {}", compat::format_diagnostics(&res)),
                 None => compat::format_diagnostics(&res),
             };
-            let warning = match evaluate_contract_compatibility(
-                "devmap",
+            let warning = match evaluate_devmap_contract_compatibility(
                 &expected_contract,
+                reported_schema_versions_digest.as_deref(),
+                reported_devmap_tools_digest.as_deref(),
                 reported_version.as_deref(),
                 reported_digest.as_deref(),
                 strict,
@@ -2827,9 +2956,10 @@ fn verify_devmap() -> VerifyReport {
                         "resolution_reuse_epoch={epoch:?} (expected {expected_epoch:?})"
                     ));
                 }
-                let contract_check = evaluate_contract_compatibility(
-                    "devmap",
+                let contract_check = evaluate_devmap_contract_compatibility(
                     &expected_contract,
+                    parsed.schema_versions_digest.as_deref(),
+                    parsed.devmap_tools_digest.as_deref(),
                     parsed.contract_package_version.as_deref(),
                     parsed.contract_manifest_digest.as_deref(),
                     strict,
@@ -2985,61 +3115,52 @@ fn verify_manvi() -> VerifyReport {
     let strict = strict_contracts_enabled();
     match crate::harness::sidecar::handshake() {
         Ok((binary, hello)) => {
-            use crate::harness::protocol::{ContractDigestStatus, COMPILED_CONTRACT_DIGEST};
-            let (ok, detail, warning) = match hello.contract_digest_status(COMPILED_CONTRACT_DIGEST)
-            {
-                ContractDigestStatus::Mismatch { expected, actual } => (
-                    false,
-                    format!(
-                        "contract digest mismatch: manvi advertised {actual}, Waylode expects {expected}; upgrade manvi or rebuild Waylode"
-                    ),
-                    None,
-                ),
-                digest_status => {
-                    let contract_check = evaluate_contract_compatibility(
-                        "manvi",
-                        &expected_contract,
-                        hello.contract_package_version.as_deref(),
-                        hello.contract_manifest_digest.as_deref(),
-                        strict,
-                    );
-                    match contract_check {
-                        ContractCheck::Match => (
-                            true,
-                            match digest_status {
-                                ContractDigestStatus::Matched => format!(
-                                    "hello ok — protocol {}, posture {}, {} ops, contract_digest {}, contracts {} ({})",
-                                    hello.protocol,
-                                    hello.posture,
-                                    hello.ops.len(),
-                                    &COMPILED_CONTRACT_DIGEST[..12],
-                                    expected_contract.version,
-                                    short_digest(&expected_contract.digest),
-                                ),
-                                _ => format!(
-                                    "hello ok — protocol {}, posture {}, {} ops, contracts {} ({})",
-                                    hello.protocol,
-                                    hello.posture,
-                                    hello.ops.len(),
-                                    expected_contract.version,
-                                    short_digest(&expected_contract.digest),
-                                ),
-                            },
-                            None,
-                        ),
-                        ContractCheck::LegacyWarning(warn) => (
-                            true,
-                            format!(
-                                "hello ok — protocol {}, posture {}, {} ops (warning: {warn})",
+            use crate::harness::protocol::ContractDigestStatus;
+            let digest_status = hello.contract_digest_status(&expected_contract.serve_ops_digest);
+            let contract_check =
+                evaluate_manvi_contract_compatibility(&expected_contract, &hello, strict);
+            let (ok, detail, warning) = match contract_check {
+                ContractCheck::Match => {
+                    let reported_ver = hello
+                        .contract_package_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(expected_contract.version.as_str());
+                    (
+                        true,
+                        match digest_status {
+                            ContractDigestStatus::Matched => format!(
+                                "hello ok — protocol {}, posture {}, {} ops, contract_digest {}, contracts {}",
                                 hello.protocol,
                                 hello.posture,
                                 hello.ops.len(),
+                                short_digest(&expected_contract.serve_ops_digest),
+                                reported_ver,
                             ),
-                            Some(warn),
-                        ),
-                        ContractCheck::Mismatch(reason) => (false, reason, None),
-                    }
+                            _ => format!(
+                                "hello ok — protocol {}, posture {}, {} ops, contracts {} ({})",
+                                hello.protocol,
+                                hello.posture,
+                                hello.ops.len(),
+                                expected_contract.version,
+                                short_digest(&expected_contract.digest),
+                            ),
+                        },
+                        None,
+                    )
                 }
+                ContractCheck::LegacyWarning(warn) => (
+                    true,
+                    format!(
+                        "hello ok — protocol {}, posture {}, {} ops (warning: {warn})",
+                        hello.protocol,
+                        hello.posture,
+                        hello.ops.len(),
+                    ),
+                    Some(warn),
+                ),
+                ContractCheck::Mismatch(reason) => (false, reason, None),
             };
             VerifyReport {
                 tool: ExternalTool::Manvi,
@@ -4551,6 +4672,9 @@ done
         let expected = ExpectedContractManifest {
             version: "1.0.0".into(),
             digest: "a".repeat(64),
+            schema_versions_digest: "c".repeat(64),
+            devmap_tools_digest: "d".repeat(64),
+            serve_ops_digest: "e".repeat(64),
         };
         assert_eq!(
             evaluate_contract_compatibility(
@@ -4610,10 +4734,106 @@ done
     }
 
     #[test]
+    fn devmap_contract_compatibility_ignores_serve_ops_changes_and_blocks_devcouncil_drift() {
+        let expected = ExpectedContractManifest {
+            version: "1.3.0".into(),
+            digest: "a".repeat(64),
+            schema_versions_digest: "c".repeat(64),
+            devmap_tools_digest: "d".repeat(64),
+            serve_ops_digest: "e".repeat(64),
+        };
+
+        // When Manvi edits serve.ops.schema.json (changing bundle version and digest),
+        // devmap still passes because DevCouncil-owned file digests match.
+        assert_eq!(
+            evaluate_devmap_contract_compatibility(
+                &expected,
+                Some(&"c".repeat(64)),
+                Some(&"d".repeat(64)),
+                Some("1.4.0"),
+                Some(&"f".repeat(64)),
+                true,
+            ),
+            ContractCheck::Match
+        );
+
+        // Any schema-versions/v1.json mismatch hard-fails.
+        match evaluate_devmap_contract_compatibility(
+            &expected,
+            Some(&"9".repeat(64)),
+            Some(&"d".repeat(64)),
+            Some("1.3.0"),
+            Some(&"a".repeat(64)),
+            false,
+        ) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(msg.contains("schema-versions/v1.json"), "{msg}");
+            }
+            other => panic!("expected schema-versions mismatch, got {other:?}"),
+        }
+
+        // Any devmap-tools.json mismatch hard-fails.
+        match evaluate_devmap_contract_compatibility(
+            &expected,
+            Some(&"c".repeat(64)),
+            Some(&"8".repeat(64)),
+            Some("1.3.0"),
+            Some(&"a".repeat(64)),
+            false,
+        ) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(msg.contains("devmap-tools.json"), "{msg}");
+            }
+            other => panic!("expected devmap-tools mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manvi_contract_compatibility_ignores_devcouncil_schema_bumps_and_blocks_serve_ops_drift() {
+        let expected = ExpectedContractManifest {
+            version: "1.3.0".into(),
+            digest: "a".repeat(64),
+            schema_versions_digest: "c".repeat(64),
+            devmap_tools_digest: "d".repeat(64),
+            serve_ops_digest: "e".repeat(64),
+        };
+
+        // When DevCouncil bumps schema-versions/v1.json (changing bundle version and digest),
+        // manvi still passes because serve.ops.schema.json (contract_digest) matches.
+        let hello_ok = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            contract_package_version: Some("1.4.0".into()),
+            contract_manifest_digest: Some("f".repeat(64)),
+            contract_digest: Some("e".repeat(64)),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_manvi_contract_compatibility(&expected, &hello_ok, true),
+            ContractCheck::Match
+        );
+
+        // Any serve.ops.schema.json (contract_digest) mismatch hard-fails.
+        let hello_bad = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            contract_package_version: Some("1.3.0".into()),
+            contract_manifest_digest: Some("a".repeat(64)),
+            contract_digest: Some("9".repeat(64)),
+            ..Default::default()
+        };
+        match evaluate_manvi_contract_compatibility(&expected, &hello_bad, false) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(msg.contains("contract digest mismatch"), "{msg}");
+            }
+            other => panic!("expected serve.ops.schema.json mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn verify_devmap_blocks_incompatible_contract_version_and_accepts_match() {
         let _lock = crate::harness::sidecar::test_serial();
         let expected = expected_contract_manifest();
+        let expected_schemas = compat::expected_devmap_schemas();
         let dir = TempDir::new().unwrap();
         let compat_bin = dir.path().join("dc-compat-stub");
         std::fs::write(
@@ -4632,8 +4852,8 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
                 compat::COMPAT_MANIFEST_DIGEST,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
-                crate::codeintel::SUPPORTED_STORE_SCHEMA,
-                devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+                expected_schemas.store_schema,
+                expected_schemas.code_graph_schema,
             ),
         )
         .unwrap();
@@ -4651,11 +4871,11 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         // contract metadata is the only thing that can tell the two apart.
         let doctor_json = |version: &str| {
             serde_json::json!({
-                "expected_schema_version": crate::codeintel::SUPPORTED_STORE_SCHEMA,
-                "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
-                "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
-                "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
-                "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+                "expected_schema_version": expected_schemas.store_schema,
+                "code_graph_schema_version": expected_schemas.code_graph_schema,
+                "csr_graph_version": expected_schemas.csr_graph_version,
+                "extraction_schema_version": expected_schemas.extraction_schema,
+                "resolution_reuse_epoch": expected_schemas.resolution_reuse_epoch,
                 "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
                 "contract_package_version": version,
                 "contract_manifest_digest": expected.digest,

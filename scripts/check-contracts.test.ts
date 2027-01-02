@@ -52,7 +52,7 @@ describe("check-contracts", () => {
   it("passes on the real Waylode repository without sibling checkouts", () => {
     const res = checkContracts(REPO_ROOT);
     expect(res.ok, res.errors.join("\n")).toBe(true);
-    expect(res.version).toBe("1.2.0");
+    expect(res.version).toBe("1.3.0");
     expect(res.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -142,5 +142,57 @@ describe("check-contracts", () => {
     });
     expect(direct.ok).toBe(false);
     expect(direct.errors.some((e) => e.includes("unknown_schema_key"))).toBe(true);
+  });
+
+  it("rejects simulated v1.2.0 digest collisions, in-place semver mutations, and foreign-owned file edits", async () => {
+    const shared = await import("../packages/shared-contracts/index.mjs");
+    const root = makeFixture();
+    const pkgDir = path.join(root, "packages", "shared-contracts");
+    const manPath = path.join(pkgDir, "manifest.json");
+    const pkgJsonPath = path.join(pkgDir, "package.json");
+
+    // 1. Simulated v1.2.0 collision must fail closed
+    const collided = JSON.parse(readFileSync(manPath, "utf8"));
+    collided.version = "1.2.0";
+    collided.digest = shared.computeManifestDigest(collided);
+    writeFileSync(manPath, `${JSON.stringify(collided, null, 2)}\n`);
+    const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+    pkgJson.version = "1.2.0";
+    writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
+
+    const collidedRes = checkContracts(root);
+    expect(collidedRes.ok).toBe(false);
+    expect(
+      collidedRes.errors.some((e) => e.includes("1.2.0") && (e.includes("immutable") || e.includes("collision") || e.includes("retired"))),
+    ).toBe(true);
+
+    // 2. In-place mutation of a published version digest without a semver bump must fail closed
+    expect(typeof (shared as Record<string, unknown>).verifyContractGovernance).toBe("function");
+    const baseManifest = shared.readManifest(path.join(REPO_ROOT, "packages", "shared-contracts"));
+    const mutated = structuredClone(baseManifest);
+    mutated.files["serve.ops.schema.json"] = "b".repeat(64);
+    mutated.digest = shared.computeManifestDigest(mutated);
+    const inPlaceRes = (shared as any).verifyContractGovernance(pkgDir, {
+      repoName: "GitPulse",
+      manifest: mutated,
+      packageVersion: mutated.version,
+      baseManifest,
+    });
+    expect(inPlaceRes.ok).toBe(false);
+    expect(inPlaceRes.errors.some((e: string) => e.includes("semver") || e.includes("immutable"))).toBe(true);
+
+    // 3. Consumer repo editing foreign-owned serve.ops.schema.json to an unverified digest must fail closed
+    const foreignEdit = structuredClone(baseManifest);
+    foreignEdit.version = "1.4.0";
+    foreignEdit.files["serve.ops.schema.json"] = "c".repeat(64);
+    foreignEdit.digest = shared.computeManifestDigest(foreignEdit);
+    const foreignRes = (shared as any).verifyContractGovernance(pkgDir, {
+      repoName: "GitPulse",
+      manifest: foreignEdit,
+      packageVersion: "1.4.0",
+      baseManifest,
+    });
+    expect(foreignRes.ok).toBe(false);
+    expect(foreignRes.errors.some((e: string) => e.includes("serve.ops.schema.json") && e.includes("Manvi"))).toBe(true);
   });
 });

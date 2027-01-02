@@ -160,6 +160,45 @@ struct CompatCheckResponse {
     results: Vec<CompatBinaryResult>,
 }
 
+/// Parsed DevMap schema expectations derived from the digest-pinned embedded
+/// `packages/shared-contracts/schema-versions/v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedDevmapSchemas {
+    pub store_schema: i32,
+    pub code_graph_schema: u32,
+    pub csr_graph_version: u32,
+    pub extraction_schema: String,
+    pub resolution_reuse_epoch: String,
+}
+
+/// Returns the DevMap schema expectations from the embedded `schema-versions/v1.json`
+/// manifest so `verify_devmap` enforces the same canonical DevCouncil format vector
+/// as `compat::verify_binary`.
+pub(crate) fn expected_devmap_schemas() -> ExpectedDevmapSchemas {
+    if let Ok(m) = ManifestSchemas::embedded() {
+        if let (Ok(store_schema), Ok(code_graph_schema), Ok(csr_graph_version)) = (
+            i32::try_from(m.devmap_store_current),
+            u32::try_from(m.devmap_code_graph),
+            u32::try_from(m.devmap_csr_graph),
+        ) {
+            return ExpectedDevmapSchemas {
+                store_schema,
+                code_graph_schema,
+                csr_graph_version,
+                extraction_schema: m.devmap_extraction,
+                resolution_reuse_epoch: m.devmap_resolution_reuse_epoch,
+            };
+        }
+    }
+    ExpectedDevmapSchemas {
+        store_schema: crate::codeintel::SUPPORTED_STORE_SCHEMA,
+        code_graph_schema: devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+        csr_graph_version: devmap_store::csr::DC_GRAPH_VERSION,
+        extraction_schema: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
+        resolution_reuse_epoch: devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH.to_string(),
+    }
+}
+
 /// Parsed schema expectations from the embedded `schema-versions/v1.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManifestSchemas {

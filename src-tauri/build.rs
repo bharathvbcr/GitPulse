@@ -38,8 +38,10 @@ fn main() {
 fn emit_contract_metadata() {
     let manifest_path = "../packages/shared-contracts/manifest.json";
     let v1_path = "../packages/shared-contracts/schema-versions/v1.json";
+    let devmap_tools_path = "../packages/shared-contracts/devmap-tools.json";
     println!("cargo:rerun-if-changed={manifest_path}");
     println!("cargo:rerun-if-changed={v1_path}");
+    println!("cargo:rerun-if-changed={devmap_tools_path}");
     let raw = std::fs::read_to_string(manifest_path).unwrap_or_else(|error| {
         panic!("cannot read shared contracts manifest at {manifest_path}: {error}")
     });
@@ -78,9 +80,29 @@ fn emit_contract_metadata() {
             "shared contracts manifest {manifest_path} records schema-versions/v1.json={compat_digest}, but {v1_path} hashes to {actual_v1_digest}"
         );
     }
+    let devmap_tools_digest = extract("devmap-tools.json").unwrap_or_else(|| {
+        panic!("shared contracts manifest {manifest_path} missing non-empty \"devmap-tools.json\"")
+    });
+    if devmap_tools_digest.len() != 64
+        || !devmap_tools_digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        panic!(
+            "shared contracts manifest {manifest_path} has invalid sha256 digest for devmap-tools.json: {devmap_tools_digest:?}"
+        );
+    }
+    let devmap_tools_bytes = std::fs::read(devmap_tools_path).unwrap_or_else(|error| {
+        panic!("cannot read {devmap_tools_path} to verify devmap-tools digest: {error}")
+    });
+    let actual_tools_digest = sha256_hex(&devmap_tools_bytes);
+    if actual_tools_digest != devmap_tools_digest {
+        panic!(
+            "shared contracts manifest {manifest_path} records devmap-tools.json={devmap_tools_digest}, but {devmap_tools_path} hashes to {actual_tools_digest}"
+        );
+    }
     println!("cargo:rustc-env=WAYLODE_CONTRACT_PACKAGE_VERSION={version}");
     println!("cargo:rustc-env=WAYLODE_CONTRACT_MANIFEST_DIGEST={digest}");
     println!("cargo:rustc-env=WAYLODE_COMPAT_MANIFEST_DIGEST={compat_digest}");
+    println!("cargo:rustc-env=WAYLODE_DEVMAP_TOOLS_DIGEST={devmap_tools_digest}");
 }
 
 /// Names the build for crash reports: `WAYLODE_BUILD_ID` is the short commit,

@@ -3,24 +3,22 @@
   "packages": {
     "@bharathvbcr/manvi-contracts": {
       "owner": "Manvi",
-      "version": "0.0.9",
-      "commit": "4bb9a22f394896790346d375c7cb05898b43005b",
-      "tarball": "manvi-contracts-0.0.9.tgz",
-      "tarball_sha256": "1a855c5cce01d3e2444eb889b6df9d922168b30d6cdf2cbf13a891f6ab9e6cee",
-      "checksums_sha256": "0a818f096d496997612a5478066ceb4c8a9bcfc47193f5f828f4010ab6a87fe4",
+      "version": "0.0.10",
+      "commit": "5ea7de22b661351d1afa1367ffc16c35cd22588c",
+      "tarball": "manvi-contracts-0.0.10.tgz",
       "files": {
         "serve.ops.schema.json": {
-          "sha256": "baf0719fb07d91d05330d2646570553263bb51254ea43a1776558a3e00487ccb"
+          "sha256": "0f84675ad6c08ddbd52fae8c5e298f9913fe7b38e52c52657f80c32947d80778"
         }
-      }
+      },
+      "tarball_sha256": "b2628b1150fa99eb9b1055d1102cbc6373fc59400726a5bf65f580d8ce9f11f9",
+      "checksums_sha256": "fb32fd9b978787ddf2ac44f439a1152d600ef46b1854e4c63595462042163905"
     },
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "27c90537784459162d8a12a1540f0f12253b1ba6",
+      "commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "1664342e59c7103afe6fe80ae52825290c23b793ba6c2d176afc7af003b3c653",
-      "checksums_sha256": "5c0157560bef12b52cca4b453c75311fe3753af4096f14b8286e4e7f2c936a94",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -31,7 +29,7 @@
           "consumer_path": "contracts/dcgrep.schema.json"
         },
         "contracts/devmap.mcp.schema.json": {
-          "sha256": "43ed2ab262e407483dbd557d4bc34b7dcd25d821bb7d6e8bd8b290256c323e33",
+          "sha256": "051218c2dfa21af85a111196a902cd8bb3b084bdc1c01b8981cd583c22fc79e9",
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
@@ -53,7 +51,9 @@
           "sha256": "68a4385dec0dca6ff4c59727173a20b7339a2428970ce43c2b31b98a32964716",
           "consumer_path": "protocols/test-paths/v1.json"
         }
-      }
+      },
+      "tarball_sha256": "3aff09d7b7f9d8f43460b482147fef8902491b9f7c4d41b5b1f85411186dec0d",
+      "checksums_sha256": "cfa97c2656185aa2103fcf3dc9e049166d4cb34d79dc93262b58b1d0e85904d2"
     }
   }
 }
