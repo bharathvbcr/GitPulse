@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -294,8 +294,8 @@ export function generate() {
     "",
     "// GENERATED FILE - do not edit by hand.",
     "// Source: scripts/bake-springs.mjs (damped harmonic oscillator, unit mass, step response).",
-    "// Regenerate: node scripts/bake-springs.mjs",
-    "// Verify:     node scripts/bake-springs.mjs --check",
+    "// Regenerate: bun scripts/bake-springs.mjs",
+    "// Verify:     bun scripts/bake-springs.mjs --check",
     "",
     `export type SpringName = ${names};`,
     "",
@@ -362,11 +362,11 @@ export function run(argv, outputPath = OUTPUT_PATH) {
   const wanted = generate();
   if (argv.includes("--check")) {
     if (!existsSync(outputPath)) {
-      console.error(`bake-springs: ${outputPath} is missing; run node scripts/bake-springs.mjs`);
+      console.error(`bake-springs: ${outputPath} is missing; run bun scripts/bake-springs.mjs`);
       return 1;
     }
     if (readFileSync(outputPath, "utf8") !== wanted) {
-      console.error(`bake-springs: ${outputPath} is stale; run node scripts/bake-springs.mjs`);
+      console.error(`bake-springs: ${outputPath} is stale; run bun scripts/bake-springs.mjs`);
       return 1;
     }
     console.log("bake-springs: springs.generated.ts is up to date");

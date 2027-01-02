@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -451,9 +451,9 @@ export const GATES = [
   {
     id: "term-engine-rebuild",
     name: "Terminal engine module rebuilt and compared",
-    program: "node",
+    program: "bun",
     args: ["scripts/build-term-wasm.mjs", "--check", "--rebuild"],
-    covers: ["node scripts/build-term-wasm.mjs --check --rebuild"],
+    covers: ["bun scripts/build-term-wasm.mjs --check --rebuild"],
   },
   {
     id: "vt-fmt",

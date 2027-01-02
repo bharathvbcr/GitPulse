@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "commit": "aa64f5d7b83e8816cf2c3b5a76b33c01011bf885",
-  "retake": "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`node scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.",
+  "retake": "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`bun scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.",
   "rules": {
     "1": {
       "name": "type-scale",

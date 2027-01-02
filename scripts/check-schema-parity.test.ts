@@ -644,7 +644,7 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
       const bin = path.join(dir, "gitpulse-mcp");
       writeFileSync(
         bin,
-        `#!/usr/bin/env node
+        `#!/usr/bin/env bun
 let buf = "";
 process.stdin.on("data", (c) => {
   buf += c;

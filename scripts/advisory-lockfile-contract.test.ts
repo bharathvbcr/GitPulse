@@ -248,9 +248,9 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
 
   it("runs stable TypeScript 7 while preserving the compiler API for Svelte and contracts", () => {
     expect(PKG.devDependencies?.["@typescript/native-preview"]).toBeUndefined();
-    expect(locked("@typescript/native")).toBe("typescript@7.0.2");
+    expect(locked("@typescript/native")).toBe("typescript@7.1.2");
     expect(locked("typescript")).toMatch(/^@typescript\/typescript6@/);
-    expect(PKG.scripts.typecheck).toBe("node node_modules/@typescript/native/bin/tsc -p tsconfig.node.json --noEmit");
+    expect(PKG.scripts.typecheck).toBe("bun node_modules/@typescript/native/bin/tsc -p tsconfig.node.json --noEmit");
     // Run the actual installed CLI: a renamed dependency alone does not prove
     // the check command selects the stable compiler instead of the old API.
     const version = execFileSync(process.execPath, [join(REPO, "node_modules/@typescript/native/bin/tsc"), "--version"], {
@@ -258,7 +258,7 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
       encoding: "utf8",
       timeout: 10_000,
     });
-    expect(version.trim()).toBe("Version 7.0.2");
+    expect(version.trim()).toBe("Version 7.1.2");
   });
 });
 

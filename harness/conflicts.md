@@ -3,7 +3,7 @@
 Run the production Vite configuration from the repository root:
 
 ```sh
-node node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --port 5197 --strictPort
+bun node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --port 5197 --strictPort
 ```
 
 Open `http://127.0.0.1:5197/harness/conflicts.html` for the interactive preview.

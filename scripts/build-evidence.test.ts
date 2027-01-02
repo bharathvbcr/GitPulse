@@ -27,7 +27,7 @@ describe("exact build evidence", () => {
       await build({ configFile: false, logLevel: "silent", plugins: [privateSourceMaps(stamp, path.relative(process.cwd(), evidenceRoot))], build: { outDir, sourcemap: "hidden", lib: { entry, formats: ["es"], fileName: "probe" } } });
       const files = await readdir(outDir, { recursive: true });
       expect(files.some(file => file.endsWith(".map"))).toBe(false);
-      const js = files.find(file => file.endsWith(".js"))!;
+      const js = files.find(file => file.endsWith("probe.js"))!;
       const bundle = await readFile(path.join(outDir, js), "utf8");
       expect(bundle).not.toContain("sourceMappingURL");
       const evidence = path.join(evidenceRoot, stamp.id);

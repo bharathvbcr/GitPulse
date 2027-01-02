@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -20,7 +20,7 @@
  * empty interleaved calibration pairs.
  *
  * Usage:
- *   node scripts/bench-watcher-idle-ab.mjs [--runs 7] [--window-ms 300] [--json-out <path>] [--md-out <path>]
+ *   bun scripts/bench-watcher-idle-ab.mjs [--runs 7] [--window-ms 300] [--json-out <path>] [--md-out <path>]
  */
 
 import { execFileSync } from "node:child_process";

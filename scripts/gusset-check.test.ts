@@ -19,13 +19,13 @@ import {
 describe("gusset:check child processes", () => {
   it("kills a child that outlives its deadline and reports it as an error", () => {
     const started = Date.now();
-    const result = spawnBounded("node", ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }, 300);
+    const result = spawnBounded(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }, 300);
     expect((result.error as NodeJS.ErrnoException | undefined)?.code).toBe("ETIMEDOUT");
     expect(Date.now() - started).toBeLessThan(wallClockBudget(10_000));
   });
 
   it("passes a child that finishes in time through unchanged", () => {
-    const result = spawnBounded("node", ["-e", "process.stdout.write('A=1')"], { encoding: "utf8" }, 30_000);
+    const result = spawnBounded(process.execPath, ["-e", "process.stdout.write('A=1')"], { encoding: "utf8" }, 30_000);
     expect(result.error).toBeUndefined();
     expect(parseEnvLines(String(result.stdout))).toEqual({ A: "1" });
   });

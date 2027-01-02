@@ -7,7 +7,7 @@
  * Region lines are ignored. A category that is not in the summary is absent
  * (`null`), never zero: zero is what the tool prints when it measured nothing.
  *
- *   node scripts/memory-footprint.mjs --footprint <file>
+ *   bun scripts/memory-footprint.mjs --footprint <file>
  */
 
 const UNIT = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 };

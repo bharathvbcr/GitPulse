@@ -2,3 +2,15 @@
 # .env.local into it; node never did. `bun run <script>` does not, but keep the
 # two paths alike so a secret can't reach a script by which runner was used.
 env = false
+
+[run]
+# Bun is the only JavaScript runtime here. Vite, Vitest and svelte-check ship
+# `#!/usr/bin/env node` shebangs; this runs them on Bun too, whether or not a
+# Node is installed, so a machine with Node and one without run the same thing.
+bun = true
+
+[install]
+# Without a node_modules folder Bun would otherwise download a missing import
+# from npm while a script runs, outside bun.lock. Release jobs run scripts
+# before (or without) installing, so a missing package must be an error.
+auto = "disable"

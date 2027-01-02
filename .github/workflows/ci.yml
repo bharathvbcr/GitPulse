@@ -58,13 +58,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Bun installs and runs the package scripts; Vitest, Vite and
-      # svelte-check still execute on Node through their own shebangs.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
+      # Bun is the only JavaScript runtime: it installs, runs the package scripts,
+      # and executes Vitest, Vite and svelte-check (`[run] bun` in bunfig.toml).
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -73,7 +68,7 @@ jobs:
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
 
-      # The contract checkers are pure Node and run in well under a second,
+      # The contract checkers use only built-ins and run in well under a second,
       # so they gate the slow steps rather than trailing them: they catch
       # Rust<->TS drift that neither svelte-check nor cargo can see.
       # release.yml runs only on a `v*` tag, so nothing else in CI ever reads
@@ -162,7 +157,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           bun run check:docs
-          node --test scripts/gen-docs.test.mjs
+          bun test scripts/gen-docs.test.mjs
 
       - name: Edition Parity Check (Primary)
         if: ${{ !cancelled() }}
@@ -176,14 +171,11 @@ jobs:
 
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
-        # V8 sizes its default heap from physical memory: ~4 GB on the Linux
-        # and Windows runners, ~2 GB on the 7 GB macOS one. svelte-check peaks
-        # near 2 GB here (2.45 GB resident locally at a 2048 MB cap), so the
-        # macOS leg alone died with "heap out of memory" on code the other two
-        # checked clean. The same 4 GB on every leg; a real growth past it
-        # still fails everywhere.
+        # JavaScriptCore sizes its collector from the machine's memory. Told it
+        # has 2 GB, svelte-check peaks at 4.4 GB resident instead of 6.1 GB in
+        # the same time, which leaves room on the 7 GB macOS runner.
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          BUN_JSC_forceRAMSize: "2147483648"
         run: bun run check
 
       - name: Frontend Unit Tests (Vitest)
@@ -216,11 +208,8 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
         # Unattended: the runner may make its window key, which WebKit needs
         # before it matches `:focus` (scripts/webkit-regressions.swift).
-        # One node process serves every page in turn, and at the default of
-        # about 2 GB on this runner it ran out of heap on the last of them.
         env:
           GITPULSE_WEBKIT_TAKE_FOCUS: "1"
-          NODE_OPTIONS: --max-old-space-size=4096
         run: bun run test:webkit:all
 
       - name: Frontend Vite Build
@@ -323,11 +312,6 @@ jobs:
       - name: Worktree Crate Lockfile Check
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo metadata --manifest-path crates/waylode-worktree/Cargo.toml --locked --format-version 1 > /dev/null
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -587,11 +571,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -654,7 +633,7 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
-          node scripts/check-sidecar-smoke.mjs \
+          bun scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
@@ -784,11 +763,6 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest@0.9.150
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -957,11 +931,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1018,7 +987,7 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
-          node scripts/check-sidecar-smoke.mjs \
+          bun scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
@@ -1132,11 +1101,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1215,11 +1179,6 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest@0.9.150
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -1308,11 +1267,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1377,7 +1331,7 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
-          node scripts/check-sidecar-smoke.mjs \
+          bun scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
@@ -1500,11 +1454,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1567,7 +1516,7 @@ jobs:
 
       - name: Terminal Engine Module Rebuild
         if: ${{ !cancelled() }}
-        run: node scripts/build-term-wasm.mjs --check --rebuild
+        run: bun scripts/build-term-wasm.mjs --check --rebuild
 
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
@@ -1618,10 +1567,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
 
       - name: Download the Linux suite list
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1652,15 +1601,15 @@ jobs:
 
       - name: Every listed Linux test ran in exactly one shard
         if: ${{ !cancelled() }}
-        run: node scripts/check-shard-coverage.mjs --list shards/list-linux/nextest-list.json --shards 3 shards/junit-linux-shard-1/junit.xml shards/junit-linux-shard-2/junit.xml shards/junit-linux-shard-3/junit.xml
+        run: bun scripts/check-shard-coverage.mjs --list shards/list-linux/nextest-list.json --shards 3 shards/junit-linux-shard-1/junit.xml shards/junit-linux-shard-2/junit.xml shards/junit-linux-shard-3/junit.xml
 
       - name: Every listed Windows test ran in exactly one shard
         if: ${{ !cancelled() }}
-        run: node scripts/check-shard-coverage.mjs --list shards/list-windows/nextest-list.json --shards 4 shards/junit-windows-shard-1/junit.xml shards/junit-windows-shard-2/junit.xml shards/junit-windows-shard-3/junit.xml shards/junit-windows-shard-4/junit.xml
+        run: bun scripts/check-shard-coverage.mjs --list shards/list-windows/nextest-list.json --shards 4 shards/junit-windows-shard-1/junit.xml shards/junit-windows-shard-2/junit.xml shards/junit-windows-shard-3/junit.xml shards/junit-windows-shard-4/junit.xml
 
       - name: Every listed macOS test ran in exactly one shard
         if: ${{ !cancelled() }}
-        run: node scripts/check-shard-coverage.mjs --list shards/list-macos/nextest-list.json --shards 3 shards/junit-macos-shard-1/junit.xml shards/junit-macos-shard-2/junit.xml shards/junit-macos-shard-3/junit.xml
+        run: bun scripts/check-shard-coverage.mjs --list shards/list-macos/nextest-list.json --shards 3 shards/junit-macos-shard-1/junit.xml shards/junit-macos-shard-2/junit.xml shards/junit-macos-shard-3/junit.xml
 
   # release.yml builds Linux aarch64 and Windows arm64 only on a tag, so a
   # broken ARM leg would first fail with every other platform already on the
@@ -1688,11 +1637,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -1727,7 +1671,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          args="$(node scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
+          args="$(bun scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
@@ -1748,12 +1692,12 @@ jobs:
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
-        run: node scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
+        run: bun scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
 
       - name: Verify waylode-ptyd Release Symbols
         if: matrix.platform == 'ubuntu-22.04-arm'
         shell: bash
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+        run: bun scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
 
   # go/ is GitPulse's Go import of the shared Gusset engine. Its go.mod
   # replaces DevCouncil and gusset with ../../DevCouncil and ../../gusset, so
@@ -1811,11 +1755,6 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2

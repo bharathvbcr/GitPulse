@@ -613,7 +613,7 @@ What remains:
 
 ### Comparing the engines
 
-`node scripts/terminal-engines-bench.mjs` runs both in Chrome and WebKit, in turns,
+`bun scripts/terminal-engines-bench.mjs` runs both in Chrome and WebKit, in turns,
 and prints the delay of a typed letter, the longest time the picture stood still in
 a scroll, and how even the movement is, with the spread and the number of rounds
 each engine won. It prints nothing on a busy machine. The keyboard, the compositor

@@ -79,7 +79,7 @@
 
   const entries = lines => lines.map((line, i) => ({ seq: i + 1, line }));
   // `check=1` runs harness/maviChecks.ts over the "delegations" scenario and reports a verdict:
-  //   node scripts/browser-regressions.mjs --harness mavi
+  //   bun scripts/browser-regressions.mjs --harness mavi
   const checking = params.has("check");
   const scenario = params.get("scenario") ?? (checking ? "delegations" : "approval");
   const isLong = params.get("long") === "1" || scenario === "long";

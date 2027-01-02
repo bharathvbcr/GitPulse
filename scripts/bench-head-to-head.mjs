@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -37,7 +37,7 @@
  * Read an app's licence before adding it. Some forbid benchmarking.
  *
  * Usage:
- *   node scripts/bench-head-to-head.mjs --config <file> --json <file>
+ *   bun scripts/bench-head-to-head.mjs --config <file> --json <file>
  *     [--rounds 5] [--shots <dir>] [--app <id>] [--repo <id>]
  *
  * Xvfb draws in software, so scroll rates compare apps under software drawing

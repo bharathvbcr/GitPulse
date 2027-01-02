@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -629,7 +629,7 @@ export function contractRow(reader, copy, ownerCheckout, ownerRelPath = SERVE_CO
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
   return readFileSync(copy).equals(readFileSync(owned))
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; run node scripts/sync-contracts.mjs to sync consumer copies and regenerate CHECKSUMS` };
+    : { reader, verdict: "stale", detail: `differs from ${owned}; run bun scripts/sync-contracts.mjs to sync consumer copies and regenerate CHECKSUMS` };
 }
 
 /**

@@ -1,10 +1,10 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Runs the tiered conflict resolver against the mechanical one it replaced.
 //
-//   node scripts/resolver-comparison/run.mjs [cases per kind] [seed] [revision]
+//   bun scripts/resolver-comparison/run.mjs [cases per kind] [seed] [revision]
 //
 // The old resolver is not part of the product: it is read from Git at the last
 // commit that had it. The new one is `conflict_resolver.rs` exactly as committed

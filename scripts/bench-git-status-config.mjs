@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -7,7 +7,7 @@
  * repository whose *user* has turned on `core.untrackedCache`, `core.fsmonitor`,
  * or both, to decide whether the Health panel should ever suggest it.
  *
- *   node scripts/bench-git-status-config.mjs --repo <path> [--repo <path> ...]
+ *   bun scripts/bench-git-status-config.mjs --repo <path> [--repo <path> ...]
  *        [--synthetic <files>] [--rounds 9] [--untracked 0] [--json <file>]
  *
  * Owner decision: GitPulse never writes repo config and never passes

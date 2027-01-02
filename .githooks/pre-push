@@ -189,13 +189,13 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
 
   # The tag is HEAD, so the working tree is the released tree and the existing
   # gates can be reused as-is rather than reimplemented against a git object.
-  if ! (cd "$repo_root" && node scripts/check-release-version.mjs --tag "$tag" >/dev/null 2>&1); then
+  if ! (cd "$repo_root" && bun scripts/check-release-version.mjs --tag "$tag" >/dev/null 2>&1); then
     fail "tag '$tag' does not match the version manifests. Run:
         bun run check:release -- --tag $tag"
     continue
   fi
 
-  if ! (cd "$repo_root" && node scripts/release-notes.mjs --tag "$tag" >/dev/null 2>&1); then
+  if ! (cd "$repo_root" && bun scripts/release-notes.mjs --tag "$tag" >/dev/null 2>&1); then
     fail "CHANGELOG.md has no section for '$tag'. The release workflow fails on this
         after checkout; catching it here costs seconds instead of a runner."
     continue
@@ -214,7 +214,7 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
   # refuses the tag instead of waving it through. Its calls are bounded, so an
   # unresponsive API costs a minute rather than the hook.
   if ! (cd "$repo_root" && RELEASE_TAG="$tag" RELEASE_COMMIT="$tag_commit" \
-      node scripts/release-state.mjs ready >/dev/null 2>&1); then
+      bun scripts/release-state.mjs ready >/dev/null 2>&1); then
     fail "tag '$tag' is at $(git rev-parse --short "$tag_commit"), which does not have the
         green CI the release gate requires. release.yml refuses to prepare a draft unless
         ci.yml AND coverage.yml each have a successful push run for that exact commit, and

@@ -194,8 +194,8 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     // run the edit check, through the same script so they cannot diverge.
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
       .scripts as Record<string, string>;
-    expect(scripts["check:vendor-edits"]).toBe("node scripts/vendor-crates.mjs --check --allow-drift");
-    expect(scripts["vendor:check"]).toBe("node scripts/vendor-crates.mjs --check");
+    expect(scripts["check:vendor-edits"]).toBe("bun scripts/vendor-crates.mjs --check --allow-drift");
+    expect(scripts["vendor:check"]).toBe("bun scripts/vendor-crates.mjs --check");
     expect(workflow("ci.yml")).toContain("bun run check:vendor-edits");
     const gate = GATES.find((g) => g.id === "vendor-edits");
     expect(gate && commandLine(gate)).toBe("bun run check:vendor-edits");
@@ -211,7 +211,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(gate?.covers).toEqual(["bun run design:gate"]);
     expect(workflow("ci.yml")).toMatch(/^ +run: bun run design:gate$/m);
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
-    expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
+    expect(scripts["design:gate"]).toBe("bun scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.
     const outcomes = runGates(GATES, { run: (g) => ({ ok: g.id !== "design-lint", detail: "", ms: 0 }), platform: "darwin", log: () => {} });
     expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual(["design-lint"]);

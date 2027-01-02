@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -15,7 +15,7 @@
  * 404/unpublished installer URLs, or false `go.mod` replace claims.
  *
  * Usage:
- *   node scripts/stack-docs.mjs [--repo DevCouncil|Manvi|GitPulse|Jarvis] [--root DIR] [--manifest-root DIR] [--check]
+ *   bun scripts/stack-docs.mjs [--repo DevCouncil|Manvi|GitPulse|Jarvis] [--root DIR] [--manifest-root DIR] [--check]
  */
 
 import fs from "node:fs";
@@ -819,7 +819,7 @@ export function runStackDocsCli(argv) {
       for (const p of problems) {
         console.error(`  - ${p}`);
       }
-      console.error("Run `node scripts/gen-docs.mjs` to regenerate.");
+      console.error("Run `bun scripts/gen-docs.mjs` to regenerate.");
       return 1;
     }
     return 0;

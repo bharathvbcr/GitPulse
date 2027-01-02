@@ -308,8 +308,8 @@ commit that the tag `nightly-YYYYMMDD` points at. To see exactly what it will do
 without running it:
 
 ```sh
-node scripts/nightly-plan.mjs --repo bharathvbcr/WayLode    # decision only; writes nothing
-node scripts/bump-release-version.mjs --nightly 20261202 --dry-run --json
+bun scripts/nightly-plan.mjs --repo bharathvbcr/WayLode    # decision only; writes nothing
+bun scripts/bump-release-version.mjs --nightly 20261202 --dry-run --json
 ```
 
 The tag is pushed before the build, so a failed run would leave a tag that
@@ -320,7 +320,7 @@ also failed, the next plan stops with an error naming the orphan tag rather than
 skipping green; remove it by hand:
 
 ```sh
-gh release delete nightly-YYYYMMDD --cleanup-tag --yes   # or: node scripts/nightly-release.mjs cleanup --tag nightly-YYYYMMDD
+gh release delete nightly-YYYYMMDD --cleanup-tag --yes   # or: bun scripts/nightly-release.mjs cleanup --tag nightly-YYYYMMDD
 ```
 
 The last seven nightly releases and tags are kept; `nightly-release.mjs prune`

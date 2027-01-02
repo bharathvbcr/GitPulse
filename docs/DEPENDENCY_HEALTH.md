@@ -33,14 +33,14 @@ half, `check:vendor-edits`, runs in `ci.yml` on every push.
 
 - `@lucide/svelte` is locked at **1.44.0**.
 - `vite` is locked at **8.3.0**.
-- `@types/node` is locked at **26.5.1** (not the Node 22 `latest` dist-tag).
+- `@types/node` is locked at **26.5.1** (the scripts use the `node:` modules, which Bun provides).
 - The `@typescript/native-preview` nightly is replaced by stable **TypeScript
-  7.0.2**, installed under the `@typescript/native` alias.
+  7.1.2**, installed under the `@typescript/native` alias.
 - `typescript` resolves to Microsoft's `@typescript/typescript6` **6.0.2**
   compatibility package, which delegates to classic TypeScript **6.0.3**.
   `svelte-check` 4.7.6 and the enum contract tests need that JavaScript API.
 - `bun run typecheck` invokes the native package's CLI explicitly
-  (`node node_modules/@typescript/native/bin/tsc`) rather than bare `tsc`. When
+  (`bun node_modules/@typescript/native/bin/tsc`) rather than bare `tsc`. When
   tested with npm 11.17.0, the compatibility package's hoisted `@typescript/old`
   could own `node_modules/.bin/tsc`, and bare `tsc` selected 6.0.3; the explicit
   path avoids depending on which package manager laid out `.bin`.

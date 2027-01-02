@@ -235,7 +235,7 @@ describe("e2e-driver-smoke", () => {
 
   it("matches every CLI invocation in .github/workflows/e2e-desktop.yml", () => {
     const workflow = readFileSync(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url), "utf8");
-    const calls = [...workflow.matchAll(/node scripts\/e2e-driver-smoke\.mjs([^\n]*)/g)];
+    const calls = [...workflow.matchAll(/bun scripts\/e2e-driver-smoke\.mjs([^\n]*)/g)];
     expect(calls.length).toBeGreaterThanOrEqual(3);
     for (const match of calls) {
       const tokens = match[1].trim().split(/\s+/).filter(Boolean);

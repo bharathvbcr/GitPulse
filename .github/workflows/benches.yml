@@ -31,7 +31,7 @@ name: Benchmarks
 # `workflow_dispatch` run sets `bootstrap_baseline=true`. In bootstrap mode,
 # the run still has to pass and the uploaded artifact holds that run's
 # measurements. Commit one with:
-#   node scripts/bench-compare.mjs --results <unzipped dir> \
+#   bun scripts/bench-compare.mjs --results <unzipped dir> \
 #        --write-baseline src-tauri/benches/baselines/<runner>.json
 # adding --counter-only for macos-latest. --write-baseline replaces the whole
 # file with the benches in <unzipped dir>; there is no merge mode.
@@ -147,11 +147,6 @@ jobs:
           # is never saved and every night compiles every dependency cold.
           cache-on-failure: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -180,7 +175,7 @@ jobs:
           # job that reached this step in December with exit 127. Capturing
           # the list first also fails the step if the manifest script fails,
           # which a read from a process substitution would not notice.
-          bench_list="$(node scripts/bench-manifest.mjs --group standard --platform "${{ matrix.platform }}")" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
+          bench_list="$(bun scripts/bench-manifest.mjs --group standard --platform "${{ matrix.platform }}")" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
           discovered=()
           while IFS= read -r bench || [[ -n "$bench" ]]; do
             if [[ -n "$bench" ]]; then discovered+=("$bench"); fi
@@ -253,13 +248,13 @@ jobs:
           baseline="${{ matrix.baseline }}"
           if [[ ! -f "$baseline" ]]; then
             if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
-              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline} (add --counter-only for macos-latest)"
+              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: bun scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline} (add --counter-only for macos-latest)"
               exit 0
             fi
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new
+          bun scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new
 
   # Tier 2: Dedicated Apple Silicon self-hosted runner.
   # Completely independent of Tier 1 (`benches`) so a self-hosted runner outage
@@ -290,11 +285,6 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -351,7 +341,7 @@ jobs:
           mkdir -p "$GITPULSE_BENCH_JSON_DIR" "$WAYLODE_DEDICATED_REPORTS_DIR"
           echo "bash ${BASH_VERSION} at $(command -v bash)"
           # bash 3.2 (macOS /bin/bash) has no mapfile; see the Tier 1 step.
-          bench_list="$(node scripts/bench-manifest.mjs --group standard --platform macos)" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
+          bench_list="$(bun scripts/bench-manifest.mjs --group standard --platform macos)" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
           discovered=()
           while IFS= read -r bench || [[ -n "$bench" ]]; do
             if [[ -n "$bench" ]]; then discovered+=("$bench"); fi
@@ -402,7 +392,7 @@ jobs:
           WAYLODE_BENCH_FETCH_100K=1 cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench real_repo_commit_graph -- --json "$GITPULSE_BENCH_JSON_DIR/extended/real_repo_commit_graph.json" || failed=1
           echo "::endgroup::"
           echo "::group::bench-idle-soak with live macOS footprint -v"
-          node scripts/bench-idle-soak.mjs --live-footprint --json "$WAYLODE_DEDICATED_REPORTS_DIR/idle_soak_hibernation.json" || failed=1
+          bun scripts/bench-idle-soak.mjs --live-footprint --json "$WAYLODE_DEDICATED_REPORTS_DIR/idle_soak_hibernation.json" || failed=1
           echo "::endgroup::"
           exit "$failed"
 
@@ -413,10 +403,10 @@ jobs:
           mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
           failed=0
           echo "::group::bench-competitor-parity"
-          node scripts/bench-competitor-parity.mjs --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          bun scripts/bench-competitor-parity.mjs --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
           echo "::endgroup::"
           echo "::group::bench-startup"
-          node scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
+          bun scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
           echo "::endgroup::"
           exit "$failed"
 
@@ -445,4 +435,4 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class dedicated-macos-aarch64."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new
+          bun scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new

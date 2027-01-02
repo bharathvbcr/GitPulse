@@ -96,13 +96,7 @@ jobs:
           # expensive one to lose.
           cache-on-failure: true
 
-      # Bun installs and runs the package scripts; Vitest still executes on
-      # Node through its own shebang.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
+      # Bun installs, runs the package scripts and executes Vitest.
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -326,7 +320,7 @@ jobs:
 
       - name: Validate Worktree LCOV
         if: ${{ !cancelled() }}
-        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
+        run: bun scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
 
       - name: Upload Worktree Crate Coverage Artifact
         if: ${{ !cancelled() }}

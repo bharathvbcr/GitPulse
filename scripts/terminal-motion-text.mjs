@@ -5,7 +5,7 @@
  * Fills a terminal with lines no two of which look alike, for
  * scripts/terminal-motion-bench.swift, then waits.
  *
- *   node scripts/terminal-motion-text.mjs [lines] [lines a second to go on printing]
+ *   bun scripts/terminal-motion-text.mjs [lines] [lines a second to go on printing]
  */
 const [lines = "4000", rate = "0"] = process.argv.slice(2);
 let seed = 7;

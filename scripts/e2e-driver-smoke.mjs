@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -37,6 +37,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { exemptLoopbackFromProxy } from "./loopback-proxy.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -194,7 +195,7 @@ export function remainingBudgetMs(deadlineMs, capMs, now = Date.now()) {
 }
 
 /**
- * Minimal W3C WebDriver HTTP client over Node 22 `fetch`.
+ * Minimal W3C WebDriver HTTP client over the built-in `fetch`.
  */
 export class WebDriverClient {
   /**
@@ -693,6 +694,7 @@ function logTails(dir) {
 
 /** @param {SmokeOptions} opts */
 async function runSmoke(opts) {
+  exemptLoopbackFromProxy();
   if (process.platform === "darwin") {
     console.error("FAIL: tauri-driver E2E smoke is supported on Linux and Windows only (macOS uses WKWebView via `bun run test:webkit:all`).");
     return 2;

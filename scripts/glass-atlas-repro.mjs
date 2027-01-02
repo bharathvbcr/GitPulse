@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -7,7 +7,7 @@
  * WKWebView and prints, per arm, how many runs left the WebGL terminal
  * different from a single-frame render of the same bytes.
  *
- *   node scripts/glass-atlas-repro.mjs <chrome|webkit> "<query>" [deadlineSeconds]
+ *   bun scripts/glass-atlas-repro.mjs <chrome|webkit> "<query>" [deadlineSeconds]
  *
  * The page is deliberately not in BROWSER_HARNESSES: it reproduces only at
  * devicePixelRatio 2 (WKWebView on a Retina display; Chrome needs

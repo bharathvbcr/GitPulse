@@ -82,7 +82,7 @@ it("detects upstream deletions and inherited manifest changes", async () => {
 });
 
 // The one test that starts the script as a process: the exit code and stdout a
-// caller of `node scripts/vendor-crates.mjs` sees are what `main` returns.
+// caller of `bun scripts/vendor-crates.mjs` sees are what `main` returns.
 it("exits with the status main returns when started as a command", async () => {
   const f = await fixture();
   try {

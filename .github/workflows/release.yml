@@ -84,14 +84,9 @@ jobs:
           # every manifest names this same version.
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
-      # The version and changelog gates below need Node and Bun and no installed
+      # The version and changelog gates below need Bun and no installed
       # dependency, so a wrong version or a missing changelog section stops the
       # run in seconds, before any build or test job has started.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -118,7 +113,7 @@ jobs:
       - name: Sidecar Verifying Keys
         env:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-        run: node scripts/sidecar-verifying-keys.mjs
+        run: bun scripts/sidecar-verifying-keys.mjs
 
   # Every repository gate and the full test suites, on the tagged commit. This
   # job runs beside the platform builds, not in front of them: nothing it checks
@@ -166,13 +161,8 @@ jobs:
             exit 1
           fi
 
-      # Bun installs and runs the package scripts; Vitest, Vite and
-      # svelte-check still execute on Node through their own shebangs.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
+      # Bun is the only JavaScript runtime: it installs, runs the package scripts,
+      # and executes Vitest, Vite and svelte-check (`[run] bun` in bunfig.toml).
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -406,14 +396,17 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
+
       - name: Require Green CI And Prepare The Draft
         id: draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release-state.mjs prepare
+        run: bun scripts/release-state.mjs prepare
 
   # The platform builds live in build-installers.yml, shared with nightly.yml.
   # They run read-only with no secrets; the installers come back as workflow
@@ -527,6 +520,12 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
       - name: Install musl toolchain (Linux)
         if: startsWith(matrix.runner, 'ubuntu-')
         run: |
@@ -572,7 +571,7 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version)')"
+          VERSION="$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version)')"
           OUT_DIR="${RUNNER_TEMP}/release-assets"
           STAGE_DIR="${RUNNER_TEMP}/cli-stage"
           rm -rf "$OUT_DIR" "$STAGE_DIR"
@@ -672,14 +671,20 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
       - name: Read Companion Pins
         id: pins
         shell: bash
         run: |
           set -euo pipefail
-          DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
-          DC_COMPAT_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
-          MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          DEVMAP_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          DC_COMPAT_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
+          MANVI_REV="$(bun -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
           if [ "$DC_COMPAT_REV" != "$DEVMAP_REV" ]; then
             echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
             exit 1
@@ -999,15 +1004,16 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Confirm Draft And Tag Before Uploads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release-state.mjs check
+        run: bun scripts/release-state.mjs check
 
       # Exactly the five build artifacts, each by name: no glob.
       - name: Download Built Installers
@@ -1047,7 +1053,7 @@ jobs:
             unsigned) windows_flag=--windows-declared-unsigned ;;
             *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
           esac
-          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
+          bun scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
 
       - name: Download Headless CLI Archive (x86_64-unknown-linux-musl)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1114,7 +1120,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
-          node --input-type=module - <<'NODE'
+          bun - <<'JS'
           import { spawnSync } from "node:child_process";
           import { readdirSync } from "node:fs";
           import path from "node:path";
@@ -1216,7 +1222,7 @@ jobs:
               for (const asset of draftAssets()) if (asset?.name === name) deleteAsset(asset);
             }
           }
-          NODE
+          JS
 
   # Every installer is on the draft. Add the SHA-256 manifest and the two
   # SBOMs the read-only sbom job made, checked against GitHub's own asset
@@ -1245,9 +1251,11 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -1284,7 +1292,7 @@ jobs:
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json
           RELEASE_CHECKSUMS_DIR: ${{ runner.temp }}/release-checksums
           RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256
-        run: node scripts/release-state.mjs attest
+        run: bun scripts/release-state.mjs attest
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1326,11 +1334,6 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1360,7 +1363,7 @@ jobs:
           checksums="$RUNNER_TEMP/release-checksums/Waylode_${version}_SHA256SUMS.txt"
           test -f "$checksums"
           mkdir -p "$RUNNER_TEMP/signed-manifests"
-          node scripts/sign-manifest.mjs \
+          bun scripts/sign-manifest.mjs \
             --version "$version" \
             --checksums "$checksums" \
             --out-dir "$RUNNER_TEMP/signed-manifests" \
@@ -1495,9 +1498,11 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          node-version: 22
+          bun-version-file: package.json
+          no-cache: true
 
       - name: Download Checksums And Signed Manifests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1530,7 +1535,7 @@ jobs:
           sig="$RUNNER_TEMP/signed-manifests/Waylode_${version}_update-meta.json.sig"
           sums="$RUNNER_TEMP/release-checksums/Waylode_${version}_SHA256SUMS.txt"
           asc="$RUNNER_TEMP/signed-manifests/Waylode_${version}_SHA256SUMS.txt.asc"
-          node scripts/sign-manifest.mjs --verify --manifest "$meta" --sig "$sig"
+          bun scripts/sign-manifest.mjs --verify --manifest "$meta" --sig "$sig"
           GNUPGHOME="$(mktemp -d)"
           chmod 700 "$GNUPGHOME"
           export GNUPGHOME
@@ -1548,7 +1553,7 @@ jobs:
           RELEASE_WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}
         run: |
           set -euo pipefail
-          node scripts/release-state.mjs finalize
+          bun scripts/release-state.mjs finalize
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             installers="All ten installers (a beta ships no .rpm)"

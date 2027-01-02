@@ -238,7 +238,7 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
       const script = pkg.scripts[name] ?? "";
       commands.push(script);
       // A step may go through a wrapper that owns the cargo argv.
-      if (/node scripts\/check-headless-tests\.mjs/.test(script)) {
+      if (/bun scripts\/check-headless-tests\.mjs/.test(script)) {
         commands.push(`cargo ${CARGO_ARGS.join(" ")}`);
       }
     }

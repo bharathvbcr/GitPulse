@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -16,13 +16,13 @@
  *   - plugins/waylode/assets/logo.png & plugins/waylode/assets/logo.svg (when present)
  *
  * Usage:
- *   node scripts/generate-brand-assets.mjs          generate/update all assets
- *   node scripts/generate-brand-assets.mjs --check  exit 1 if any generated output differs
+ *   bun scripts/generate-brand-assets.mjs          generate/update all assets
+ *   bun scripts/generate-brand-assets.mjs --check  exit 1 if any generated output differs
  *
  * PNG, ICO and ICNS outputs are compared by what they hold (pixels, chunk
  * metadata, container entries), not by their compressed bytes: deflate output
- * differs between zlib builds, so the same image written by Node 26 and Node 22
- * is not byte-identical, and a byte check fails on every machine whose Node
+ * differs between zlib builds, so the same image written by two Bun versions
+ * is not byte-identical, and a byte check fails on every machine whose Bun
  * differs from the one that last wrote the assets.
  */
 

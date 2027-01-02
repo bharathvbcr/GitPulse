@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -238,7 +238,7 @@ export function buildContainerScript(opts, display) {
         "cp -a /workspace/src-tauri/tauri.conf.json /workspace/src-tauri/Cargo.toml /workspace/src-tauri/vendored /tmp/gp-web/src-tauri/",
         "ln -s /workspace/src-tauri/src /tmp/gp-web/src-tauri/src",
         "ln -s /workspace/node_modules /tmp/gp-web/node_modules",
-        `cd /tmp/gp-web && WEBKIT_DISABLE_DMABUF_RENDERER="\${WEBKIT_DISABLE_DMABUF_RENDERER:-0}" WEBKIT_DMABUF_RENDERER_FORCE_SHM="\${WEBKIT_DMABUF_RENDERER_FORCE_SHM:-1}" WEBKIT_SKIA_ENABLE_CPU_RENDERING="\${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}" GITPULSE_VITE_CACHE_DIR=/tmp/gp-web/.vite-cache GITPULSE_WEBVIEW_RUNNER_BIN=/cargo-target/debug/examples/webview_regressions with-display ${display} node scripts/browser-regressions.mjs ${harnessArgs}`,
+        `cd /tmp/gp-web && WEBKIT_DISABLE_DMABUF_RENDERER="\${WEBKIT_DISABLE_DMABUF_RENDERER:-0}" WEBKIT_DMABUF_RENDERER_FORCE_SHM="\${WEBKIT_DMABUF_RENDERER_FORCE_SHM:-1}" WEBKIT_SKIA_ENABLE_CPU_RENDERING="\${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}" GITPULSE_VITE_CACHE_DIR=/tmp/gp-web/.vite-cache GITPULSE_WEBVIEW_RUNNER_BIN=/cargo-target/debug/examples/webview_regressions with-display ${display} bun scripts/browser-regressions.mjs ${harnessArgs}`,
       ].join("\n");
     }
 
@@ -247,7 +247,7 @@ export function buildContainerScript(opts, display) {
         "set -euo pipefail",
         buildDistFresh,
         "cargo build --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol --bin waylode --bin waylode-ptyd --example e2e_seed_trust",
-        `with-display ${display} node scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-${display}`,
+        `with-display ${display} bun scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-${display}`,
       ].join("\n");
 
     case "clippy":

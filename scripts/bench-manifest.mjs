@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -12,7 +12,7 @@
  * all 33).
  *
  * Usage:
- *   node scripts/bench-manifest.mjs [--group all|standard|extended]
+ *   bun scripts/bench-manifest.mjs [--group all|standard|extended]
  *     [--platform all|linux|macos] [--json]
  */
 

@@ -129,7 +129,7 @@ files `ssh-keygen` writes are not accepted. Use OpenSSL 3 from Homebrew
    name one key:
 
    ```sh
-   WAYLODE_SIDECAR_VERIFYING_KEYS="$(gh variable get WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode)" node scripts/sidecar-verifying-keys.mjs
+   WAYLODE_SIDECAR_VERIFYING_KEYS="$(gh variable get WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/WayLode)" bun scripts/sidecar-verifying-keys.mjs
    ```
 
 7. Once the offline copy is stored, delete both files in the first window and close it:
