@@ -1021,6 +1021,55 @@ pub fn encode_sgr_mouse_wheel(
     format!("\x1b[<{code};{col_1based};{row_1based}M").into_bytes()
 }
 
+/// Encodes an alternate-screen mouse wheel tick (DECSET 1007) as an Up or Down
+/// arrow key sequence so pagers like `less` or `man` scroll when mouse reporting
+/// is inactive.
+pub fn encode_alt_screen_scroll(scroll_up: bool, app_cursor: bool) -> &'static [u8] {
+    match (scroll_up, app_cursor) {
+        (true, true) => b"\x1bOA",
+        (false, true) => b"\x1bOB",
+        (true, false) => b"\x1b[A",
+        (false, false) => b"\x1b[B",
+    }
+}
+
+/// Accumulates sub-cell vertical pixel scroll deltas across frames, returning
+/// whole terminal lines to scroll while retaining the fractional pixel remainder.
+///
+/// Resets the remainder when scroll direction flips so trackpad reversals feel
+/// immediate, ignores zero or non-finite deltas, and clamps `cell_height_px` to
+/// at least `1.0` to prevent division errors or `NaN` propagation.
+pub fn accumulate_pixel_scroll(remainder: &mut f32, delta_y_px: f32, cell_height_px: f32) -> isize {
+    if !remainder.is_finite() {
+        *remainder = 0.0;
+    }
+    if !delta_y_px.is_finite() || delta_y_px == 0.0 {
+        return 0;
+    }
+    if (*remainder > 0.0 && delta_y_px < 0.0) || (*remainder < 0.0 && delta_y_px > 0.0) {
+        *remainder = 0.0;
+    }
+    let cell_h = if cell_height_px.is_finite() {
+        cell_height_px.max(1.0)
+    } else {
+        1.0
+    };
+    let total = *remainder + delta_y_px;
+    if !total.is_finite() {
+        *remainder = 0.0;
+        return 0;
+    }
+    let whole = (total / cell_h).trunc();
+    let lines = whole as isize;
+    let next_remainder = total - whole * cell_h;
+    *remainder = if next_remainder.is_finite() {
+        next_remainder
+    } else {
+        0.0
+    };
+    lines
+}
+
 /// Coalesced cross-thread wake signal used by the `waylode-ptyd` reader thread
 /// to notify the GPUI foreground view loop whenever new PTY output or session
 /// status arrives.
@@ -1389,6 +1438,8 @@ pub struct TerminalPaneView {
     mouse_reported_down: Option<MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
     last_bounds: Bounds<Pixels>,
+    scroll_pixel_remainder: f32,
+    last_scroll_alt_screen: bool,
 }
 
 impl TerminalPaneView {
@@ -1468,9 +1519,9 @@ impl TerminalPaneView {
         exit_on_session_end: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_rows, initial_cols) = {
+        let (initial_rows, initial_cols, initial_alt_screen) = {
             let st = state.lock().unwrap_or_else(|p| p.into_inner());
-            (st.rows(), st.cols())
+            (st.rows(), st.cols(), st.is_alt_screen())
         };
         if let Some(signal) = repaint_signal {
             let state_for_task = Arc::clone(&state);
@@ -1513,6 +1564,8 @@ impl TerminalPaneView {
             mouse_reported_down: None,
             last_mouse_cell: None,
             last_bounds: Bounds::default(),
+            scroll_pixel_remainder: 0.0,
+            last_scroll_alt_screen: initial_alt_screen,
         }
     }
 
@@ -1704,18 +1757,34 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (lines, forward_sgr) = {
+        let (lines, forward_sgr, forward_alt_scroll, app_cursor) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let is_alt_screen = state.is_alt_screen();
+            if is_alt_screen != self.last_scroll_alt_screen {
+                self.scroll_pixel_remainder = 0.0;
+                self.last_scroll_alt_screen = is_alt_screen;
+            }
             let lines = match event.delta {
-                ScrollDelta::Lines(delta) => delta.y.round() as isize,
-                ScrollDelta::Pixels(delta) => {
-                    let cell_h = state.cell_height_px.max(1.0);
-                    (f32::from(delta.y) / cell_h).round() as isize
+                ScrollDelta::Lines(delta) => {
+                    self.scroll_pixel_remainder = 0.0;
+                    delta.y.round() as isize
                 }
+                ScrollDelta::Pixels(delta) => accumulate_pixel_scroll(
+                    &mut self.scroll_pixel_remainder,
+                    f32::from(delta.y),
+                    state.cell_height_px,
+                ),
             };
-            let forward_sgr =
-                !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse();
-            (lines, forward_sgr)
+            let mouse_reporting = state.mouse_reporting_active();
+            let forward_sgr = !event.modifiers.shift && mouse_reporting && state.sgr_mouse();
+            let forward_alt_scroll =
+                !forward_sgr && is_alt_screen && !mouse_reporting && state.alternate_scroll_mode();
+            (
+                lines,
+                forward_sgr,
+                forward_alt_scroll,
+                state.app_cursor_mode(),
+            )
         };
 
         if lines == 0 {
@@ -1735,6 +1804,16 @@ impl TerminalPaneView {
             );
             for _ in 0..ticks {
                 (self.pty_write)(&seq);
+            }
+            return;
+        }
+
+        if forward_alt_scroll {
+            let scroll_up = lines > 0;
+            let ticks = lines.unsigned_abs().min(10);
+            let seq = encode_alt_screen_scroll(scroll_up, app_cursor);
+            for _ in 0..ticks {
+                (self.pty_write)(seq);
             }
             return;
         }
@@ -3302,5 +3381,59 @@ mod tests {
             .tag_value_list()
             .iter()
             .any(|(tag, val)| tag == "liga" && *val == 1));
+    }
+
+    #[test]
+    fn accumulate_pixel_scroll_carries_sub_cell_deltas_and_handles_edge_cases() {
+        let mut rem = 0.0f32;
+        let cell_h = 16.0f32;
+
+        // Sub-cell trackpad gestures accumulate across frames instead of dropping.
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 0);
+        assert!((rem - 6.0).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 0);
+        assert!((rem - 12.0).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 1);
+        assert!((rem - 2.0).abs() < 1e-5);
+
+        // Direction flip resets leftover remainder so reversal feels immediate.
+        assert_eq!(accumulate_pixel_scroll(&mut rem, -12.5, cell_h), 0);
+        assert!((rem - (-12.5)).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, -4.5, cell_h), -1);
+        assert!((rem - (-1.0)).abs() < 1e-5);
+
+        // Very small deltas (e.g. -0.1 px) eventually cross a full cell.
+        let mut fine_rem = 0.0f32;
+        let mut total_lines = 0isize;
+        for _ in 0..165 {
+            total_lines += accumulate_pixel_scroll(&mut fine_rem, -0.1, cell_h);
+        }
+        assert_eq!(total_lines, -1);
+
+        // Zero and non-finite deltas are ignored without corrupting remainder.
+        let saved_rem = rem;
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 0.0, cell_h), 0);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, f32::NAN, cell_h), 0);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, f32::INFINITY, cell_h), 0);
+        assert_eq!(
+            accumulate_pixel_scroll(&mut rem, f32::NEG_INFINITY, cell_h),
+            0
+        );
+        assert_eq!(rem, saved_rem);
+
+        // Degenerate cell heights clamp to 1.0 instead of dividing by zero or NaN.
+        let mut clamped_rem = 0.0f32;
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 2.5, 0.0), 2);
+        assert!((clamped_rem - 0.5).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 1.0, -8.0), 1);
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 1.0, f32::NAN), 1);
+    }
+
+    #[test]
+    fn encode_alt_screen_scroll_respects_direction_and_app_cursor_mode() {
+        assert_eq!(encode_alt_screen_scroll(true, false), b"\x1b[A");
+        assert_eq!(encode_alt_screen_scroll(false, false), b"\x1b[B");
+        assert_eq!(encode_alt_screen_scroll(true, true), b"\x1bOA");
+        assert_eq!(encode_alt_screen_scroll(false, true), b"\x1bOB");
     }
 }
