@@ -274,6 +274,17 @@ export function nativeRunnerEnv(profileDir, env = process.env, platform = proces
 }
 
 /**
+ * Starts the Swift toolchain once, before any page's deadline is running. The
+ * first `xcrun swift` on a fresh Mac has taken over ten seconds, and that start
+ * was charged to whichever page came first: it failed without being opened.
+ *
+ * @param {(file: string, args: string[], options: { timeout: number }) => Promise<unknown>} [runCommand]
+ */
+export async function warmSwift(runCommand = run) {
+  await runCommand("xcrun", ["swift", "--version"], { timeout: 180_000 });
+}
+
+/**
  * Ensures the Rust `tao`+`wry` regression runner is built once before the
  * harness loop runs.
  * @param {boolean} rebuild
@@ -735,6 +746,7 @@ export function annotation(title, message) {
 async function main() {
   const engine = resolveEngine(process.argv.slice(2));
   const nativeBinary = engine === "webview" ? await ensureNativeRunner(process.argv.includes("--rebuild-native")) : null;
+  if (engine === "webkit") await warmSwift();
   const label = engineDisplayName(engine);
   const harnessIndex = process.argv.indexOf("--harness");
   if (process.argv.includes("--all")) {
