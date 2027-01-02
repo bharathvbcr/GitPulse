@@ -132,14 +132,30 @@ describe("runner slots", () => {
   });
 
   // A merge gate that can be skipped, or that leaves a job out, passes a red pull request.
-  it("has a merge gate that always runs and waits for every other check of the code", () => {
+  it("has a merge gate that runs whatever failed and waits for every other check of the code", () => {
     const jobs = (parseWorkflowYaml(read(".github/workflows/ci.yml")) as Map<string, Map<string, unknown>>).get("jobs") as unknown as Map<string, Map<string, unknown>>;
     const gate = jobs.get("merge-gate")!;
-    expect((gate.get("if") as { value: string }).value).toBe("${{ always() }}");
+    expect((gate.get("if") as { value: string }).value).toBe("${{ !cancelled() }}");
     const needs = (gate.get("needs") as { value: string }[]).map((need) => need.value).sort();
     // arm-bundle runs by hand; reuse-lint and dco-check always report, so the ruleset can name them.
     const left = ["merge-gate", "arm-bundle", "reuse-lint", "dco-check"];
     expect(needs).toEqual([...jobs.keys()].filter((id) => !left.includes(id)).sort());
+  });
+
+  // A cancelled run ends only when its last job has, and an `always()` job still
+  // queues for a runner first. The push that replaced the run waits behind it.
+  it("lets no job outlive a cancelled pull request run", () => {
+    let checked = 0;
+    for (const name of workflows) {
+      const text = read(`.github/workflows/${name}`);
+      if (!/^ {2}pull_request:/m.test(text)) continue;
+      const jobs = (parseWorkflowYaml(text) as Map<string, Map<string, unknown>>).get("jobs") as unknown as Map<string, Map<string, unknown>>;
+      for (const [id, job] of jobs) {
+        expect((job.get("if") as { value: string } | undefined)?.value ?? "", `${name} ${id}`).not.toMatch(/always\s*\(/i);
+        checked += 1;
+      }
+    }
+    expect(checked).toBeGreaterThan(20);
   });
 
   it("leaves the shared cache to the jobs pull requests read", () => {

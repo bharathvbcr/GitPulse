@@ -2179,11 +2179,15 @@ jobs:
   # the Linux Rust suite red or still running. Required only once it is added to
   # the ruleset (docs/CI.md).
   #
-  # `always()`, because a skipped job counts as a pass. A draft's gate has another
+  # `!cancelled()`: without it a job that failed would skip this one, and a skipped
+  # job counts as a pass. Not `always()`: that also runs in a cancelled run, which
+  # then stays open until this job gets a runner, with the push that replaced it
+  # waiting behind it (run 53331009021). A cancelled run leaves the gate cancelled,
+  # as it did that run's other `!cancelled()` jobs. A draft's gate has another
   # name: its short run must not stand in for the run that starts when it is ready.
   merge-gate:
     name: ${{ github.event.pull_request.draft && 'Merge gate (draft)' || 'Merge gate' }}
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     needs:
       - plan
       - frontend

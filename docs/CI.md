@@ -49,7 +49,8 @@ still running. `Merge gate` closes that: it waits for every job the plan chose a
 red if one of them is. It blocks a merge only once the repository owner adds
 `Merge gate` to the ruleset, after this workflow is on `main` and the open pull
 requests have been updated. On a draft it is called `Merge gate (draft)`, which does
-not satisfy the rule.
+not satisfy the rule. When a newer push cancels a run, its gate is cancelled too: it
+neither counts as a pass nor holds the new run back.
 
 ## Build once, test many
 
