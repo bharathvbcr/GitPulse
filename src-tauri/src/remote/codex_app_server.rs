@@ -693,6 +693,30 @@ impl CodexAppServerClient {
             .ok_or_else(|| CodexError::Io(format!("turn/start missing turnId: {result}")))
     }
 
+    /// Steers an in-flight turn on `thread_id` by appending user input to
+    /// `expected_turn_id` without interrupting the active turn.
+    pub async fn turn_steer(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        prompt: &str,
+    ) -> Result<Value, CodexError> {
+        if expected_turn_id.trim().is_empty() {
+            return Err(CodexError::Io(
+                "turn/steer requires an active turnId".into(),
+            ));
+        }
+        self.call(
+            "turn/steer",
+            json!({
+                "threadId": thread_id,
+                "expectedTurnId": expected_turn_id,
+                "input": [{ "type": "text", "text": prompt }],
+            }),
+        )
+        .await
+    }
+
     /// Interrupts an in-flight turn on `thread_id`.
     pub async fn turn_interrupt(
         &self,

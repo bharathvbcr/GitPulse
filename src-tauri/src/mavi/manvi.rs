@@ -534,6 +534,9 @@ impl Driver {
                     Err(other) => return Some(Ending::lost(other.why())),
                 }
             }
+            BackendControl::Steer { taken, .. } => {
+                let _ = taken.send(Err("Manvi threads accept input only between turns.".into()));
+            }
             BackendControl::Answer {
                 request_id,
                 decision,

@@ -2286,6 +2286,87 @@ impl Session {
         self.send_turn(text, attachments, None, None)
     }
 
+    /// Steers an in-flight turn on a backend that supports mid-turn input
+    /// (Codex `turn/steer`). Emits a `mavi_user` timeline event tagged to the
+    /// active turn without incrementing `core.turns` or replacing `core.baseline`.
+    pub(crate) fn steer(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+    ) -> Result<u64, String> {
+        if self.backend != MaviBackend::Codex {
+            return Err("Mid-turn steering is only supported for Codex threads.".into());
+        }
+        if !attachments.is_empty() {
+            return Err(
+                "Attachments reach only Claude threads; this thread's agent cannot receive them."
+                    .into(),
+            );
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Message cannot be empty.".into());
+        }
+        if text.len() > wire::MAX_TEXT_BYTES {
+            return Err(format!(
+                "Message exceeds the {} byte limit.",
+                wire::MAX_TEXT_BYTES
+            ));
+        }
+        let turn = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.phase {
+                MaviPhase::Working if !core.reconnecting => core.turns,
+                MaviPhase::Working => return Err(RECONNECTING.into()),
+                MaviPhase::Approval => {
+                    return Err(
+                        "Answer the pending approval request before steering this turn.".into(),
+                    )
+                }
+                MaviPhase::Ready | MaviPhase::Idle => {
+                    return Err(
+                        "No turn is currently running; send a normal message instead.".into(),
+                    )
+                }
+                MaviPhase::Disconnected => return Err(DISCONNECTED.into()),
+                MaviPhase::Ended => {
+                    return Err("The agent has ended. Start or resume the thread.".into())
+                }
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        self.send_backend(super::codex::BackendControl::Steer {
+            text: text.trim_end().to_owned(),
+            taken: tx,
+        })?;
+        match rx.recv_timeout(TAKEN_WAIT) {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => return Err(format!("Could not steer the running turn: {why}")),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("The agent ended before it took the steered message.".into())
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(
+                    "Timed out waiting for the running turn to accept the steered message.".into(),
+                )
+            }
+        }
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.last_activity_ms = now_ms();
+        }
+        self.note(
+            "mavi_user",
+            json!({
+                "text": text.trim_end(),
+                "turn": turn,
+                "at": now_ms(),
+                "steered": true,
+            }),
+        );
+        Ok(u64::from(turn))
+    }
+
     /// [`send_with_attachments`](Self::send_with_attachments), with `aside`
     /// after the text for the agent alone: the timeline keeps what the person
     /// wrote.
@@ -5266,6 +5347,150 @@ mod tests {
             assert_eq!(answer.is_err(), refused, "{answer:?}");
             assert_eq!(next_answer(&mut answers), ("r1".to_owned(), !refused));
             lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_steer_gates_by_backend_and_phase_and_preserves_turn_and_baseline() {
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (emit, seen) = collector();
+        let (session, lines) = Session::new_backend_session(
+            "mavi-steer-codex".into(),
+            MaviBackend::Codex,
+            local(),
+            "ask".into(),
+            None,
+            emit,
+            None,
+            ctrl_tx,
+            ThreadTies::default(),
+        )
+        .unwrap();
+
+        // Rejected before a turn is running (Ready phase).
+        assert!(session
+            .steer("too early", &[])
+            .unwrap_err()
+            .contains("No turn is currently running"));
+
+        // Begin turn 1 with a known baseline fingerprint.
+        let baseline = Fingerprint {
+            partial: true,
+            ..Fingerprint::default()
+        };
+        let turn = session
+            .begin_turn(Some(baseline.clone()), None, None)
+            .unwrap();
+        assert_eq!(turn, 1);
+
+        // Attachments are rejected on Codex steered messages.
+        let att = wire::MaviAttachmentInput {
+            name: "spec.txt".into(),
+            kind: "file".into(),
+            path: Some("/work/app/spec.txt".into()),
+            mime_type: Some("text/plain".into()),
+            data_base64: None,
+            size_bytes: None,
+        };
+        assert!(session
+            .steer("with file", &[att])
+            .unwrap_err()
+            .contains("Attachments reach only Claude threads"));
+
+        // Responder simulating the Codex driver accepting BackendControl::Steer.
+        let responder = std::thread::spawn(move || {
+            let cmd = ctrl_rx.blocking_recv().expect("expected Steer control");
+            match cmd {
+                super::super::codex::BackendControl::Steer { text, taken } => {
+                    assert_eq!(text, "focus on tests");
+                    taken.send(Ok(())).unwrap();
+                }
+                _ => panic!("expected BackendControl::Steer"),
+            }
+        });
+
+        let steered_turn = session.steer("focus on tests", &[]).unwrap();
+        responder.join().unwrap();
+        assert_eq!(steered_turn, 1);
+
+        // Turns counter and baseline remain untouched.
+        {
+            let core = session.core.lock().unwrap();
+            assert_eq!(core.turns, 1);
+            assert_eq!(core.baseline, Some(baseline));
+            assert_eq!(core.phase, MaviPhase::Working);
+        }
+
+        // Emitted mavi_user event is tagged to the active turn (1).
+        wait_for(&seen, |events| {
+            lines_of(events)
+                .iter()
+                .any(|l| l["type"] == "mavi_user" && l["text"] == "focus on tests")
+        });
+        let emitted = lines_of(&seen.lock().unwrap());
+        let user_line = emitted
+            .iter()
+            .find(|l| l["type"] == "mavi_user" && l["text"] == "focus on tests")
+            .unwrap();
+        assert_eq!(user_line["turn"], 1);
+        assert_eq!(user_line["steered"], true);
+
+        // Rejected during MaviPhase::Approval so permission prompts are never bypassed.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.phase = MaviPhase::Approval;
+        }
+        assert!(session
+            .steer("bypass?", &[])
+            .unwrap_err()
+            .contains("pending approval"));
+
+        // Rejected during MaviPhase::Idle and MaviPhase::Ended.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.phase = MaviPhase::Idle;
+        }
+        assert!(session
+            .steer("idle?", &[])
+            .unwrap_err()
+            .contains("No turn is currently running"));
+
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+        assert!(session
+            .steer("ended?", &[])
+            .unwrap_err()
+            .contains("agent has ended"));
+
+        // Non-Codex backends (Claude, ACP, Manvi) are rejected even while Working.
+        for backend in [MaviBackend::Claude, MaviBackend::Acp, MaviBackend::Manvi] {
+            let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (emit, _seen) = collector();
+            let (other, other_lines) = Session::new_backend_session(
+                format!("mavi-steer-{backend:?}"),
+                backend,
+                local(),
+                "ask".into(),
+                None,
+                emit,
+                None,
+                ctrl_tx,
+                ThreadTies::default(),
+            )
+            .unwrap();
+            other.begin_turn(None, None, None).unwrap();
+            assert!(
+                other
+                    .steer("redirect", &[])
+                    .unwrap_err()
+                    .contains("only supported for Codex"),
+                "expected {backend:?} to reject steer"
+            );
+            other_lines.send(Msg::Exit(("ended".into(), true))).unwrap();
         }
     }
 

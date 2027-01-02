@@ -116,6 +116,8 @@ export const maviClient = {
   manviStatus: () => invoke<MaviManviStatus>("cmd_mavi_manvi_status"),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+  steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_steer", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>

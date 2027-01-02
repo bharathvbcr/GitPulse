@@ -1007,6 +1007,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_manvi_status,
             mavi::cmd_mavi_send,
+            mavi::cmd_mavi_steer,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,

@@ -1822,6 +1822,23 @@ pub async fn cmd_mavi_send(
     off_thread(move || person_sends_turn(&state, &id, &text, &attachments)).await
 }
 
+/// Steers an in-flight turn on a backend that accepts mid-turn input (Codex).
+#[tauri::command(async)]
+pub async fn cmd_mavi_steer(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<u64, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        Ok(session.steer(&text, &attachments)?)
+    })
+    .await
+}
+
 /// The person sends a turn to session `id`.
 fn person_sends_turn(
     state: &MaviState,

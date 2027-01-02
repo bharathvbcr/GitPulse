@@ -978,6 +978,12 @@ pub(crate) enum BackendControl {
         /// Told whether the agent took the turn, when someone waits to know.
         taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     },
+    /// Appends user input to an in-flight turn (supported by Codex `turn/steer`).
+    Steer {
+        text: String,
+        /// Reports whether the running turn accepted the steered input.
+        taken: std::sync::mpsc::Sender<Result<(), String>>,
+    },
     Answer {
         request_id: String,
         /// Which of the client's requests under that id is answered.
@@ -1222,6 +1228,23 @@ pub(crate) fn spawn_codex_driver(
                             }
                         }
                     }
+                    BackendControl::Steer { text, taken } => {
+                        let turn_id = active_turn_id
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or_default();
+                        if turn_id.is_empty() {
+                            let _ = taken.send(Err("No active turn to steer.".into()));
+                        } else {
+                            let outcome = client
+                                .turn_steer(&thread_id, &turn_id, &text)
+                                .await
+                                .map(drop)
+                                .map_err(|err| err.to_string());
+                            let _ = taken.send(outcome);
+                        }
+                    }
                     BackendControl::Answer {
                         request_id,
                         serial,
@@ -1441,6 +1464,11 @@ pub(crate) fn spawn_acp_driver(
                             }
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
+                    }
+                    BackendControl::Steer { taken, .. } => {
+                        let _ = taken.send(Err(
+                            "ACP agents accept input only between turns.".into(),
+                        ));
                     }
                     BackendControl::Answer {
                         request_id,
@@ -2267,5 +2295,147 @@ mod tests {
             parsed["request"]["input"]["collision_warning"].as_str(),
             Some(objection.as_str())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_driver_steers_active_turn_and_rejects_when_no_turn_is_active() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("mock-codex-driver-steer.sh");
+        let log_path = temp.path().join("driver-steer.jsonl");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-drv-1"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-drv-42"}}}}\n'
+      ;;
+    *'"method":"turn/steer"'*)
+      printf '%s\n' "$line" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{"steered":true}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script_path,
+            args: vec![],
+            cwd: temp.path().to_path_buf(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+            ..CodexLaunchConfig::default_for_repo(temp.path())
+        };
+
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_codex_driver(cfg, None, None, None, msg_tx, ctrl_rx).expect("spawn codex driver");
+
+        // Wait for the init line so the driver is ready.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match msg_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(crate::mavi::session::Msg::Line(l)) if l.contains("\"subtype\":\"init\"") => {
+                    break
+                }
+                Ok(_) => {}
+                Err(_) if std::time::Instant::now() < deadline => {}
+                Err(e) => panic!("codex driver did not emit init: {e}"),
+            }
+        }
+
+        // Steering before any turn is active returns a clear error.
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        ctrl_tx
+            .send(BackendControl::Steer {
+                text: "too early".into(),
+                taken: tx0,
+            })
+            .unwrap();
+        let early_err = rx0
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect_err("steer without active turn must fail");
+        assert!(early_err.contains("No active turn"), "{early_err}");
+
+        // Start a turn so active_turn_id is tracked as "turn-drv-42".
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        ctrl_tx
+            .send(BackendControl::SendTurn {
+                text: "Start work".into(),
+                taken: Some(start_tx),
+            })
+            .unwrap();
+        start_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("turn started");
+
+        // Steer the running turn: driver forwards threadId, expectedTurnId, and input.
+        let (steer_tx, steer_rx) = std::sync::mpsc::channel();
+        ctrl_tx
+            .send(BackendControl::Steer {
+                text: "Switch to vitest".into(),
+                taken: steer_tx,
+            })
+            .unwrap();
+        steer_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("steer accepted");
+
+        let logged = std::fs::read_to_string(&log_path).expect("steer request logged");
+        let req: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+        assert_eq!(req["method"], "turn/steer");
+        assert_eq!(req["params"]["threadId"], "thr-drv-1");
+        assert_eq!(req["params"]["expectedTurnId"], "turn-drv-42");
+        assert_eq!(
+            req["params"]["input"],
+            json!([{ "type": "text", "text": "Switch to vitest" }])
+        );
+
+        // Wait for the turn/completed notification to clear active_turn_id.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match msg_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(crate::mavi::session::Msg::Line(l)) if l.contains("\"type\":\"result\"") => {
+                    break
+                }
+                Ok(_) => {}
+                Err(_) if std::time::Instant::now() < deadline => {}
+                Err(e) => panic!("codex driver did not emit result: {e}"),
+            }
+        }
+
+        // Steering after turn/completed returns a clear error again.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        ctrl_tx
+            .send(BackendControl::Steer {
+                text: "too late".into(),
+                taken: tx1,
+            })
+            .unwrap();
+        let late_err = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect_err("steer after turn completion must fail");
+        assert!(late_err.contains("No active turn"), "{late_err}");
+
+        let _ = ctrl_tx.send(BackendControl::Stop);
     }
 }

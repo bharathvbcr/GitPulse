@@ -84,6 +84,15 @@ export function takesAttachments(backend: MaviBackend): boolean {
   return backend === "claude";
 }
 
+/** Only Codex accepts mid-turn steering (`turn/steer`); other agents take input between turns. */
+export function canSteerMidTurn(backend: MaviBackend): boolean {
+  return backend === "codex";
+}
+
+export function noSteerNote(label: string): string {
+  return `${label} accepts input only between turns; messages wait in the queue until this turn ends.`;
+}
+
 export function attachmentsNote(label: string): string {
   return `${label} threads can't take attached files. Mention a file with @ and the agent reads it itself.`;
 }
