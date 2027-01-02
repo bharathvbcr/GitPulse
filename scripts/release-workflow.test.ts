@@ -205,7 +205,7 @@ describe("release workflow contracts", () => {
     expect(needs("headless-suite")).toEqual(["preflight"]);
     expect(needs("sbom")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
-    expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release"]);
+    expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release", "headless-suite"]);
     // The builds are build-installers.yml: a matrix for Linux and Windows and three jobs for macOS.
     expect(calledWorkflow(job("release"))).toBe("build-installers.yml");
     expect(job("release")).toContain("      commit: ${{ needs.preflight.outputs.commit }}\n");

@@ -1075,4 +1075,14 @@ describe("the artifact handoff", () => {
   it("uploads the update metadata with the signatures, from the one job that signs", () => {
     expect(job(sign, "sign")).toMatch(/path: \|\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/\*\.sig\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/Waylode_\*_update-meta\.json/);
   });
+
+  it("downloads both Linux headless suite archives by exact name in sign-installers.yml only for non-nightly versions", () => {
+    const signJob = job(sign, "sign");
+    for (const target of ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]) {
+      expect(signJob).toContain(`- name: Download Headless Suite Archive (${target})`);
+      expect(signJob).toContain(`name: release-assets-headless-suite-${target}`);
+    }
+    const matches = [...signJob.matchAll(/if: \$\{\{ !contains\(inputs\.version, '-nightly\.'\) \}\}/g)];
+    expect(matches).toHaveLength(2);
+  });
 });
