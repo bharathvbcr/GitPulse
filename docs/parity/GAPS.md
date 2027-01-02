@@ -81,9 +81,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### S4. Messages sent during a turn wait for it to end
 
-- **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. There is also no "allow for this session" answer on an approval, and no reasoning-effort choice in the chat.
-- **Spec:** add "send now" where the agent's protocol accepts input mid-turn. Add a session-scoped allow limited to the exact tool and scope shown, that ends with the session and is listed and revocable.
-- **Done when:** a message sent now reaches the running turn, and a session allow never applies to another thread or a wider command.
+- **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. Revocable session-scoped approvals are now available via `MaviSessionRulesPopover` in `src/lib/components/mavi/MaviPane.svelte`, and Claude Code threads support creation-time, live, and resume reasoning-effort selection.
+- **Spec:** add "send now" where the agent's protocol accepts input mid-turn.
+- **Done when:** a message sent now reaches the running turn.
 
 ### S5. The command gate covers one agent and lets most commands through
 

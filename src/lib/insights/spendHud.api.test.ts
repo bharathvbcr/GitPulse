@@ -17,6 +17,7 @@ function mavi(overrides: Partial<MaviSummary>): MaviSummary {
     target: { kind: "local", root: "/repo" },
     mode: "edit",
     model: null,
+    effort: null,
     phase: "working",
     conversation_id: null,
     pending: 0,

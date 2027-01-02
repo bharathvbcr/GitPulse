@@ -998,6 +998,17 @@ function onMavi(state: ThreadState, line: Json): void {
       });
       break;
     }
+    case "mavi_effort": {
+      const effort = str(line.effort) ?? null;
+      push(state, {
+        kind: "notice",
+        id: `effort:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: effort ? `Reasoning effort changed to ${effort}.` : "Reasoning effort changed to the agent's default.",
+      });
+      break;
+    }
     case "mavi_mcp_update": {
       applyExtensibilityCatalog(state, line);
       break;
