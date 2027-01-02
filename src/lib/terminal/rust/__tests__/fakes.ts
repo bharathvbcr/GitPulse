@@ -145,7 +145,7 @@ export class GlyphContext {
   }
 }
 
-export interface FakeTexture { size: number; format: string; deleted: boolean; uploads: { x: number; y: number; w: number; h: number; bytes: Uint8Array }[] }
+export interface FakeTexture { size: number; format: string; deleted: boolean; uploads: { x: number; y: number; w: number; h: number; bytes: Uint8Array | Uint16Array }[] }
 interface FakeProgram { sources: string[]; uniforms: Record<string, unknown[]> }
 export interface DrawCall { uniforms: Record<string, unknown[]>; count: number; instanced: boolean; instances: Uint8Array; scissor: number[] | null }
 
@@ -192,11 +192,11 @@ export class FakeGl {
       getUniformLocation: (program: FakeProgram, name: string) => ({ program, name }),
       createTexture: () => { const made: FakeTexture = { size: 0, format: "", deleted: false, uploads: [] }; this.textures.push(made); return made; },
       deleteTexture: (texture: FakeTexture) => { texture.deleted = true; },
-      TEXTURE0: 0, TEXTURE1: 1,
+      TEXTURE0: 0, TEXTURE1: 1, TEXTURE2: 2,
       activeTexture: (unit: number) => { this.unit = unit; },
       bindTexture: (_: string, texture: FakeTexture) => { this.bound.set(this.unit, texture); },
       texStorage2D: (_: string, _levels: number, format: string, size: number) => { Object.assign(this.bound.get(this.unit)!, { format, size }); },
-      texSubImage2D: (_: string, _level: number, x: number, y: number, w: number, h: number, _format: string, _type: string, bytes: Uint8Array) => { this.bound.get(this.unit)!.uploads.push({ x, y, w, h, bytes: bytes.slice() }); },
+      texSubImage2D: (_: string, _level: number, x: number, y: number, w: number, h: number, _format: string, _type: string, bytes: Uint8Array | Uint16Array) => { this.bound.get(this.unit)!.uploads.push({ x, y, w, h, bytes: bytes.slice() }); },
       bufferData: (_: string, bytes: Uint8Array, _usage: string, from: number, length: number) => { this.memory = bytes.slice(from, from + length); this.buffered.push({ whole: true, at: 0, bytes: length }); },
       bufferSubData: (_: string, at: number, bytes: Uint8Array, from: number, length: number) => { this.memory.set(bytes.subarray(from, from + length), at); this.buffered.push({ whole: false, at, bytes: length }); },
       viewport: (...box: number[]) => { this.viewport = box; },

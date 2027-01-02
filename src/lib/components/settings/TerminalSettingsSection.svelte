@@ -207,8 +207,7 @@
         onchange={(next) => interfaceStore.setTerminalLigatures(next)}
       />
       <p class="text-micro text-textMuted">
-        Off by default. Works in terminals on the standard engine, and applies to those at once. The Rust terminal
-        engine does not use it.
+        Off by default. Applies to open terminals at once.
       </p>
     </div>
 

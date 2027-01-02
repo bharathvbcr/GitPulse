@@ -61,7 +61,7 @@ describe("createRasteriser", () => {
     GlyphContext.ink = (text) => (text === "a" ? [[255, 255, 255, 200], [230, 230, 230, 90]] : [[255, 255, 255, 10]]);
     const first = raster("a", 0);
     expect(first.kind).toBe("mask");
-    expect(first.bytes).toHaveLength(metrics.slotW * metrics.slotH);
+    expect(first.bytes).toHaveLength((metrics.cellW + 2 * metrics.padX) * metrics.slotH);
     expect([...first.bytes.subarray(0, 3)]).toEqual([200, 90, 0]);
     expect([...raster("b", 0).bytes.subarray(0, 3)]).toEqual([10, 0, 0]);
   });
@@ -75,5 +75,17 @@ describe("createRasteriser", () => {
     expect([...made.bytes.subarray(0, 5)]).toEqual([128, 0, 50, 128, 0]);
     GlyphContext.ink = () => [[128, 128, 128, 20]];
     expect(raster("a", 0).kind).toBe("mask");
+  });
+
+  it("rasterises variable-width multi-cell ligature runs with exact span width", () => {
+    const { raster, metrics, drawn } = setup();
+    const three = raster("!==", 0, 3);
+    const eight = raster("========", 0, 8);
+    expect(three.kind).toBe("mask");
+    expect(three.bytes).toHaveLength((3 * metrics.cellW + 2 * metrics.padX) * metrics.slotH);
+    expect(eight.kind).toBe("mask");
+    expect(eight.bytes).toHaveLength((8 * metrics.cellW + 2 * metrics.padX) * metrics.slotH);
+    expect(drawn[0]).toMatchObject({ text: "!==", x: metrics.padX, scale: 1, clip: [0, 0, 3 * metrics.cellW + 2 * metrics.padX, metrics.slotH] });
+    expect(drawn[1]).toMatchObject({ text: "========", x: metrics.padX, scale: 1, clip: [0, 0, 8 * metrics.cellW + 2 * metrics.padX, metrics.slotH] });
   });
 });

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeCanvas, GlyphContext, installPage } from "./__tests__/fakes";
 import { screen, shippedModule, startWorker, until, type RunningWorker } from "./__tests__/workerHarness";
 import type { FontSpec } from "./glyphs";
-import { OPTION_MAC, THEME_WORDS } from "./protocol";
+import { OPTION_LIGATURES, OPTION_MAC, THEME_WORDS } from "./protocol";
 
 const FONT: FontSpec = { family: "monospace", size: 10, lineHeight: 1, weight: "normal", boldWeight: "bold", dpr: 2 };
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -227,7 +227,7 @@ describe("the picture", () => {
     GlyphContext.ink = (text) => [[255, text === "a" ? 255 : 0, 255, 255]];
     t.write("a🚀");
     await until(() => inked(canvas).length > 0);
-    expect(live(canvas).map((one) => [one.format, one.uploads.length])).toEqual([["R8", 1], ["RGBA8", 1]]);
+    expect(live(canvas).map((one) => [one.format, one.uploads.length])).toEqual([["R8", 1], ["RG16UI", 2], ["RGBA8", 1]]);
     const [[letter], [emoji]] = inked(canvas).sort(([a], [b]) => (a & 0x10000) - (b & 0x10000));
     expect(inked(canvas)).toHaveLength(2);
     expect([letter & 0x10000, emoji & 0x10000]).toEqual([0, 0x10000]);
@@ -241,7 +241,30 @@ describe("the picture", () => {
     t.write(`${text.slice(0, 40).join("")}${text.slice(40).join("")}`);
     await until(() => canvas.gl!.textures.some((one) => one.size === 2048) && screen(canvas.gl!)[1]?.length === 40);
     expect(screen(canvas.gl!).slice(0, 2)).toEqual([text.slice(0, 40).join(""), text.slice(40).join("")]);
-    expect(live(canvas)).toHaveLength(1);
+    expect(live(canvas)).toHaveLength(2);
+  });
+
+  it("toggles multi-cell ligature runs live on an open pane", async () => {
+    const t = await start();
+    const canvas = t.open(1, { cols: 20, rows: 2 });
+    t.write("-> !== ========");
+    await until(() => screen(canvas.gl!)[0] === "-> !== ========");
+    // With ligatures off, every non-space cell has span 1 (bits 18..21 == 0).
+    expect(inked(canvas).every(([glyph]) => ((glyph >>> 18) & 0xf) === 0)).toBe(true);
+    const beforePasses = passes(canvas);
+    // Turn ligatures on live: "->" (2), "!==" (3), "========" (8).
+    t.tell({ t: "options", id: 1, options: OPTION_MAC | OPTION_LIGATURES, history: 100 });
+    await until(() => passes(canvas) > beforePasses);
+    const spansOn = inked(canvas).map(([glyph]) => ((glyph >>> 18) & 0xf) + 1);
+    expect(spansOn).toContain(2);
+    expect(spansOn).toContain(3);
+    expect(spansOn).toContain(8);
+    // Turn ligatures back off live: reverts to single-cell glyphs.
+    const onPasses = passes(canvas);
+    t.tell({ t: "options", id: 1, options: OPTION_MAC, history: 100 });
+    await until(() => passes(canvas) > onPasses);
+    expect(inked(canvas).every(([glyph]) => ((glyph >>> 18) & 0xf) === 0)).toBe(true);
+    expect(screen(canvas.gl!)[0]).toBe("-> !== ========");
   });
 
   it("is drawn anew in another font, at the size it says the cells have now", async () => {

@@ -101,6 +101,7 @@ pub struct Options {
     pub meta_is_alt: bool,
     pub smooth: bool,
     pub mac: bool,
+    pub ligatures: bool,
 }
 
 /// The page's mirror of a pane, as `src/lib/terminal/rust/engine.ts` reads it.
@@ -162,6 +163,7 @@ impl Pane {
                 meta_is_alt: false,
                 smooth: true,
                 mac: false,
+                ligatures: false,
             },
             focused: false,
             drag: Drag::None,
@@ -186,7 +188,7 @@ impl Pane {
 
     /// New cells or a new font: every glyph is asked for again. `false` when no glyph fits.
     pub fn set_metrics(&mut self, cell_w: u32, cell_h: u32, atlas_px: u32) -> bool {
-        let Ok(frame) = FrameBuilder::new(
+        let Ok(mut frame) = FrameBuilder::new(
             Metrics {
                 cell_w,
                 cell_h,
@@ -196,6 +198,7 @@ impl Pane {
         ) else {
             return false;
         };
+        frame.set_ligatures(self.options.ligatures);
         self.frame = Some(frame);
         self.cell = (f64::from(cell_w), f64::from(cell_h));
         self.view.set_cell_height(f64::from(cell_h));
@@ -247,6 +250,9 @@ impl Pane {
 
     pub fn set_options(&mut self, options: Options, history: usize) {
         self.options = options;
+        if let Some(frame) = &mut self.frame {
+            frame.set_ligatures(options.ligatures);
+        }
         self.term.set_history(history);
     }
 
