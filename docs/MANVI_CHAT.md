@@ -107,7 +107,7 @@ What the permission modes mean to Codex:
 | --- | --- | --- | --- |
 | Inspect | never asks | read-only | nobody |
 | Ask first | on request | read-only | you |
-| Edit | on failure | workspace-write | you |
+| Edit | on request | workspace-write | you |
 | Auto review | on request | workspace-write | whoever your Codex configuration names |
 | Preapproved | on request | workspace-write | you |
 | Bypass | never asks | full access | nobody |
