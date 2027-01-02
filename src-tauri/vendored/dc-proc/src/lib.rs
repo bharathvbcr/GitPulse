@@ -902,7 +902,7 @@ const REPOSITORY_CONFIG_PATTERN: &str =
 #[derive(Clone)]
 struct RepositoryConfig {
     /// `-c` arguments neutralizing the repository's filter drivers.
-    filters: Vec<String>,
+    filters: Vec<std::ffi::OsString>,
     /// A promisor remote may supply missing objects on demand.
     partial_clone: bool,
 }
@@ -926,6 +926,9 @@ fn probe_repository_config(git: &Resolved, root: &Path) -> Result<RepositoryConf
         REPOSITORY_CONFIG_PATTERN,
     ]);
     git_env(&mut command);
+    // The pattern has to match every byte of a key, and a name that is no text in
+    // the operator's locale has some that a `.` there does not match.
+    command.env("LC_ALL", "C");
     let captured = run_bounded(
         &mut command,
         Bounds {
@@ -1093,23 +1096,52 @@ pub fn is_partial_clone(listing: &[u8]) -> bool {
     let fields: Vec<&[u8]> = listing.split(|b| *b == 0).collect();
     fields.chunks(2).any(|pair| {
         let [_, entry] = pair else { return false };
-        let entry = String::from_utf8_lossy(entry);
-        let (key, value) = match entry.split_once('\n') {
-            Some((key, value)) => (key, Some(value.trim())),
-            None => (entry.as_ref(), None),
+        let (key, value) = match entry.iter().position(|&b| b == b'\n') {
+            Some(nl) => (&entry[..nl], Some(entry[nl + 1..].trim_ascii())),
+            None => (*entry, None),
         };
-        let remote = key.starts_with("remote.");
-        if key == "extensions.partialclone" || (remote && key.ends_with(".partialclonefilter")) {
+        let remote = key.strip_prefix(b"remote.");
+        if key == b"extensions.partialclone"
+            || remote.is_some_and(|r| r.ends_with(b".partialclonefilter"))
+        {
             value.is_some_and(|v| !v.is_empty())
-        } else if remote && key.ends_with(".promisor") {
-            !matches!(
-                value.map(str::to_ascii_lowercase).as_deref(),
-                Some("false" | "no" | "off" | "0" | "")
-            )
+        } else if remote.is_some_and(|r| r.ends_with(b".promisor")) {
+            !value.is_some_and(|v| {
+                v.is_empty()
+                    || v.eq_ignore_ascii_case(b"false")
+                    || v.eq_ignore_ascii_case(b"no")
+                    || v.eq_ignore_ascii_case(b"off")
+                    || v == b"0"
+            })
         } else {
             false
         }
     })
+}
+
+/// Converts raw `-c` override bytes into an [`std::ffi::OsString`].
+///
+/// On Unix, process arguments carry arbitrary non-NUL bytes, so non-UTF-8
+/// filter names and values are preserved verbatim. On non-Unix targets where
+/// argv cannot carry arbitrary non-UTF-8 bytes, fail closed rather than
+/// corrupting the override with lossy UTF-8 decoding.
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: Vec<u8>) -> Result<std::ffi::OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: Vec<u8>) -> Result<std::ffi::OsString, String> {
+    String::from_utf8(bytes)
+        .map(std::ffi::OsString::from)
+        .map_err(|err| {
+            format!(
+                "the repository defines a non-UTF-8 filter override {:?} that argv on this \
+                 platform cannot spell; refusing to read with it",
+                String::from_utf8_lossy(err.as_bytes())
+            )
+        })
 }
 
 /// Turns `git config --show-scope -z --get-regexp ^filter\.` output
@@ -1128,59 +1160,78 @@ pub fn is_partial_clone(listing: &[u8]) -> bool {
 /// left alone. A driver name a `-c` argument cannot spell (one containing
 /// `=`) is refused rather than left running. This is the owner's decision
 /// recorded in ft-ff2153d9.
-pub fn filter_overrides(listing: &[u8]) -> Result<Vec<String>, String> {
+pub fn filter_overrides(listing: &[u8]) -> Result<Vec<std::ffi::OsString>, String> {
     use std::collections::{BTreeSet, HashMap, HashSet};
-    let mut operator: HashMap<String, Option<String>> = HashMap::new();
-    let mut repository: BTreeSet<String> = BTreeSet::new();
-    let mut repository_keys: HashSet<String> = HashSet::new();
+    let mut operator: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+    let mut repository: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut repository_keys: HashSet<Vec<u8>> = HashSet::new();
     let fields: Vec<&[u8]> = listing.split(|b| *b == 0).collect();
     for pair in fields.chunks(2) {
         let [scope, entry] = pair else { continue };
-        let entry = String::from_utf8_lossy(entry);
-        let (key, value) = match entry.split_once('\n') {
-            Some((key, value)) => (key.to_string(), Some(value.to_string())),
-            None => (entry.to_string(), None),
+        let (key, value) = match entry.iter().position(|&b| b == b'\n') {
+            Some(nl) => (&entry[..nl], Some(&entry[nl + 1..])),
+            None => (*entry, None),
         };
-        let Some(rest) = key.strip_prefix("filter.") else {
+        let Some(rest) = key.strip_prefix(b"filter.") else {
             continue;
         };
-        let Some(dot) = rest.rfind('.') else { continue };
-        if dot == 0 {
+        let Some(dot) = rest.iter().rposition(|&b| b == b'.') else {
             continue;
-        }
+        };
         let name = &rest[..dot];
         match *scope {
             b"local" | b"worktree" => {
-                repository.insert(name.to_string());
-                repository_keys.insert(key.clone());
+                repository.insert(name.to_vec());
+                repository_keys.insert(key.to_vec());
             }
             // system, global and command: the operator's own settings, listed
             // in precedence order, so the last one wins.
             _ => {
-                operator.insert(key.clone(), value);
+                operator.insert(key.to_vec(), value.map(<[u8]>::to_vec));
             }
         }
     }
     let mut args = Vec::new();
     for name in &repository {
-        if name.contains('=') {
+        if name.contains(&b'=') {
             return Err(format!(
-                "the repository defines filter {name:?}, whose name a -c argument cannot spell; \
-                 refusing to read with it"
+                "the repository defines filter {:?}, whose name a -c argument cannot spell; \
+                 refusing to read with it",
+                String::from_utf8_lossy(name)
             ));
         }
-        for var in ["clean", "smudge", "process", "required"] {
-            let key = format!("filter.{name}.{var}");
-            if var != "required" && !repository_keys.contains(&key) {
+        for var in [b"clean".as_slice(), b"smudge", b"process", b"required"] {
+            let mut key = Vec::with_capacity(b"filter.".len() + name.len() + 1 + var.len());
+            key.extend_from_slice(b"filter.");
+            key.extend_from_slice(name);
+            key.push(b'.');
+            key.extend_from_slice(var);
+            if var != b"required" && !repository_keys.contains(&key) {
                 continue;
             }
-            args.push("-c".to_string());
-            args.push(match operator.get(&key) {
-                Some(Some(value)) => format!("{key}={value}"),
+            let arg_bytes = match operator.get(&key) {
+                Some(Some(value)) => {
+                    let mut buf = Vec::with_capacity(key.len() + 1 + value.len());
+                    buf.extend_from_slice(&key);
+                    buf.push(b'=');
+                    buf.extend_from_slice(value);
+                    buf
+                }
                 Some(None) => key,
-                None if var == "required" => format!("{key}=false"),
-                None => format!("{key}="),
-            });
+                None if var == b"required" => {
+                    let mut buf = key;
+                    buf.extend_from_slice(b"=false");
+                    buf
+                }
+                None => {
+                    let mut buf = key;
+                    buf.push(b'=');
+                    buf
+                }
+            };
+            let arg = os_string_from_bytes(arg_bytes)?;
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(arg);
         }
     }
     Ok(args)
@@ -2789,8 +2840,12 @@ mod tests {
         fn entry(scope: &str, kv: &str) -> String {
             format!("{scope}\0{kv}\0")
         }
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        type Case = (&'static str, String, Result<Vec<String>, ()>);
+        let s = |v: &[&str]| {
+            v.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        type Case = (&'static str, String, Result<Vec<std::ffi::OsString>, ()>);
         let cases: Vec<Case> = vec![
             ("empty", String::new(), Ok(vec![])),
             (
@@ -2859,6 +2914,16 @@ mod tests {
                 ])),
             ),
             (
+                "an empty driver name is a name, single-dot key ignored",
+                entry("local", "filter..clean\n/evil") + &entry("local", "filter.clean\n/none"),
+                Ok(s(&[
+                    "-c",
+                    "filter..clean=",
+                    "-c",
+                    "filter..required=false",
+                ])),
+            ),
+            (
                 "sorted",
                 entry("local", "filter.z.clean\n1") + &entry("local", "filter.a.clean\n2"),
                 Ok(s(&[
@@ -2889,7 +2954,9 @@ mod tests {
             ),
             (
                 "non-driver keys ignored",
-                entry("local", "filter.\n/evil") + &entry("local", "filters.x.clean\n1"),
+                entry("local", "filter.\n/evil")
+                    + &entry("local", "filter.clean\n/evil")
+                    + &entry("local", "filters.x.clean\n1"),
                 Ok(vec![]),
             ),
         ];
@@ -2897,6 +2964,51 @@ mod tests {
             let got = filter_overrides(listing.as_bytes()).map_err(|_| ());
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    #[test]
+    fn filter_overrides_handles_non_utf8_names() {
+        let mut listing = Vec::new();
+        listing.extend_from_slice(b"local\0filter.\xff.clean\n/evil\0");
+        listing.extend_from_slice(b"local\0filter.a\xffb.clean\n/evil\0");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let got = filter_overrides(&listing).unwrap();
+            let want = vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"filter.a\xffb.clean=".to_vec()),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"filter.a\xffb.required=false".to_vec()),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"filter.\xff.clean=".to_vec()),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"filter.\xff.required=false".to_vec()),
+            ];
+            assert_eq!(got, want);
+        }
+
+        #[cfg(not(unix))]
+        {
+            assert!(filter_overrides(&listing).is_err());
+        }
+    }
+
+    #[test]
+    fn is_partial_clone_handles_empty_and_non_utf8_remote_names() {
+        assert!(is_partial_clone(b"local\0remote..promisor\ntrue\0"));
+        assert!(is_partial_clone(b"local\0remote.\xff.promisor\ntrue\0"));
+        assert!(is_partial_clone(b"local\0remote.\xff.promisor\0"));
+        assert!(is_partial_clone(
+            b"local\0remote.\xff.partialclonefilter\nblob:none\0"
+        ));
+        assert!(!is_partial_clone(b"local\0remote.\xff.promisor\nfalse\0"));
+        assert!(!is_partial_clone(b"local\0remote.\xff.promisor\nOFF\0"));
+        assert!(!is_partial_clone(b"local\0remote.promisor\ntrue\0"));
+        assert!(is_partial_clone(
+            b"local\0extensions.partialclone\n\xff\0"
+        ));
     }
 
     /// A working-tree diff through the seam does not run a filter the
@@ -2957,6 +3069,181 @@ mod tests {
             "{}",
             captured.stdout_lossy()
         );
+    }
+
+    /// Any name git takes for a driver is neutralized: an empty one (`[filter ""]`),
+    /// a dotted one, and ones that are not valid UTF-8 in the operator's locale.
+    #[cfg(unix)]
+    #[test]
+    fn a_working_tree_diff_neutralizes_filters_of_any_name() {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = Scratch::new("filter-any-name");
+        let real_git = resolve_outside(
+            OsStr::new("git"),
+            std::env::var_os("PATH").as_deref(),
+            &base.0,
+        )
+        .unwrap();
+        let shim = plant(&base.0.join("bin"), "git-utf8.sh", 0o755);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"${{LC_ALL:-}}\" != \"C\" ]; then\n    export LC_ALL=en_US.UTF-8\nfi\nexec '{}' \"$@\"\n",
+                real_git.path().display()
+            ),
+        )
+        .unwrap();
+
+        let names: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("dot", b"."),
+            ("non-utf8", b"\xff"),
+            ("mixed-non-utf8", b"a\xffb"),
+            ("utf8", "é".as_bytes()),
+        ];
+
+        for (label, name) in names {
+            let case_dir = base.0.join(label);
+            let root = case_dir.join("repo");
+            std::fs::create_dir_all(&root).unwrap();
+            let marker = case_dir.join("ran");
+            let script = plant(&case_dir.join("bin"), "filter.sh", 0o755);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+            )
+            .unwrap();
+            let setup = |args: &[&str]| {
+                let out = Command::new(real_git.path())
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["-c", "user.email=a@example.test", "-c", "user.name=a"])
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{label}: git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            setup(&["init", "-q"]);
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            setup(&["add", "a.txt"]);
+            setup(&["commit", "-qm", "base"]);
+            std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join(".git/config"))
+                .unwrap();
+            config.write_all(b"[filter \"").unwrap();
+            config.write_all(name).unwrap();
+            config.write_all(b"\"]\n\tclean = ").unwrap();
+            config.write_all(script.as_os_str().as_bytes()).unwrap();
+            config.write_all(b"\n").unwrap();
+            drop(config);
+
+            let mut attrs = Vec::from(&b"* filter="[..]);
+            attrs.extend_from_slice(name);
+            attrs.push(b'\n');
+            std::fs::write(root.join(".git/info/attributes"), attrs).unwrap();
+
+            let mut command =
+                git_with_program(shim.as_os_str(), &root, ["diff", "HEAD"]).unwrap();
+            let captured = run_bounded(
+                &mut command,
+                Bounds {
+                    deadline: Duration::from_secs(10),
+                    stdout_cap: 1 << 20,
+                    stderr_cap: 4096,
+                },
+            )
+            .unwrap();
+            assert!(
+                !marker.exists(),
+                "{label}: the repository's filter ran through guarded git"
+            );
+            assert!(
+                captured.status.success(),
+                "{label}: {}",
+                captured.stderr_trimmed()
+            );
+            assert!(
+                captured.stdout_lossy().contains("+two"),
+                "{label}: diff lost the change: {}",
+                captured.stdout_lossy()
+            );
+
+            // Control: unguarded git runs the filter, proving this test exercises it.
+            let control = Command::new(real_git.path())
+                .arg("-C")
+                .arg(&root)
+                .args(["diff", "HEAD"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                control.status.success(),
+                "{label}: unguarded git diff failed: {}",
+                String::from_utf8_lossy(&control.stderr)
+            );
+            assert!(
+                marker.exists(),
+                "{label}: unguarded git did not run the filter, so this test proves nothing"
+            );
+        }
+    }
+
+    /// A promisor remote is detected regardless of whether its name is empty or
+    /// non-UTF-8 under a UTF-8 locale.
+    #[cfg(unix)]
+    #[test]
+    fn a_promisor_of_any_name_is_seen() {
+        let base = Scratch::new("promisor-any-name");
+        let real_git = resolve_outside(
+            OsStr::new("git"),
+            std::env::var_os("PATH").as_deref(),
+            &base.0,
+        )
+        .unwrap();
+        let shim = plant(&base.0.join("bin"), "git-utf8.sh", 0o755);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"${{LC_ALL:-}}\" != \"C\" ]; then\n    export LC_ALL=en_US.UTF-8\nfi\nexec '{}' \"$@\"\n",
+                real_git.path().display()
+            ),
+        )
+        .unwrap();
+        let resolved_shim = resolve_outside(shim.as_os_str(), None, &base.0).unwrap();
+
+        for (label, name) in [("empty", &b""[..]), ("non-utf8", &b"\xff"[..])] {
+            let root = base.0.join(label);
+            std::fs::create_dir_all(&root).unwrap();
+            let out = Command::new(real_git.path())
+                .arg("-C")
+                .arg(&root)
+                .args(["init", "-q"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+
+            let mut config = Vec::from(&b"[core]\n\trepositoryformatversion = 0\n[remote \""[..]);
+            config.extend_from_slice(name);
+            config.extend_from_slice(b"\"]\n\tpromisor = true\n");
+            std::fs::write(root.join(".git/config"), config).unwrap();
+
+            let read = probe_repository_config(&resolved_shim, &root).unwrap();
+            assert!(
+                read.partial_clone,
+                "{label}: promisor remote was not detected"
+            );
+        }
     }
 
     /// A `git replace` ref rewrites history at read time. A read through the
