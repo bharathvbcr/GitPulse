@@ -374,6 +374,22 @@ export interface BestOfNUpdatedEvent {
   race: BestOfNRaceView;
 }
 
+export type DedupMatchKind =
+  | "patch_id"
+  | "type1_exact"
+  | "type2_structural"
+  | "type3_near_clone";
+
+export interface DedupCluster {
+  match_kind: DedupMatchKind;
+  deterministic: boolean;
+  similarity: number;
+  canonical_id: string;
+  member_ids: string[];
+  patch_id?: string;
+  fingerprint_hash?: string;
+}
+
 export interface ComparisonRow {
   rank: number;
   candidate_id: string;
@@ -400,6 +416,8 @@ export interface ComparisonRow {
   cost_usd: number;
   score: number;
   rationale: string;
+  duplicate_of?: string;
+  duplicate_match_kind?: DedupMatchKind;
 }
 
 export interface ComparisonMatrix {
@@ -409,6 +427,7 @@ export interface ComparisonMatrix {
   recommended_winner_id: string | null;
   tie_break_rule: string;
   rows: ComparisonRow[];
+  duplicate_clusters?: DedupCluster[];
 }
 
 export function listCampaigns(repoPath: string): Promise<CampaignDagView[]> {

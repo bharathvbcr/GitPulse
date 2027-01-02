@@ -14,6 +14,7 @@ pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
+pub mod diff_dedup;
 pub mod discard;
 pub mod discard_lines;
 pub mod file_commits;

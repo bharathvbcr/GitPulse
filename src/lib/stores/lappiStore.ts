@@ -130,6 +130,22 @@ export interface PrTriageBatchItemInput {
   head_oid?: string | null;
 }
 
+export type DedupMatchKind =
+  | "patch_id"
+  | "type1_exact"
+  | "type2_structural"
+  | "type3_near_clone";
+
+export interface DedupCluster {
+  match_kind: DedupMatchKind;
+  deterministic: boolean;
+  similarity: number;
+  canonical_id: string;
+  member_ids: string[];
+  patch_id?: string;
+  fingerprint_hash?: string;
+}
+
 export interface PrTriageBatchEntry {
   number: number;
   head_oid: string | null;
@@ -148,6 +164,8 @@ export interface PrTriageBatchEntry {
   budget_exhausted: boolean;
   advisor_status: string;
   advisory_label: string | null;
+  duplicate_of?: number;
+  duplicate_match_kind?: DedupMatchKind;
 }
 
 export interface PrTriageBatchReport {
@@ -157,6 +175,7 @@ export interface PrTriageBatchReport {
   truncated: boolean;
   elapsed_ms: number;
   generated_at: string;
+  duplicate_clusters?: DedupCluster[];
 }
 
 /** Mirrors `LappiSettings::default` in Rust: all off. */
