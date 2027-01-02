@@ -25710,6 +25710,85 @@ done
             note.summary
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn waylode_merge_queue_plan_rejects_unconfined_paths_and_accepts_registered_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sibling_repo = dir.path().join("sibling-repo");
+        let linked_wt = dir.path().join("linked-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/lane",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        std::fs::write(sibling_repo.join("secret.txt"), "secret\n").unwrap();
+        run_git(&sibling_repo, &["init", "-b", "main"]);
+        run_git(&sibling_repo, &["add", "."]);
+        run_git(&sibling_repo, &["commit", "-m", "sibling"]);
+
+        std::os::unix::fs::symlink(&sibling_repo, repo.join("ext-link")).unwrap();
+
+        for bad in [
+            sibling_repo.to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+            "ext-link".to_string(),
+        ] {
+            let err = handle_merge_queue_plan(MergeQueuePlanArgs {
+                repo_path: repo.to_string_lossy().into_owned(),
+                target_branch: Some("main".to_string()),
+                targets: vec![bad.clone(), "feat/lane".to_string()],
+                external_conflicts: None,
+                budget_ms: Some(1_000),
+            })
+            .expect_err(&format!("waylode_merge_queue_plan must reject {bad}"));
+            assert!(
+                err.contains("registered worktrees") || err.contains("Invalid ref name"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+
+        let ok = handle_merge_queue_plan(MergeQueuePlanArgs {
+            repo_path: repo.to_string_lossy().into_owned(),
+            target_branch: Some("main".to_string()),
+            targets: vec![
+                linked_wt.to_string_lossy().into_owned(),
+                "feat/lane".to_string(),
+            ],
+            external_conflicts: None,
+            budget_ms: Some(1_000),
+        })
+        .expect("waylode_merge_queue_plan must accept registered linked worktree");
+        assert_eq!(ok["status"], "degraded");
+    }
 }
 
 #[cfg(test)]

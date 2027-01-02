@@ -484,11 +484,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             engine.cancel(),
         ) {
             Ok(col) => col,
-            // A caller that stopped waiting is not a degraded plan.
+            // A caller that stopped waiting or named a path outside the
+            // repository's registered worktrees is not a degraded plan.
             Err(err)
                 if err
                     .downcast_ref::<crate::cancel::QueryCancelled>()
-                    .is_some() =>
+                    .is_some()
+                    || err
+                        .downcast_ref::<crate::PathOutsideRepoRoot>()
+                        .is_some() =>
             {
                 return Err(err);
             }
@@ -522,7 +526,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         if col.truncated {
             truncated = true;
         }
-        if col.commit_sha.is_none() {
+        if col.worktree_path.is_some() {
             skipped_worktree_targets.push(target.clone());
         }
         resolved_commits.push(col.commit_sha);
@@ -3621,5 +3625,94 @@ pub fn handle(v: i32) -> i32 {
             "expected the directory-rename conflict: {:?}",
             report.conflict_matrix
         );
+    }
+
+    #[test]
+    fn vendored_resolve_conflict_target_enforces_registered_worktree_confinement() {
+        let base_dir = scratch_path("vendored-wt-confinement");
+        let repo = base_dir.join("repo");
+        let sibling_repo = base_dir.join("sibling-repo");
+        let external_dir = base_dir.join("external-dir");
+        let linked_wt = base_dir.join("linked-wt");
+        let forged_wt = repo.join("forged-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        std::fs::write(repo.join("lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        std::fs::write(sibling_repo.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+        run_git_ok(&sibling_repo, &["init", "-b", "main"]);
+        run_git_ok(&sibling_repo, &["add", "."]);
+        run_git_ok(&sibling_repo, &["commit", "-m", "sibling"]);
+
+        std::fs::create_dir_all(&forged_wt).unwrap();
+        std::fs::write(
+            forged_wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (ext_link, sym_dotgit) = {
+            let link = repo.join("ext-link");
+            std::os::unix::fs::symlink(&sibling_repo, &link).unwrap();
+            let sym = repo.join("sym-dotgit");
+            std::fs::create_dir_all(&sym).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git"), sym.join(".git")).unwrap();
+            (link, sym)
+        };
+
+        assert_eq!(
+            crate::resolve_conflict_target(&repo, repo.to_str().unwrap()).unwrap(),
+            crate::ResolvedConflictTarget::Worktree(repo.canonicalize().unwrap())
+        );
+        assert_eq!(
+            crate::resolve_conflict_target(&repo, linked_wt.to_str().unwrap()).unwrap(),
+            crate::ResolvedConflictTarget::Worktree(linked_wt.canonicalize().unwrap())
+        );
+        assert_eq!(
+            crate::resolve_conflict_target(&repo, "feat/wt").unwrap(),
+            crate::ResolvedConflictTarget::Revision
+        );
+
+        let mut forbidden = vec![
+            external_dir.to_string_lossy().into_owned(),
+            sibling_repo.to_string_lossy().into_owned(),
+            base_dir.to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+            forged_wt.to_string_lossy().into_owned(),
+            "forged-wt".to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            forbidden.push(ext_link.to_string_lossy().into_owned());
+            forbidden.push("ext-link".to_string());
+            forbidden.push(sym_dotgit.to_string_lossy().into_owned());
+            forbidden.push("sym-dotgit".to_string());
+        }
+
+        for bad in &forbidden {
+            assert!(
+                crate::resolve_conflict_target(&repo, bad).is_err(),
+                "vendored resolve_conflict_target must reject {bad}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
