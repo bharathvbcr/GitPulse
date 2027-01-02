@@ -68,6 +68,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri/crates/waylode-protocol/fuzz
+          # A cache saved by a pull request is unreadable to every other one (docs/CI.md).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.2
