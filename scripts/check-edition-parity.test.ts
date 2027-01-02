@@ -409,6 +409,8 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const repo = makeTempDir("primary-layout-");
     writeFile(repo, "src/lib/app.ts", "export const ok = true;\n");
     writeFile(repo, "scripts/cloud/setup.sh", "true\n");
+    // publish-homebrew.yml opens a pull request that writes this one.
+    writeFile(repo, "Casks/waylode.rb", 'cask "waylode" do\nend\n');
     expect(layout(repo)?.verdict).toBe("match");
 
     writeFile(repo, "src/vendor/portal/index.html", "<p>x</p>\n");
