@@ -6,7 +6,6 @@
   import {
     defaultForgeCapabilities,
     forgeKindLabel,
-    forgePrNoun,
     type ForgeCapabilities,
     type ForgeKind,
   } from "../../forge/client";
@@ -238,7 +237,6 @@
 
   const effectiveCapabilities = $derived(capabilities ?? defaultForgeCapabilities(forgeKind));
   const isGitHub = $derived(forgeKind === "git_hub");
-  const prNoun = $derived(forgePrNoun(forgeKind));
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
   let detail = $state<PullRequestDetail | null>(null);
