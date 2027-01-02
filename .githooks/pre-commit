@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 #
-# Refuse a commit whose author or committer is a test fixture.
-#
-# A fixture identity written into this checkout's local user.name or
-# user.email makes every later commit look like the fixture. `git var` is the
-# identity this commit would record, including an amend that keeps the previous
-# author. Which addresses are fixtures is decided in lib/fixture-identity.sh;
-# pre-merge-commit runs this file for merges, and pre-push refuses a fixture
-# commit that reached the branch by any other route.
+# 1. Refuse a commit whose author or committer is a test fixture.
+# 2. Run fast checks matching the staged file categories:
+#    - Staged .rs files: Rust formatting check (rustfmt)
+#    - Staged frontend / TypeScript files: `bun run check`
+#    - Staged .github/workflows/ files: `bun run check:workflows`
 #
 # Installed with:  git config core.hooksPath .githooks
 # Bypassed with:   git commit --no-verify
@@ -17,24 +14,188 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib/fixture-identity.sh
 . "$(dirname "$0")/lib/fixture-identity.sh"
 
-refuse_if_fixture() {
-  local kind=$1 ident=$2
-  local email
-  email=$(ident_email "$ident" "$kind") || exit 1
-  if is_fixture_email "$email"; then
-    echo "pre-commit: refusing to record the $kind as <$email>." >&2
-    echo "That address is a test fixture. This checkout's git identity was overwritten with it," >&2
-    echo "so the commit would be attributed to the fixture instead of you." >&2
-    echo "Unset the local override:" >&2
-    echo "  git config --local --unset-all user.name" >&2
-    echo "  git config --local --unset-all user.email" >&2
-    echo "If GIT_AUTHOR_* or GIT_COMMITTER_* is set in the environment, unset that too." >&2
-    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
-    exit 1
-  fi
+check_commit_fixture_identities "pre-commit" "git commit --no-verify"
+
+repo_root=$(git rev-parse --show-toplevel)
+status=0
+
+# Collect staged files. Existing/added/modified/renamed .rs files are checked
+# for formatting; any staged change (including deletions) in frontend/TS or
+# workflow files triggers the corresponding fast check.
+staged_rs_files=()
+while IFS= read -r -d '' file; do
+  case "$file" in
+    *.rs) staged_rs_files+=("$file") ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+check_frontend=0
+check_workflows=0
+while IFS= read -r -d '' file; do
+  case "$file" in
+    *.svelte | *.ts | *.tsx | *.mts | *.cts | *.js | *.jsx | *.mjs | *.cjs | tsconfig.json | tsconfig.node.json | svelte.config.*)
+      check_frontend=1
+      ;;
+    .github/workflows/* | .github/actionlint.yaml)
+      check_workflows=1
+      ;;
+  esac
+done < <(git diff --cached --name-only -z)
+
+# Find the nearest ancestor Cargo.toml (repo-relative) for a staged .rs file.
+rust_manifest_for_file() {
+  local dir
+  dir=$(dirname "$1")
+  while true; do
+    if [ "$dir" = "." ]; then
+      [ -f "$repo_root/Cargo.toml" ] && printf '%s' "Cargo.toml"
+      return 0
+    fi
+    if [ -f "$repo_root/$dir/Cargo.toml" ]; then
+      printf '%s' "$dir/Cargo.toml"
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
 }
 
-author=$(git var GIT_AUTHOR_IDENT)
-committer=$(git var GIT_COMMITTER_IDENT)
-refuse_if_fixture author "$author"
-refuse_if_fixture committer "$committer"
+# Resolve the Rust edition from the nearest ancestor Cargo.toml declaring an
+# explicit edition = "YYYY", falling back to 2021.
+rust_edition_for_file() {
+  local dir edition=""
+  dir=$(dirname "$1")
+  while true; do
+    local candidate
+    if [ "$dir" = "." ]; then
+      candidate="$repo_root/Cargo.toml"
+    else
+      candidate="$repo_root/$dir/Cargo.toml"
+    fi
+    if [ -f "$candidate" ]; then
+      edition=$(sed -n 's/^[[:space:]]*edition[[:space:]]*=[[:space:]]*"\([0-9][0-9][0-9][0-9]\)".*/\1/p' "$candidate" | head -n 1)
+      if [ -n "$edition" ]; then
+        printf '%s' "$edition"
+        return 0
+      fi
+    fi
+    if [ "$dir" = "." ]; then
+      break
+    fi
+    dir=$(dirname "$dir")
+  done
+  printf '%s' "2021"
+}
+
+# Find the nearest ancestor rustfmt.toml or .rustfmt.toml if present.
+rustfmt_config_for_file() {
+  local dir
+  dir=$(dirname "$1")
+  while true; do
+    local base
+    if [ "$dir" = "." ]; then
+      base="$repo_root"
+    else
+      base="$repo_root/$dir"
+    fi
+    if [ -f "$base/rustfmt.toml" ]; then
+      printf '%s' "$base/rustfmt.toml"
+      return 0
+    fi
+    if [ -f "$base/.rustfmt.toml" ]; then
+      printf '%s' "$base/.rustfmt.toml"
+      return 0
+    fi
+    if [ "$dir" = "." ]; then
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+}
+
+if [ "${#staged_rs_files[@]}" -gt 0 ]; then
+  if ! command -v rustfmt >/dev/null 2>&1 || ! rustfmt --version >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt is not installed or not runnable, so staged Rust files cannot be format-checked." >&2
+    echo "Install rustfmt with:  rustup component add rustfmt" >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    status=1
+  else
+    rs_failed=0
+    tmp_blob=$(mktemp "${TMPDIR:-/tmp}/gitpulse-pre-commit-rs.XXXXXX")
+    trap 'rm -f "$tmp_blob"' EXIT
+    for file in "${staged_rs_files[@]}"; do
+      if ! git show ":$file" >"$tmp_blob"; then
+        echo "pre-commit: could not read staged contents of $file." >&2
+        rs_failed=1
+        continue
+      fi
+      edition=$(rust_edition_for_file "$file")
+      config_path=$(rustfmt_config_for_file "$file")
+      fmt_args=(--edition "$edition" --check)
+      if [ -n "$config_path" ]; then
+        fmt_args+=(--config-path "$config_path")
+      fi
+      fmt_code=0
+      fmt_diff=$(rustfmt "${fmt_args[@]}" <"$tmp_blob") || fmt_code=$?
+      if [ "$fmt_code" -ne 0 ] || [ -n "$fmt_diff" ]; then
+        if [ -n "$fmt_diff" ]; then
+          printf '%s\n' "$fmt_diff" >&2
+        fi
+        manifest=$(rust_manifest_for_file "$file")
+        echo "pre-commit: Rust formatting check failed for $file." >&2
+        if [ -n "$manifest" ]; then
+          echo "Fix with:  cargo fmt --manifest-path $manifest" >&2
+        else
+          echo "Fix with:  rustfmt --edition $edition $file" >&2
+        fi
+        rs_failed=1
+      fi
+    done
+    rm -f "$tmp_blob"
+    trap - EXIT
+    if [ "$rs_failed" -ne 0 ]; then
+      echo "Re-stage the formatted files and retry, or bypass deliberately with: git commit --no-verify" >&2
+      status=1
+    fi
+  fi
+fi
+
+if [ "$check_frontend" -eq 1 ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "pre-commit: bun is not installed or not on PATH, so staged frontend/TypeScript files cannot be checked." >&2
+    echo "Install Bun (https://bun.sh/) and re-run \`bun run check\`." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    status=1
+  else
+    if ! (cd "$repo_root" && bun run check); then
+      echo "pre-commit: frontend/TypeScript check failed (\`bun run check\`)." >&2
+      echo "Fix the reported errors, stage your changes, and re-run \`git commit\`." >&2
+      echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+      status=1
+    fi
+  fi
+fi
+
+if [ "$check_workflows" -eq 1 ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "pre-commit: bun is not installed or not on PATH, so staged workflow files cannot be linted." >&2
+    echo "Install Bun (https://bun.sh/) and re-run \`bun run check:workflows\`." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    status=1
+  else
+    wf_code=0
+    (cd "$repo_root" && bun run check:workflows) || wf_code=$?
+    if [ "$wf_code" -eq 2 ]; then
+      echo "pre-commit: workflow lint could not run (\`bun run check:workflows\` exited 2; ensure \`actionlint\` is installed)." >&2
+      echo "Install actionlint (e.g. \`brew install actionlint\`) and re-run \`bun run check:workflows\`." >&2
+      echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+      status=1
+    elif [ "$wf_code" -ne 0 ]; then
+      echo "pre-commit: workflow lint failed (\`bun run check:workflows\`)." >&2
+      echo "Fix the reported workflow issues, stage your changes, and re-run \`git commit\`." >&2
+      echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+      status=1
+    fi
+  fi
+fi
+
+exit "$status"
