@@ -120,6 +120,8 @@ pub struct RebindReport {
     pub ledger_snapshot_rows_updated: usize,
     pub ledger_worktree_keys_updated: usize,
     pub terminal_rows_updated: usize,
+    #[serde(default)]
+    pub campaign_rows_updated: usize,
     pub stack_lease_rebound: bool,
     pub devmap_stores_rebound: usize,
 }
@@ -135,6 +137,7 @@ pub enum StoreKind {
     LedgerSqlite,
     TerminalSessionsSqlite,
     TerminalSessionsJsonl,
+    RepoRecordsSqlite,
     StackLeaseJson,
     StackBaseSqlite,
     StackBaseCsr,
@@ -166,6 +169,8 @@ pub struct SchemaVersions {
     pub stack_format: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_sessions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_records: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +178,8 @@ pub struct ArchiveManifest {
     pub format_version: u32,
     pub exported_at_unix: u64,
     pub source_repo_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devmap_rel_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,6 +247,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         format_version: ARCHIVE_FORMAT_VERSION,
         exported_at_unix: now_unix_secs(),
         source_repo_root: repo_root_str.clone(),
+        source_repo_id: crate::portable_repo_id::read_for_checkout(&repo_root),
         devmap_rel_path: None,
         stack_lease_rel_path: None,
         schema_versions: SchemaVersions::default(),
@@ -329,6 +337,27 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         });
         staged_files.push(("profile/terminal-sessions.v1.jsonl".to_string(), staged));
         included_stores.push(crate::terminal::session_ledger::SESSION_LEDGER_FILE.to_string());
+    }
+
+    // 3b. repo-records.v1.sqlite (unified campaign DAGs and restack rollback records)
+    let repo_records_src = crate::repo_records_store::db_path_in(&opts.config_dir);
+    if repo_records_src.is_file() {
+        let staged = staging
+            .path()
+            .join(crate::repo_records_store::REPO_RECORDS_DB_FILE);
+        snapshot_sqlite(&repo_records_src, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        let ver = crate::repo_records_store::validate_sqlite_store(&staged)?;
+        manifest.schema_versions.repo_records = Some(ver);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "profile/repo-records.v1.sqlite".to_string(),
+            kind: StoreKind::RepoRecordsSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("profile/repo-records.v1.sqlite".to_string(), staged));
+        included_stores.push(crate::repo_records_store::REPO_RECORDS_DB_FILE.to_string());
     }
 
     // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
@@ -546,6 +575,13 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
             manifest.format_version
         ));
     }
+    if let Some(ref repo_id) = manifest.source_repo_id {
+        if !crate::portable_repo_id::is_valid(repo_id) {
+            return Err(format!(
+                "archive contains invalid source_repo_id {repo_id:?}"
+            ));
+        }
+    }
 
     // 3. Verify every manifest entry exists, matches size + sha256, and there
     //    are no unmanifested extra files in the archive.
@@ -643,6 +679,13 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 install_plan.push((converted, dst, Some(0o600), true));
                 restored_stores.push("terminal-sessions.v1.jsonl".to_string());
             }
+            StoreKind::RepoRecordsSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                crate::repo_records_store::validate_sqlite_store(staged_path)?;
+                let dst = crate::repo_records_store::db_path_in(&opts.config_dir);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), true));
+                restored_stores.push(crate::repo_records_store::REPO_RECORDS_DB_FILE.to_string());
+            }
             StoreKind::StackLeaseJson
             | StoreKind::StackBaseSqlite
             | StoreKind::StackBaseCsr
@@ -694,6 +737,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
             crate::workbench::board_adoption::board_in(&opts.config_dir),
             opts.config_dir
                 .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+            crate::repo_records_store::db_path_in(&opts.config_dir),
             opts.config_dir.join("workbench.sqlite"),
             opts.config_dir
                 .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
@@ -746,6 +790,16 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         opts.no_replace,
         finish,
     )?;
+
+    if let Some(ref repo_id) = manifest.source_repo_id {
+        if let Ok(common_git_dir) = resolve_common_git_dir_offline(&repo_root) {
+            if !opts.no_replace
+                || crate::portable_repo_id::read_for_common_dir(&common_git_dir).is_none()
+            {
+                crate::portable_repo_id::write_for_common_dir(&common_git_dir, repo_id)?;
+            }
+        }
+    }
 
     Ok(ImportReport {
         ok: true,
@@ -822,6 +876,7 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
         ledger_snapshot_rows_updated: 0,
         ledger_worktree_keys_updated: 0,
         terminal_rows_updated: 0,
+        campaign_rows_updated: 0,
         stack_lease_rebound: false,
         devmap_stores_rebound: 0,
     };
@@ -890,6 +945,22 @@ fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String
             report.terminal_rows_updated += updated;
         }
         staged_swaps.push((staged, term_live, Some(0o600), false));
+    }
+
+    // 3b. repo-records.v1.sqlite (rewrite embedded campaign repo_path and worktree_path)
+    let repo_records_live = crate::repo_records_store::db_path_in(&opts.config_dir);
+    if !index_only && repo_records_live.exists() {
+        let staged = staging
+            .path()
+            .join(crate::repo_records_store::REPO_RECORDS_DB_FILE);
+        snapshot_sqlite(&repo_records_live, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        crate::repo_records_store::validate_sqlite_store(&staged)?;
+        let updated =
+            crate::repo_records_store::rebind_campaigns_prefixes(&staged, &old_root, &new_root)?;
+        verify_sqlite_integrity(&staged)?;
+        report.campaign_rows_updated = updated;
+        staged_swaps.push((staged, repo_records_live, Some(0o600), true));
     }
 
     // 4. stack_lease.json (+ verification of its base against the lease, and a

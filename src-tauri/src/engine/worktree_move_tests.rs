@@ -448,10 +448,35 @@ fn an_approval_is_the_repositorys_wherever_its_worktrees_are() {
 
 #[test]
 fn a_worktree_of_a_campaign_that_is_not_finished_stays() {
-    use crate::campaigns::dag::{campaign_store_dir, old_campaign_dir};
-    for folder in [campaign_store_dir, old_campaign_dir] {
+    use crate::campaigns::dag::old_campaign_dir;
+    {
         let at = Fixture::new(1);
-        let dir = folder(Path::new(&at.repo)).unwrap();
+        let old = &at.worktrees[0];
+        let common = crate::engine::git_cli::resolve_git_common_dir(Path::new(&at.repo)).unwrap();
+        let repo_id = crate::repo_records_store::resolve_repo_id_for_write(&common).unwrap();
+        let db = crate::repo_records_store::db_path().unwrap();
+        let conn = crate::repo_records_store::open_db(&db).unwrap();
+        let record = |landed: bool| {
+            let step = serde_json::json!({"status": "passed", "worktree_path": old});
+            let dag = serde_json::json!({"id": "c-1", "title": "Port", "nodes": [step]});
+            serde_json::json!({"dag": dag, "landed": landed}).to_string()
+        };
+        crate::repo_records_store::put_campaign(&conn, &repo_id, "c-1", &record(false), 1).unwrap();
+        let to = at.beside("elsewhere");
+        let error = move_worktree_with(&at.repo, old, &to, &nobody())
+            .unwrap_err()
+            .into_message();
+        assert!(error.contains("\"Port\""), "{error}");
+        assert!(Path::new(old).is_dir() && !Path::new(&to).exists());
+
+        crate::repo_records_store::put_campaign(&conn, &repo_id, "c-1", &record(true), 2).unwrap();
+        let (_, done) = move_worktree_with(&at.repo, old, &to, &anyone()).unwrap();
+        assert_eq!(done.not_followed.len(), 1, "{:?}", done.not_followed);
+        assert!(done.not_followed[0].what.contains("\"Port\""));
+    }
+    {
+        let at = Fixture::new(1);
+        let dir = old_campaign_dir(Path::new(&at.repo)).unwrap();
         it_stays_until_the_campaign_is_over(&at, &dir);
     }
 }
