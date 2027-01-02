@@ -65,7 +65,7 @@ describe("shipped syntax colours (the starting point for a custom palette)", () 
 
   it.each(["dark", "light"] as const)("is left alone by the guard on the shipped %s base", (appearance) => {
     const result = deriveTokens(
-      { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(triplet(appearance === "dark" ? "128 158 255" : "48 64 175")), contrast: SHIPPED_CONTRAST },
+      { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(triplet(appearance === "dark" ? "56 189 248" : "48 64 175")), contrast: SHIPPED_CONTRAST },
       appearance,
     );
     expect(result.ok).toBe(true);

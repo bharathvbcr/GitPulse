@@ -11,6 +11,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- The dark theme's default accent is now sky blue. Other accent choices and the light theme are unchanged.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

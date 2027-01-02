@@ -117,6 +117,20 @@ describe("the default accent is the stylesheet's own", () => {
     expect(accentFor(DEFAULT_ACCENT).rgb[theme]).toEqual(cssTriplet(selector, "c-accent"));
   });
 
+  it("is the colour of every copy kept where the stylesheet cannot be read", () => {
+    const [r, g, b] = accentFor(DEFAULT_ACCENT).rgb.dark;
+    const hex = [r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("");
+    for (const [file, copies] of [
+      ["../components/TerminalSession.svelte", [`v("--accent-color", "#${hex}")`, `"#${hex}52"`]],
+      ["../terminal/rust/rustTerminal.ts", [`["#${hex}aa", "#${hex}aa"]`]],
+      ["../../../src-tauri/src/enterprise_console/console.css", [`--accent: rgb(${r} ${g} ${b});`]],
+      ["../../../crates/waylode-gpui-views/src/explorer/theme.rs", [`accent: c(0x${hex})`, `selection: ca(0x${hex}40)`, `current_line: ca(0x${hex}14)`]],
+    ] as const) {
+      const source = readFileSync(new URL(file, import.meta.url), "utf8");
+      for (const copy of copies) expect(source, file).toContain(copy);
+    }
+  });
+
   it("derives the glow and focus ring from --c-accent so they follow the choice", () => {
     // Hard-coded channels here would leave a teal window with a blue focus
     // ring — the tell that the setting is only half wired.

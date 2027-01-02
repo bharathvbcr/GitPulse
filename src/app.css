@@ -1120,7 +1120,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-surface: 20 26 41;
     --c-surface-hover: 31 39 58;
     --c-border: 44 54 78;
-    --c-accent: 128 158 255;
+    --c-accent: 56 189 248;
     --c-text: 233 237 248;
     --c-text-muted: 148 161 190;
     /* Foundation roles (design language §4.1). Values are what

@@ -95,7 +95,7 @@
     if (triplet) {
       return `#${byte(Number(triplet[1]))}${byte(Number(triplet[2]))}${byte(Number(triplet[3]))}${alphaHex}`;
     }
-    return "#809eff52";
+    return "#38bdf852";
   }
 
   /**
@@ -107,7 +107,7 @@
    * `--gp-ansi-*` overrides).
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
-    const accent = v("--accent-color", "#809eff");
+    const accent = v("--accent-color", "#38bdf8");
     const fg = v("--text-primary", "#e9edf8");
     const bg = hexColor(v("--bg-terminal", "#141a29"));
     const muted = v("--text-muted", "#8b949e");
@@ -151,7 +151,7 @@
    */
   export function buildSearchDecorations(v: (name: string, fallback: string) => string) {
     const match = hexColor(v("--color-warn", "#b79538"));
-    const active = hexColor(v("--accent-color", "#809eff"));
+    const active = hexColor(v("--accent-color", "#38bdf8"));
     return {
       matchBorder: match,
       matchOverviewRuler: match,
