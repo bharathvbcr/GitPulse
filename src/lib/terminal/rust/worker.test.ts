@@ -652,10 +652,16 @@ describe("what the program and the page are told", () => {
     t.write("needle one\r\nneedle two");
     t.tell({ t: "select", id: 1, what: "lines", from: 1, to: 1 });
     expect(t.of("selection").at(-1)).toMatchObject({ text: expect.stringMatching(/^needle two/) });
-    t.tell({ t: "find", id: 1, query: "NEEDLE", caseSensitive: false, backwards: false, incremental: false, request: 8 });
-    expect(t.of("found")).toMatchObject([{ request: 8, count: 2, range: [expect.any(Number), 0, expect.any(Number), 6] }]);
-    t.tell({ t: "find", id: 1, query: "NEEDLE", caseSensitive: true, backwards: false, incremental: false, request: 9 });
-    expect(t.of("found").at(-1)).toMatchObject({ request: 9, count: 0, range: null });
+    t.tell({ t: "find", id: 1, query: "NEEDLE", caseSensitive: false, backwards: false, incremental: false, regex: false, wholeWord: false, request: 8 });
+    expect(t.of("found")).toMatchObject([{ request: 8, count: 2, range: [expect.any(Number), 0, expect.any(Number), 6], invalid: false }]);
+    t.tell({ t: "find", id: 1, query: "NEEDLE", caseSensitive: true, backwards: false, incremental: false, regex: false, wholeWord: false, request: 9 });
+    expect(t.of("found").at(-1)).toMatchObject({ request: 9, count: 0, range: null, invalid: false });
+    t.tell({ t: "find", id: 1, query: "needle (one|two)", caseSensitive: true, backwards: false, incremental: false, regex: true, wholeWord: true, request: 10 });
+    expect(t.of("found").at(-1)).toMatchObject({ request: 10, count: 2, invalid: false });
+    t.tell({ t: "find", id: 1, query: "need", caseSensitive: true, backwards: false, incremental: false, regex: false, wholeWord: true, request: 11 });
+    expect(t.of("found").at(-1)).toMatchObject({ request: 11, count: 0, range: null, invalid: false });
+    t.tell({ t: "find", id: 1, query: "[unclosed", caseSensitive: false, backwards: false, incremental: false, regex: true, wholeWord: false, request: 12 });
+    expect(t.of("found").at(-1)).toMatchObject({ request: 12, index: -1, count: 0, range: null, invalid: true });
   });
 
   it("is how a key is encoded, by the options as they are now", async () => {

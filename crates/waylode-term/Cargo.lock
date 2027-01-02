@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "waylode-term-core"
 version = "0.1.0"
 
@@ -14,6 +20,7 @@ version = "0.1.0"
 name = "waylode-term-vt"
 version = "0.1.0"
 dependencies = [
+ "regex-lite",
  "waylode-term-core",
 ]
 

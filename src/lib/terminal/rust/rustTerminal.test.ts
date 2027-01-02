@@ -498,11 +498,11 @@ describe("what a session reads", () => {
     // Rows and columns come as row, column; xterm has x and y.
     expect(t.term.getSelectionPosition()).toEqual({ start: { x: 4, y: 3 }, end: { x: 6, y: 5 } });
     expect(changed).toHaveBeenCalledTimes(1);
-    const finding = t.term.find("needle", { caseSensitive: true, backwards: false, incremental: true });
+    const finding = t.term.find("needle", { caseSensitive: true, backwards: false, incremental: true, regex: true, wholeWord: true });
     const [asked] = t.of("find");
-    expect(asked).toMatchObject({ query: "needle", caseSensitive: true, backwards: false, incremental: true });
-    t.say({ t: "found", id: t.term.id, request: asked.request, index: 1, count: 2, range: [9, 0, 9, 6] });
-    expect(await finding).toMatchObject({ index: 1, count: 2 });
+    expect(asked).toMatchObject({ query: "needle", caseSensitive: true, backwards: false, incremental: true, regex: true, wholeWord: true });
+    t.say({ t: "found", id: t.term.id, request: asked.request, index: 1, count: 2, range: [9, 0, 9, 6], invalid: false });
+    expect(await finding).toMatchObject({ index: 1, count: 2, invalid: false });
     expect(t.term.getSelectionPosition()?.start).toEqual({ x: 0, y: 9 });
   });
 

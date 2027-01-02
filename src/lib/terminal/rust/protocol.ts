@@ -60,7 +60,7 @@ export type ToWorker =
   | { t: "scroll"; id: number; to: "bottom" | "line" | "by"; value: number }
   | { t: "pointer"; id: number; kind: "down" | "move" | "up"; button: number; x: number; y: number; mods: number; clicks: number }
   | { t: "select"; id: number; what: "all" | "none" | "lines"; from: number; to: number }
-  | { t: "find"; id: number; query: string; caseSensitive: boolean; backwards: boolean; incremental: boolean; request: number }
+  | { t: "find"; id: number; query: string; caseSensitive: boolean; backwards: boolean; incremental: boolean; regex: boolean; wholeWord: boolean; request: number }
   | { t: "underline"; id: number; line: number; from: number; endLine: number; to: number }
   | { t: "rows"; id: number; from: number; to: number; normal: boolean; links: boolean; request: number }
   | { t: "serialize"; id: number; request: number }
@@ -121,7 +121,7 @@ export type FromWorker =
   | { t: "title"; id: number; title: string }
   | { t: "bell"; id: number }
   | { t: "selection"; id: number; text: string; range: [number, number, number, number] | null }
-  | { t: "found"; id: number; request: number; index: number; count: number; range: [number, number, number, number] | null }
+  | { t: "found"; id: number; request: number; index: number; count: number; range: [number, number, number, number] | null; invalid: boolean }
   /** `more`: the answer was full before the rows asked for were in it. */
   | { t: "rows"; id: number; request: number; rows: RowText[]; more: boolean }
   | { t: "serialized"; id: number; request: number; bytes: Uint8Array };
