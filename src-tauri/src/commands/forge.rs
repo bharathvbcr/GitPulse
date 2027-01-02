@@ -1256,3 +1256,32 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+#[cfg(test)]
+mod desktop_ticket_tests {
+    use super::*;
+
+    #[test]
+    fn mint_desktop_ticket_returns_signed_ticket_for_api_mutation_review() {
+        let item = crate::harness::approval_ticket::BulkPlanItem {
+            number: 42,
+            action: "api_mutation".to_string(),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            method: String::new(),
+            delete_branch: false,
+            comment: String::new(),
+        };
+        let minted = crate::harness::approval_ticket::mint_desktop_ticket(
+            app_action(),
+            "acme/gitpulse",
+            vec![item.clone()],
+            None,
+        )
+        .expect("mint_desktop_ticket should succeed");
+        let ticket = minted
+            .expect("mint_desktop_ticket must return Some when CONTRACT_TAKES_TICKETS is true");
+        assert_eq!(ticket.repo, "acme/gitpulse");
+        assert_eq!(ticket.items, vec![item]);
+        assert!(!ticket.signature.is_empty());
+    }
+}
