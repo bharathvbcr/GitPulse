@@ -197,6 +197,8 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(source).toContain("busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight)");
     expect(source).toContain('data-testid="pr-merge-btn"');
     expect(source).toContain("disabled={mergeDisabled}");
+    expect(source).toContain("preflightUnknownMergeabilityReason");
+    expect(source).toContain('data-testid="pr-preflight-unknown-block"');
   });
 
   it("exposes all 7 lifecycle controls including auto-merge in PullRequestDetail.svelte", () => {
