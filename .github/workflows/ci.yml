@@ -1708,8 +1708,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      DEVCOUNCIL_PIN: 27c90537784459162d8a12a1540f0f12253b1ba6
-      GUSSET_PIN: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+      DEVCOUNCIL_PIN: fe068c6da816590b8050da8243e849eba117d5a0
+      GUSSET_PIN: 59e94bf95530413aeb048ce99368d1447650f7af
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
