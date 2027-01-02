@@ -249,6 +249,22 @@ export function expectedHeadlessBundleNames(version) {
 }
 
 /**
+ * Linux headless suite archive names that are minisign-signed and published in
+ * channel manifests for non-nightly releases (`stable`, `beta`, `labs`).
+ * Nightly builds do not produce headless suite archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedLinuxHeadlessSuiteNames(version) {
+  if (channelOf(version) === "nightly") return [];
+  return [
+    ...PLATFORM_SUITE_ARCHIVES["x86_64-unknown-linux-musl"](version),
+    ...PLATFORM_SUITE_ARCHIVES["aarch64-unknown-linux-musl"](version),
+  ].sort();
+}
+
+/**
  * Every build-produced release asset staged by `build-installers.yml` (all
  * desktop installers plus the headless Linux bundles), before signing adds
  * `.sig` files and `update-meta.json`.
@@ -258,6 +274,18 @@ export function expectedHeadlessBundleNames(version) {
  */
 export function expectedStagedNames(version) {
   return [...expectedInstallerNames(version), ...expectedHeadlessBundleNames(version)].sort();
+}
+
+/**
+ * Every build-produced release asset staged in the `sign` job before updater
+ * signing runs: everything from `build-installers.yml`, plus the two Linux
+ * headless suite archives on non-nightly releases.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSigningStageNames(version) {
+  return [...expectedStagedNames(version), ...expectedLinuxHeadlessSuiteNames(version)].sort();
 }
 
 /**
@@ -325,20 +353,24 @@ export function expectedAssetNames(version) {
 }
 
 /**
- * The installers the updater applies, which release.yml signs: the macOS app
- * archive, the NSIS installers, the AppImages, and the MSIs of a stable
- * release (a beta or nightly MSI is never offered as an update; the manifest's
- * msi key is stable-only). Each gets a detached `.sig` from `tauri signer
- * sign` in the publish job, the only job that holds the signing key.
+ * The installers and headless suite archives the updater applies, which
+ * release.yml signs: the macOS app archive, the NSIS installers, the AppImages,
+ * the MSIs of a stable release (a beta or nightly MSI is never offered as an
+ * update; the manifest's msi key is stable-only), and the two Linux headless
+ * suite archives on non-nightly releases. Each gets a detached `.sig` from
+ * `tauri signer sign` in the sign job, the only job that holds the signing key.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function signedInstallerNames(version) {
   const stable = channelOf(version) === "stable";
-  return expectedInstallerNames(version)
-    .filter((name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")))
-    .sort();
+  return [
+    ...expectedInstallerNames(version).filter(
+      (name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")),
+    ),
+    ...expectedLinuxHeadlessSuiteNames(version),
+  ].sort();
 }
 
 /**
@@ -401,9 +433,14 @@ export function platformAssets(version) {
     "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
     "linux-aarch64-appimage": `Waylode_${version}_aarch64.AppImage`,
   };
-  if (channelOf(version) === "stable") {
+  const channel = channelOf(version);
+  if (channel === "stable") {
     keys["windows-x86_64-msi"] = `Waylode_${version}_x64_en-US.msi`;
     keys["windows-aarch64-msi"] = `Waylode_${version}_arm64_en-US.msi`;
+  }
+  if (channel !== "nightly") {
+    keys["linux-x86_64-headless-suite"] = PLATFORM_SUITE_ARCHIVES["x86_64-unknown-linux-musl"](version)[0];
+    keys["linux-aarch64-headless-suite"] = PLATFORM_SUITE_ARCHIVES["aarch64-unknown-linux-musl"](version)[0];
   }
   return keys;
 }

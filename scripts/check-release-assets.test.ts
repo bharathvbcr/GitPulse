@@ -176,10 +176,10 @@ describe("release asset completeness contract", () => {
     expect(result.violations.filter((violation) => violation.startsWith("missing: ")).map((violation) => violation.slice("missing: ".length)).sort())
       .toEqual([...arm, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...suites, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
     expect(result.actual.filter((name) => !name.includes("_universal."))).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
-    // Signatures arrived with the updater: 7 for a stable release (macOS app
-    // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
-    // dmg, deb or rpm.
-    expect(expectedSignatureNames("0.0.3")).toHaveLength(8);
+    // Signatures arrived with the updater: 9 for a stable release (macOS app
+    // archive, 2 NSIS, 2 AppImage, 2 MSI, 2 Linux headless suite archives) plus
+    // the update metadata's, none for dmg, deb or rpm.
+    expect(expectedSignatureNames("0.0.3")).toHaveLength(10);
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -296,7 +296,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(42); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
+    expect(betaDraft).toHaveLength(44); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 8 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -1589,11 +1589,13 @@ describe("signed updater assets and the nightly installer set", () => {
       `Waylode_${stable}_aarch64.app.tar.gz`,
       `Waylode_${stable}_x64-setup.exe`,
       `Waylode_${stable}_x64_en-US.msi`,
+      `waylode-suite-${stable}-aarch64-unknown-linux-musl.tar.gz`,
+      `waylode-suite-${stable}-x86_64-unknown-linux-musl.tar.gz`,
     ].sort());
     // dmg, deb and rpm are never updater payloads, so they carry no signature.
     expect(expectedSignatureNames(stable).some((name) => /\.(?:dmg|deb|rpm)\.sig$/.test(name))).toBe(false);
     expect(expectedSignatureNames(beta).some((name) => name.endsWith(".msi.sig"))).toBe(false);
-    expect(expectedSignatureNames(beta)).toHaveLength(6); // 5 payloads + the update metadata
+    expect(expectedSignatureNames(beta)).toHaveLength(8); // 5 desktop + 2 Linux headless suite payloads + the update metadata
   });
 
   it("uploads staged assets plus signatures and expects the supplements after them", () => {

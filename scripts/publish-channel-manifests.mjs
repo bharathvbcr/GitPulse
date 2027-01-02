@@ -275,9 +275,15 @@ export function validateManifest(doc, repo = RELEASE_REPO) {
   if (typeof manifest.notes !== "string" || Buffer.byteLength(manifest.notes, "utf8") > 8192) throw new Error("manifest notes are missing or exceed 8192 bytes");
   const platforms = manifest.platforms;
   if (!platforms || typeof platforms !== "object" || Object.keys(platforms).length === 0) throw new Error("manifest has no platforms");
+  const isNightlyVersion = channelOf(manifest.version) === "nightly";
   for (const [key, raw] of Object.entries(platforms)) {
-    if (!/^(?:darwin|windows|linux)-(?:x86_64|aarch64)-(?:app|nsis|msi|appimage)$/.test(key)) {
+    const isDesktopKey = /^(?:darwin|windows|linux)-(?:x86_64|aarch64)-(?:app|nsis|msi|appimage)$/.test(key);
+    const isLinuxHeadlessSuiteKey = /^linux-(?:x86_64|aarch64)-headless-suite$/.test(key);
+    if (!isDesktopKey && !isLinuxHeadlessSuiteKey) {
       throw new Error(`platform key ${JSON.stringify(key)} is not an installer-suffixed key`);
+    }
+    if (isLinuxHeadlessSuiteKey && isNightlyVersion) {
+      throw new Error(`platform key ${JSON.stringify(key)} is not allowed on nightly releases`);
     }
     const entry = /** @type {{ signature?: unknown, url?: unknown }} */ (raw);
     if (typeof entry?.signature !== "string" || !SIGNATURE.test(entry.signature.trim())) throw new Error(`${key}: bad signature`);

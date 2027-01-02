@@ -77,16 +77,20 @@ describe("the body of an upload", () => {
 });
 
 describe("platform keys", () => {
-  it("are installer-suffixed only, name every signed installer including ARM, with the MSI keys on stable releases alone", () => {
+  it("are installer-suffixed only, name every signed installer including ARM and Linux headless suites on non-nightly, with the MSI keys on stable releases alone", () => {
     expect(Object.keys(platformAssets("0.2.6")).sort()).toEqual([
-      "darwin-aarch64-app", "linux-aarch64-appimage", "linux-x86_64-appimage",
+      "darwin-aarch64-app", "linux-aarch64-appimage", "linux-aarch64-headless-suite",
+      "linux-x86_64-appimage", "linux-x86_64-headless-suite",
       "windows-aarch64-msi", "windows-aarch64-nsis", "windows-x86_64-msi", "windows-x86_64-nsis",
     ]);
-    for (const v of ["0.2.6-beta.1", NIGHT]) {
-      expect(Object.keys(platformAssets(v)).sort()).toEqual([
-        "darwin-aarch64-app", "linux-aarch64-appimage", "linux-x86_64-appimage", "windows-aarch64-nsis", "windows-x86_64-nsis",
-      ]);
-    }
+    expect(Object.keys(platformAssets("0.2.6-beta.1")).sort()).toEqual([
+      "darwin-aarch64-app", "linux-aarch64-appimage", "linux-aarch64-headless-suite",
+      "linux-x86_64-appimage", "linux-x86_64-headless-suite",
+      "windows-aarch64-nsis", "windows-x86_64-nsis",
+    ]);
+    expect(Object.keys(platformAssets(NIGHT)).sort()).toEqual([
+      "darwin-aarch64-app", "linux-aarch64-appimage", "linux-x86_64-appimage", "windows-aarch64-nsis", "windows-x86_64-nsis",
+    ]);
   });
 
   it("leave no signed payload without a platform key, and no key without a signature", () => {
@@ -129,7 +133,7 @@ describe("the manifest", () => {
     expect(typeof parsed.notes).toBe("string");
     expect(Number.isNaN(Date.parse(parsed.pub_date as string))).toBe(false);
     for (const [target, entry] of Object.entries(parsed.platforms as Record<string, { url: unknown; signature: unknown }>)) {
-      expect(target).toMatch(/^(darwin|windows|linux)-(x86_64|aarch64)(-[a-z]+)?$/);
+      expect(target).toMatch(/^(darwin|windows|linux)-(x86_64|aarch64)(-[a-z-]+)?$/);
       expect(new URL(entry.url as string).protocol).toBe("https:");
       expect(typeof entry.signature).toBe("string");
     }
@@ -166,6 +170,15 @@ describe("the manifest", () => {
     const badPercent = JSON.parse(JSON.stringify(build()));
     badPercent.waylode.rollout.percent = 200;
     expect(() => validateManifest(badPercent)).toThrow(/percent/);
+    const nonLinuxSuite = JSON.parse(JSON.stringify(build()));
+    nonLinuxSuite.platforms["darwin-aarch64-headless-suite"] = nonLinuxSuite.platforms["linux-aarch64-headless-suite"];
+    expect(() => validateManifest(nonLinuxSuite)).toThrow(/not an installer-suffixed key/);
+    const nightlyWithSuite = JSON.parse(JSON.stringify(build({ version: NIGHT, signatures: signatures(NIGHT), channel: "nightly" })));
+    nightlyWithSuite.platforms["linux-x86_64-headless-suite"] = {
+      url: downloadUrl(NIGHT, `waylode-suite-${NIGHT}-x86_64-unknown-linux-musl.tar.gz`),
+      signature: "A".repeat(60),
+    };
+    expect(() => validateManifest(nightlyWithSuite)).toThrow(/not allowed on nightly releases/);
   });
 });
 

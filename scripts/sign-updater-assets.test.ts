@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { expectedSignatureNames, expectedStagedNames } from "./check-release-assets.mjs";
+import { expectedLinuxHeadlessSuiteNames, expectedSignatureNames, expectedSigningStageNames } from "./check-release-assets.mjs";
 import { makeKey, minisign as rawMinisign } from "./release-fakes";
 import { buildUpdateMeta, loadUpdaterPubkey, parseArgs, parseUpdaterPublicKey, serializeUpdateMeta, signUpdaterAssets, validateUpdateMeta, verifyUpdaterSignature, type Signer } from "./sign-updater-assets.mjs";
 
@@ -29,7 +29,7 @@ afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true 
 function staged(version: string, drop: string[] = []) {
   const dir = mkdtempSync(path.join(tmpdir(), "waylode-sign-"));
   dirs.push(dir);
-  for (const name of expectedStagedNames(version)) if (!drop.includes(name)) writeFileSync(path.join(dir, name), "installer");
+  for (const name of expectedSigningStageNames(version)) if (!drop.includes(name)) writeFileSync(path.join(dir, name), "installer");
   return dir;
 }
 
@@ -53,6 +53,27 @@ describe("signUpdaterAssets", () => {
     expect(readdirSync(dir).filter((name) => name.endsWith(".sig")).sort()).toEqual(expectedSignatureNames(version));
     // dmg, deb, rpm and headless Linux bundles are never signed by the updater.
     expect(calls.some((call) => /\.(dmg|deb|rpm)$|_headless\.tar\.gz$/.test(call.file))).toBe(false);
+    // Non-nightly releases sign both Linux headless suite archives; nightly signs neither.
+    const suites = expectedLinuxHeadlessSuiteNames(version);
+    if (version.includes("nightly")) {
+      expect(suites).toEqual([]);
+      expect(calls.some((call) => call.file.startsWith("waylode-suite-"))).toBe(false);
+    } else {
+      expect(suites).toHaveLength(2);
+      for (const suite of suites) {
+        expect(calls.some((call) => call.file === suite)).toBe(true);
+        expect(signed).toContain(`${suite}.sig`);
+      }
+    }
+  });
+
+  it("refuses a missing Linux headless suite archive on stable/beta and refuses an unexpected one on nightly", () => {
+    const missingSuite = "waylode-suite-0.2.6-x86_64-unknown-linux-musl.tar.gz";
+    expect(() => signUpdaterAssets({ notes, dir: staged("0.2.6", [missingSuite]), version: "0.2.6", pubkey, sign: fakeSigner(), env })).toThrow(/missing waylode-suite-0\.2\.6-x86_64-unknown-linux-musl\.tar\.gz/);
+    const nightly = "0.2.6-nightly.20261202";
+    const nightlyDir = staged(nightly);
+    writeFileSync(path.join(nightlyDir, `waylode-suite-${nightly}-x86_64-unknown-linux-musl.tar.gz`), "suite");
+    expect(() => signUpdaterAssets({ notes, dir: nightlyDir, version: nightly, pubkey, sign: fakeSigner(), env })).toThrow(/unexpected files waylode-suite-/);
   });
 
   it("refuses without the key, before it signs anything", () => {
@@ -165,6 +186,19 @@ describe("the signed update metadata", () => {
     expect(meta.notes_sha256).toBe(createHash("sha256").update(notes).digest("hex"));
     const installer = `Waylode_${version}_x64-setup.exe`;
     expect(meta.platforms["windows-x86_64-nsis"]).toEqual({ file: installer, sha256: createHash("sha256").update("installer").digest("hex") });
+    if (version.includes("nightly")) {
+      expect(meta.platforms["linux-x86_64-headless-suite"]).toBeUndefined();
+      expect(meta.platforms["linux-aarch64-headless-suite"]).toBeUndefined();
+    } else {
+      expect(meta.platforms["linux-x86_64-headless-suite"]).toEqual({
+        file: `waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`,
+        sha256: createHash("sha256").update("installer").digest("hex"),
+      });
+      expect(meta.platforms["linux-aarch64-headless-suite"]).toEqual({
+        file: `waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`,
+        sha256: createHash("sha256").update("installer").digest("hex"),
+      });
+    }
     const kind = version.includes("nightly") ? "nightly" : version.includes("labs") ? "labs" : version.includes("beta") ? "beta" : "stable";
     expect(meta.channels).toEqual({ stable: ["stable", "beta", "labs", "nightly"], beta: ["beta", "labs", "nightly"], labs: ["labs", "nightly"], nightly: ["nightly"] }[kind]);
     // A nightly can never be critical or raise the floor; the inputs are ignored there.
