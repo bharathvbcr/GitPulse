@@ -394,7 +394,7 @@ impl TextField {
         self.buffer.line(line)[..column].chars().count() * "\u{2022}".len()
     }
 
-    fn from_drawn(&self, line: usize, offset: usize) -> usize {
+    fn drawn_offset(&self, line: usize, offset: usize) -> usize {
         if !self.masked {
             return offset;
         }
@@ -482,7 +482,7 @@ impl TextField {
         );
         let (Ok(offset) | Err(offset)) = paragraph.line.closest_index_for_position(inside, LINE);
         self.buffer
-            .clamp(Position::new(line, self.from_drawn(line, offset)))
+            .clamp(Position::new(line, self.drawn_offset(line, offset)))
     }
 
     fn position_at(&self, at: Point<Pixels>, window: &Window, cx: &App) -> Option<Position> {

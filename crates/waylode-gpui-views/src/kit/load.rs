@@ -7,9 +7,10 @@
 //! answer for an old question replace a newer one. Both rules live here.
 
 /// A read, and what is known from the last one that worked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Load<T> {
     /// Nobody asked yet.
+    #[default]
     Idle,
     /// Being read. `last` is still shown.
     Loading {
@@ -21,12 +22,6 @@ pub enum Load<T> {
         message: String,
         last: Option<T>,
     },
-}
-
-impl<T> Default for Load<T> {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 impl<T> Load<T> {

@@ -94,7 +94,9 @@ pub fn row_id(prefix: &str, key: impl std::fmt::Display) -> SharedString {
     format!("{prefix}-{key}").into()
 }
 
-fn control(id: impl Into<SharedString>, label: SharedString, theme: &Theme) -> Stateful<Div> {
+/// What every control starts from: an id that tests click by, a name, a place
+/// in the Tab order and a focus ring. Give it a role.
+pub fn control(id: impl Into<SharedString>, label: SharedString, theme: &Theme) -> Stateful<Div> {
     let id = id.into();
     let accent = theme.accent;
     div()
@@ -166,9 +168,13 @@ pub fn disabled_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let (id, label, why) = (id.into(), label.into(), why.into());
+    let ring = theme.accent;
     div()
         .id(id.clone())
         .debug_selector(move || id.to_string())
+        // It keeps the keyboard, which a button loses when its press turns it off.
+        .focusable()
+        .focus_visible(move |style| style.border_color(ring))
         .role(Role::Button)
         .aria_label(format!("{label}, unavailable: {why}"))
         .flex()
@@ -194,14 +200,26 @@ pub fn icon_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let label = label.into();
+    icon_button_with_tip(id, shape, label.clone(), label, theme)
+}
+
+/// An [`icon_button`] whose tooltip says more than its name. An element takes
+/// one tooltip only: a second `.tooltip(...)` panics.
+pub fn icon_button_with_tip(
+    id: impl Into<SharedString>,
+    shape: Icon,
+    label: impl Into<SharedString>,
+    words: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
     let over = theme.hover;
-    control(id, label.clone(), theme)
+    control(id, label.into(), theme)
         .role(Role::Button)
         .justify_center()
         .size(px(24.))
         .rounded(px(6.))
         .hover(move |style| style.bg(over))
-        .tooltip(tip(label))
+        .tooltip(tip(words))
         .child(icon(shape, px(14.), theme.muted))
 }
 
@@ -357,6 +375,30 @@ pub fn segment(
         .when(on, |this| this.bg(theme.bg).shadow_sm())
         .when(!on, |this| this.hover(move |style| style.bg(over)))
         .child(label)
+}
+
+/// A choice from a list: its name, what is chosen, and an arrow. Open a
+/// [`super::menu::OpenMenu`] on click, with the chosen row `checked`.
+pub fn select(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    chosen: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (label, chosen) = (label.into(), chosen.into());
+    let over = theme.hover;
+    control(id, format!("{label}: {chosen}").into(), theme)
+        .role(Role::ComboBox)
+        .gap(px(5.))
+        .h(px(24.))
+        .max_w(px(320.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .hover(move |style| style.bg(over))
+        .child(div().min_w_0().truncate().child(chosen))
+        .child(icon(Icon::ChevronDown, px(12.), theme.muted))
 }
 
 /// The bar [`segment`]s sit in.

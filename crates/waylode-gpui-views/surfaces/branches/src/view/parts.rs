@@ -6,13 +6,11 @@
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Div, Entity, Point, SharedString, Stateful,
-    Subscription, Task, Window,
+    div, prelude::*, px, AnyElement, App, Context, Div, SharedString, Stateful, Task, Window,
 };
-use waylode_gpui_views::kit::menu::MenuEvent;
 use waylode_gpui_views::kit::theme::{TEXT_META, TEXT_MICRO};
 use waylode_gpui_views::kit::widgets::{self, button, caption, notice, stacked_bar, Tone};
-use waylode_gpui_views::kit::{icon, Icon, Menu, MenuEntry, Theme, ToastKind};
+use waylode_gpui_views::kit::{icon, Icon, Theme, ToastKind};
 
 use super::hands::Hands;
 use crate::model::text::failure;
@@ -101,56 +99,7 @@ impl Render for HookNotice {
     }
 }
 
-/// A menu that is open, if one is.
-pub struct OpenMenu<T: Clone + 'static> {
-    menu: Option<(Entity<Menu<T>>, Subscription)>,
-}
-
-impl<T: Clone + 'static> Default for OpenMenu<T> {
-    fn default() -> Self {
-        Self { menu: None }
-    }
-}
-
-impl<T: Clone + 'static> OpenMenu<T> {
-    /// Opens a menu of `V`, which hears what was chosen from it. `field` finds
-    /// this menu in `V`.
-    pub fn open<V: 'static>(
-        &mut self,
-        (label, entries): (impl Into<SharedString>, Vec<MenuEntry<T>>),
-        at: Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut Context<V>,
-        field: fn(&mut V) -> &mut Self,
-        chosen: fn(&mut V, T, &mut Window, &mut Context<V>),
-    ) {
-        let label = label.into();
-        // A right click would go on to focus what is under the menu.
-        window.prevent_default();
-        let menu = cx.new(|cx| Menu::open(label, entries, at, window, cx));
-        let listen = cx.subscribe_in(&menu, window, move |this, menu, event, window, cx| {
-            let open = field(this);
-            // A menu that was replaced closes after the new one opened.
-            if open.menu.as_ref().is_some_and(|(open, _)| open == menu) {
-                open.menu = None;
-            }
-            cx.notify();
-            if let MenuEvent::Chose(value) = event {
-                chosen(this, value.clone(), window, cx);
-            }
-        });
-        self.menu = Some((menu, listen));
-        cx.notify();
-    }
-
-    pub fn close(&mut self) {
-        self.menu = None;
-    }
-
-    pub fn draw(&self) -> Option<Entity<Menu<T>>> {
-        self.menu.as_ref().map(|(menu, _)| menu.clone())
-    }
-}
+pub use waylode_gpui_views::kit::menu::OpenMenu;
 
 /// `+12 −3` with a small bar of the same two parts.
 pub fn churn(added: usize, removed: usize, theme: &Theme) -> Option<Div> {

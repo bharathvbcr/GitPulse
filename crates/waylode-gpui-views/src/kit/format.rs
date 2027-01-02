@@ -4,7 +4,29 @@
 //! Words for dates, counts and sizes. The strings are those of
 //! `src/lib/format.ts`, thresholds and empty fallbacks included.
 
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use jiff::{tz::TimeZone, Timestamp};
+
+static ZONE: OnceLock<TimeZone> = OnceLock::new();
+
+/// Writes dates in the person's time zone from now on. The app calls it once,
+/// before it draws; without it dates are in UTC and say so, which is what tests
+/// see on any machine.
+pub fn use_local_time() {
+    let _ = ZONE.set(TimeZone::system());
+}
+
+/// The seconds a zone is ahead of UTC at a moment.
+fn ahead(zone: &TimeZone, at: i64) -> i64 {
+    Timestamp::from_second(at).map_or(0, |moment| i64::from(zone.to_offset(moment).seconds()))
+}
+
+/// `at` moved so that its UTC date and clock are those of the person's zone.
+pub fn local_seconds(at: i64) -> i64 {
+    at + ZONE.get().map_or(0, |zone| ahead(zone, at))
+}
 
 /// Seconds since 1970, as Git counts them.
 pub fn now_seconds() -> i64 {
@@ -58,23 +80,24 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// `2026-12-31`, in UTC. Empty for a date that is not known.
+/// `2026-12-31`, in the zone of [`use_local_time`]. Empty for a date that is not known.
 pub fn date(at: i64) -> String {
     if at == 0 {
         return String::new();
     }
-    let (year, month, day) = civil_from_days(at.div_euclid(86_400));
+    let (year, month, day) = civil_from_days(local_seconds(at).div_euclid(86_400));
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// `2026-12-31 23:59 UTC`. The zone is named because it is not the person's.
+/// `2026-12-31 23:59`, and ` UTC` when that is not the person's own zone.
 pub fn date_time(at: i64) -> String {
     if at == 0 {
         return String::new();
     }
-    let seconds = at.rem_euclid(86_400);
+    let seconds = local_seconds(at).rem_euclid(86_400);
     let (hour, minute) = (seconds / 3_600, seconds % 3_600 / 60);
-    format!("{} {hour:02}:{minute:02} UTC", date(at))
+    let zone = if ZONE.get().is_some() { "" } else { " UTC" };
+    format!("{} {hour:02}:{minute:02}{zone}", date(at))
 }
 
 /// Seconds since 1970 of an RFC 3339 date such as GitHub's
@@ -172,6 +195,15 @@ pub fn without_trailing_period(message: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zone_moves_the_clock_by_its_offset_on_that_day() {
+        let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let january = super::parse_rfc3339("2026-01-15T12:00:00Z").unwrap();
+        let july = super::parse_rfc3339("2026-07-15T12:00:00Z").unwrap();
+        assert_eq!(super::ahead(&zone, january), -5 * 3_600);
+        assert_eq!(super::ahead(&zone, july), -4 * 3_600);
+    }
 
     #[test]
     fn relative_times_step_like_the_typescript() {

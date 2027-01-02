@@ -7,6 +7,7 @@
 //! - [`widgets`]: buttons, chips, switches, tabs, cards, notices, progress.
 //! - [`text_field`]: one-line and wrapping text input with platform input methods.
 //! - [`menu`], [`dialog`], [`toast`]: what floats over a view.
+//! - [`drag`]: sliders and the bars between panes.
 //! - [`chart`], [`markdown`], [`icon`]: drawing.
 //! - [`load`]: a read that can be pending, failed, or old but still shown.
 //! - [`event`]: what a view asks of the window that holds it.
@@ -16,6 +17,7 @@
 
 pub mod chart;
 pub mod dialog;
+pub mod drag;
 pub mod event;
 pub mod format;
 pub mod icon;
@@ -34,7 +36,7 @@ pub use dialog::{Dialog, DialogAnswer, DialogSpec};
 pub use event::{Destination, SurfaceEvent, ToastKind, ToastRequest};
 pub use icon::{icon, Icon};
 pub use load::Load;
-pub use menu::{Menu, MenuEntry};
+pub use menu::{Menu, MenuEntry, OpenMenu};
 pub use prefs::{FilePrefs, MemoryPrefs, Prefs};
 pub use text_field::{TextField, TextFieldEvent};
 pub use theme::Theme;
