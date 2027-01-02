@@ -28,15 +28,15 @@ use crate::campaigns::{
 };
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
 use crate::desktop::updater::{
-    apply_staged_update_with_health_check, collect_host_busy_workload_snapshot,
-    compiled_updater_keyring, default_staging_dir, ensure_private_staging_dir,
-    updates_disabled_by_policy, BusyWorkloadSnapshot, InstallKind, UpdaterError, UpdaterKeyring,
-    CURRENT_VERSION,
+    apply_staged_update_with_health_check, authenticate_staged_suite,
+    collect_host_busy_workload_snapshot, compiled_updater_keyring, default_staging_dir,
+    ensure_private_staging_dir, updates_disabled_by_policy, BusyWorkloadSnapshot, InstallKind,
+    UpdaterError, UpdaterKeyring, CURRENT_VERSION,
 };
 use crate::engine::best_of_n::{person_only_race_refusal, BestOfNCoordinator, BestOfNRaceView};
 use crate::engine::git_cli::validate_repo;
 use crate::engine::worktree;
-use crate::enterprise_policy::load_enterprise_policy;
+use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
 use crate::harness::HostRoute;
 use crate::insights;
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -474,6 +474,15 @@ fn handle_updater_apply_staged(
 
     let mut staged = req.staged;
     staged.staged_path = canonical_staged_path;
+    // Nothing in the request proves itself. `wl update apply` never stages an
+    // older version, so a request that says it does is not one of its own.
+    staged.is_downgrade = false;
+    let custom_base = match &policy {
+        PolicyLoadOutcome::Loaded { policy, .. } => policy.custom_update_base_url.as_deref(),
+        _ => None,
+    };
+    authenticate_staged_suite(&staging_dir, &staged, custom_base)
+        .map_err(|e| RpcError::internal(e.to_string()))?;
 
     let drain_timeout = Duration::from_millis(
         req.drain_timeout_ms
@@ -501,7 +510,7 @@ fn handle_updater_apply_staged(
 
     let live_workload = live_workload(config);
     // `--force` overrides busy deferral only; enterprise policy and all
-    // cryptographic + symlink checks remain strictly enforced.
+    // cryptographic + downgrade + symlink checks remain strictly enforced.
     let effective_workload = if req.force {
         BusyWorkloadSnapshot::default()
     } else {

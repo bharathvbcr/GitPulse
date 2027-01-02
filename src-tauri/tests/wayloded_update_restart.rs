@@ -26,9 +26,9 @@ use waylode_lib::daemon::{
 };
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::updates::{
-    stage_verified_payload, ChannelManifest, LabsEntitlementState, PlatformTarget, ReleaseChannel,
-    RolloutConfig, SignedPlatformHash, SignedUpdateMeta, StagedUpdate, VerifiedUpdaterTarget,
-    WaylodeManifestBlock,
+    stage_and_extract_verified_suite_archive, stage_verified_payload, ChannelManifest,
+    LabsEntitlementState, PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash,
+    SignedUpdateMeta, StagedUpdate, SuiteLockAsset, VerifiedUpdaterTarget, WaylodeManifestBlock,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -772,6 +772,105 @@ fn wayloded_apply_staged_fails_closed_on_tampered_paths_symlinks_and_rolls_back(
     }
     assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
     assert_eq!(lifecycle.phase(), DaemonLifecyclePhase::Running);
+
+    let _ = call_daemon_rpc_structured("daemon.shutdown", serde_json::json!({}), Some(&sock));
+    assert_eq!(
+        server_handle.join().unwrap().unwrap(),
+        DaemonServeOutcome::Shutdown
+    );
+}
+
+/// The daemon believes nothing a caller says about its staged update: not that
+/// files which only agree with each other are authentic, nor that a downgrade is
+/// wanted.
+#[test]
+fn wayloded_apply_staged_refuses_unsigned_bytes_and_downgrades_the_caller_vouches_for() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let staging_dir = home.join("config").join("updater-staging");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let old_wl = b"#!/bin/sh\necho wl old\n";
+    std::fs::write(bin_dir.join("wl"), old_wl).unwrap();
+
+    let _env = hermetic_env::bind_env_owned(hermetic_env::env_serial())
+        .set("WAYLODE_HOME", home.to_str().unwrap());
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let sock = tmp.path().join("wayloded.sock");
+    let sock_srv = sock.clone();
+    let server_handle = std::thread::spawn(move || {
+        serve_unix_socket_with_lifecycle(
+            &sock_srv,
+            DaemonConfig::default(),
+            Arc::new(DaemonLifecycle::new()),
+        )
+    });
+    wait_for_socket(&sock, Duration::from_secs(5));
+    let refusal = |staged: StagedUpdate| {
+        let err = call_daemon_rpc_structured(
+            "updater.apply_staged",
+            serde_json::to_value(UpdaterApplyStagedParams {
+                staged,
+                install_target: bin_dir.to_string_lossy().into_owned(),
+                force: true,
+                pubkey_override: Some(pubkey.clone()),
+                drain_timeout_ms: Some(500),
+            })
+            .unwrap(),
+            Some(&sock),
+        )
+        .expect_err("the daemon must refuse it");
+        assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), old_wl);
+        match err {
+            DaemonRpcError::Rpc(e) => e.message,
+            other => panic!("expected an RPC error, got {other:?}"),
+        }
+    };
+
+    // An archive, its digest manifest and the extracted folder, all consistent,
+    // and no signature of any kind.
+    let archive_name = "waylode-suite-9.9.9-x86_64-unknown-linux-musl.tar.gz";
+    let archive_bytes = build_tar_gz(&[("bin/wl", b"#!/bin/sh\necho wl 9.9.9\n")]);
+    let asset = SuiteLockAsset {
+        name: archive_name.to_string(),
+        url: String::new(),
+        sha256: sha256_hex(&archive_bytes),
+        format: "tar.gz".to_string(),
+        binaries: vec!["wl".to_string()],
+    };
+    let extracted =
+        stage_and_extract_verified_suite_archive(&staging_dir, &asset, &archive_bytes).unwrap();
+    let message = refusal(StagedUpdate {
+        version: "9.9.9".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: "linux-x86_64-musl".to_string(),
+        file_name: asset.name,
+        sha256: asset.sha256,
+        signature: String::new(),
+        staged_path: extracted,
+        size_bytes: 0,
+        staged_at_unix: 0,
+        is_downgrade: true,
+    });
+    assert!(message.contains("unsigned"), "{message}");
+
+    // An old release, properly signed.
+    let old_name = "waylode-headless-v0.0.1-x86_64-unknown-linux-gnu.tar.gz";
+    let old_bytes = build_tar_gz(&[("bin/wl", b"#!/bin/sh\necho wl 0.0.1\n")]);
+    let mut old = stage_test_archive(
+        &staging_dir,
+        "0.0.1",
+        old_name,
+        &old_bytes,
+        &sk,
+        &key_id,
+        &pubkey,
+    );
+    old.is_downgrade = true;
+    let message = refusal(old);
+    assert!(message.contains("downgrade"), "{message}");
 
     let _ = call_daemon_rpc_structured("daemon.shutdown", serde_json::json!({}), Some(&sock));
     assert_eq!(

@@ -3098,6 +3098,14 @@ async fn fetch_bounded_https_bytes(
     Ok(buf)
 }
 
+/// A verified musl archive asset and the signed documents that pin it.
+#[derive(Debug, Clone)]
+pub struct VerifiedSuiteLock {
+    pub asset: SuiteLockAsset,
+    lockfile_bytes: Vec<u8>,
+    bundle_bytes: Vec<u8>,
+}
+
 /// Fetches `suite-lock.json` and `suite-lock.json.sigstore.json` from the
 /// allowlisted release tag resolved from `expected_version`, verifies the
 /// Sigstore bundle against GitHub OIDC and the release workflow identity,
@@ -3109,6 +3117,20 @@ pub async fn fetch_and_verify_headless_suite_asset_async(
     custom_base_url: Option<&str>,
     broker: Option<&UpdaterBrokerConfig>,
 ) -> Result<SuiteLockAsset, UpdaterError> {
+    fetch_and_verify_suite_lock_async(expected_version, arch, channel, custom_base_url, broker)
+        .await
+        .map(|lock| lock.asset)
+}
+
+/// [`fetch_and_verify_headless_suite_asset_async`], keeping the documents so that
+/// [`persist_staged_suite_lock`] can hand them on.
+pub async fn fetch_and_verify_suite_lock_async(
+    expected_version: &str,
+    arch: &str,
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
+    broker: Option<&UpdaterBrokerConfig>,
+) -> Result<VerifiedSuiteLock, UpdaterError> {
     let broker_origin = broker.map(|b| b.base_url.as_str());
     let (lock_url, bundle_url) =
         suite_lockfile_urls(expected_version, channel, custom_base_url, broker_origin)?;
@@ -3137,7 +3159,7 @@ pub async fn fetch_and_verify_headless_suite_asset_async(
     )
     .await?;
 
-    resolve_verified_suite_lockfile_asset(
+    let asset = resolve_verified_suite_lockfile_asset(
         &lock_bytes,
         &bundle_bytes,
         expected_version,
@@ -3148,7 +3170,12 @@ pub async fn fetch_and_verify_headless_suite_asset_async(
         |lock, bundle, identity, issuer| {
             verify_suite_lockfile_with_cosign_binary("cosign", lock, bundle, identity, issuer)
         },
-    )
+    )?;
+    Ok(VerifiedSuiteLock {
+        asset,
+        lockfile_bytes: lock_bytes,
+        bundle_bytes,
+    })
 }
 
 /// Verifies `archive_bytes` against `asset.sha256` (failing closed on mismatch
@@ -5449,6 +5476,8 @@ pub fn validate_updater_url(
 
 const SUITE_STAGED_MANIFEST_FILE: &str = "suite-staged-manifest.json";
 const SUITE_STAGED_ARCHIVE_FILE: &str = "suite-staged-archive.tar.gz";
+const SUITE_STAGED_LOCK_FILE: &str = "suite-staged-lock.json";
+const SUITE_STAGED_LOCK_BUNDLE_FILE: &str = "suite-staged-lock.json.sigstore.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct StagedSuiteDigestManifest {
@@ -5590,6 +5619,82 @@ fn persist_staged_suite_verification(
         .map_err(|e| UpdaterError::StagingIo(format!("failed to serialize suite manifest: {e}")))?;
     let manifest_path = staging_dir.join(SUITE_STAGED_MANIFEST_FILE);
     write_private_atomic(&manifest_path, format!("{manifest_json}\n").as_bytes())?;
+    Ok(())
+}
+
+/// Puts the signed documents that pin a staged archive beside it, for the process
+/// that applies the update: see [`authenticate_staged_suite`].
+pub fn persist_staged_suite_lock(
+    staging_dir: &Path,
+    lock: &VerifiedSuiteLock,
+) -> Result<(), UpdaterError> {
+    write_private_atomic(
+        &staging_dir.join(SUITE_STAGED_LOCK_FILE),
+        &lock.lockfile_bytes,
+    )?;
+    write_private_atomic(
+        &staging_dir.join(SUITE_STAGED_LOCK_BUNDLE_FILE),
+        &lock.bundle_bytes,
+    )
+}
+
+/// Proves where a staged update that carries no minisign signature came from, for
+/// a process that got `staged` from another one: the lock and bundle
+/// [`persist_staged_suite_lock`] left in `staging_dir` must verify for the version
+/// `staged` names and pin its archive digest. Refuses an unsigned update without
+/// them. A signed one is left to [`apply_staged_update_with_health_check`], which
+/// checks it against the keyring.
+pub fn authenticate_staged_suite(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    custom_base_url: Option<&str>,
+) -> Result<(), UpdaterError> {
+    authenticate_staged_suite_with_verifier(
+        staging_dir,
+        staged,
+        custom_base_url,
+        |lock, bundle, identity, issuer| {
+            verify_suite_lockfile_with_cosign_binary("cosign", lock, bundle, identity, issuer)
+        },
+    )
+}
+
+fn authenticate_staged_suite_with_verifier<F>(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    custom_base_url: Option<&str>,
+    verifier: F,
+) -> Result<(), UpdaterError>
+where
+    F: FnOnce(&[u8], &[u8], &str, &str) -> Result<(), UpdaterError>,
+{
+    if !staged.signature.trim().is_empty() {
+        return Ok(());
+    }
+    let read = |name: &str| {
+        read_regular_file_bytes(&staging_dir.join(name)).map_err(|e| {
+            UpdaterError::InvalidSignature(format!(
+                "the staged update is unsigned and its signed suite-lock.json is missing or unreadable: {e}"
+            ))
+        })
+    };
+    let asset = resolve_verified_suite_lockfile_asset(
+        &read(SUITE_STAGED_LOCK_FILE)?,
+        &read(SUITE_STAGED_LOCK_BUNDLE_FILE)?,
+        &staged.version,
+        std::env::consts::ARCH,
+        staged.channel,
+        custom_base_url,
+        None,
+        verifier,
+    )?;
+    let actual = staged.sha256.trim().to_ascii_lowercase();
+    if actual != asset.sha256 {
+        return Err(UpdaterError::PayloadDigestMismatch {
+            expected: asset.sha256,
+            actual,
+        });
+    }
     Ok(())
 }
 
@@ -8716,6 +8821,99 @@ mod tests {
             std::fs::read(install_target.join("wl")).unwrap(),
             b"#!/bin/sh\necho new-wl\n"
         );
+    }
+
+    /// What another process staged is only as good as the signed lock beside it.
+    #[test]
+    fn an_unsigned_staged_suite_needs_the_signed_lock_that_pins_it() {
+        let Ok(musl_target) = headless_suite_musl_target(std::env::consts::ARCH) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let schemas = serde_json::json!({
+            "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1
+        });
+        let name = format!("waylode-suite-0.3.0-{musl_target}.tar.gz");
+        let pinned = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+        let lockfile_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "suite_version": "v0.3.0",
+            "repo": "bharathvbcr/WayLode",
+            "schemas": schemas,
+            "components": {
+                "waylode": { "repo": "bharathvbcr/WayLode", "tag": "v0.3.0", "schemas": schemas },
+                "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": schemas },
+                "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": schemas }
+            },
+            "targets": { musl_target: { "assets": [{
+                "name": name,
+                "url": format!("https://github.com/bharathvbcr/WayLode/releases/download/v0.3.0/{name}"),
+                "sha256": pinned,
+                "format": "tar.gz",
+                "binaries": ["wl", "wayloded"]
+            }] } }
+        }))
+        .unwrap();
+        let bundle_bytes = serde_json::to_vec(&serde_json::json!({
+            "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3",
+            "verificationMaterial": { "certificate": { "rawBytes": "AA==" } },
+            "messageSignature": { "signature": "AQ==" }
+        }))
+        .unwrap();
+        let staged = |version: &str, sha256: &str, signature: &str| StagedUpdate {
+            version: version.to_string(),
+            channel: ReleaseChannel::OssStable,
+            platform: "linux-x86_64-musl".to_string(),
+            file_name: name.clone(),
+            sha256: sha256.to_string(),
+            signature: signature.to_string(),
+            staged_path: dir.path().join("suite-lock-extracted"),
+            size_bytes: 0,
+            staged_at_unix: 0,
+            is_downgrade: false,
+        };
+        let check = |staged: &StagedUpdate, verdict: Result<(), UpdaterError>| {
+            authenticate_staged_suite_with_verifier(dir.path(), staged, None, |_, _, _, _| verdict)
+        };
+
+        // No lock, then the lock: only then the archive it pins is authentic.
+        let good = staged("0.3.0", pinned, "");
+        assert!(matches!(
+            check(&good, Ok(())),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+        persist_staged_suite_lock(
+            dir.path(),
+            &VerifiedSuiteLock {
+                asset: SuiteLockAsset {
+                    name: name.clone(),
+                    url: String::new(),
+                    sha256: pinned.to_string(),
+                    format: "tar.gz".to_string(),
+                    binaries: Vec::new(),
+                },
+                lockfile_bytes,
+                bundle_bytes,
+            },
+        )
+        .unwrap();
+        check(&good, Ok(())).expect("the pinned archive is authentic");
+
+        // Not with a bundle Sigstore rejects, another archive, or another version.
+        let rejected = Err(UpdaterError::InvalidSignature("bad identity".to_string()));
+        assert!(matches!(
+            check(&good, rejected),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+        assert!(matches!(
+            check(&staged("0.3.0", &"0".repeat(64), ""), Ok(())),
+            Err(UpdaterError::PayloadDigestMismatch { .. })
+        ));
+        assert!(check(&staged("0.4.0", pinned, ""), Ok(())).is_err());
+
+        // A signature is checked against the keyring on apply, not here.
+        let unasked = Err(UpdaterError::InvalidSignature("unasked".to_string()));
+        check(&staged("0.3.0", pinned, "sig"), unasked).unwrap();
     }
 
     /// The broker refuses a pinned client whose digest is not the pinned one, so

@@ -17,10 +17,10 @@ use crate::desktop::updater::{
     collect_host_busy_workload_snapshot, compiled_updater_keyring, configured_broker_origin,
     current_updater_target, default_staging_dir, detect_install_method,
     download_and_extract_verified_suite_asset_async, download_and_stage_update_with_keyring,
-    evaluate_channel_manifest_with_keyring, fetch_and_verify_headless_suite_asset_async,
+    evaluate_channel_manifest_with_keyring, fetch_and_verify_suite_lock_async,
     headless_suite_archive_name, load_channel, local_install_id, parse_and_validate_suite_lockfile,
-    resolve_headless_suite_target_key, rollback_last_swap, stage_verified_payload,
-    updater_http_client, updates_disabled_by_policy, validate_updater_url,
+    persist_staged_suite_lock, resolve_headless_suite_target_key, rollback_last_swap,
+    stage_verified_payload, updater_http_client, updates_disabled_by_policy, validate_updater_url,
     verify_minisign_signature, ApplySwapOutcome, BusyWorkloadSnapshot, ChannelCheckMode,
     ChannelManifest, DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel,
     StagedUpdate, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION,
@@ -1568,7 +1568,7 @@ fn run_apply(
                 .map_err(|e| UpdaterError::Network(format!("failed to create async runtime: {e}")))
                 .and_then(|rt| {
                     rt.block_on(async {
-                        let asset = fetch_and_verify_headless_suite_asset_async(
+                        let lock = fetch_and_verify_suite_lock_async(
                             &decision.validated.version,
                             std::env::consts::ARCH,
                             effective_channel,
@@ -1578,13 +1578,15 @@ fn run_apply(
                         .await?;
                         let extracted_dir = download_and_extract_verified_suite_asset_async(
                             &staging_dir,
-                            &asset,
+                            &lock.asset,
                             effective_channel,
                             custom_base,
                             None,
                         )
                         .await?;
-                        Ok((asset, extracted_dir))
+                        // A `wayloded` that makes the swap verifies them itself.
+                        persist_staged_suite_lock(&staging_dir, &lock)?;
+                        Ok((lock.asset, extracted_dir))
                     })
                 });
             match res {

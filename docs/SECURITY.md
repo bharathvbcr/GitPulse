@@ -1165,7 +1165,9 @@ delete to the command check: `land`, `drop` and `sweep`. Where Manvi is installe
   either. The payload's SHA-256 and signature are verified before it is staged.
 - **When `wayloded --listen` is running, it makes the swap.** `wl update apply` hands it
   the staged update over its private socket (never over `--serve-stdio`). It checks the
-  policy, paths, digest and signature again, waits for running requests, and refuses while
+  policy, paths, digest and signature again (the minisign signature, or the signed
+  `suite-lock.json` that pins the archive, with `cosign`), never goes back to an older
+  version, waits for running requests, and refuses while
   builds, agents, campaigns or Git writes run. `--force` skips only that last refusal. It
   then restarts as the new version; if it does not answer as that version, the previous
   binaries are put back. A daemon too old for this is replaced only with `--force`.
