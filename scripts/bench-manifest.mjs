@@ -3,16 +3,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Manifest-driven benchmark discovery from `src-tauri/Cargo.toml`.
+ * Manifest-driven benchmark discovery from `src-tauri/Cargo.toml` and
+ * `crates/waylode-term` headless benchmarks.
  *
  * Replaces hardcoded `BENCHES` lists in `.github/workflows/benches.yml` so
- * every `[[bench]]` declared in `src-tauri/Cargo.toml` is automatically
- * discovered, categorized (`standard` vs `extended`), and filtered by target
- * platform (`linux` omits macOS-only `adv_w4b_fork_aftermath`; `macos` runs
- * all 33).
+ * every `[[bench]]` declared in `src-tauri/Cargo.toml` and every headless
+ * `crates/waylode-term` benchmark is automatically discovered, categorized
+ * (`standard`, `extended`, `production` or `terminal`), and filtered by target platform
+ * (`linux` omits macOS-only `adv_w4b_fork_aftermath`; `macos` runs all).
  *
  * Usage:
- *   node scripts/bench-manifest.mjs [--group all|standard|extended]
+ *   node scripts/bench-manifest.mjs [--group all|standard|extended|production|terminal]
  *     [--platform all|linux|macos] [--json]
  */
 
@@ -26,29 +27,77 @@ export const DEFAULT_MANIFEST_PATH = path.join(REPO_ROOT, "src-tauri", "Cargo.to
 /** Extended benchmarks run in a dedicated step with special env/output paths. */
 export const EXTENDED_BENCHES = new Set(["idle_trim_soak", "real_repo_commit_graph"]);
 
+/** Production-fidelity benchmarks with active SpawnGate throttling and scratch verification. */
+export const PRODUCTION_BENCHES = new Set(["fleet_coordination_production"]);
+
 /** Benchmarks that only measure macOS-specific kernel/QoS paths. */
 export const MACOS_ONLY_BENCHES = new Set(["adv_w4b_fork_aftermath"]);
 
 /**
+ * Headless `crates/waylode-term` benchmarks executed via `scripts/bench-waylode-term.mjs`
+ * and gated through `scripts/bench-compare.mjs --strict-new` on Tier 1 and Tier 2.
+ */
+export const TERMINAL_HEADLESS_BENCHES = Object.freeze([
+  {
+    name: "waylode_term_frame_native",
+    requiredFeatures: [],
+    group: /** @type {const} */ ("terminal"),
+    macosOnly: false,
+    runner: /** @type {const} */ ("waylode-term"),
+    source: "crates/waylode-term/core/examples/frame_bench.rs",
+  },
+  {
+    name: "waylode_term_frame_wasm",
+    requiredFeatures: [],
+    group: /** @type {const} */ ("terminal"),
+    macosOnly: false,
+    runner: /** @type {const} */ ("waylode-term"),
+    source: "crates/waylode-term/core/examples/frame_bench.mjs",
+  },
+  {
+    name: "waylode_term_vt",
+    requiredFeatures: [],
+    group: /** @type {const} */ ("terminal"),
+    macosOnly: false,
+    runner: /** @type {const} */ ("waylode-term"),
+    source: "crates/waylode-term/vt/examples/bench.rs",
+  },
+  {
+    name: "waylode_term_wasm_size",
+    requiredFeatures: [],
+    group: /** @type {const} */ ("terminal"),
+    macosOnly: false,
+    runner: /** @type {const} */ ("waylode-term"),
+    source: "scripts/build-term-wasm.mjs",
+  },
+]);
+
+/**
  * Parses every `[[bench]]` block from `src-tauri/Cargo.toml`.
  * @param {string} [manifestPath]
- * @returns {{ name: string, requiredFeatures: string[], group: "standard" | "extended", macosOnly: boolean }[]}
+ * @returns {{ name: string, requiredFeatures: string[], group: "standard" | "extended" | "production", macosOnly: boolean, runner: "cargo" }[]}
  */
 export function parseBenchManifest(manifestPath = DEFAULT_MANIFEST_PATH) {
   const toml = readFileSync(manifestPath, "utf8");
   const lines = toml.split(/\r?\n/);
-  /** @type {{ name: string, requiredFeatures: string[], group: "standard" | "extended", macosOnly: boolean }[]} */
+  /** @type {{ name: string, requiredFeatures: string[], group: "standard" | "extended" | "production", macosOnly: boolean, runner: "cargo" }[]} */
   const benches = [];
   /** @type {{ name?: string, requiredFeatures: string[] } | null} */
   let current = null;
 
   const flush = () => {
     if (current?.name) {
+      const group = PRODUCTION_BENCHES.has(current.name)
+        ? "production"
+        : EXTENDED_BENCHES.has(current.name)
+          ? "extended"
+          : "standard";
       benches.push({
         name: current.name,
         requiredFeatures: current.requiredFeatures,
-        group: EXTENDED_BENCHES.has(current.name) ? "extended" : "standard",
+        group,
         macosOnly: MACOS_ONLY_BENCHES.has(current.name),
+        runner: "cargo",
       });
     }
     current = null;
@@ -84,12 +133,15 @@ export function parseBenchManifest(manifestPath = DEFAULT_MANIFEST_PATH) {
 
 /**
  * Discovers benchmarks filtered by group and platform.
- * @param {{ manifestPath?: string, group?: "all" | "standard" | "extended", platform?: "all" | "linux" | "macos" }} [opts]
+ * @param {{ manifestPath?: string, group?: "all" | "standard" | "extended" | "production" | "terminal", platform?: "all" | "linux" | "macos" }} [opts]
  */
 export function discoverBenches(opts = {}) {
   const group = opts.group ?? "all";
   const platform = opts.platform ?? "all";
-  const all = parseBenchManifest(opts.manifestPath ?? DEFAULT_MANIFEST_PATH);
+  const cargoBenches = parseBenchManifest(opts.manifestPath ?? DEFAULT_MANIFEST_PATH);
+  const all = [...cargoBenches, ...TERMINAL_HEADLESS_BENCHES].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
   return all.filter((entry) => {
     if (group !== "all" && entry.group !== group) return false;
     if (platform === "linux" && entry.macosOnly) return false;
@@ -100,7 +152,7 @@ export function discoverBenches(opts = {}) {
 /** @param {string[]} argv */
 export function parseArgs(argv) {
   const out = {
-    group: /** @type {"all" | "standard" | "extended"} */ ("all"),
+    group: /** @type {"all" | "standard" | "extended" | "production" | "terminal"} */ ("all"),
     platform: /** @type {"all" | "linux" | "macos"} */ ("all"),
     json: false,
     manifestPath: DEFAULT_MANIFEST_PATH,
@@ -114,8 +166,8 @@ export function parseArgs(argv) {
     };
     if (arg === "--group") {
       const v = next();
-      if (v !== "all" && v !== "standard" && v !== "extended") {
-        throw new Error(`--group must be all, standard, or extended (got ${v})`);
+      if (v !== "all" && v !== "standard" && v !== "extended" && v !== "production" && v !== "terminal") {
+        throw new Error(`--group must be all, standard, extended, production, or terminal (got ${v})`);
       }
       out.group = v;
     } else if (arg === "--platform") {

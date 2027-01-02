@@ -60,7 +60,9 @@ use super::disk::LowDisk;
 use super::thresholds::{DiskFill, Readings, Thresholds};
 use super::{Level, Platform, SensorReport, SensorState, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(test))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Consecutive samples at or above a tier before it is entered.
@@ -1531,6 +1533,10 @@ fn read_sessions_cached(
 /// Every live agent session of every kind, from the process scan the insights
 /// sessions facet uses, reused for [`SESSION_COUNT_TTL`].
 pub fn read_sessions() -> SessionReading {
+    #[cfg(test)]
+    if let Some(reading) = read_sessions_test_override() {
+        return reading;
+    }
     static CACHE: Mutex<Option<(Instant, SessionReading)>> = Mutex::new(None);
     let mut cache = CACHE
         .lock()
@@ -1543,12 +1549,55 @@ fn scan_sessions() -> SessionReading {
     count_sessions(super::procscan::observe_sessions())
 }
 
-/// Under test the count is not the host's: a developer machine running fifty
-/// agents would refuse every test that asks [`admit`]. The counting
-/// ([`count_sessions`]) and the cache are tested on their own.
+/// Under test the default count is not the host's: a developer machine running
+/// fifty agents would refuse every test that asks [`admit`]. Tests that
+/// exercise the live session cap install a scoped override via
+/// [`override_session_reader`]; unset, this returns `Count(0)`.
 #[cfg(test)]
 fn scan_sessions() -> SessionReading {
     SessionReading::Count(0)
+}
+
+#[cfg(test)]
+type SessionReaderFn = std::sync::Arc<dyn Fn() -> SessionReading + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static SESSION_READER_OVERRIDE: std::cell::RefCell<Option<(SessionReaderFn, Option<(Instant, SessionReading)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn read_sessions_test_override() -> Option<SessionReading> {
+    SESSION_READER_OVERRIDE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let (reader, cache) = borrow.as_mut()?;
+        let mut scan = || reader();
+        Some(read_sessions_cached(cache, Instant::now(), &mut scan))
+    })
+}
+
+/// Scoped test-only override for [`read_sessions`]. Restores the default
+/// (`SessionReading::Count(0)`) on drop and stays thread-local so parallel
+/// tests never observe each other's session counts.
+#[cfg(test)]
+pub(crate) struct SessionReaderGuard;
+
+#[cfg(test)]
+impl Drop for SessionReaderGuard {
+    fn drop(&mut self) {
+        SESSION_READER_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_session_reader(
+    reader: impl Fn() -> SessionReading + Send + Sync + 'static,
+) -> SessionReaderGuard {
+    SESSION_READER_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some((std::sync::Arc::new(reader), None));
+    });
+    SessionReaderGuard
 }
 
 /// What the session count says about a launch.
@@ -1613,10 +1662,51 @@ fn join_warning(first: Option<String>, second: String) -> Option<String> {
 }
 
 /// The governor the app's sampler feeds, registered once by `start_app`.
+#[cfg(not(test))]
 static APP_GOVERNOR: OnceLock<Arc<Mutex<Governor>>> = OnceLock::new();
 
+#[cfg(test)]
+static APP_GOVERNOR: Mutex<Option<(std::thread::ThreadId, Arc<Mutex<Governor>>)>> =
+    Mutex::new(None);
+
+#[cfg(not(test))]
 pub(super) fn register_app(governor: Arc<Mutex<Governor>>) -> bool {
     APP_GOVERNOR.set(governor).is_ok()
+}
+
+#[cfg(test)]
+pub(super) fn register_app(governor: Arc<Mutex<Governor>>) -> bool {
+    let mut slot = APP_GOVERNOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some((std::thread::current().id(), governor));
+    true
+}
+
+#[cfg(not(test))]
+fn app_governor() -> Option<Arc<Mutex<Governor>>> {
+    APP_GOVERNOR.get().cloned()
+}
+
+#[cfg(test)]
+fn app_governor() -> Option<Arc<Mutex<Governor>>> {
+    let slot = APP_GOVERNOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.as_ref()
+        .filter(|(tid, _)| *tid == std::thread::current().id())
+        .map(|(_, g)| Arc::clone(g))
+}
+
+#[cfg(test)]
+pub(super) fn clear_app_for_test() {
+    let mut slot = APP_GOVERNOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = None;
 }
 
 #[cfg(test)]
@@ -1730,7 +1820,7 @@ fn own_report() -> Option<GovernorReport> {
     if let Some(report) = ask_injected(Governor::report) {
         return Some(report);
     }
-    APP_GOVERNOR.get().map(|governor| {
+    app_governor().map(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1839,7 +1929,7 @@ fn shed_now() -> Shed {
     }
     // A process with no governor (the MCP server, the daemon, a hook) sheds
     // nothing, and says so without building a report for every spawn.
-    APP_GOVERNOR.get().map_or_else(Shed::default, |governor| {
+    app_governor().map_or_else(Shed::default, |governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1858,7 +1948,7 @@ pub fn exec_latency() -> Option<super::exec_probe::ExecLatency> {
     {
         return latency;
     }
-    APP_GOVERNOR.get().and_then(|governor| {
+    app_governor().and_then(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1913,7 +2003,7 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
     if let Some(answer) = ask_injected(ask) {
         return answer;
     }
-    APP_GOVERNOR.get().is_some_and(|governor| {
+    app_governor().is_some_and(|governor| {
         ask(
             &governor
                 .lock()
@@ -1927,7 +2017,7 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
 /// Tauri command behind a native confirmation calls this; there is no agent
 /// path to it.
 pub fn grant_override() -> Result<(), String> {
-    let Some(governor) = APP_GOVERNOR.get() else {
+    let Some(governor) = app_governor() else {
         return Err("the load governor is not running in this process".to_string());
     };
     governor
@@ -2099,7 +2189,7 @@ pub fn admit_with_sessions(
 /// The app governor's [`Governor::take_session_override`]. No governor in this
 /// process means no override.
 fn take_session_override(site: Site, repo: &str) -> bool {
-    APP_GOVERNOR.get().is_some_and(|governor| {
+    app_governor().is_some_and(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2110,7 +2200,7 @@ fn take_session_override(site: Site, repo: &str) -> bool {
 /// A person's "Admit anyway" for the session cap: the next launch passes. Only
 /// [`admit_anyway`], behind a native confirmation, calls this.
 pub fn grant_session_override() -> Result<(), String> {
-    let Some(governor) = APP_GOVERNOR.get() else {
+    let Some(governor) = app_governor() else {
         return Err("the load governor is not running in this process".to_string());
     };
     governor

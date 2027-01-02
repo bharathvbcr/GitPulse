@@ -284,6 +284,47 @@ fn prepare_brief_markdown(state: &WorkbenchState, task_id: &str, markdown: &str)
     }
 }
 
+struct PreparedTaskLaunch {
+    notify: bool,
+    setting_sources: Option<String>,
+    model: Option<crate::tool_config::ModelChoice>,
+    hook: claude_hook::HookInjection,
+    collision_env: Vec<(String, String)>,
+}
+
+impl PreparedTaskLaunch {
+    fn for_provider(
+        provider: &str,
+        trusted_repo: &crate::repository_trust::TrustedRepoRoot,
+        setting_sources: Option<String>,
+        model: Option<crate::tool_config::ModelChoice>,
+    ) -> Self {
+        let collision_hook = claude_hook::for_collision_guard(provider);
+        let hook = claude_hook::launch_from(provider, &collision_hook);
+        let collision_env = terminal_command::apply_provider_collision_gate(
+            provider,
+            trusted_repo,
+            collision_hook.binary(),
+        );
+        Self {
+            notify: crate::tool_config::session_alerts().configure_agents,
+            setting_sources,
+            model,
+            hook,
+            collision_env,
+        }
+    }
+
+    fn launch_options(&self) -> terminal_command::LaunchOptions<'_> {
+        terminal_command::LaunchOptions {
+            notify: self.notify,
+            setting_sources: self.setting_sources.as_deref(),
+            model: self.model.as_ref(),
+            hook: self.hook.binary(),
+        }
+    }
+}
+
 pub(super) fn spawn<R: tauri::Runtime>(
     app: &AppHandle<R>,
     terminals: &TerminalSessions,
@@ -339,24 +380,14 @@ pub(super) fn spawn<R: tauri::Runtime>(
             .map_err(|message| WorkbenchError::new("protocol_error", message))?,
         None => defaults.model_for(&source.provider).cloned(),
     };
-    // Decided once, here, so the build is checked for the flags it is given.
-    let collision_hook = claude_hook::for_collision_guard(&source.provider);
-    let hook = claude_hook::launch_from(&source.provider, &collision_hook);
     let git_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&source.cwd))
         .unwrap_or_else(|| std::path::PathBuf::from(&source.cwd));
     let trusted_repo = crate::repository_trust::TrustedRepoRoot::require(&git_root)
         .map_err(|e| WorkbenchError::new("repository_unavailable", e.into_message()))?;
-    let collision_env = terminal_command::apply_provider_collision_gate(
-        &source.provider,
-        &trusted_repo,
-        collision_hook.binary(),
-    );
-    let options = terminal_command::LaunchOptions {
-        notify: crate::tool_config::session_alerts().configure_agents,
-        setting_sources: sources.as_deref(),
-        model: recorded.as_ref(),
-        hook: hook.binary(),
-    };
+    // Decided once, here, so the build is checked for the flags it is given.
+    let prepared =
+        PreparedTaskLaunch::for_provider(&source.provider, &trusted_repo, sources, recorded);
+    let options = prepared.launch_options();
     terminal_command::check(
         &program,
         &source.cwd,
@@ -375,7 +406,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
         source,
         program,
         options,
-        collision_env,
+        prepared.collision_env.clone(),
         output,
     );
     match &outcome {
@@ -1494,6 +1525,53 @@ mod tests {
             section.len() <= super::MAX_PREVIOUS_ATTEMPTS_BYTES,
             "section length {} exceeded bound",
             section.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_launch_injects_collision_guard_into_claude() {
+        let repo = crate::test_support::git_repo();
+        let hook = repo.path().join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+
+        let trusted = crate::repository_trust::TrustedRepoRoot::require(repo.path())
+            .expect("test git_repo is trusted");
+        let defaults = crate::tool_config::agent_defaults();
+        let prepared = super::PreparedTaskLaunch::for_provider(
+            "claude",
+            &trusted,
+            defaults.claude_setting_sources_arg(),
+            defaults.model_for("claude").cloned(),
+        );
+        let brief = super::terminal_command::BriefFile::create("Task brief").unwrap();
+        let args = super::terminal_command::arguments(
+            "claude",
+            "default",
+            false,
+            repo.path().to_str().unwrap(),
+            &brief.path,
+            &super::terminal_command::Extras {
+                run_id: Some("run-1"),
+                brief_dir: Some(&brief.dir),
+                launch: prepared.launch_options(),
+            },
+        )
+        .expect("task launch arguments for claude");
+        let settings_idx = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("task launch for claude must receive --settings");
+        let object: serde_json::Value =
+            serde_json::from_str(&args[settings_idx + 1]).expect("--settings payload is JSON");
+        let gates = object["hooks"]["PreToolUse"].to_string();
+        assert!(
+            gates.contains("collision-guard") && gates.contains(hook.to_str().unwrap()),
+            "task launch must inject collision-guard hook: {object}"
         );
     }
 }

@@ -390,6 +390,42 @@ pub fn serve_unix_socket_with_lifecycle(
     config: DaemonConfig,
     lifecycle: Arc<DaemonLifecycle>,
 ) -> Result<DaemonServeOutcome, String> {
+    serve_unix_socket_inner(
+        socket_path,
+        config,
+        lifecycle,
+        crate::local_socket::peer_uid,
+    )
+}
+
+/// Internal seam allowing integration tests to supply deterministic peer UID
+/// readings (mismatched UID and unreadable `None`) without changing the
+/// production [`serve_unix_socket`] credential check.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn serve_unix_socket_with_peer_uid<F>(
+    socket_path: &std::path::Path,
+    config: DaemonConfig,
+    read_peer_uid: F,
+) -> Result<(), String>
+where
+    F: FnMut(&std::os::unix::net::UnixStream) -> Option<u32>,
+{
+    let lifecycle = Arc::new(DaemonLifecycle::new());
+    let _ = serve_unix_socket_inner(socket_path, config, lifecycle, read_peer_uid)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve_unix_socket_inner<F>(
+    socket_path: &std::path::Path,
+    config: DaemonConfig,
+    lifecycle: Arc<DaemonLifecycle>,
+    mut read_peer_uid: F,
+) -> Result<DaemonServeOutcome, String>
+where
+    F: FnMut(&std::os::unix::net::UnixStream) -> Option<u32>,
+{
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let listener = crate::local_socket::bind_private(socket_path, "wayloded RPC socket")?;
@@ -399,7 +435,7 @@ pub fn serve_unix_socket_with_lifecycle(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                match crate::local_socket::peer_uid(&stream) {
+                match read_peer_uid(&stream) {
                     Some(uid) if uid == expected_uid => {}
                     Some(_) => {
                         log::warn!(

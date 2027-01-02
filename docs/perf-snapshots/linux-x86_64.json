@@ -1,0 +1,11 @@
+{
+  "schema": 2,
+  "runner_class": "linux-x86_64",
+  "os": "linux",
+  "arch": "x86_64",
+  "status": "pending_attestation",
+  "pending_reason": "Awaiting fresh Tier 1 CI run emitting schema-2 dispersion and harness-wide noise_floor_ns",
+  "attestation": null,
+  "benches": {},
+  "parity": null
+}

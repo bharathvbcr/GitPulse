@@ -4,6 +4,19 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-29: PR workflow head-to-head baseline added
+
+- Added two performance criteria (`perf.pr_steps` and `perf.pr_open_to_merge`) backed by the automated Playwright PR workflow benchmark (`scripts/bench-pr-workflow.mjs`) and its initial five-round interleaved [baseline run](runs/2026-12-29-linux-pr-workflow.md) against a local recorded-fixture GitHub web UI replay server.
+- Waylode scores ✅† on PR workflow steps (157 discrete steps with 0 page reloads vs 158 with 10 page reloads) and ◐† on PR open-to-merge time (median 4.98 s vs 1.38 s on loopback replay). All other products remain unverified until measured.
+
+## 2026-12-29: automated parity verification, owners manifest, and main reconciliation
+
+- Added `docs/parity/owners.json` mapping all 11 areas in `criteria.json` to their owning loop name, loop ID, and handoff status, validated offline during `node scripts/parity-matrix.mjs --check`.
+- Extended `scripts/parity-matrix.mjs` with `--coverage` to report total, per-area, and per-group verified/unverified cell counts.
+- Added `.github/workflows/parity-recheck.yml` (monthly cron plus manual `workflow_dispatch`, read-only) to run `--check`, `--stale 31`, `--verify-quotes`, and `--coverage` and publish a job summary without auto-committing claims.
+- Reconciled all six active owning loops in `GAPS.md` and `ADVANTAGES.md` (`KUIsJS5UEhs`, `v9A48K718a4`, `gXtBhZ3eJl8`, `YgeXk1glU_s`, `AbpLxb-GwR4`) and closed P5 (#2417), S1 (multi-vendor Mavi chat in `MaviNewThread.svelte` and `providers.ts`), A1 (`sysload::admit` for local Mavi threads in `e7a35cf19`), and G2 (paginated, rename-following, space-safe file history), updating matching cells in `data/waylode.json` (`agents.load` moves from ◐ to ✅†).
+- Verified four previously unverified cells from public vendor sources: GitHub Desktop `pr.hosts` (❌), lazygit `pr.review` (❌), Claude Code Desktop `agents.multi_vendor` (❌), and Codex app `agents.multi_vendor` (❌). Of 1,139 total cells, 694 are now verified (60.9%) and 445 are unverified.
+
 ## 2026-12-27: import reads GitHub Desktop and Sublime Merge only when picked
 
 - Waylode's import reads these two only after the person picks them, as it does Tower, Fork, Conductor and T3 Code. Opening the window reads five tools. "Import from other tools" stays ✅ †.

@@ -1,0 +1,485 @@
+{
+  "schema": 1,
+  "bench": "terminal_e2e_release",
+  "generated_at": "2026-12-30T16:28:34.899Z",
+  "commit": "8c00a17e532c7dbed549be72a223dcd69d7a8263",
+  "dirty": true,
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_count": 4,
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+  "runner_class": "local-linux-x86_64",
+  "build_profile": "release",
+  "refresh_hz": 60,
+  "high_refresh_enabled": false,
+  "capture_mode": "harness-chrome",
+  "interleaved": true,
+  "rounds": 7,
+  "smoke": false,
+  "wall_seconds": 54.4473,
+  "desktop_boot_ms": null,
+  "methodology": {
+    "interleaved_rounds": true,
+    "refresh_hz": 60,
+    "high_refresh_enabled": false,
+    "build_profile": "release",
+    "capture_mode": "harness-chrome",
+    "binary": null,
+    "journeys": [
+      "ttft",
+      "echo_idle",
+      "echo_streaming",
+      "reconnect_local"
+    ]
+  },
+  "host": {
+    "start": {
+      "load": {
+        "status": "value",
+        "value": [
+          1.68,
+          1.07,
+          0.46
+        ]
+      }
+    },
+    "end": {
+      "load": {
+        "status": "value",
+        "value": [
+          2.36,
+          1.35,
+          0.59
+        ]
+      }
+    }
+  },
+  "host_health": {
+    "passed": true,
+    "thresholds": {
+      "maxLoadPerCore": 0.6,
+      "maxSwapPages": 100,
+      "maxSwapUsedRatio": 0.75,
+      "maxLateFrames": 0.02
+    },
+    "start": {
+      "loadavg": [
+        1.68,
+        1.07,
+        0.46
+      ],
+      "cpu_count": 4,
+      "load_per_core": 0.42,
+      "swap": {
+        "pageins": 0,
+        "pageouts": 0,
+        "total_bytes": 8589930496,
+        "used_bytes": 0,
+        "used_ratio": 0
+      },
+      "captured_at": "2026-12-30T16:27:40.447Z"
+    },
+    "end": {
+      "loadavg": [
+        2.36,
+        1.35,
+        0.59
+      ],
+      "cpu_count": 4,
+      "load_per_core": 0.59,
+      "swap": {
+        "pageins": 0,
+        "pageouts": 0,
+        "total_bytes": 8589930496,
+        "used_bytes": 0,
+        "used_ratio": 0
+      },
+      "captured_at": "2026-12-30T16:28:34.897Z"
+    },
+    "swap_delta": {
+      "pageins": 0,
+      "pageouts": 0,
+      "total": 0
+    },
+    "control_frames": {
+      "ok": true,
+      "total": 210,
+      "late": 0,
+      "late_ratio": 0,
+      "median_ms": 16.7,
+      "reason": null
+    }
+  },
+  "summary": {
+    "ttft_ms": {
+      "n": 7,
+      "min": 55,
+      "p25": 343.5,
+      "median": 561.5,
+      "p75": 570.6,
+      "iqr": 227.1,
+      "p95": 588.16,
+      "max": 594.1
+    },
+    "echo_idle_ms": {
+      "n": 35,
+      "min": 147.9,
+      "p25": 164.15,
+      "median": 175.5,
+      "p75": 294,
+      "iqr": 129.85,
+      "p95": 788.58,
+      "max": 797.8
+    },
+    "echo_idle_round_median_ms": {
+      "n": 7,
+      "min": 164.3,
+      "p25": 167.7,
+      "median": 170.1,
+      "p75": 182.4,
+      "iqr": 14.7,
+      "p95": 191.33,
+      "max": 192.2
+    },
+    "echo_streaming_ms": {
+      "n": 35,
+      "min": 157.1,
+      "p25": 387.6,
+      "median": 527.4,
+      "p75": 624.95,
+      "iqr": 237.35,
+      "p95": 725.84,
+      "max": 921.2
+    },
+    "echo_streaming_round_median_ms": {
+      "n": 7,
+      "min": 392.3,
+      "p25": 403.75,
+      "median": 436.7,
+      "p75": 546.45,
+      "iqr": 142.7,
+      "p95": 605.61,
+      "max": 622.8
+    },
+    "reconnect_local_ms": {
+      "n": 7,
+      "min": 589.3,
+      "p25": 604,
+      "median": 626.7,
+      "p75": 634.15,
+      "iqr": 30.15,
+      "p95": 641.31,
+      "max": 641.7
+    },
+    "control_frame_ms": {
+      "n": 210,
+      "min": 16.5,
+      "p25": 16.6,
+      "median": 16.7,
+      "p75": 16.7,
+      "iqr": 0.1,
+      "p95": 16.8,
+      "max": 16.8
+    }
+  },
+  "rounds_data": [
+    {
+      "round": 0,
+      "order": [
+        "ttft",
+        "echo_idle",
+        "echo_streaming",
+        "reconnect_local"
+      ],
+      "ttft_ms": 142.6,
+      "echo_idle_median_ms": 164.3,
+      "echo_idle_p95_ms": 665.58,
+      "echo_idle_samples_ms": [
+        788.1,
+        156.4,
+        164.3,
+        175.5,
+        164
+      ],
+      "echo_streaming_median_ms": 436.7,
+      "echo_streaming_p95_ms": 614,
+      "echo_streaming_samples_ms": [
+        558,
+        373.4,
+        628,
+        411.2,
+        436.7
+      ],
+      "reconnect_local_ms": 626.7,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 1,
+      "order": [
+        "echo_idle",
+        "echo_streaming",
+        "reconnect_local",
+        "ttft"
+      ],
+      "ttft_ms": 561.5,
+      "echo_idle_median_ms": 189.3,
+      "echo_idle_p95_ms": 508.34,
+      "echo_idle_samples_ms": [
+        541.1,
+        377.3,
+        189.3,
+        182.8,
+        182
+      ],
+      "echo_streaming_median_ms": 392.3,
+      "echo_streaming_p95_ms": 774.84,
+      "echo_streaming_samples_ms": [
+        551.4,
+        376.6,
+        208.3,
+        392.3,
+        830.7
+      ],
+      "reconnect_local_ms": 596.3,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 2,
+      "order": [
+        "echo_streaming",
+        "reconnect_local",
+        "ttft",
+        "echo_idle"
+      ],
+      "ttft_ms": 566.9,
+      "echo_idle_median_ms": 170.1,
+      "echo_idle_p95_ms": 674.36,
+      "echo_idle_samples_ms": [
+        797.8,
+        170.1,
+        180.6,
+        167.3,
+        150.8
+      ],
+      "echo_streaming_median_ms": 527.4,
+      "echo_streaming_p95_ms": 678.84,
+      "echo_streaming_samples_ms": [
+        527.4,
+        400,
+        670.6,
+        379.3,
+        680.9
+      ],
+      "reconnect_local_ms": 640.4,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 3,
+      "order": [
+        "reconnect_local",
+        "ttft",
+        "echo_idle",
+        "echo_streaming"
+      ],
+      "ttft_ms": 544.4,
+      "echo_idle_median_ms": 165.6,
+      "echo_idle_p95_ms": 673.9,
+      "echo_idle_samples_ms": [
+        789.7,
+        156.3,
+        165.6,
+        210.7,
+        158.1
+      ],
+      "echo_streaming_median_ms": 565.5,
+      "echo_streaming_p95_ms": 647.38,
+      "echo_streaming_samples_ms": [
+        565.5,
+        602.9,
+        382.9,
+        658.5,
+        396.7
+      ],
+      "reconnect_local_ms": 589.3,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 4,
+      "order": [
+        "ttft",
+        "echo_idle",
+        "echo_streaming",
+        "reconnect_local"
+      ],
+      "ttft_ms": 55,
+      "echo_idle_median_ms": 175.5,
+      "echo_idle_p95_ms": 654.02,
+      "echo_idle_samples_ms": [
+        768.3,
+        175.5,
+        162,
+        152.5,
+        196.9
+      ],
+      "echo_streaming_median_ms": 622.8,
+      "echo_streaming_p95_ms": 654.14,
+      "echo_streaming_samples_ms": [
+        535.3,
+        627.1,
+        435.8,
+        622.8,
+        660.9
+      ],
+      "reconnect_local_ms": 627.9,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 5,
+      "order": [
+        "echo_idle",
+        "echo_streaming",
+        "reconnect_local",
+        "ttft"
+      ],
+      "ttft_ms": 574.3,
+      "echo_idle_median_ms": 192.2,
+      "echo_idle_p95_ms": 522.94,
+      "echo_idle_samples_ms": [
+        556.7,
+        387.9,
+        190.7,
+        158.9,
+        192.2
+      ],
+      "echo_streaming_median_ms": 397.4,
+      "echo_streaming_p95_ms": 641,
+      "echo_streaming_samples_ms": [
+        558.6,
+        397.4,
+        183,
+        157.1,
+        661.6
+      ],
+      "reconnect_local_ms": 611.7,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    },
+    {
+      "round": 6,
+      "order": [
+        "echo_streaming",
+        "reconnect_local",
+        "ttft",
+        "echo_idle"
+      ],
+      "ttft_ms": 594.1,
+      "echo_idle_median_ms": 169.8,
+      "echo_idle_p95_ms": 645.94,
+      "echo_idle_samples_ms": [
+        764.5,
+        169.8,
+        171.7,
+        166.5,
+        147.9
+      ],
+      "echo_streaming_median_ms": 410.1,
+      "echo_streaming_p95_ms": 846.18,
+      "echo_streaming_samples_ms": [
+        546.1,
+        921.2,
+        410.1,
+        176.5,
+        187.8
+      ],
+      "reconnect_local_ms": 641.7,
+      "control_frame_median_ms": 16.7,
+      "control_frame_late_ratio": 0
+    }
+  ],
+  "rows": {
+    "ttft after terminal open": {
+      "n": 7,
+      "min_ns": 55000000,
+      "p50_ns": 561500000,
+      "p95_ns": 588160000,
+      "max_ns": 594100000,
+      "spread_ns": 533160000,
+      "iqr_ns": 227100000,
+      "time_gated": false,
+      "counters": {
+        "rounds": 7
+      },
+      "metrics": {
+        "median_ms": 561.5,
+        "p95_ms": 588.16,
+        "iqr_ms": 227.1
+      },
+      "metric_ranges": {}
+    },
+    "key-to-screen echo (idle)": {
+      "n": 35,
+      "min_ns": 147900000,
+      "p50_ns": 175500000,
+      "p95_ns": 788580000,
+      "max_ns": 797800000,
+      "spread_ns": 640680000,
+      "iqr_ns": 129850000,
+      "time_gated": false,
+      "counters": {
+        "samples": 35
+      },
+      "metrics": {
+        "median_ms": 175.5,
+        "p95_ms": 788.58,
+        "iqr_ms": 129.85
+      },
+      "metric_ranges": {}
+    },
+    "key-to-screen echo (streaming)": {
+      "n": 35,
+      "min_ns": 157100000,
+      "p50_ns": 527400000,
+      "p95_ns": 725840000,
+      "max_ns": 921200000,
+      "spread_ns": 568740000,
+      "iqr_ns": 237350000,
+      "time_gated": false,
+      "counters": {
+        "samples": 35
+      },
+      "metrics": {
+        "median_ms": 527.4,
+        "p95_ms": 725.84,
+        "iqr_ms": 237.35
+      },
+      "metric_ranges": {}
+    },
+    "local session reconnect after worker reset": {
+      "n": 7,
+      "min_ns": 589300000,
+      "p50_ns": 626700000,
+      "p95_ns": 641310000,
+      "max_ns": 641700000,
+      "spread_ns": 52010000,
+      "iqr_ns": 30150000,
+      "time_gated": false,
+      "counters": {
+        "rounds": 7
+      },
+      "metrics": {
+        "median_ms": 626.7,
+        "p95_ms": 641.31,
+        "iqr_ms": 30.15
+      },
+      "metric_ranges": {}
+    }
+  },
+  "notes": [
+    "terminal_e2e_release (harness-chrome, release, 60 Hz): 7 interleaved rounds; TTFT median=561.5ms, echo idle median=175.5ms (p95=788.58ms), echo streaming median=527.4ms (p95=725.84ms), local reconnect median=626.7ms."
+  ]
+}

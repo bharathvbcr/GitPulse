@@ -383,6 +383,19 @@ fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// Builds the app's host-load sampler options wired to stored `tool_config`
+/// settings. Kept as a helper so the end-to-end host-load wiring guard drives
+/// the exact same closures [`start_host_load_sampler`] hands to
+/// [`sysload::start_app`].
+pub(crate) fn host_load_sampler_options(dir: std::path::PathBuf) -> sysload::SamplerOptions {
+    let mut options = sysload::SamplerOptions::new(dir);
+    options.enabled = Box::new(|| tool_config::host_load_settings().enabled);
+    options.govern_launches = Box::new(|| tool_config::host_load_settings().govern_launches);
+    options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
+    options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
+    options
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse` when the main window is visible and not hibernated. A
 /// platform with no sensor, or no config directory, logs why and runs without
@@ -393,11 +406,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
     };
-    let mut options = sysload::SamplerOptions::new(dir);
-    options.enabled = Box::new(|| tool_config::host_load_settings().enabled);
-    options.govern_launches = Box::new(|| tool_config::host_load_settings().govern_launches);
-    options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
-    options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
+    let mut options = host_load_sampler_options(dir);
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
         host_load_pulse_gate().on_tick(&emitter, pulse);

@@ -467,6 +467,12 @@
     "perf.merged_result": {
       "status": "unverified"
     },
+    "perf.pr_steps": {
+      "status": "unverified"
+    },
+    "perf.pr_open_to_merge": {
+      "status": "unverified"
+    },
     "a11y.screen_reader": {
       "status": "unverified",
       "note": "Not mentioned in the interface, preferences, keyboard or release notes pages."

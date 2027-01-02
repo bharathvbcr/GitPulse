@@ -7,7 +7,10 @@ import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import {
+  computeCoverage,
+  formatCoverage,
   loadMatrix,
+  loadOwners,
   main,
   normalizeText,
   pageReadings,
@@ -15,6 +18,7 @@ import {
   renderSummary,
   staleSources,
   validateMatrix,
+  validateOwners,
 } from "./parity-matrix.mjs";
 
 const tempDirs: string[] = [];
@@ -54,8 +58,21 @@ function sample() {
 
 describe("parity matrix data", () => {
   it("is valid, and MATRIX.md and the Why Waylode tables match it", async () => {
-    expect(validateMatrix(loadMatrix())).toEqual([]);
+    const matrix = loadMatrix();
+    expect(matrix.owners).toBeDefined();
+    expect(validateOwners(matrix.owners, matrix.criteria)).toEqual([]);
+    expect(validateMatrix(matrix)).toEqual([]);
     expect(await main(["--check"])).toBe(0);
+  });
+
+  it("has a complete owners.json manifest covering all 11 criteria areas", () => {
+    const matrix = loadMatrix();
+    const owners = loadOwners();
+    expect(owners).toBeDefined();
+    expect(Object.keys(owners.areas).sort()).toEqual(
+      matrix.criteria.areas.map((a: { id: string }) => a.id).sort(),
+    );
+    expect(Object.keys(owners.areas)).toHaveLength(11);
   });
 
   it("covers every product the parity goal names", () => {
@@ -282,6 +299,96 @@ describe("rendering and re-checks", () => {
         await expect(main(["--check"], root)).rejects.toThrow("no 'short' block");
       } finally {
         error.mockRestore();
+      }
+    });
+  });
+
+  describe("owners manifest and coverage reporting", () => {
+    function sampleOwners() {
+      return {
+        schema: 1,
+        updated: "2026-12-29",
+        areas: {
+          git: { loopName: "Git client core", loopId: "gXtBhZ3eJl8", status: "assigned", gapsSection: "Git client" },
+          perf: { loopName: "Performance & commit-graph engine", loopId: "YgeXk1glU_s", status: "assigned", gapsSection: "Performance" },
+        } as Record<string, any>,
+      };
+    }
+
+    it("validates owners.json against criteria areas and rejects drift", () => {
+      const { criteria } = sample();
+      expect(validateOwners(sampleOwners(), criteria)).toEqual([]);
+
+      const missing = sampleOwners();
+      delete missing.areas.perf;
+      expect(validateOwners(missing, criteria).join("\n")).toContain("missing area 'perf'");
+
+      const extra = sampleOwners();
+      extra.areas.extra = { loopName: "Extra", loopId: null, status: "assigned", gapsSection: null };
+      expect(validateOwners(extra, criteria).join("\n")).toContain("not listed in criteria.json");
+
+      const badStatus = sampleOwners();
+      badStatus.areas.git.status = "unknown";
+      expect(validateOwners(badStatus, criteria).join("\n")).toContain("unknown status 'unknown'");
+
+      const badDate = sampleOwners();
+      badDate.updated = "2026-02-30";
+      expect(validateOwners(badDate, criteria).join("\n")).toContain("updated is not a YYYY-MM-DD date");
+
+      const emptyLoop = sampleOwners();
+      emptyLoop.areas.git.loopName = "   ";
+      expect(validateOwners(emptyLoop, criteria).join("\n")).toContain("needs a non-empty loopName");
+    });
+
+    it("fails --check when owners.json in root is invalid", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "parity-owners-"));
+      tempDirs.push(root);
+      const dir = path.join(root, "docs", "parity");
+      mkdirSync(path.join(dir, "data"), { recursive: true });
+      const { criteria, products } = sample();
+      writeFileSync(path.join(dir, "criteria.json"), JSON.stringify(criteria));
+      for (const [id, data] of Object.entries(products)) writeFileSync(path.join(dir, "data", `${id}.json`), JSON.stringify(data));
+      const badOwners = sampleOwners();
+      delete badOwners.areas.perf;
+      writeFileSync(path.join(dir, "owners.json"), JSON.stringify(badOwners));
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await main(["--check"], root)).toBe(1);
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("missing area 'perf'"));
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("computes and prints total, per-area, and per-group coverage with --coverage", async () => {
+      const matrix = sample();
+      const cov = computeCoverage(matrix);
+      expect(cov.total).toBe(4);
+      expect(cov.verified).toBe(2);
+      expect(cov.unverified).toBe(2);
+      expect(cov.verifiedPct).toBe(50);
+      expect(cov.areas.map((a: { id: string; unverified: number }) => [a.id, a.unverified])).toEqual([
+        ["git", 0],
+        ["perf", 2],
+      ]);
+      const formatted = formatCoverage(cov);
+      expect(formatted).toContain("Total: 2/4 verified (50.0%), 2 unverified");
+      expect(formatted).toContain("By area:");
+      expect(formatted).toContain("By product group:");
+
+      const root = mkdtempSync(path.join(os.tmpdir(), "parity-cov-"));
+      tempDirs.push(root);
+      const dir = path.join(root, "docs", "parity");
+      mkdirSync(path.join(dir, "data"), { recursive: true });
+      writeFileSync(path.join(dir, "criteria.json"), JSON.stringify(matrix.criteria));
+      writeFileSync(path.join(dir, "owners.json"), JSON.stringify(sampleOwners()));
+      for (const [id, data] of Object.entries(matrix.products)) writeFileSync(path.join(dir, "data", `${id}.json`), JSON.stringify(data));
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        expect(await main(["--coverage"], root)).toBe(0);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining("Total: 2/4 verified (50.0%), 2 unverified"));
+      } finally {
+        log.mockRestore();
       }
     });
   });

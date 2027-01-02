@@ -463,6 +463,12 @@
     "perf.merged_result": {
       "status": "unverified"
     },
+    "perf.pr_steps": {
+      "status": "unverified"
+    },
+    "perf.pr_open_to_merge": {
+      "status": "unverified"
+    },
     "a11y.screen_reader": {
       "status": "yes",
       "note": "A screen reader announcements setting reports turn starts, requests for input and finishes.",

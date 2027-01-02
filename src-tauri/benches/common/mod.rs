@@ -745,6 +745,23 @@ impl Report {
         }
         let host_end = host_snapshot();
         let (commit, dirty) = commit();
+        let harness_noise_floor_ns = self
+            .rows
+            .iter()
+            .filter_map(|row| row.metrics.get("noise_floor_ns").copied())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .fold(None, |acc: Option<f64>, v| {
+                Some(acc.map_or(v, |prev| prev.max(v)))
+            })
+            .unwrap_or_else(|| {
+                measure_null_aa_noise_floor_ns(
+                    || {
+                        std::hint::black_box(Instant::now());
+                    },
+                    self.opts.samples(7),
+                    self.opts.warmup(2),
+                )
+            });
         let rows: BTreeMap<&str, Value> = self
             .rows
             .iter()
@@ -761,6 +778,9 @@ impl Report {
             "runner_class": runner_class(),
             "smoke": self.opts.smoke,
             "wall_seconds": self.started.elapsed().as_secs_f64(),
+            "methodology": {
+                "noise_floor_ns": harness_noise_floor_ns,
+            },
             "host": { "start": self.host_start, "end": host_end },
             "notes": self.notes,
             "rows": rows,

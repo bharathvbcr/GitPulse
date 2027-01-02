@@ -212,7 +212,9 @@ function extractStageClaims(text: string, stage: "assemble" | "serialize" | "dec
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
 
     const { discoverBenches } = await import("./bench-manifest.mjs");
+    // The waylode-term benches are not under src-tauri/benches; terminal-benchmarks-contract covers them.
     const discovered = discoverBenches({ group: "all", platform: "all" })
+      .filter((b) => b.runner === "cargo")
       .map((b) => b.name)
       .sort();
     expect(discovered).toEqual(sharedBenches);

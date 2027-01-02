@@ -377,7 +377,7 @@ starts one Git process for each merge.
 
 ### Setting up DevCouncil and Manvi
 
-Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
+Open **Help → Set Up Optional Tools** (or **Settings → Agents → DevMap and Manvi**) to run the guided setup wizard, or install from a terminal:
 
 - **DevMap only (Cargo, no local clone required):**
   ```sh

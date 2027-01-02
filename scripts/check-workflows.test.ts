@@ -19,6 +19,7 @@ import {
   interpret,
   parseWorkflowYaml,
   pipedDownloads,
+  pushCancelInProgressFindings,
   unpinnedActions,
   workflowFiles,
   workflowPolicyFindings,
@@ -117,6 +118,79 @@ describe("check:workflows", () => {
     const coverage = readFileSync(path.join(real, "coverage.yml"), "utf8");
     expect(coverage).toMatch(/^permissions:\n {2}contents: read\n\n/m);
     expect(coverage).not.toMatch(/^ {4}permissions:/m);
+  });
+
+  it("refuses unconditional cancel-in-progress: true on push-triggered workflows", () => {
+    const workflow = (onBlock: string, cancelValue: string) =>
+      `${onBlock}\nconcurrency:\n  group: \${{ github.workflow }}-\${{ github.ref }}\n  cancel-in-progress: ${cancelValue}\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+
+    // Push-triggered workflows with literal true (in any trigger or scalar spelling) are rejected.
+    expect(pushCancelInProgressFindings(workflow("on: push", "true"))).toEqual([
+      expect.stringContaining("cancel-in-progress: true"),
+    ]);
+    expect(pushCancelInProgressFindings(workflow("on: [push, pull_request]", "true"))).toEqual([
+      expect.stringContaining("cancel-in-progress: true"),
+    ]);
+    expect(pushCancelInProgressFindings(workflow("on:\n  - push\n  - pull_request", "'true'"))).toEqual([
+      expect.stringContaining("cancel-in-progress: true"),
+    ]);
+    expect(pushCancelInProgressFindings(workflow("on:\n  push:\n    branches: [main]\n  pull_request:", "${{ true }}"))).toEqual([
+      expect.stringContaining("cancel-in-progress: true"),
+    ]);
+    expect(
+      pushCancelInProgressFindings(
+        "on: { push: { branches: [main] } }\nconcurrency: { group: g, cancel-in-progress: true }\njobs: {}\n",
+      ),
+    ).toEqual([expect.stringContaining("cancel-in-progress: true")]);
+    expect(
+      pushCancelInProgressFindings(
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    concurrency:\n      group: g\n      cancel-in-progress: true\n    steps:\n      - run: echo ok\n",
+      ),
+    ).toEqual([expect.stringContaining("job a in push-triggered workflow")]);
+
+    // Conditional pull_request cancellation and literal false are allowed on push-triggered workflows.
+    expect(
+      pushCancelInProgressFindings(workflow("on:\n  push:\n    branches: [main]\n  pull_request:", "${{ github.event_name == 'pull_request' }}")),
+    ).toEqual([]);
+    expect(pushCancelInProgressFindings(workflow("on: push", "false"))).toEqual([]);
+
+    // Pull-request-only workflows may set cancel-in-progress: true.
+    expect(pushCancelInProgressFindings(workflow("on: pull_request", "true"))).toEqual([]);
+    expect(pushCancelInProgressFindings(workflow("on:\n  pull_request:\n    branches: [main]", "true"))).toEqual([]);
+    expect(pushCancelInProgressFindings(workflow("on: [pull_request, workflow_dispatch]", "true"))).toEqual([]);
+
+    // Unparseable YAML fails closed rather than passing.
+    expect(pushCancelInProgressFindings("a: &x 1\n")).toEqual([expect.stringContaining("its concurrency could not be read")]);
+
+    // workflowPolicyFindings reports the offending file name and cancel-in-progress finding.
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-workflow-concurrency-"));
+    try {
+      writeFileSync(path.join(dir, "bad-push.yml"), workflow("on:\n  push:\n    branches: [main]", "true"));
+      expect(workflowPolicyFindings(dir)).toEqual([
+        expect.stringMatching(/^bad-push\.yml: .*cancel-in-progress: true/),
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // All ten workflows restrict cancel-in-progress to pull_request events.
+    const real = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    for (const name of [
+      "ci.yml",
+      "coverage.yml",
+      "e2e-desktop.yml",
+      "test-parallel.yml",
+      "gitleaks.yml",
+      "secret-scan.yml",
+      "benches.yml",
+      "deep-checks.yml",
+      "fuzz.yml",
+      "collision-radar.yml",
+    ]) {
+      const text = readFileSync(path.join(real, name), "utf8");
+      expect(text, name).toMatch(/^ {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+      expect(pushCancelInProgressFindings(text), name).toEqual([]);
+    }
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
@@ -1482,17 +1556,34 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(workflowsMissingPermissions(dir)).toEqual([]);
   });
 
-  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml :latest tag rules, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml, headless-pr.yml, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const headlessWf = readFileSync(path.join(dir, "headless-release.yml"), "utf8");
+    expect(headlessWf).not.toMatch(/^\s*pull_request:/m);
+    expect(headlessWf).toContain("group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}");
+    expect(headlessWf).toContain("cancel-in-progress: false");
+    expect(headlessWf).toContain("github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)");
     expect(headlessWf).toContain("images: ghcr.io/bharathvbcr/waylode-headless");
     expect(headlessWf).toContain("type=semver,pattern={{version}}");
     expect(headlessWf).toContain("type=semver,pattern={{major}}.{{minor}}");
     expect(headlessWf).toContain(
-      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+      "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
+    expect(headlessWf).toContain("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8");
+    expect(headlessWf).toContain("subject-name: ghcr.io/bharathvbcr/waylode-headless");
+    expect(headlessWf).toContain("subject-digest: ${{ steps.build.outputs.digest }}");
     expect(headlessWf).not.toContain("{{is_default_branch}}");
     expect(headlessWf).not.toContain("waylode-headless-*.tar.gz");
+
+    const headlessPrWf = readFileSync(path.join(dir, "headless-pr.yml"), "utf8");
+    expect(headlessPrWf).toMatch(/^\s*pull_request:/m);
+    expect(headlessPrWf).toContain("cancel-in-progress: true");
+    expect(headlessPrWf).toContain("contents: read");
+    expect(headlessPrWf).not.toMatch(/:\s*write\b/);
+    expect(headlessPrWf).toContain("push: false");
+    expect(headlessPrWf).toContain("cache-from: type=gha");
+    expect(headlessPrWf).toContain("cache-to: type=gha,mode=max");
+
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
 

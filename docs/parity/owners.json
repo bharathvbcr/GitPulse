@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "updated": "2026-12-29",
+  "areas": {
+    "git": {
+      "loopName": "Git client core",
+      "loopId": "gXtBhZ3eJl8",
+      "status": "assigned",
+      "gapsSection": "Git client",
+      "note": "Everyday Git workflows, undo (G1), file history (G2), and Git LFS (G3)."
+    },
+    "graph": {
+      "loopName": "Performance & commit-graph engine",
+      "loopId": "YgeXk1glU_s",
+      "status": "assigned",
+      "gapsSection": "Commit graph",
+      "note": "Commit graph rendering, drag-and-drop actions (C1), and graph engine."
+    },
+    "pr": {
+      "loopName": "Pull requests & Manvi PR review",
+      "loopId": null,
+      "status": "handed_over",
+      "handedOverDate": "2026-12-25",
+      "gapsSection": "Pull requests",
+      "note": "Handed over on 2026-12-25 to the pull request view session; multi-host parity (R1)."
+    },
+    "agents": {
+      "loopName": "Agent coordination, collision radar & Land Queue",
+      "loopId": "v9A48K718a4",
+      "status": "assigned",
+      "gapsSection": "Parallel agents",
+      "note": "Parallel agent orchestration, load gate (A1), collision radar (A2), and land queue."
+    },
+    "chat": {
+      "loopName": "Agent sessions",
+      "loopId": "KUIsJS5UEhs",
+      "status": "assigned",
+      "gapsSection": "Agent sessions",
+      "note": "Structured Manvi chat, multi-vendor threads (S1), remote follow (S2), rewind (S3), steering (S4), and command gate (S5)."
+    },
+    "terminal": {
+      "loopName": "Agent sessions",
+      "loopId": "KUIsJS5UEhs",
+      "status": "assigned",
+      "gapsSection": null,
+      "note": "Built-in terminal, splits, daemon persistence, and browser pane."
+    },
+    "code": {
+      "loopName": "Competitor parity",
+      "loopId": null,
+      "status": "assigned",
+      "gapsSection": null,
+      "note": "Waylode is green on all four code intelligence criteria; guarded in ADVANTAGES.md."
+    },
+    "perf": {
+      "loopName": "Performance & commit-graph engine",
+      "loopId": "YgeXk1glU_s",
+      "status": "assigned",
+      "gapsSection": "Performance",
+      "note": "Head-to-head benchmark runs (F1) stay with Competitor parity; optimization gaps F2–F6 are owned by Performance & commit-graph engine."
+    },
+    "a11y": {
+      "loopName": "Product gaps, first run and UX polish",
+      "loopId": "AbpLxb-GwR4",
+      "status": "assigned",
+      "gapsSection": "Accessibility",
+      "note": "Screen reader walkthrough (X1) and accessibility polish; shortcut rebinding (P3) stays tracked in Parity loop."
+    },
+    "platform": {
+      "loopName": "Competitor parity",
+      "loopId": null,
+      "status": "assigned",
+      "gapsSection": "Parity loop (this one)",
+      "note": "Desktop installers (P1, publishing handed over 2026-12-25 to distribution), workspace import (P2), and folder settings sync (P4)."
+    },
+    "licence": {
+      "loopName": "Competitor parity",
+      "loopId": null,
+      "status": "assigned",
+      "gapsSection": null,
+      "note": "Pricing, OSS licensing, account-free local-first operation, and telemetry guarantees."
+    }
+  }
+}

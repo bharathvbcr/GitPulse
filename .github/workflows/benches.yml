@@ -20,8 +20,9 @@ name: Benchmarks
 #   `src-tauri/benches/baselines/dedicated-macos-aarch64.json` with a tight
 #   `--ratio 1.35 --strict-new` timing gate, captures live macOS `footprint -v`
 #   memory metrics via `scripts/bench-idle-soak.mjs --live-footprint`, and
-#   executes reproducible local parity + startup harnesses
-#   (`scripts/bench-competitor-parity.mjs`, `scripts/bench-startup.mjs`).
+#   executes reproducible local parity, startup, and release terminal E2E
+#   capture harnesses (`scripts/bench-competitor-parity.mjs`,
+#   `scripts/bench-startup.mjs`, `scripts/bench-terminal-e2e.mjs`).
 #
 # Tier 1 is scheduled and manual, never on a pull request: a wall-clock comparison on
 # a shared runner is a trend, not a gate for a change that did not touch the
@@ -55,7 +56,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed: these jobs only check out, build and measure.
 permissions:
@@ -133,6 +134,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -233,6 +236,39 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
 
+      - name: Run waylode-term headless benchmarks (smoke)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          node scripts/bench-waylode-term.mjs --smoke --out-dir "$GITPULSE_BENCH_JSON_DIR"
+
+      - name: Build schema-2 CI-attested telemetry snapshot
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bench-snapshots
+          if [[ "${{ matrix.runner_class }}" == "macos-latest" ]]; then
+            node scripts/perf-snapshot.mjs \
+              --results "$GITPULSE_BENCH_JSON_DIR" \
+              --out "bench-snapshots/${{ matrix.runner_class }}.json" \
+              --counter-only \
+              --github-run-id "${{ github.run_id }}" \
+              --github-sha "${{ github.sha }}" \
+              --runner-name "${{ runner.name }}" \
+              --runner-class "${{ matrix.runner_class }}"
+          else
+            node scripts/perf-snapshot.mjs \
+              --results "$GITPULSE_BENCH_JSON_DIR" \
+              --out "bench-snapshots/${{ matrix.runner_class }}.json" \
+              --github-run-id "${{ github.run_id }}" \
+              --github-sha "${{ github.sha }}" \
+              --runner-name "${{ runner.name }}" \
+              --runner-class "${{ matrix.runner_class }}"
+          fi
+
       - name: Upload bench reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -240,6 +276,14 @@ jobs:
           name: bench-${{ matrix.os }}
           path: bench-results/**/*.json
           if-no-files-found: error
+
+      - name: Upload schema-2 telemetry snapshot
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-snapshot-${{ matrix.runner_class }}
+          path: bench-snapshots/*.json
+          if-no-files-found: ignore
 
       # Every matrix entry maps to a committed baseline. A missing baseline
       # fails the job unless an explicit workflow_dispatch run enables
@@ -259,7 +303,7 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --disk-ratio 1.25 --strict-new
 
   # Tier 2: Dedicated Apple Silicon self-hosted runner.
   # Completely independent of Tier 1 (`benches`) so a self-hosted runner outage
@@ -290,6 +334,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -406,6 +452,47 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
 
+      - name: Run waylode-term headless benchmarks (full mode)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          node scripts/bench-waylode-term.mjs --out-dir "$GITPULSE_BENCH_JSON_DIR"
+
+      - name: Run browser terminal parity benchmark (Chrome + WebKit)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
+          report="$WAYLODE_DEDICATED_REPORTS_DIR/terminal_engines_parity.json"
+          max_attempts=3
+          attempt=1
+          status=0
+          while [[ "$attempt" -le "$max_attempts" ]]; do
+            echo "::group::terminal-engines-bench (attempt $attempt/$max_attempts)"
+            node scripts/terminal-engines-bench.mjs both 5 --json "$report"
+            status=$?
+            echo "::endgroup::"
+            if [[ "$status" -eq 0 ]]; then
+              break
+            fi
+            if [[ "$status" -eq 2 ]]; then
+              if [[ "$attempt" -lt "$max_attempts" ]]; then
+                echo "::warning::terminal-engines-bench exited 2 (busy host or late control frames) on attempt $attempt/$max_attempts; retrying after cooldown"
+                sleep 15
+              else
+                echo "::error::terminal-engines-bench exited 2 on all $max_attempts attempts (host load or control-frame noise floor exceeded); failing gate"
+              fi
+            else
+              echo "::error::terminal-engines-bench failed with exit code $status"
+              break
+            fi
+            attempt=$((attempt + 1))
+          done
+          exit "$status"
+
       - name: Run reproducible OSS competitor parity and desktop startup harnesses
         shell: bash
         run: |
@@ -413,12 +500,30 @@ jobs:
           mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
           failed=0
           echo "::group::bench-competitor-parity"
-          node scripts/bench-competitor-parity.mjs --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          node scripts/bench-competitor-parity.mjs --require-waylode --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
           echo "::endgroup::"
           echo "::group::bench-startup"
           node scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
           echo "::endgroup::"
+          echo "::group::bench-terminal-e2e (release, 60 Hz)"
+          node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 60 --json "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/terminal_e2e_release_60hz.md" --compare docs/perf-data/waylode-term-e2e-release-60hz.json || failed=1
+          echo "::endgroup::"
           exit "$failed"
+
+      - name: Build schema-2 CI-attested telemetry snapshot (dedicated-macos-aarch64)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/perf-snapshot.mjs \
+            --results "$GITPULSE_BENCH_JSON_DIR" \
+            --parity "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" \
+            --require-parity \
+            --out "$WAYLODE_DEDICATED_REPORTS_DIR/dedicated-macos-aarch64.json" \
+            --github-run-id "${{ github.run_id }}" \
+            --github-sha "${{ github.sha }}" \
+            --runner-name "${{ runner.name }}" \
+            --runner-class "dedicated-macos-aarch64"
 
       - name: Upload dedicated macOS bench and parity reports
         if: always()
@@ -445,4 +550,183 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class dedicated-macos-aarch64."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new
+          if ! node scripts/bench-compare.mjs --check-baseline "$baseline"; then
+            if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
+              echo "::notice title=Bench baseline requires re-seeding::Bootstrap mode enabled; ${baseline} is marked for re-seeding or missing required resource/noise-floor metrics. Full run passed and the bench-dedicated-macos-aarch64 artifact holds fresh measurements to commit."
+              exit 0
+            fi
+            echo "::error title=Stale bench baseline::${baseline} failed schema-completeness check (missing cpu_ms/rss_kib/disk_bytes/noise_floor_ns or marked reseed_required). Re-run with bootstrap_baseline=true on live Apple Silicon hardware and commit the re-seeded baseline."
+            exit 1
+          fi
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new --require-complete-metrics
+
+      - name: Compare browser terminal parity against baseline
+        shell: bash
+        env:
+          BOOTSTRAP_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true }}
+        run: |
+          set -euo pipefail
+          baseline="src-tauri/benches/baselines/browser-parity/dedicated-macos-aarch64.json"
+          report="$WAYLODE_DEDICATED_REPORTS_DIR/terminal_engines_parity.json"
+          if [[ ! -f "$baseline" ]]; then
+            if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
+              echo "::notice title=Browser parity baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree."
+              exit 0
+            fi
+            echo "::error title=Missing browser parity baseline::Configured baseline ${baseline} is missing."
+            exit 1
+          fi
+          node scripts/terminal-engines-compare.mjs --report "$report" --baseline "$baseline"
+
+  # Hosted multi-tool competitor parity + production-fidelity bench job.
+  # Runs on nightly schedule and workflow_dispatch on ubuntu-latest, completely
+  # independent of the offline Tier 2 self-hosted Mac runner and without slowing
+  # down Tier 1 smoke gates.
+  benches-competitor-parity:
+    name: Benches, multi-tool competitor parity & production fidelity (ubuntu-latest)
+    runs-on: ubuntu-latest
+    # Bounded timeout: 100-branch SpawnGate-throttled production rounds take
+    # ~154s per round, plus pinned multi-tool fleet_coordination arms.
+    timeout-minutes: 120
+    env:
+      GITPULSE_BENCH_RUNNER_CLASS: linux-x86_64
+      GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-parity-results
+      PARITY_REPORTS_DIR: ${{ github.workspace }}/bench-parity-reports
+      # Stay within the 16 GB ubuntu-latest memory limit (see Tier 1 job).
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_BENCH_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: 1
+      GIT_OPTIONAL_LOCKS: "0"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Install pinned plain-Git OSS competitor tools (git-town, wt, gtr)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/fleet-tools"
+          mkdir -p "$tool_dir/bin"
+          cd "$tool_dir"
+
+          # git-town v24.3.0 (MIT)
+          curl -fsSL -o git-town_linux_intel_64.tar.gz "https://github.com/git-town/git-town/releases/download/v24.3.0/git-town_linux_intel_64.tar.gz"
+          echo "541e1a8d3147c53fcc231244afa5aa5fafc0e0f00003a6a218555be8384bb90d  git-town_linux_intel_64.tar.gz" | sha256sum -c -
+          tar -xzf git-town_linux_intel_64.tar.gz -C "$tool_dir/bin" git-town
+          chmod +x "$tool_dir/bin/git-town"
+          rm -f git-town_linux_intel_64.tar.gz
+
+          # worktrunk (wt) v0.86.0 (MIT/Apache-2.0)
+          curl -fsSL -o worktrunk-x86_64-unknown-linux-musl.tar.xz "https://github.com/max-sixty/worktrunk/releases/download/v0.86.0/worktrunk-x86_64-unknown-linux-musl.tar.xz"
+          echo "e04548e77d62be50afccf9117acbac1daf51f0f882e1b2718b5bf9def84488a2  worktrunk-x86_64-unknown-linux-musl.tar.xz" | sha256sum -c -
+          tar -xJf worktrunk-x86_64-unknown-linux-musl.tar.xz --strip-components=1 -C "$tool_dir/bin" worktrunk-x86_64-unknown-linux-musl/wt
+          chmod +x "$tool_dir/bin/wt"
+          rm -f worktrunk-x86_64-unknown-linux-musl.tar.xz
+
+          # git-worktree-runner (gtr) v3.3.1 (Apache-2.0)
+          curl -fsSL -o git-worktree-runner-v3.3.1.tar.gz "https://github.com/coderabbitai/git-worktree-runner/archive/refs/tags/v3.3.1.tar.gz"
+          echo "bbf47f4de0f1cba79b4b3d94fe07b93e319c35c26e1f1968c016682deb086f2f  git-worktree-runner-v3.3.1.tar.gz" | sha256sum -c -
+          tar -xzf git-worktree-runner-v3.3.1.tar.gz -C "$tool_dir"
+          ln -sf "$tool_dir/git-worktree-runner-3.3.1/bin/gtr" "$tool_dir/bin/gtr"
+          ln -sf "$tool_dir/git-worktree-runner-3.3.1/bin/git-gtr" "$tool_dir/bin/git-gtr"
+          rm -f git-worktree-runner-v3.3.1.tar.gz
+
+          echo "$tool_dir/bin" >> "$GITHUB_PATH"
+          "$tool_dir/bin/git-town" --version
+          "$tool_dir/bin/wt" --version
+          "$tool_dir/bin/gtr" --version
+
+      - name: Run multi-tool fleet_coordination competitor arms and production-fidelity bench
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR" "$PARITY_REPORTS_DIR"
+          failed=0
+
+          prod_list="$(node scripts/bench-manifest.mjs --group production --platform linux)" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
+          prod_benches=()
+          while IFS= read -r bench || [[ -n "$bench" ]]; do
+            if [[ -n "$bench" ]]; then prod_benches+=("$bench"); fi
+          done <<< "$prod_list"
+          if [[ "${#prod_benches[@]}" -eq 0 ]]; then
+            echo "::error::scripts/bench-manifest.mjs discovered zero production benchmarks"
+            exit 1
+          fi
+
+          build_args=(--bench fleet_coordination)
+          for bench in "${prod_benches[@]}"; do build_args+=(--bench "$bench"); done
+          echo "::group::cargo bench --no-run (fleet_coordination + production benches)"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${build_args[@]}" || failed=1
+          echo "::endgroup::"
+
+          for tool in git-town wt gtr; do
+            slug="${tool//-/_}"
+            echo "::group::fleet_coordination competitor=${tool} (smoke)"
+            GITPULSE_BENCH_COMPETITOR_TOOL="$tool" \
+            GITPULSE_BENCH_COMPETITOR_JSON="$PARITY_REPORTS_DIR/fleet_competitor_${slug}.json" \
+            GITPULSE_BENCH_COMPETITOR_MD="$PARITY_REPORTS_DIR/fleet_competitor_${slug}.md" \
+              cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench fleet_coordination -- --smoke --json "$PARITY_REPORTS_DIR/fleet_coordination_${slug}.json" || failed=1
+            echo "::endgroup::"
+          done
+
+          for bench in "${prod_benches[@]}"; do
+            echo "::group::cargo bench --bench $bench (smoke, SpawnGate + verify_in_scratch)"
+            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke --json "$PARITY_REPORTS_DIR/${bench}.json" || failed=1
+            echo "::endgroup::"
+          done
+
+          echo "::group::bench-competitor-parity (smoke)"
+          # This job does not build the app, so there is no waylode binary to time.
+          node scripts/bench-competitor-parity.mjs --allow-missing-waylode --smoke --json "$PARITY_REPORTS_DIR/competitor_parity_oss.json" --markdown "$PARITY_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          echo "::endgroup::"
+
+          exit "$failed"
+
+      - name: Upload competitor parity and production-fidelity reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-competitor-parity-linux
+          path: |
+            bench-parity-reports/**/*.json
+            bench-parity-reports/**/*.md
+          if-no-files-found: error
