@@ -212,6 +212,11 @@ export class RustTerminal {
     normal: this.reader("normal"),
   };
 
+  /** How many rows the scrollback has dropped from its start; row numbers count from there. */
+  get evictedRows(): number {
+    return this.state.evicted;
+  }
+
   private reader(which: "active" | "normal") {
     const term = this;
     return {

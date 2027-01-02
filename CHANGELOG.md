@@ -11,6 +11,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Copy from a terminal without the mouse.** Cmd+Option+V on a Mac, or Ctrl+Alt+V,
+  turns on copy mode: move with hjkl or the arrows, select with v or V, copy with y,
+  leave with q. Nothing you type in copy mode is sent to the program.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

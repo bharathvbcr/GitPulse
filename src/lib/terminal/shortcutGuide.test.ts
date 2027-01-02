@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
+import { terminalSplitChord } from "./splitTree";
 import { terminalTabChord } from "./tabs";
 import { terminalViewChord } from "./viewControls";
 import { terminalGuideShortcuts } from "./shortcutGuide";
@@ -14,6 +15,24 @@ const chord = {
 };
 
 describe("terminal guide shortcuts", () => {
+  it("prints and binds the copy-mode chord on every host, and ignores its key repeat", () => {
+    const keys = (os: "macos" | "windows" | "linux") =>
+      terminalGuideShortcuts(os).find((row) => row.description.startsWith("Keyboard copy mode"))?.keys;
+    expect(keys("macos")).toEqual(["⌘", "⌥", "V"]);
+    expect(keys("windows")).toEqual(["Ctrl", "Alt", "V"]);
+    expect(keys("linux")).toEqual(["Ctrl", "Alt", "V"]);
+    const mac = { ...chord, code: "KeyV", metaKey: true, altKey: true };
+    const other = { ...chord, code: "KeyV", ctrlKey: true, altKey: true };
+    // ⌥V types "√" on macOS, so the physical key is what matches there.
+    expect(terminalSplitChord({ ...mac, key: "√" }, "macos")).toBe("copy-mode");
+    expect(terminalSplitChord({ ...other, key: "v" }, "linux")).toBe("copy-mode");
+    expect(terminalSplitChord({ ...other, key: "v", repeat: true }, "windows")).toBe("ignore");
+    expect(terminalSplitChord({ ...mac, key: "v", repeat: true }, "macos")).toBe("ignore");
+    // AltGr arrives as Ctrl+Alt: a character it typed stays the shell's.
+    expect(terminalSplitChord({ ...other, key: "@" }, "windows")).toBeNull();
+    expect(terminalSplitChord({ ...chord, key: "v", code: "KeyV", ctrlKey: true }, "linux")).toBeNull();
+  });
+
   it("prints the tab chords the dock binds on every host", () => {
     for (const os of ["macos", "windows", "linux"] as const) {
       const rows = terminalGuideShortcuts(os);

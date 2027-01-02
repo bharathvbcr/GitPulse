@@ -4837,7 +4837,9 @@
       else if (splitAction === "split-down") void splitActive("col");
       else if (splitAction === "zoom-pane") toggleZoomPane();
       else if (splitAction === "unsplit") closeSplit();
-      else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
+      else if (splitAction === "copy-mode") {
+        if (activeId) sessions[activeId]?.toggleCopyMode();
+      } else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
         if (splitRoot) {
           if (zoomedPaneId) zoomedPaneId = null;
           const nextPane = cycleVisibleSplitPane(

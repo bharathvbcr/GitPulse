@@ -1064,6 +1064,25 @@ describe("TerminalSession context-menu paste", () => {
   });
 });
 
+describe("TerminalSession keyboard copy mode", () => {
+  it("takes input before anything that writes to the program", () => {
+    const capture = source.slice(source.indexOf("const onEraseCapture"));
+    const taken = capture.indexOf("captureCopyModeInput(event);");
+    expect(taken).toBeGreaterThan(0);
+    for (const writer of ["webkit229ChordEvent(event)", "macLineEditing(", "eraseGuard.decide("]) {
+      expect(taken).toBeLessThan(capture.indexOf(writer));
+    }
+    expect(source).toContain("if (copyMode.active) return false;\n      if (event.type !== \"keydown\") return true;");
+    expect(source).toContain("export function toggleCopyMode(): boolean");
+  });
+
+  it("loads the rows before it copies them, on the screen shown", () => {
+    const yank = source.slice(source.indexOf("async function yankCopyMode"), source.indexOf("function copyModeKey"));
+    expect(yank).toContain('await rowsReady(range.startRow, range.endRow + 1, "active");');
+    expect(yank.indexOf("rowsReady(")).toBeLessThan(yank.indexOf("extractCopyModeText("));
+  });
+});
+
 describe("TerminalSession live-setting effects", () => {
   it("re-run only when their own setting changes, not on every interfaceStore publish", () => {
     // Every open terminal runs these; a bare `$interfaceStore.x` read inside
