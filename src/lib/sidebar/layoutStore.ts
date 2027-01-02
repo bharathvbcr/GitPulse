@@ -35,11 +35,12 @@ export interface SidebarLayout {
 
 /**
  * Collapsed-section flags for the staged/unstaged headers. `true` means the
- * section is collapsed (chevron points right); both default to open.
+ * section is collapsed (chevron points right); all default to open.
  */
 export interface SidebarSections {
   staged: boolean;
   unstaged: boolean;
+  pullRequests: boolean;
 }
 
 const DEFAULT_LAYOUT: SidebarLayout = {
@@ -50,6 +51,7 @@ const DEFAULT_LAYOUT: SidebarLayout = {
 const DEFAULT_SECTIONS: SidebarSections = {
   staged: false,
   unstaged: false,
+  pullRequests: false,
 };
 
 function readStorage(): Storage | null {
@@ -121,6 +123,10 @@ export function loadSections(raw: string | null): SidebarSections {
       typeof record.unstaged === "boolean"
         ? record.unstaged
         : DEFAULT_SECTIONS.unstaged,
+    pullRequests:
+      typeof record.pullRequests === "boolean"
+        ? record.pullRequests
+        : DEFAULT_SECTIONS.pullRequests,
   };
 }
 

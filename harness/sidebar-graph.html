@@ -99,7 +99,7 @@ const fixtures={
  cmd_task_view:()=>({available:false,store_path:"",leases:[],error:""}),cmd_list_worktrees:()=>[],
  cmd_repository_trust:()=>({path:root,git_dir:root+"/.git",common_dir:root+"/.git",identity:"fixture-identity",scope:"repository",worktrees:1}),
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
- cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
+ cmd_github_context:()=>{calls.push({cmd:"cmd_github_context"});return {available:true,cli_present:true,host:"github.com",owner:"o",repo:"r",html_url:"https://github.com/o/r",remote_name:"origin",pull_requests:[{number:12,title:"Add search",state:"OPEN",head_ref:"feature",base_ref:"main",url:"https://github.com/o/r/pull/12",is_draft:false,ci_status:"failure",created_at:"2026-01-01T00:00:00Z",updated_at:"2026-01-01T00:00:00Z",review_decision:"CHANGES_REQUESTED",first_review_at:"",labels:["search"],assignees:["ada"],checks_total:3,checks_failed:1,checks_passed:2}],workflow_runs:[],issues:[],releases:[],warnings:[],error:null};},
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:1,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),
  ...restackFixtures,
  cmd_fleet_snapshot:()=>({repos:[],requested:1,scanned:0,anchor_epoch:0,truncated:true,duration_ms:0}),
@@ -274,6 +274,27 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  commitBtn.click();
  await until(()=>politeRegion()?.textContent?.includes("Committed"),"commit announcement");
  check("committing staged changes announces completion to the polite live region",()=>politeRegion()?.textContent?.includes("Committed"));
+
+ // --- open pull requests on the Git tab ------------------------------------------
+ const prs=()=>preview.querySelector('[data-testid="sidebar-pull-requests"]');
+ await until(()=>prs(),"pull request section");
+ check("the pull request section asks GitHub nothing on its own",()=>callsOf("cmd_github_context").length===0&&prs().textContent.includes("Not read yet"));
+ prs().querySelector('[aria-label="Refresh pull requests"]').click();
+ const prRow=()=>prs()?.querySelector('[data-sidebar-pr="12"]');
+ await until(()=>prRow(),"pull request row");
+ check("Refresh reads once and lists the open pull request",()=>callsOf("cmd_github_context").length===1&&prRow().textContent.includes("Add search"));
+ const branches=preview.querySelector(".gp-sidebar-branches").getBoundingClientRect();
+ check("the pull requests sit above the branch list without overlapping it",()=>prs().getBoundingClientRect().bottom<=branches.top&&branches.height>=14*16-1);
+ const Tooltip=(await import("../src/lib/components/Tooltip.svelte")).default;
+ mount(Tooltip,{target:document.body});await tick();
+ prRow().dispatchEvent(new MouseEvent("mouseover",{bubbles:true}));
+ const prCard=()=>document.querySelector('[role="tooltip"] [data-pr-hover-card="12"]');
+ await until(()=>prCard()&&getComputedStyle(prCard().parentElement).opacity==="1","pull request card");
+ check("resting on a row shows the shared card with labels, assignees and the check count",()=>["2/3 checks (1 failed)","search","Assignees: ada","Changes requested"].every(t=>prCard().textContent.includes(t)));
+ check("the card opens clear of the row, beside the column",()=>prCard().parentElement.getBoundingClientRect().left>=prs().getBoundingClientRect().right);
+ prRow().click();
+ await until(()=>state().activeTab==="work","Work after the pull request");
+ check("choosing a row opens it in Work, Remote",()=>state().viewSections.work==="remote");
 
  check("No unexpected commands",()=>unexpected.length===0);
  check("No runtime errors",()=>crashes.length===0);

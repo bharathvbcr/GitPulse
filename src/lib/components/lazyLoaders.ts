@@ -35,6 +35,7 @@ export const loadWorkspacePresetPicker: MountLoader = () =>
 export const loadRepoPanel: MountLoader = () => import("./RepoPanel.svelte");
 export const loadBranchList: MountLoader = () => import("./BranchList.svelte");
 export const loadWorktreesPanel: MountLoader = () => import("./WorktreesPanel.svelte");
+export const loadSidebarPullRequests: MountLoader = () => import("./SidebarPullRequests.svelte");
 export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte");
 export const loadRepoTabBarMenus: MountLoader = () => import("./RepoTabBarMenus.svelte");
 export const loadRepoGroupPicker: MountLoader = () => import("./RepoGroupPicker.svelte");

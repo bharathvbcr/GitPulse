@@ -194,34 +194,35 @@ describe("layoutStore", () => {
 describe("loadSections / saveSections", () => {
   it("defaults both sections open for missing or hostile input", () => {
     for (const raw of [null, "", "{{{", "[true,false]", '"x"', "7", '{"staged":1}', '{"unstaged":"no"}']) {
-      expect(loadSections(raw)).toEqual({ staged: false, unstaged: false });
+      expect(loadSections(raw)).toEqual({ staged: false, unstaged: false, pullRequests: false });
     }
   });
 
   it("parses valid section flags field-wise", () => {
-    expect(loadSections('{"staged":true,"unstaged":false}')).toEqual({ staged: true, unstaged: false });
-    expect(loadSections('{"staged":true}')).toEqual({ staged: true, unstaged: false });
-    expect(loadSections('{"unstaged":true,"staged":"garbage"}')).toEqual({ staged: false, unstaged: true });
+    expect(loadSections('{"staged":true,"unstaged":false}')).toEqual({ staged: true, unstaged: false, pullRequests: false });
+    expect(loadSections('{"staged":true}')).toEqual({ staged: true, unstaged: false, pullRequests: false });
+    expect(loadSections('{"unstaged":true,"staged":"garbage"}')).toEqual({ staged: false, unstaged: true, pullRequests: false });
+    expect(loadSections('{"pullRequests":true}')).toEqual({ staged: false, unstaged: false, pullRequests: true });
   });
 
   it("round-trips through saveSections with an explicit storage", () => {
     const backing: Record<string, string> = {};
-    saveSections({ staged: true, unstaged: true }, {
+    saveSections({ staged: true, unstaged: true, pullRequests: false }, {
       setItem: (key, value) => {
         backing[key] = value;
       },
     });
-    expect(backing[SECTION_STORAGE_KEY]).toBe('{"staged":true,"unstaged":true}');
-    expect(loadSections(backing[SECTION_STORAGE_KEY])).toEqual({ staged: true, unstaged: true });
+    expect(backing[SECTION_STORAGE_KEY]).toBe('{"staged":true,"unstaged":true,"pullRequests":false}');
+    expect(loadSections(backing[SECTION_STORAGE_KEY])).toEqual({ staged: true, unstaged: true, pullRequests: false });
   });
 
   it("saveSections no-ops when storage is unavailable", () => {
-    expect(() => saveSections({ staged: true, unstaged: false }, null)).not.toThrow();
+    expect(() => saveSections({ staged: true, unstaged: false, pullRequests: false }, null)).not.toThrow();
   });
 
   it("swallows quota failures instead of throwing", () => {
     expect(() =>
-      saveSections({ staged: false, unstaged: false }, {
+      saveSections({ staged: false, unstaged: false, pullRequests: false }, {
         setItem: () => {
           throw new Error("QuotaExceededError");
         },

@@ -126,6 +126,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 ## 6. Remote and GitHub
 
 - **Pull requests**: view, read the conversation (comments, reviews and inline review comments, a page at a time), comment, tick checklist items, review, reply to and resolve review threads, approve, merge, check out, open as a worktree, create.
+  The sidebar's Git tab lists the open ones from the last read (Refresh reads again); resting on a row shows checks, review, labels, assignees and size.
 - **Issues**, and issue to task.
 - **Auto-merge** (off by default, per repository: `"allow_auto_merge": true` in `.gitpulse/pr-gate-policy.json`), behind the same preflight as a merge.
 - **Actions**: workflows, runs, dispatch, rerun, cancel and timelines, also from a pull request's checks.
