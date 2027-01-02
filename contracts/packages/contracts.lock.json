@@ -3,14 +3,14 @@
   "packages": {
     "@bharathvbcr/manvi-contracts": {
       "owner": "Manvi",
-      "version": "0.0.9",
-      "commit": "4bb9a22f394896790346d375c7cb05898b43005b",
-      "tarball": "manvi-contracts-0.0.9.tgz",
-      "tarball_sha256": "1a855c5cce01d3e2444eb889b6df9d922168b30d6cdf2cbf13a891f6ab9e6cee",
-      "checksums_sha256": "0a818f096d496997612a5478066ceb4c8a9bcfc47193f5f828f4010ab6a87fe4",
+      "version": "0.0.10",
+      "commit": "925739751859a4db57bb4d8ffdb4d2756b856e4e",
+      "tarball": "manvi-contracts-0.0.10.tgz",
+      "tarball_sha256": "18329e75c7e146065eaa8002cac3e8495f1876b3990902906447aa12af570039",
+      "checksums_sha256": "461786d18868a888b081506e2a83a571d84391c57ec3b60f4b13dd782dba2d8b",
       "files": {
         "serve.ops.schema.json": {
-          "sha256": "baf0719fb07d91d05330d2646570553263bb51254ea43a1776558a3e00487ccb"
+          "sha256": "e45220520481fc7a2fd5ed0d9b874bed0db994989baccbbea7e26506001c1702"
         }
       }
     },

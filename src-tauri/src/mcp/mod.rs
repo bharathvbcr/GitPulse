@@ -13632,6 +13632,55 @@ mod tests {
     }
 
     #[test]
+    fn given_ticket_accepts_approval_ticket_payload_when_contract_takes_tickets() {
+        assert!(
+            crate::harness::protocol::CONTRACT_TAKES_TICKETS,
+            "CONTRACT_TAKES_TICKETS must be true"
+        );
+        let spec = approval_ticket_spec();
+        match spec {
+            Spec::Obj { desc, .. } => {
+                assert!(
+                    desc.contains("Optional signed, single-use Ed25519 human approval ticket"),
+                    "unexpected approval_ticket_spec description: {desc}"
+                );
+                assert!(
+                    !desc.contains("Do not send"),
+                    "approval_ticket_spec must not advertise disabled description: {desc}"
+                );
+            }
+            other => panic!("expected Spec::Obj for approval_ticket_spec, got {other:?}"),
+        }
+        let args = ApprovalTicketArgs {
+            version: 1,
+            ticket_id: "tkt_0123456789abcdef".into(),
+            nonce: "n".repeat(32),
+            repo: "acme/gitpulse".into(),
+            plan_digest: "d".repeat(64),
+            items: vec![ApprovalTicketItemArgs {
+                number: 42,
+                action: "api_mutation".into(),
+                head_oid: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                method: None,
+                delete_branch: None,
+                comment: None,
+            }],
+            issued_at: "2026-12-29T00:00:00Z".into(),
+            expires_at: "2026-12-29T00:05:00Z".into(),
+            issued_by: "human:waylode-desktop".into(),
+            key_id: "0".repeat(16),
+            signature: "c2ln".into(),
+        };
+        let parsed = given_ticket(Some(Box::new(args)))
+            .expect("given_ticket must accept approval_ticket payload")
+            .expect("given_ticket must return Some(ticket)");
+        assert_eq!(parsed.ticket_id, "tkt_0123456789abcdef");
+        assert_eq!(parsed.repo, "acme/gitpulse");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].action, "api_mutation");
+    }
+
+    #[test]
     fn every_tool_declares_an_output_schema_and_bounds_every_numeric_argument() {
         for tool in tools() {
             let name = tool["name"].as_str().unwrap();
