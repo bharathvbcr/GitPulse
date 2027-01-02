@@ -543,6 +543,12 @@
     "perf.merged_result": {
       "status": "unverified"
     },
+    "perf.pr_steps": {
+      "status": "unverified"
+    },
+    "perf.pr_open_to_merge": {
+      "status": "unverified"
+    },
     "a11y.screen_reader": {
       "status": "yes",
       "note": "VoiceOver on macOS is documented as a work in progress, without moving between interface elements; Linux and Windows are not supported.",

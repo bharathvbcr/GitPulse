@@ -1,0 +1,879 @@
+{
+  "schema": 1,
+  "kind": "pr-workflow",
+  "date": "2026-12-29",
+  "rounds": 5,
+  "host": {
+    "os": "Linux 6.18.65",
+    "arch": "x64",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cpus": 4,
+    "memory_bytes": 8345223168,
+    "load1": 1.18
+  },
+  "display": "Playwright Chromium 1440x900, headless software drawing",
+  "fixture": {
+    "id": "acme-gitpulse-pr-42",
+    "repository": "acme/gitpulse",
+    "pull_number": 42,
+    "head_ref": "feat/search",
+    "base_ref": "main",
+    "head_oid": "cccccccccccccccccccccccccccccccccccccccc",
+    "sha256": "058d1a467493707027dc593689eed60dc9d9a7e3a68cf30ca63ecb1f47d58485"
+  },
+  "stages": [
+    "open_pr",
+    "diff_and_review",
+    "inline_comment_resolve",
+    "triage_failing_ci",
+    "merge_pr"
+  ],
+  "apps": [
+    {
+      "id": "waylode",
+      "name": "Waylode",
+      "version": "main at 6efae792 (0.2.0-beta.2)"
+    },
+    {
+      "id": "github-web",
+      "name": "GitHub web UI",
+      "version": "recorded-fixture replay (multi-page PR flow)"
+    }
+  ],
+  "results": [
+    {
+      "app": "waylode",
+      "fixture": "acme-gitpulse-pr-42",
+      "total_steps": {
+        "n": 5,
+        "min": 157,
+        "median": 157,
+        "max": 157,
+        "spread": 0
+      },
+      "total_ms": {
+        "n": 5,
+        "min": 4595.312825999688,
+        "median": 4975.851252999157,
+        "max": 5783.970406000037,
+        "spread": 1188.6575800003484
+      },
+      "stages": {
+        "open_pr": {
+          "steps": {
+            "n": 5,
+            "min": 74,
+            "median": 74,
+            "max": 74,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 838.1805269997567,
+            "median": 854.6310700001195,
+            "max": 1148.402189000044,
+            "spread": 310.2216620002873
+          }
+        },
+        "diff_and_review": {
+          "steps": {
+            "n": 5,
+            "min": 35,
+            "median": 35,
+            "max": 35,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 860.8900399999693,
+            "median": 921.068503999617,
+            "max": 1127.0479979999363,
+            "spread": 266.15795799996704
+          }
+        },
+        "inline_comment_resolve": {
+          "steps": {
+            "n": 5,
+            "min": 41,
+            "median": 41,
+            "max": 41,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 1538.5871410002,
+            "median": 1680.8966769999824,
+            "max": 1913.005263000261,
+            "spread": 374.418122000061
+          }
+        },
+        "triage_failing_ci": {
+          "steps": {
+            "n": 5,
+            "min": 5,
+            "median": 5,
+            "max": 5,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 787.7628779998049,
+            "median": 888.7893039998598,
+            "max": 992.7786039998755,
+            "spread": 205.01572600007057
+          }
+        },
+        "merge_pr": {
+          "steps": {
+            "n": 5,
+            "min": 2,
+            "median": 2,
+            "max": 2,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 223.64249600004405,
+            "median": 739.6960759996437,
+            "max": 807.7520779999904,
+            "spread": 584.1095819999464
+          }
+        }
+      },
+      "runs": [
+        {
+          "round": 1,
+          "verified": true,
+          "total_steps": 157,
+          "total_ms": 5283.040295999963,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 880.5151450000703,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 860.8900399999693,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 2,
+                "page_reloads": 0,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 1763.6822750000283,
+              "steps": {
+                "clicks": 9,
+                "keystrokes": 31,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 41
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 992.7786039998755,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 0,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 785.1742320000194,
+              "steps": {
+                "clicks": 2,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 2
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 2,
+          "verified": true,
+          "total_steps": 157,
+          "total_ms": 4595.312825999688,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 840.8521829997189,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 921.068503999617,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 2,
+                "page_reloads": 0,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 1680.8966769999824,
+              "steps": {
+                "clicks": 9,
+                "keystrokes": 31,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 41
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 928.852966000326,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 0,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 223.64249600004405,
+              "steps": {
+                "clicks": 2,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 2
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 3,
+          "verified": true,
+          "total_steps": 157,
+          "total_ms": 4755.617221000139,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 854.6310700001195,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 902.4230579999276,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 2,
+                "page_reloads": 0,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 1538.5871410002,
+              "steps": {
+                "clicks": 9,
+                "keystrokes": 31,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 41
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 856.5716939996928,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 0,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 603.4042580001988,
+              "steps": {
+                "clicks": 2,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 2
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 4,
+          "verified": true,
+          "total_steps": 157,
+          "total_ms": 4975.851252999157,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 838.1805269997567,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 928.7514809998684,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 2,
+                "page_reloads": 0,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 1580.4338650000282,
+              "steps": {
+                "clicks": 9,
+                "keystrokes": 31,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 41
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 888.7893039998598,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 0,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 739.6960759996437,
+              "steps": {
+                "clicks": 2,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 2
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 5,
+          "verified": true,
+          "total_steps": 157,
+          "total_ms": 5783.970406000037,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 1148.402189000044,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 1127.0479979999363,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 2,
+                "page_reloads": 0,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 1913.005263000261,
+              "steps": {
+                "clicks": 9,
+                "keystrokes": 31,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 41
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 787.7628779998049,
+              "steps": {
+                "clicks": 4,
+                "keystrokes": 0,
+                "tab_switches": 1,
+                "page_reloads": 0,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 807.7520779999904,
+              "steps": {
+                "clicks": 2,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 0,
+                "total": 2
+              },
+              "verified": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "app": "github-web",
+      "fixture": "acme-gitpulse-pr-42",
+      "total_steps": {
+        "n": 5,
+        "min": 158,
+        "median": 158,
+        "max": 158,
+        "spread": 0
+      },
+      "total_ms": {
+        "n": 5,
+        "min": 1292.6872119996697,
+        "median": 1383.6764120003209,
+        "max": 1495.4396890001372,
+        "spread": 202.75247700046748
+      },
+      "stages": {
+        "open_pr": {
+          "steps": {
+            "n": 5,
+            "min": 74,
+            "median": 74,
+            "max": 74,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 187.06849400000647,
+            "median": 191.19943999964744,
+            "max": 205.23362400010228,
+            "spread": 18.165130000095814
+          }
+        },
+        "diff_and_review": {
+          "steps": {
+            "n": 5,
+            "min": 35,
+            "median": 35,
+            "max": 35,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 334.0937290000729,
+            "median": 344.9167539998889,
+            "max": 364.80807700008154,
+            "spread": 30.714348000008613
+          }
+        },
+        "inline_comment_resolve": {
+          "steps": {
+            "n": 5,
+            "min": 39,
+            "median": 39,
+            "max": 39,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 347.21201300015673,
+            "median": 376.33001000015065,
+            "max": 450.1067739999853,
+            "spread": 102.89476099982858
+          }
+        },
+        "triage_failing_ci": {
+          "steps": {
+            "n": 5,
+            "min": 5,
+            "median": 5,
+            "max": 5,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 214.17810200015083,
+            "median": 218.78490799991414,
+            "max": 237.42380100023001,
+            "spread": 23.245699000079185
+          }
+        },
+        "merge_pr": {
+          "steps": {
+            "n": 5,
+            "min": 5,
+            "median": 5,
+            "max": 5,
+            "spread": 0
+          },
+          "duration_ms": {
+            "n": 5,
+            "min": 201.2912630001083,
+            "median": 220.92986700031906,
+            "max": 292.0890260003507,
+            "spread": 90.79776300024241
+          }
+        }
+      },
+      "runs": [
+        {
+          "round": 1,
+          "verified": true,
+          "total_steps": 158,
+          "total_ms": 1495.4396890001372,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 187.06849400000647,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 1,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 334.0937290000729,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 450.1067739999853,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 31,
+                "tab_switches": 0,
+                "page_reloads": 3,
+                "total": 39
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 232.08166599972174,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 292.0890260003507,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 2,
+          "verified": true,
+          "total_steps": 158,
+          "total_ms": 1406.6892070011236,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 189.75425400026143,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 1,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 357.3275670004077,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 408.4235410001129,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 31,
+                "tab_switches": 0,
+                "page_reloads": 3,
+                "total": 39
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 237.42380100023001,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 213.76004400011152,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 3,
+          "verified": true,
+          "total_steps": 158,
+          "total_ms": 1333.8889480005018,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 205.23362400010228,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 1,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 344.9167539998889,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 348.63060100004077,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 31,
+                "tab_switches": 0,
+                "page_reloads": 3,
+                "total": 39
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 214.17810200015083,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 220.92986700031906,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 4,
+          "verified": true,
+          "total_steps": 158,
+          "total_ms": 1292.6872119996697,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 191.19943999964744,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 1,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 334.79949699994177,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 347.21201300015673,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 31,
+                "tab_switches": 0,
+                "page_reloads": 3,
+                "total": 39
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 218.18499899981543,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 201.2912630001083,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            }
+          }
+        },
+        {
+          "round": 5,
+          "verified": true,
+          "total_steps": 158,
+          "total_ms": 1383.6764120003209,
+          "stages": {
+            "open_pr": {
+              "duration_ms": 196.56516300002113,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 70,
+                "tab_switches": 0,
+                "page_reloads": 1,
+                "total": 74
+              },
+              "verified": true
+            },
+            "diff_and_review": {
+              "duration_ms": 364.80807700008154,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 28,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 35
+              },
+              "verified": true
+            },
+            "inline_comment_resolve": {
+              "duration_ms": 376.33001000015065,
+              "steps": {
+                "clicks": 5,
+                "keystrokes": 31,
+                "tab_switches": 0,
+                "page_reloads": 3,
+                "total": 39
+              },
+              "verified": true
+            },
+            "triage_failing_ci": {
+              "duration_ms": 218.78490799991414,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            },
+            "merge_pr": {
+              "duration_ms": 227.1882540001534,
+              "steps": {
+                "clicks": 3,
+                "keystrokes": 0,
+                "tab_switches": 0,
+                "page_reloads": 2,
+                "total": 5
+              },
+              "verified": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
