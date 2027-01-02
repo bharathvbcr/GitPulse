@@ -196,6 +196,21 @@ fn each_filter_returns_exactly_the_matching_rows_in_either_order() {
         ),
         (
             EventQuery {
+                ulid: Some(format!("{:026}", 77)),
+                ..EventQuery::default()
+            },
+            |e| e.ulid == format!("{:026}", 77),
+        ),
+        (
+            EventQuery {
+                since_ts: Some("2026-01-01T00:00:00.000Z".into()),
+                ulid: Some(format!("{:026}", 77)),
+                ..EventQuery::default()
+            },
+            |e| e.ulid == format!("{:026}", 77),
+        ),
+        (
+            EventQuery {
                 since_ts: Some("2026-01-01T03:00:00.000Z".into()),
                 ..EventQuery::default()
             },
@@ -297,6 +312,13 @@ fn every_indexed_filter_is_served_by_its_index_and_the_rest_walk_the_key_to_thei
                 ..EventQuery::default()
             },
             "idx_events_session",
+        ),
+        (
+            EventQuery {
+                ulid: Some(format!("{:026}", 77)),
+                ..EventQuery::default()
+            },
+            "sqlite_autoindex_events",
         ),
     ];
     with_conn(&repo, |conn| {

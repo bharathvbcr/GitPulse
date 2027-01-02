@@ -45,10 +45,16 @@ Messages, handoffs and statements get ledger rows of their own, because the bus 
 
 - `failure`: the step that was examined;
 - `suspects`: `{category, step, confidence, status, evidence[], swap}`, best first. Category is one of `prompt`, `tool_schema`, `tool_call`, `memory`, `model`, `permission`, `handoff`, `statement`, `code`, `environment`. Status is `suspected`, `supported` or `refuted`;
-- `first_divergence`: the earliest step where a tracked input changed or an error began before the failure;
+- `first_divergence`: the earliest step where a tracked input changed or an error began before the failure. A new prompt or commit counts only after the last step that passed, since both change in ordinary work; an error counts when it is the same failure or is named as a cause; a refuted statement counts where it was made;
 - `gaps`: inputs not observed, links that no longer resolve, reads that were cut.
 
-Ranking is deterministic and uses fixed rules, never a model. Replays are recorded with `waylode_replay_outcome` (one changed input, passed or failed, which run). At least 3 replays with the change and 3 without are needed, and the pass rates must differ clearly, before a suspect is `supported`. An equal number with no difference makes it `refuted`. Model output varies, so a single replay settles nothing.
+Ranking is deterministic and uses fixed rules, never a model. Replays are recorded with `waylode_replay_outcome` (one changed input, passed or failed, which run). Model output varies, so a single replay settles nothing:
+
+- `supported` needs at least 3 replays with the change and 3 without, more passes with it, and a one-sided Fisher exact test with p at most 0.05. 3 of 3 against 0 of 3 is exactly 0.05 and counts.
+- `refuted` needs at least 5 of each, and no higher pass rate with the change.
+- Anything else stays `suspected`, and the answer says how many more replays are needed.
+
+A replay without a change is a control for every suspect of its failure. Each run is recorded once, and who recorded it is kept as a claim. When a category has more than one suspect, the replay has to name the suspect's step.
 
 ## Waiting
 

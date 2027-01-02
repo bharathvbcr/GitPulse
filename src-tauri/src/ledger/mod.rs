@@ -4484,6 +4484,8 @@ pub struct EventQuery {
     pub task_id: Option<String>,
     pub session_id: Option<String>,
     pub after_ref: Option<String>,
+    /// The one event with this id, which is unique and survives a consolidation.
+    pub ulid: Option<String>,
 }
 
 impl Default for EventQuery {
@@ -4500,6 +4502,7 @@ impl Default for EventQuery {
             task_id: None,
             session_id: None,
             after_ref: None,
+            ulid: None,
         }
     }
 }
@@ -4537,6 +4540,7 @@ impl EventQuery {
                 &self.task_id,
                 &self.session_id,
                 &self.after_ref,
+                &self.ulid,
             ]
             .iter()
             .all(|filter| filter.is_none());
@@ -4604,6 +4608,7 @@ impl EventQuery {
             ("task_id = ?", &self.task_id),
             ("session_id = ?", &self.session_id),
             ("after_ref = ?", &self.after_ref),
+            ("ulid = ?", &self.ulid),
         ];
         for (clause, value) in filters {
             if let Some(value) = value {

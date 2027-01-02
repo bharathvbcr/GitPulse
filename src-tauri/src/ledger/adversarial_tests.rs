@@ -401,6 +401,7 @@ fn a_very_long_object_filter_and_every_filter_at_once_are_answered() {
         task_id: Some("T1".into()),
         session_id: Some("S1".into()),
         after_ref: Some("x".into()),
+        ulid: Some("x".into()),
     };
     page(&repo, &everything);
     with_conn(&repo, |conn| {

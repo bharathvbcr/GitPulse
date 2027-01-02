@@ -10481,6 +10481,7 @@ fn ledger_events(a: LedgerEventsArgs) -> Result<Value, String> {
             task_id: a.task_id,
             session_id: a.session_id,
             after_ref: a.after_ref,
+            ulid: None,
         },
         caveat,
     )

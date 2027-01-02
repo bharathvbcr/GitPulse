@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Why a step failed, as the answer a caller gets, and the recording of replays.
+//!
+//! [`failure_analysis`] answers with these members and no others:
+//!
+//! - `ok`, `repo_path`;
+//! - `available`: false when there is no ledger to look in, so the answer is no evidence that
+//!   nothing failed;
+//! - `note`: why there is nothing to show, or that the step is not recorded as failed; else null;
+//! - `failure`: `{step, at, session_id, subagent_id, label, outcome, error_class, inputs}` or null;
+//! - `suspects`: best first, each `{category, step, at, session_id, label, confidence, status,
+//!   evidence, evidence_total, swap}`, and `suspects_total`;
+//! - `first_divergence`: `{step, at, session_id, label, reason}` or null;
+//! - `gaps`: what was not seen, and `gaps_total`;
+//! - `trials`: `{category, step, change, baseline, p_value, verdict, needed}`, the recorded replays;
+//! - `truncated`: whether a list or a read was cut.
+//!
+//! `step` is a link, such as `event:01J...` or `statement:s-1`, and is what [`record_replay`] takes.
+
+use super::analyze::{analyze, Category, Outcome, Step};
+use super::collect::{collect, Collected, Target};
+use super::links::{self, Link};
+use super::trials::{self, is_label, Summary, Trial, Verdict};
+use crate::engine::git_cli::{validate_repo, validate_repo_git_safe};
+use crate::ipc_error::CommandError;
+use crate::ledger::{self, ActorKind, Draft};
+use serde_json::{json, Value};
+
+pub use super::collect::Selectors;
+
+/// One replay, as its caller reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewTrial {
+    /// `failure.step` of the analysis, or the ulid of the failed event.
+    pub failure: String,
+    /// The category of the suspect whose input was changed or, for a baseline, that it is a
+    /// control for.
+    pub changed: String,
+    /// The suspect's `step`, needed only when its category has more than one suspect.
+    pub step: Option<String>,
+    /// Whether nothing was changed.
+    pub baseline: bool,
+    pub passed: bool,
+    /// The run's own name. Each run is recorded once.
+    pub run: String,
+    /// Who reports it. Kept as claimed.
+    pub recorded_by: String,
+}
+
+/// Ranks what may have made the selected step, or the newest failure, fail. Reads only: it makes
+/// neither a ledger nor a key.
+pub fn failure_analysis(repo_path: &str, sel: Selectors) -> Result<Value, String> {
+    let target = Target::of(sel)?;
+    let repo = validate_repo_git_safe(repo_path).map_err(CommandError::into_message)?;
+    let repo = repo.to_string_lossy();
+    Ok(answer(&repo, collect(&repo, target)?))
+}
+
+fn answer(repo: &str, collected: Collected) -> Value {
+    let (trace, trials, cut) = match collected {
+        Collected::Nothing { available, note } => {
+            return json!({
+                "ok": true,
+                "repo_path": repo,
+                "available": available,
+                "note": note,
+                "failure": null,
+                "suspects": [],
+                "suspects_total": 0,
+                "first_divergence": null,
+                "gaps": [],
+                "gaps_total": 0,
+                "trials": [],
+                "truncated": false,
+            })
+        }
+        Collected::Failure { trace, trials, cut } => (trace, trials, cut),
+    };
+    let analysis = analyze(&trace, &trials);
+    let note = match analysis.failure.as_ref().map(|step| step.outcome) {
+        Some(Outcome::Failed) => None,
+        Some(Outcome::Ok) => Some("this step is recorded as passed"),
+        Some(Outcome::Unknown) => Some("no result is recorded for this step"),
+        None => Some("the steps behind this failure could not be read"),
+    };
+    let failure = analysis.failure.as_ref().map(|step| {
+        let mut shown = shown(step);
+        shown["subagent_id"] = json!(step.subagent);
+        shown["outcome"] = step.outcome.as_str().into();
+        shown["error_class"] = json!(step.error_class.map(|class| class.as_str()));
+        shown["inputs"] = step.inputs.to_json();
+        shown
+    });
+    let suspects: Vec<Value> = analysis
+        .suspects
+        .iter()
+        .map(|suspect| {
+            let mut shown = shown(&suspect.step);
+            shown["category"] = suspect.category.as_str().into();
+            shown["confidence"] = suspect.confidence.as_str().into();
+            shown["status"] = suspect.status.as_str().into();
+            shown["evidence"] = json!(suspect.evidence);
+            shown["evidence_total"] = json!(suspect.evidence_total);
+            shown["swap"] = suspect.swap.clone().into();
+            shown
+        })
+        .collect();
+    let first_divergence = analysis.first_divergence.as_ref().map(|(step, reason)| {
+        let mut shown = shown(step);
+        shown["reason"] = reason.clone().into();
+        shown
+    });
+    json!({
+        "ok": true,
+        "repo_path": repo,
+        "available": true,
+        "note": note,
+        "failure": failure,
+        "suspects": suspects,
+        "suspects_total": analysis.suspects_total,
+        "first_divergence": first_divergence,
+        "gaps": analysis.gaps,
+        "gaps_total": analysis.gaps_total,
+        "trials": analysis.trials.iter().map(shown_trials).collect::<Vec<_>>(),
+        "truncated": analysis.truncated || cut,
+    })
+}
+
+fn shown(step: &Step) -> Value {
+    json!({
+        "step": step.id.to_string(),
+        "at": ledger::ids::iso8601_utc(step.at_ms),
+        "session_id": step.session,
+        "label": step.label,
+    })
+}
+
+fn shown_trials(summary: &Summary) -> Value {
+    let (verdict, needed) = match summary.verdict {
+        Verdict::Supported => ("supported", None),
+        Verdict::Refuted => ("refuted", None),
+        Verdict::Inconclusive {
+            change_needed,
+            baseline_needed,
+        } => (
+            "inconclusive",
+            Some(json!({ "change": change_needed, "baseline": baseline_needed })),
+        ),
+    };
+    json!({
+        "category": summary.category.as_str(),
+        "step": summary.step.as_ref().map(ToString::to_string),
+        "change": { "passed": summary.change.passed, "runs": summary.change.runs },
+        "baseline": { "passed": summary.baseline.passed, "runs": summary.baseline.runs },
+        "p_value": summary.p_value,
+        "verdict": verdict,
+        "needed": needed,
+    })
+}
+
+/// Records how one replay of a failure went, and answers with what the replays say so far.
+pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
+    let changed = Category::parse(&t.changed)
+        .ok_or_else(|| format!("changed {:?} is not a category of a suspect", t.changed))?;
+    for (name, text) in [("run", &t.run), ("recorded_by", &t.recorded_by)] {
+        if !is_label(text) {
+            return Err(format!(
+                "{name} must be one line of 1 to {} bytes",
+                links::MAX_ID_BYTES
+            ));
+        }
+    }
+    let step = match t.step.as_deref() {
+        None => None,
+        Some(text) => Some(
+            Link::parse(text)
+                .ok_or_else(|| format!("step {text:?} is not the step of a suspect"))?,
+        ),
+    };
+    let target = Target::parse(&t.failure)?;
+    let repo = validate_repo(repo_path).map_err(CommandError::into_message)?;
+    let repo = repo.to_string_lossy();
+    let (trace, mut trials) = match collect(&repo, target)? {
+        Collected::Failure { trace, trials, .. } => (trace, trials),
+        Collected::Nothing { note, .. } => return Err(note),
+    };
+    let failed = trace.steps.iter().find(|step| step.id == trace.failure);
+    match failed.map(|step| step.outcome) {
+        Some(Outcome::Ok) => {
+            return Err(format!(
+                "{} is recorded as passed, so there is no failure to replay",
+                trace.failure
+            ))
+        }
+        None => return Err(format!("{} could not be read", trace.failure)),
+        Some(Outcome::Failed | Outcome::Unknown) => {}
+    }
+    if let Some(step) = &step {
+        if !trace.steps.iter().any(|known| known.is(step)) {
+            return Err(format!("{step} is not a step behind {}", trace.failure));
+        }
+    }
+    if trials.iter().any(|known| known.run == t.run) {
+        return Err(format!(
+            "run {:?} is already recorded for this failure; each run counts once",
+            t.run
+        ));
+    }
+
+    let trial = Trial {
+        at_ms: ledger::ids::now_millis(),
+        run: t.run,
+        changed,
+        step,
+        baseline: t.baseline,
+        passed: t.passed,
+        recorded_by: t.recorded_by,
+    };
+    let mut detail = trial.to_detail();
+    links::attach(&mut detail, std::slice::from_ref(&trace.failure));
+    let address = ledger::bindings::repository_address(&repo).map_err(|e| e.to_string())?;
+    ledger::append(Draft {
+        worktree_path: (address.worktree != address.anchor).then(|| address.worktree.clone()),
+        repo_path: address.anchor,
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some(trial.recorded_by.clone()),
+        action: trials::ACTION.to_string(),
+        object: Some(trace.failure.to_string()),
+        outcome: Some(if trial.passed {
+            ledger::Outcome::Ok
+        } else {
+            ledger::Outcome::Failed
+        }),
+        detail_json: Some(detail.to_string()),
+        ..Draft::default()
+    })
+    .map_err(|e| e.to_string())?;
+
+    let recorded = trial.to_detail();
+    trials.push(trial);
+    let analysis = analyze(&trace, &trials);
+    Ok(json!({
+        "ok": true,
+        "repo_path": repo,
+        "failure": trace.failure.to_string(),
+        "recorded": recorded,
+        "trials": analysis.trials.iter().map(shown_trials).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests;
