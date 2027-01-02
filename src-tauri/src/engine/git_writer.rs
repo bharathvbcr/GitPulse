@@ -7548,7 +7548,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             } else if run.success {
                 Ok(())
             } else {
-                Err(clone_failure(&run).into())
+                Err(explain_remote_failure(clone_failure(&run).into()))
             }
         })
         .and_then(|_| {

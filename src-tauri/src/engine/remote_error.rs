@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Says in plain words why a fetch, pull or push failed.
+//! Says in plain words why a clone, fetch, pull or push failed.
 //!
 //! Git and OpenSSH report the reason in their own terms ("could not read
 //! Username for …: terminal prompts disabled", "Host key verification
@@ -18,6 +18,7 @@ use crate::ipc_error::{CommandError, IpcErrorKind};
 
 const HOST_KEY_CHANGED: &str = "The remote's SSH host key is not the one this computer has on record. Do not go on until you know why it changed: check the new fingerprint with whoever runs the host.";
 const HOST_KEY_UNKNOWN: &str = "This computer does not trust the remote's SSH host key yet. Connect to the host once with ssh in a terminal, check its fingerprint, then try again.";
+const HOST_KEY_ALGORITHM: &str = "SSH and the remote share no host key algorithm, so the connection was refused before any key was checked. This is a configuration mismatch, not an unknown key: an old OpenSSH on one side, or a HostKeyAlgorithms setting in ~/.ssh/config.";
 const AUTH_FAILED: &str = "The remote refused your credentials. Check that your SSH key is loaded in the agent, or that your credential helper holds a current token with access to this repository, then try again.";
 const UNREACHABLE: &str =
     "The remote could not be reached. Check your network or VPN connection, then try again.";
@@ -53,6 +54,10 @@ fn reason(stderr: &str) -> Option<&'static str> {
     let any = |test: fn(&str) -> bool| lines.iter().any(|line| test(line));
     if any(|l| l.starts_with('@') && l.contains("remote host identification has changed")) {
         Some(HOST_KEY_CHANGED)
+    } else if any(|l| {
+        l.starts_with("unable to negotiate with ") && l.contains(": no matching host key type")
+    }) {
+        Some(HOST_KEY_ALGORITHM)
     } else if any(|l| l.starts_with("host key verification failed")) {
         Some(HOST_KEY_UNKNOWN)
     } else if any(is_auth_failure) {
@@ -81,7 +86,10 @@ fn is_auth_failure(line: &str) -> bool {
         .is_some_and(|(who, how)| {
             who.contains('@') && !who.contains(char::is_whitespace) && how.ends_with(").")
         });
-    ssh || line.starts_with("fatal: authentication failed for ")
+    let gave_up = line.starts_with("received disconnect from ")
+        && line.ends_with(": too many authentication failures");
+    ssh || gave_up
+        || line.starts_with("fatal: authentication failed for ")
         || line.starts_with("fatal: could not read username for ")
         || line.starts_with("fatal: could not read password for ")
         || http_failure(line).is_some_and(|why| {
@@ -140,6 +148,14 @@ mod tests {
             (
                 "@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@\nHost key verification failed.",
                 HOST_KEY_CHANGED,
+            ),
+            (
+                "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. Their offer: ssh-rsa\nfatal: Could not read from remote repository.",
+                HOST_KEY_ALGORITHM,
+            ),
+            (
+                "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures",
+                AUTH_FAILED,
             ),
             (
                 "ssh: Could not resolve hostname git.corp: Name or service not known\nfatal: Could not read from remote repository.",
