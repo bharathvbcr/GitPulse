@@ -173,7 +173,10 @@ describe("check:workflows", () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // All ten workflows restrict cancel-in-progress to pull_request events.
+    // No push run is ever replaced in these ten. A hand-started ci.yml run has a
+    // group of its own, where a second one may replace the first, and coverage.yml
+    // runs on no pull request, so it cancels nothing (docs/CI.md).
+    const never: Record<string, string> = { "ci.yml": "${{ github.event_name != 'push' }}", "coverage.yml": "false" };
     const real = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     for (const name of [
       "ci.yml",
@@ -188,7 +191,7 @@ describe("check:workflows", () => {
       "collision-radar.yml",
     ]) {
       const text = readFileSync(path.join(real, name), "utf8");
-      expect(text, name).toMatch(/^ {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+      expect(text.split("\n"), name).toContain(`  cancel-in-progress: ${never[name] ?? "${{ github.event_name == 'pull_request' }}"}`);
       expect(pushCancelInProgressFindings(text), name).toEqual([]);
     }
   });
