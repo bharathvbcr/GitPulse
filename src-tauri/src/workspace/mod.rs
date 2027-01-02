@@ -4,5 +4,6 @@
 //! Workspace importers and offline VM migration/rebinding.
 
 mod chromium_idb;
+pub mod discovery;
 pub mod importers;
 pub mod migrate;

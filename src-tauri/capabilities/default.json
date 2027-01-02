@@ -433,6 +433,7 @@
     "allow-cmd-palette-files",
     "allow-cmd-palette-warm",
     "allow-cmd-pick-folder",
+    "allow-cmd-find-local-repositories",
     "allow-cmd-preview-clone-destination",
     "allow-cmd-preview-conflict",
     "allow-cmd-preview-worktree-hooks",

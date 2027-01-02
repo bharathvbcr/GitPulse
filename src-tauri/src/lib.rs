@@ -1062,6 +1062,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             browser::commands::cmd_browser_settings,
             browser::commands::cmd_browser_settings_save,
             cmd_pick_folder,
+            cmd_find_local_repositories,
             cmd_list_branches,
             cmd_branch_stats,
             cmd_get_status,
