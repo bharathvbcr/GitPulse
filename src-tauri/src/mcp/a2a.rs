@@ -18,6 +18,7 @@ use crate::engine::agent_bus::identity::{
     answers_to_callsign, answers_to_name, provider_session_key,
 };
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
+use crate::engine::agent_bus::wait_graph::{WaitEnd, WaitRequest, WaitWatch};
 use crate::engine::agent_bus::{
     self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
     PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
@@ -3958,6 +3959,10 @@ struct InboxReader {
     /// Whether the caller may claim and acknowledge this reader's messages: the same identity
     /// evidence that guards a send, applied to the peer being read. `Err` carries the refusal.
     caller_may_acknowledge: Result<(), String>,
+    /// Whether the caller is provably this reader: its own agent process is the registered one.
+    /// More than `caller_may_acknowledge`, which also lets a caller without any evidence read for a
+    /// reader that is not there.
+    is_caller: bool,
 }
 
 /// Claiming a mailbox entry or acknowledging a bus row is an action *as the reader*, so it is
@@ -4257,12 +4262,17 @@ fn resolve_inbox_reader(
             from_aliases
         });
 
+    let caller = resolve_caller_identity();
     let caller_may_acknowledge = caller_may_acknowledge_reader(
-        &resolve_caller_identity(),
+        &caller,
         &reconciled,
         &canonical_reader,
         resolved_session_id.as_deref(),
     );
+    let is_caller = caller_may_acknowledge.is_ok()
+        && reconciled
+            .iter()
+            .any(|p| p.record.peer_id == canonical_reader && caller_is_running_peer(&caller, p));
     let provider = reconciled
         .iter()
         .find(|p| p.record.peer_id == canonical_reader)
@@ -4276,6 +4286,7 @@ fn resolve_inbox_reader(
         session_id: resolved_session_id,
         from_aliases,
         caller_may_acknowledge,
+        is_caller,
     })
 }
 
@@ -4301,6 +4312,7 @@ fn collect_deduped_peer_inbox(
         provider: reader_provider,
         from_aliases,
         caller_may_acknowledge,
+        is_caller: _,
     } = reader;
     // Fail closed: whatever a caller passes, a reader the caller is not never reaches the
     // claiming and acknowledging paths below.
@@ -5401,6 +5413,38 @@ pub(crate) fn handle_agent_wait_with_counter(
         ));
     }
 
+    // Before the watcher is armed, so that two agents that begin to wait together see each other.
+    let mut watch = WaitWatch::begin(&WaitRequest {
+        repo_path: &a.repo_path,
+        proven: reader.is_caller,
+        peer_id: &reader.canonical_reader,
+        session_id: reader.session_id.as_deref(),
+        from_peer: a.from_peer.as_deref(),
+        thread_key: a.thread_key.as_deref(),
+        reply_to: a.reply_to.as_deref(),
+        seen_seq: latest_res.latest_seq,
+        remaining: Duration::from_millis(effective_timeout_ms).saturating_sub(started.elapsed()),
+    });
+    let respond = |watch: &mut WaitWatch, end: WaitEnd, res: DedupedInboxResult| {
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let timed_out = end == WaitEnd::TimedOut;
+        let response = wait_response(&a, ack, timed_out, waited_ms, effective_timeout_ms, res);
+        watch.answer(response, end)
+    };
+    // The answer of a wait that is the one to end a deadlock. Mail that came meanwhile wins.
+    let end_deadlock = |watch: &mut WaitWatch| -> Result<Option<Value>, String> {
+        if !watch.is_to_end_a_deadlock() {
+            return Ok(None);
+        }
+        let last_look = poll()?;
+        let end = if last_look.messages.is_empty() {
+            WaitEnd::Deadlock
+        } else {
+            WaitEnd::Mail
+        };
+        Ok(Some(respond(watch, end, last_look)))
+    };
+
     let messages_path =
         agent_bus::lanes_messages_path(&a.repo_path, true).map_err(CommandError::into_message)?;
     let mailbox_session_dir = reader.session_id.as_deref().and_then(|sid| {
@@ -5443,17 +5487,12 @@ pub(crate) fn handle_agent_wait_with_counter(
     // initial check and `w.watch(...)` cannot be missed.
     let after_arm = poll()?;
     if !after_arm.messages.is_empty() {
-        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-        return Ok(wait_response(
-            &a,
-            ack,
-            false,
-            waited_ms,
-            effective_timeout_ms,
-            after_arm,
-        ));
+        return Ok(respond(&mut watch, WaitEnd::Mail, after_arm));
     }
     latest_res = after_arm;
+    if let Some(answer) = end_deadlock(&mut watch)? {
+        return Ok(answer);
+    }
 
     let deadline = started + Duration::from_millis(effective_timeout_ms);
     let mut last_bus_stat = std::fs::metadata(&messages_path)
@@ -5519,28 +5558,17 @@ pub(crate) fn handle_agent_wait_with_counter(
         settle_expired_delivery_notices(&a.repo_path);
         let polled = poll()?;
         if !polled.messages.is_empty() {
-            let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-            return Ok(wait_response(
-                &a,
-                ack,
-                false,
-                waited_ms,
-                effective_timeout_ms,
-                polled,
-            ));
+            return Ok(respond(&mut watch, WaitEnd::Mail, polled));
         }
         latest_res = polled;
+        if expiry_check_due {
+            if let Some(answer) = end_deadlock(&mut watch)? {
+                return Ok(answer);
+            }
+        }
     }
 
-    let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(effective_timeout_ms);
-    Ok(wait_response(
-        &a,
-        ack,
-        true,
-        waited_ms,
-        effective_timeout_ms,
-        latest_res,
-    ))
+    Ok(respond(&mut watch, WaitEnd::TimedOut, latest_res))
 }
 
 /// Every return of a wait carries the same envelope as an inbox read, so a waiter can tell a
@@ -5837,6 +5865,7 @@ mod unit_tests {
                 "claude:owner",
                 None,
             ),
+            is_caller: false,
         };
         assert_eq!(effective_ack(&reader, None, false), Ok(false));
         assert_eq!(effective_ack(&reader, None, true), Ok(false));

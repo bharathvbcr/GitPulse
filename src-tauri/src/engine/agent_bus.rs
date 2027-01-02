@@ -50,6 +50,7 @@ pub mod remote;
 pub(crate) mod restack_hold;
 pub(crate) mod run_siblings;
 pub mod split_groups;
+pub(crate) mod wait_graph;
 
 pub use asks::{
     answer_open_ask, post_persons_reply, withdraw_open_ask, AskAnswer, AskWithdrawal, PersonsReply,
