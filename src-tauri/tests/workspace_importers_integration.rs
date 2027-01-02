@@ -6,8 +6,10 @@ mod common;
 use rusqlite::Connection;
 use std::path::Path;
 use waylode_lib::workspace::importers::{
-    apply_workspace_import, contains_unredacted_secret, preview_workspace_imports_with_roots,
-    saved_mcp_servers, BatchRepoImportItem, ImportSourceFilter, McpConflictPolicy, McpImportItem,
+    active_imported_mcp_servers, apply_workspace_import, contains_unredacted_secret,
+    imported_sessions_storage_paths, preview_workspace_imports_with_roots, saved_mcp_servers,
+    saved_portable_settings, set_saved_mcp_server_enabled, BatchRepoImportItem, ImportSourceFilter,
+    McpConflictPolicy, McpImportItem, SessionImportItem, SettingImportItem,
     WorkspaceImportApplyRequest,
 };
 
@@ -129,7 +131,7 @@ fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
         preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap()
     };
     let mut preview = scan(ImportSourceFilter::All);
-    // Opening the window scans `All`: these six wait until they are picked.
+    // Opening the window scans `All`: these seven wait until they are picked.
     let asked = [
         "github_desktop",
         "sublime_merge",
@@ -137,6 +139,7 @@ fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
         "fork",
         "conductor",
         "t3_code",
+        "orca",
     ];
     assert!(!preview
         .repositories
@@ -285,6 +288,7 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
                 args: vec!["--stdio".to_owned()],
                 source: "cursor".to_owned(),
                 on_conflict: McpConflictPolicy::Skip,
+                enabled: false,
             },
             McpImportItem {
                 name: "leaky".to_owned(),
@@ -296,8 +300,11 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
                 ],
                 source: "codex".to_owned(),
                 on_conflict: McpConflictPolicy::Skip,
+                enabled: false,
             },
         ],
+        settings: vec![],
+        sessions: vec![],
     })
     .unwrap();
 
@@ -305,6 +312,7 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
     assert_eq!(first.missing_repositories.len(), 1);
     assert_eq!(first.imported_mcp_servers.len(), 1);
     assert_eq!(first.imported_mcp_servers[0].name, "waylode");
+    assert!(!first.imported_mcp_servers[0].enabled);
     assert_eq!(first.failed_mcp_servers.len(), 1);
     assert!(first.failed_mcp_servers[0].error.contains("raw credential"));
 
@@ -319,6 +327,7 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
                 args: vec![],
                 source: "codex".to_owned(),
                 on_conflict: McpConflictPolicy::Skip,
+                enabled: false,
             },
             McpImportItem {
                 name: "waylode".to_owned(),
@@ -327,8 +336,11 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
                 args: vec!["--read-only".to_owned()],
                 source: "codex".to_owned(),
                 on_conflict: McpConflictPolicy::Rename,
+                enabled: false,
             },
         ],
+        settings: vec![],
+        sessions: vec![],
     })
     .unwrap();
 
@@ -341,7 +353,19 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].name, "waylode");
     assert_eq!(saved[0].command, "waylode-mcp");
+    assert!(!saved[0].enabled);
     assert_eq!(saved[1].name, "waylode-codex");
+
+    // Opt-in MCP activation: nothing is active until explicitly enabled.
+    assert!(active_imported_mcp_servers().is_empty());
+    let enabled = set_saved_mcp_server_enabled("waylode", true).unwrap();
+    assert!(enabled.iter().any(|s| s.name == "waylode" && s.enabled));
+    let active = active_imported_mcp_servers();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, "waylode");
+    let disabled = set_saved_mcp_server_enabled("waylode", false).unwrap();
+    assert!(disabled.iter().any(|s| s.name == "waylode" && !s.enabled));
+    assert!(active_imported_mcp_servers().is_empty());
 
     // A stored list this version cannot read is refused, and stays as it was.
     let mut stored: serde_json::Value =
@@ -358,8 +382,455 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
             args: vec![],
             source: "codex".to_owned(),
             on_conflict: McpConflictPolicy::Skip,
+            enabled: false,
         }],
+        settings: vec![],
+        sessions: vec![],
     });
     assert!(refused.is_err());
     assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), stored);
+}
+
+#[test]
+fn orca_tower_fork_and_sublime_real_client_fixtures_preserve_group_identity_and_safety() {
+    common::unmetered_spawns();
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let repo_a = repos.path().join("alpha");
+    let repo_b = repos.path().join("beta");
+    let repo_orca = repos.path().join("orca-app");
+    for r in [&repo_a, &repo_b, &repo_orca] {
+        std::fs::create_dir_all(r).unwrap();
+    }
+    let q = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+
+    // Orca versioned profiles JSON with nested repos, MCP server (with secret), and portable settings
+    let orca_profiles = home.path().join(".config/orca/profiles");
+    std::fs::create_dir_all(&orca_profiles).unwrap();
+    let orca_json = format!(
+        r#"{{
+  "schemaVersion": 2,
+  "workspaces": [
+    {{
+      "name": "Agents",
+      "repositories": [{{ "name": "OrcaApp", "path": {} }}]
+    }}
+  ],
+  "mcpServers": {{
+    "orca-helper": {{
+      "command": "npx",
+      "args": ["-y", "orca-mcp", "--token", "sk-proj-abcdefghijklmnopqrstuvwxyz123456"]
+    }}
+  }},
+  "settings": {{
+    "theme": "dark",
+    "terminalFontSize": 14,
+    "diffWordWrap": true,
+    "sidebarSide": "right",
+    "trustedFolders": ["/etc"]
+  }}
+}}"#,
+        q(&repo_orca)
+    );
+    let orca_file = orca_profiles.join("default-v2.json");
+    std::fs::write(&orca_file, &orca_json).unwrap();
+
+    // Tower plist with two same-named nested folders ("Services") under different parents
+    let tower_dir = home
+        .path()
+        .join("Library/Application Support/com.fournova.Tower3");
+    std::fs::create_dir_all(&tower_dir).unwrap();
+    let tower_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>children</key><array>
+  <dict><key>name</key><string>Cloud</string><key>children</key><array>
+    <dict><key>name</key><string>Services</string><key>children</key><array>
+      <dict><key>name</key><string>Alpha</string><key>fileURL</key><string>{}</string></dict>
+    </array></dict>
+  </array></dict>
+  <dict><key>name</key><string>Edge</string><key>children</key><array>
+    <dict><key>name</key><string>Services</string><key>children</key><array>
+      <dict><key>name</key><string>Beta</string><key>fileURL</key><string>{}</string></dict>
+    </array></dict>
+  </array></dict>
+</array></dict></plist>"#,
+        url::Url::from_file_path(&repo_a).unwrap().as_str(),
+        url::Url::from_file_path(&repo_b).unwrap().as_str(),
+    );
+    std::fs::write(tower_dir.join("bookmarks-v2.plist"), &tower_plist).unwrap();
+
+    // Sublime Merge session containing an invalid UTF-8 byte sequence in one path
+    let smerge_dir = home.path().join(".config/sublime-merge/Local");
+    std::fs::create_dir_all(&smerge_dir).unwrap();
+    let mut bad_session = format!(
+        r#"{{ "recent": [{{ "path": {} }}, {{ "path": ""#,
+        q(&repo_a)
+    )
+    .into_bytes();
+    bad_session.extend_from_slice(b"/tmp/bad-\xff-repo\" }] }");
+    std::fs::write(smerge_dir.join("Session.sublime_session"), &bad_session).unwrap();
+
+    // All does not scan Orca
+    let all_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::All,
+        None,
+    )
+    .unwrap();
+    assert!(!all_preview.repositories.iter().any(|r| r.source == "orca"));
+
+    // Picked Orca finds repo, redacted MCP, and portable settings (ignoring trustedFolders)
+    let orca_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::Orca,
+        None,
+    )
+    .unwrap();
+    assert!(orca_preview.repositories.iter().any(|r| r.source == "orca"
+        && r.name == "OrcaApp"
+        && r.group.as_deref() == Some("Agents")));
+    let orca_mcp = orca_preview
+        .mcp_servers
+        .iter()
+        .find(|m| m.source == "orca" && m.name == "orca-helper")
+        .expect("orca mcp");
+    assert!(orca_mcp.redacted);
+    assert!(!orca_mcp.args.iter().any(|a| contains_unredacted_secret(a)));
+    assert!(orca_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "theme" && s.value == "dark"));
+    assert!(orca_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "terminalFontSize" && s.value == 14));
+    assert!(!orca_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "trustedFolders"));
+    // Non-destructive proof
+    assert_eq!(std::fs::read_to_string(&orca_file).unwrap(), orca_json);
+
+    // Tower keeps two same-named nested folders ("Services") distinct by group_id
+    let tower_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::Tower,
+        None,
+    )
+    .unwrap();
+    let alpha = tower_preview
+        .repositories
+        .iter()
+        .find(|r| r.name == "Alpha")
+        .expect("alpha");
+    let beta = tower_preview
+        .repositories
+        .iter()
+        .find(|r| r.name == "Beta")
+        .expect("beta");
+    assert_eq!(alpha.group.as_deref(), Some("Services"));
+    assert_eq!(beta.group.as_deref(), Some("Services"));
+    assert_ne!(alpha.group_id, beta.group_id);
+
+    // Sublime Merge skips non-UTF-8 path with a warning
+    let smerge_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::SublimeMerge,
+        None,
+    )
+    .unwrap();
+    assert!(smerge_preview.repositories.iter().any(|r| r.exists));
+    assert!(!smerge_preview
+        .repositories
+        .iter()
+        .any(|r| r.path.contains('\u{FFFD}')));
+    assert!(smerge_preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("not valid text")));
+}
+
+#[test]
+fn extracts_and_applies_portable_settings_and_redacted_readonly_sessions() {
+    common::unmetered_spawns();
+    let home = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg_path = state_dir.path().join("tools.json");
+
+    // VS Code settings.json with portable + security keys
+    let vscode_dir = home.path().join(".config/Code/User");
+    std::fs::create_dir_all(&vscode_dir).unwrap();
+    std::fs::write(
+        vscode_dir.join("settings.json"),
+        r#"{
+  "workbench.colorTheme": "Default Light Modern",
+  "terminal.integrated.fontSize": 15,
+  "editor.tabSize": 2,
+  "diffEditor.wordWrap": "on",
+  "diffEditor.renderSideBySide": true,
+  "workbench.sideBar.location": "right",
+  "editor.fontFamily": "'JetBrains Mono', monospace",
+  "security.workspace.trust.enabled": false
+}"#,
+    )
+    .unwrap();
+
+    // Claude Code JSONL session with a secret that must be redacted
+    let claude_proj = home.path().join(".claude/projects/-tmp-demo");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::write(
+        claude_proj.join("session-123.jsonl"),
+        concat!(
+            r#"{"type":"user","cwd":"/tmp/demo","timestamp":"2026-12-20T10:00:00Z","message":{"content":"Debug auth token ghp_1234567890abcdefghijklmnopqrstuvwxyz"}}"#,
+            "\n",
+            r#"{"type":"assistant","cwd":"/tmp/demo","timestamp":"2026-12-20T10:01:00Z","message":{"content":[{"type":"text","text":"Rotated credential and fixed the parser."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // T3 Code statev2.sqlite with threads & messages
+    let t3_dir = home.path().join(".t3/userdata");
+    std::fs::create_dir_all(&t3_dir).unwrap();
+    {
+        let conn = Connection::open(t3_dir.join("statev2.sqlite")).unwrap();
+        conn.execute(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT, deleted_at TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT, created_at TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('p1', 'Demo', '/tmp/demo', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('th-1', 'p1', 'Refactor importer', '1700000000000', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_messages VALUES ('m1', 'th-1', 'user', 'Check sk-proj-abcdefghijklmnopqrstuvwxyz123456 handling', '1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_messages VALUES ('m2', 'th-1', 'assistant', 'Secret redaction verified in transcript archive.', '2')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Preview VS Code settings
+    let vscode_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::Vscode,
+        None,
+    )
+    .unwrap();
+    assert!(vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "theme" && s.value == "light"));
+    assert!(vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "terminalFontSize" && s.value == 15));
+    assert!(vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "tabWidth" && s.value == 2));
+    assert!(vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "diffLayout" && s.value == "split"));
+    assert!(vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key == "fontMono" && s.value == "'JetBrains Mono', monospace"));
+    assert!(!vscode_preview
+        .settings
+        .iter()
+        .any(|s| s.target_key.contains("trust")));
+
+    // Preview Claude Code sessions
+    let claude_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::ClaudeCode,
+        None,
+    )
+    .unwrap();
+    assert_eq!(claude_preview.sessions.len(), 1);
+    let claude_sess = &claude_preview.sessions[0];
+    assert_eq!(claude_sess.source, "claude_code");
+    assert_eq!(claude_sess.turn_count, 1);
+    assert!(claude_sess.redacted);
+    assert!(!claude_sess
+        .transcript_body
+        .contains("1234567890abcdefghijklmnopqrstuvwxyz"));
+
+    // Preview T3 Code sessions
+    let t3_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::T3Code,
+        None,
+    )
+    .unwrap();
+    assert_eq!(t3_preview.sessions.len(), 1);
+    let t3_sess = &t3_preview.sessions[0];
+    assert_eq!(t3_sess.source, "t3_code");
+    assert_eq!(t3_sess.title, "Refactor importer");
+    assert!(t3_sess.redacted);
+    assert!(!t3_sess
+        .transcript_body
+        .contains("abcdefghijklmnopqrstuvwxyz123456"));
+
+    // Apply portable settings (including a disallowed security key) and archived sessions
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set("WAYLODE_TOOL_CONFIG", &cfg_path);
+
+    // With the conversation index off, which is the default, a session is
+    // archived and none of its text is indexed.
+    let unindexed = apply_workspace_import(WorkspaceImportApplyRequest {
+        repositories: vec![],
+        mcp_servers: vec![],
+        settings: vec![],
+        sessions: vec![SessionImportItem {
+            id: "not-indexed".to_owned(),
+            source: "t3_code".to_owned(),
+            title: "Not indexed".to_owned(),
+            repo_path: None,
+            updated_at_ms: 1,
+            turn_count: 1,
+            preview_excerpt: "redaction".to_owned(),
+            transcript_body: "redaction".to_owned(),
+        }],
+    })
+    .unwrap();
+    assert_eq!(unindexed.imported_sessions.len(), 1);
+    assert!(!imported_sessions_storage_paths().unwrap().1.exists());
+    waylode_lib::tool_config::update(|cfg| {
+        cfg.mavi_conversation_index = true;
+        Ok(())
+    })
+    .unwrap();
+
+    let receipt = apply_workspace_import(WorkspaceImportApplyRequest {
+        repositories: vec![],
+        mcp_servers: vec![],
+        settings: vec![
+            SettingImportItem {
+                source: "vscode".to_owned(),
+                source_key: "workbench.colorTheme".to_owned(),
+                target_key: "theme".to_owned(),
+                value: serde_json::json!("light"),
+            },
+            SettingImportItem {
+                source: "vscode".to_owned(),
+                source_key: "trustedFolders".to_owned(),
+                target_key: "trustedFolders".to_owned(),
+                value: serde_json::json!(["/tmp"]),
+            },
+        ],
+        sessions: vec![
+            SessionImportItem {
+                id: claude_sess.id.clone(),
+                source: claude_sess.source.clone(),
+                title: claude_sess.title.clone(),
+                repo_path: claude_sess.repo_path.clone(),
+                updated_at_ms: claude_sess.updated_at_ms,
+                turn_count: claude_sess.turn_count,
+                preview_excerpt: claude_sess.preview_excerpt.clone(),
+                transcript_body: claude_sess.transcript_body.clone(),
+            },
+            SessionImportItem {
+                id: t3_sess.id.clone(),
+                source: t3_sess.source.clone(),
+                title: t3_sess.title.clone(),
+                repo_path: t3_sess.repo_path.clone(),
+                updated_at_ms: t3_sess.updated_at_ms,
+                turn_count: t3_sess.turn_count,
+                preview_excerpt: t3_sess.preview_excerpt.clone(),
+                transcript_body: t3_sess.transcript_body.clone(),
+            },
+        ],
+    })
+    .unwrap();
+
+    assert_eq!(receipt.imported_settings.len(), 1);
+    assert_eq!(receipt.imported_settings[0].target_key, "theme");
+    assert_eq!(receipt.failed_settings.len(), 1);
+    assert_eq!(receipt.failed_settings[0].target_key, "trustedFolders");
+    assert_eq!(
+        saved_portable_settings().unwrap().get("theme"),
+        Some(&serde_json::json!("light"))
+    );
+    assert!(!saved_portable_settings()
+        .unwrap()
+        .contains_key("trustedFolders"));
+
+    assert_eq!(receipt.imported_sessions.len(), 2);
+    assert!(receipt.failed_sessions.is_empty());
+
+    // Verify archived session JSON is strictly read-only and non-resumable
+    let archive_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&receipt.imported_sessions[0].archive_path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(archive_json["read_only"], serde_json::json!(true));
+    assert_eq!(archive_json["resumable"], serde_json::json!(false));
+
+    // Verify searchable in Mavi's transcript FTS5 index
+    let (_archive_dir, index_db) = imported_sessions_storage_paths().unwrap();
+    let conn = Connection::open(&index_db).unwrap();
+    let hits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mavi_transcript_fts WHERE mavi_transcript_fts MATCH 'redaction'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hits, 1);
+
+    // Re-importing the same session is skipped cleanly
+    let dup = apply_workspace_import(WorkspaceImportApplyRequest {
+        repositories: vec![],
+        mcp_servers: vec![],
+        settings: vec![SettingImportItem {
+            source: "vscode".to_owned(),
+            source_key: "workbench.colorTheme".to_owned(),
+            target_key: "theme".to_owned(),
+            value: serde_json::json!("light"),
+        }],
+        sessions: vec![SessionImportItem {
+            id: t3_sess.id.clone(),
+            source: t3_sess.source.clone(),
+            title: t3_sess.title.clone(),
+            repo_path: t3_sess.repo_path.clone(),
+            updated_at_ms: t3_sess.updated_at_ms,
+            turn_count: t3_sess.turn_count,
+            preview_excerpt: t3_sess.preview_excerpt.clone(),
+            transcript_body: t3_sess.transcript_body.clone(),
+        }],
+    })
+    .unwrap();
+    assert_eq!(dup.skipped_settings.len(), 1);
+    assert_eq!(dup.skipped_sessions.len(), 1);
 }

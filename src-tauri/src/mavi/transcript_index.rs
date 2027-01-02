@@ -58,7 +58,7 @@ const DEFAULT_SEARCH_LIMIT: usize = 50;
 /// Hard search limit.
 const MAX_SEARCH_LIMIT: usize = 200;
 
-const INDEX_FILE: &str = "mavi-transcript-index.sqlite";
+pub(crate) const INDEX_FILE: &str = "mavi-transcript-index.sqlite";
 const OFF: &str = "The conversation index is off. Turn it on in Settings → Agents.";
 
 /// `PRAGMA user_version` of [`SCHEMA_SQL`]. An index of another version is
@@ -440,6 +440,77 @@ impl TranscriptIndex {
         }
         tx.commit()
             .map_err(|e| format!("commit transcript index tx: {e}"))
+    }
+
+    /// Indexes a redacted, read-only imported session archive so Mavi search
+    /// can find it without resuming any external agent process.
+    ///
+    /// Returns `Ok(true)` if inserted or `Ok(false)` if an archive with the
+    /// same `source_path` already exists.
+    pub fn upsert_imported_archive(
+        &mut self,
+        source_path: &str,
+        resume_id: &str,
+        repo_root: Option<&str>,
+        title: &str,
+        body: &str,
+        updated_at_ms: u64,
+        turn_count: u32,
+        model: Option<&str>,
+    ) -> Result<bool, String> {
+        let already: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mavi_indexed_files WHERE source_path = ?1)",
+                params![source_path],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("check imported archive: {e}"))?;
+        if already {
+            return Ok(false);
+        }
+        let clean_title: String = redact::full_text(title)
+            .chars()
+            .take(MAX_TITLE_CHARS)
+            .collect();
+        let clean_body_full = redact::full_text(body);
+        let mut end = clean_body_full.len().min(MAX_INDEXED_BODY_BYTES);
+        while end > 0 && !clean_body_full.is_char_boundary(end) {
+            end -= 1;
+        }
+        let clean_body = &clean_body_full[..end];
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("begin imported archive tx: {e}"))?;
+        tx.execute(
+            "INSERT INTO mavi_indexed_files (
+                source_path, backend, state, resume_id, repo_root, title, model,
+                mtime_ms, file_size, updated_at_ms, turn_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                source_path,
+                backend_to_str(MaviBackend::Claude),
+                INDEXED,
+                resume_id,
+                repo_root,
+                clean_title,
+                model,
+                updated_at_ms as i64,
+                clean_body.len() as i64,
+                updated_at_ms as i64,
+                i64::from(turn_count),
+            ],
+        )
+        .map_err(|e| format!("insert imported archive metadata: {e}"))?;
+        tx.execute(
+            "INSERT INTO mavi_transcript_fts (source_path, title, body) VALUES (?1, ?2, ?3)",
+            params![source_path, clean_title, clean_body],
+        )
+        .map_err(|e| format!("insert imported archive fts: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit imported archive tx: {e}"))?;
+        Ok(true)
     }
 
     fn load_watermarks(&self) -> Result<HashMap<String, Watermark>, String> {

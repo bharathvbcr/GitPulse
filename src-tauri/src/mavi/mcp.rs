@@ -29,6 +29,22 @@ pub struct MaviMcpWorkspaceServer {
     pub transport: String,
 }
 
+/// One MCP server imported from another tool into Waylode's `tools.json`.
+///
+/// Stored disabled by default; only servers the person opted into are passed
+/// to local Claude Code sessions when `mavi_mcp_actions` is turned on. A
+/// server's command, arguments, environment and headers are left out of this
+/// summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviImportedMcpServer {
+    pub name: String,
+    pub source: String,
+    /// `stdio` or `http`, inferred from the stored command or URL.
+    pub transport: String,
+    pub enabled: bool,
+}
+
 /// What the MCP panel shows beside what the agent itself reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +53,74 @@ pub struct MaviMcpContext {
     /// checks it again when one is asked for.
     pub actions_allowed: bool,
     pub workspace_servers: Vec<MaviMcpWorkspaceServer>,
+    /// Imported MCP server definitions stored in `tools.json`, with their
+    /// opt-in activation state.
+    #[serde(default)]
+    pub imported_servers: Vec<MaviImportedMcpServer>,
+}
+
+/// Lists imported MCP servers stored in Waylode's `tools.json`, omitting
+/// commands, arguments and secrets.
+pub(crate) fn imported_servers_from_config() -> Vec<MaviImportedMcpServer> {
+    let Ok(saved) = crate::workspace::importers::saved_mcp_servers() else {
+        return Vec::new();
+    };
+    saved
+        .into_iter()
+        .take(MAX_WORKSPACE_SERVERS)
+        .filter_map(|entry| {
+            let name = label(&entry.name);
+            if name.is_empty() {
+                return None;
+            }
+            let source = label(&entry.source);
+            let cmd = entry.command.trim();
+            let transport = if cmd.starts_with("http://") || cmd.starts_with("https://") {
+                "http".to_owned()
+            } else {
+                "stdio".to_owned()
+            };
+            Some(MaviImportedMcpServer {
+                name,
+                source,
+                transport,
+                enabled: entry.enabled,
+            })
+        })
+        .collect()
+}
+
+/// Builds a `--mcp-config` JSON payload for opted-in (`enabled == true`)
+/// imported MCP servers that pass secret-redaction checks. Returns `None`
+/// when no imported server is opted in.
+pub(crate) fn active_imported_mcp_config_json() -> Option<String> {
+    let active = crate::workspace::importers::active_imported_mcp_servers();
+    if active.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for entry in active {
+        let cmd = entry.command.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        let spec = if cmd.starts_with("http://") || cmd.starts_with("https://") {
+            serde_json::json!({
+                "type": "http",
+                "url": cmd,
+            })
+        } else {
+            serde_json::json!({
+                "command": cmd,
+                "args": entry.args,
+            })
+        };
+        map.insert(entry.name, spec);
+    }
+    if map.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&serde_json::json!({ "mcpServers": map })).ok()
 }
 
 fn label(raw: &str) -> String {

@@ -18,7 +18,7 @@
   import { maviClient } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import type { ThreadRecord } from "../../mavi/threads";
-  import type { MaviMcpContext, MaviMcpServer, ThreadState } from "../../mavi/types";
+  import type { MaviMcpAction, MaviMcpContext, MaviMcpServer, ThreadState } from "../../mavi/types";
 
   let {
     thread,
@@ -56,12 +56,14 @@
 
   let reloadingPlugins = $state(false);
   let reconnectingServer = $state<string | null>(null);
+  let togglingImportedServer = $state<string | null>(null);
   let restarting = $state(false);
   let actionError = $state<string | null>(null);
   let actionNote = $state<string | null>(null);
   let requiresRestart = $state(false);
 
   let actionsAllowed = $derived(context?.actionsAllowed === true);
+  let importedServers = $derived(context?.importedServers ?? []);
   let canAct = $derived(actionsAllowed && running && !!sessionId && !restarting);
 
   $effect(() => {
@@ -112,7 +114,7 @@
     return ["connected", "failed", "needs-auth"].includes(server.status);
   }
 
-  async function act(action: "reload_plugins" | "reconnect", serverName?: string) {
+  async function act(action: MaviMcpAction, serverName?: string): Promise<boolean> {
     actionError = null;
     actionNote = null;
     requiresRestart = false;
@@ -120,12 +122,16 @@
       const res = await maviStore.mcpAction(record.key, action, serverName);
       if (res.ok) {
         actionNote = res.message;
+        requiresRestart = res.requiresRestart;
+        return true;
       } else {
         requiresRestart = res.requiresRestart;
         actionError = res.message;
+        return false;
       }
     } catch (err) {
       actionError = err instanceof Error ? err.message : String(err);
+      return false;
     }
   }
 
@@ -141,6 +147,21 @@
     reconnectingServer = serverName;
     await act("reconnect", serverName);
     reconnectingServer = null;
+  }
+
+  async function handleToggleImported(serverName: string, nextEnabled: boolean) {
+    if (!canAct || togglingImportedServer !== null) return;
+    togglingImportedServer = serverName;
+    const ok = await act(nextEnabled ? "enable_imported" : "disable_imported", serverName);
+    if (ok && context?.importedServers) {
+      context = {
+        ...context,
+        importedServers: context.importedServers.map((entry) =>
+          entry.name === serverName ? { ...entry, enabled: nextEnabled } : entry,
+        ),
+      };
+    }
+    togglingImportedServer = null;
   }
 
   async function handleRestart() {
@@ -208,7 +229,28 @@
     {/if}
 
     {#if actionNote}
-      <p class="text-meta text-textMuted" role="status" data-testid="mavi-mcp-action-note">{actionNote}</p>
+      <div class="gp-notice text-meta" data-tone="info" role="status" data-testid="mavi-mcp-action-note">
+        <div class="min-w-0 flex-1 flex flex-col gap-2">
+          <span class="break-words">{actionNote}</span>
+          {#if requiresRestart && onRestart && !actionError}
+            <div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="secondary"
+                data-size="sm"
+                disabled={restarting || !!restartBlocked}
+                title={restartBlocked ?? "Ends this thread's agent and resumes its conversation"}
+                data-testid="mavi-mcp-restart"
+                onclick={() => void handleRestart()}
+              >
+                <RotateCcw size={11} class={restarting ? "animate-spin" : ""} aria-hidden="true" />
+                <span>{restarting ? "Restarting…" : "Restart the agent"}</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      </div>
     {/if}
 
     {#if actionError}
@@ -331,6 +373,60 @@
         {:else}
           <p class="text-micro text-textMuted">None in <code>.mcp.json</code> or <code>mcp.json</code>.</p>
         {/if}
+      </section>
+    {/if}
+
+    {#if !isRemote && importedServers.length > 0}
+      <section class="flex flex-col gap-2" aria-label="Imported MCP servers" data-testid="mavi-mcp-imported-section">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="gp-label">Imported from other tools</h3>
+          <span class="gp-chip" data-kind="count" data-tone="neutral">{importedServers.length}</span>
+        </div>
+        <p class="text-micro text-textMuted">
+          Off by default. Enable a server here to pass it to local Claude Code sessions on the next start or restart.
+        </p>
+        <ul class="flex flex-col gap-1.5">
+          {#each importedServers as srv (srv.name)}
+            <li class="gp-card px-2.5 py-2 flex flex-col gap-1.5 min-w-0" data-testid={`mavi-mcp-imported-${srv.name}`}>
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-xs font-mono font-medium text-textPrimary truncate min-w-0 flex-1">{srv.name}</span>
+                <span class="gp-chip shrink-0" data-kind="label" data-tone="neutral">{srv.source}</span>
+                <span class="gp-chip shrink-0" data-tone={srv.enabled ? "ok" : "neutral"}>
+                  {srv.enabled ? "Enabled" : "Disabled"}
+                </span>
+              </div>
+              <div class="text-micro text-textMuted font-mono truncate">
+                {srv.transport}
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant={srv.enabled ? "ghost" : "secondary"}
+                  data-size="sm"
+                  disabled={!canAct || togglingImportedServer !== null}
+                  title={!actionsAllowed
+                    ? "Off. Turn it on in Settings → Agents."
+                    : running
+                      ? srv.enabled
+                        ? "Stop passing this imported server to future local sessions"
+                        : "Pass this imported server to local Claude Code sessions"
+                      : "Resume this thread to change imported MCP servers"}
+                  data-testid={`mavi-mcp-toggle-imported-${srv.name}`}
+                  onclick={() => void handleToggleImported(srv.name, !srv.enabled)}
+                >
+                  <span>
+                    {togglingImportedServer === srv.name
+                      ? "Saving…"
+                      : srv.enabled
+                        ? "Disable"
+                        : "Enable"}
+                  </span>
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ul>
       </section>
     {/if}
 

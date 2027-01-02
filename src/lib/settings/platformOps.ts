@@ -33,12 +33,35 @@ export interface ImportedMcpEntry {
   redacted?: boolean;
 }
 
+export interface ImportedSettingEntry {
+  source: string;
+  source_key: string;
+  target_key: string;
+  label: string;
+  value: unknown;
+  source_file?: string;
+}
+
+export interface ImportedSessionEntry {
+  id: string;
+  source: string;
+  title: string;
+  repo_path: string | null;
+  updated_at_ms: number;
+  turn_count: number;
+  preview_excerpt: string;
+  transcript_body: string;
+  redacted?: boolean;
+}
+
 export interface DetectedClientSummary {
   id: string;
   label: string;
   detected: boolean;
   repositories: number;
   mcp_servers: number;
+  settings?: number;
+  sessions?: number;
   warnings: number;
 }
 
@@ -46,6 +69,8 @@ export interface WorkspaceImportPreview {
   scanned_sources: string[];
   repositories: ImportedRepoEntry[];
   mcp_servers: ImportedMcpEntry[];
+  settings?: ImportedSettingEntry[];
+  sessions?: ImportedSessionEntry[];
   warnings: string[];
   detected_clients?: DetectedClientSummary[];
   existing_mcp_names?: string[];
@@ -67,11 +92,32 @@ export interface McpImportItem {
   args: string[];
   source: string;
   on_conflict: McpConflictPolicy;
+  enabled?: boolean;
+}
+
+export interface SettingImportItem {
+  source: string;
+  source_key: string;
+  target_key: string;
+  value: unknown;
+}
+
+export interface SessionImportItem {
+  id: string;
+  source: string;
+  title: string;
+  repo_path: string | null;
+  updated_at_ms: number;
+  turn_count: number;
+  preview_excerpt: string;
+  transcript_body: string;
 }
 
 export interface WorkspaceImportApplyRequest {
   repositories: BatchRepoImportItem[];
   mcp_servers: McpImportItem[];
+  settings?: SettingImportItem[];
+  sessions?: SessionImportItem[];
 }
 
 export interface SavedMcpServerEntry {
@@ -79,6 +125,45 @@ export interface SavedMcpServerEntry {
   command: string;
   args: string[];
   source: string;
+  enabled?: boolean;
+}
+
+export interface SavedSettingImport {
+  target_key: string;
+  source: string;
+  value: unknown;
+}
+
+export interface SkippedSettingImport {
+  target_key: string;
+  source: string;
+  reason: string;
+}
+
+export interface FailedSettingImport {
+  target_key: string;
+  source: string;
+  error: string;
+}
+
+export interface SavedSessionImport {
+  id: string;
+  source: string;
+  title: string;
+  archive_path: string;
+  redacted: boolean;
+}
+
+export interface SkippedSessionImport {
+  id: string;
+  source: string;
+  reason: string;
+}
+
+export interface FailedSessionImport {
+  id: string;
+  source: string;
+  error: string;
 }
 
 export interface ValidatedRepoImport {
@@ -111,6 +196,12 @@ export interface WorkspaceImportApplyReceipt {
   imported_mcp_servers: SavedMcpServerEntry[];
   skipped_mcp_servers: SkippedMcpImport[];
   failed_mcp_servers: FailedMcpImport[];
+  imported_settings?: SavedSettingImport[];
+  skipped_settings?: SkippedSettingImport[];
+  failed_settings?: FailedSettingImport[];
+  imported_sessions?: SavedSessionImport[];
+  skipped_sessions?: SkippedSessionImport[];
+  failed_sessions?: FailedSessionImport[];
 }
 
 export interface DiagnosticsBundleReceipt {
