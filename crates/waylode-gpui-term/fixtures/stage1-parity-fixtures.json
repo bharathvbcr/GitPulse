@@ -16,6 +16,14 @@
     "scroll_up_rows": 5,
     "streaming_lines": 5
   },
+  "scrollback_bottom_pin_saturated": {
+    "cols": 40,
+    "rows": 5,
+    "scrollback": 100,
+    "initial_lines": 150,
+    "scroll_up_rows": 20,
+    "streaming_lines": 30
+  },
   "selection_normalization": [
     {
       "name": "strip_trailing_spaces_before_lf",

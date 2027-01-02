@@ -35,8 +35,8 @@ use gpui::{
 };
 
 use crate::terminal::{
-    CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledCell,
-    StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    AbsoluteGridPoint, AbsoluteSelectionRange, CellStyle, GridPoint, HighlightKind, RgbColor,
+    StyledCell, StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -1178,7 +1178,54 @@ fn route_ime_commit(state: &mut TerminalPaneState, text: &str) -> ImeCommitActio
         state.run_search();
         ImeCommitAction::AppendedToFindBar
     } else {
+        state.scroll_to_bottom();
         ImeCommitAction::WriteToPty(committed.into_bytes())
+    }
+}
+
+/// Outcome of routing a clipboard paste through [`route_clipboard_paste`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasteAction {
+    /// Pasted text was appended to the Find Bar query (do not forward to PTY).
+    AppendedToFindBar,
+    /// Encoded paste bytes should be forwarded to the PTY.
+    WriteToPty {
+        payload: Vec<u8>,
+        scrolled_to_bottom: bool,
+    },
+    /// Nothing to forward.
+    None,
+}
+
+/// Routes clipboard paste text either into the Find Bar query when open, or
+/// encoded to the PTY (snapping a scrolled-back viewport to the live bottom).
+fn route_clipboard_paste(state: &mut TerminalPaneState, text: &str) -> PasteAction {
+    if text.is_empty() {
+        return PasteAction::None;
+    }
+    if state.find_bar.open {
+        let mut q = state.find_bar.query.clone();
+        for ch in text.chars() {
+            if ch != '\r' && ch != '\n' {
+                q.push(ch);
+            }
+        }
+        state.find_bar.set_query(&q);
+        state.run_search();
+        PasteAction::AppendedToFindBar
+    } else {
+        let payload = encode_paste_to_pty(text, state.bracketed_paste_mode());
+        if payload.is_empty() {
+            return PasteAction::None;
+        }
+        let scrolled_to_bottom = state.is_scrolled_back();
+        if scrolled_to_bottom {
+            state.scroll_to_bottom();
+        }
+        PasteAction::WriteToPty {
+            payload,
+            scrolled_to_bottom,
+        }
     }
 }
 
@@ -1327,7 +1374,10 @@ fn dispatch_key_down(
         state.app_cursor_mode(),
     );
     match bytes {
-        Some(payload) => KeyDispatchAction::WriteToPty(payload),
+        Some(payload) => {
+            state.scroll_to_bottom();
+            KeyDispatchAction::WriteToPty(payload)
+        }
         None => KeyDispatchAction::Consumed { notify: false },
     }
 }
@@ -1484,13 +1534,117 @@ fn pixel_to_grid_with_state(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SelectionDragMode {
     PendingCell {
-        anchor: GridPoint,
+        anchor: AbsoluteGridPoint,
+        epoch: u64,
         down_x: f32,
         down_y: f32,
     },
-    Cell(GridPoint),
-    Word(SelectionRange),
-    Line(SelectionRange),
+    Cell {
+        anchor: AbsoluteGridPoint,
+        epoch: u64,
+    },
+    Word(AbsoluteSelectionRange),
+    Line(AbsoluteSelectionRange),
+}
+
+/// Applies a mouse-move step for an active selection drag using monotonic absolute
+/// coordinates. Returns `true` if state changed and GPUI should repaint.
+fn advance_selection_drag(
+    selection_drag: &mut Option<SelectionDragMode>,
+    state: &mut TerminalPaneState,
+    last_bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> bool {
+    let Some(drag_mode) = *selection_drag else {
+        return false;
+    };
+
+    let active_mode = match drag_mode {
+        SelectionDragMode::PendingCell {
+            anchor,
+            epoch,
+            down_x,
+            down_y,
+        } => {
+            let Some(anchor_rel) = state.resolve_absolute_point(anchor, epoch) else {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            };
+            let cur_before_scroll = pixel_to_grid_with_state(state, last_bounds, position);
+            if !should_promote_pending_drag(
+                anchor_rel,
+                down_x,
+                down_y,
+                cur_before_scroll,
+                f32::from(position.x),
+                f32::from(position.y),
+            ) {
+                return false;
+            }
+            let promoted = SelectionDragMode::Cell { anchor, epoch };
+            *selection_drag = Some(promoted);
+            promoted
+        }
+        other => other,
+    };
+
+    let scroll_delta = edge_drag_scroll_delta(
+        f32::from(position.y),
+        f32::from(last_bounds.origin.y),
+        f32::from(last_bounds.size.height),
+        state.cell_height_px,
+        state.is_alt_screen(),
+    );
+    if scroll_delta != 0 {
+        state.scroll_lines(scroll_delta);
+    }
+
+    let cur = pixel_to_grid_with_state(state, last_bounds, position);
+    let cur_abs = state.to_absolute_point(cur);
+    let range = match active_mode {
+        SelectionDragMode::PendingCell { anchor, epoch, .. }
+        | SelectionDragMode::Cell { anchor, epoch } => {
+            if state.resolve_absolute_point(anchor, epoch).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            AbsoluteSelectionRange::ordered(anchor, cur_abs, epoch)
+        }
+        SelectionDragMode::Word(anchor_word) => {
+            if state.resolve_absolute_selection(anchor_word).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            let cur_word = state.to_absolute_range(state.word_selection_at(cur));
+            AbsoluteSelectionRange {
+                start: anchor_word.start.min(cur_word.start),
+                end: anchor_word.end.max(cur_word.end),
+                epoch: anchor_word.epoch,
+            }
+        }
+        SelectionDragMode::Line(anchor_line) => {
+            if state.resolve_absolute_selection(anchor_line).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            let cur_line = state.to_absolute_range(state.logical_line_selection_at(cur));
+            AbsoluteSelectionRange {
+                start: anchor_line.start.min(cur_line.start),
+                end: anchor_line.end.max(cur_line.end),
+                epoch: anchor_line.epoch,
+            }
+        }
+    };
+    state.set_absolute_selection(Some(range));
+    let sel_text = state.selected_text();
+    let _ = state
+        .select_to_copy
+        .on_selection_change(sel_text.as_deref());
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1846,9 +2000,12 @@ impl TerminalPaneView {
             platform: event.keystroke.modifiers.platform,
         };
 
-        let action = {
+        let (action, was_scrolled_back) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods)
+            let was_scrolled_back = state.is_scrolled_back();
+            let action =
+                dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods);
+            (action, was_scrolled_back)
         };
 
         match action {
@@ -1875,34 +2032,32 @@ impl TerminalPaneView {
                     return;
                 };
 
-                let (find_open, bracketed_paste) = {
+                let paste_action = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if state.find_bar.open {
-                        let mut q = state.find_bar.query.clone();
-                        for ch in text.chars() {
-                            if ch != '\r' && ch != '\n' {
-                                q.push(ch);
-                            }
-                        }
-                        state.find_bar.set_query(&q);
-                        state.run_search();
-                        (true, false)
-                    } else {
-                        (false, state.bracketed_paste_mode())
-                    }
+                    route_clipboard_paste(&mut state, &text)
                 };
 
-                if find_open {
-                    cx.notify();
-                } else {
-                    let payload = encode_paste_to_pty(&text, bracketed_paste);
-                    if !payload.is_empty() {
-                        (self.pty_write)(&payload);
+                match paste_action {
+                    PasteAction::AppendedToFindBar => {
+                        cx.notify();
                     }
+                    PasteAction::WriteToPty {
+                        payload,
+                        scrolled_to_bottom,
+                    } => {
+                        (self.pty_write)(&payload);
+                        if scrolled_to_bottom {
+                            cx.notify();
+                        }
+                    }
+                    PasteAction::None => {}
                 }
             }
             KeyDispatchAction::WriteToPty(payload) => {
                 (self.pty_write)(&payload);
+                if was_scrolled_back {
+                    cx.notify();
+                }
             }
         }
     }
@@ -2013,31 +2168,34 @@ impl TerminalPaneView {
         }
 
         if event.button == MouseButton::Left {
-            let pt = self.pixel_to_grid(event.position);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let pt = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+            let epoch = state.history_reset_epoch();
             state.select_to_copy.on_pointer_down(0);
             match event.click_count {
                 2 => {
-                    let word = state.word_selection_at(pt);
+                    let word = state.to_absolute_range(state.word_selection_at(pt));
                     self.selection_drag = Some(SelectionDragMode::Word(word));
-                    state.set_selection(Some(word));
+                    state.set_absolute_selection(Some(word));
                     let sel_text = state.selected_text();
                     let _ = state
                         .select_to_copy
                         .on_selection_change(sel_text.as_deref());
                 }
                 3 => {
-                    let line = state.logical_line_selection_at(pt);
+                    let line = state.to_absolute_range(state.logical_line_selection_at(pt));
                     self.selection_drag = Some(SelectionDragMode::Line(line));
-                    state.set_selection(Some(line));
+                    state.set_absolute_selection(Some(line));
                     let sel_text = state.selected_text();
                     let _ = state
                         .select_to_copy
                         .on_selection_change(sel_text.as_deref());
                 }
                 _ => {
+                    let anchor = state.to_absolute_point(pt);
                     self.selection_drag = Some(SelectionDragMode::PendingCell {
-                        anchor: pt,
+                        anchor,
+                        epoch,
                         down_x: f32::from(event.position.x),
                         down_y: f32::from(event.position.y),
                     });
@@ -2054,71 +2212,19 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(drag_mode) = self.selection_drag {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let active_mode = match drag_mode {
-                SelectionDragMode::PendingCell {
-                    anchor,
-                    down_x,
-                    down_y,
-                } => {
-                    let cur_before_scroll =
-                        pixel_to_grid_with_state(&state, self.last_bounds, event.position);
-                    if !should_promote_pending_drag(
-                        anchor,
-                        down_x,
-                        down_y,
-                        cur_before_scroll,
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                    ) {
-                        return;
-                    }
-                    let promoted = SelectionDragMode::Cell(anchor);
-                    self.selection_drag = Some(promoted);
-                    promoted
-                }
-                other => other,
+        if self.selection_drag.is_some() {
+            let notify = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                advance_selection_drag(
+                    &mut self.selection_drag,
+                    &mut state,
+                    self.last_bounds,
+                    event.position,
+                )
             };
-
-            let scroll_delta = edge_drag_scroll_delta(
-                f32::from(event.position.y),
-                f32::from(self.last_bounds.origin.y),
-                f32::from(self.last_bounds.size.height),
-                state.cell_height_px,
-                state.is_alt_screen(),
-            );
-            if scroll_delta != 0 {
-                state.scroll_lines(scroll_delta);
+            if notify {
+                cx.notify();
             }
-
-            let cur = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
-            let range = match active_mode {
-                SelectionDragMode::PendingCell { anchor, .. } | SelectionDragMode::Cell(anchor) => {
-                    SelectionRange::ordered(anchor, cur)
-                }
-                SelectionDragMode::Word(anchor_word) => {
-                    let cur_word = state.word_selection_at(cur);
-                    SelectionRange {
-                        start: anchor_word.start.min(cur_word.start),
-                        end: anchor_word.end.max(cur_word.end),
-                    }
-                }
-                SelectionDragMode::Line(anchor_line) => {
-                    let cur_line = state.logical_line_selection_at(cur);
-                    SelectionRange {
-                        start: anchor_line.start.min(cur_line.start),
-                        end: anchor_line.end.max(cur_line.end),
-                    }
-                }
-            };
-            state.set_selection(Some(range));
-            let sel_text = state.selected_text();
-            let _ = state
-                .select_to_copy
-                .on_selection_change(sel_text.as_deref());
-            drop(state);
-            cx.notify();
             return;
         }
 
@@ -2758,6 +2864,7 @@ impl Element for TerminalGridElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::SelectionRange;
 
     #[test]
     fn encode_key_to_pty_maps_ctrl_c_and_special_keys() {
@@ -3922,5 +4029,152 @@ mod tests {
             );
         }
         assert_eq!(ctrl.flush_pending(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn selection_drag_anchor_stays_pinned_during_streaming_and_clears_on_eviction() {
+        let mut state = TerminalPaneState::new(5, 40, false, Some(100));
+        state.set_cell_metrics(8.0, 16.0);
+        for i in 0..120 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(state.history_size(), 100);
+        state.scroll_lines(20);
+        let anchored_row0 = state.visible_lines()[0].clone();
+        let anchored_row1 = state.visible_lines()[1].clone();
+
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(80.0)));
+        let down_pos = point(px(4.0), px(8.0)); // row 0, col 0
+        let pt = pixel_to_grid_with_state(&state, bounds, down_pos);
+        let mut drag = Some(SelectionDragMode::PendingCell {
+            anchor: state.to_absolute_point(pt),
+            epoch: state.history_reset_epoch(),
+            down_x: f32::from(down_pos.x),
+            down_y: f32::from(down_pos.y),
+        });
+
+        // Stream 50 lines while drag is in progress past scrollback_limit.
+        for i in 120..170 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        // Viewport stayed pinned on anchored_row0; move pointer to row 1 col 7.
+        let move_pos = point(px(60.0), px(24.0));
+        assert!(advance_selection_drag(
+            &mut drag, &mut state, bounds, move_pos
+        ));
+        assert_eq!(
+            state.selected_text().as_deref(),
+            Some(format!("{anchored_row0}\n{anchored_row1}").as_str())
+        );
+
+        // Evict the anchor row from scrollback -> drag and selection clear cleanly.
+        for i in 170..320 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        assert!(advance_selection_drag(
+            &mut drag, &mut state, bounds, move_pos
+        ));
+        assert!(drag.is_none());
+        assert!(state.selection().is_none());
+    }
+
+    #[test]
+    fn pty_input_paste_and_ime_commit_snap_scrollback_to_bottom_while_shortcuts_preserve_offset() {
+        let mut state = TerminalPaneState::new(5, 40, false, Some(100));
+        for i in 0..40 {
+            state.feed(format!("row-{i:02}\r\n").as_bytes());
+        }
+        state.scroll_lines(15);
+        assert_eq!(state.display_offset(), 15);
+
+        // Cmd+C preserves scrollback offset.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "c",
+                Some("c"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::CopySelection
+        );
+        assert_eq!(state.display_offset(), 15);
+
+        // Shift+PageUp scrolls further up and stays scrolled back.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "pageup",
+                None,
+                KeyModifiersSnapshot {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert_eq!(state.display_offset(), 20);
+
+        // Cmd+F opens Find Bar and preserves scrollback offset.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "f",
+                Some("f"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.display_offset(), 20);
+
+        // Pasting and committing IME into the Find Bar (no match) preserves scrollback offset.
+        assert_eq!(
+            route_clipboard_paste(&mut state, "no-such-token"),
+            PasteAction::AppendedToFindBar
+        );
+        assert_eq!(state.display_offset(), 20);
+        assert_eq!(
+            route_ime_commit(&mut state, "zzz"),
+            ImeCommitAction::AppendedToFindBar
+        );
+        assert_eq!(state.display_offset(), 20);
+
+        // Close Find Bar.
+        state.find_bar.close();
+
+        // 1. Typing (WriteToPty) snaps scrolled-back viewport to bottom (0).
+        assert_eq!(
+            dispatch_key_down(&mut state, "a", Some("a"), KeyModifiersSnapshot::default()),
+            KeyDispatchAction::WriteToPty(b"a".to_vec())
+        );
+        assert_eq!(state.display_offset(), 0);
+        assert!(!state.is_scrolled_back());
+
+        // 2. Non-Find-Bar PasteClipboard snaps scrolled-back viewport to bottom (0).
+        state.scroll_lines(12);
+        assert!(state.is_scrolled_back());
+        assert_eq!(
+            route_clipboard_paste(&mut state, "ls -la"),
+            PasteAction::WriteToPty {
+                payload: b"ls -la".to_vec(),
+                scrolled_to_bottom: true,
+            }
+        );
+        assert_eq!(state.display_offset(), 0);
+
+        // 3. Non-Find-Bar ImeCommitAction::WriteToPty snaps scrolled-back viewport to bottom (0).
+        state.scroll_lines(12);
+        assert!(state.is_scrolled_back());
+        assert_eq!(
+            route_ime_commit(&mut state, "日本語"),
+            ImeCommitAction::WriteToPty("日本語".as_bytes().to_vec())
+        );
+        assert_eq!(state.display_offset(), 0);
     }
 }

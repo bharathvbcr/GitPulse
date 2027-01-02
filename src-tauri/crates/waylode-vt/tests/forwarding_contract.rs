@@ -185,6 +185,7 @@ fn hand_written_methods_are_exactly_the_known_set() {
         "reset_state",
         "linefeed",
         "newline",
+        "scroll_up",
         "reverse_index",
         "insert_blank",
         "insert_blank_lines",

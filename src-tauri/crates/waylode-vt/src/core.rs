@@ -202,8 +202,10 @@ impl VtCore {
         let unchanged = size.rows == self.term.screen_lines() && size.cols == self.term.columns();
         self.term.resize(size);
         if !unchanged {
-            // The engine puts the scrolling region back to the whole screen on a real resize.
+            // The engine puts the scrolling region back to the whole screen on a real resize
+            // and reflows lines, invalidating prior line coordinates.
             self.shadow.reset(self.term.screen_lines());
+            self.shadow.bump_history_reset_epoch();
         }
     }
 
@@ -253,6 +255,22 @@ impl VtCore {
             }
             _ => false,
         }
+    }
+
+    /// Monotonic count of rows pushed into primary-screen scrollback across
+    /// wraps, linefeeds, `scroll_up`, and top-row `delete_lines`.
+    ///
+    /// Continues increasing even after `term().history_size()` reaches the
+    /// configured scrollback cap so callers can compute exact scroll deltas
+    /// and stable absolute line indices in O(1).
+    pub fn total_scrolled_lines(&self) -> u64 {
+        self.shadow.total_scrolled_lines()
+    }
+
+    /// Monotonic epoch incremented whenever scrollback is cleared or reflowed
+    /// (`ED 3` / `ClearMode::Saved`, `RIS` / `reset_state`, or a dimension-changing `resize`).
+    pub fn history_reset_epoch(&self) -> u64 {
+        self.shadow.history_reset_epoch()
     }
 
     /// The engine, for readers.
@@ -306,5 +324,78 @@ mod tests {
     fn core_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<VtCore>();
+    }
+
+    #[test]
+    fn total_scrolled_lines_tracks_primary_scrolls_past_scrollback_cap() {
+        let mut core = VtCore::new(4, 10, 5);
+        assert_eq!(core.total_scrolled_lines(), 0);
+        assert_eq!(core.history_reset_epoch(), 0);
+
+        // 3 linefeeds move cursor from row 0 to row 3 without scrolling.
+        core.feed(b"a\r\nb\r\nc\r\nd");
+        assert_eq!(core.total_scrolled_lines(), 0);
+        assert_eq!(core.term().history_size(), 0);
+
+        // 10 more linefeeds push 10 rows; history_size caps at 5, counter keeps advancing.
+        for i in 0..10 {
+            core.feed(format!("\r\nline-{i}").as_bytes());
+        }
+        assert_eq!(core.term().history_size(), 5);
+        assert_eq!(core.total_scrolled_lines(), 10);
+
+        // Soft-wrap on the last row scrolls 1 more line into primary scrollback.
+        core.feed(b"\r\n0123456789X");
+        assert_eq!(core.total_scrolled_lines(), 12);
+
+        // CSI 2 S (scroll_up 2) scrolls 2 more lines.
+        core.feed(b"\x1b[2S");
+        assert_eq!(core.total_scrolled_lines(), 14);
+
+        // CSI 99 S clamps to region height (4).
+        core.feed(b"\x1b[99S");
+        assert_eq!(core.total_scrolled_lines(), 18);
+
+        // Sub-region starting at row 2 (1-based CSI 2;4r) does NOT push into scrollback.
+        core.feed(b"\x1b[2;4r\x1b[4;1H\n\n\x1b[2S");
+        assert_eq!(core.total_scrolled_lines(), 18);
+
+        // Reset region to top-anchored sub-region (CSI 1;3r): scrolls push into scrollback.
+        core.feed(b"\x1b[1;3r\x1b[3;1H\n\x1b[2S");
+        assert_eq!(core.total_scrolled_lines(), 21);
+
+        // Alternate screen scrolls never increment primary scrollback counter.
+        core.feed(b"\x1b[?1049h\x1b[4;1H\n\n\x1b[2S\x1b[?1049l");
+        assert_eq!(core.total_scrolled_lines(), 21);
+    }
+
+    #[test]
+    fn history_reset_epoch_increments_on_ed3_ris_and_real_resize() {
+        let mut core = VtCore::new(4, 10, 10);
+        for i in 0..8 {
+            core.feed(format!("r{i}\r\n").as_bytes());
+        }
+        assert_eq!(core.history_reset_epoch(), 0);
+        let scrolled_before = core.total_scrolled_lines();
+        assert!(scrolled_before > 0);
+
+        // No-op resize does not bump epoch.
+        core.resize(4, 10);
+        assert_eq!(core.history_reset_epoch(), 0);
+
+        // Real resize bumps epoch.
+        core.resize(5, 12);
+        assert_eq!(core.history_reset_epoch(), 1);
+
+        // ED 3 (ClearMode::Saved) bumps epoch without decreasing total_scrolled_lines.
+        core.feed(b"\x1b[3J");
+        assert_eq!(core.history_reset_epoch(), 2);
+        assert_eq!(core.term().history_size(), 0);
+        assert_eq!(core.total_scrolled_lines(), scrolled_before);
+
+        // RIS (reset_state) bumps epoch without decreasing total_scrolled_lines.
+        core.feed(b"\x1bc");
+        assert_eq!(core.history_reset_epoch(), 3);
+        assert_eq!(core.total_scrolled_lines(), scrolled_before);
     }
 }
