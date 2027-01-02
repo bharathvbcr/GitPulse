@@ -189,14 +189,21 @@
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
     const covered = () => !!viewEl?.closest("[inert]");
-    const visible = () => maviStore.setViewing(document.visibilityState === "visible" && !covered());
+    const visible = () => {
+      const isVisible = document.visibilityState === "visible";
+      maviStore.setViewing(isVisible && !covered());
+      if (isVisible) maviStore.reconnectDisconnected();
+    };
+    const onOnline = () => maviStore.reconnectDisconnected();
     visible();
     document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", onOnline);
     const pane = viewEl?.closest(".gp-view");
     const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
     return () => {
       document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", onOnline);
       watch?.disconnect();
       maviStore.setViewing(false);
     };
@@ -588,7 +595,7 @@
     hasActivity={endDialogTarget?.hasActivity ?? false}
     delegated={endDialogTarget ? maviStore.unfinishedDelegations(endDialogTarget.key).length : 0}
     delegatedUnknown={!!endDialogTarget && maviStore.delegationsUnknown(endDialogTarget.key)}
-    canResume={endRecord ? canResumeConversation(backendOf(endRecord)) : true}
+    canResume={endRecord ? canResumeConversation(backendOf(endRecord), maviStore.summaryOf(endRecord)?.capabilities ?? endRecord.capabilities) : true}
     onConfirm={(opts) => {
       const target = endDialogTarget;
       endDialogTarget = null;

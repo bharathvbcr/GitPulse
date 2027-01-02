@@ -21,9 +21,10 @@ use protocol::{
     encode_error_response, encode_notification, encode_request, encode_response,
     parse_incoming_frame, AcpClientCapabilities, AcpClientInfo, AcpMcpServer,
     AcpPermissionDecision, CancelSessionParams, ContentBlock, IncomingFrame, InitializeParams,
-    InitializeResult, NewSessionParams, NewSessionResult, PermissionOutcome, PromptParams,
-    PromptResult, RequestPermissionParams, SessionUpdateNotification, ACP_PROTOCOL_VERSION,
-    MAX_ACP_LINE_BYTES, MAX_PENDING_PERMISSIONS,
+    InitializeResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
+    PermissionOutcome, PromptParams, PromptResult, RequestPermissionParams,
+    SessionUpdateNotification, SetSessionConfigOptionParams, SetSessionModeParams,
+    SetSessionModelParams, ACP_PROTOCOL_VERSION, MAX_ACP_LINE_BYTES, MAX_PENDING_PERMISSIONS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -620,6 +621,97 @@ impl AcpClient {
             .await?;
         serde_json::from_value::<NewSessionResult>(raw)
             .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))
+    }
+
+    /// Loads an existing ACP session by `session_id` (`session/load`), gated by
+    /// `agentCapabilities.loadSession`.
+    pub async fn load_session(
+        &self,
+        session_id: impl Into<String>,
+        cwd: impl Into<String>,
+        mcp_servers: Vec<AcpMcpServer>,
+    ) -> Result<LoadSessionResult, AcpError> {
+        let params = LoadSessionParams {
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            mcp_servers,
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        let raw = self
+            .shared
+            .call("session/load", params_val, self.shared.config.rpc_timeout)
+            .await?;
+        if raw.is_null() {
+            return Ok(LoadSessionResult::default());
+        }
+        serde_json::from_value::<LoadSessionResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/load result: {e}")))
+    }
+
+    /// Switches the active mode of an ACP session (`session/set_mode`).
+    pub async fn set_mode(
+        &self,
+        session_id: impl Into<String>,
+        mode_id: impl Into<String>,
+    ) -> Result<Value, AcpError> {
+        let params = SetSessionModeParams {
+            session_id: session_id.into(),
+            mode_id: mode_id.into(),
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        self.shared
+            .call(
+                "session/set_mode",
+                params_val,
+                self.shared.config.rpc_timeout,
+            )
+            .await
+    }
+
+    /// Switches the active model of an ACP session (`session/set_model`).
+    pub async fn set_model(
+        &self,
+        session_id: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Result<Value, AcpError> {
+        let params = SetSessionModelParams {
+            session_id: session_id.into(),
+            model_id: model_id.into(),
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        self.shared
+            .call(
+                "session/set_model",
+                params_val,
+                self.shared.config.rpc_timeout,
+            )
+            .await
+    }
+
+    /// Updates a session configuration option (`session/set_config_option`).
+    pub async fn set_config_option(
+        &self,
+        session_id: impl Into<String>,
+        config_id: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Value, AcpError> {
+        let params = SetSessionConfigOptionParams {
+            session_id: session_id.into(),
+            config_id: config_id.into(),
+            value: value.into(),
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        self.shared
+            .call(
+                "session/set_config_option",
+                params_val,
+                self.shared.config.rpc_timeout,
+            )
+            .await
     }
 
     /// Sends a structured `session/prompt` turn and awaits its completion.

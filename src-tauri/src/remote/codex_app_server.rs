@@ -111,6 +111,16 @@ impl CodexSandboxMode {
         }
     }
 
+    /// The tagged `SandboxPolicy` that `turn/start` takes as `sandboxPolicy`;
+    /// only `thread/start` and `thread/resume` take the plain mode as `sandbox`.
+    fn as_turn_policy(self) -> Value {
+        json!({ "type": match self {
+            CodexSandboxMode::ReadOnly => "readOnly",
+            CodexSandboxMode::WorkspaceWrite => "workspaceWrite",
+            CodexSandboxMode::DangerFullAccess => "dangerFullAccess",
+        } })
+    }
+
     fn strictness_rank(self) -> u8 {
         match self {
             CodexSandboxMode::ReadOnly => 2,
@@ -122,6 +132,36 @@ impl CodexSandboxMode {
     pub fn is_relaxation_from(self, current: CodexSandboxMode) -> bool {
         self.strictness_rank() < current.strictness_rank()
     }
+}
+
+/// Structured user input item for Codex `turn/start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexTurnInput {
+    Text { text: String },
+    LocalImage { path: String },
+    ImageUrl { url: String },
+}
+
+impl CodexTurnInput {
+    pub fn to_json_value(&self) -> Value {
+        match self {
+            Self::Text { text } => json!({ "type": "text", "text": text }),
+            Self::LocalImage { path } => json!({ "type": "localImage", "path": path }),
+            Self::ImageUrl { url } => json!({ "type": "image", "url": url }),
+        }
+    }
+}
+
+/// Host-owned per-turn overrides for Codex `turn/start`.
+///
+/// Constructed exclusively by the local host (never from `remote_extra_params`),
+/// allowing live mode and model switches without weakening remote safety invariants.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexTurnOverrides {
+    pub model: Option<String>,
+    pub approval_policy: Option<CodexApprovalPolicy>,
+    pub sandbox_mode: Option<CodexSandboxMode>,
+    pub person_reviews: Option<bool>,
 }
 
 /// Launch specification for a `codex app-server` child process.
@@ -676,6 +716,26 @@ impl CodexAppServerClient {
         prompt: &str,
         remote_extra_params: Option<&Value>,
     ) -> Result<String, CodexError> {
+        let inputs = [CodexTurnInput::Text {
+            text: prompt.to_owned(),
+        }];
+        self.turn_start_with_inputs(thread_id, &inputs, None, remote_extra_params)
+            .await
+    }
+
+    /// Starts a new turn on `thread_id` with structured `input` items (`text`,
+    /// `localImage`, or inline `image` data URLs) and optional host-owned
+    /// per-turn `model`, `approvalPolicy`, and `sandbox` overrides.
+    ///
+    /// Strictly refuses any `remote_extra_params` attempting to set or relax
+    /// `approval_policy` or `sandbox_mode`.
+    pub async fn turn_start_with_inputs(
+        &self,
+        thread_id: &str,
+        inputs: &[CodexTurnInput],
+        host_overrides: Option<&CodexTurnOverrides>,
+        remote_extra_params: Option<&Value>,
+    ) -> Result<String, CodexError> {
         let mut params = serde_json::Map::new();
         if let Some(extra) = remote_extra_params {
             reject_remote_policy_overrides(extra)?;
@@ -685,12 +745,57 @@ impl CodexAppServerClient {
                 }
             }
         }
+        if let Some(overrides) = host_overrides {
+            if let Some(model) = overrides
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.insert("model".into(), json!(model));
+            }
+            if let Some(policy) = overrides.approval_policy {
+                params.insert("approvalPolicy".into(), json!(policy.as_wire_str()));
+            }
+            if let Some(sandbox) = overrides.sandbox_mode {
+                params.insert("sandbox".into(), json!(sandbox.as_wire_str()));
+                params.insert("sandboxPolicy".into(), sandbox.as_turn_policy());
+            }
+            if let Some(true) = overrides.person_reviews {
+                params.insert("approvalsReviewer".into(), json!("user"));
+            }
+        }
         params.insert("threadId".into(), json!(thread_id));
-        params.insert("input".into(), json!([{ "type": "text", "text": prompt }]));
+        let input_values: Vec<Value> = inputs.iter().map(CodexTurnInput::to_json_value).collect();
+        params.insert("input".into(), Value::Array(input_values));
 
         let result = self.call("turn/start", Value::Object(params)).await?;
         extract_id(&result, &["turnId", "turn_id", "id"])
             .ok_or_else(|| CodexError::Io(format!("turn/start missing turnId: {result}")))
+    }
+
+    /// Steers an in-flight turn on `thread_id` by appending user input to
+    /// `expected_turn_id` without interrupting the active turn.
+    pub async fn turn_steer(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        prompt: &str,
+    ) -> Result<Value, CodexError> {
+        if expected_turn_id.trim().is_empty() {
+            return Err(CodexError::Io(
+                "turn/steer requires an active turnId".into(),
+            ));
+        }
+        self.call(
+            "turn/steer",
+            json!({
+                "threadId": thread_id,
+                "expectedTurnId": expected_turn_id,
+                "input": [{ "type": "text", "text": prompt }],
+            }),
+        )
+        .await
     }
 
     /// Interrupts an in-flight turn on `thread_id`.

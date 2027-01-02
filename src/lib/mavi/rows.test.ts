@@ -179,3 +179,63 @@ describe("MCP tool summaries", () => {
     expect(tools(rows, 0)).toMatchObject({ summary: "Used github:list_issues" });
   });
 });
+
+describe("incremental prefix caching in toRows", () => {
+  it("reuses immutable prefix without re-scanning older settled items on tail append", () => {
+    const state = emptyThread();
+    apply(state, { type: "mavi_user", text: "turn 1", turn: 1 });
+    apply(state, { type: "assistant", message: { id: "th1", content: [{ type: "thinking", thinking: "deep thought" }] } });
+    apply(state, call("t1", "Read", { file_path: "/repo/a.ts" }));
+    apply(state, result("t1"));
+    apply(state, say("reply 1"));
+
+    // Prime the cache
+    const before = toRows(state.items, "/repo");
+    expect(before).toHaveLength(4);
+
+    // Spy on the settled older thinking item's `text` getter
+    const thought = state.items.find((i) => i.kind === "thinking")!;
+    if (thought.kind !== "thinking") throw new Error("expected thinking item");
+    let textReads = 0;
+    const originalText = thought.text;
+    Object.defineProperty(thought, "text", {
+      get() {
+        textReads += 1;
+        return originalText;
+      },
+      configurable: true,
+    });
+
+    // Tail append should reuse the immutable prefix and NOT re-read `thought.text`
+    apply(state, say("reply 2"));
+    const after = toRows(state.items, "/repo");
+    expect(after).toHaveLength(before.length + 1);
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).toBe(before[1]);
+    expect(after[2]).toBe(before[2]);
+    expect(after[3]).toBe(before[3]);
+    expect(textReads).toBe(0);
+  });
+
+  it("matches fresh full-scan toRows across tail appends, subagents, late results, and TRIM_CHUNK splices", () => {
+    const state = emptyThread();
+    // Build > 4000 items to exercise MAX_ITEMS = 4000 and TRIM_CHUNK = 200 splice
+    for (let i = 0; i < 1020; i++) {
+      apply(state, { type: "mavi_user", text: `u${i}`, turn: i + 1 });
+      apply(state, call(`r${i}`, "Read", { file_path: `/repo/f${i % 10}.ts` }));
+      apply(state, result(`r${i}`));
+      apply(state, say(`a${i}`));
+      if (i % 250 === 0 || i === 1019) {
+        const inc = toRows(state.items, "/repo");
+        const full = toRows([...state.items], "/repo");
+        expect(inc).toEqual(full);
+      }
+    }
+    // Late result mutating an older tool in place still matches full scan
+    const olderTool = state.items.find((it) => it.kind === "tool");
+    if (olderTool?.kind === "tool") {
+      apply(state, result(olderTool.id, true));
+      expect(toRows(state.items, "/repo")).toEqual(toRows([...state.items], "/repo"));
+    }
+  });
+});

@@ -16,7 +16,8 @@
  *    The view never claims those were the agent's; it opens their patch
  *    against HEAD on request.
  */
-import type { MaviHunk, ThreadState, ToolItem } from "./types";
+import type { MaviHunk, ThreadState, TimelineItem, ToolItem } from "./types";
+import { currentMutationEpoch, lowestMutatedIndexSince } from "./mutationTracker";
 import { isEditTool, shortPath, toolPath } from "./rows";
 
 /**
@@ -272,41 +273,220 @@ export interface TurnTotals {
   removed: number;
 }
 
+interface TrackedEdit {
+  tool: ToolItem;
+  name: string;
+  status: ToolItem["status"];
+  approvalState: string | undefined;
+  patch: ToolItem["patch"];
+  input: ToolItem["input"];
+}
+
+interface TotalsPrefixCache {
+  root: string | null;
+  len: number;
+  headRef: TimelineItem | undefined;
+  tailRef: TimelineItem | undefined;
+  epoch: number;
+  itemFiles: Map<number, Set<string>>;
+  itemTotals: Map<number, { added: number; removed: number }>;
+  trackedEdits: TrackedEdit[];
+  turnFilesSnapshot: Map<number, readonly { path: string; code: string }[]>;
+  finalTotals: Map<number, TurnTotals>;
+}
+
+const totalsPrefixCache = new WeakMap<readonly TimelineItem[], TotalsPrefixCache>();
+
+function accumulateItemIntoTotals(
+  item: TimelineItem,
+  root: string | null,
+  itemFiles: Map<number, Set<string>>,
+  itemTotals: Map<number, { added: number; removed: number }>,
+  trackedEdits: TrackedEdit[],
+): number | null {
+  if (item.kind !== "tool" || !isEditTool(item.name)) return null;
+  trackedEdits.push({
+    tool: item,
+    name: item.name,
+    status: item.status,
+    approvalState: item.approval?.state,
+    patch: item.patch,
+    input: item.input,
+  });
+  if (!writes(stateOf(item))) return null;
+  const path = toolPath(item);
+  if (!path) return null;
+  let t = itemTotals.get(item.turn);
+  let set = itemFiles.get(item.turn);
+  if (!t || !set) {
+    t = { added: 0, removed: 0 };
+    set = new Set<string>();
+    itemTotals.set(item.turn, t);
+    itemFiles.set(item.turn, set);
+  }
+  set.add(shortPath(path, root));
+  const { added, removed } = lineCountsOf(item);
+  t.added += added;
+  t.removed += removed;
+  return item.turn;
+}
+
+function snapshotTurnFiles(turnFiles: ThreadState["turnFiles"]): Map<number, readonly { path: string; code: string }[]> {
+  const snap = new Map<number, readonly { path: string; code: string }[]>();
+  for (const turnText in turnFiles) {
+    const entry = turnFiles[Number(turnText)];
+    if (entry && entry.moved.length > 0) {
+      snap.set(Number(turnText), entry.moved);
+    }
+  }
+  return snap;
+}
+
+function turnFilesUnchanged(
+  snapshot: Map<number, readonly { path: string; code: string }[]>,
+  turnFiles: ThreadState["turnFiles"],
+): boolean {
+  let count = 0;
+  for (const turnText in turnFiles) {
+    const entry = turnFiles[Number(turnText)];
+    if (!entry || entry.moved.length === 0) continue;
+    count += 1;
+    if (snapshot.get(Number(turnText)) !== entry.moved) return false;
+  }
+  return count === snapshot.size;
+}
+
+function finalizeTurnTotals(
+  itemFiles: Map<number, Set<string>>,
+  itemTotals: Map<number, { added: number; removed: number }>,
+  turnFiles: ThreadState["turnFiles"],
+): Map<number, TurnTotals> {
+  const totals = new Map<number, TurnTotals>();
+  for (const [turn, t] of itemTotals) {
+    const set = itemFiles.get(turn);
+    totals.set(turn, { files: set ? set.size : 0, added: t.added, removed: t.removed });
+  }
+  for (const turnText in turnFiles) {
+    const turn = Number(turnText);
+    const moved = turnFiles[turn];
+    if (!moved || !moved.moved.length) continue;
+    const baseSet = itemFiles.get(turn);
+    const merged = new Set<string>(baseSet);
+    for (const m of moved.moved) merged.add(m.path);
+    const existing = totals.get(turn);
+    if (existing) {
+      existing.files = merged.size;
+    } else {
+      totals.set(turn, { files: merged.size, added: 0, removed: 0 });
+    }
+  }
+  return totals;
+}
+
+function trackedEditsUnchanged(edits: readonly TrackedEdit[]): boolean {
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i]!;
+    const t = e.tool;
+    if (
+      t.name !== e.name ||
+      t.status !== e.status ||
+      t.approval?.state !== e.approvalState ||
+      t.patch !== e.patch ||
+      t.input !== e.input
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Every turn's footer totals in one pass over the thread, instead of one
- * pass per turn. A file counts once it was written (or moved outside the
- * edit tools); one only proposed, refused or failed does not.
+ * Every turn's footer totals in one pass over the thread, reusing immutable
+ * prefix summaries when items append to the tail and falling back to full
+ * recomputation on `TRIM_CHUNK` trims or edits to older items.
  */
 export function allTurnTotals(state: ThreadState, root: string | null): Map<number, TurnTotals> {
-  const files = new Map<number, Set<string>>();
-  const totals = new Map<number, TurnTotals>();
-  const of = (turn: number) => {
-    let t = totals.get(turn);
-    if (!t) {
-      t = { files: 0, added: 0, removed: 0 };
-      totals.set(turn, t);
-      files.set(turn, new Set());
+  const items = state.items;
+  const epoch = currentMutationEpoch(items);
+  const cached = totalsPrefixCache.get(items);
+
+  if (
+    cached &&
+    cached.root === root &&
+    items.length >= cached.len &&
+    (cached.len === 0 || (items[0] === cached.headRef && items[cached.len - 1] === cached.tailRef)) &&
+    lowestMutatedIndexSince(items, cached.epoch) >= cached.len
+  ) {
+    const tfSame = turnFilesUnchanged(cached.turnFilesSnapshot, state.turnFiles);
+    if (items.length === cached.len) {
+      // Same length and no reducer mutation: verify direct external mutations (e.g. unit tests) on tracked edits.
+      if (trackedEditsUnchanged(cached.trackedEdits)) {
+        if (tfSame) return cached.finalTotals;
+        cached.turnFilesSnapshot = snapshotTurnFiles(state.turnFiles);
+        cached.finalTotals = finalizeTurnTotals(cached.itemFiles, cached.itemTotals, state.turnFiles);
+        return cached.finalTotals;
+      }
+    } else {
+      // Tail append only: process solely the newly appended items.
+      let touchedTurn: number | null = null;
+      let multipleTurns = false;
+      for (let i = cached.len; i < items.length; i++) {
+        const turn = accumulateItemIntoTotals(items[i]!, root, cached.itemFiles, cached.itemTotals, cached.trackedEdits);
+        if (turn !== null) {
+          if (touchedTurn === null) touchedTurn = turn;
+          else if (touchedTurn !== turn) multipleTurns = true;
+        }
+      }
+      cached.len = items.length;
+      cached.headRef = items[0];
+      cached.tailRef = items[items.length - 1];
+      cached.epoch = epoch;
+
+      if (tfSame && touchedTurn === null) {
+        return cached.finalTotals;
+      }
+      if (tfSame && touchedTurn !== null && !multipleTurns) {
+        const nextTotals = new Map(cached.finalTotals);
+        const t = cached.itemTotals.get(touchedTurn)!;
+        const baseSet = cached.itemFiles.get(touchedTurn);
+        const moved = state.turnFiles[touchedTurn];
+        let fileCount = baseSet ? baseSet.size : 0;
+        if (moved && moved.moved.length > 0) {
+          const merged = new Set<string>(baseSet);
+          for (const m of moved.moved) merged.add(m.path);
+          fileCount = merged.size;
+        }
+        nextTotals.set(touchedTurn, { files: fileCount, added: t.added, removed: t.removed });
+        cached.finalTotals = nextTotals;
+        return nextTotals;
+      }
+      cached.turnFilesSnapshot = snapshotTurnFiles(state.turnFiles);
+      cached.finalTotals = finalizeTurnTotals(cached.itemFiles, cached.itemTotals, state.turnFiles);
+      return cached.finalTotals;
     }
-    return t;
-  };
-  for (const item of state.items) {
-    if (item.kind !== "tool" || !isEditTool(item.name) || !writes(stateOf(item))) continue;
-    const path = toolPath(item);
-    if (!path) continue;
-    const t = of(item.turn);
-    files.get(item.turn)!.add(shortPath(path, root));
-    const { added, removed } = lineCountsOf(item);
-    t.added += added;
-    t.removed += removed;
   }
-  for (const [turnText, moved] of Object.entries(state.turnFiles)) {
-    const turn = Number(turnText);
-    if (!moved.moved.length) continue;
-    of(turn);
-    for (const m of moved.moved) files.get(turn)!.add(m.path);
+
+  const itemFiles = new Map<number, Set<string>>();
+  const itemTotals = new Map<number, { added: number; removed: number }>();
+  const trackedEdits: TrackedEdit[] = [];
+  for (let i = 0; i < items.length; i++) {
+    accumulateItemIntoTotals(items[i]!, root, itemFiles, itemTotals, trackedEdits);
   }
-  for (const [turn, set] of files) totals.get(turn)!.files = set.size;
-  return totals;
+  const turnFilesSnapshot = snapshotTurnFiles(state.turnFiles);
+  const finalTotals = finalizeTurnTotals(itemFiles, itemTotals, state.turnFiles);
+  totalsPrefixCache.set(items, {
+    root,
+    len: items.length,
+    headRef: items[0],
+    tailRef: items[items.length - 1],
+    epoch,
+    itemFiles,
+    itemTotals,
+    trackedEdits,
+    turnFilesSnapshot,
+    finalTotals,
+  });
+  return finalTotals;
 }
 
 /** Whether the thread changed any file; stops at the first. */

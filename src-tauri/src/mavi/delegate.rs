@@ -1702,7 +1702,10 @@ fn hold_to(state: &MaviState, session: &str, parent: Agent) -> bool {
             by_person: false,
         },
     );
-    if let Ok(mode) = lower {
+    // Only Claude Code takes a lower mode in the middle of a turn. Codex takes one
+    // from its next turn on and an ACP agent's modes are its own, so neither is
+    // held by a switch: the caller stops them.
+    if let (MaviBackend::Claude, Ok(mode)) = (found.backend, lower) {
         if let Ok(wire) =
             crate::workbench::terminal_command::claude_control_permission_mode(&mode, false)
         {
@@ -2162,7 +2165,7 @@ fn follow(e: &mut Entry, seen: Option<&Seen>, timing: &Timing, soon: &mut bool) 
     }
     match summary.phase {
         MaviPhase::Ended => return Some(Job::Finish),
-        MaviPhase::Working | MaviPhase::Approval => {
+        MaviPhase::Working | MaviPhase::Approval | MaviPhase::Disconnected => {
             e.idle_since = None;
             e.quiet_since = None;
             e.had_background = false;
@@ -2961,7 +2964,7 @@ fn finish(host: &Arc<Host>, id: &str) {
             // The person sent it something in the last moment, or it went on by
             // itself.
             let works = match last.phase {
-                MaviPhase::Working | MaviPhase::Approval => true,
+                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Disconnected => true,
                 MaviPhase::Ended => false,
                 MaviPhase::Ready | MaviPhase::Idle => host.state.in_own_turn(session),
             };

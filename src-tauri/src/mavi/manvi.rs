@@ -513,7 +513,11 @@ impl Driver {
     /// Does what the person asked. Answers how the thread ended, if that ends it.
     fn obey(&mut self, asked: BackendControl) -> Option<Ending> {
         match asked {
-            BackendControl::SendTurn { text, taken } => {
+            BackendControl::SendTurn {
+                text,
+                attachments: _,
+                taken,
+            } => {
                 let sent = self
                     .rpc
                     .send(&MaviSendParams {
@@ -533,6 +537,9 @@ impl Driver {
                     // Whether the turn runs is not known, so it is ended.
                     Err(other) => return Some(Ending::lost(other.why())),
                 }
+            }
+            BackendControl::Steer { taken, .. } => {
+                let _ = taken.send(Err("Manvi threads accept input only between turns.".into()));
             }
             BackendControl::Answer {
                 request_id,
@@ -571,6 +578,16 @@ impl Driver {
                         self.notice(format!("Manvi did not interrupt the turn: {}", other.why()));
                     }
                 }
+            }
+            BackendControl::SetMode { reply, .. } => {
+                let _ = reply.send(Err(
+                    "Manvi threads cannot change permission mode while running.".into(),
+                ));
+            }
+            BackendControl::SetModel { reply, .. } => {
+                let _ = reply.send(Err(
+                    "Manvi threads cannot change model while running.".into()
+                ));
             }
             BackendControl::Stop => return Some(Ending::stopped()),
         }

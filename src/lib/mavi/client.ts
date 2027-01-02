@@ -116,6 +116,8 @@ export const maviClient = {
   manviStatus: () => invoke<MaviManviStatus>("cmd_mavi_manvi_status"),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+  steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_steer", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
@@ -137,6 +139,7 @@ export const maviClient = {
   scheduleResume: (id: string) => invoke<MaviSummary>("cmd_mavi_schedule_resume", { id }),
   cancelResume: (id: string) => invoke<MaviSummary>("cmd_mavi_cancel_resume", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
+  reconnect: (id: string) => invoke<MaviSummary>("cmd_mavi_reconnect", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),

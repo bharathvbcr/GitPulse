@@ -44,7 +44,7 @@ pub mod message_search;
 pub mod session;
 mod spend_gate;
 pub mod ssh;
-mod ssh_launch;
+pub mod ssh_launch;
 #[cfg(all(test, unix))]
 mod ssh_launch_tests;
 #[cfg(all(test, unix))]
@@ -1166,15 +1166,6 @@ fn start_inner(
             &request.mode,
             request.acknowledged,
         )?;
-        if request
-            .resume
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-        {
-            return Err(CommandError::plain(
-                "Waylode cannot resume a custom ACP agent's conversation. Start a new thread.",
-            ));
-        }
     }
     let mut notices: Vec<String> = Vec::new();
     let mut unchecked_commands = false;
@@ -1443,9 +1434,11 @@ fn start_inner(
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let mut handover = None;
+            let mut relay_backed = false;
             let command = match (&target, claude_local_command, &remote) {
                 (MaviTarget::Local { .. }, Some(command), _) => command,
                 (MaviTarget::Ssh { dir, .. }, None, Some(remote)) => {
+                    relay_backed = remote.probe_and_enable_relay();
                     let (args, conversation) = with_conversation(args, request.resume.as_deref())?;
                     let (command, pending) = remote
                         .start_claude(dir, &args, &conversation)
@@ -1455,6 +1448,8 @@ fn start_inner(
                 }
                 _ => unreachable!("claude command built for target"),
             };
+            let wake_reconnect = remote.is_some();
+            let last_relay_seq = remote.as_ref().map(|r| r.last_relay_seq());
             let reconnect = match (&target, &remote) {
                 (MaviTarget::Ssh { dir, .. }, Some(remote)) => {
                     let dir = dir.clone();
@@ -1482,7 +1477,7 @@ fn start_inner(
                 }
                 _ => None,
             };
-            let session = Session::spawn_with_reconnect(
+            let session = Session::spawn_with_reconnect_options(
                 id.clone(),
                 target,
                 mode,
@@ -1492,6 +1487,9 @@ fn start_inner(
                 history,
                 reconnect,
                 ties,
+                relay_backed,
+                wake_reconnect,
+                last_relay_seq,
             )?;
             if let Some(remote) = &remote {
                 remote.attach(&session);
@@ -1601,13 +1599,19 @@ fn start_inner(
                 label: profile.label,
             };
             let cwd = remote.resolve_dir(dir, &agent)?;
+            let resume_id = request
+                .resume
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let mut cfg =
                 crate::acp::AcpLaunchConfig::new(remote.program().to_string_lossy(), &cwd);
             cfg.args = remote.args(
                 &cwd,
                 &agent.program,
                 &profile.args,
-                &remote_conversation(None)?,
+                &remote_conversation(resume_id.clone())?,
             )?;
             cfg.confine_ssh_env = true;
             if !profile.env.is_empty() {
@@ -1624,6 +1628,7 @@ fn start_inner(
                 cfg,
                 None,
                 cwd,
+                resume_id,
                 Some(request.guidance()),
                 emit,
                 ties,
@@ -1635,6 +1640,12 @@ fn start_inner(
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
             let cwd = root.clone();
+            let resume_id = request
+                .resume
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
@@ -1663,6 +1674,7 @@ fn start_inner(
                 cfg,
                 Some(permit),
                 cwd,
+                resume_id,
                 Some(request.guidance()),
                 emit,
                 ties,
@@ -1813,6 +1825,23 @@ pub async fn cmd_mavi_send(
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
     off_thread(move || person_sends_turn(&state, &id, &text, &attachments)).await
+}
+
+/// Steers an in-flight turn on a backend that accepts mid-turn input (Codex).
+#[tauri::command(async)]
+pub async fn cmd_mavi_steer(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<u64, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        Ok(session.steer(&text, &attachments)?)
+    })
+    .await
 }
 
 /// The person sends a turn to session `id`.
@@ -2010,7 +2039,7 @@ fn person_sets_mode(
         crate::workbench::terminal_command::claude_control_permission_mode(&mode, acknowledged)?;
     // One the agent confirms after this gave up is seen by the thread that
     // watches the delegations.
-    let now = session.set_mode(mode, wire_mode)?;
+    let now = session.set_mode_acknowledged(mode, wire_mode, acknowledged)?;
     delegate::parent_mode_changed(state, id);
     Ok(now)
 }
@@ -2045,6 +2074,17 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
         Ok(())
     })
     .await
+}
+
+/// Triggers a fresh reconnect attempt for an SSH thread parked in
+/// `MaviPhase::Disconnected` (on OS wake, network return, or manual click).
+#[tauri::command(async)]
+pub async fn cmd_mavi_reconnect(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.reconnect()?)).await
 }
 
 /// Every thread this window's host knows, live or ended.
@@ -2963,6 +3003,32 @@ mod tests {
             );
             assert_eq!(sandbox.as_wire_str(), "read-only");
         }
+    }
+
+    /// Local Codex `edit` mode uses the same sandbox and approval policy in
+    /// Mavi threads and Codex terminals.
+    #[test]
+    fn codex_edit_mode_matches_codex_terminal_policy() {
+        let flags = crate::workbench::terminal_command::apply_permission_mode(
+            Some("codex"),
+            Some("edit"),
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let (approval, sandbox) = codex::codex_policy_for_mode("edit", false).unwrap();
+        assert_eq!(
+            flags,
+            [
+                "--sandbox",
+                sandbox.as_wire_str(),
+                "--ask-for-approval",
+                approval.as_wire_str()
+            ]
+        );
+        assert_eq!(sandbox.as_wire_str(), "workspace-write");
+        assert_eq!(approval.as_wire_str(), "on-request");
     }
 
     #[test]

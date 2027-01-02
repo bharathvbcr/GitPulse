@@ -21,6 +21,7 @@
 import { splitUnifiedPatch } from "../diff/unifiedPatch";
 import { parsePatch } from "./changes";
 import { MAVI_MODES } from "./client";
+import { markItemMutated, markItemsTrimmed } from "./mutationTracker";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -111,7 +112,7 @@ interface Scratch {
    */
   turnBase: number;
   /** The notice of a dropped connection that is not back yet. */
-  drop: { readonly id: string; readonly interrupted: boolean } | null;
+  drop: { readonly id: string; readonly interrupted: boolean; readonly relay?: boolean } | null;
 }
 
 interface Stream {
@@ -165,7 +166,10 @@ const TRIM_CHUNK = 200;
 
 function push(state: ThreadState, item: TimelineItem): void {
   state.items.push(item);
-  if (state.items.length > MAX_ITEMS) state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+  if (state.items.length > MAX_ITEMS) {
+    state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+    markItemsTrimmed(state.items);
+  }
 }
 
 /** A number for an item id that is unique within the thread. */
@@ -201,7 +205,10 @@ function find<T extends TimelineItem["kind"]>(
 ): Extract<TimelineItem, { kind: T }> | undefined {
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
-    if (item.kind === kind && item.id === id) return item as Extract<TimelineItem, { kind: T }>;
+    if (item.kind === kind && item.id === id) {
+      if (kind === "tool" || kind === "thinking") markItemMutated(state.items, i);
+      return item as Extract<TimelineItem, { kind: T }>;
+    }
   }
   return undefined;
 }
@@ -361,12 +368,17 @@ function unfinished<K extends "assistant" | "thinking">(
   // Backward over the current turn only, keeping the earliest match: a
   // message's blocks finish in the order they started.
   let found: Extract<TimelineItem, { kind: K }> | undefined;
+  let foundIndex = -1;
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
     if (item.turn < state.turn) break;
     if (item.kind === kind && (item as AssistantItem | ThinkingItem).messageId === messageId && !(item as AssistantItem).final) {
       found = item as Extract<TimelineItem, { kind: K }>;
+      foundIndex = i;
     }
+  }
+  if (found && kind === "thinking" && foundIndex >= 0) {
+    markItemMutated(state.items, foundIndex);
   }
   return found;
 }
@@ -641,6 +653,7 @@ function onControlCancel(state: ThreadState, line: Json): void {
     const item = state.items[i]!;
     if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open") {
       item.approval.state = "void";
+      markItemMutated(state.items, i);
       return;
     }
   }
@@ -655,14 +668,22 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     s.costBefore = total;
   }
   const interrupted = subtype === "error_during_execution";
-  for (const item of state.items) {
+  for (let i = 0; i < state.items.length; i++) {
+    const item = state.items[i]!;
     // The host closes every request at a turn's end, one under an earlier
     // turn's call included.
-    if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
+    if (item.kind === "tool" && item.approval?.state === "open") {
+      item.approval.state = "void";
+      markItemMutated(state.items, i);
+    }
     if (item.turn !== state.turn) continue;
     if (item.kind === "tool") {
-      if (item.status === "running" && !item.background) item.status = "interrupted";
+      if (item.status === "running" && !item.background) {
+        item.status = "interrupted";
+        markItemMutated(state.items, i);
+      }
     } else if (item.kind === "assistant" || item.kind === "thinking") {
+      if (item.kind === "thinking" && item.streaming) markItemMutated(state.items, i);
       item.streaming = false;
     }
   }
@@ -846,18 +867,22 @@ function settleLost(state: ThreadState): boolean {
   // A background task is a child of the agent's process group, which went
   // with it: none of them is still running.
   state.backgroundTasks = [];
-  for (const item of state.items) {
+  for (let i = 0; i < state.items.length; i++) {
+    const item = state.items[i]!;
     if (item.kind === "tool") {
       if (item.approval?.state === "open") {
         item.approval.state = "void";
+        markItemMutated(state.items, i);
         open = true;
       }
       if (item.status === "running" && !item.background) {
         item.status = "interrupted";
+        markItemMutated(state.items, i);
         open = true;
       }
     } else if (item.kind === "assistant" || item.kind === "thinking") {
       open ||= item.streaming;
+      if (item.kind === "thinking" && item.streaming) markItemMutated(state.items, i);
       item.streaming = false;
       // Text the loss cut off is as long as it will get: what comes next is new.
       item.final = true;
@@ -873,6 +898,7 @@ function showDrop(state: ThreadState, drop: NonNullable<Scratch["drop"]>, tone: 
     const item = state.items[i]!;
     if (item.kind === "notice" && item.id === drop.id) {
       state.items[i] = { ...item, tone, text };
+      markItemMutated(state.items, i);
       return;
     }
   }
@@ -927,13 +953,15 @@ function onMavi(state: ThreadState, line: Json): void {
           : undefined;
       const ruleId = str(line.rule_id) ?? undefined;
       const ruleLabel = str(line.rule_label) ?? undefined;
-      for (const item of state.items) {
+      for (let i = 0; i < state.items.length; i++) {
+        const item = state.items[i]!;
         // The answer to an earlier request can arrive after the next one.
         if (item.kind === "tool" && item.approval?.requestId === requestId && (ask === null || item.approval.ask === ask)) {
           item.approval.state = allowed ? "allowed" : "denied";
           if (source) item.approval.source = source;
           if (ruleId) item.approval.ruleId = ruleId;
           if (ruleLabel) item.approval.ruleLabel = ruleLabel;
+          markItemMutated(state.items, i);
         }
       }
       if (source === "session_rule") {
@@ -1003,8 +1031,12 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     }
     case "mavi_interrupt":
-      for (const item of state.items) {
-        if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
+      for (let i = 0; i < state.items.length; i++) {
+        const item = state.items[i]!;
+        if (item.kind === "tool" && item.approval?.state === "open") {
+          item.approval.state = "void";
+          markItemMutated(state.items, i);
+        }
       }
       break;
     case "mavi_acp_plan":
@@ -1018,6 +1050,7 @@ function onMavi(state: ThreadState, line: Json): void {
       const diff = str(line.diff) ?? "";
       const covered = files.length > 0 ? files : diffPaths(diff);
       let tool: ToolItem | undefined;
+      let toolIdx = -1;
       for (let i = state.items.length - 1; i >= 0; i--) {
         const item = state.items[i]!;
         if (item.turn < state.turn) break;
@@ -1027,6 +1060,7 @@ function onMavi(state: ThreadState, line: Json): void {
         const path = str(item.input.file_path);
         if (path !== null && namesFile(covered, path)) {
           tool = item;
+          toolIdx = i;
           break;
         }
       }
@@ -1038,6 +1072,7 @@ function onMavi(state: ThreadState, line: Json): void {
         const parsed = parsePatch(diff);
         if (parsed.hunks.length > 0) tool.patch = parsed.hunks;
       }
+      if (toolIdx >= 0) markItemMutated(state.items, toolIdx);
       break;
     }
     case "mavi_turn_files":
@@ -1079,11 +1114,15 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_reconnecting": {
       // Sent once per attempt: one notice per drop, counting up.
+      // A relay-backed session keeps the remote agent running across SSH drops,
+      // so streaming pauses without settling open turns or voiding approvals.
       const s = scratchOf(state);
-      const interrupted = settleLost(state);
+      const relay = line.relay === true;
+      const interrupted = relay ? false : settleLost(state);
       s.drop = {
         id: s.drop?.id ?? `drop:${uid(state)}`,
         interrupted: interrupted || s.drop?.interrupted === true,
+        relay,
       };
       const attempt = num(line.attempt);
       const max = num(line.max);
@@ -1091,8 +1130,25 @@ function onMavi(state: ThreadState, line: Json): void {
       showDrop(state, s.drop, "warn", `Connection to the host lost; reconnecting${count}.`);
       break;
     }
+    case "mavi_disconnected": {
+      const s = scratchOf(state);
+      const relay = line.relay === true;
+      const interrupted = relay ? false : settleLost(state);
+      s.drop = {
+        id: s.drop?.id ?? `drop:${uid(state)}`,
+        interrupted: interrupted || s.drop?.interrupted === true,
+        relay,
+      };
+      showDrop(state, s.drop, "warn", "Connection to the host lost. Waiting to reconnect.");
+      break;
+    }
     case "mavi_reconnected": {
       const s = scratchOf(state);
+      const liveRelay = line.relay === true;
+      if (!liveRelay && s.drop?.relay) {
+        const interrupted = settleLost(state);
+        s.drop = { ...s.drop, interrupted: interrupted || s.drop.interrupted, relay: false };
+      }
       if (s.drop) showDrop(state, s.drop, "info", "Reconnected to the host.");
       s.drop = null;
       break;

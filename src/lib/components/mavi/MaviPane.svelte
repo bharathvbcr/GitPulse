@@ -62,7 +62,17 @@
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { MANVI_MODE_NOTE } from "../../mavi/manviThread";
-  import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
+  import {
+    attachmentsNote,
+    canResumeConversation,
+    canSteerMidTurn,
+    canSwitchModeLive,
+    canSwitchModelLive,
+    noResumeNote,
+    noSteerNote,
+    providerLabel,
+    takesAttachments,
+  } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { AgentModelOption, MaviAgentKind, RemoteFileTarget } from "../../mavi/composerTriggers";
   import { reachesReader } from "../../mavi/onScreen";
@@ -152,6 +162,8 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let reconnecting = $state(false);
+  let reconnectError = $state<string | null>(null);
   /** The thread whose failed replay is being tried again. */
   let reloading = $state<string | null>(null);
   let pendingHandoff = $state<{ agent: MaviAgentKind; launcherId?: string; label: string; model: string | null } | null>(null);
@@ -535,10 +547,17 @@
       : null,
   );
   let backend = $derived(record ? backendOf(record) : "claude");
+  let capabilities = $derived(summary?.capabilities ?? record?.capabilities ?? null);
   let agentName = $derived(providerLabel(backend, record?.launcherId, acpLaunchers.profiles));
   /** Why this thread's agent takes no files, or null when it does. */
-  let filesNote = $derived(record && !takesAttachments(backend) ? attachmentsNote(agentName) : null);
-  let resumable = $derived(!!record?.conversationId && canResumeConversation(backend));
+  let filesNote = $derived(record && !takesAttachments(backend, capabilities) ? attachmentsNote(agentName) : null);
+  /** Whether the active turn accepts mid-turn steering (Codex while working, never during approval). */
+  let canSteer = $derived(canSteerMidTurn(backend) && summary?.phase === "working");
+  /** Why mid-turn steering is unavailable for this thread's agent, or null when supported. */
+  let steerNote = $derived(record && !canSteerMidTurn(backend) ? noSteerNote(agentName) : null);
+  let resumable = $derived(!!record?.conversationId && canResumeConversation(backend, capabilities));
+  let canLiveMode = $derived(canSwitchModeLive(backend, capabilities));
+  let canLiveModel = $derived(canSwitchModelLive(backend, capabilities));
   let parentThread = $derived(record?.parentKey ? (maviStore.record(record.parentKey) ?? null) : null);
   let cameFrom = $derived(record?.handedOffFrom ? (maviStore.record(record.handedOffFrom) ?? null) : null);
   let wentTo = $derived(record?.handedOffTo ? (maviStore.record(record.handedOffTo) ?? null) : null);
@@ -547,7 +566,21 @@
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
-  let running = $derived(!!summary && summary.phase !== "ended");
+  let disconnected = $derived(summary?.phase === "disconnected");
+  let running = $derived(!!summary && summary.phase !== "ended" && summary.phase !== "disconnected");
+
+  async function reconnectNow() {
+    if (!record || reconnecting) return;
+    reconnecting = true;
+    reconnectError = null;
+    try {
+      await maviStore.reconnect(record.key);
+    } catch (e) {
+      reconnectError = e instanceof Error ? e.message : String(e);
+    } finally {
+      reconnecting = false;
+    }
+  }
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
@@ -864,7 +897,7 @@
               data-variant="ghost"
               data-size="sm"
               aria-label="End agent"
-              title={canResumeConversation(backend) ? "End this thread's agent process; the conversation can be resumed" : "End this thread's agent process; it can't resume the conversation"}
+              title={canResumeConversation(backend, capabilities) ? "End this thread's agent process; the conversation can be resumed" : "End this thread's agent process; it can't resume the conversation"}
               onclick={openEndDialog}
             >
               <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">End agent</span>
@@ -1098,9 +1131,10 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             {backend}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeMode={canLiveMode ? (next, ack) => maviStore.setMode(record.key, next, ack) : undefined}
             model={record.model}
-            onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
+            availableModels={capabilities?.available_models ?? []}
+            onChangeModel={canLiveModel ? (next) => maviStore.setModel(record.key, next) : undefined}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root}
@@ -1111,11 +1145,15 @@
             {pendingHandoff}
             claude={runsClaude}
             attachmentsNote={filesNote}
+            {canSteer}
+            {steerNote}
             onConfirmHandoff={confirmHandoff}
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
             onPickAgentModel={handlePickAgentModel}
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
+            onSteer={(text, attachments) => maviStore.steer(record.key, text, attachments)}
+            onSteerQueued={(i) => maviStore.steerQueued(record.key, i)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
             onEditQueued={(i, text) => maviStore.editQueued(record.key, i, text)}
@@ -1124,6 +1162,26 @@
             onMoveQueued={(from, to) => maviStore.moveQueued(record.key, from, to)}
             onReviewApproval={reviewApproval}
           />
+        {/key}
+      {:else if disconnected}
+        {#key record.key}
+          <div class="mavi-resume-wrap">
+            <div class="mavi-lane">
+              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+                <span>Connection to the host was lost. Reconnect to reattach to this remote session.</span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  disabled={reconnecting}
+                  onclick={reconnectNow}
+                >
+                  <RotateCcw size={12} aria-hidden="true" /> {reconnecting ? "Reconnecting…" : "Reconnect"}
+                </button>
+                {#if reconnectError}<span class="w-full text-center text-danger" role="alert">{reconnectError}</span>{/if}
+              </div>
+            </div>
+          </div>
         {/key}
       {:else if moved}
         {#key record.key}
@@ -1168,7 +1226,7 @@
                 <span>
                   {#if wentTo}
                     {providerLabel(backendOf(wentTo), wentTo.launcherId, acpLaunchers.profiles)} took this over in another thread.
-                  {:else if !canResumeConversation(backend)}
+                  {:else if !canResumeConversation(backend, capabilities)}
                     {noResumeNote(agentName)}
                   {:else if !record.conversationId}
                     This thread's agent ended before it saved a conversation.
@@ -1226,7 +1284,7 @@
                   </button>
                 {/if}
                 <button class="gp-btn" data-variant="primary" disabled={resuming || (record.mode === "bypass" && !resumeAck)} onclick={resume}>
-                  {#if resumable}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> {canResumeConversation(backend) ? "Start again" : "Start a new agent here"}{/if}
+                  {#if resumable}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> {canResumeConversation(backend, capabilities) ? "Start again" : "Start a new agent here"}{/if}
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
               </div>

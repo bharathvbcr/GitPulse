@@ -2352,6 +2352,31 @@
         }
       }
     },
+    "mavi_ttft": {
+      "commit": "af9ce086abae19c232dc9c8e2801e4885975f28c",
+      "smoke": false,
+      "cpu_count": 4,
+      "load1": 2.37,
+      "rows": {
+        "burst_coalescing_32_deltas": {
+          "n": 7,
+          "time_gated": false,
+          "min_ns": 40365677,
+          "counters": {
+            "tokens": 32
+          }
+        },
+        "first_token_flush_latency": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 40159299,
+          "counters": {
+            "tokens": 1,
+            "turns": 1
+          }
+        }
+      }
+    },
     "mcp_protocol": {
       "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
