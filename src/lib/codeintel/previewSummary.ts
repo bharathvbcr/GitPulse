@@ -60,6 +60,8 @@ export interface PreviewCommitSummary {
   brokenCallerTotal: number;
   filesWithBreaks: number;
   claimCleanCount: number;
+  /** Every staged file was previewed to the end and came back clean: the only state that may look green. */
+  claimClean: boolean;
   cancelled: boolean;
   outcomeReason: string | null;
   files: PreviewFileHonesty[];
@@ -331,6 +333,15 @@ export function summarizePreview(
     brokenCallerTotal,
     filesWithBreaks,
     claimCleanCount,
+    // Counted against the staged set, not the files that came back: a canceled
+    // or capped batch can return only clean files.
+    claimClean:
+      files.length > 0 &&
+      claimCleanCount === files.length &&
+      filesOmitted === 0 &&
+      filesTotal <= files.length &&
+      !opts.cancelled &&
+      !opts.reason,
     cancelled: Boolean(opts.cancelled),
     outcomeReason: opts.reason ?? null,
     files: honesty,

@@ -237,5 +237,15 @@ describe("previewSummary honesty", () => {
     const summary = summarizePreview([file], { filesOmitted: 4, filesTotal: 20 });
     expect(summary.headline).toContain("4 of 20");
     expect(summary.headline).toContain("not a clean bill of health");
+
+    // The one file that came back is clean. Only the whole staged set, previewed
+    // to the end, may look it.
+    expect(summary.claimCleanCount).toBe(1);
+    expect(summary.claimClean).toBe(false);
+    expect(summarizePreview([file]).claimClean).toBe(true);
+    expect(summarizePreview([file], { cancelled: true }).claimClean).toBe(false);
+    expect(summarizePreview([file], { filesTotal: 2 }).claimClean).toBe(false);
+    expect(summarizePreview([file], { reason: "stopped" }).claimClean).toBe(false);
+    expect(summarizePreview([]).claimClean).toBe(false);
   });
 });
