@@ -97,6 +97,8 @@ fn run_graph_pipeline(repo_path: &str, limit: usize) -> Result<(usize, bool, usi
         boundary_active_lanes: Vec::new(),
         boundary_active_lane_colors: Vec::new(),
         crossing_edges: Vec::new(),
+        commit_graph_state: None,
+        provisional: false,
     };
     let wire_bytes = encode_solved_graph_binary(&solved, &meta).len();
     Ok((rows, has_more, wire_bytes))

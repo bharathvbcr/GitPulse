@@ -289,10 +289,9 @@ pub(super) fn view_key_with_options(
         ref_scope == RefScope::All,
         coarsen_mode,
         canonical_spans,
-        bounds.max_refs,
-        &bounds.pinned_refs,
-        collapse.enabled,
-        &collapse.expanded_runs,
+        // Grouped: a tuple of more than twelve has no `Hash`.
+        (bounds.max_refs, &bounds.pinned_refs),
+        (collapse.enabled, &collapse.expanded_runs),
         graph_order,
         lane_layout,
         provisional,

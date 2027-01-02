@@ -1146,7 +1146,7 @@ pub async fn cmd_github_pr_create_check(
                         &crate::github::PrCreateGate {
                             head_ref: Some(&branch),
                             base_ref: base,
-                            base_source: if base_is_pushed {
+                            base_source: if base_remote.is_some() {
                                 BaseSource::Local
                             } else {
                                 BaseSource::Read
