@@ -138,6 +138,10 @@ const LIST: Record<string, Row[]> = {
     ["commit_lane_leftovers", "plain_args", 2, "own", "git add, then git commit --only."],
     ["delete_winner_branch", "plain_line", 1, "own", "git branch -d or -D."],
   ],
+  "daemon/handlers.rs": [
+    ["handle_campaign_start", "HostRoute::Unmarked", 1, "unrouted", "Headless daemon campaign start/resume has no GUI window route by decision; explicit human consent is enforced via CampaignConsent."],
+    ["handle_campaign_land", "HostRoute::Unmarked", 1, "unrouted", "Headless daemon campaign landing has no GUI window route by decision; explicit human consent is enforced via CampaignConsent."],
+  ],
   "engine/deadbranch.rs": [
     ["restore_backup_with_gate", "plain_line", 1, "own", "git branch for each branch in the backup."],
   ],

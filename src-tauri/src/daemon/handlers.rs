@@ -7,16 +7,26 @@
 #[cfg(unix)]
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
-    clamp_timeout_ms, BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams,
-    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    clamp_timeout_ms, BestOfNRaceParams, CampaignCancelParams, CampaignCreateParams,
+    CampaignLandParams, CampaignStartParams, CampaignStatusParams, CodeintelImpactParams,
+    CodeintelSearchParams, DaemonCapabilities, HandshakeParams, HandshakeResult,
+    HostPressureSummary, PingResult, PtydAvailability, PtydSessionsResult, RepoParams, RpcError,
+    RpcRequest, RpcResponse, ToolAvailability, WorktreesResult, PROTOCOL_VERSION,
+    SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
+use crate::campaigns::runner::{
+    shared_campaign_runner, CampaignConsent, CampaignLaunch, CampaignNodeLauncher, CampaignRunner,
+    HeadlessCampaignLauncher,
+};
+use crate::campaigns::{
+    create_campaign, list_supervisor_records, load_supervisor, to_dag_view, CampaignDagView,
+};
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
 use crate::engine::best_of_n::{person_only_race_refusal, BestOfNCoordinator, BestOfNRaceView};
 use crate::engine::git_cli::validate_repo;
 use crate::engine::worktree;
+use crate::harness::HostRoute;
 use crate::insights;
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::procguard::sandbox::probe_sandbox_support;
@@ -70,6 +80,7 @@ pub(crate) fn dispatch_request(
         "daemon.ping" => handle_ping(started),
         "daemon.capabilities" => Ok(json!(collect_capabilities(config))),
         "daemon.shutdown" => {
+            campaign_runner_for(config).shut_down();
             should_exit = true;
             Ok(json!({ "ok": true, "shutting_down": true }))
         }
@@ -80,6 +91,13 @@ pub(crate) fn dispatch_request(
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
         "best_of_n.list" => handle_best_of_n_list(req.params, config),
         "best_of_n.compare" => handle_best_of_n_compare(req.params, config),
+        "campaign.create" => handle_campaign_create(req.params, config),
+        "campaign.list" => handle_campaign_list(req.params, config),
+        "campaign.status" => handle_campaign_status(req.params, config),
+        "campaign.start" => handle_campaign_start(req.params, config, false),
+        "campaign.resume" => handle_campaign_start(req.params, config, true),
+        "campaign.cancel" => handle_campaign_cancel(req.params, config),
+        "campaign.land" => handle_campaign_land(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -609,6 +627,124 @@ fn level_str(level: sysload::Level) -> String {
         sysload::Level::Warn => "warn".to_string(),
         sysload::Level::Critical => "critical".to_string(),
     }
+}
+
+fn campaign_runner_for(config: &DaemonConfig) -> std::sync::Arc<CampaignRunner> {
+    config
+        .campaign_runner
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::clone(shared_campaign_runner()))
+}
+
+fn campaign_launcher_for(config: &DaemonConfig) -> std::sync::Arc<dyn CampaignNodeLauncher> {
+    config
+        .campaign_launcher
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(HeadlessCampaignLauncher::new()))
+}
+
+fn campaign_view_for(
+    runner: &CampaignRunner,
+    sup: &crate::campaigns::CampaignDagSupervisor,
+) -> CampaignDagView {
+    let live = runner.is_live(&sup.dag.repo_path, &sup.dag.id);
+    to_dag_view(sup, live)
+}
+
+fn handle_campaign_create(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: CampaignCreateParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let sup = create_campaign(&repo_str, req.title, req.max_parallel, req.nodes)
+        .map_err(command_error_to_rpc)?;
+    let runner = campaign_runner_for(config);
+    serde_json::to_value(campaign_view_for(&runner, &sup))
+        .map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_campaign_list(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RepoParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let sups =
+        list_supervisor_records(&repo_str).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let runner = campaign_runner_for(config);
+    let views: Vec<CampaignDagView> = sups
+        .iter()
+        .map(|sup| campaign_view_for(&runner, sup))
+        .collect();
+    serde_json::to_value(views).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_campaign_status(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: CampaignStatusParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let sup = load_supervisor(&repo_str, &req.campaign_id)
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?
+        .ok_or_else(|| {
+            RpcError::invalid_params(format!("campaign not found: {}", req.campaign_id))
+        })?;
+    let runner = campaign_runner_for(config);
+    serde_json::to_value(campaign_view_for(&runner, &sup))
+        .map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_campaign_start(
+    params: Value,
+    config: &DaemonConfig,
+    resume: bool,
+) -> Result<Value, RpcError> {
+    let req: CampaignStartParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let consent =
+        CampaignConsent::from_acknowledgement(req.acknowledged).map_err(command_error_to_rpc)?;
+    let runner = campaign_runner_for(config);
+    let launch = CampaignLaunch {
+        launcher: campaign_launcher_for(config),
+        consent,
+        route: HostRoute::Unmarked,
+    };
+    let sup = if resume {
+        runner.resume_campaign(&repo_str, &req.campaign_id, &req.agreed, launch)
+    } else {
+        runner.start_campaign(&repo_str, &req.campaign_id, &req.agreed, launch)
+    }
+    .map_err(command_error_to_rpc)?;
+    serde_json::to_value(campaign_view_for(&runner, &sup))
+        .map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_campaign_cancel(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: CampaignCancelParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let runner = campaign_runner_for(config);
+    let sup = runner
+        .cancel_node(
+            &repo_str,
+            &req.campaign_id,
+            req.node_id.as_deref(),
+            req.reason,
+        )
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(campaign_view_for(&runner, &sup))
+        .map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_campaign_land(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: CampaignLandParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let _consent =
+        CampaignConsent::from_acknowledgement(req.acknowledged).map_err(command_error_to_rpc)?;
+    let runner = campaign_runner_for(config);
+    let sup = runner
+        .land_campaign(&repo_str, &req.campaign_id, HostRoute::Unmarked)
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(campaign_view_for(&runner, &sup))
+        .map_err(|e| RpcError::internal(e.to_string()))
 }
 
 #[cfg(test)]

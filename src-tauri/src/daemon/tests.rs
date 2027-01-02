@@ -158,6 +158,7 @@ fn round_trip_handshake_capabilities_and_all_rpc_methods() {
         default_repo: Some(PathBuf::from(&repo)),
         ptyd_dir: Some(ptyd_dir),
         max_frame_bytes: MAX_FRAME_BYTES,
+        ..Default::default()
     };
 
     let reqs = vec![
@@ -243,6 +244,7 @@ fn rejects_malformed_oversized_unknown_method_and_protocol_mismatch_without_cras
         default_repo: None,
         ptyd_dir: None,
         max_frame_bytes: 256,
+        ..Default::default()
     };
 
     let oversized = "x".repeat(300);
@@ -330,4 +332,172 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
         responses[3].error.as_ref().unwrap().kind,
         "path_traversal_refused"
     );
+}
+
+#[test]
+fn campaign_rpc_lifecycle_enforces_consent_and_runs_diamond_dag() {
+    use crate::campaigns::{
+        AgreedCampaign, CampaignAgentRun, CampaignDagView, CampaignNodeLaunchRequest,
+        CampaignNodeLauncher, CampaignRunner, NodeRole,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct MockLauncher;
+    impl CampaignNodeLauncher for MockLauncher {
+        fn run(
+            &self,
+            req: CampaignNodeLaunchRequest,
+            _limit: Duration,
+            _cancel: &AtomicBool,
+        ) -> CampaignAgentRun {
+            let wt = std::path::Path::new(&req.worktree_path);
+            let reply = match req.role {
+                NodeRole::Author => {
+                    std::fs::write(wt.join(format!("{}.txt", req.node_id)), "ok\n").unwrap();
+                    "Implemented.".to_string()
+                }
+                NodeRole::Verifier => {
+                    let head = crate::engine::git_cli::git_text(wt, &["rev-parse", "HEAD"])
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    format!("Verified.\nVERDICT: PASS {head}")
+                }
+            };
+            CampaignAgentRun {
+                reply: Ok(reply),
+                still_running: None,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    std::fs::create_dir_all(repo_dir.join(".waylode")).unwrap();
+    std::fs::write(
+        repo_dir.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+    )
+    .unwrap();
+    let repo = trust_repo(&repo_dir);
+
+    let runner = Arc::new(CampaignRunner::new());
+    let cfg = DaemonConfig {
+        default_repo: Some(std::path::PathBuf::from(&repo)),
+        campaign_runner: Some(Arc::clone(&runner)),
+        campaign_launcher: Some(Arc::new(MockLauncher)),
+        ..DaemonConfig::default()
+    };
+
+    // 1. Create a diamond campaign via daemon RPC.
+    let create_req = serde_json::json!({
+        "id": 1,
+        "method": "campaign.create",
+        "params": {
+            "repo_path": repo,
+            "title": "Daemon Diamond",
+            "max_parallel": 2,
+            "nodes": [
+                { "id": "a1", "title": "Author 1", "depends_on": [], "launcher": "claude", "role": "author" },
+                { "id": "a2", "title": "Author 2", "depends_on": [], "launcher": "claude", "role": "author" },
+                { "id": "verify", "title": "Verify", "depends_on": ["a1", "a2"], "launcher": "codex", "role": "verifier" }
+            ]
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[create_req], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    let created: CampaignDagView =
+        serde_json::from_value(resps[0].result.clone().unwrap()).unwrap();
+    assert_eq!(created.status, "pending");
+
+    // 2. List & status.
+    let list_status = round_trip_lines(
+        &[
+            serde_json::json!({ "id": 2, "method": "campaign.list", "params": { "repo_path": repo } }).to_string(),
+            serde_json::json!({ "id": 3, "method": "campaign.status", "params": { "repo_path": repo, "campaign_id": created.id } }).to_string(),
+        ],
+        &cfg,
+    );
+    assert_eq!(
+        list_status[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(list_status[1].result.as_ref().unwrap()["id"], created.id);
+
+    // 3. Start without consent is refused.
+    let agreed = AgreedCampaign::of(&created);
+    let unconsented_start = serde_json::json!({
+        "id": 4,
+        "method": "campaign.start",
+        "params": {
+            "repo_path": repo,
+            "campaign_id": created.id,
+            "agreed": agreed,
+            "acknowledged": false
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[unconsented_start], &cfg);
+    assert!(resps[0].error.is_some(), "start without consent must fail");
+
+    // 4. Start with consent runs to verified.
+    let consented_start = serde_json::json!({
+        "id": 5,
+        "method": "campaign.start",
+        "params": {
+            "repo_path": repo,
+            "campaign_id": created.id,
+            "agreed": agreed,
+            "acknowledged": true
+        }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[consented_start], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+
+    crate::test_support::env::wait_until(Duration::from_secs(30), || {
+        !runner.is_live(&repo, &created.id)
+    });
+
+    let status_after = round_trip_lines(
+        &[serde_json::json!({ "id": 6, "method": "campaign.status", "params": { "repo_path": repo, "campaign_id": created.id } }).to_string()],
+        &cfg,
+    );
+    assert_eq!(
+        status_after[0].result.as_ref().unwrap()["status"],
+        "verified"
+    );
+
+    // 5. Land without consent is refused; land with consent succeeds.
+    let unconsented_land = serde_json::json!({
+        "id": 7,
+        "method": "campaign.land",
+        "params": { "repo_path": repo, "campaign_id": created.id, "acknowledged": false }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[unconsented_land], &cfg);
+    assert!(resps[0].error.is_some(), "land without consent must fail");
+
+    let consented_land = serde_json::json!({
+        "id": 8,
+        "method": "campaign.land",
+        "params": { "repo_path": repo, "campaign_id": created.id, "acknowledged": true }
+    })
+    .to_string();
+    let resps = round_trip_lines(&[consented_land], &cfg);
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    assert_eq!(resps[0].result.as_ref().unwrap()["status"], "landed");
+    assert!(std::path::Path::new(&repo).join("a1.txt").exists());
+    assert!(std::path::Path::new(&repo).join("a2.txt").exists());
 }

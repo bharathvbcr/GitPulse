@@ -19,11 +19,12 @@ mod tests;
 pub use client::{call_daemon_rpc, default_socket_path, resolve_socket_path, DAEMON_SOCKET_ENV};
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
-    BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    BestOfNRaceParams, CampaignCancelParams, CampaignCreateParams, CampaignLandParams,
+    CampaignStartParams, CampaignStatusParams, CodeintelImpactParams, CodeintelSearchParams,
+    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary,
+    PingResult, PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest,
+    RpcResponse, ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES,
+    MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 
 use crate::ndjson::{read_frame, FrameError};
@@ -33,7 +34,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 /// Runtime configuration for a headless workspace daemon instance.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DaemonConfig {
     /// Optional default repository root (`--repo <path>`), validated at startup.
     pub default_repo: Option<PathBuf>,
@@ -41,6 +42,22 @@ pub struct DaemonConfig {
     pub ptyd_dir: Option<PathBuf>,
     /// Maximum frame size in bytes (defaults to [`MAX_FRAME_BYTES`]).
     pub max_frame_bytes: usize,
+    /// Optional campaign runner override (defaults to [`crate::campaigns::shared_campaign_runner`]).
+    pub campaign_runner: Option<std::sync::Arc<crate::campaigns::CampaignRunner>>,
+    /// Optional headless campaign node launcher override (defaults to [`crate::campaigns::HeadlessCampaignLauncher`]).
+    pub campaign_launcher: Option<std::sync::Arc<dyn crate::campaigns::CampaignNodeLauncher>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("default_repo", &self.default_repo)
+            .field("ptyd_dir", &self.ptyd_dir)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("has_campaign_runner", &self.campaign_runner.is_some())
+            .field("has_campaign_launcher", &self.campaign_launcher.is_some())
+            .finish()
+    }
 }
 
 impl DaemonConfig {
@@ -49,6 +66,8 @@ impl DaemonConfig {
             default_repo,
             ptyd_dir: None,
             max_frame_bytes: MAX_FRAME_BYTES,
+            campaign_runner: None,
+            campaign_launcher: None,
         }
     }
 }
