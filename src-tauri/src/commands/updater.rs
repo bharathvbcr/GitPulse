@@ -51,38 +51,10 @@ fn current_install_kind() -> InstallKind {
 pub(crate) fn collect_busy_workload_snapshot(
     terminal_sessions: Option<&crate::terminal::TerminalSessions>,
 ) -> BusyWorkloadSnapshot {
-    let config_dir = crate::path_layout::config_dir();
-
-    #[cfg(unix)]
-    let active_build_leases = config_dir.as_deref().map_or(0, |dir| {
-        crate::sysload::lease::Dir::open(&crate::sysload::lease::lease_dir(dir)).map_or(
-            0,
-            |lease_dir| {
-                lease_dir
-                    .board(&crate::sysload::lease::Own::default())
-                    .occupied()
-            },
-        )
-    });
-    #[cfg(not(unix))]
-    let active_build_leases = 0;
-
-    let active_agent_runs = config_dir.as_deref().map_or(0, |dir| {
-        usize::from(crate::sysload::sampler::active_agent_work_present(dir))
-    });
-
-    let active_git_mutations = crate::engine::git_writer::active_git_mutation_count();
-
     let ptyd_preserved_terminals = terminal_sessions
         .and_then(|sessions| crate::terminal::list_sessions(sessions).ok())
         .map_or(0, |list| list.len());
-
-    BusyWorkloadSnapshot {
-        active_build_leases,
-        active_agent_runs,
-        active_git_mutations,
-        ptyd_preserved_terminals,
-    }
+    crate::desktop::updater::collect_host_busy_workload_snapshot(ptyd_preserved_terminals)
 }
 
 fn resolve_cached_staging_target(

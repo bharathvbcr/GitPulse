@@ -16,13 +16,17 @@ pub mod ptyd_handoff;
 #[cfg(test)]
 mod tests;
 
-pub use client::{call_daemon_rpc, default_socket_path, resolve_socket_path, DAEMON_SOCKET_ENV};
+pub use client::{
+    call_daemon_rpc, call_daemon_rpc_structured, default_socket_path, resolve_socket_path,
+    DaemonRpcError, DAEMON_SOCKET_ENV,
+};
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS,
+    DaemonLifecyclePhase, DaemonWorkloadStatusResult, HandshakeParams, HandshakeResult,
+    HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability, PtydSessionsResult,
+    RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability, UpdaterApplyStagedParams,
+    UpdaterApplyStagedResult, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS,
     MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 
@@ -30,7 +34,244 @@ use crate::ndjson::{read_frame, FrameError};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Exit code emitted when `wayloded --listen` completes a staged suite update
+/// under systemd supervision so systemd restarts the unit onto the swapped binary.
+pub const SYSTEMD_UPDATE_RESTART_EXIT_CODE: i32 = 75;
+
+/// Returns `true` when the current `wayloded` process appears to be supervised
+/// by systemd (`NOTIFY_SOCKET` or `INVOCATION_ID` present in the environment).
+pub fn is_systemd_supervised() -> bool {
+    std::env::var_os("NOTIFY_SOCKET").is_some() || std::env::var_os("INVOCATION_ID").is_some()
+}
+
+/// Transport carrying NDJSON JSON-RPC frames into `wayloded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonTransport {
+    UnixSocket,
+    Stdio,
+}
+
+/// Details needed to self-exec onto the swapped `wayloded` binary after a
+/// verified `updater.apply_staged` completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRestart {
+    pub binary_path: PathBuf,
+    pub target_version: String,
+}
+
+/// Outcome returned when `serve_unix_socket_with_outcome` exits cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonServeOutcome {
+    Shutdown,
+    Restart(PendingRestart),
+}
+
+struct LifecycleInner {
+    phase: DaemonLifecyclePhase,
+    active_rpcs: usize,
+    shutdown_requested: bool,
+    pending_restart: Option<PendingRestart>,
+}
+
+/// Shared lifecycle coordinator for `wayloded` that tracks in-flight RPC
+/// handlers, blocks new non-status requests while draining, and serializes
+/// `updater.apply_staged` against concurrent daemon work.
+pub struct DaemonLifecycle {
+    inner: Mutex<LifecycleInner>,
+    idle_cv: Condvar,
+}
+
+impl Default for DaemonLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DaemonLifecycle {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(LifecycleInner {
+                phase: DaemonLifecyclePhase::Running,
+                active_rpcs: 0,
+                shutdown_requested: false,
+                pending_restart: None,
+            }),
+            idle_cv: Condvar::new(),
+        }
+    }
+
+    pub fn phase(&self) -> DaemonLifecyclePhase {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .phase
+    }
+
+    pub fn active_rpcs(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_rpcs
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown_requested
+    }
+
+    pub fn request_shutdown(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.shutdown_requested = true;
+    }
+
+    pub fn take_pending_restart(&self) -> Option<PendingRestart> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_restart
+            .take()
+    }
+
+    /// Returns `true` for lightweight read-only status probes that remain
+    /// responsive while the daemon is draining for an update.
+    pub fn is_allowed_while_draining(method: &str) -> bool {
+        matches!(
+            method,
+            "daemon.ping" | "daemon.capabilities" | "daemon.handshake" | "daemon.workload_status"
+        )
+    }
+
+    /// Registers an active RPC handler. While the daemon is `Draining` or
+    /// `ApplyingUpdate`, all non-status/mutating requests are refused with
+    /// [`RpcError::daemon_draining`].
+    pub fn try_enter_rpc(
+        self: &Arc<Self>,
+        method: &str,
+    ) -> Result<Option<ActiveRpcGuard>, RpcError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if Self::is_allowed_while_draining(method) {
+            return Ok(None);
+        }
+        if guard.phase != DaemonLifecyclePhase::Running {
+            return Err(RpcError::daemon_draining(format!(
+                "wayloded is {:?} for a staged update; refusing '{method}'",
+                guard.phase
+            )));
+        }
+        guard.active_rpcs += 1;
+        Ok(Some(ActiveRpcGuard {
+            lifecycle: Arc::clone(self),
+        }))
+    }
+
+    /// Transitions `Running -> Draining` atomically. Dropping the returned
+    /// [`DrainGuard`] restores `Running` unless [`DrainGuard::commit_restart`]
+    /// is called after a verified swap.
+    pub fn begin_drain(self: &Arc<Self>) -> Result<DrainGuard, RpcError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.phase != DaemonLifecyclePhase::Running {
+            return Err(RpcError::daemon_draining(format!(
+                "wayloded is already {:?}; refusing concurrent update apply",
+                guard.phase
+            )));
+        }
+        guard.phase = DaemonLifecyclePhase::Draining;
+        Ok(DrainGuard {
+            lifecycle: Arc::clone(self),
+            committed: false,
+        })
+    }
+
+    /// Waits up to `timeout` for all tracked in-flight RPC handlers to finish.
+    pub fn wait_for_idle(&self, timeout: Duration) -> Result<(), usize> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        while guard.active_rpcs > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(guard.active_rpcs);
+            };
+            if remaining.is_zero() {
+                return Err(guard.active_rpcs);
+            }
+            let (next_guard, wait_res) = self
+                .idle_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            if wait_res.timed_out() && guard.active_rpcs > 0 {
+                return Err(guard.active_rpcs);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RAII guard for a tracked in-flight RPC handler.
+pub struct ActiveRpcGuard {
+    lifecycle: Arc<DaemonLifecycle>,
+}
+
+impl Drop for ActiveRpcGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.active_rpcs = guard.active_rpcs.saturating_sub(1);
+        if guard.active_rpcs == 0 {
+            self.lifecycle.idle_cv.notify_all();
+        }
+    }
+}
+
+/// RAII guard for `Draining -> ApplyingUpdate` transitions; restores `Running`
+/// on drop if the update was deferred, refused, or rolled back.
+pub struct DrainGuard {
+    lifecycle: Arc<DaemonLifecycle>,
+    committed: bool,
+}
+
+impl DrainGuard {
+    pub fn enter_applying_update(&self) {
+        let mut guard = self
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.phase = DaemonLifecyclePhase::ApplyingUpdate;
+    }
+
+    pub fn commit_restart(&mut self, pending: PendingRestart) {
+        let mut guard = self
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.pending_restart = Some(pending);
+        guard.shutdown_requested = true;
+        self.committed = true;
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self
+                .lifecycle
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.phase = DaemonLifecyclePhase::Running;
+            self.lifecycle.idle_cv.notify_all();
+        }
+    }
+}
 
 /// Runtime configuration for a headless workspace daemon instance.
 #[derive(Debug, Clone, Default)]
@@ -62,9 +303,30 @@ pub fn serve_unix_socket(
     socket_path: &std::path::Path,
     config: DaemonConfig,
 ) -> Result<(), String> {
+    let _ = serve_unix_socket_with_outcome(socket_path, config)?;
+    Ok(())
+}
+
+/// Runs the Unix socket RPC server and returns whether it exited due to a
+/// normal shutdown or a verified `updater.apply_staged` self-restart.
+#[cfg(unix)]
+pub fn serve_unix_socket_with_outcome(
+    socket_path: &std::path::Path,
+    config: DaemonConfig,
+) -> Result<DaemonServeOutcome, String> {
+    let lifecycle = Arc::new(DaemonLifecycle::new());
+    serve_unix_socket_with_lifecycle(socket_path, config, lifecycle)
+}
+
+/// Runs the Unix socket RPC server with an explicit [`DaemonLifecycle`]
+/// instance (allowing tests to observe or coordinate lifecycle state directly).
+#[cfg(unix)]
+pub fn serve_unix_socket_with_lifecycle(
+    socket_path: &std::path::Path,
+    config: DaemonConfig,
+    lifecycle: Arc<DaemonLifecycle>,
+) -> Result<DaemonServeOutcome, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
 
     let listener = crate::local_socket::bind_private(socket_path, "wayloded RPC socket")?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -95,6 +357,7 @@ pub fn serve_unix_socket(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let cfg = config.clone();
                 let flag = Arc::clone(&shutdown);
+                let lc = Arc::clone(&lifecycle);
                 let _ = crate::supervisor::spawn_one_of_many(
                     "wayloded-rpc-conn",
                     "wayloded-rpc-conn",
@@ -104,7 +367,14 @@ pub fn serve_unix_socket(
                         };
                         let reader = BufReader::new(stream);
                         let writer = BufWriter::new(writer_stream);
-                        if let Ok(exited_by_shutdown) = serve_streams_inner(reader, writer, &cfg) {
+                        let res = serve_streams_inner(
+                            reader,
+                            writer,
+                            &cfg,
+                            &lc,
+                            DaemonTransport::UnixSocket,
+                        );
+                        if let Ok(exited_by_shutdown) = res {
                             if exited_by_shutdown {
                                 flag.store(true, Ordering::Release);
                             }
@@ -121,8 +391,13 @@ pub fn serve_unix_socket(
         }
     }
 
+    drop(listener);
     let _ = std::fs::remove_file(socket_path);
-    Ok(())
+    if let Some(pending) = lifecycle.take_pending_restart() {
+        Ok(DaemonServeOutcome::Restart(pending))
+    } else {
+        Ok(DaemonServeOutcome::Shutdown)
+    }
 }
 
 /// Runs the NDJSON JSON-RPC server over the process's stdin and stdout until EOF
@@ -145,7 +420,8 @@ pub fn serve_streams<R: BufRead, W: Write>(
     writer: W,
     config: &DaemonConfig,
 ) -> Result<(), String> {
-    let _ = serve_streams_inner(reader, writer, config)?;
+    let lifecycle = Arc::new(DaemonLifecycle::new());
+    let _ = serve_streams_inner(reader, writer, config, &lifecycle, DaemonTransport::Stdio)?;
     Ok(())
 }
 
@@ -153,6 +429,8 @@ fn serve_streams_inner<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     config: &DaemonConfig,
+    lifecycle: &Arc<DaemonLifecycle>,
+    transport: DaemonTransport,
 ) -> Result<bool, String> {
     let started = Instant::now();
     let max_bytes = if config.max_frame_bytes == 0 {
@@ -204,7 +482,7 @@ fn serve_streams_inner<R: BufRead, W: Write>(
             }
         };
 
-        let outcome = handlers::dispatch_request(request, config, started);
+        let outcome = handlers::dispatch_request(request, config, started, lifecycle, transport);
         write_response(&mut writer, &outcome.response)?;
         if outcome.should_exit {
             return Ok(true);

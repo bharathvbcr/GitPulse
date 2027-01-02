@@ -331,3 +331,135 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
         "path_traversal_refused"
     );
 }
+
+#[test]
+fn daemon_workload_status_and_stdio_refusal_of_apply_staged() {
+    let cfg = DaemonConfig::default();
+    let lines = vec![
+        serde_json::json!({ "id": 1, "method": "daemon.workload_status", "params": {} })
+            .to_string(),
+        serde_json::json!({
+            "id": 2,
+            "method": "updater.apply_staged",
+            "params": {
+                "staged": {
+                    "version": "9.9.9",
+                    "channel": "oss-stable",
+                    "platform": "linux-x86_64-headless-suite",
+                    "file_name": "suite.tar.gz",
+                    "sha256": "0000",
+                    "signature": "sig",
+                    "staged_path": "/tmp/suite.tar.gz",
+                    "size_bytes": 10,
+                    "staged_at_unix": 0,
+                    "is_downgrade": false
+                },
+                "install_target": "/tmp/bin",
+                "force": false
+            }
+        })
+        .to_string(),
+    ];
+
+    let responses = round_trip_lines(&lines, &cfg);
+    assert_eq!(responses.len(), 2, "{responses:?}");
+
+    let status: DaemonWorkloadStatusResult =
+        serde_json::from_value(responses[0].result.clone().unwrap()).unwrap();
+    assert_eq!(status.phase, DaemonLifecyclePhase::Running);
+    assert_eq!(status.active_rpcs, 0);
+
+    let err = responses[1]
+        .error
+        .as_ref()
+        .expect("stdio must refuse apply_staged");
+    assert_eq!(err.kind, "unsupported_transport");
+}
+
+#[test]
+fn daemon_lifecycle_blocks_mutating_work_while_draining_and_restores_running_on_abort() {
+    let lc = Arc::new(DaemonLifecycle::new());
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+
+    let active = lc
+        .try_enter_rpc("workspace.worktrees")
+        .expect("enter while Running")
+        .expect("tracked RPC guard");
+    assert_eq!(lc.active_rpcs(), 1);
+
+    let drain = lc.begin_drain().expect("begin drain");
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Draining);
+
+    // Non-status RPCs are refused while draining.
+    let refused = lc.try_enter_rpc("workspace.worktrees");
+    assert!(refused.is_err());
+    assert_eq!(refused.err().unwrap().kind, "daemon_draining");
+
+    // Status probes remain allowed while draining.
+    assert!(lc.try_enter_rpc("daemon.ping").unwrap().is_none());
+    assert!(lc
+        .try_enter_rpc("daemon.workload_status")
+        .unwrap()
+        .is_none());
+
+    // Wait times out while active RPC is still held.
+    assert_eq!(lc.wait_for_idle(Duration::from_millis(30)), Err(1));
+
+    // Dropping the active RPC lets wait_for_idle succeed immediately.
+    drop(active);
+    assert_eq!(lc.wait_for_idle(Duration::from_millis(200)), Ok(()));
+
+    // Transition to ApplyingUpdate, then drop DrainGuard without commit -> restores Running.
+    drain.enter_applying_update();
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::ApplyingUpdate);
+    drop(drain);
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+}
+
+#[test]
+fn updater_apply_staged_enforces_disabled_enterprise_policy_even_with_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_dir = tmp.path().join("managed-policy");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("policy.json"),
+        r#"{"updates_disabled": true}"#,
+    )
+    .unwrap();
+    let _policy_guard = crate::enterprise_policy::test_managed::override_dir(&policy_dir);
+
+    let lc = Arc::new(DaemonLifecycle::new());
+    let cfg = DaemonConfig::default();
+    let req = RpcRequest {
+        protocol: Some(PROTOCOL_VERSION.to_string()),
+        id: serde_json::json!(1),
+        method: "updater.apply_staged".to_string(),
+        params: serde_json::json!({
+            "staged": {
+                "version": "9.9.9",
+                "channel": "oss-stable",
+                "platform": "linux-x86_64-headless-suite",
+                "file_name": "suite.tar.gz",
+                "sha256": "0000",
+                "signature": "sig",
+                "staged_path": "/tmp/suite.tar.gz",
+                "size_bytes": 10,
+                "staged_at_unix": 0,
+                "is_downgrade": false
+            },
+            "install_target": tmp.path().join("bin").to_string_lossy(),
+            "force": true
+        }),
+        timeout_ms: None,
+    };
+
+    let outcome =
+        handlers::dispatch_request(req, &cfg, Instant::now(), &lc, DaemonTransport::UnixSocket);
+    assert!(!outcome.should_exit);
+    let err = outcome
+        .response
+        .error
+        .expect("disabled enterprise policy must fail closed even with force=true");
+    assert_eq!(err.kind, "disabled_by_policy");
+    assert_eq!(lc.phase(), DaemonLifecyclePhase::Running);
+}
