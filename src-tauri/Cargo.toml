@@ -836,6 +836,11 @@ name = "mavi_ttft"
 harness = false
 test = false
 
+[[bench]]
+name = "browser_reachability"
+harness = false
+test = false
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"
