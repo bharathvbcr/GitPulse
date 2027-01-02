@@ -22,7 +22,8 @@
 <script lang="ts">
   import { keyedList } from "../ui/eachKeys";
   import { SvelteSet } from "svelte/reactivity";
-  import { tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { registerViewScope } from "../keyboard/viewDispatcher";
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -479,6 +480,46 @@
     row?.focus({ preventScroll: true });
   }
 
+  function stepFocusedPr(delta: 1 | -1): boolean {
+    if (visiblePrs.length === 0) return false;
+    const idx = focusedPrNumber === null
+      ? -1
+      : visiblePrs.findIndex((pr) => pr.number === focusedPrNumber);
+    const nextIdx =
+      delta === 1
+        ? idx < 0
+          ? 0
+          : Math.min(idx + 1, visiblePrs.length - 1)
+        : idx < 0
+          ? visiblePrs.length - 1
+          : Math.max(idx - 1, 0);
+    const nextNum = visiblePrs[nextIdx]?.number ?? null;
+    if (nextNum !== null) {
+      focusedPrNumber = nextNum;
+      focusPrRowElement(nextNum);
+    }
+    return true;
+  }
+
+  onMount(() =>
+    registerViewScope({
+      scope: "view:github",
+      getRoot: () => panelRoot,
+      isActive: () => panelActive && prViewMode === "repo",
+      requireTargetInRoot: true,
+      allowBodyTarget: true,
+      handlers: {
+        "github.focus_filter": () => {
+          prFilterInput?.focus();
+          prFilterInput?.select();
+          return true;
+        },
+        "github.next_pr": () => stepFocusedPr(1),
+        "github.prev_pr": () => stepFocusedPr(-1),
+      },
+    }),
+  );
+
   function handlePrListKeydown(e: KeyboardEvent) {
     if (!panelActive || prViewMode !== "repo") return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -512,35 +553,6 @@
     }
 
     if (isEditable) return;
-
-    if (e.key === "/") {
-      e.preventDefault();
-      prFilterInput?.focus();
-      prFilterInput?.select();
-      return;
-    }
-
-    if (e.key === "j" || e.key === "k") {
-      if (visiblePrs.length === 0) return;
-      e.preventDefault();
-      const idx = focusedPrNumber === null
-        ? -1
-        : visiblePrs.findIndex((pr) => pr.number === focusedPrNumber);
-      const nextIdx =
-        e.key === "j"
-          ? idx < 0
-            ? 0
-            : Math.min(idx + 1, visiblePrs.length - 1)
-          : idx < 0
-            ? visiblePrs.length - 1
-            : Math.max(idx - 1, 0);
-      const nextNum = visiblePrs[nextIdx]?.number ?? null;
-      if (nextNum !== null) {
-        focusedPrNumber = nextNum;
-        focusPrRowElement(nextNum);
-      }
-      return;
-    }
 
     // Only on the row itself: Enter on a button or link inside it is that control's.
     const row = target?.dataset.prRow;

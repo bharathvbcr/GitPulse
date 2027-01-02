@@ -206,8 +206,10 @@ describe("GitHubPanel's pull requests", () => {
     expect(source).toContain('data-testid="pr-row-checks"');
     expect(source).toContain('data-testid="pr-row-label"');
     expect(source).toContain("function handlePrListKeydown");
-    expect(source).toContain('e.key === "j" || e.key === "k"');
-    expect(source).toContain('e.key === "/"');
+    expect(source).toContain('scope: "view:github"');
+    expect(source).toContain('"github.next_pr"');
+    expect(source).toContain('"github.prev_pr"');
+    expect(source).toContain('"github.focus_filter"');
     expect(source).toContain('e.key === "Escape"');
     // Asked first: one press closes a popover in front of the list, or something in it, not both.
     expect(source).toMatch(/if \(e\.key === "Escape"\) \{\s*\/\/[^\n]*\s*if \(popoverTakesEscape\(\)\) return;/);

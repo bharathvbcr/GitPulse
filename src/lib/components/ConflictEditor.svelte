@@ -582,7 +582,8 @@
   import { currentRepoPath, repoStore, type DiffPayload } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord } from "../ui/platformCopy";
-  import { tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { registerViewScope } from "../keyboard/viewDispatcher";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import Check from "@lucide/svelte/icons/check";
@@ -1026,25 +1027,47 @@
     if (!draft || isSaving) return;
     persistChoice(null, wholeChoice === choice ? null : choice);
   }
+  onMount(() =>
+    registerViewScope({
+      scope: "view:conflicts",
+      getRoot: () => pageRoot,
+      requireTargetInRoot: true,
+      handlers: {
+        "conflicts.save": () => {
+          if (inProposalMode) return false;
+          if (canSave) void saveResolved();
+          return true;
+        },
+        "conflicts.next": (event) => {
+          if (inProposalMode) {
+            void jumpToProposalConflict(1, event.shiftKey);
+            return true;
+          }
+          void jumpToConflict(1, event.shiftKey);
+          return true;
+        },
+        "conflicts.prev": (event) => {
+          if (inProposalMode) {
+            void jumpToProposalConflict(-1, event.shiftKey);
+            return true;
+          }
+          void jumpToConflict(-1, event.shiftKey);
+          return true;
+        },
+      },
+    }),
+  );
+
   function handleKeys(event: KeyboardEvent) {
     if (event.defaultPrevented || !(event.target instanceof Node) || !pageRoot?.contains(event.target)) return;
     if (event.isComposing) return;
     const editing = event.target instanceof HTMLElement && (event.target.matches("input,textarea") || event.target.isContentEditable);
-    if (inProposalMode) {
-      if (event.altKey && !event.metaKey && !event.ctrlKey && ["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault();
-        void jumpToProposalConflict(event.key === "ArrowDown" ? 1 : -1, event.shiftKey);
-      }
-      if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
-        event.preventDefault();
-        travelProposal(event.shiftKey ? "redo" : "undo");
-      }
-      return;
+    // Textareas retain their native undo/redo; toolbar history is for choices (OS Edit shortcut).
+    if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (inProposalMode) travelProposal(event.shiftKey ? "redo" : "undo");
+      else travel(event.shiftKey ? "redo" : "undo");
     }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (canSave) void saveResolved(); }
-    if (event.altKey && !event.metaKey && !event.ctrlKey && ["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); void jumpToConflict(event.key === "ArrowDown" ? 1 : -1, event.shiftKey); }
-    // Textareas retain their native undo/redo; toolbar history is for choices.
-    if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") { event.preventDefault(); travel(event.shiftKey ? "redo" : "undo"); }
   }
   async function discardRetained(file: string) {
     const repo = $repoStore.currentPath; if (!repo || isSaving) return;

@@ -36,6 +36,7 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { getToolConfig } from "../../tools/externalTools";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import { registerViewScope } from "../../keyboard/viewDispatcher";
   import MaviMessageSearch from "./MaviMessageSearch.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
 
@@ -64,6 +65,24 @@
       (view) => maviStore.setConversationIndex(view.config?.mavi_conversation_index === true),
       () => {},
     );
+    return registerViewScope({
+      scope: "view:mavi",
+      getRoot: () => navEl,
+      isActive: () => renaming === null && flatKeys.length > 0,
+      requireTargetInRoot: true,
+      handlers: {
+        "mavi.rail_next_thread": () => {
+          const nextKey = stepRailThreadKey(flatKeys, focusedKey ?? maviStore.openKey, 1);
+          focusThreadButton(nextKey);
+          return true;
+        },
+        "mavi.rail_prev_thread": () => {
+          const nextKey = stepRailThreadKey(flatKeys, focusedKey ?? maviStore.openKey, -1);
+          focusThreadButton(nextKey);
+          return true;
+        },
+      },
+    });
   });
 
   let savedOpen = $derived(!!$currentRepoPath && maviStore.savedFor === $currentRepoPath);
@@ -106,9 +125,8 @@
       target?.tagName === "SELECT" ||
       target?.isContentEditable === true;
 
-    const lower = event.key.toLowerCase();
-    const isDown = event.key === "ArrowDown" || (!isInput && lower === "j");
-    const isUp = event.key === "ArrowUp" || (!isInput && lower === "k");
+    const isDown = event.key === "ArrowDown";
+    const isUp = event.key === "ArrowUp";
 
     if (isDown || isUp) {
       if (flatKeys.length === 0) return;

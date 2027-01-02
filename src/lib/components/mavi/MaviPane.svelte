@@ -81,7 +81,7 @@
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { isCommitSearchChord } from "../../views/commitFilter";
+  import { registerViewScope } from "../../keyboard/viewDispatcher";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -738,21 +738,6 @@
     }
   }
 
-  /**
-   * ⌘F with this pane in use finds in its conversation. Heard on the document,
-   * before the app's window handler gives the chord to the view bar's field,
-   * which keeps it everywhere else.
-   */
-  function onFindChord(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || !isCommitSearchChord(event)) return;
-    if (!focused || showNew || !timelineRef || !reachesReader(paneEl)) return;
-    const target = event.target;
-    const inPane = target instanceof Node && paneEl?.contains(target) === true;
-    if (!inPane && target !== document.body) return;
-    event.preventDefault();
-    timelineRef.openFind();
-  }
-
   // The message search opened this thread: its find field starts on the words,
   // once, when the conversation is there to look in.
   $effect(() => {
@@ -765,10 +750,22 @@
     });
   });
 
-  onMount(() => {
-    document.addEventListener("keydown", onFindChord);
-    return () => document.removeEventListener("keydown", onFindChord);
-  });
+  onMount(() =>
+    registerViewScope({
+      scope: "view:mavi",
+      priority: 10,
+      getRoot: () => paneEl,
+      isActive: () => focused && !showNew && Boolean(timelineRef) && reachesReader(paneEl),
+      requireTargetInRoot: true,
+      allowBodyTarget: true,
+      handlers: {
+        "mavi.find_in_thread": () => {
+          timelineRef?.openFind();
+          return true;
+        },
+      },
+    }),
+  );
 </script>
 
 <svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />

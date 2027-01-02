@@ -3,7 +3,16 @@
 
 import type { HostOS } from "../platform";
 
-export type KeyActionScope = "global" | "diff" | "terminal" | "tasks" | "leader";
+export type KeyActionScope =
+  | "global"
+  | "diff"
+  | "terminal"
+  | "tasks"
+  | "leader"
+  | "view:code"
+  | "view:conflicts"
+  | "view:github"
+  | "view:mavi";
 export type KeyActionCategory =
   | "Navigation"
   | "Workspace"
@@ -11,7 +20,12 @@ export type KeyActionCategory =
   | "Appearance"
   | "Agents & Triage"
   | "Git"
-  | "Diff";
+  | "Diff"
+  | "Code"
+  | "Tasks"
+  | "Conflicts"
+  | "GitHub"
+  | "Manvi";
 
 export type KeybindingActionId =
   | "palette.open"
@@ -95,7 +109,40 @@ export type KeybindingActionId =
   | "git.create_branch"
   | "git.checkout_branch"
   | "git.graph_next"
-  | "git.graph_prev";
+  | "git.graph_prev"
+  | "code.toggle_explorer"
+  | "code.toggle_dashboard"
+  | "code.split_editor"
+  | "code.reopen_closed_tab"
+  | "code.next_group"
+  | "code.toggle_history"
+  | "code.history_older"
+  | "code.history_newer"
+  | "code.open_in_editor"
+  | "code.find"
+  | "code.goto_line"
+  | "tasks.toggle_select_space"
+  | "tasks.delete_selected"
+  | "tasks.quick_enhance"
+  | "tasks.toggle_select"
+  | "tasks.nudge_up"
+  | "tasks.nudge_down"
+  | "tasks.move_prev_column"
+  | "tasks.move_next_column"
+  | "tasks.focus_search"
+  | "tasks.create"
+  | "tasks.focus_quick_add"
+  | "tasks.copy_for_agent"
+  | "tasks.open_selected"
+  | "conflicts.save"
+  | "conflicts.next"
+  | "conflicts.prev"
+  | "github.focus_filter"
+  | "github.next_pr"
+  | "github.prev_pr"
+  | "mavi.find_in_thread"
+  | "mavi.rail_next_thread"
+  | "mavi.rail_prev_thread";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
@@ -218,6 +265,49 @@ export const UNIFIED_ACTION_CATALOG: readonly KeybindingSpec[] = [
   { id: "git.stage_hunk", label: "Stage hunk", description: "Stage the active diff hunk", category: "Git", scope: "diff", defaultMac: "a", defaultOther: "a", defaultConfig: "a" },
   { id: "git.unstage_hunk", label: "Unstage hunk", description: "Unstage the active diff hunk", category: "Git", scope: "diff", defaultMac: "⇧A", defaultOther: "Shift+A", defaultConfig: "Shift+A" },
   { id: "git.discard_changes", label: "Discard changes", description: "Discard uncommitted changes to the selected file (with confirmation)", category: "Git", scope: "diff", defaultMac: "⇧D", defaultOther: "Shift+D", defaultConfig: "Shift+D" },
+
+  // Code viewer actions (view:code)
+  { id: "code.toggle_explorer", label: "Toggle file explorer", description: "Show or hide the file explorer sidebar", category: "Code", scope: "view:code", defaultMac: "⌘B", defaultOther: "Ctrl+B", defaultConfig: "CmdOrCtrl+B", allowInInput: true },
+  { id: "code.toggle_dashboard", label: "Toggle Live pulse", description: "Show or hide the Live pulse side pane", category: "Code", scope: "view:code", defaultMac: "⌘⇧D", defaultOther: "Ctrl+Shift+D", defaultConfig: "CmdOrCtrl+Shift+D", allowInInput: true },
+  { id: "code.split_editor", label: "Split editor right", description: "Split the editor to the right", category: "Code", scope: "view:code", defaultMac: "⌘\\", defaultOther: "Ctrl+\\", defaultConfig: "CmdOrCtrl+\\", allowInInput: true },
+  { id: "code.reopen_closed_tab", label: "Reopen closed tab", description: "Reopen the last closed tab", category: "Code", scope: "view:code", defaultMac: "⌥⇧T", defaultOther: "Alt+Shift+T", defaultConfig: "Alt+Shift+T" },
+  { id: "code.next_group", label: "Next editor group", description: "Go to the next editor group", category: "Code", scope: "view:code", defaultMac: "⌥⇧G", defaultOther: "Alt+Shift+G", defaultConfig: "Alt+Shift+G" },
+  { id: "code.toggle_history", label: "Toggle file history", description: "Show or hide the open file's history", category: "Code", scope: "view:code", defaultMac: "⌥⇧H", defaultOther: "Alt+Shift+H", defaultConfig: "Alt+Shift+H" },
+  { id: "code.history_older", label: "Older file version", description: "Show an older version of the open file", category: "Code", scope: "view:code", defaultMac: "⌥⇧[", defaultOther: "Alt+Shift+[", defaultConfig: "Alt+Shift+[" },
+  { id: "code.history_newer", label: "Newer file version", description: "Show a newer version of the open file", category: "Code", scope: "view:code", defaultMac: "⌥⇧]", defaultOther: "Alt+Shift+]", defaultConfig: "Alt+Shift+]" },
+  { id: "code.open_in_editor", label: "Open file in editor", description: "Open the active file in your preferred editor", category: "Code", scope: "view:code", defaultMac: "o", defaultOther: "o", defaultConfig: "o" },
+  { id: "code.find", label: "Find in open file", description: "Find in the open file", category: "Code", scope: "view:code", defaultMac: "⌘F", defaultOther: "Ctrl+F", defaultConfig: "CmdOrCtrl+F", allowInInput: true },
+  { id: "code.goto_line", label: "Go to line", description: "Jump to a line number in the open file", category: "Code", scope: "view:code", defaultMac: "⌘G", defaultOther: "Ctrl+G", defaultConfig: "CmdOrCtrl+G", allowInInput: true },
+
+  // Tasks board actions (tasks)
+  { id: "tasks.toggle_select", label: "Toggle card selection", description: "Select or deselect the focused card", category: "Tasks", scope: "tasks", defaultMac: "x", defaultOther: "x", defaultConfig: "x" },
+  { id: "tasks.toggle_select_space", label: "Toggle card selection (Space)", description: "Toggle card selection when cards are selected (or with ⌘)", category: "Tasks", scope: "tasks", defaultMac: "Space", defaultOther: "Space", defaultConfig: "Space" },
+  { id: "tasks.delete_selected", label: "Delete selected card(s)", description: "Delete selected card(s)", category: "Tasks", scope: "tasks", defaultMac: "Del", defaultOther: "Delete", defaultConfig: "Delete" },
+  { id: "tasks.quick_enhance", label: "Quick-enhance card", description: "Quick-enhance focused card", category: "Tasks", scope: "tasks", defaultMac: "e", defaultOther: "e", defaultConfig: "e" },
+  { id: "tasks.nudge_up", label: "Nudge card up", description: "Nudge focused card up in its column", category: "Tasks", scope: "tasks", defaultMac: "⌥↑", defaultOther: "Alt+ArrowUp", defaultConfig: "Alt+ArrowUp" },
+  { id: "tasks.nudge_down", label: "Nudge card down", description: "Nudge focused card down in its column", category: "Tasks", scope: "tasks", defaultMac: "⌥↓", defaultOther: "Alt+ArrowDown", defaultConfig: "Alt+ArrowDown" },
+  { id: "tasks.move_prev_column", label: "Move card to previous column", description: "Move focused card to previous status column", category: "Tasks", scope: "tasks", defaultMac: "←", defaultOther: "ArrowLeft", defaultConfig: "ArrowLeft" },
+  { id: "tasks.move_next_column", label: "Move card to next column", description: "Move focused card to next status column", category: "Tasks", scope: "tasks", defaultMac: "→", defaultOther: "ArrowRight", defaultConfig: "ArrowRight" },
+  { id: "tasks.focus_search", label: "Focus task search", description: "Focus task search filter", category: "Tasks", scope: "tasks", defaultMac: "/", defaultOther: "/", defaultConfig: "/" },
+  { id: "tasks.create", label: "Create new task", description: "Create a new task", category: "Tasks", scope: "tasks", defaultMac: "n", defaultOther: "n", defaultConfig: "n" },
+  { id: "tasks.focus_quick_add", label: "Focus quick-add", description: "Focus quick-add field", category: "Tasks", scope: "tasks", defaultMac: "a", defaultOther: "a", defaultConfig: "a" },
+  { id: "tasks.copy_for_agent", label: "Copy cards for agent", description: "Copy selected cards for agent", category: "Tasks", scope: "tasks", defaultMac: "⌘⇧C", defaultOther: "Ctrl+Shift+C", defaultConfig: "CmdOrCtrl+Shift+C" },
+  { id: "tasks.open_selected", label: "Open selected task", description: "Open single selected task", category: "Tasks", scope: "tasks", defaultMac: "o", defaultOther: "o", defaultConfig: "o" },
+
+  // Conflict editor actions (view:conflicts)
+  { id: "conflicts.save", label: "Save resolved conflicts", description: "Save resolved conflict file", category: "Conflicts", scope: "view:conflicts", defaultMac: "⌘S", defaultOther: "Ctrl+S", defaultConfig: "CmdOrCtrl+S", allowInInput: true },
+  { id: "conflicts.next", label: "Next conflict", description: "Jump to next conflict (hold ⇧ for unresolved only)", category: "Conflicts", scope: "view:conflicts", defaultMac: "⌥↓", defaultOther: "Alt+ArrowDown", defaultConfig: "Alt+ArrowDown", allowInInput: true },
+  { id: "conflicts.prev", label: "Previous conflict", description: "Jump to previous conflict (hold ⇧ for unresolved only)", category: "Conflicts", scope: "view:conflicts", defaultMac: "⌥↑", defaultOther: "Alt+ArrowUp", defaultConfig: "Alt+ArrowUp", allowInInput: true },
+
+  // GitHub panel actions (view:github)
+  { id: "github.focus_filter", label: "Focus PR filter", description: "Focus pull request filter input", category: "GitHub", scope: "view:github", defaultMac: "/", defaultOther: "/", defaultConfig: "/" },
+  { id: "github.next_pr", label: "Next pull request", description: "Focus next pull request row", category: "GitHub", scope: "view:github", defaultMac: "j", defaultOther: "j", defaultConfig: "j" },
+  { id: "github.prev_pr", label: "Previous pull request", description: "Focus previous pull request row", category: "GitHub", scope: "view:github", defaultMac: "k", defaultOther: "k", defaultConfig: "k" },
+
+  // Manvi actions (view:mavi)
+  { id: "mavi.find_in_thread", label: "Find in conversation", description: "Find in the active Manvi conversation", category: "Manvi", scope: "view:mavi", defaultMac: "⌘F", defaultOther: "Ctrl+F", defaultConfig: "CmdOrCtrl+F", allowInInput: true },
+  { id: "mavi.rail_next_thread", label: "Next thread in rail", description: "Focus next thread in the Manvi rail", category: "Manvi", scope: "view:mavi", defaultMac: "j", defaultOther: "j", defaultConfig: "j" },
+  { id: "mavi.rail_prev_thread", label: "Previous thread in rail", description: "Focus previous thread in the Manvi rail", category: "Manvi", scope: "view:mavi", defaultMac: "k", defaultOther: "k", defaultConfig: "k" },
 ];
 
 /**
@@ -296,6 +386,7 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
 };
 
 export function normalizeKeyName(raw: string): string {
+  if (raw === " ") return "space";
   const trimmed = raw.trim();
   if (!trimmed) return "";
   const lower = trimmed.toLowerCase();
@@ -462,6 +553,13 @@ const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean
   "shortcuts.open": (e) => (e.metaKey || e.ctrlKey) && e.key === "/",
   "dock.toggle": (e) => e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`",
   "terminal.dock": (e) => e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`",
+  "tasks.toggle_select_space": (e) => e.key === " " && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey,
+  "tasks.delete_selected": (e) => e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey,
+  // Many layouts type "/" with Shift (German, French and others).
+  "tasks.focus_search": (e) => e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey,
+  "github.focus_filter": (e) => e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey,
+  "conflicts.next": (e) => e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowDown",
+  "conflicts.prev": (e) => e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowUp",
 };
 
 /** Whether an un-overridden built-in action matches via its historical lenient rule. */
@@ -599,7 +697,8 @@ export function overrideProblem(
   if (spec.scope === "global" && !modified && !BARE_FUNCTION_KEY.test(key)) {
     return "needs Cmd, Ctrl or Alt (a bare key would take over typing)";
   }
-  if (spec.allowInInput && !meta && !ctrl && !BARE_FUNCTION_KEY.test(key)) {
+  const isNavKey = key.startsWith("arrow") || key === "pageup" || key === "pagedown" || key === "home" || key === "end";
+  if (spec.allowInInput && !meta && !ctrl && !(alt && isNavKey) && !BARE_FUNCTION_KEY.test(key)) {
     return "this shortcut works while typing, so it needs Cmd or Ctrl";
   }
   const onlyPrimary = (meta !== ctrl) && !alt && !shift;

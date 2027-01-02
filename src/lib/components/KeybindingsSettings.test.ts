@@ -18,12 +18,16 @@ afterEach(() => {
 
 describe("KeybindingsSettings & unified shortcut sync", () => {
   it("hides empty scope tabs and surfaces ConfigFileError diagnostics with explicit reset", () => {
-    // Baseline: only populated scopes appear as tabs (Global, Diff, Leader; Tasks and Terminal have 0 catalog entries)
+    // Baseline: populated scopes appear as tabs (Global, Diff, Code, Tasks, Conflicts, GitHub, Manvi, Leader; Terminal has 0 catalog entries)
     const clean = render(KeybindingsSettings, { props: { mode: "editor" } });
     expect(clean.body).toContain(">Global<");
     expect(clean.body).toContain(">Diff<");
+    expect(clean.body).toContain(">Code<");
+    expect(clean.body).toContain(">Tasks<");
+    expect(clean.body).toContain(">Conflicts<");
+    expect(clean.body).toContain(">GitHub<");
+    expect(clean.body).toContain(">Manvi<");
     expect(clean.body).toContain(">Leader<");
-    expect(clean.body).not.toContain(">Tasks<");
     expect(clean.body).not.toContain(">Terminal<");
     expect(clean.body).not.toContain('data-testid="keybindings-file-errors"');
 

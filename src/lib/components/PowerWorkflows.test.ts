@@ -160,7 +160,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     const group = readFileSync(new URL("./files/EditorGroup.svelte", import.meta.url), "utf8");
     expect(group).toContain('data-testid="file-open-in-editor"');
     expect(group).toContain("actions.openInEditor(activePath)");
-    expect(source).toContain('e.key.toLowerCase() === "o"');
+    expect(source).toContain('"code.open_in_editor"');
   });
 
   it("wires WorktreesPanel dirty queue stepper ([l/]l) and Land Queue batch merge (cmd_worktree_merge_batch) with scratch verification", () => {
@@ -299,8 +299,8 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     const diffSource = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
     const wtSource = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
 
-    expect(fileSource).toContain("isSurfaceShortcutVisible(fileViewRoot)");
-    expect(fileSource).toContain("isSurfaceShortcutEligible(fileViewRoot, e.target)");
+    expect(fileSource).toContain("registerViewScope({");
+    expect(fileSource).toContain("getRoot: () => fileViewRoot");
     expect(diffSource).toContain("isSurfaceShortcutVisible(rootEl)");
     expect(diffSource).toContain("isSurfaceShortcutEligible(rootEl, target)");
     expect(wtSource).toContain("isSurfaceShortcutEligible(panelRoot, event.target)");

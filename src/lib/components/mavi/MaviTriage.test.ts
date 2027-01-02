@@ -208,8 +208,8 @@ describe("MaviRail keyboard navigation", () => {
 
     const source = readFileSync(new URL("./MaviRail.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepRailThreadKey");
-    expect(source).toContain('lower === "j"');
-    expect(source).toContain('lower === "k"');
+    expect(source).toContain('"mavi.rail_next_thread"');
+    expect(source).toContain('"mavi.rail_prev_thread"');
     expect(source).toContain('event.key === "ArrowDown"');
     expect(source).toContain('event.key === "ArrowUp"');
     expect(source).toContain('event.key === "Enter"');

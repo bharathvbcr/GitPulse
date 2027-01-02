@@ -10,6 +10,7 @@ import {
   chordToConfigChord,
   eventMatchesLenientDefault,
   findActionSpec,
+  type KeyActionScope,
   type KeybindingSpec,
 } from "../keyboard/keymap";
 
@@ -96,7 +97,7 @@ export interface KeybindingConflict {
 export interface KeyActionDescriptor {
   id: string;
   label: string;
-  scope: "global" | "diff" | "terminal" | "tasks" | "leader";
+  scope: KeyActionScope;
   description: string;
   category?: KeybindingSpec["category"];
   allowInInput?: boolean;
@@ -113,7 +114,19 @@ const STORAGE_KEY = "waylode.keymap.v1";
 /** Canonical action catalog shown in Settings Keybindings Editor, ShortcutsModal & LeaderHud. */
 export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = UNIFIED_ACTION_CATALOG;
 
-function buildDefaultScopeMap(scope: "global" | "diff"): Record<string, string> {
+const MANAGED_CATALOG_SCOPES = [
+  "global",
+  "diff",
+  "tasks",
+  "view:code",
+  "view:conflicts",
+  "view:github",
+  "view:mavi",
+] as const;
+
+type ManagedCatalogScope = (typeof MANAGED_CATALOG_SCOPES)[number];
+
+function buildDefaultScopeMap(scope: KeyActionScope): Record<string, string> {
   const map: Record<string, string> = {};
   for (const spec of UNIFIED_ACTION_CATALOG) {
     if (spec.scope === scope && spec.defaultConfig) {
@@ -121,6 +134,23 @@ function buildDefaultScopeMap(scope: "global" | "diff"): Record<string, string> 
     }
   }
   return map;
+}
+
+function getScopeBucket(keys: UserKeysConfig, scope: KeyActionScope): Record<string, string> {
+  if (scope.startsWith("view:")) {
+    const viewName = scope.slice(5);
+    return keys.views[viewName] ?? {};
+  }
+  return keys[scope as "global" | "diff" | "terminal" | "tasks" | "leader"];
+}
+
+function ensureScopeBucket(keys: UserKeysConfig, scope: KeyActionScope): Record<string, string> {
+  if (scope.startsWith("view:")) {
+    const viewName = scope.slice(5);
+    if (!keys.views[viewName]) keys.views[viewName] = {};
+    return keys.views[viewName];
+  }
+  return keys[scope as "global" | "diff" | "terminal" | "tasks" | "leader"];
 }
 
 export const KEY_ACTION_BY_ID: ReadonlyMap<string, KeyActionDescriptor> = new Map(
@@ -160,12 +190,16 @@ export const DEFAULT_KEYS: UserKeysConfig = {
   leader_key: "Ctrl+Space",
   global: buildDefaultScopeMap("global"),
   terminal: {},
-  tasks: {},
+  tasks: buildDefaultScopeMap("tasks"),
   diff: buildDefaultScopeMap("diff"),
   views: {
     code: {
       gd: "code.goto_definition",
+      ...buildDefaultScopeMap("view:code"),
     },
+    conflicts: buildDefaultScopeMap("view:conflicts"),
+    github: buildDefaultScopeMap("view:github"),
+    mavi: buildDefaultScopeMap("view:mavi"),
     history: {},
   },
   leader: {
@@ -201,6 +235,7 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
   },
   terminal: {},
   tasks: {
+    ...DEFAULT_KEYS.tasks,
     j: "tasks.next",
     k: "tasks.prev",
   },
@@ -242,7 +277,9 @@ export const GIT_KEYBOARD_KEYS: UserKeysConfig = {
     ...DEFAULT_KEYS.global,
   },
   terminal: {},
-  tasks: {},
+  tasks: {
+    ...DEFAULT_KEYS.tasks,
+  },
   diff: {
     ...DEFAULT_KEYS.diff,
     j: "diff.next_hunk",
@@ -344,10 +381,11 @@ export function isEscapeHatchEvent(e: KeyEventLike): boolean {
 }
 
 function normKey(raw: string): string {
+  if (raw === " ") return "space";
   const l = raw.trim().toLowerCase();
   if (l === "esc") return "escape";
   if (l === "return") return "enter";
-  if (l === " ") return "space";
+  if (l === "spacebar") return "space";
   if (l === "bracketleft") return "[";
   if (l === "bracketright") return "]";
   if (l === "backquote" || l === "grave") return "`";
@@ -432,8 +470,15 @@ export function eventToChord(e: KeyEventLike): string {
 
 /** Converts a KeyboardEvent into a portable config chord (`CmdOrCtrl+...`). */
 export function eventToConfigChord(e: KeyEventLike, mac = isMacOS()): string | null {
-  const key = normKey(e.key);
+  let key = normKey(e.key);
   if (["control", "meta", "shift", "alt", "os"].includes(key)) return null;
+  if (e.altKey && e.code) {
+    if (e.code.startsWith("Key") && e.code.length === 4) key = e.code[3].toLowerCase();
+    else if (e.code.startsWith("Digit") && e.code.length === 6) key = e.code[5];
+    else if (e.code === "BracketLeft") key = "[";
+    else if (e.code === "BracketRight") key = "]";
+    else if (e.code === "Backquote") key = "`";
+  }
   const mods: string[] = [];
   if (mac ? e.metaKey : e.ctrlKey) mods.push("CmdOrCtrl");
   if (mac && e.ctrlKey) mods.push("Ctrl");
@@ -640,6 +685,39 @@ const ACTIONS_NEW_TO_SAVED_FILES: ReadonlySet<string> = new Set([
   "diff.prev_hunk",
   "diff.rail_next_file",
   "diff.rail_prev_file",
+  "code.toggle_explorer",
+  "code.toggle_dashboard",
+  "code.split_editor",
+  "code.reopen_closed_tab",
+  "code.next_group",
+  "code.toggle_history",
+  "code.history_older",
+  "code.history_newer",
+  "code.open_in_editor",
+  "code.find",
+  "code.goto_line",
+  "tasks.toggle_select_space",
+  "tasks.delete_selected",
+  "tasks.quick_enhance",
+  "tasks.toggle_select",
+  "tasks.nudge_up",
+  "tasks.nudge_down",
+  "tasks.move_prev_column",
+  "tasks.move_next_column",
+  "tasks.focus_search",
+  "tasks.create",
+  "tasks.focus_quick_add",
+  "tasks.copy_for_agent",
+  "tasks.open_selected",
+  "conflicts.save",
+  "conflicts.next",
+  "conflicts.prev",
+  "github.focus_filter",
+  "github.next_pr",
+  "github.prev_pr",
+  "mavi.find_in_thread",
+  "mavi.rail_next_thread",
+  "mavi.rail_prev_thread",
 ]);
 
 /**
@@ -659,16 +737,17 @@ const ONCE_FIXED_DIFF_CHORDS: Readonly<Record<string, string>> = {
  */
 function missingDefaults(
   bucket: Readonly<Record<string, string>>,
-  scope: "global" | "diff",
+  scope: ManagedCatalogScope,
   preset: KeymapPresetId,
   only?: ReadonlySet<string>,
 ): [string, string][] {
   const mac = isMacOS();
-  const presetRows = cloneDefaultKeys(preset)[scope];
+  const presetRows = getScopeBucket(cloneDefaultKeys(preset), scope);
   const bound = new Set(Object.values(bucket).map((act) => canonicalAction(act)));
   const spent = new Set(Object.keys(bucket).map((chord) => normalizeChord(chord, mac)));
+  const defaultRows = getScopeBucket(DEFAULT_KEYS, scope);
   const rows = only
-    ? Object.entries(DEFAULT_KEYS[scope]).filter(([, action]) => only.has(action))
+    ? Object.entries(defaultRows).filter(([, action]) => only.has(action))
     : Object.entries(presetRows);
   return rows.filter(([chord, action]) => {
     if (spent.has(normalizeChord(chord, mac))) return false;
@@ -693,8 +772,11 @@ function mergeMissingDefaults(
   only?: ReadonlySet<string>,
 ): UserKeysConfig {
   const next = cloneKeysConfig(keys);
-  for (const scope of ["global", "diff"] as const) {
-    for (const [chord, action] of missingDefaults(next[scope], scope, preset, only)) next[scope][chord] = action;
+  for (const scope of MANAGED_CATALOG_SCOPES) {
+    const missing = missingDefaults(getScopeBucket(next, scope), scope, preset, only);
+    if (missing.length === 0) continue;
+    const bucket = ensureScopeBucket(next, scope);
+    for (const [chord, action] of missing) bucket[chord] = action;
   }
   return next;
 }
@@ -711,7 +793,7 @@ export function keysAsLoaded(keys: UserKeysConfig, preset: KeymapPresetId): User
  */
 function keepTurnedOff(
   bucket: Record<string, string>,
-  scope: "global" | "diff",
+  scope: ManagedCatalogScope,
   preset: KeymapPresetId,
   action: string,
   released: readonly string[] = [],
@@ -1323,7 +1405,7 @@ function createKeymapStore() {
       if (!spec) continue;
       const configChord = chordToConfigChord(rawChord, os);
       if (!configChord) continue;
-      const bucket = next[spec.scope];
+      const bucket = ensureScopeBucket(next, spec.scope);
       for (const [chord, act] of Object.entries(bucket)) {
         if (canonicalAction(act) === canonical) {
           delete bucket[chord];
@@ -1336,14 +1418,18 @@ function createKeymapStore() {
     return count;
   }
 
+  function isManagedCatalogScope(scope: KeyActionScope): scope is ManagedCatalogScope {
+    return (MANAGED_CATALOG_SCOPES as readonly string[]).includes(scope);
+  }
+
   function rebindAction(
-    scope: "global" | "diff" | "terminal" | "tasks" | "leader",
+    scope: KeyActionScope,
     actionId: string,
     newChord: string,
   ): void {
     const next = cloneKeysConfig(state.keys);
     const canonical = canonicalAction(actionId);
-    const bucket = next[scope];
+    const bucket = ensureScopeBucket(next, scope);
     const mac = isMacOS();
     const target = normalizeChord(newChord, mac);
     const released: string[] = [];
@@ -1359,7 +1445,10 @@ function createKeymapStore() {
     }
     if (next.platform) {
       for (const osKey of ["macos", "windows", "linux"] as const) {
-        const osBucket = next.platform[osKey]?.[scope];
+        const osScope = next.platform[osKey];
+        const osBucket = scope.startsWith("view:")
+          ? osScope?.views?.[scope.slice(5)]
+          : osScope?.[scope as "global" | "diff" | "terminal" | "tasks" | "leader"];
         if (!osBucket) continue;
         for (const [chord, act] of Object.entries(osBucket)) {
           if (canonicalAction(act) === canonical) {
@@ -1371,26 +1460,29 @@ function createKeymapStore() {
     if (newChord.trim()) {
       bucket[newChord.trim()] = canonical;
     }
-    if (scope === "global" || scope === "diff") keepTurnedOff(bucket, scope, state.preset, canonical, released);
+    if (isManagedCatalogScope(scope)) keepTurnedOff(bucket, scope, state.preset, canonical, released);
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
 
   function unbindAction(
-    scope: "global" | "diff" | "terminal" | "tasks" | "leader",
+    scope: KeyActionScope,
     actionId: string,
   ): void {
     const next = cloneKeysConfig(state.keys);
     const canonical = canonicalAction(actionId);
-    const bucket = next[scope];
+    const bucket = ensureScopeBucket(next, scope);
     for (const [chord, act] of Object.entries(bucket)) {
       if (canonicalAction(act) === canonical) {
         bucket[chord] = UNBIND_VALUE;
       }
     }
-    if (scope === "global" || scope === "diff") keepTurnedOff(bucket, scope, state.preset, canonical);
+    if (isManagedCatalogScope(scope)) keepTurnedOff(bucket, scope, state.preset, canonical);
     if (next.platform) {
       for (const osKey of ["macos", "windows", "linux"] as const) {
-        const osBucket = next.platform[osKey]?.[scope];
+        const osScope = next.platform[osKey];
+        const osBucket = scope.startsWith("view:")
+          ? osScope?.views?.[scope.slice(5)]
+          : osScope?.[scope as "global" | "diff" | "terminal" | "tasks" | "leader"];
         if (!osBucket) continue;
         for (const [chord, act] of Object.entries(osBucket)) {
           if (canonicalAction(act) === canonical) {
