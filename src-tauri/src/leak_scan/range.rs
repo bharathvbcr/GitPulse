@@ -36,6 +36,11 @@
 //! - `push.default=matching`: every local branch and tag.
 //! - Otherwise: the current branch.
 //!
+//! A push with `--follow-tags` ([`PushRefs::BranchFollowingTags`]) also sends
+//! annotated tags. Git picks those the remote lacks that point at a commit
+//! reachable from a pushed ref or from any ref the remote has; every annotated
+//! tag reachable from those is read here.
+//!
 //! A ref pointing at a tree or blob rather than a commit is counted as a skip.
 //!
 //! **Merges.** A merge is read with `--remerge-diff`: its diff against what
@@ -51,11 +56,11 @@
 //!
 //! **Messages.** The full message of every commit in range is read, and the
 //! body (message and signature) of every annotated tag object the refs above
-//! name. A remote's tags have no tracking refs, so a push that sends every tag
-//! reads the messages of tags the remote already has too.
+//! name. A remote's tags have no tracking refs, so a push that sends every tag,
+//! or follows tags, reads the messages of tags the remote already has too.
 //!
-//! **Not covered.** The message of a tag git adds to a branch push by itself
-//! (`push.followTags`); a push GitPulse does not run (a shell or an agent's
+//! **Not covered.** The message of a tag git adds to a branch push because the
+//! user's own configuration says so (`push.followTags`); a push GitPulse does not run (a shell or an agent's
 //! `git push`, the console's argv), unless the repository has the scan as a git
 //! hook ([`crate::hooks::git_hooks`]); and a ref that moves between this scan and
 //! the push, which sends what the ref then holds. Missing objects are not
@@ -116,12 +121,18 @@ impl RangeLimits {
 /// runner's output cap is split in half and read again.
 const BATCH_COMMITS: usize = 64;
 
+/// Commits named in one `git for-each-ref --merged`, which takes them only as
+/// arguments.
+const MERGED_TIPS: usize = 512;
+
 /// Which refs a push updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushRefs<'a> {
     /// `git push [<remote> [<branch>]]`: the named branch, or what git
     /// pushes when none is named.
     Branch(Option<&'a str>),
+    /// The same with `--follow-tags`, which adds annotated tags.
+    BranchFollowingTags(Option<&'a str>),
     /// One tag, `refs/tags/<name>`.
     Tag(&'a str),
     /// The notes commit `commit`, for a remote whose own notes ref is at
@@ -286,6 +297,39 @@ fn refspec_commits(
     }
 }
 
+/// The annotated tags that point at a commit reachable from one of `tips`. A
+/// tag of a tag is one too; [`scan_tag_messages`] reads through it.
+fn followed_tags(
+    repo: &Path,
+    tips: &[String],
+    tags: &mut Vec<(String, String)>,
+) -> Result<(), ScanFailure> {
+    let merged: Vec<String> = tips.iter().map(|oid| format!("--merged={oid}")).collect();
+    for merged in merged.chunks(MERGED_TIPS) {
+        let mut args = vec![
+            "for-each-ref",
+            "--format=%(objecttype)%00%(objectname)%00%(refname)",
+        ];
+        args.extend(merged.iter().map(String::as_str));
+        args.push("refs/tags/");
+        let out = git(repo, &args)
+            .map_err(|_| ScanFailure("git could not list the tags the push would send".into()))?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let mut fields = line.splitn(3, '\0');
+            let (Some(kind), Some(oid), Some(name)) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(ScanFailure(
+                    "git listed the tags the push would send in an unexpected form".into(),
+                ));
+            };
+            if kind == "tag" {
+                tags.push((name.to_string(), oid.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Where `remote`'s tracking refs point: what this repository knows the remote
 /// to have. Without the refs of another remote whose name nests under this
 /// one's (`team` and `team/fork`).
@@ -374,10 +418,10 @@ pub fn resolve_push(
                 return Err(ScanFailure("git has no such commit of notes".into()));
             }
         }
-        PushRefs::Branch(Some(branch)) => {
+        PushRefs::Branch(Some(branch)) | PushRefs::BranchFollowingTags(Some(branch)) => {
             named_commit(repo, branch, &mut include, &mut non_commits, &mut tags)?;
         }
-        PushRefs::Branch(None) => {
+        PushRefs::Branch(None) | PushRefs::BranchFollowingTags(None) => {
             let refspecs = optional(
                 repo,
                 &["config", "--get-all", &format!("remote.{remote}.push")],
@@ -426,6 +470,10 @@ pub fn resolve_push(
     } = refs
     {
         exclude.push(has.to_string());
+    }
+    if matches!(refs, PushRefs::BranchFollowingTags(_)) {
+        let tips: Vec<String> = include.iter().chain(&exclude).cloned().collect();
+        followed_tags(repo, &tips, &mut tags)?;
     }
     Ok(PushRange {
         remote,

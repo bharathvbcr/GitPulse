@@ -5,13 +5,15 @@
 //!
 //! Operates on the active repository or linked worktree, validates all paths
 //! with [`crate::engine::worktree::normalize_sparse_rel_path`], refuses
-//! mutating operations when tracked files have uncommitted edits, and judges
-//! every mutating [`HostCommand`] through the policy gate before execution.
+//! mutating operations when tracked files have uncommitted edits (also those
+//! `git status` leaves out), and judges every mutating [`HostCommand`] through
+//! the policy gate before execution.
 
 use crate::engine::git_cli::{git_captured, git_text, validate_repo, validate_repo_git_safe};
 use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::index_notes::{index_notes, named};
 use crate::engine::worktree::normalize_sparse_rel_path;
-use crate::harness::{strictest_verdict, GateArgv, HostCommand, PolicyVerdict};
+use crate::harness::{GateArgv, HostCommand, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -29,11 +31,6 @@ pub struct SparseCheckoutStatus {
     pub cone_mode: bool,
     /// Sorted, deduplicated active cone directories (or raw patterns in non-cone mode).
     pub paths: Vec<String>,
-}
-
-/// Builds the Git CLI argv for `git sparse-checkout init --cone`.
-pub fn init_cone_argv() -> HostCommand {
-    HostCommand::git(["sparse-checkout", "init", "--cone"])
 }
 
 /// Builds the Git CLI argv for `git sparse-checkout set --cone [-- <paths...>]`.
@@ -125,7 +122,9 @@ pub fn sparse_checkout_status(repo_path: &str) -> Result<SparseCheckoutStatus, C
 }
 
 /// Refuses mutating sparse-checkout operations when tracked files have
-/// uncommitted staged, unstaged, or conflicted edits.
+/// uncommitted staged, unstaged, or conflicted edits, or edits in files marked
+/// assume-unchanged or skip-worktree. `git status` does not show those, and Git
+/// deletes an edited skip-worktree file that falls outside the cone.
 pub(crate) fn ensure_clean_tracked_tree(repo: &Path) -> Result<(), CommandError> {
     let run = git_captured(repo, &["status", "--porcelain=v1", "-z"])?;
     if !run.success {
@@ -159,16 +158,55 @@ pub(crate) fn ensure_clean_tracked_tree(repo: &Path) -> Result<(), CommandError>
         ));
     }
 
+    let notes = index_notes(repo).map_err(|why| {
+        CommandError::plain(format!(
+            "Could not verify working-tree cleanliness before updating sparse checkout: {why}"
+        ))
+    })?;
+    if !notes.hidden.is_empty() {
+        let files: Vec<&str> = notes.hidden.iter().map(String::as_str).collect();
+        return Err(CommandError::plain(format!(
+            "Git does not show that these files are changed, and changing sparse checkout could delete the changes. They are marked assume-unchanged or skip-worktree: {}. Clear the marks, then commit, stash, or discard the changes.",
+            named(&files)
+        )));
+    }
+
     Ok(())
 }
 
-/// The one verdict shown for an operation that may have run `init` first: the
-/// stricter of the two, so neither judgement is dropped.
-fn with_init_verdict(init: Option<PolicyVerdict>, main: PolicyVerdict) -> PolicyVerdict {
-    match init {
-        Some(init) => strictest_verdict(init, main),
-        None => main,
+/// Judges and runs the one `sparse-checkout set` that replaces the cone. `set`
+/// turns sparse checkout on by itself, so no `init` runs before it: that would
+/// empty the checkout down to the root files before Git has accepted `paths`.
+/// A `set` that fails can still have turned it on; `was_enabled` says whether
+/// that is undone.
+fn set_cone<G>(
+    repo: &Path,
+    paths: &[String],
+    was_enabled: bool,
+    gate: &mut G,
+) -> Result<PolicyVerdict, CommandError>
+where
+    G: FnMut(&GateArgv<'_>) -> Result<PolicyVerdict, CommandError>,
+{
+    let set_cmd = set_cone_argv(paths);
+    let policy = gate(&set_cmd.line())?;
+    let Err(failed) = git_text(repo, &set_cmd.args()) else {
+        return Ok(policy);
+    };
+    if was_enabled || read_git_bool(repo, "core.sparseCheckout") != Some(true) {
+        return Err(failed);
     }
+    let disable_cmd = disable_argv();
+    let undone = gate(&disable_cmd.line()).and_then(|_| git_text(repo, &disable_cmd.args()));
+    Err(match undone {
+        Ok(_) => failed,
+        Err(why) => failed.map_message(|failed| {
+            format!(
+                "{failed}\nSparse checkout was turned on and could not be turned off again: {}",
+                why.message()
+            )
+        }),
+    })
 }
 
 /// Replaces the active cone-mode sparse-checkout directory list under the
@@ -199,18 +237,7 @@ where
     ensure_clean_tracked_tree(repo)?;
 
     let current = sparse_checkout_status_in_repo(repo)?;
-    let init_policy = if current.enabled {
-        None
-    } else {
-        let init_cmd = init_cone_argv();
-        let judged = gate(&init_cmd.line())?;
-        git_text(repo, &init_cmd.args())?;
-        Some(judged)
-    };
-
-    let set_cmd = set_cone_argv(&normalized);
-    let policy = with_init_verdict(init_policy, gate(&set_cmd.line())?);
-    git_text(repo, &set_cmd.args())?;
+    let policy = set_cone(repo, &normalized, current.enabled, gate)?;
 
     let status = sparse_checkout_status_in_repo(repo)?;
     Ok((policy, status))
@@ -268,18 +295,15 @@ where
         ));
     }
 
-    let init_policy = if current.enabled {
-        None
+    // Git adds only to a sparse checkout that is on. Adding to none is setting one.
+    let policy = if current.enabled {
+        let add_cmd = add_argv(&normalized);
+        let policy = gate(&add_cmd.line())?;
+        git_text(repo, &add_cmd.args())?;
+        policy
     } else {
-        let init_cmd = init_cone_argv();
-        let judged = gate(&init_cmd.line())?;
-        git_text(repo, &init_cmd.args())?;
-        Some(judged)
+        set_cone(repo, &normalized, false, gate)?
     };
-
-    let add_cmd = add_argv(&normalized);
-    let policy = with_init_verdict(init_policy, gate(&add_cmd.line())?);
-    git_text(repo, &add_cmd.args())?;
 
     let status = sparse_checkout_status_in_repo(repo)?;
     Ok((policy, status))
@@ -425,12 +449,7 @@ mod tests {
         assert_eq!(after_set.paths, vec!["apps/web".to_string()]);
         assert!(repo.join("apps/web/index.ts").exists());
         assert!(!repo.join("packages/core/lib.ts").exists());
-        assert!(judged
-            .iter()
-            .any(|l| l.contains("sparse-checkout init --cone")));
-        assert!(judged
-            .iter()
-            .any(|l| l.contains("sparse-checkout set --cone -- apps/web")));
+        assert_eq!(judged, vec!["git sparse-checkout set --cone -- apps/web"]);
 
         // Add packages/core.
         judged.clear();
@@ -530,6 +549,127 @@ mod tests {
         let disable_err = sparse_checkout_disable_in_repo(&repo, &mut allow_gate(&mut judged))
             .expect_err("dirty tree must refuse disable");
         assert!(disable_err.message().contains("uncommitted changes"));
+    }
+
+    #[test]
+    fn refuses_mutations_when_a_marked_file_is_changed() {
+        for mark in ["skip-worktree", "assume-unchanged"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            init_monorepo(dir.path());
+            let repo = dir.path().canonicalize().unwrap();
+            let edited = repo.join("packages/core/lib.ts");
+            fs::write(&edited, "export const core = 'my local edit';\n").unwrap();
+            git_in(
+                &repo,
+                &["update-index", &format!("--{mark}"), "packages/core/lib.ts"],
+            );
+
+            let mut judged = Vec::new();
+            let web = ["apps/web".to_string()];
+            let set = sparse_checkout_set_in_repo(&repo, &web, &mut allow_gate(&mut judged));
+            let add = sparse_checkout_add_in_repo(&repo, &web, &mut allow_gate(&mut judged));
+            let disable = sparse_checkout_disable_in_repo(&repo, &mut allow_gate(&mut judged));
+            for outcome in [set, add, disable] {
+                let refused = outcome.expect_err("a hidden edit must refuse");
+                assert!(
+                    refused.message().contains("packages/core/lib.ts"),
+                    "{mark}: {}",
+                    refused.message()
+                );
+            }
+            assert!(judged.is_empty(), "{mark}: {judged:?}");
+            assert_eq!(
+                fs::read_to_string(&edited).unwrap(),
+                "export const core = 'my local edit';\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marked_file_without_a_change_does_not_refuse() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_monorepo(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        git_in(
+            &repo,
+            &["update-index", "--skip-worktree", "packages/core/lib.ts"],
+        );
+        ensure_clean_tracked_tree(&repo).expect("nothing is changed");
+    }
+
+    /// Every file of [`init_monorepo`] is on disk and sparse checkout is off.
+    fn assert_full_checkout(repo: &Path) {
+        for file in [
+            "README.md",
+            "apps/web/index.ts",
+            "packages/core/lib.ts",
+            "services/api/main.ts",
+        ] {
+            assert!(repo.join(file).exists(), "{file} is gone");
+        }
+        assert!(!sparse_checkout_status_in_repo(repo).unwrap().enabled);
+    }
+
+    #[test]
+    fn a_path_git_rejects_leaves_the_full_checkout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_monorepo(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        let file = ["apps/web/index.ts".to_string()];
+
+        let mut judged = Vec::new();
+        sparse_checkout_set_in_repo(&repo, &file, &mut allow_gate(&mut judged))
+            .expect_err("a file is not a cone directory");
+        assert_full_checkout(&repo);
+        assert_eq!(
+            judged,
+            vec![
+                "git sparse-checkout set --cone -- apps/web/index.ts",
+                "git sparse-checkout disable"
+            ]
+        );
+
+        sparse_checkout_add_in_repo(&repo, &file, &mut allow_gate(&mut judged))
+            .expect_err("a file is not a cone directory");
+        assert_full_checkout(&repo);
+    }
+
+    #[test]
+    fn a_gate_that_refuses_the_cone_leaves_the_full_checkout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_monorepo(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        let web = ["apps/web".to_string()];
+        let mut gate = |argv: &GateArgv<'_>| {
+            let line = argv.full().join(" ");
+            if line.contains("sparse-checkout set") || line.contains("sparse-checkout add") {
+                return Err(CommandError::plain("refused by policy"));
+            }
+            Ok(unjudged())
+        };
+
+        sparse_checkout_set_in_repo(&repo, &web, &mut gate).expect_err("the gate refuses set");
+        assert_full_checkout(&repo);
+        sparse_checkout_add_in_repo(&repo, &web, &mut gate).expect_err("the gate refuses add");
+        assert_full_checkout(&repo);
+    }
+
+    #[test]
+    fn adding_to_a_full_checkout_sets_the_cone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_monorepo(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        let mut judged = Vec::new();
+        let (_policy, status) = sparse_checkout_add_in_repo(
+            &repo,
+            &["apps/web".to_string()],
+            &mut allow_gate(&mut judged),
+        )
+        .unwrap();
+        assert!(status.enabled && status.cone_mode);
+        assert_eq!(status.paths, vec!["apps/web".to_string()]);
+        assert!(!repo.join("packages/core/lib.ts").exists());
+        assert_eq!(judged, vec!["git sparse-checkout set --cone -- apps/web"]);
     }
 
     #[test]

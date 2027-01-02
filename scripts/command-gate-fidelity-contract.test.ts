@@ -122,8 +122,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_lfs_untrack: "engine::lfs::untrack_argv builds the HostCommand that run_untrack_with hands to the gate before running the same value under the repository mutation lock",
   cmd_lfs_lock: "engine::lfs::lock_argv builds the HostCommand that run_lock_with hands to the gate before running the same value under the repository mutation lock",
   cmd_lfs_unlock: "engine::lfs::unlock_argv builds the HostCommand that run_unlock_with hands to the gate before running the same value under the repository mutation lock",
-  cmd_sparse_checkout_set: "engine::sparse_checkout builds init_cone_argv and set_cone_argv HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
-  cmd_sparse_checkout_add: "engine::sparse_checkout builds init_cone_argv and add_argv HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
+  cmd_sparse_checkout_set: "engine::sparse_checkout builds set_cone_argv, and disable_argv to undo a failed set, as HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
+  cmd_sparse_checkout_add: "engine::sparse_checkout builds add_argv, or set_cone_argv when sparse checkout is off, as HostCommand values, hands each to the gate before running git_text under the repository mutation lock and dirty-tree check",
   cmd_sparse_checkout_disable: "engine::sparse_checkout builds disable_argv HostCommand, hands it to the gate before running git_text under the repository mutation lock and dirty-tree check",
 });
 
