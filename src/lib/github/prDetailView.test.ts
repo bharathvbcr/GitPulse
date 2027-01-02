@@ -13,6 +13,7 @@ import {
   patchHeadState,
   preflightBlocks,
   preflightBlocksAutoMerge,
+  preflightUnknownMergeabilityReason,
 } from "./prDetailView";
 import { webAddress } from "./webAddress";
 import type { PrBranchProtectionSummary, PrPreflightReport, PullRequestCheckRun } from "./types";
@@ -97,6 +98,79 @@ describe("preflightBlocks", () => {
         "aaa",
       ),
     ).toBe(true);
+  });
+
+  it("blocks when preflight verdict is unknown, mergeability is non-clean, or merge_gate_passes is false", () => {
+    expect(preflightBlocks(preflight({ verdict: "unknown" }), "aaa")).toBe(true);
+    // Like the host's gate, a verdict this build does not know is not a pass.
+    expect(preflightBlocks(preflight({ verdict: "later" as PrPreflightReport["verdict"] }), "aaa")).toBe(true);
+    expect(
+      preflightBlocks(
+        preflight({
+          verdict: "warn",
+          mergeability: { state: "unknown", conflict_paths: [], conflict_paths_total: 0, reason: "base ref not fetched" },
+        }),
+        "aaa",
+      ),
+    ).toBe(true);
+    expect(
+      preflightBlocks(
+        preflight({
+          verdict: "ready",
+          mergeability: { state: "clean", conflict_paths: [], conflict_paths_total: 0, reason: null },
+          merge_gate_passes: false,
+        }),
+        "aaa",
+      ),
+    ).toBe(true);
+    expect(
+      preflightBlocks(
+        preflight({
+          verdict: "ready",
+          mergeability: { state: "clean", conflict_paths: [], conflict_paths_total: 0, reason: null },
+          merge_gate_passes: true,
+        }),
+        "aaa",
+      ),
+    ).toBe(false);
+  });
+
+  it("explains unknown mergeability and prompts for Override preflight", () => {
+    expect(preflightUnknownMergeabilityReason(preflight())).toBeNull();
+    expect(
+      preflightUnknownMergeabilityReason(
+        preflight({
+          verdict: "blocked",
+          mergeability: { state: "conflict", conflict_paths: ["a.ts"], conflict_paths_total: 1, reason: null },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      preflightUnknownMergeabilityReason(
+        preflight({
+          verdict: "unknown",
+          mergeability: { state: "unknown", conflict_paths: [], conflict_paths_total: 0, reason: "base ref not fetched" },
+          merge_gate_passes: true,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      preflightUnknownMergeabilityReason(
+        preflight({
+          verdict: "unknown",
+          mergeability: { state: "unknown", conflict_paths: [], conflict_paths_total: 0, reason: "base ref not fetched" },
+          merge_gate_passes: false,
+        }),
+      ),
+    ).toContain("base ref not fetched");
+    expect(
+      preflightUnknownMergeabilityReason(
+        preflight({
+          verdict: "unknown",
+          mergeability: { state: "unknown", conflict_paths: [], conflict_paths_total: 0, reason: null },
+        }),
+      ),
+    ).toContain('Override preflight');
   });
 });
 
