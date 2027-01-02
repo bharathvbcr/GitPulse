@@ -79,6 +79,22 @@ describe("moving the tap", () => {
   });
 });
 
+describe("the cask template", () => {
+  it("lets a plain `brew upgrade` install a newer release", () => {
+    // The app checks the stable channel until told otherwise, so it does not move a beta on by itself.
+    expect(template).not.toMatch(/^\s*auto_updates\b/m);
+  });
+
+  it("removes every agent the app can install, and only when zapped", () => {
+    const zap = template.slice(template.indexOf("  zap launchctl:"), template.indexOf("  caveats"));
+    for (const label of ["dev.vbcr.waylode.awake", "dev.vbcr.waylode.hygiene", "Waylode"]) {
+      expect(zap).toContain(`"${label}",`);
+      expect(zap).toContain(`"~/Library/LaunchAgents/${label}.plist",`);
+    }
+    expect(template).not.toMatch(/^\s*uninstall\b/m);
+  });
+});
+
 describe("publish-homebrew.yml", () => {
   const workflow = read(".github/workflows/publish-homebrew.yml");
   const [verify, publish] = workflow.split("\n  publish:\n");
