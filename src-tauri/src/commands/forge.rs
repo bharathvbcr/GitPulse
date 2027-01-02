@@ -485,11 +485,22 @@ pub async fn cmd_github_pr_sync_refs(
     offline: Option<bool>,
 ) -> Result<crate::github::orchestrate::PrSyncResult, IpcError> {
     off_thread(move || {
+        let offline = offline.unwrap_or(false);
+        let effective_remote = if offline {
+            remote
+        } else {
+            let remote_name =
+                crate::github::orchestrate::resolve_sync_remote(&repo_path, remote.as_deref())?;
+            let argv = crate::github::orchestrate::sync_pr_refs_fetch_argv(&remote_name);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let _policy = guard(&repo_path, &refs)?;
+            Some(remote_name)
+        };
         let req = crate::github::orchestrate::PrSyncRequest {
             repo_path,
-            remote,
+            remote: effective_remote,
             pr_numbers: pr_numbers.unwrap_or_default(),
-            offline: offline.unwrap_or(false),
+            offline,
         };
         crate::github::orchestrate::sync_pr_refs(&req)
     })

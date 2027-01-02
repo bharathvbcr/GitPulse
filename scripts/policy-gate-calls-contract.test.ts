@@ -72,6 +72,7 @@ const LIST: Record<string, Row[]> = {
     ["cmd_github_create_issue", "guard", 1, "either-way", "gh, not git."],
     ["cmd_github_checkout_pr", "guard", 1, "own", "gh pr checkout."],
     ["guard_confirmed_pr_line", "guard", 1, "either-way", "gh, not git: a pull request action, and gh pr create asked before its branch is pushed."],
+    ["cmd_github_pr_sync_refs", "guard", 1, "own", "git fetch --no-tags."],
     ["cmd_github_trigger_workflow", "guard", 1, "own", "gh workflow run."],
     ["cmd_github_rerun_run", "guard", 1, "own", "gh run rerun."],
     ["cmd_github_cancel_run", "guard", 1, "own", "gh run cancel."],
