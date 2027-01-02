@@ -403,8 +403,21 @@ pub(super) fn process_of_session(peers: &[PeerRecord], session: &str) -> Option<
     peer_of_session(peers, session).and_then(process_of)
 }
 
+/// Most sessions a handoff remembers its accepter by.
+const MAX_ACCEPTER_SESSIONS: usize = 16;
+
+/// The sessions the agent that accepted `handoff` is known to have had since then.
+fn accepter_sessions(handoff: &AgentWorkHandoff) -> impl Iterator<Item = &str> {
+    let later = handoff.later_sessions.iter();
+    handoff
+        .accepted_session
+        .iter()
+        .chain(later)
+        .map(String::as_str)
+}
+
 /// Whether the session `session`, or the peer `peer_id`, is who accepted `handoff`:
-/// - the session that accepted it, in whatever process it runs now;
+/// - the session that accepted it, or one it went on as, in whatever process it runs now;
 /// - the peer of that name, unless it is seen in another process than the one that accepted: then
 ///   somebody else has taken the name;
 /// - the session Claude Code started in the same process after `/clear` or `/resume` ended that one.
@@ -415,18 +428,18 @@ fn taken_by(
     session: Option<&str>,
     peer_id: Option<&str>,
 ) -> bool {
-    let accepted = handoff.accepted_session.as_deref();
-    if accepted
-        .zip(session)
-        .is_some_and(|(accepted, session)| accepted.eq_ignore_ascii_case(session))
-    {
+    if session.is_some_and(|s| accepter_sessions(handoff).any(|own| own.eq_ignore_ascii_case(s))) {
         return true;
     }
-    let accepter = accepted.and_then(|session| peer_of_session(peers, session));
+    let own: Vec<&PeerRecord> = accepter_sessions(handoff)
+        .filter_map(|session| peer_of_session(peers, session))
+        .collect();
     // A session that was resumed has another process than the one it accepted in.
-    let took = accepter
-        .and_then(process_of)
-        .or(handoff.accepted_pid.zip(handoff.accepted_proc_start_ns));
+    let took: BTreeSet<(u32, u64)> = own
+        .iter()
+        .filter_map(|peer| process_of(peer))
+        .chain(handoff.accepted_pid.zip(handoff.accepted_proc_start_ns))
+        .collect();
     let caller = session
         .and_then(|session| peer_of_session(peers, session))
         .or_else(|| peer_id.and_then(|name| peer_of_its_own_name(peers, name)));
@@ -437,15 +450,16 @@ fn taken_by(
         .zip(peer_id)
         .is_some_and(|(accepted, peer)| is_sender(peers, accepted, peer));
     if has_its_name {
-        return accepted.is_none() || took.is_none() || runs.is_none() || took == runs;
+        return handoff.accepted_session.is_none()
+            || took.is_empty()
+            || runs.is_none_or(|process| took.contains(&process));
     }
-    let over = accepter.is_none_or(|p| {
-        p.turn_state == "exited" && p.end_reason.as_deref().is_some_and(goes_on_after)
+    let over = own.iter().all(|peer| {
+        peer.turn_state == "exited" && peer.end_reason.as_deref().is_some_and(goes_on_after)
     });
-    accepted.is_some()
-        && took.is_some()
-        && took == runs
+    handoff.accepted_session.is_some()
         && over
+        && runs.is_some_and(|process| took.contains(&process))
         && caller.is_some_and(|p| {
             canonical_provider(&p.provider) == "claude" && !process_holds_several_sessions(peers, p)
         })
@@ -465,12 +479,54 @@ pub(crate) fn is_accepter(
     )
 }
 
-/// Whether the session that accepted `handoff` is known and no longer runs. Another session of the
+/// Whether the agent that accepted `handoff` is known and no longer runs: nobody who counts as it is
+/// left, also not after `/clear` or under a session it registered later. Another session of the
 /// addressee may then finish work that carries no limits, which a crash would strand otherwise.
 fn accepter_has_ended(handoff: &AgentWorkHandoff, peers: &[PeerRecord]) -> bool {
-    handoff.accepted_session.as_deref().is_some_and(|session| {
-        peer_of_session(peers, session).is_none_or(|peer| peer.turn_state == "exited")
-    })
+    handoff.accepted_session.is_some()
+        && !peers.iter().any(|peer| {
+            let session = peer.provider_session_id.as_deref();
+            taken_by(handoff, peers, session, Some(&peer.peer_id)) && !peer_has_ended(peers, peer)
+        })
+}
+
+/// Adds the session and the process `peer` has now to the open handoffs it accepted in an earlier
+/// one. Once that process ends too, nothing else would show that it is the same agent. True when a
+/// handoff changed.
+pub(super) fn follow_session(
+    handoffs: &mut [AgentWorkHandoff],
+    peers: &[PeerRecord],
+    peer: &PeerRecord,
+) -> bool {
+    let (Some(session), Some((pid, start))) = (&peer.provider_session_id, process_of(peer)) else {
+        return false;
+    };
+    if peer.turn_state == "exited" {
+        return false;
+    }
+    let mut changed = false;
+    for handoff in handoffs {
+        let known = accepter_sessions(handoff).any(|own| own.eq_ignore_ascii_case(session));
+        let here =
+            handoff.accepted_pid == Some(pid) && handoff.accepted_proc_start_ns == Some(start);
+        if (known && here)
+            || handoff.accepted_session.is_none()
+            || !is_taken(handoff)
+            || !taken_by(handoff, peers, Some(session), Some(&peer.peer_id))
+        {
+            continue;
+        }
+        if !known {
+            if handoff.later_sessions.len() == MAX_ACCEPTER_SESSIONS {
+                handoff.later_sessions.remove(0);
+            }
+            handoff.later_sessions.push(session.clone());
+        }
+        handoff.accepted_pid = Some(pid);
+        handoff.accepted_proc_start_ns = Some(start);
+        changed = true;
+    }
+    changed
 }
 
 /// Whether somebody works on `handoff`: it was accepted and has not ended.
@@ -910,8 +966,8 @@ fn return_claims_of(
         to,
     };
     let mut returned = Vec::new();
-    let mut from = i;
-    loop {
+    let mut shares = vec![(i, held)];
+    while let Some((from, mut held)) = shares.pop() {
         let name = &handoffs[from].from_peer;
         let offerer =
             find_peer_for_selector(peers, name).filter(|offerer| !peer_has_ended(peers, offerer));
@@ -922,24 +978,22 @@ fn return_claims_of(
                 return None;
             };
             returned.push(back(held, Some(holder)));
-            return Some(returned);
+            continue;
         }
-        // It is gone. What another agent had handed to it goes back to that one.
-        let earlier = (0..from)
-            .rev()
-            .filter(|&k| hands_on(peers, &handoffs[from], &handoffs[k]))
-            .find_map(|k| {
+        // It is gone. What other agents had handed to it goes back to each of them.
+        for k in (0..from).rev() {
+            if hands_on(peers, &handoffs[from], &handoffs[k]) {
                 let shared = held.take_shared(&Items::moved_by(&handoffs[k]));
-                (!shared.is_empty()).then_some((k, shared))
-            });
-        if !held.is_empty() {
-            returned.push(back(std::mem::take(&mut held), None));
+                if !shared.is_empty() {
+                    shares.push((k, shared));
+                }
+            }
         }
-        let Some((k, shared)) = earlier else {
-            return Some(returned);
-        };
-        (from, held) = (k, shared);
+        if !held.is_empty() {
+            returned.push(back(held, None));
+        }
     }
+    Some(returned)
 }
 
 /// Adds `items` to the lane of `offerer`, which a handoff calls `name`, and says who now holds

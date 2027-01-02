@@ -20,6 +20,7 @@ use crate::campaigns::evidence::STEP_ACTION;
 use crate::campaigns::{FailureStage, NodeEvidence, NodeToolCall, ToolCallOutcome};
 use crate::ledger::{self, EventQuery, LedgerEvent};
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Rows in one page of the ledger.
@@ -743,6 +744,8 @@ impl Reader {
                         None => self.look_up(&link, until)?,
                     };
                     if let Some(step) = step {
+                        // Who only wrote a message is farther away than who handed over the work.
+                        let hop = hop + u32::from(link.kind == LinkKind::Message);
                         queue.extend(behind(&step).map(|visit| (visit, hop + 1)));
                         steps.insert(step.id.clone(), step);
                     } else if link.kind == LinkKind::Session {
@@ -1099,18 +1102,13 @@ enum Visit {
     Link(Link),
 }
 
-/// Links first and, when none is left, the session that is needed up to the latest time. What is
-/// behind that one needs the others up to an earlier time, so a session is read once and not again
-/// for each message it sent.
+/// The nearest first, so that what is directly behind the failure is read before the limits of a walk
+/// are reached. Of what is as near: links, messages after the others, and then the session that is
+/// needed up to the latest time, so that one is read once and not again for each message it sent.
 fn next_visit(queue: &mut VecDeque<(Visit, u32)>) -> Option<(Visit, u32)> {
-    let link = queue
-        .iter()
-        .position(|(visit, _)| matches!(visit, Visit::Link(_)));
-    let next = link.or_else(|| {
-        (0..queue.len()).max_by_key(|i| match &queue[*i].0 {
-            Visit::Session(_, at) => *at,
-            Visit::Link(_) => 0,
-        })
+    let next = (0..queue.len()).min_by_key(|i| match &queue[*i] {
+        (Visit::Link(link), hop) => (*hop, u8::from(link.kind == LinkKind::Message), Reverse(0)),
+        (Visit::Session(_, at), hop) => (*hop, 2, Reverse(*at)),
     });
     queue.remove(next?)
 }
@@ -1249,6 +1247,13 @@ fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Ste
             // `<synthetic>` and the like are the host's own messages.
             let model = row.text("model").filter(|model| !model.starts_with('<'));
             let Some(model) = model else { continue };
+            // Codex: the usage of a response repeats the model of its turn, which has a row.
+            if inputs
+                .get_by(InputKind::Model, ShownBy::TurnContext)
+                .is_some()
+            {
+                continue;
+            }
             // The model as the host was asked for it can be spelled apart from a response's, so a
             // response is compared with the one before it.
             let (kind, by) = (InputKind::Model, ShownBy::Response);

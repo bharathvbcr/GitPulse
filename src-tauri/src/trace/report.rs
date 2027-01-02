@@ -189,7 +189,7 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
             ));
         }
     }
-    let step = match t.step.as_deref() {
+    let mut step = match t.step.as_deref() {
         None => None,
         Some(text) => Some(
             Link::parse(text)
@@ -243,8 +243,11 @@ pub fn record_replay(repo_path: &str, t: NewTrial) -> Result<Value, String> {
         ));
     }
     if !t.baseline && step.is_none() {
-        let steps = suspected_steps(&trace, changed);
-        if steps.len() > 1 {
+        let mut steps = suspected_steps(&trace, changed);
+        if steps.len() == 1 {
+            // Kept, since the suspects of a failure can change after this.
+            step = steps.pop();
+        } else if steps.len() > 1 {
             let shown: Vec<String> = steps
                 .iter()
                 .take(MAX_SUSPECTS)

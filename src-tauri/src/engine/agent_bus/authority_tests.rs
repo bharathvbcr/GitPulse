@@ -699,6 +699,65 @@ fn another_session_finishes_work_without_limits_once_its_accepter_has_ended() {
     assert!(why.starts_with("handoff_accepted_by_another:"), "{why}");
     repo.end(&second, "h-free", HandoffStatus::Completed)
         .expect("its accepter has ended");
+
+    // `/clear` is no end, before the agent registers again and after.
+    let here = crate::workbench::process_birth::stamp(std::process::id())
+        .expect("this process")
+        .start_ns;
+    let here = u64::try_from(here).expect("in range");
+    let repo = Repo::new();
+    repo.register("claude:b1", Some(OTHER_SID), Some("builder"), None);
+    repo.register(WORKER, Some(SID), Some("builder"), None);
+    repo.seen(WORKER, SID, here, ("working", None));
+    repo.offer("h-1", "builder", None);
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    let ends_it = || repo.end(&second, "h-1", HandoffStatus::Completed);
+    repo.seen(WORKER, SID, here, ("exited", Some("clear")));
+    assert!(ends_it().is_err());
+    repo.seen(WORKER, THIRD_SID, here, ("working", None));
+    assert!(ends_it().is_err());
+
+    // After a crash no record says `exited`: the process is gone.
+    let repo = Repo::new();
+    repo.register("claude:b1", Some(OTHER_SID), Some("builder"), None);
+    repo.register(WORKER, Some(SID), Some("builder"), None);
+    repo.seen(WORKER, SID, 7, ("working", None));
+    repo.offer("h-1", "builder", None);
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    repo.end(&second, "h-1", HandoffStatus::Completed)
+        .expect("its process is gone");
+}
+
+/// `/clear`, a new registration and then a restart of Claude Code: still the agent that accepted.
+#[test]
+fn a_limit_follows_its_agent_through_a_clear_and_a_restart() {
+    let idle = ("idle", None);
+    // It registers again under its name, or the hook records the new session under an id of its own.
+    for name in [WORKER.to_string(), format!("claude:{OTHER_SID}")] {
+        let repo = Repo::new();
+        repo.seen(WORKER, SID, 7, idle);
+        repo.offer("h-1", WORKER, on_src());
+        repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+        repo.seen(WORKER, SID, 7, ("exited", Some("clear")));
+        repo.seen(&name, OTHER_SID, 7, idle);
+        let record = repo.record("h-1");
+        assert_eq!(record.accepted_session.as_deref(), Some(SID));
+        assert_eq!(record.later_sessions, [OTHER_SID]);
+        assert_eq!(record.accepted_by.as_deref(), Some(WORKER));
+        repo.seen(&name, OTHER_SID, 9, idle);
+        assert_eq!(repo.limits_of(OTHER_SID), ["h-1"], "{name}");
+        let who = HandoffActor {
+            peer_id: name.clone(),
+            session_id: Some(OTHER_SID.into()),
+            proven: true,
+        };
+        // Back to the first one, in a process of its own.
+        repo.seen(&name, OTHER_SID, 9, ("exited", Some("resume")));
+        repo.seen(WORKER, SID, 10, idle);
+        assert_eq!(repo.limits_of(SID), ["h-1"], "{name}");
+        repo.end(&who, "h-1", HandoffStatus::Completed)
+            .expect("it is who accepted it");
+    }
 }
 
 /// A handoff to a role can be taken by whoever holds it, and after that only by who took it.
@@ -1099,6 +1158,50 @@ fn claims_handed_down_a_chain_come_back_to_its_first_offerer() {
     repo.register(WORKER, Some(SID), None, Some("exited"));
     repo.end(&third(), "h-2", HandoffStatus::Completed).unwrap();
     assert_eq!(repo.holders(), held_by(LEAD));
+}
+
+/// The one in the middle had work of two agents, handed on both as one, and left.
+#[test]
+fn claims_of_two_offerers_each_go_back_to_their_own() {
+    let repo = Repo::new();
+    let lane_of = |file: &str| -> Vec<String> {
+        let lanes = list_lanes(repo.path()).unwrap();
+        lanes
+            .into_iter()
+            .filter(|lane| lane.claimed_files.iter().any(|f| f == file))
+            .map(|lane| lane.agent_id)
+            .collect()
+    };
+    let hand = |id: &str, from: &str, to: &HandoffActor, files: &[&str]| {
+        let offer = WorkHandoffOffer {
+            handoff_id: Some(id.into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: from.into(),
+            to_peer: to.peer_id.clone(),
+            files: paths(files),
+            transfer_claims: true,
+            authority: on_src(),
+            ..Default::default()
+        };
+        create_work_handoff(repo.path(), MessageOrigin::Agent, offer).unwrap();
+        repo.to(to, id, HandoffStatus::Accepted).unwrap();
+    };
+    repo.register(THIRD, Some(THIRD_SID), None, None);
+    repo.register("claude:dora", None, None, None);
+    for (who, file) in [(LEAD, "src/a.rs"), ("claude:dora", "src/d.rs")] {
+        let files = paths(&[file]);
+        register_or_update_lane(repo.path(), who, "main", None, &[], &files, &[]).unwrap();
+    }
+    hand("h-1", LEAD, &worker(), &["src/a.rs"]);
+    hand("h-2", "claude:dora", &worker(), &["src/d.rs"]);
+    hand("h-3", WORKER, &third(), &["src/a.rs", "src/d.rs"]);
+    assert_eq!(lane_of("src/a.rs"), [THIRD]);
+    assert_eq!(lane_of("src/d.rs"), [THIRD]);
+    repo.register(WORKER, Some(SID), None, Some("exited"));
+    repo.end(&third(), "h-3", HandoffStatus::Completed).unwrap();
+    assert_eq!(lane_of("src/a.rs"), [LEAD]);
+    assert_eq!(lane_of("src/d.rs"), ["claude:dora"]);
 }
 
 #[test]

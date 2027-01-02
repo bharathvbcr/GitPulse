@@ -690,6 +690,9 @@ pub struct AgentWorkHandoff {
     pub accepted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_session: Option<String>,
+    /// The sessions that agent went on as, after `/clear` or `/resume`, oldest first. At most 16.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_sessions: Vec<String>,
     /// The process that session was recorded in, its pid and when it started: after `/clear` the
     /// same agent has another session there, and another agent under its name has another process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6910,8 +6913,34 @@ fn upsert_peer_checked(
         write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
         })?;
+        // Nobody but the process itself shows which session it runs.
+        if !matches!(writer, Some(PeerWriter::Person | PeerWriter::Unproven)) {
+            if let Err(error) = handoffs_follow_session(&lanes_dir, &state.peers, &record) {
+                log::warn!(target: "agent_bus", "{}", error.message());
+            }
+        }
         Ok(Ok(record))
     })?
+}
+
+/// Keeps the handoffs `peer` accepted bound to the session it runs now ([`authority::follow_session`]).
+/// Runs under `.bus.lock`.
+fn handoffs_follow_session(
+    lanes_dir: &Path,
+    peers: &[PeerRecord],
+    peer: &PeerRecord,
+) -> Result<(), CommandError> {
+    let path = lanes_dir.join(HANDOFFS_FILE);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut state: HandoffsState = read_json_bounded(&path, STATE_FILE_CAP)?;
+    if !authority::follow_session(&mut state.handoffs, peers, peer) {
+        return Ok(());
+    }
+    let bytes = extras::encode(&path, STATE_FILE_CAP, &state, None)?;
+    write_durable_atomic_0600(&path, &bytes)
+        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", path.display())))
 }
 
 /// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
@@ -9106,6 +9135,7 @@ pub fn create_work_handoff(
             authority,
             accepted_by: None,
             accepted_session: None,
+            later_sessions: Vec::new(),
             accepted_pid: None,
             accepted_proc_start_ns: None,
             closed_by_peer: None,
@@ -9338,6 +9368,7 @@ pub fn transition_work_handoff_as(
         if next_status == HandoffStatus::Accepted && origin == MessageOrigin::Agent {
             updated.accepted_by = accepter;
             updated.accepted_session = who.session_id.clone().filter(|_| who.proven);
+            updated.later_sessions = Vec::new();
             updated.accepted_pid = accepted_in.map(|(pid, _)| pid);
             updated.accepted_proc_start_ns = accepted_in.map(|(_, start)| start);
         }

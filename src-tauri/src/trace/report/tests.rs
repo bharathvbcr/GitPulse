@@ -397,6 +397,50 @@ fn a_replay_of_one_of_several_suspects_has_to_name_it() {
     record_replay(&repo.path, of_code(Some(edit.as_str()), false)).expect("the edit");
 }
 
+/// What replays said of a suspect stays with it when another one turns up, or it stops being one.
+#[test]
+fn a_replay_keeps_the_suspect_it_was_run_for() {
+    let repo = Repo::new();
+    let statement = |second, id: &str, status: &str| {
+        let detail = json!({
+            "statement_id": id, "status": status, "handoff_id": "ho-1", "from_session": "B",
+            "to_session": "A"
+        });
+        repo.row(second, Some("B"), "agent.statement", id, false, detail)
+    };
+    let handoff = json!({
+        "handoff_id": "ho-1", "status": "accepted", "from_session": "B", "to_session": "A"
+    });
+    repo.row(1, Some("B"), "agent.handoff", "ho-1", false, handoff);
+    statement(1, "st-1", "unverified");
+    statement(1, "st-2", "verified");
+    let failed = repo.command(4, "A", "cargo test", false);
+    repo.error(4, "A", "command_failed");
+    for n in 0..3 {
+        for baseline in [false, true] {
+            let trial = NewTrial {
+                run: format!("{baseline}-{n}"),
+                ..one_replay(&failed, "statement", None, baseline)
+            };
+            let said = record_replay(&repo.path, trial).expect("recorded");
+            let step = (!baseline).then_some("statement:st-1");
+            assert_eq!(said["recorded"]["step"].as_str(), step, "{said:#}");
+        }
+    }
+    let status = |id: &str| -> Option<String> {
+        let answer = newest(&repo);
+        let suspects = answer["suspects"].as_array().expect("a list");
+        let of = suspects.iter().find(|s| s["step"] == id)?;
+        Some(of["status"].as_str().expect("a word").to_string())
+    };
+    assert_eq!(status("statement:st-1").as_deref(), Some("supported"));
+    statement(9, "st-2", "refuted");
+    assert_eq!(status("statement:st-1").as_deref(), Some("supported"));
+    assert_eq!(status("statement:st-2").as_deref(), Some("suspected"));
+    statement(10, "st-1", "verified");
+    assert_eq!(status("statement:st-2").as_deref(), Some("suspected"));
+}
+
 #[test]
 fn a_replay_of_a_failed_handoff_is_recorded_for_that_handoff() {
     let repo = Repo::new();

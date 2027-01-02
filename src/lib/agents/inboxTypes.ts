@@ -114,6 +114,8 @@ export interface AgentWorkHandoff {
   /** Who accepted it, and the session that peer was shown to hold. */
   accepted_by?: string;
   accepted_session?: string;
+  /** The sessions that agent went on as, oldest first. */
+  later_sessions?: string[];
   /** The process that session was recorded in, and when it started. */
   accepted_pid?: number;
   accepted_proc_start_ns?: number;

@@ -775,13 +775,15 @@ fn the_walk_leaves_pages_for_the_edits_and_the_replays() {
 }
 
 #[test]
-fn links_are_visited_first_and_then_the_session_that_is_needed_longest() {
+fn the_nearest_is_visited_first_and_then_links_and_the_session_needed_longest() {
     let session = |name: &str, at| (Visit::Session(name.into(), at), 1);
-    let message = Link::new(LinkKind::Message, "m").expect("a link");
+    let link = |kind, id, hop| (Visit::Link(Link::new(kind, id).expect("a link")), hop);
     let mut queue = VecDeque::from([
+        link(LinkKind::Message, "far", 2),
         session("early", 1),
         session("late", 9),
-        (Visit::Link(message), 2),
+        link(LinkKind::Message, "near", 1),
+        link(LinkKind::Handoff, "near", 1),
         session("middle", 5),
     ]);
     let mut order = Vec::new();
@@ -791,7 +793,86 @@ fn links_are_visited_first_and_then_the_session_that_is_needed_longest() {
             Visit::Link(link) => link.to_string(),
         });
     }
-    assert_eq!(order, ["msg:m", "late", "middle", "early"]);
+    let expected = [
+        "handoff:near",
+        "msg:near",
+        "late",
+        "middle",
+        "early",
+        "msg:far",
+    ];
+    assert_eq!(order, expected);
+}
+
+/// The usage of a Codex response repeats the model of its turn, and comes after the calls.
+#[test]
+fn a_codex_model_changes_once_where_its_turn_says_so() {
+    let repo = Repo::new();
+    let turn = |second, model: &str| {
+        let mut inputs = InputSet::default();
+        inputs.plain(InputKind::Model, model);
+        let detail = json!({ "inputs": inputs.to_json(), "shown_by": "turn_context" });
+        repo.row(second, Some("A"), CONTEXT, "turn", false, detail)
+    };
+    let used = |second, model: &str| {
+        let detail = json!({ "model": model });
+        repo.row(second, Some("A"), USAGE, "response", false, detail)
+    };
+    turn(1, "one");
+    repo.command(2, "A", "make a", true);
+    used(3, "one");
+    let switch = turn(4, "two");
+    repo.command(5, "A", "make b", true);
+    used(6, "two");
+    repo.command(7, "A", "make c", false);
+    let (trace, _, _) = repo.read(Selectors::default());
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|step| !step.label.starts_with("model in use")),
+        "{:#?}",
+        trace.steps
+    );
+    let models: Vec<_> = analyze::analyze(&trace, &[])
+        .suspects
+        .into_iter()
+        .filter(|suspect| suspect.category == analyze::Category::Model)
+        .map(|suspect| (suspect.step.id.to_string(), suspect.confidence))
+        .collect();
+    assert_eq!(
+        models,
+        [(format!("event:{switch}"), analyze::Confidence::Medium)]
+    );
+}
+
+/// Seventeen agents that only chat with the one that failed, and the one that gave it the work.
+#[test]
+fn who_handed_over_the_work_is_read_before_who_only_wrote() {
+    let repo = Repo::new();
+    let refuted = json!({
+        "statement_id": "st-1", "status": "refuted", "from_session": "X", "to_session": "O"
+    });
+    repo.row(1, Some("X"), "agent.statement", "st-1", false, refuted);
+    let handoff = json!({
+        "handoff_id": "ho-1", "status": "accepted", "from_session": "O", "to_session": "A"
+    });
+    repo.row(2, Some("O"), "agent.handoff", "ho-1", false, handoff);
+    for n in 0..17 {
+        let peer = format!("P{n}");
+        let message = json!({ "from_session": peer, "to_session": "A" });
+        let id = format!("msg-{n}");
+        repo.row(10 + n, Some(&peer), "agent.message", &id, false, message);
+    }
+    repo.command(60, "A", "cargo test", false);
+    repo.error(60, "A", "command_failed");
+    let (trace, _, cut) = repo.read(Selectors::default());
+    assert!(cut, "there are more sessions than are read");
+    assert!(
+        find(&trace, "statement:st-1").is_some(),
+        "{:#?}",
+        trace.gaps
+    );
 }
 
 #[test]

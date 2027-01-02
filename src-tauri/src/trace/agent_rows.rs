@@ -47,7 +47,13 @@ fn worked_on<'a>(
         let worker = h.accepted_by.as_deref().unwrap_or(&h.to_peer);
         taken
             && (is_sender(peers, worker, peer)
-                || (session.is_some() && h.accepted_session.as_deref() == session))
+                || session.is_some_and(|session| {
+                    let later = h.later_sessions.iter();
+                    h.accepted_session
+                        .iter()
+                        .chain(later)
+                        .any(|own| own == session)
+                }))
     })
 }
 
@@ -152,8 +158,10 @@ pub(crate) fn record_handoff(
     // Once somebody accepted it, they are the receiver, whoever it was sent to.
     let receiver = handoff.accepted_by.as_deref().unwrap_or(&handoff.to_peer);
     let to_session = handoff
-        .accepted_session
-        .clone()
+        .later_sessions
+        .last()
+        .or(handoff.accepted_session.as_ref())
+        .cloned()
         .or_else(|| session_of(peers, receiver));
     let offered = handoff.status == HandoffStatus::Offered;
     // An offer comes from the limits its offerer worked under; everything after it, from the offer.
