@@ -13633,10 +13633,12 @@ mod tests {
 
     #[test]
     fn given_ticket_accepts_approval_ticket_payload_when_contract_takes_tickets() {
-        assert!(
-            crate::harness::protocol::CONTRACT_TAKES_TICKETS,
-            "CONTRACT_TAKES_TICKETS must be true"
-        );
+        const {
+            assert!(
+                crate::harness::protocol::CONTRACT_TAKES_TICKETS,
+                "CONTRACT_TAKES_TICKETS must be true"
+            );
+        }
         let spec = approval_ticket_spec();
         match spec {
             Spec::Obj { desc, .. } => {
