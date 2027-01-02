@@ -88,13 +88,18 @@ pub(crate) fn sparse_checkout_status_in_repo(
     let cone_mode = config_flag(repo, "core.sparseCheckoutCone")?.unwrap_or(true);
 
     let list_run = git_captured(repo, &["sparse-checkout", "list"])?;
+    if !list_run.success {
+        // Also where a setting Git cannot parse ends up: `config_flag` calls it on.
+        return Err(CommandError::plain(format!(
+            "Could not read the sparse checkout paths: {}",
+            String::from_utf8_lossy(&list_run.stderr).trim()
+        )));
+    }
     let mut paths = BTreeSet::new();
-    if list_run.success {
-        for line in String::from_utf8_lossy(&list_run.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                paths.insert(trimmed.to_string());
-            }
+    for line in String::from_utf8_lossy(&list_run.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            paths.insert(trimmed.to_string());
         }
     }
 
@@ -527,6 +532,15 @@ mod tests {
         let (_, off) = sparse_checkout_disable_with(path, allow_gate(&mut judged)).unwrap();
         assert!(!off.enabled);
         assert_full_checkout(&repo);
+    }
+
+    #[test]
+    fn a_setting_git_cannot_parse_is_an_error_and_not_an_empty_cone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_monorepo(dir.path());
+        let repo = dir.path().canonicalize().unwrap();
+        git_in(&repo, &["config", "core.sparseCheckout", "perhaps"]);
+        sparse_checkout_status_in_repo(&repo).expect_err("nobody knows whether it is on");
     }
 
     #[test]
