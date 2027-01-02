@@ -53,7 +53,7 @@ fn sample(path: &str) -> Value {
         | "ai_review_ended_runs"
         | "land_queue.auto_resolve_conflicts" => json!(false),
         // On unless the file says otherwise, so the change is turning it off.
-        "agent_starts.hold_to_caller" => json!(false),
+        "agent_starts.hold_to_caller" | "launch_guard" => json!(false),
         // This family starts off, and a change to it here is turning it on.
         on if on.starts_with("mcp.") && on != "mcp.awake" => json!(false),
         _ => json!(true),
