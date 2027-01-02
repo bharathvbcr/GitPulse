@@ -83,6 +83,8 @@ export type KeybindingActionId =
   | "git.stage_hunk"
   | "git.unstage_hunk"
   | "git.quick_commit"
+  | "git.undo_op"
+  | "git.redo_op"
   | "git.amend_commit"
   | "git.discard_changes"
   | "git.fetch"
@@ -183,6 +185,8 @@ export const UNIFIED_ACTION_CATALOG: readonly KeybindingSpec[] = [
 
   // Git workflow actions
   { id: "git.quick_commit", label: "Quick commit", description: "Stage all changes and commit with a message", category: "Git", scope: "global", defaultMac: "⌘⇧Enter", defaultOther: "Ctrl+Shift+Enter", defaultConfig: "CmdOrCtrl+Shift+Enter", nativeMenuId: "quick-commit" },
+  { id: "git.undo_op", label: "Undo last Git operation", description: "Undo the most recent recorded Git operation snapshot", category: "Git", scope: "global", defaultMac: "⌥⌘Z", defaultOther: "Ctrl+Alt+Z", defaultConfig: "CmdOrCtrl+Alt+Z", nativeMenuId: "undo-op" },
+  { id: "git.redo_op", label: "Redo Git operation", description: "Redo the most recently undone Git operation", category: "Git", scope: "global", defaultMac: "⌥⇧⌘Z", defaultOther: "Ctrl+Alt+Shift+Z", defaultConfig: "CmdOrCtrl+Alt+Shift+Z", nativeMenuId: "redo-op" },
   { id: "git.amend_commit", label: "Amend commit", description: "Toggle amend mode in the commit composer", category: "Git", scope: "global", defaultMac: "⌘⇧M", defaultOther: "Ctrl+Shift+M", defaultConfig: "CmdOrCtrl+Shift+M" },
   { id: "git.fetch", label: "Fetch remotes", description: "Fetch updates from all configured remotes", category: "Git", scope: "global", defaultMac: "⌘⇧K", defaultOther: "Ctrl+Shift+K", defaultConfig: "CmdOrCtrl+Shift+K", nativeMenuId: "fetch" },
   { id: "git.pull", label: "Pull", description: "Pull changes from the upstream branch", category: "Git", scope: "global", defaultMac: "⌘⇧P", defaultOther: "Ctrl+Shift+P", defaultConfig: "CmdOrCtrl+Shift+P", nativeMenuId: "pull" },

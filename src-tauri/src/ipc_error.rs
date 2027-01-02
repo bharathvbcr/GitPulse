@@ -102,7 +102,8 @@ pub enum IpcErrorKind {
     GraphSessionEvicted,
     /// Restoring a turn checkpoint was refused because the working tree has
     /// changes it would overwrite. Nothing was written; the frontend asks a
-    /// person before it sends the restore again with `force`.
+    /// person before it sends the restore again with `force`. Undoing a recorded
+    /// operation is refused the same way, and sent again with `confirm_dirty`.
     RestoreWouldOverwrite,
     /// A person stopped a fetch, pull or push from the UI
     /// (`git_cli::hooks::cancel_remote`), or a clone

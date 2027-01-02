@@ -46,7 +46,7 @@
   type ReflogMode = "reflog" | "ops";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
+    { value: "ops", label: "Operations", title: "Pre-write snapshots recorded under refs/gitpulse/ops for user and agent operations" },
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
@@ -134,7 +134,7 @@
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
-      opErrorMsg = `${describeFailure({ verb: "load", object: "agent operations" }, err).headline} ${reported}`;
+      opErrorMsg = `${describeFailure({ verb: "load", object: "operations" }, err).headline} ${reported}`;
       opEntries = [];
       opTotal = 0;
     } finally {
@@ -433,7 +433,7 @@
         {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
           {shownOps.length} of {plural(opEntries.length, "snapshot", "snapshots")} match
         {:else}
-          Agent ops · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
+          Operations · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
         {/if}
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match

@@ -110,6 +110,8 @@ function buildHandlers() {
     stashPop: vi.fn(),
     rebase: vi.fn(),
     quickCommit: vi.fn(),
+    undoOp: vi.fn(),
+    redoOp: vi.fn(),
     palette: vi.fn(),
     focusFilter: vi.fn(),
     openRecent: vi.fn(),

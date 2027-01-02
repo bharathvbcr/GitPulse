@@ -47,6 +47,8 @@ const NO_DEFAULT_NATIVE_ACTIONS: ReadonlySet<string> = new Set([
   "git.stash_save",
   "git.stash_pop",
   "git.quick_commit",
+  "git.undo_op",
+  "git.redo_op",
   "git.create_branch",
 ]);
 

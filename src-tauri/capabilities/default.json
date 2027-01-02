@@ -341,6 +341,7 @@
     "allow-cmd-lappi-settings",
     "allow-cmd-lappi-settings-save",
     "allow-cmd-last-fetch-at",
+    "allow-cmd-latest-op-snapshot",
     "allow-cmd-launch-mergetool",
     "allow-cmd-launch-preflight",
     "allow-cmd-plan-wave-batch",

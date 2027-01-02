@@ -11,7 +11,7 @@ function harness() {
   const ok = () => vi.fn(async () => ({ ok: true }));
   const deps: MenuCommandDeps = {
     repo: { fetch: ok(), pull: ok(), push: ok(), stashSave: ok(), stashPop: ok(), stageAll: ok(), unstageAll: ok(),
-      createBranch: ok(), renameBranch: ok(), operationAction: ok(),
+      createBranch: ok(), renameBranch: ok(), operationAction: ok(), undoLastOp: ok(), redoLastOp: ok(),
       listRemotes: vi.fn(async () => ({ remotes: [], truncated: false })), clearRecents: vi.fn(), activateTab: vi.fn() },
     state: () => state, enabled: () => true, ready: () => true, quickCommit: ok(), askText: vi.fn(async () => "new-name"),
     askConfirm: vi.fn(async () => true), copy: vi.fn(async () => true), reveal: vi.fn(), open: vi.fn(),

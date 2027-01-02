@@ -79,6 +79,7 @@ export function emptyProjected(): RepoState {
     tagsFailed: false,
     watch: WATCH_UNKNOWN,
     fetchedAt: null,
+    latestOp: null,
   };
 }
 
@@ -146,6 +147,7 @@ export function createSession(
     tagsFailed: extras.tagsFailed ?? false,
     watch: extras.watch ?? WATCH_UNKNOWN,
     fetchedAt: extras.fetchedAt ?? null,
+    latestOp: extras.latestOp ?? null,
   };
 }
 
@@ -367,5 +369,6 @@ function projectRest(
     tagsFailed: active?.tagsFailed ?? false,
     watch: active?.watch ?? WATCH_UNKNOWN,
     fetchedAt: active?.fetchedAt ?? null,
+    latestOp: active?.latestOp ?? null,
   };
 }

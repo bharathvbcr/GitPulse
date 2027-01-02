@@ -7879,7 +7879,7 @@ fn in_checkout_merge(
         let squash_res = if let Some(custom) = custom_msg {
             squash_merge_with_message_locked(repo, branch, custom, gate)
         } else {
-            GitWriter::squash_merge_locked(repo, branch, gate).map(drop)
+            GitWriter::squash_merge_locked(repo, None, branch, gate).map(drop)
         };
         // Nothing staged means the branch's changes are already on the
         // target and there is nothing to commit — not a failure. A failed
