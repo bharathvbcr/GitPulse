@@ -61,8 +61,9 @@ use crate::ledger::{FleetMetrics, LedgerStatus};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How many worktrees collision detection will porcelain-scan by default
@@ -1771,37 +1772,112 @@ fn empty_commit_stats(anchor_epoch: i64, window_days: u32) -> FleetCommitStats {
     }
 }
 
-/// Commit rhythm for one repository over [`FLEET_COMMIT_WINDOW_DAYS`].
-///
-/// A repository with no commits at all is a readable answer — an empty window,
-/// not a failed probe — so it comes back as `Ok`, exactly as
-/// [`last_commit_epoch`] treats the same case.
-/// Buckets one `git log` payload into a window's worth of counts.
-///
-/// Split from the spawn so every rule below — the bucket boundary, the
-/// out-of-window drop, the author set, the truncation flag — is a unit test
-/// against a string rather than something that needs a repository shaped just
-/// so. Two of them cannot be reached through git at all: git refuses to write
-/// a commit with a date near `i64`'s floor, and it never emits a row missing
-/// its separator. Both are still handled, and now both are still tested.
-///
-/// `parsed` is the number of rows git actually emitted, which is how
-/// truncation is detected; it is separate from the number that landed in a
-/// bucket, which is almost always smaller.
-fn bucket_commit_log(text: &str, anchor_epoch: i64, window_days: u32) -> FleetCommitStats {
+/// Maximum number of repositories retained in the in-process fleet commit sample
+/// cache. Sized to comfortably cover a full [`MAX_FLEET_REPOS`] sweep plus
+/// workspace switching without unbounded memory growth.
+const MAX_FLEET_COMMIT_CACHE_ENTRIES: usize = 128;
+
+struct CachedFleetCommitEntry {
+    head_oid: String,
+    sample: Arc<crate::engine::gix_pool::FleetCommitSample>,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct FleetCommitCache {
+    entries: HashMap<PathBuf, CachedFleetCommitEntry>,
+    seq: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+fn fleet_commit_cache() -> &'static Mutex<FleetCommitCache> {
+    static CACHE: OnceLock<Mutex<FleetCommitCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FleetCommitCache::default()))
+}
+
+fn canonical_fleet_key(repo: &Path) -> PathBuf {
+    repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf())
+}
+
+fn fleet_commit_cache_get(
+    key: &Path,
+    head_oid: &str,
+) -> Option<Arc<crate::engine::gix_pool::FleetCommitSample>> {
+    let mut cache = fleet_commit_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache
+        .entries
+        .get(key)
+        .is_some_and(|entry| entry.head_oid == head_oid)
+    {
+        cache.seq = cache.seq.wrapping_add(1);
+        let next_seq = cache.seq;
+        #[cfg(test)]
+        {
+            cache.hits = cache.hits.saturating_add(1);
+        }
+        let entry = cache.entries.get_mut(key)?;
+        entry.last_used_seq = next_seq;
+        return Some(Arc::clone(&entry.sample));
+    }
+    #[cfg(test)]
+    {
+        cache.misses = cache.misses.saturating_add(1);
+    }
+    None
+}
+
+fn fleet_commit_cache_put(
+    key: PathBuf,
+    head_oid: String,
+    sample: Arc<crate::engine::gix_pool::FleetCommitSample>,
+) {
+    let mut cache = fleet_commit_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    while cache.entries.len() >= MAX_FLEET_COMMIT_CACHE_ENTRIES && !cache.entries.contains_key(&key)
+    {
+        let victim = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used_seq)
+            .map(|(k, _)| k.clone());
+        if let Some(victim) = victim {
+            cache.entries.remove(&victim);
+        } else {
+            break;
+        }
+    }
+    cache.seq = cache.seq.wrapping_add(1);
+    let next_seq = cache.seq;
+    cache.entries.insert(
+        key,
+        CachedFleetCommitEntry {
+            head_oid,
+            sample,
+            last_used_seq: next_seq,
+        },
+    );
+}
+
+fn bucket_commit_entries<'a, I>(
+    entries: I,
+    anchor_epoch: i64,
+    window_days: u32,
+    truncated: bool,
+) -> FleetCommitStats
+where
+    I: IntoIterator<Item = (i64, &'a str)>,
+{
     let buckets = window_days as usize;
     let mut daily = vec![0u32; buckets];
-    let mut authors: HashSet<&str> = HashSet::new();
+    let mut authors: HashSet<&'a str> = HashSet::new();
     let mut newest = 0i64;
-    let mut parsed = 0usize;
-    for line in text.lines() {
-        let Some((stamp, email)) = line.trim().split_once('\u{1f}') else {
-            continue;
-        };
-        let Ok(epoch) = stamp.trim().parse::<i64>() else {
-            continue;
-        };
-        parsed += 1;
+    for (epoch, email) in entries {
         // The walk covers all of history up to the cap, so most rows are older
         // than the window. A row older than the window is dropped from every
         // count rather than folded into the oldest bucket, so `commits` and
@@ -1847,7 +1923,43 @@ fn bucket_commit_log(text: &str, anchor_epoch: i64, window_days: u32) -> FleetCo
         commits_prior_7d: sum(&daily[prior_from..recent_from]),
         last_commit_epoch: newest,
         daily,
+        truncated,
+    }
+}
+
+/// Commit rhythm for one repository over [`FLEET_COMMIT_WINDOW_DAYS`].
+///
+/// A repository with no commits at all is a readable answer — an empty window,
+/// not a failed probe — so it comes back as `Ok`, exactly as
+/// [`last_commit_epoch`] treats the same case.
+/// Buckets one `git log` payload into a window's worth of counts.
+///
+/// Split from the spawn so every rule below — the bucket boundary, the
+/// out-of-window drop, the author set, the truncation flag — is a unit test
+/// against a string rather than something that needs a repository shaped just
+/// so. Two of them cannot be reached through git at all: git refuses to write
+/// a commit with a date near `i64`'s floor, and it never emits a row missing
+/// its separator. Both are still handled, and now both are still tested.
+///
+/// `parsed` is the number of rows git actually emitted, which is how
+/// truncation is detected; it is separate from the number that landed in a
+/// bucket, which is almost always smaller.
+fn bucket_commit_log(text: &str, anchor_epoch: i64, window_days: u32) -> FleetCommitStats {
+    let mut parsed = 0usize;
+    let stats = bucket_commit_entries(
+        text.lines().filter_map(|line| {
+            let (stamp, email) = line.trim().split_once('\u{1f}')?;
+            let epoch = stamp.trim().parse::<i64>().ok()?;
+            parsed += 1;
+            Some((epoch, email))
+        }),
+        anchor_epoch,
+        window_days,
+        false,
+    );
+    FleetCommitStats {
         truncated: parsed > MAX_FLEET_COMMITS,
+        ..stats
     }
 }
 
@@ -1856,12 +1968,60 @@ fn fleet_commit_stats(
     anchor_epoch: i64,
     window_days: u32,
 ) -> Result<FleetCommitStats, CommandError> {
-    fleet_commit_stats_walking(
-        repo,
-        anchor_epoch,
-        window_days,
-        crate::engine::git_cli::git_supports(crate::engine::git_cli::SINCE_AS_FILTER),
-    )
+    let since_as_filter =
+        crate::engine::git_cli::git_supports(crate::engine::git_cli::SINCE_AS_FILTER);
+    if let Some(head) = crate::engine::gix_pool::probe_fleet_head(repo)? {
+        match head {
+            crate::engine::gix_pool::FleetHeadState::Unborn => {
+                return Ok(empty_commit_stats(anchor_epoch, window_days));
+            }
+            crate::engine::gix_pool::FleetHeadState::Commit { oid, .. } => {
+                let key = canonical_fleet_key(repo);
+                if let Some(sample) = fleet_commit_cache_get(&key, &oid) {
+                    if !sample.truncated || !since_as_filter {
+                        return Ok(bucket_commit_entries(
+                            sample.commits.iter().map(|(e, m)| (*e, m.as_str())),
+                            anchor_epoch,
+                            window_days,
+                            sample.truncated,
+                        ));
+                    }
+                    return fleet_commit_stats_walking(repo, anchor_epoch, window_days, true);
+                }
+
+                if let Some(sample) =
+                    crate::engine::gix_pool::probe_fleet_commits(repo, MAX_FLEET_COMMITS)?
+                {
+                    let Some(walked_oid) = sample.head_oid.clone() else {
+                        return Ok(empty_commit_stats(anchor_epoch, window_days));
+                    };
+                    if sample.truncated && since_as_filter {
+                        // Avoid retaining 20,000+ entries in memory when git supports
+                        // `--since-as-filter`; cache only the truncation marker for this
+                        // HEAD OID and delegate to git so `truncated` reflects in-window
+                        // commits only.
+                        let marker = Arc::new(crate::engine::gix_pool::FleetCommitSample {
+                            head_oid: Some(walked_oid.clone()),
+                            tip_epoch: sample.tip_epoch,
+                            commits: Vec::new(),
+                            truncated: true,
+                        });
+                        fleet_commit_cache_put(key, walked_oid, marker);
+                        return fleet_commit_stats_walking(repo, anchor_epoch, window_days, true);
+                    }
+                    let sample = Arc::new(sample);
+                    fleet_commit_cache_put(key, walked_oid, Arc::clone(&sample));
+                    return Ok(bucket_commit_entries(
+                        sample.commits.iter().map(|(e, m)| (*e, m.as_str())),
+                        anchor_epoch,
+                        window_days,
+                        sample.truncated,
+                    ));
+                }
+            }
+        }
+    }
+    fleet_commit_stats_walking(repo, anchor_epoch, window_days, since_as_filter)
 }
 
 /// The `git log` arguments of the commit-rhythm walk. One over the cap, so
@@ -2005,6 +2165,12 @@ fn unreadable_facet(repo_path: &str, error: String) -> FleetRepoFacet {
 /// readable answer — "no commits yet" — rather than a broken probe, so it
 /// comes back as `Ok(0)` and only a genuine failure becomes `Err`.
 fn last_commit_epoch(repo: &Path) -> Result<i64, CommandError> {
+    if let Some(head) = crate::engine::gix_pool::probe_fleet_head(repo)? {
+        return Ok(match head {
+            crate::engine::gix_pool::FleetHeadState::Unborn => 0,
+            crate::engine::gix_pool::FleetHeadState::Commit { tip_epoch, .. } => tip_epoch,
+        });
+    }
     match git_text(repo, &["log", "-1", "--format=%ct", "--"]) {
         Ok(text) => Ok(text.trim().parse::<i64>().unwrap_or(0)),
         Err(error) => {
@@ -5298,6 +5464,91 @@ mod tests {
         assert_eq!(stats.commits, 0, "nothing landed inside the window");
         assert!(facet.last_commit_ok, "the fallback probe still ran");
         assert_eq!(facet.last_commit_epoch, long_ago);
+    }
+
+    #[test]
+    fn inprocess_fleet_commit_stats_match_git_log_and_invalidate_on_head_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-b", "main"]);
+        let anchor = 1_800_000_000i64;
+        let window = FLEET_COMMIT_WINDOW_DAYS;
+        // Out-of-order dates, exact window boundary (inside vs outside), and multiple authors.
+        commit_at(
+            dir.path(),
+            "outside",
+            anchor - i64::from(window) * 86_400,
+            "old@example.com",
+        );
+        commit_at(
+            dir.path(),
+            "inside-edge",
+            anchor - (i64::from(window) * 86_400 - 1),
+            "edge@example.com",
+        );
+        commit_at(
+            dir.path(),
+            "inverted",
+            anchor - 200 * 86_400,
+            "old@example.com",
+        );
+        commit_at(
+            dir.path(),
+            "recent-a",
+            anchor - 2 * 86_400 - 10,
+            "alice@example.com",
+        );
+        commit_at(dir.path(), "today", anchor - 60, "bob@example.com");
+
+        let since_as_filter =
+            crate::engine::git_cli::git_supports(crate::engine::git_cli::SINCE_AS_FILTER);
+        let expected =
+            fleet_commit_stats_walking(dir.path(), anchor, window, since_as_filter).expect("git");
+        let actual = fleet_commit_stats(dir.path(), anchor, window).expect("inprocess");
+        assert_eq!(actual.commits, expected.commits);
+        assert_eq!(actual.authors, expected.authors);
+        assert_eq!(actual.active_days, expected.active_days);
+        assert_eq!(actual.commits_7d, expected.commits_7d);
+        assert_eq!(actual.commits_prior_7d, expected.commits_prior_7d);
+        assert_eq!(actual.last_commit_epoch, expected.last_commit_epoch);
+        assert_eq!(actual.daily, expected.daily);
+        assert_eq!(actual.truncated, expected.truncated);
+
+        // Re-bucketing the cached sample with a narrower window hits the HEAD-OID cache.
+        let hits_before = fleet_commit_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hits;
+        let narrow = fleet_commit_stats(dir.path(), anchor, 7).expect("cached re-bucket");
+        let hits_after = fleet_commit_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hits;
+        assert!(
+            hits_after > hits_before,
+            "second probe on unchanged HEAD should hit the fleet commit cache"
+        );
+        assert_eq!(narrow.commits, 2);
+        assert_eq!(narrow.daily.len(), 7);
+
+        // Advancing HEAD invalidates the cached sample and picks up the new commit.
+        commit_at(dir.path(), "after-head", anchor - 5, "carol@example.com");
+        let refreshed = fleet_commit_stats(dir.path(), anchor, window).expect("after head move");
+        assert_eq!(refreshed.commits, expected.commits + 1);
+        assert_eq!(refreshed.authors, expected.authors + 1);
+        assert_eq!(refreshed.last_commit_epoch, anchor - 5);
+        assert_eq!(last_commit_epoch(dir.path()).unwrap(), anchor - 5);
+    }
+
+    #[test]
+    fn last_commit_epoch_handles_unborn_and_quiet_repos_in_process() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-b", "main"]);
+        assert_eq!(last_commit_epoch(dir.path()).unwrap(), 0);
+
+        let anchor = 1_800_000_000i64;
+        let old = anchor - 500 * 86_400;
+        commit_at(dir.path(), "old", old, "quiet@example.com");
+        assert_eq!(last_commit_epoch(dir.path()).unwrap(), old);
     }
 
     #[test]

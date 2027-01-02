@@ -16,10 +16,12 @@
 //! pooled handles sharing the revoked repository's `common_dir` (every sibling
 //! worktree) or living under a revoked trusted folder.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use gix::bstr::ByteSlice;
 
@@ -36,9 +38,15 @@ pub(crate) const MAX_POOLED_REPOS_CAP: usize = 256;
 /// walks before falling back to `git_cli`.
 const MAX_AHEAD_BEHIND_WALK: usize = 50_000;
 
+/// TTL for reusing global git config file stamps (`user_config_paths()`) across
+/// pooled `open_repo` hits when the resolved path list is unchanged.
+const GLOBAL_CONFIG_STAMP_TTL: Duration = Duration::from_secs(2);
+
 static ACTIVE_WORKTREES_HIGHWATER: AtomicUsize = AtomicUsize::new(MIN_POOLED_REPOS);
 static WATCHED_WORKTREES: AtomicUsize = AtomicUsize::new(0);
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static GLOBAL_CONFIG_STAT_PASSES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 type CaptureHook = std::sync::Arc<dyn Fn(&Path, &Path) + Send + Sync>;
@@ -49,10 +57,65 @@ fn config_stamp_capture_hook() -> &'static Mutex<Option<CaptureHook>> {
     HOOK.get_or_init(|| Mutex::new(None))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ConfigStamp {
-    entries: Vec<(PathBuf, Option<FileIdentity>)>,
+struct CachedGlobalConfigStamp {
+    captured_at: Instant,
+    paths: Vec<PathBuf>,
+    entries: Arc<Vec<(PathBuf, Option<FileIdentity>)>>,
 }
+
+fn global_config_stamp_cache() -> &'static Mutex<Option<CachedGlobalConfigStamp>> {
+    static CACHE: OnceLock<Mutex<Option<CachedGlobalConfigStamp>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn capture_global_config_stamp() -> Arc<Vec<(PathBuf, Option<FileIdentity>)>> {
+    let paths = user_config_paths();
+    {
+        let cache = global_config_stamp_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref() {
+            if cached.captured_at.elapsed() < GLOBAL_CONFIG_STAMP_TTL && cached.paths == paths {
+                return Arc::clone(&cached.entries);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    GLOBAL_CONFIG_STAT_PASSES.fetch_add(1, Ordering::Relaxed);
+
+    let entries = Arc::new(
+        paths
+            .iter()
+            .map(|file| (file.clone(), FileIdentity::at(file)))
+            .collect::<Vec<_>>(),
+    );
+    let mut cache = global_config_stamp_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *cache = Some(CachedGlobalConfigStamp {
+        captured_at: Instant::now(),
+        paths,
+        entries: Arc::clone(&entries),
+    });
+    entries
+}
+
+#[derive(Clone, Debug)]
+struct ConfigStamp {
+    repo_entries: [(PathBuf, Option<FileIdentity>); 3],
+    global_entries: Arc<Vec<(PathBuf, Option<FileIdentity>)>>,
+}
+
+impl PartialEq for ConfigStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.repo_entries == other.repo_entries
+            && (Arc::ptr_eq(&self.global_entries, &other.global_entries)
+                || self.global_entries == other.global_entries)
+    }
+}
+
+impl Eq for ConfigStamp {}
 
 impl ConfigStamp {
     fn capture(common_dir: &Path, git_dir: &Path) -> Self {
@@ -67,20 +130,20 @@ impl ConfigStamp {
                 hook(common_dir, git_dir);
             }
         }
-        let mut entries = Vec::with_capacity(12);
-        for file in [
+        let repo_entries = [
             common_dir.join("config"),
             git_dir.join("config.worktree"),
             common_dir.join("objects").join("info").join("alternates"),
-        ] {
+        ]
+        .map(|file| {
             let id = FileIdentity::at(&file);
-            entries.push((file, id));
+            (file, id)
+        });
+        let global_entries = capture_global_config_stamp();
+        Self {
+            repo_entries,
+            global_entries,
         }
-        for file in user_config_paths() {
-            let id = FileIdentity::at(&file);
-            entries.push((file, id));
-        }
-        Self { entries }
     }
 }
 
@@ -833,6 +896,176 @@ fn collect_ancestors(
     Some(visited)
 }
 
+/// Resolved `HEAD` state for fleet commit probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FleetHeadState {
+    /// Repository has an unborn `HEAD` (no commits yet).
+    Unborn,
+    /// Repository `HEAD` resolves to a commit with its hex OID and committer timestamp.
+    Commit { oid: String, tip_epoch: i64 },
+}
+
+/// Raw reachable commit metadata collected in-process for fleet commit stats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FleetCommitSample {
+    /// Hex OID of `HEAD`, or `None` for an unborn (empty) repository.
+    pub head_oid: Option<String>,
+    /// Committer epoch of `HEAD` (`0` for an unborn repository).
+    pub tip_epoch: i64,
+    /// `(committer_epoch, author_email)` pairs collected from reachable commits.
+    pub commits: Vec<(i64, String)>,
+    /// True when more than `max_commits` reachable commits exist and the walk stopped early.
+    pub truncated: bool,
+}
+
+#[derive(Eq, PartialEq)]
+struct FleetWalkNode {
+    committer_epoch: i64,
+    seq: u64,
+    author_email: String,
+    parents: Vec<gix::ObjectId>,
+}
+
+impl Ord for FleetWalkNode {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.committer_epoch
+            .cmp(&other.committer_epoch)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for FleetWalkNode {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn decode_fleet_walk_node(
+    repo: &gix::Repository,
+    oid: gix::ObjectId,
+    seq: u64,
+) -> Option<FleetWalkNode> {
+    let obj = repo.find_object(oid).ok()?;
+    let commit = obj.try_into_commit().ok()?;
+    let committer_epoch = commit.committer().ok()?.seconds();
+    let author_email = commit
+        .author()
+        .ok()
+        .map(|a| a.email.to_str_lossy().trim().to_string())
+        .unwrap_or_default();
+    let parents = commit.parent_ids().map(|id| id.detach()).collect();
+    Some(FleetWalkNode {
+        committer_epoch,
+        seq,
+        author_email,
+        parents,
+    })
+}
+
+/// Resolves `HEAD` state in-process for fleet commit probing and `last_commit_epoch`.
+///
+/// Returns `Ok(None)` when `gix` cannot open the repository, the repository uses
+/// reftables or has shallow/graft/replace history alterations, or `HEAD` cannot
+/// be peeled to a commit, so callers fall back to `git_cli`.
+pub(crate) fn probe_fleet_head(repo_path: &Path) -> Result<Option<FleetHeadState>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("log") {
+        return Ok(None);
+    }
+    let Some(repo) = open_unaltered_repo(repo_path, "gix fleet head")? else {
+        return Ok(None);
+    };
+    let Ok(mut head) = repo.head() else {
+        return Ok(None);
+    };
+    if head.is_unborn() {
+        return Ok(Some(FleetHeadState::Unborn));
+    }
+    let Ok(commit) = head.peel_to_commit() else {
+        return Ok(None);
+    };
+    let Ok(committer) = commit.committer() else {
+        return Ok(None);
+    };
+    Ok(Some(FleetHeadState::Commit {
+        oid: commit.id().to_hex().to_string(),
+        tip_epoch: committer.seconds(),
+    }))
+}
+
+/// Walks up to `max_commits + 1` commits reachable from `HEAD` in-process,
+/// collecting `(committer_epoch, author_email)` pairs and `HEAD`'s tip timestamp.
+///
+/// Unborn `HEAD` repositories return an empty sample directly without spawning
+/// `git rev-parse --verify HEAD`. Repositories with reftables, shallow clones,
+/// grafts, replace refs, or unreadable commit objects return `Ok(None)` so
+/// callers fall back to `git_cli`.
+pub(crate) fn probe_fleet_commits(
+    repo_path: &Path,
+    max_commits: usize,
+) -> Result<Option<FleetCommitSample>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("log") {
+        return Ok(None);
+    }
+    let Some(repo) = open_unaltered_repo(repo_path, "gix fleet log")? else {
+        return Ok(None);
+    };
+    let Ok(mut head) = repo.head() else {
+        return Ok(None);
+    };
+    if head.is_unborn() {
+        return Ok(Some(FleetCommitSample {
+            head_oid: None,
+            tip_epoch: 0,
+            commits: Vec::new(),
+            truncated: false,
+        }));
+    }
+    let Ok(head_commit) = head.peel_to_commit() else {
+        return Ok(None);
+    };
+    let head_id = head_commit.id().detach();
+    let head_oid = head_id.to_hex().to_string();
+
+    let Some(head_node) = decode_fleet_walk_node(&repo, head_id, 0) else {
+        return Ok(None);
+    };
+    let tip_epoch = head_node.committer_epoch;
+
+    let mut visited = HashSet::new();
+    let mut heap = BinaryHeap::new();
+    let mut next_seq = 1u64;
+    visited.insert(head_id);
+    heap.push(head_node);
+
+    let mut commits = Vec::new();
+    let mut truncated = false;
+    while let Some(node) = heap.pop() {
+        commits.push((node.committer_epoch, node.author_email));
+        if commits.len() > max_commits {
+            truncated = true;
+            break;
+        }
+        for parent in node.parents {
+            if visited.insert(parent) {
+                let Some(parent_node) = decode_fleet_walk_node(&repo, parent, next_seq) else {
+                    return Ok(None);
+                };
+                next_seq = next_seq.wrapping_add(1);
+                heap.push(parent_node);
+            }
+        }
+    }
+
+    Ok(Some(FleetCommitSample {
+        head_oid: Some(head_oid),
+        tip_epoch,
+        commits,
+        truncated,
+    }))
+}
+
 #[cfg(test)]
 pub(crate) fn pool_stats() -> GixPoolStats {
     let state = pool().lock().unwrap_or_else(PoisonError::into_inner);
@@ -853,9 +1086,19 @@ pub(crate) fn reset_for_tests() {
     state.next_generation = 0;
     state.misses = 0;
     state.evictions = 0;
+    drop(state);
+    *global_config_stamp_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    GLOBAL_CONFIG_STAT_PASSES.store(0, Ordering::Relaxed);
     pool_hits().store(0, Ordering::Relaxed);
     ACTIVE_WORKTREES_HIGHWATER.store(MIN_POOLED_REPOS, Ordering::Relaxed);
     WATCHED_WORKTREES.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn global_config_stat_passes() -> u64 {
+    GLOBAL_CONFIG_STAT_PASSES.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -1148,5 +1391,125 @@ mod tests {
             !contains_worktree(&repo),
             "reftable invalidation must evict the stale entry"
         );
+    }
+
+    #[test]
+    fn global_config_stamp_ttl_throttles_stats_without_delaying_repo_invalidation() {
+        use crate::test_support::env::{bind_env, env_serial, write_git_config};
+
+        let serial = env_serial();
+        reset_for_tests();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_a = tmp.path().join("home-a");
+        let home_b = tmp.path().join("home-b");
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::create_dir_all(&home_b).unwrap();
+        write_git_config(&home_a.join(".gitconfig"), "[user]\n\tname = Home A\n").unwrap();
+        write_git_config(&home_b.join(".gitconfig"), "[user]\n\tname = Home B\n").unwrap();
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Local Before"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        write(&repo, "a.txt", "base\n");
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        {
+            let _env = bind_env(&serial).set("HOME", &home_a);
+
+            // First open misses and captures global config once.
+            assert!(open_repo(&repo, "test ttl prime").unwrap().is_some());
+            assert_eq!(global_config_stat_passes(), 1);
+
+            // Repeated hits within 2 seconds reuse the cached global stamp.
+            assert!(open_repo(&repo, "test ttl hit 1").unwrap().is_some());
+            assert!(open_repo(&repo, "test ttl hit 2").unwrap().is_some());
+            assert_eq!(
+                global_config_stat_passes(),
+                1,
+                "global config paths should not be re-statted within the 2s TTL"
+            );
+
+            // Repo-local .git/config edits still invalidate immediately.
+            git_in(&repo, &["config", "user.name", "Local After"]);
+            let cfg = config_snapshot(&repo).unwrap().expect("config snapshot");
+            assert_eq!(
+                cfg.get("user.name").map(String::as_str),
+                Some("Local After")
+            );
+            assert_eq!(
+                global_config_stat_passes(),
+                1,
+                "repo-local invalidation still reuses the warm global config stamp"
+            );
+        }
+
+        // Changing HOME changes user_config_paths(), which immediately triggers a fresh stat.
+        {
+            let _env = bind_env(&serial).set("HOME", &home_b);
+            assert!(open_repo(&repo, "test ttl home b").unwrap().is_some());
+            assert_eq!(
+                global_config_stat_passes(),
+                2,
+                "resolved user_config_paths() change must bypass the cached global stamp"
+            );
+        }
+
+        // Reftable creation still evicts immediately even while the global stamp is warm.
+        std::fs::create_dir_all(repo.join(".git").join("reftable")).unwrap();
+        assert!(open_repo(&repo, "test ttl reftable").unwrap().is_none());
+        assert!(!contains_worktree(&repo));
+        reset_for_tests();
+    }
+
+    #[test]
+    fn probe_fleet_commits_handles_unborn_history_truncation_and_alterations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+
+        // Empty (unborn HEAD) repository returns empty sample directly.
+        assert_eq!(
+            probe_fleet_head(&repo).unwrap(),
+            Some(FleetHeadState::Unborn)
+        );
+        let unborn = probe_fleet_commits(&repo, 10).unwrap().expect("unborn");
+        assert_eq!(unborn.head_oid, None);
+        assert_eq!(unborn.tip_epoch, 0);
+        assert!(unborn.commits.is_empty());
+        assert!(!unborn.truncated);
+
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "one@example.com"]);
+        for i in 1..=3 {
+            write(&repo, &format!("f{i}.txt"), &format!("{i}\n"));
+            git_in(&repo, &["add", "."]);
+            git_in(&repo, &["commit", "-q", "-m", &format!("c{i}")]);
+        }
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let sample = probe_fleet_commits(&repo, 10).unwrap().expect("sample");
+        assert_eq!(sample.head_oid.as_deref(), Some(head.as_str()));
+        assert_eq!(sample.commits.len(), 3);
+        assert!(!sample.truncated);
+        assert!(sample.tip_epoch > 0);
+        assert!(sample
+            .commits
+            .iter()
+            .all(|(_, email)| email == "one@example.com"));
+
+        // Truncation triggers when reachable commits exceed max_commits.
+        let truncated = probe_fleet_commits(&repo, 2).unwrap().expect("truncated");
+        assert!(truncated.truncated);
+        assert_eq!(truncated.commits.len(), 3);
+
+        // Shallow boundary causes fallback (`Ok(None)`).
+        std::fs::write(repo.join(".git").join("shallow"), format!("{head}\n")).unwrap();
+        assert!(probe_fleet_head(&repo).unwrap().is_none());
+        assert!(probe_fleet_commits(&repo, 10).unwrap().is_none());
     }
 }
