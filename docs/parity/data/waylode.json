@@ -3,7 +3,7 @@
   "id": "waylode",
   "name": "Waylode",
   "version": "main at f6c00e7f (0.2.0-beta.2, not published)",
-  "checked": "2026-12-27",
+  "checked": "2026-12-29",
   "sources": {
     "lib": {
       "kind": "repo",
@@ -604,6 +604,12 @@
       "title": "Head-to-head run, Linux",
       "path": "docs/parity/runs/2026-12-25-linux.json",
       "checked": "2026-12-25"
+    },
+    "run-pr-workflow": {
+      "kind": "run",
+      "title": "PR workflow head-to-head run, Linux",
+      "path": "docs/parity/runs/2026-12-29-linux-pr-workflow.json",
+      "checked": "2026-12-29"
     }
   },
   "cells": {
@@ -1073,6 +1079,22 @@
     },
     "perf.merged_result": {
       "status": "unverified"
+    },
+    "perf.pr_steps": {
+      "status": "yes",
+      "note": "157 discrete steps (24 clicks, 129 keystrokes, 4 tab switches, 0 page reloads) vs 158 for GitHub web UI (19 clicks, 129 keystrokes, 0 tab switches, 10 page reloads) across 5 interleaved rounds on the recorded PR fixture. Measured on main via Vite harness.",
+      "sources": [
+        "run-pr-workflow"
+      ],
+      "unreleased": true
+    },
+    "perf.pr_open_to_merge": {
+      "status": "partial",
+      "note": "Median 4.98 s (4.60 s–5.78 s, spread 1.19 s) vs 1.38 s (1.29 s–1.50 s, spread 203 ms) for GitHub web UI on the local recorded-fixture replay server across 5 interleaved rounds. Measured on main via Vite harness.",
+      "sources": [
+        "run-pr-workflow"
+      ],
+      "unreleased": true
     },
     "a11y.screen_reader": {
       "status": "partial",

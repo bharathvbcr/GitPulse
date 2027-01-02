@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Waylode PR workflow benchmark</title>
+  </head>
+  <body style="margin:0">
+    <div id="app"></div>
+    <script type="module">
+      import { mockIPC } from "@tauri-apps/api/mocks";
+      import { mount } from "svelte";
+      import "../src/app.css";
+      import Host from "./PrWorkflowBenchHost.svelte";
+
+      const params = new URLSearchParams(location.search);
+      const apiBase = params.get("api");
+      if (!apiBase) {
+        throw new Error("Missing ?api=<replay-server-url> query parameter");
+      }
+
+      const renderMarkdown = (text) => {
+        const lines = String(text ?? "").split(/\r?\n/);
+        const out = [];
+        const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        for (const line of lines) {
+          if (line.startsWith("## ")) out.push(`<h2>${esc(line.slice(3))}</h2>`);
+          else if (line.trim()) out.push(`<p>${esc(line).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")}</p>`);
+        }
+        return { html: out.join("\n"), headings: [], frontmatter: [], omittedBytes: 0 };
+      };
+
+      async function callReplay(path, body = undefined) {
+        const res = await fetch(`${apiBase}${path}`, {
+          method: body === undefined ? "GET" : "POST",
+          headers: body === undefined ? undefined : { "content-type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `Replay server HTTP ${res.status}`);
+        }
+        return res.json();
+      }
+
+      mockIPC(async (cmd, args = {}) => {
+        switch (cmd) {
+          case "cmd_markdown_render":
+            return renderMarkdown(args.text);
+          case "cmd_list_branches":
+            return callReplay("/api/fixture/branches");
+          case "cmd_github_pr_templates":
+            return [];
+          case "cmd_github_pr_fill_from_commits":
+            return callReplay("/api/fixture/fill-from-commits");
+          case "cmd_github_pr_preflight":
+            return callReplay("/api/fixture/preflight");
+          case "cmd_lappi_pr_triage":
+            return callReplay("/api/fixture/triage");
+          case "cmd_github_pr_order":
+            return callReplay("/api/fixture/order");
+          case "cmd_github_pr_view":
+            return callReplay(`/api/fixture/pr/${args.number}`);
+          case "cmd_github_pr_diff":
+            return callReplay(`/api/fixture/pr/${args.number}/diff`);
+          case "cmd_github_pr_files":
+            return callReplay(`/api/fixture/pr/${args.number}/files`);
+          case "cmd_github_pr_threads":
+            return callReplay(`/api/fixture/pr/${args.number}/threads`);
+          case "cmd_github_pr_timeline":
+            return callReplay(`/api/fixture/pr/${args.number}/timeline`);
+          case "cmd_github_pr_viewed_files":
+            return callReplay(`/api/fixture/pr/${args.number}/viewed`);
+          case "cmd_github_pr_check_annotations":
+            return callReplay(`/api/fixture/pr/${args.number ?? 42}/checks/${args.checkRunId}/annotations`);
+          case "cmd_github_pr_check_logs":
+            return callReplay(`/api/fixture/pr/${args.number ?? 42}/checks/${args.checkRunId}/logs`);
+          case "cmd_github_pr_action":
+            return callReplay("/api/fixture/action", args.action);
+          case "cmd_github_rerun_run":
+            return callReplay("/api/fixture/rerun", args);
+          case "plugin:opener|open_url":
+            return null;
+          default:
+            throw new Error(`Unimplemented benchmark IPC command: ${cmd}`);
+        }
+      }, { shouldMockEvents: true });
+
+      mount(Host, {
+        target: document.querySelector("#app"),
+        props: {
+          repoPath: "/fixture/GitPulse",
+          repository: "acme/gitpulse",
+          headBranch: "feat/search",
+          defaultBase: "main",
+          pullNumber: 42,
+        },
+      });
+    </script>
+  </body>
+</html>

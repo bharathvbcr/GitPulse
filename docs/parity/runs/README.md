@@ -7,6 +7,7 @@ Results of [`scripts/bench-head-to-head.mjs`](../../../scripts/bench-head-to-hea
 | Run | Apps |
 | --- | --- |
 | [2026-12-25, Linux](2026-12-25-linux.md) | Waylode, Sublime Merge, lazygit |
+| [2026-12-29, Linux (PR workflow)](2026-12-29-linux-pr-workflow.md) | Waylode, GitHub web UI (recorded-fixture replay) |
 
 ## How a run is done
 
@@ -35,6 +36,8 @@ There is no ❌: a slower app still works. The same rule applies to Waylode. ✅
 | Scroll frame rate | `scroll_fps`, with each window's size, because a larger window draws more |
 | Status refresh | `status_ms` |
 | Memory | `memory_bytes`, every process of the app; for a terminal app, its terminal too |
+| PR workflow steps | `total_steps`: discrete user steps (clicks, keystrokes, tab switches, page reloads) across all five PR stages in `scripts/bench-pr-workflow.mjs` |
+| PR open-to-merge time | `total_ms`: median wall-clock duration from opening a pull request through diff review, inline comment resolution, failing CI triage and merge across at least five interleaved rounds |
 
 An app without a graph on its first screen stays **?** for the graph row. A time that did not hold until the end of the watch is not used.
 
