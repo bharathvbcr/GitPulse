@@ -421,7 +421,8 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('import VirtualList from "./VirtualList.svelte"');
     expect(source).toContain("items={filteredStaged}");
     expect(source).toContain("items={filteredUnstaged}");
-    expect((source.match(/rowHeight=\{CHANGE_ROW_HEIGHT\}/g) ?? []).length).toBe(2);
+    expect(source).toContain("items={filteredFlagged}");
+    expect((source.match(/rowHeight=\{CHANGE_ROW_HEIGHT\}/g) ?? []).length).toBe(3);
     // The box is bounded, so the window is a handful of rows however many files changed.
     expect(source).toContain("Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT");
     // Nothing renders the whole list or asks for the rest with a button.

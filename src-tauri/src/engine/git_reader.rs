@@ -82,6 +82,22 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Git index flag kind tracked by `git update-index` and reported by `git ls-files -v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexFlagKind {
+    AssumeUnchanged,
+    SkipWorktree,
+}
+
+/// A tracked file carrying `--assume-unchanged` and/or `--skip-worktree` in the Git index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexFlaggedFile {
+    pub path: String,
+    pub assume_unchanged: bool,
+    pub skip_worktree: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -1920,6 +1936,35 @@ impl GitReader {
             ).into());
         }
         Ok(files)
+    }
+
+    /// Lists every tracked index entry carrying `--assume-unchanged` or
+    /// `--skip-worktree`.
+    ///
+    /// Uses `git -c core.quotepath=off ls-files -v -z` through the hardened
+    /// `git_text` runner so filenames with spaces, quotes, leading dashes, or
+    /// non-ASCII characters survive verbatim. Tag `h` marks `assume_unchanged`,
+    /// `S` marks `skip_worktree`, and `s` marks both flags simultaneously.
+    ///
+    /// In a sparse checkout Git itself sets `--skip-worktree` on every file
+    /// outside the chosen folders, so there it says nothing about what a person
+    /// marked and is left out.
+    pub fn list_index_flagged_files(
+        repo_path: &str,
+    ) -> Result<Vec<IndexFlaggedFile>, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let stdout = git_text(&repo, &["-c", "core.quotepath=off", "ls-files", "-v", "-z"])?;
+        let mut flagged = parse_ls_files_v_flagged(&stdout);
+        if flagged.iter().any(|file| file.skip_worktree)
+            && crate::engine::git_writer::config_flag(&repo, "core.sparseCheckout")?
+                .unwrap_or(false)
+        {
+            flagged.retain_mut(|file| {
+                file.skip_worktree = false;
+                file.assume_unchanged
+            });
+        }
+        Ok(flagged)
     }
 
     /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
@@ -7449,6 +7494,46 @@ pub(crate) fn open_regular_pinned(path: &Path) -> Result<std::fs::File, CommandE
         return Err("Expected a regular working-tree file".into());
     }
     Ok(file)
+}
+
+/// Parses NUL-separated `git ls-files -v -z` output for index-flagged paths.
+///
+/// Each record has the shape `<tag> <path>`. Tag `h` marks `assume_unchanged`,
+/// `S` marks `skip_worktree`, and `s` marks both flags. Entries without either
+/// flag (such as `H`) are ignored, and results are returned in deterministic
+/// path order.
+pub(crate) fn parse_ls_files_v_flagged(stdout: &str) -> Vec<IndexFlaggedFile> {
+    let mut by_path: std::collections::BTreeMap<String, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    for record in stdout.split('\0') {
+        let bytes = record.as_bytes();
+        if bytes.len() < 3 || bytes[1] != b' ' {
+            continue;
+        }
+        let (assume_unchanged, skip_worktree) = match bytes[0] {
+            b'h' => (true, false),
+            b'S' => (false, true),
+            b's' => (true, true),
+            _ => continue,
+        };
+        let path = &record[2..];
+        if path.is_empty() {
+            continue;
+        }
+        let entry = by_path.entry(path.to_string()).or_insert((false, false));
+        entry.0 |= assume_unchanged;
+        entry.1 |= skip_worktree;
+    }
+    by_path
+        .into_iter()
+        .map(
+            |(path, (assume_unchanged, skip_worktree))| IndexFlaggedFile {
+                path,
+                assume_unchanged,
+                skip_worktree,
+            },
+        )
+        .collect()
 }
 
 /// Pure parser for NUL-separated `ls-files -z` output.
@@ -22261,5 +22346,108 @@ mod relocated_cli_cycle_tests {
                 error.message()
             );
         }
+    }
+
+    #[test]
+    fn list_index_flagged_files_leaves_out_what_a_sparse_checkout_marks() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps")).unwrap();
+        std::fs::create_dir_all(root.join("libs")).unwrap();
+        std::fs::write(root.join("apps/a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("libs/b.txt"), "b\n").unwrap();
+        git_in(root, &["add", "--", "apps", "libs"]);
+        git_in(root, &["commit", "-q", "-m", "seed"]);
+        git_in(root, &["sparse-checkout", "set", "--cone", "apps"]);
+        git_in(root, &["update-index", "--assume-unchanged", "apps/a.txt"]);
+
+        let flagged = GitReader::list_index_flagged_files(root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            flagged,
+            vec![IndexFlaggedFile {
+                path: "apps/a.txt".into(),
+                assume_unchanged: true,
+                skip_worktree: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn list_index_flagged_files_parses_assume_unchanged_skip_worktree_and_combined_tags() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+
+        std::fs::write(root.join("plain.txt"), "plain\n").unwrap();
+        std::fs::write(root.join("assume.txt"), "assume\n").unwrap();
+        std::fs::write(root.join("skip.txt"), "skip\n").unwrap();
+        std::fs::write(root.join("both.txt"), "both\n").unwrap();
+        std::fs::write(root.join("-dash.txt"), "dash\n").unwrap();
+        git_in(
+            root,
+            &[
+                "add",
+                "--",
+                "plain.txt",
+                "assume.txt",
+                "skip.txt",
+                "both.txt",
+                "-dash.txt",
+            ],
+        );
+        git_in(root, &["commit", "-q", "-m", "seed"]);
+
+        assert!(GitReader::list_index_flagged_files(path)
+            .unwrap()
+            .is_empty());
+
+        git_in(
+            root,
+            &[
+                "update-index",
+                "--assume-unchanged",
+                "--",
+                "assume.txt",
+                "both.txt",
+                "-dash.txt",
+            ],
+        );
+        git_in(
+            root,
+            &[
+                "update-index",
+                "--skip-worktree",
+                "--",
+                "skip.txt",
+                "both.txt",
+            ],
+        );
+
+        let flagged = GitReader::list_index_flagged_files(path).unwrap();
+        assert_eq!(
+            flagged,
+            vec![
+                IndexFlaggedFile {
+                    path: "-dash.txt".into(),
+                    assume_unchanged: true,
+                    skip_worktree: false,
+                },
+                IndexFlaggedFile {
+                    path: "assume.txt".into(),
+                    assume_unchanged: true,
+                    skip_worktree: false,
+                },
+                IndexFlaggedFile {
+                    path: "both.txt".into(),
+                    assume_unchanged: true,
+                    skip_worktree: true,
+                },
+                IndexFlaggedFile {
+                    path: "skip.txt".into(),
+                    assume_unchanged: false,
+                    skip_worktree: true,
+                },
+            ]
+        );
     }
 }

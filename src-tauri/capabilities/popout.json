@@ -69,6 +69,8 @@
     "allow-cmd-cancel-read",
     "allow-cmd-catch-up",
     "allow-cmd-change-index",
+    "allow-cmd-list-index-flagged-files",
+    "allow-cmd-set-index-flag",
     "allow-cmd-check-app-update",
     "allow-cmd-checkout-branch",
     "allow-cmd-checkout-detached",

@@ -56,7 +56,7 @@ const fixtures={
  cmd_get_head_id:()=>hex(0),
  cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
- cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
+ cmd_get_status:()=>files,cmd_list_index_flagged_files:()=>[],cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
  cmd_stage_file:a=>{calls.push({cmd:"cmd_stage_file",args:a});files=files.map(f=>f.path===a.filePath?{...f,is_staged:true}:f);return null;},
  cmd_unstage_file:a=>{calls.push({cmd:"cmd_unstage_file",args:a});files=files.map(f=>f.path===a.filePath?{...f,is_staged:false}:f);return null;},
  cmd_scan_staged_secrets:()=>({findings:[],scanned_files:1,truncated:false}),

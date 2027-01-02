@@ -112,6 +112,35 @@ pub async fn cmd_set_executable_mode(
     .await
 }
 
+/// Lists all tracked files currently marked `--assume-unchanged` or `--skip-worktree`.
+#[tauri::command(async)]
+pub async fn cmd_list_index_flagged_files(
+    repo_path: String,
+) -> Result<Vec<IndexFlaggedFile>, IpcError> {
+    off_thread(move || GitReader::list_index_flagged_files(&repo_path)).await
+}
+
+/// Sets or clears `--assume-unchanged` or `--skip-worktree` on tracked paths.
+#[tauri::command(async)]
+pub async fn cmd_set_index_flag(
+    repo_path: String,
+    file_paths: Vec<String>,
+    action: IndexFlagAction,
+) -> Result<Guarded<usize>, IpcError> {
+    off_thread(move || {
+        let (verdicts, output) =
+            GitWriter::set_index_flag_with(&repo_path, &file_paths, action, |argv| {
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index flag commands were evaluated")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_stage_selective_patch(
     repo_path: String,

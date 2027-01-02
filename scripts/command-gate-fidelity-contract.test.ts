@@ -44,6 +44,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_change_index: "change_index_with judges every bounded chunk before the first write; native stress tests inspect exact argv and late gate denial",
   cmd_intent_to_add: "change_index_with builds and judges the same git add -N literal argv before executing; native tests cover selective hunk staging after intent-to-add",
   cmd_set_executable_mode: "set_executable_mode_with judges every git update-index --cacheinfo line before the first write; native tests cover +x/-x flips, unstaged edits and gate denial",
+  cmd_set_index_flag: "set_index_flag_with judges every bounded git update-index chunk before the first write; native tests inspect the judged argv and a later chunk's failure",
   cmd_stash_save: "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
   cmd_checkout_branch: "GitWriter::checkout_branch_argv builds the line the gate judges; checkout_branch_judged re-derives it under the repository lock and refuses to run if it differs",
   cmd_create_branch: "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",

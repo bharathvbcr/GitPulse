@@ -91,6 +91,21 @@ export class RestoreNeedsConfirmation extends Error {
 /** Mirrors the Rust `ResetMode` under `rename_all = "lowercase"`. */
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage" | "intent_to_add";
+/** Mirrors the Rust `IndexFlagKind` under `rename_all = "kebab-case"`. */
+export type IndexFlagKind = "assume-unchanged" | "skip-worktree";
+/** Mirrors the Rust `IndexFlagAction` under `rename_all = "kebab-case"`. */
+export type IndexFlagAction =
+  | "assume-unchanged"
+  | "no-assume-unchanged"
+  | "skip-worktree"
+  | "no-skip-worktree";
+
+/** Mirrors the Rust `IndexFlaggedFile` struct returned by `cmd_list_index_flagged_files`. */
+export interface IndexFlaggedFile {
+  path: string;
+  assume_unchanged: boolean;
+  skip_worktree: boolean;
+}
 
 /** Target commit for creating a `--fixup` or `--squash` commit from the composer. */
 export interface CommitTarget {
@@ -423,6 +438,8 @@ export interface RepoSession {
   fetchedAt: number | null;
   /** Latest undoable/redoable op snapshot under refs/gitpulse/ops/, if any. */
   latestOp?: LatestOpSnapshot | null;
+  /** Tracked files carrying `--assume-unchanged` or `--skip-worktree` in the Git index. */
+  flaggedFiles: IndexFlaggedFile[];
 }
 
 /**
@@ -447,6 +464,8 @@ export interface RepoState {
   currentBranch: string | null;
   defaultBranch: string | null;
   statuses: FileStatus[];
+  /** Tracked files carrying `--assume-unchanged` or `--skip-worktree` in the Git index. */
+  flaggedFiles: IndexFlaggedFile[];
   /** Conflicted files among `statuses`; counted once per statuses array, in the projection. */
   conflictedCount: number;
   /** Staged files among `statuses`; counted once per statuses array, in the projection. */
