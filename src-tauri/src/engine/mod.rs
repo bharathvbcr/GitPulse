@@ -65,6 +65,7 @@ pub mod restack_facts;
 pub mod restore_loss;
 pub mod retired_lane;
 pub mod scope_inference;
+pub mod sparse_checkout;
 pub mod sqlite_wal;
 pub mod stack_restack;
 pub mod stash;
@@ -111,7 +112,7 @@ pub use git_reader::{
     PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    CommitSessionContext, GitWriter, LatestOpSnapshot, OpRefEntry, OpSnapshotList,
+    CommitSessionContext, FixupMode, GitWriter, LatestOpSnapshot, OpRefEntry, OpSnapshotList,
     OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind,
     RebaseOutcome, RebaseOutcomeStatus, RebaseStep, ResetMode,
 };

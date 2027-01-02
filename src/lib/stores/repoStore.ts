@@ -52,6 +52,11 @@ import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { parseStashList, type StashAction, type StashActionOptions, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import {
+  EMPTY_SPARSE_STATUS,
+  parseSparseCheckoutStatus,
+  type SparseCheckoutStatus,
+} from "../repos/sparseCheckout";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -61,6 +66,12 @@ import {
   type GitPreflight,
   type IdentityScope,
 } from "../repos/gitPreflight";
+import {
+  parseLfsLocksReport,
+  parseLfsStatusReport,
+  type LfsLocksReport,
+  type LfsStatusReport,
+} from "../repos/lfs";
 import {
   AUTO_FETCH_TICK_MS,
   createAutoFetchScheduler,
@@ -86,8 +97,8 @@ import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
 import { AUTOSTASH_KEPT, type PullOptions } from "../repos/pullOptions";
-import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type PushDestination, type RemoteChange, type RemoteInfo } from "../repos/remotes";
-export type { FetchOptions };
+import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type PushDestination, type PushOptions, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+export type { FetchOptions, PushOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
 export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
@@ -181,6 +192,9 @@ import type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  IndexFlagKind,
+  IndexFlagAction,
+  IndexFlaggedFile,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -202,6 +216,9 @@ export type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  IndexFlagKind,
+  IndexFlagAction,
+  IndexFlaggedFile,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -924,7 +941,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, trackActivity: false, ...WORKTREE_ONLY },
       );
       if (outcome.ok) {
-        const verb = kind === "stage" ? "Staged" : "Unstaged";
+        const verb =
+          kind === "stage"
+            ? "Staged"
+            : kind === "unstage"
+              ? "Unstaged"
+              : "Marked intent to add for";
         announcePolite(`${verb} ${files.length} ${files.length === 1 ? "file" : "files"}`);
       } else {
         await refresh(session.path, "status");
@@ -942,6 +964,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     subscribe,
     currentPath: derived({ subscribe }, (state) => state.currentPath),
     statuses: field((state) => state.statuses),
+    flaggedFiles: field((state) => state.flaggedFiles),
     branches: field((state) => state.branches),
     tags: field((state) => state.tags),
     openTabs: field((state) => state.openTabs),
@@ -1008,6 +1031,90 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
       if (outcome.ok) announcePolite(`Unstaged ${filePath}`);
+      return outcome;
+    },
+    /** Registers an untracked file with `git add -N` so individual hunks can be staged. */
+    intentToAddFile: async (filePath: string) => {
+      const outcome = await runMutating(
+        "intent-to-add",
+        filePath,
+        (path) => invokeFn("cmd_intent_to_add", { repoPath: path, filePath }),
+        WORKTREE_ONLY,
+      );
+      if (outcome.ok) announcePolite(`Marked ${filePath} as intent to add`);
+      return outcome;
+    },
+    /** Sets or clears the Git index executable bit (`+x` / `-x`) for a tracked file. */
+    setExecutableMode: async (filePath: string, executable: boolean) => {
+      const outcome = await runMutating(
+        executable ? "chmod-plus-x" : "chmod-minus-x",
+        filePath,
+        (path) => invokeFn("cmd_set_executable_mode", { repoPath: path, filePath, executable }),
+        WORKTREE_ONLY,
+      );
+      if (outcome.ok) {
+        announcePolite(
+          executable
+            ? `Marked ${filePath} as executable`
+            : `Removed executable mode from ${filePath}`,
+        );
+      }
+      return outcome;
+    },
+    /** Lists tracked files carrying `--assume-unchanged` or `--skip-worktree` and caches them on the session. */
+    listIndexFlaggedFiles: async (repoPath?: string): Promise<IndexFlaggedFile[]> => {
+      const session = repoPath
+        ? Object.values(internal.sessions).find((item) => sameRepo(item.path, repoPath, options))
+        : activeSession();
+      if (!session) return [];
+      const flaggedFiles = await invokeFn<IndexFlaggedFile[]>("cmd_list_index_flagged_files", {
+        repoPath: session.path,
+      });
+      applyToSession(session.id, session.generation, { flaggedFiles });
+      return flaggedFiles;
+    },
+    /**
+     * Applies an index flag mutation (`--assume-unchanged`, `--skip-worktree`, or
+     * their `--no-*` clears) to `filePaths`, then refreshes both working-tree
+     * status and the flagged-files list so newly surfaced edits appear immediately.
+     */
+    setIndexFlag: async (
+      filePaths: readonly string[],
+      action: IndexFlagAction,
+    ): Promise<MutationOutcome<number>> => {
+      const session = activeSession();
+      if (!session) return { ok: false, error: "No active repository" };
+      const paths = [...filePaths];
+      if (paths.length === 0) return { ok: true, output: 0 };
+      const outcome = await runMutating<number>(
+        "index-flag",
+        `${paths.length} ${paths.length === 1 ? "path" : "paths"}`,
+        (path) =>
+          invokeFn("cmd_set_index_flag", {
+            repoPath: path,
+            filePaths: paths,
+            action,
+          }),
+        { session, ...WORKTREE_ONLY },
+      );
+      try {
+        const flaggedFiles = await invokeFn<IndexFlaggedFile[]>(
+          "cmd_list_index_flagged_files",
+          { repoPath: session.path },
+        );
+        applyToSession(session.id, session.generation, { flaggedFiles });
+      } catch {
+        // Keep the mutation outcome intact even if the follow-up flag listing fails.
+      }
+      if (outcome.ok) {
+        announcePolite(
+          `Updated index flag (${action}) for ${paths.length} ${paths.length === 1 ? "file" : "files"}`,
+        );
+      } else {
+        applyToSession(session.id, session.generation, {
+          error: outcome.error ?? "Index flag update failed",
+        });
+      }
       return outcome;
     },
     stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
@@ -1157,15 +1264,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
-      target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
+      target?: { fixupTarget?: string | null; fixupMode?: "amend" | "reword" | null; squashTarget?: string | null } | null,
       options?: CommitOptions | null,
     ) => {
       const fixupTarget = target?.fixupTarget ?? undefined;
+      const fixupMode = target?.fixupMode ?? undefined;
       const squashTarget = target?.squashTarget ?? undefined;
       const label = message.trim()
         ? message.split("\n")[0].slice(0, 80)
         : fixupTarget
-          ? `fixup! ${fixupTarget.slice(0, 8)}`
+          ? `${fixupMode ? `fixup=${fixupMode}!` : "fixup!"} ${fixupTarget.slice(0, 8)}`
           : squashTarget
             ? `squash! ${squashTarget.slice(0, 8)}`
             : amend
@@ -1181,6 +1289,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
+          ...(fixupMode ? { fixupMode } : {}),
           ...(squashTarget ? { squashTarget } : {}),
           ...commitOptionArgs(options),
         }),
@@ -1403,6 +1512,27 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       }
       return outcome;
     },
+    setCommitNote: async (
+      commitId: string,
+      note: string,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "set-commit-note",
+        commitId,
+        (path) => invokeFn("cmd_set_commit_note", { repoPath: path, commitId, note }),
+        { target: repository },
+      ),
+    removeCommitNote: async (
+      commitId: string,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "remove-commit-note",
+        commitId,
+        (path) => invokeFn("cmd_remove_commit_note", { repoPath: path, commitId }),
+        { target: repository },
+      ),
     listRemotes: async (): Promise<{ remotes: RemoteInfo[]; truncated: boolean }> => {
       const session = activeSession();
       if (!session) return { remotes: [], truncated: false };
@@ -1445,6 +1575,61 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         `submodule-${change.kind}`,
         ("path" in change && change.path) || "all submodules",
         (path) => invokeFn("cmd_submodule_change", { repoPath: path, change }),
+      ),
+    lfsStatus: async (): Promise<LfsStatusReport> => {
+      const session = activeSession();
+      if (!session) {
+        return {
+          installed: false,
+          version: null,
+          rules: [],
+          files: [],
+          files_truncated: false,
+          total_files: 0,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_lfs_status", { repoPath: session.path });
+      return parseLfsStatusReport(raw);
+    },
+    lfsTrack: async (pattern: string, lockable = false) =>
+      runMutating("lfs-track", pattern, (path) =>
+        invokeFn("cmd_lfs_track", { repoPath: path, pattern, lockable }),
+      ),
+    lfsUntrack: async (pattern: string) =>
+      runMutating("lfs-untrack", pattern, (path) =>
+        invokeFn("cmd_lfs_untrack", { repoPath: path, pattern }),
+      ),
+    lfsListLocks: async (filterPath?: string): Promise<LfsLocksReport> => {
+      const session = activeSession();
+      if (!session) {
+        return {
+          installed: false,
+          locks: [],
+          truncated: false,
+          total: 0,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_lfs_list_locks", {
+        repoPath: session.path,
+        ...(filterPath ? { path: filterPath } : {}),
+      });
+      return parseLfsLocksReport(raw);
+    },
+    lfsLock: async (filePath: string) =>
+      runMutating("lfs-lock", filePath, (path) =>
+        invokeFn("cmd_lfs_lock", { repoPath: path, path: filePath }),
+      ),
+    lfsUnlock: async (options: { path?: string; id?: string; force?: boolean }) =>
+      runMutating(
+        options.force ? "lfs-force-unlock" : "lfs-unlock",
+        options.path ?? options.id ?? "lock",
+        (path) =>
+          invokeFn("cmd_lfs_unlock", {
+            repoPath: path,
+            path: options.path ?? null,
+            id: options.id ?? null,
+            force: options.force ?? false,
+          }),
       ),
     createTag: async (
       tagName: string,
@@ -1953,6 +2138,32 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         ".git/info/exclude",
         (path) => invokeFn("cmd_write_git_exclude", { repoPath: path, content }),
       ),
+    sparseCheckoutStatus: async (): Promise<SparseCheckoutStatus> => {
+      const session = activeSession();
+      if (!session) return { ...EMPTY_SPARSE_STATUS, paths: [] };
+      const raw = await invokeFn<unknown>("cmd_sparse_checkout_status", {
+        repoPath: session.path,
+      });
+      return parseSparseCheckoutStatus(raw);
+    },
+    sparseCheckoutSet: async (paths: string[]) =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-set",
+        paths.length > 0 ? paths.join(", ") : "root files only",
+        (path) => invokeFn("cmd_sparse_checkout_set", { repoPath: path, paths }),
+      ),
+    sparseCheckoutAdd: async (paths: string[]) =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-add",
+        paths.join(", "),
+        (path) => invokeFn("cmd_sparse_checkout_add", { repoPath: path, paths }),
+      ),
+    sparseCheckoutDisable: async () =>
+      runMutating<SparseCheckoutStatus>(
+        "sparse-checkout-disable",
+        "full checkout",
+        (path) => invokeFn("cmd_sparse_checkout_disable", { repoPath: path }),
+      ),
     cancelHooks: async (): Promise<number> => {
       const session = activeSession();
       if (!session) return 0;
@@ -2020,6 +2231,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       target?: MutationTarget | null,
       /** What the person agreed to: the push is refused when `branch` goes anywhere else by now. */
       confirmed?: PushDestination,
+      options?: PushOptions,
     ): Promise<MutationOutcome> => {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
@@ -2037,6 +2249,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
+              ...(options ? { options } : {}),
               ...(shown ? { shownFindings: shown } : {}),
               ...(confirmed ? { confirmed } : {}),
             }).then(dropGitHubContext(path)),

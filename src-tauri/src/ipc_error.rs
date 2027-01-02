@@ -430,6 +430,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_get_status",
     "cmd_last_fetch_at",
     "cmd_list_branches",
+    "cmd_list_index_flagged_files",
     "cmd_list_remotes",
     "cmd_list_repo_files",
     "cmd_list_submodules",

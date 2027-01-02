@@ -26,6 +26,7 @@ export interface SubmoduleInfo {
   name: string;
   path: string;
   url: string | null;
+  branch: string | null;
   oid: string | null;
   described: string | null;
   state: SubmoduleState;
@@ -37,7 +38,9 @@ export type SubmoduleChange =
   | { kind: "add"; url: string; path: string; branch: string | null }
   | { kind: "update"; path: string | null; recursive: boolean; remote?: boolean }
   | { kind: "sync"; path: string | null; recursive: boolean }
-  | { kind: "deinit"; path: string; force: boolean };
+  | { kind: "deinit"; path: string; force: boolean }
+  | { kind: "setbranch"; path: string; branch: string | null }
+  | { kind: "seturl"; path: string; url: string; sync?: boolean };
 
 /** Wire shape of `cmd_list_submodules`. A bare array could not say when the cap cut embeds. */
 export interface SubmoduleList {
@@ -80,6 +83,7 @@ export function parseSubmoduleList(value: unknown): {
       name?: unknown;
       path?: unknown;
       url?: unknown;
+      branch?: unknown;
       oid?: unknown;
       described?: unknown;
       state?: unknown;
@@ -98,6 +102,7 @@ export function parseSubmoduleList(value: unknown): {
       name: s.name,
       path: s.path,
       url: typeof s.url === "string" ? s.url : null,
+      branch: typeof s.branch === "string" ? s.branch : null,
       oid: typeof s.oid === "string" ? s.oid : null,
       described: typeof s.described === "string" ? s.described : null,
       state: s.state as SubmoduleState,
@@ -227,6 +232,18 @@ export function submoduleChangeConsequence(change: SubmoduleChange): string {
       return "Rewrites each submodule's configured URL from .gitmodules — the fix after an upstream moves.";
     case "deinit":
       return `Removes the working copy at '${change.path}'. Uncommitted changes inside it are lost; the recorded commit in this repository is untouched.`;
+    case "setbranch":
+      if (change.branch === null) {
+        return `Resets '${change.path}' in .gitmodules to track the remote's default branch.`;
+      }
+      if (change.branch === ".") {
+        return `Configures '${change.path}' in .gitmodules to track the superproject's current branch.`;
+      }
+      return `Configures '${change.path}' in .gitmodules to track branch '${change.branch}'.`;
+    case "seturl":
+      return change.sync
+        ? `Updates '${change.path}' in .gitmodules to ${change.url} and syncs submodule configuration recursively.`
+        : `Updates '${change.path}' in .gitmodules to ${change.url}.`;
   }
 }
 

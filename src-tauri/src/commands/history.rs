@@ -437,6 +437,7 @@ pub(super) fn rebase_planned_commands(
             first.action,
             crate::engine::git_writer::RebaseActionKind::Squash
                 | crate::engine::git_writer::RebaseActionKind::Fixup
+                | crate::engine::git_writer::RebaseActionKind::FixupAmend
         ) {
             return Err(format!(
                 "Cannot '{}' commit {} without a previous commit to combine into",
@@ -496,6 +497,15 @@ pub(super) fn rebase_planned_commands(
                     step.commit_id.clone(),
                 ]);
             }
+            crate::engine::git_writer::RebaseActionKind::FixupAmend => {
+                planned.push(vec![
+                    "git".into(),
+                    "cherry-pick".into(),
+                    "-n".into(),
+                    "--allow-empty".into(),
+                    step.commit_id.clone(),
+                ]);
+            }
             crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
         match &step.action {
@@ -504,6 +514,14 @@ pub(super) fn rebase_planned_commands(
             crate::engine::git_writer::RebaseActionKind::Squash
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(commit_amend_argv("", true, false, None, None)?);
+            }
+            crate::engine::git_writer::RebaseActionKind::FixupAmend => {
+                let raw = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let replacement = match crate::engine::git_writer::strip_amend_prefix(&raw) {
+                    Some(body) => body,
+                    None => raw.trim_end().to_string(),
+                };
+                planned.push(commit_amend_argv(&replacement, true, false, None, None)?);
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
@@ -554,6 +572,54 @@ pub async fn cmd_diff_turn_checkpoint(
         let _ = validate_repo(&repo_path)?;
         crate::engine::turn_checkpoint::diff_turn_checkpoint(&repo_path, &id, against.as_deref())
             .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Writes or replaces a plain Git commit note on `commit_id` in the default
+/// notes ref (`refs/notes/commits`, or `core.notesRef`). Empty or
+/// whitespace-only text removes any existing note.
+#[tauri::command(async)]
+pub async fn cmd_set_commit_note(
+    repo_path: String,
+    commit_id: String,
+    note: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::git_writer::validate_oid(&commit_id)?;
+        let policy = if note.trim().is_empty() {
+            guard(
+                &repo_path,
+                &["git", "notes", "remove", "--ignore-missing", &commit_id],
+            )?
+        } else {
+            guard(
+                &repo_path,
+                &["git", "notes", "add", "-f", "-F", "-", &commit_id],
+            )?
+        };
+        GitWriter::set_commit_note(&repo_path, &commit_id, &note)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Removes the plain Git commit note on `commit_id` from the default notes ref
+/// (`refs/notes/commits`, or `core.notesRef`). Succeeds idempotently when no
+/// note exists.
+#[tauri::command(async)]
+pub async fn cmd_remove_commit_note(
+    repo_path: String,
+    commit_id: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::git_writer::validate_oid(&commit_id)?;
+        let policy = guard(
+            &repo_path,
+            &["git", "notes", "remove", "--ignore-missing", &commit_id],
+        )?;
+        GitWriter::remove_commit_note(&repo_path, &commit_id)?;
+        Ok(Guarded { policy, output: () })
     })
     .await
 }

@@ -18,10 +18,12 @@ use crate::engine::git_reader::{
     ConfigEntry, DiffPayload, DoraReport, FileBlob, KnowledgeReport, LanguageStatsReport,
     PulseReport, ReflogEntry, ResetPreview,
 };
+pub use crate::engine::git_reader::{IndexFlagKind, IndexFlaggedFile};
+pub use crate::engine::git_writer::IndexFlagAction;
 use crate::engine::git_writer::{
     list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
     AutoFetchOutcome, CloneDestinationPreview, CloneOptions, CloneProgress, FetchOptions,
-    GitIdentity, IdentityScope, IndexAction, MergeMode, PullOptions, RebaseOutcome,
+    GitIdentity, IdentityScope, IndexAction, MergeMode, PullOptions, PushOptions, RebaseOutcome,
     RebaseRangeCommit, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
@@ -79,6 +81,7 @@ mod repo;
 mod restack;
 mod runners;
 mod settings_folder;
+mod sparse_checkout;
 mod staging;
 mod terminals;
 mod updater;
@@ -118,6 +121,7 @@ pub use repo::*;
 pub use restack::*;
 pub use runners::*;
 pub use settings_folder::*;
+pub use sparse_checkout::*;
 pub use staging::*;
 pub use terminals::*;
 pub use updater::*;

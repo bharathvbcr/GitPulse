@@ -369,6 +369,16 @@ describe("CommitComposer", () => {
     expect(source).toContain("{ squashTarget: activeTarget.commitId }");
   });
 
+  it("supports fixup-amend and fixup-reword targets with message requirements and empty-index reword bypass", () => {
+    expect(source).toContain('commitTarget?.kind === "fixup-amend" || commitTarget?.kind === "fixup-reword"');
+    expect(source).toContain('commitTarget?.kind === "fixup-reword"');
+    expect(source).toContain("!targetAllowsEmptyIndex");
+    expect(source).toContain('(!commitMessage.trim() && targetRequiresMessage)');
+    expect(source).toContain('activeTarget?.kind !== "fixup-reword"');
+    expect(source).toContain('{ fixupTarget: activeTarget.commitId, fixupMode: "amend" as const }');
+    expect(source).toContain('{ fixupTarget: activeTarget.commitId, fixupMode: "reword" as const }');
+  });
+
   it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {
     const { body } = render(CommitComposer);
     expect(renderOptions()).toContain("Skip hooks");

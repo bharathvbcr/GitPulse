@@ -41,10 +41,24 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import Download from "@lucide/svelte/icons/download";
+  import Upload from "@lucide/svelte/icons/upload";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Lock from "@lucide/svelte/icons/lock";
+  import LockOpen from "@lucide/svelte/icons/lock-open";
   import { identityProblem } from "../repos/gitPreflight";
+  import {
+    describeLfsStatus,
+    lfsForceUnlockConsequence,
+    lfsUntrackConsequence,
+    validateLfsPath,
+    validateLfsPattern,
+    type LfsLocksReport,
+    type LfsStatusReport,
+  } from "../repos/lfs";
   import {
     CURATED_SELECT_SETTINGS,
     describeGitExclude,
@@ -69,6 +83,7 @@
     validateRemoteUrl,
     type FetchOptions,
     type PruneTagsPreview,
+    type PushOptions,
     type RemoteChange,
     type RemoteInfo,
   } from "../repos/remotes";
@@ -103,6 +118,14 @@
     type StashEntry,
   } from "../repos/stash";
   import { BACKUPS_STAY, backupTitle, broughtBackNotice, clearedNotice, clearQuestion, removalLine, STASH_BACKUPS, type StashBackup, type StashBackups } from "../repos/stashBackup";
+  import {
+    describeSparseCheckout,
+    EMPTY_SPARSE_STATUS,
+    parseSparsePathInput,
+    sparseDisableConsequence,
+    sparseSwitchToConeConsequence,
+    type SparseCheckoutStatus,
+  } from "../repos/sparseCheckout";
   import { askConfirm } from "../stores/modalStore";
 
   let remotes = $state<RemoteInfo[]>([]);
@@ -130,6 +153,25 @@
   let excludeLoaded = $state(false);
   const excludeDirty = $derived(excludeDraft !== excludeSaved);
 
+  let sparseStatus = $state<SparseCheckoutStatus>({ ...EMPTY_SPARSE_STATUS, paths: [] });
+  let sparseError = $state<string | null>(null);
+  let sparseLoaded = $state(false);
+  let sparsePathInput = $state("");
+  let sparseInputError = $state<string | null>(null);
+  let lfsStatus = $state<LfsStatusReport | null>(null);
+  let lfsError = $state<string | null>(null);
+  let lfsLoaded = $state(false);
+  let lfsTrackPattern = $state("");
+  let lfsTrackLockable = $state(false);
+  let lfsTrackError = $state<string | null>(null);
+  let lfsLocks = $state<LfsLocksReport | null>(null);
+  let lfsLocksLoaded = $state(false);
+  let lfsLocksLoading = $state(false);
+  let lfsLocksError = $state<string | null>(null);
+  let lfsLockPath = $state("");
+  let lfsLockError = $state<string | null>(null);
+  let lfsLocksGuard: AsyncGuard | null = null;
+
   let busy = $state<string | null>(null);
   let stashMessage = $state("");
   let includeUntracked = $state(true);
@@ -148,6 +190,8 @@
   type PullStrategy = "config" | "merge" | "rebase";
   let pullStrategy = $state<PullStrategy>("config");
   let pullRebaseConfig = $state<string | null>(null);
+  let pushFollowTags = $state(false);
+  let pushAtomic = $state(false);
   let fetchRemote = $state("");
   let fetchPrune = $state(true);
   let fetchTags = $state(false);
@@ -184,7 +228,11 @@
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
     | { kind: "remote"; key: string; change: RemoteChange }
     | { kind: "prune-tags"; key: "fetch-prune-tags"; preview: PruneTagsPreview }
-    | { kind: "submodule"; key: string; change: SubmoduleChange };
+    | { kind: "submodule"; key: string; change: SubmoduleChange }
+    | { kind: "sparse-disable"; key: "sparse-disable" }
+    | { kind: "sparse-cone-switch"; key: "sparse-cone-switch"; paths: string[] }
+    | { kind: "lfs-untrack"; key: string; pattern: string }
+    | { kind: "lfs-force-unlock"; key: string; id: string; path: string };
   let armed = $state<Armed | null>(null);
   /** The tags on show for confirmation, while they still match the options above them. */
   const shownPruneTags = $derived(
@@ -200,8 +248,16 @@
   let addSubPath = $state("");
   let addSubBranch = $state("");
   let addSubError = $state<string | null>(null);
+  let editingSubBranch = $state<string | null>(null);
+  let editSubBranchValue = $state("");
+  let editSubBranchError = $state<string | null>(null);
+  let editingSubUrl = $state<string | null>(null);
+  let editSubUrlValue = $state("");
+  let editSubUrlSync = $state(true);
+  let editSubUrlError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
+  let editError = $state<string | null>(null);
   let editPush = $state(false);
   let editDropCredentials = $state(false);
   let renamingRemote = $state<string | null>(null);
@@ -230,10 +286,28 @@
     previewKey = null;
     preview = null;
     previewError = null;
+    addName = "";
+    addUrl = "";
+    addError = null;
+    editingRemote = null;
+    editUrl = "";
+    editError = null;
+    editPush = false;
+    editDropCredentials = false;
+    renamingRemote = null;
+    renameTo = "";
+    renameError = null;
     addSubUrl = "";
     addSubPath = "";
     addSubBranch = "";
     addSubError = null;
+    editingSubBranch = null;
+    editSubBranchValue = "";
+    editSubBranchError = null;
+    editingSubUrl = null;
+    editSubUrlValue = "";
+    editSubUrlSync = true;
+    editSubUrlError = null;
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
@@ -247,6 +321,8 @@
     stashBackupsError = null;
     pullStrategy = "config";
     pullRebaseConfig = null;
+    pushFollowTags = false;
+    pushAtomic = false;
     fetchRemote = "";
     fetchPrune = true;
     fetchTags = false;
@@ -265,6 +341,24 @@
     configEntries = [];
     configError = null;
     configLoaded = false;
+    sparseStatus = { ...EMPTY_SPARSE_STATUS, paths: [] };
+    sparseError = null;
+    sparseLoaded = false;
+    sparsePathInput = "";
+    sparseInputError = null;
+    lfsLocksGuard?.cancel();
+    lfsStatus = null;
+    lfsError = null;
+    lfsLoaded = false;
+    lfsTrackPattern = "";
+    lfsTrackLockable = false;
+    lfsTrackError = null;
+    lfsLocks = null;
+    lfsLocksLoaded = false;
+    lfsLocksLoading = false;
+    lfsLocksError = null;
+    lfsLockPath = "";
+    lfsLockError = null;
     const setting = path ? repoStore.autoFetchSetting(path) : null;
     autoFetchOn = setting?.enabled ?? false;
     autoFetchMinutes = setting?.minutes ?? DEFAULT_AUTO_FETCH_MINUTES;
@@ -278,16 +372,12 @@
       remotesTruncated = false;
       submodulesError = null;
       submodulesTruncated = false;
-      renamingRemote = null;
-      editingRemote = null;
-      editPush = false;
-      editDropCredentials = false;
       return;
     }
     void load();
   }
 
-  $effect(() => () => { guard?.cancel(); previewGuard?.cancel(); });
+  $effect(() => () => { guard?.cancel(); previewGuard?.cancel(); lfsLocksGuard?.cancel(); });
 
   async function previewStash(entry: StashEntry) {
     const key = stashEntryKey(entry);
@@ -331,6 +421,14 @@
   async function pull() {
     const rebase = pullStrategy === "config" ? undefined : pullStrategy === "rebase";
     await run("pull", () => repoStore.pull(undefined, undefined, rebase));
+  }
+
+  async function pushWithOptions() {
+    const options: PushOptions = {
+      follow_tags: pushFollowTags,
+      atomic: pushAtomic,
+    };
+    await run("push", () => repoStore.push(undefined, undefined, false, undefined, undefined, options));
   }
 
   async function fetchWithOptions() {
@@ -483,16 +581,44 @@
           if (active.isLive()) excludeLoaded = true;
         }
       })(),
+      (async () => {
+        try {
+          const status = await repoStore.sparseCheckoutStatus();
+          if (!active.isLive()) return;
+          sparseStatus = status;
+          sparseError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          sparseStatus = { ...EMPTY_SPARSE_STATUS, paths: [] };
+          sparseError = reportPanelError("sparse-checkout", err);
+        } finally {
+          if (active.isLive()) sparseLoaded = true;
+        }
+      })(),
+      (async () => {
+        try {
+          const status = await repoStore.lfsStatus();
+          if (!active.isLive()) return;
+          lfsStatus = status;
+          lfsError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          lfsStatus = null;
+          lfsError = reportPanelError("lfs", err);
+        } finally {
+          if (active.isLive()) lfsLoaded = true;
+        }
+      })(),
     ]);
   }
 
-  async function run(key: string, action: () => Promise<{ ok: boolean; error?: string; cause?: unknown }>) {
+  async function run(key: string, action: () => Promise<{ ok: boolean; error?: string; cause?: unknown; surfaced?: boolean }>) {
     if (busy) return;
     busy = key;
     try {
       const outcome = await action();
-      // The store has already said that a fetch or pull was cancelled.
-      if (!outcome.ok && ipcErrorKind(outcome.cause) !== "remote_cancelled") {
+      // The store has already surfaced remote cancellations and secret-scan refusals.
+      if (!outcome.ok && !outcome.surfaced && ipcErrorKind(outcome.cause) !== "remote_cancelled") {
         const message = outcome.error ?? "The action couldn't be completed.";
         toastStore.error(
           isStaleStackError(outcome.cause)
@@ -573,13 +699,33 @@
       : `remote-${change.kind}-${change.name}`;
   }
 
+  function resetEditRemote() {
+    editingRemote = null;
+    editUrl = "";
+    editError = null;
+    editPush = false;
+    editDropCredentials = false;
+  }
+
+  function cancelEditRemote() {
+    resetEditRemote();
+    if (armed?.kind === "remote") armed = null;
+  }
+
   function activateRemote(change: RemoteChange) {
     const key = remoteActionKey(change);
     if (isDestructiveRemoteChange(change) && armed?.key !== key) {
       armed = { kind: "remote", key, change };
       return;
     }
-    void run(key, () => repoStore.remoteChange(change));
+    const path = repoPath;
+    void run(key, async () => {
+      const outcome = await repoStore.remoteChange(change);
+      if (outcome.ok && change.kind === "seturl" && repoPath === path) {
+        resetEditRemote();
+      }
+      return outcome;
+    });
   }
 
   function activateSubmodule(change: SubmoduleChange) {
@@ -610,6 +756,54 @@
     });
   }
 
+  function submitSubmoduleBranch(path: string) {
+    const branch = editSubBranchValue.trim();
+    if (!branch) {
+      editSubBranchError = "Enter a branch name, '.' to track the superproject branch, or use Reset to default.";
+      return;
+    }
+    editSubBranchError = null;
+    void run(`submodule-setbranch-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "setbranch", path, branch });
+      if (outcome.ok && editingSubBranch === path) {
+        editingSubBranch = null;
+        editSubBranchValue = "";
+      }
+      return outcome;
+    });
+  }
+
+  function resetSubmoduleBranch(path: string) {
+    editSubBranchError = null;
+    void run(`submodule-setbranch-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "setbranch", path, branch: null });
+      if (outcome.ok && editingSubBranch === path) {
+        editingSubBranch = null;
+        editSubBranchValue = "";
+      }
+      return outcome;
+    });
+  }
+
+  function submitSubmoduleUrl(path: string) {
+    const urlErr = validateRemoteUrl(editSubUrlValue);
+    if (urlErr) {
+      editSubUrlError = urlErr;
+      return;
+    }
+    editSubUrlError = null;
+    const url = editSubUrlValue.trim();
+    const sync = editSubUrlSync;
+    void run(`submodule-seturl-${path}`, async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "seturl", path, url, sync });
+      if (outcome.ok && editingSubUrl === path) {
+        editingSubUrl = null;
+        editSubUrlValue = "";
+      }
+      return outcome;
+    });
+  }
+
   function submitAddRemote() {
     const nameErr = validateRemoteName(addName);
     const urlErr = validateRemoteUrl(addUrl);
@@ -631,10 +825,11 @@
   function submitSetUrl(name: string) {
     const urlErr = validateRemoteUrl(editUrl);
     if (urlErr) {
-      addError = urlErr;
+      editError = urlErr;
+      if (armed?.kind === "remote") armed = null;
       return;
     }
-    addError = null;
+    editError = null;
     activateRemote({
       kind: "seturl",
       name,
@@ -723,8 +918,146 @@
     });
   }
 
+  async function submitSparseAdd() {
+    const parsed = parseSparsePathInput(sparsePathInput);
+    sparseInputError = parsed.error;
+    if (parsed.error) return;
+    if (sparseStatus.enabled && !sparseStatus.cone_mode) {
+      if (armed?.kind !== "sparse-cone-switch") {
+        armed = { kind: "sparse-cone-switch", key: "sparse-cone-switch", paths: parsed.paths };
+        return;
+      }
+      await run("sparse-checkout-set", async () => {
+        const outcome = await repoStore.sparseCheckoutSet(parsed.paths);
+        if (outcome.ok) {
+          sparsePathInput = "";
+          sparseInputError = null;
+        }
+        return outcome;
+      });
+      return;
+    }
+    const actionKey = sparseStatus.enabled ? "sparse-checkout-add" : "sparse-checkout-set";
+    await run(actionKey, async () => {
+      const outcome = sparseStatus.enabled
+        ? await repoStore.sparseCheckoutAdd(parsed.paths)
+        : await repoStore.sparseCheckoutSet(parsed.paths);
+      if (outcome.ok) {
+        sparsePathInput = "";
+        sparseInputError = null;
+      }
+      return outcome;
+    });
+  }
+
+  async function removeSparseDirectory(dir: string) {
+    const remaining = sparseStatus.paths.filter((item) => item !== dir);
+    await run(`sparse-remove-${dir}`, () => repoStore.sparseCheckoutSet(remaining));
+  }
+
+  function activateSparseDisable() {
+    if (armed?.kind !== "sparse-disable") {
+      armed = { kind: "sparse-disable", key: "sparse-disable" };
+      return;
+    }
+    void run("sparse-checkout-disable", () => repoStore.sparseCheckoutDisable());
+  }
+
   function revertGitExclude() {
     excludeDraft = excludeSaved;
+  }
+
+  async function submitLfsTrack() {
+    const err = validateLfsPattern(lfsTrackPattern);
+    lfsTrackError = err;
+    if (err) return;
+    const pattern = lfsTrackPattern.trim();
+    const lockable = lfsTrackLockable;
+    await run("lfs-track", async () => {
+      const outcome = await repoStore.lfsTrack(pattern, lockable);
+      if (outcome.ok && lfsTrackPattern.trim() === pattern) {
+        lfsTrackPattern = "";
+        lfsTrackLockable = false;
+        lfsTrackError = null;
+      }
+      return outcome;
+    });
+  }
+
+  function activateLfsUntrack(pattern: string) {
+    const key = `lfs-untrack-${pattern}`;
+    if (armed?.kind !== "lfs-untrack" || armed.key !== key) {
+      armed = { kind: "lfs-untrack", key, pattern };
+      return;
+    }
+    void run(key, () => repoStore.lfsUntrack(pattern));
+  }
+
+  async function loadLfsLocks() {
+    if (lfsLocksLoading) return;
+    lfsLocksGuard?.cancel();
+    const active = createAsyncGuard();
+    lfsLocksGuard = active;
+    lfsLocksLoading = true;
+    lfsLocksError = null;
+    try {
+      const report = await repoStore.lfsListLocks();
+      if (!active.isLive()) return;
+      lfsLocks = report;
+      lfsLocksLoaded = true;
+    } catch (err) {
+      if (!active.isLive()) return;
+      lfsLocksError = reportPanelError("lfs-locks", err);
+    } finally {
+      if (active.isLive()) lfsLocksLoading = false;
+    }
+  }
+
+  async function submitLfsLock() {
+    const err = validateLfsPath(lfsLockPath);
+    lfsLockError = err;
+    if (err) return;
+    const filePath = lfsLockPath.trim();
+    await run("lfs-lock", async () => {
+      const outcome = await repoStore.lfsLock(filePath);
+      if (outcome.ok && lfsLockPath.trim() === filePath) {
+        lfsLockPath = "";
+        lfsLockError = null;
+      }
+      return outcome;
+    });
+    if (lfsLocksLoaded) {
+      void loadLfsLocks();
+    }
+  }
+
+  async function lockTrackedFile(filePath: string) {
+    await run(`lfs-lock-${filePath}`, () => repoStore.lfsLock(filePath));
+    if (lfsLocksLoaded) {
+      void loadLfsLocks();
+    }
+  }
+
+  async function unlockLfsLock(id: string, path: string) {
+    await run(`lfs-unlock-${id}`, () => repoStore.lfsUnlock({ id, path, force: false }));
+    if (lfsLocksLoaded) {
+      void loadLfsLocks();
+    }
+  }
+
+  function activateLfsForceUnlock(id: string, path: string) {
+    const key = `lfs-force-unlock-${id}`;
+    if (armed?.kind !== "lfs-force-unlock" || armed.key !== key) {
+      armed = { kind: "lfs-force-unlock", key, id, path };
+      return;
+    }
+    void run(key, async () => {
+      const outcome = await repoStore.lfsUnlock({ id, path, force: true });
+      if (outcome.ok && lfsLocksLoaded) {
+        void loadLfsLocks();
+      }
+      return outcome;
+    });
   }
 </script>
 
@@ -869,6 +1202,36 @@
         </select>
       </div>
 
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
+        <span>Push</span>
+        <span title="Push annotated tags reachable from the pushed commits (--follow-tags).">
+          <Checkbox
+            label="Follow tags"
+            checked={pushFollowTags}
+            disabled={busy !== null}
+            onchange={(next) => (pushFollowTags = next)}
+          />
+        </span>
+        <span title="Require the remote to update all refs or none (--atomic). Fails cleanly if the remote does not support atomic pushes.">
+          <Checkbox
+            label="Atomic"
+            checked={pushAtomic}
+            disabled={busy !== null}
+            onchange={(next) => (pushAtomic = next)}
+          />
+        </span>
+        <span class="flex-1"></span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy !== null || !$repoStore.currentBranch || remotes.length === 0}
+          onclick={() => void pushWithOptions()}
+        >
+          {#if busy === "push"}<Loader2 size={11} class="animate-spin" />{:else}<Upload size={11} />{/if} Push
+        </button>
+      </div>
+
       {#if remotesTruncated}
         <p class="mb-2 flex items-start gap-1.5 text-meta text-warn">
           <AlertTriangle size={11} class="mt-0.5 shrink-0" />
@@ -943,6 +1306,7 @@
                     editingRemote = remote.name;
                     editPush = false;
                     editUrl = remote.fetch_url ?? "";
+                    editError = null;
                     editDropCredentials = false;
                     renamingRemote = null;
                     renameError = null;
@@ -959,7 +1323,7 @@
                     renamingRemote = remote.name;
                     renameTo = remote.name;
                     renameError = null;
-                    editingRemote = null;
+                    resetEditRemote();
                     armed = null;
                   }}
                 >
@@ -993,11 +1357,19 @@
                 {/if}
               </div>
               {#if editingRemote === remote.name}
+                <!-- Justified: Escape bubbles from any control inside the Set URL form to dismiss it. -->
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <form
                   class="mt-2 flex flex-wrap items-center gap-1.5"
                   onsubmit={(e) => {
                     e.preventDefault();
                     submitSetUrl(remote.name);
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === "Escape" && busy === null) {
+                      e.preventDefault();
+                      cancelEditRemote();
+                    }
                   }}
                 >
                   <div class="w-full">
@@ -1011,6 +1383,7 @@
                         onclick={() => {
                           editPush = false;
                           editUrl = remote.fetch_url ?? "";
+                          editError = null;
                           editDropCredentials = false;
                           armed = null;
                         }}
@@ -1026,6 +1399,7 @@
                         onclick={() => {
                           editPush = true;
                           editUrl = remote.push_url ?? remote.fetch_url ?? "";
+                          editError = null;
                           editDropCredentials = false;
                           armed = null;
                         }}
@@ -1052,6 +1426,9 @@
                   <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
                     {armed?.key === setKey ? "Confirm URL" : "Apply URL"}
                   </button>
+                  <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} onclick={cancelEditRemote}>
+                    Cancel
+                  </button>
                   {#if editPush && remote.push_url}
                     <button
                       type="button"
@@ -1065,6 +1442,9 @@
                     </button>
                   {/if}
                 </form>
+                {#if editError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editError}</p>
+                {/if}
               {/if}
               {#if renamingRemote === remote.name}
                 <form
@@ -1195,12 +1575,20 @@
                 <span class="gp-chip" data-tone={needsAttention(sub) ? "warn" : "ok"}>
                   {submoduleStateLabel(sub.state)}
                 </span>
+                {#if sub.branch}
+                  <span class="gp-chip font-mono" title="Tracked branch in .gitmodules">
+                    {sub.branch}
+                  </span>
+                {/if}
                 {#if sub.orphaned}
                   <span class="gp-chip" data-tone="danger">
                     not in .gitmodules
                   </span>
                 {/if}
               </div>
+              {#if sub.url}
+                <p class="mt-0.5 break-all font-mono text-meta text-textMuted">{sub.url}</p>
+              {/if}
               {#if needsAttention(sub)}
                 <p class="mt-1 text-meta leading-relaxed text-textMuted">
                   {submoduleStateExplanation(sub.state)}
@@ -1224,6 +1612,39 @@
                 </button>
               {/if}
               <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy !== null || sub.orphaned}
+                  onclick={() => {
+                    editingSubBranch = editingSubBranch === sub.path ? null : sub.path;
+                    editSubBranchValue = sub.branch ?? "";
+                    editSubBranchError = null;
+                    editingSubUrl = null;
+                    editSubUrlError = null;
+                    armed = null;
+                  }}
+                >
+                  Set branch
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy !== null || sub.orphaned}
+                  onclick={() => {
+                    editingSubUrl = editingSubUrl === sub.path ? null : sub.path;
+                    editSubUrlValue = sub.url ?? "";
+                    editSubUrlSync = true;
+                    editSubUrlError = null;
+                    editingSubBranch = null;
+                    editSubBranchError = null;
+                    armed = null;
+                  }}
+                >
+                  Set URL
+                </button>
                 {#if canSync(sub)}
                   <button
                     type="button"
@@ -1270,6 +1691,93 @@
                   </button>
                 {/if}
               </div>
+              {#if editingSubBranch === sub.path}
+                <form
+                  class="mt-2 flex flex-wrap items-center gap-1.5"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    submitSubmoduleBranch(sub.path);
+                  }}
+                >
+                  <input
+                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                    bind:value={editSubBranchValue}
+                    aria-label="Tracked branch for {sub.path}"
+                    placeholder="main (or . for superproject branch)"
+                  />
+                  <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
+                    {#if busy === `submodule-setbranch-${sub.path}`}<Loader2 size={11} class="animate-spin" />{/if}
+                    Apply branch
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => resetSubmoduleBranch(sub.path)}
+                  >
+                    Reset to default
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => {
+                      editingSubBranch = null;
+                      editSubBranchError = null;
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                {#if editSubBranchError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editSubBranchError}</p>
+                {/if}
+              {/if}
+              {#if editingSubUrl === sub.path}
+                <form
+                  class="mt-2 flex flex-wrap items-center gap-1.5"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    submitSubmoduleUrl(sub.path);
+                  }}
+                >
+                  <input
+                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                    bind:value={editSubUrlValue}
+                    aria-label="Remote URL for {sub.path}"
+                    placeholder="https://github.com/owner/repo.git"
+                  />
+                  <div class="w-full">
+                    <Checkbox
+                      label="Sync submodule URL recursively"
+                      checked={editSubUrlSync}
+                      disabled={busy !== null}
+                      onchange={(next) => (editSubUrlSync = next)}
+                    />
+                  </div>
+                  <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
+                    {#if busy === `submodule-seturl-${sub.path}`}<Loader2 size={11} class="animate-spin" />{/if}
+                    Apply URL
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => {
+                      editingSubUrl = null;
+                      editSubUrlError = null;
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                {#if editSubUrlError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editSubUrlError}</p>
+                {/if}
+              {/if}
               {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {submoduleChangeConsequence(armed.change)}
@@ -1320,6 +1828,299 @@
           </p>
         {/if}
       </form>
+    </section>
+
+    <!-- Git LFS -->
+    <section class="gp-card rounded-2xl p-4">
+      <header class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <HardDrive size={15} class="shrink-0 text-accent" />
+          <h2 class="font-semibold text-textPrimary">Git LFS</h2>
+          <span class="truncate text-meta {lfsError ? 'text-danger' : 'text-textMuted'}">
+            {lfsError ? "Couldn't read Git LFS" : lfsLoaded && lfsStatus ? describeLfsStatus(lfsStatus) : null}{#if !lfsError && !lfsLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => void load()}
+          disabled={busy !== null}
+          title="Refresh Git LFS status"
+          aria-label="Refresh Git LFS status"
+        >
+          <RefreshCw size={11} />
+        </button>
+      </header>
+
+      {#if lfsError}
+        <p role="alert" class="text-meta text-danger">{lfsError}</p>
+      {:else if !lfsLoaded}
+        <Skeleton variant="rect" height="6rem" />
+      {:else if lfsStatus && !lfsStatus.installed}
+        <div class="rounded-xl border border-edgeSoft px-3 py-2.5 text-meta text-textMuted">
+          <p class="font-medium text-textPrimary">Git LFS is not installed on this machine.</p>
+          <p class="mt-0.5 leading-relaxed">
+            Install <code class="font-mono">git-lfs</code> and run <code class="font-mono">git lfs install</code> to track large files or manage remote file locks here.
+          </p>
+        </div>
+      {:else if lfsStatus}
+        {#if lfsStatus.version}
+          <p class="mb-3 font-mono text-meta text-textMuted">{lfsStatus.version}</p>
+        {/if}
+
+        <!-- Tracking patterns -->
+        <div class="space-y-2">
+          <h3 class="font-medium text-textPrimary">Tracking patterns</h3>
+          {#if lfsStatus.rules.length === 0}
+            <p class="text-meta text-textMuted">No Git LFS patterns are tracked yet.</p>
+          {:else}
+            <ul class="space-y-1.5">
+              {#each lfsStatus.rules as rule (rule.pattern + "::" + rule.source)}
+                {@const untrackKey = `lfs-untrack-${rule.pattern}`}
+                <li class="rounded-xl border border-edgeSoft px-3 py-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex min-w-0 flex-wrap items-center gap-2">
+                      <span class="font-mono font-medium text-textPrimary">{rule.pattern}</span>
+                      <span class="font-mono text-meta text-textMuted">{rule.source}</span>
+                      {#if rule.lockable}
+                        <span class="gp-chip" data-tone="accent">lockable</span>
+                      {/if}
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-variant={armed?.kind === "lfs-untrack" && armed.key === untrackKey ? "danger" : undefined}
+                        disabled={busy !== null}
+                        onclick={() => activateLfsUntrack(rule.pattern)}
+                      >
+                        {#if busy === untrackKey}<Loader2 size={11} class="animate-spin" />{/if}
+                        {armed?.kind === "lfs-untrack" && armed.key === untrackKey ? "Confirm untrack" : "Untrack"}
+                      </button>
+                      {#if armed?.kind === "lfs-untrack" && armed.key === untrackKey}
+                        <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
+                          Cancel
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                  {#if armed?.kind === "lfs-untrack" && armed.key === untrackKey}
+                    <p class="mt-1.5 text-meta leading-relaxed text-danger">
+                      {lfsUntrackConsequence(rule.pattern)}
+                    </p>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
+          <form
+            class="flex flex-col gap-1.5"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void submitLfsTrack();
+            }}
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                class="gp-field min-w-40 flex-1 font-mono text-meta!"
+                bind:value={lfsTrackPattern}
+                aria-label="Git LFS track pattern"
+                placeholder="*.psd or assets/*.bin"
+                disabled={busy !== null}
+              />
+              <Checkbox
+                label="Lockable"
+                checked={lfsTrackLockable}
+                disabled={busy !== null}
+                onchange={(next) => (lfsTrackLockable = next)}
+              />
+              <button
+                type="submit"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={busy !== null || $repoStore.isBare}
+              >
+                {#if busy === "lfs-track"}<Loader2 size={11} class="animate-spin" />{:else}<Plus size={11} />{/if}
+                Track pattern
+              </button>
+            </div>
+            {#if lfsTrackError}
+              <p role="alert" class="text-meta text-danger">{lfsTrackError}</p>
+            {/if}
+          </form>
+        </div>
+
+        <!-- Tracked files -->
+        <div class="mt-4 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-medium text-textPrimary">Tracked files</h3>
+            <span class="text-meta text-textMuted">
+              {lfsStatus.total_files} file{lfsStatus.total_files === 1 ? "" : "s"}
+            </span>
+          </div>
+          {#if lfsStatus.files_truncated}
+            <p class="flex items-start gap-1.5 text-meta text-warn">
+              <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+              <span>Showing {lfsStatus.files.length} of {lfsStatus.total_files} tracked files. More exist and are not listed.</span>
+            </p>
+          {/if}
+          {#if lfsStatus.files.length === 0}
+            <p class="text-meta text-textMuted">No files are currently stored in Git LFS.</p>
+          {:else}
+            <ul class="max-h-56 space-y-1.5 overflow-y-auto">
+              {#each lfsStatus.files as file (file.path)}
+                <li class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-1.5">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <span class="truncate font-mono text-textPrimary">{file.path}</span>
+                    <span class="gp-chip" data-tone={file.downloaded ? "ok" : "warn"}>
+                      {file.downloaded ? "downloaded" : "pointer"}
+                    </span>
+                    {#if file.size}
+                      <span class="font-mono text-meta text-textMuted">{file.size}</span>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => void lockTrackedFile(file.path)}
+                  >
+                    {#if busy === `lfs-lock-${file.path}`}<Loader2 size={11} class="animate-spin" />{:else}<Lock size={11} />{/if}
+                    Lock
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+
+        <!-- File locks (on-demand) -->
+        <div class="mt-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <h3 class="font-medium text-textPrimary">File locks</h3>
+              {#if lfsLocksLoaded && lfsLocks}
+                <span class="text-meta text-textMuted">
+                  {lfsLocks.total} lock{lfsLocks.total === 1 ? "" : "s"}
+                </span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy !== null || lfsLocksLoading}
+              onclick={() => void loadLfsLocks()}
+            >
+              {#if lfsLocksLoading}<Loader2 size={11} class="animate-spin" />{:else}<RefreshCw size={11} />{/if}
+              {lfsLocksLoaded ? "Refresh locks" : "Load locks"}
+            </button>
+          </div>
+
+          {#if lfsLocksError}
+            <p role="alert" class="text-meta text-danger">{lfsLocksError}</p>
+          {:else if !lfsLocksLoaded}
+            <p class="text-meta text-textMuted">
+              Remote locks load on demand so offline repositories stay responsive.
+            </p>
+          {:else if lfsLocks}
+            {#if lfsLocks.truncated}
+              <p class="flex items-start gap-1.5 text-meta text-warn">
+                <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+                <span>Showing {lfsLocks.locks.length} of {lfsLocks.total} locks. More exist on the remote and are not listed.</span>
+              </p>
+            {/if}
+            {#if lfsLocks.locks.length === 0}
+              <p class="text-meta text-textMuted">No active remote locks.</p>
+            {:else}
+              <ul class="space-y-1.5">
+                {#each lfsLocks.locks as lock (lock.id)}
+                  {@const forceKey = `lfs-force-unlock-${lock.id}`}
+                  <li class="rounded-xl border border-edgeSoft px-3 py-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <p class="truncate font-mono font-medium text-textPrimary">{lock.path}</p>
+                        <p class="mt-0.5 text-meta text-textMuted">
+                          ID <span class="font-mono">{lock.id}</span>{#if lock.owner} · {lock.owner}{/if}{#if lock.locked_at} · {lock.locked_at}{/if}
+                        </p>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={busy !== null}
+                          onclick={() => void unlockLfsLock(lock.id, lock.path)}
+                        >
+                          {#if busy === `lfs-unlock-${lock.id}`}<Loader2 size={11} class="animate-spin" />{:else}<LockOpen size={11} />{/if}
+                          Unlock
+                        </button>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-variant={armed?.kind === "lfs-force-unlock" && armed.key === forceKey ? "danger" : undefined}
+                          disabled={busy !== null}
+                          onclick={() => activateLfsForceUnlock(lock.id, lock.path)}
+                        >
+                          {#if busy === forceKey}<Loader2 size={11} class="animate-spin" />{/if}
+                          {armed?.kind === "lfs-force-unlock" && armed.key === forceKey ? "Confirm force unlock" : "Force unlock"}
+                        </button>
+                        {#if armed?.kind === "lfs-force-unlock" && armed.key === forceKey}
+                          <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
+                            Cancel
+                          </button>
+                        {/if}
+                      </div>
+                    </div>
+                    {#if armed?.kind === "lfs-force-unlock" && armed.key === forceKey}
+                      <p class="mt-1.5 text-meta leading-relaxed text-danger">
+                        {lfsForceUnlockConsequence(lock.path)}
+                      </p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
+
+          <form
+            class="flex flex-col gap-1.5"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void submitLfsLock();
+            }}
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              <input
+                class="gp-field min-w-40 flex-1 font-mono text-meta!"
+                bind:value={lfsLockPath}
+                aria-label="File path to lock"
+                placeholder="assets/hero.psd"
+                disabled={busy !== null}
+              />
+              <button
+                type="submit"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={busy !== null}
+              >
+                {#if busy === "lfs-lock"}<Loader2 size={11} class="animate-spin" />{:else}<Lock size={11} />{/if}
+                Lock file
+              </button>
+            </div>
+            {#if lfsLockError}
+              <p role="alert" class="text-meta text-danger">{lfsLockError}</p>
+            {/if}
+          </form>
+        </div>
+      {/if}
     </section>
 
     <!-- Stash -->
@@ -1721,6 +2522,158 @@
             Revert
           </button>
         </div>
+      {/if}
+    </section>
+
+    <!-- Sparse Checkout -->
+    <section class="gp-card rounded-2xl p-4" data-testid="sparse-checkout-section">
+      <header class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <FolderTree size={15} class="shrink-0 text-accent" />
+          <h2 class="font-semibold text-textPrimary">Sparse Checkout</h2>
+          <span class="truncate text-meta {sparseError ? 'text-danger' : 'text-textMuted'}">
+            {sparseError ? "Couldn't read sparse checkout" : sparseLoaded ? describeSparseCheckout(sparseStatus) : null}{#if !sparseError && !sparseLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => void load()}
+          disabled={busy !== null}
+          title="Refresh sparse checkout status"
+          aria-label="Refresh sparse checkout status"
+        >
+          <RefreshCw size={11} />
+        </button>
+      </header>
+
+      {#if sparseError}
+        <p role="alert" class="text-meta text-danger">{sparseError}</p>
+      {:else if !sparseLoaded}
+        <Skeleton variant="rect" height="5rem" />
+      {:else}
+        {#if sparseStatus.enabled && !sparseStatus.cone_mode}
+          <div class="gp-notice mb-3" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <div class="min-w-0 flex-1 space-y-1 text-meta">
+              <p class="font-medium text-textPrimary">Non-cone pattern rules active (read-only)</p>
+              <p class="text-textMuted">{sparseSwitchToConeConsequence(sparseStatus)}</p>
+            </div>
+          </div>
+          {#if sparseStatus.paths.length > 0}
+            <ul class="mb-3 space-y-1">
+              {#each sparseStatus.paths as pattern (pattern)}
+                <li class="rounded-lg border border-edgeSoft px-2.5 py-1.5 font-mono text-xs text-textPrimary">
+                  {pattern}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else if sparseStatus.enabled}
+          {#if sparseStatus.paths.length === 0}
+            <p class="mb-3 text-meta text-textMuted">
+              Only top-level files are checked out. Add folders below to materialize directories in this worktree.
+            </p>
+          {:else}
+            <ul class="mb-3 space-y-1.5">
+              {#each sparseStatus.paths as dir (dir)}
+                <li class="flex items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-1.5">
+                  <span class="min-w-0 truncate font-mono text-xs text-textPrimary" title={dir}>{dir}</span>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    title={`Remove ${dir} from sparse checkout`}
+                    onclick={() => void removeSparseDirectory(dir)}
+                  >
+                    {#if busy === `sparse-remove-${dir}`}<Loader2 size={10} class="animate-spin" />{:else}<Trash2 size={10} />{/if}
+                    Remove
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else}
+          <p class="mb-3 text-meta text-textMuted">
+            Full checkout is active. Enable cone mode to keep only selected directories on disk in large monorepos.
+          </p>
+        {/if}
+
+        <form
+          class="flex flex-wrap items-center gap-2"
+          onsubmit={(event) => { event.preventDefault(); void submitSparseAdd(); }}
+        >
+          <input
+            class="gp-field min-w-0 flex-1 font-mono text-xs"
+            bind:value={sparsePathInput}
+            placeholder="apps/web, packages/ui"
+            aria-label="Sparse checkout folder paths"
+            disabled={busy !== null}
+            oninput={() => {
+              sparseInputError = null;
+              if (armed?.kind === "sparse-cone-switch") armed = null;
+            }}
+          />
+          <button
+            type="submit"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={armed?.kind === "sparse-cone-switch" ? "danger" : "primary"}
+            disabled={busy !== null || !sparsePathInput.trim()}
+          >
+            {#if busy === "sparse-checkout-add" || busy === "sparse-checkout-set"}
+              <Loader2 size={11} class="animate-spin" />
+            {:else}
+              <Plus size={11} />
+            {/if}
+            {#if sparseStatus.enabled && !sparseStatus.cone_mode}
+              {armed?.kind === "sparse-cone-switch" ? "Confirm switch to cone mode" : "Switch to cone mode"}
+            {:else if sparseStatus.enabled}
+              Add folder
+            {:else}
+              Enable cone mode
+            {/if}
+          </button>
+          {#if sparseStatus.enabled}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant={armed?.kind === "sparse-disable" ? "danger" : undefined}
+              disabled={busy !== null}
+              onclick={activateSparseDisable}
+            >
+              {#if busy === "sparse-checkout-disable"}<Loader2 size={11} class="animate-spin" />{/if}
+              {armed?.kind === "sparse-disable" ? "Confirm disable" : "Disable sparse checkout"}
+            </button>
+          {/if}
+        </form>
+
+        {#if sparseInputError}
+          <p role="alert" class="mt-2 text-meta text-danger">{sparseInputError}</p>
+        {/if}
+
+        {#if armed?.kind === "sparse-disable"}
+          <div class="gp-notice mt-2" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <p class="min-w-0 flex-1 text-meta text-textMuted">{sparseDisableConsequence(sparseStatus)}</p>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { armed = null; }}>
+              Cancel
+            </button>
+          </div>
+        {:else if armed?.kind === "sparse-cone-switch"}
+          <div class="gp-notice mt-2" data-tone="warn" role="status">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5 text-warn" />
+            <p class="min-w-0 flex-1 text-meta text-textMuted">
+              {sparseSwitchToConeConsequence(sparseStatus)} Click again to replace them with {armed.paths.join(", ")}.
+            </p>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { armed = null; }}>
+              Cancel
+            </button>
+          </div>
+        {/if}
       {/if}
     </section>
   </div>

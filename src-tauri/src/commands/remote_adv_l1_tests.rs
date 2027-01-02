@@ -30,8 +30,9 @@ fn assert_parity(
     remote: Option<&str>,
     branch: Option<&str>,
     force: bool,
+    options: PushOptions,
 ) -> Vec<String> {
-    let args = GitWriter::plan_push(path, remote, branch, force).unwrap();
+    let args = GitWriter::plan_push_with_options(path, remote, branch, force, options).unwrap();
     let judged = judged_push_argv(&args);
     assert_eq!(judged[0], "git");
     assert_eq!(
@@ -40,19 +41,33 @@ fn assert_parity(
     );
     assert_eq!(judged.contains(&"--force-with-lease"), force, "{judged:?}");
     assert_eq!(judged.contains(&"--force-if-includes"), force, "{judged:?}");
+    assert_eq!(
+        judged.contains(&"--follow-tags"),
+        options.follow_tags,
+        "{judged:?}"
+    );
+    assert_eq!(judged.contains(&"--atomic"), options.atomic, "{judged:?}");
     args
 }
 
 #[test]
 fn adv_l1_judged_equals_run_for_force_with_and_without_u_and_explicit_and_slashed() {
     let (_repo, path) = repo_with_remote("origin");
+    let plain = PushOptions::default();
+    let both = PushOptions {
+        follow_tags: true,
+        atomic: true,
+    };
     // Unpublished branch, nothing named: the planner adds `-u origin main`.
-    let unpublished = assert_parity(&path, None, None, true);
+    let unpublished = assert_parity(&path, None, None, true, plain);
     assert!(unpublished.contains(&"-u".to_string()), "{unpublished:?}");
-    assert_parity(&path, None, None, false);
-    assert_parity(&path, Some("origin"), Some("main"), true);
-    assert_parity(&path, Some("origin"), None, true);
-    assert_parity(&path, None, Some("feat/x"), true);
+    assert_parity(&path, None, None, false, plain);
+    assert_parity(&path, None, None, false, both);
+    assert_parity(&path, None, None, true, both);
+    assert_parity(&path, Some("origin"), Some("main"), true, plain);
+    assert_parity(&path, Some("origin"), Some("main"), true, both);
+    assert_parity(&path, Some("origin"), None, true, plain);
+    assert_parity(&path, None, Some("feat/x"), true, both);
 
     // Published: no `-u`.
     git_in(_repo.path(), &["config", "branch.main.remote", "origin"]);
@@ -64,11 +79,16 @@ fn adv_l1_judged_equals_run_for_force_with_and_without_u_and_explicit_and_slashe
         _repo.path(),
         &["update-ref", "refs/remotes/origin/main", "HEAD"],
     );
-    let published = assert_parity(&path, None, None, true);
+    let published = assert_parity(&path, None, None, true, plain);
     assert!(!published.contains(&"-u".to_string()), "{published:?}");
+    let published_both = assert_parity(&path, None, None, false, both);
+    assert!(
+        !published_both.contains(&"-u".to_string()),
+        "{published_both:?}"
+    );
 
     let (_slashed, slashed_path) = repo_with_remote("team/fork");
-    let args = assert_parity(&slashed_path, Some("team/fork"), Some("main"), true);
+    let args = assert_parity(&slashed_path, Some("team/fork"), Some("main"), true, both);
     assert!(args.contains(&"team/fork".to_string()), "{args:?}");
 }
 
@@ -87,4 +107,19 @@ fn the_gate_judges_the_argv_that_runs_including_the_force_pair() {
     assert!(judged.contains(&"--force-with-lease") && judged.contains(&"--force-if-includes"));
     let plain = GitWriter::plan_push(&path, Some("origin"), Some("main"), false).unwrap();
     assert_eq!(judged_push_argv(&plain), ["git", "push", "origin", "main"]);
+    let with_opts = GitWriter::plan_push_with_options(
+        &path,
+        Some("origin"),
+        Some("main"),
+        false,
+        PushOptions {
+            follow_tags: true,
+            atomic: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        judged_push_argv(&with_opts),
+        ["git", "push", "--follow-tags", "--atomic", "origin", "main"]
+    );
 }

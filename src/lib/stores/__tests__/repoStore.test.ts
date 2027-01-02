@@ -2973,6 +2973,63 @@ describe("repoStore diff selection", () => {
     });
   });
 
+  it("forwards fixupMode amend and reword to cmd_commit and omits it for bare fixup", async () => {
+    const payloads: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        payloads.push({ cmd: "cmd_commit", args });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/fixup-modes");
+
+    await store.commit("feat: amended", false, null, false, null, {
+      fixupTarget: "deadbeef",
+      fixupMode: "amend",
+    });
+    await store.commit("feat: reworded", false, null, false, null, {
+      fixupTarget: "deadbeef",
+      fixupMode: "reword",
+    });
+    await store.commit("", false, null, false, null, {
+      fixupTarget: "deadbeef",
+    });
+
+    expect(payloads[0]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "feat: amended",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+        fixupMode: "amend",
+      },
+    });
+    expect(payloads[1]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "feat: reworded",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+        fixupMode: "reword",
+      },
+    });
+    expect(payloads[2]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/fixup-modes",
+        message: "",
+        amend: false,
+        noVerify: false,
+        fixupTarget: "deadbeef",
+      },
+    });
+  });
+
   it("sends sign-off and a signing choice only when they were asked for", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const record = async (_cmd: string, args?: Record<string, unknown>) => {
@@ -3533,6 +3590,8 @@ describe("repoStore index and worktree mutations refresh the status facet only",
       cmd_get_status: async () => mixed as never,
       cmd_stage_file: unit,
       cmd_unstage_file: unit,
+      cmd_intent_to_add: unit,
+      cmd_set_executable_mode: unit,
       cmd_change_index: unit,
       cmd_stage_selective_patch: unit,
       cmd_unstage_selective_patch: unit,
@@ -3581,6 +3640,27 @@ describe("repoStore index and worktree mutations refresh the status facet only",
     expect(revisionMoved).toBe(true);
   });
 
+  it("intentToAddFile and setExecutableMode invoke their guarded IPC commands with the active repo path", async () => {
+    const seen: Array<{ cmd: string; args: unknown }> = [];
+    const invoke = makeInvoke({
+      cmd_get_status: async () => mixed as never,
+      cmd_intent_to_add: async (cmd, args) => { seen.push({ cmd, args }); return undefined as never; },
+      cmd_set_executable_mode: async (cmd, args) => { seen.push({ cmd, args }); return undefined as never; },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/staging-modes");
+
+    expect((await store.intentToAddFile("new.ts")).ok).toBe(true);
+    expect((await store.setExecutableMode("run.sh", true)).ok).toBe(true);
+    expect((await store.setExecutableMode("run.sh", false)).ok).toBe(true);
+
+    expect(seen).toEqual([
+      { cmd: "cmd_intent_to_add", args: { repoPath: "/r/staging-modes", filePath: "new.ts" } },
+      { cmd: "cmd_set_executable_mode", args: { repoPath: "/r/staging-modes", filePath: "run.sh", executable: true } },
+      { cmd: "cmd_set_executable_mode", args: { repoPath: "/r/staging-modes", filePath: "run.sh", executable: false } },
+    ]);
+  });
+
   it("an operation probe that failed is not taken for an idle repository", async () => {
     const { calls } = await afterMutation((s) => s.stageFile("a.ts"), {
       cmd_repo_operation: async () => { throw new Error("probe failed"); },
@@ -3592,6 +3672,9 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   it.each([
     ["stageFile", (s: Store) => s.stageFile("a.ts")],
     ["unstageFile", (s: Store) => s.unstageFile("b.ts")],
+    ["intentToAddFile", (s: Store) => s.intentToAddFile("a.ts")],
+    ["setExecutableMode (+x)", (s: Store) => s.setExecutableMode("b.ts", true)],
+    ["setExecutableMode (-x)", (s: Store) => s.setExecutableMode("b.ts", false)],
     ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true, "422c2b7")],
     ["unstage patch", (s: Store) => s.stageSelectivePatch(patch, false, "19ad5dd")],
     ["stageAll", (s: Store) => s.stageAll()],
@@ -6571,6 +6654,86 @@ describe("a push the secret scan refused", () => {
   });
 });
 
+describe("repoStore.push options", () => {
+  afterEach(() => toastStore.clear());
+
+  it("omits options on default push and forwards follow_tags and atomic when provided", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          calls.push({ ...(args ?? {}) });
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push();
+    await store.push(undefined, undefined, false, undefined, undefined, { follow_tags: true, atomic: true });
+    await store.push("origin", "main", true, undefined, undefined, { follow_tags: true, atomic: false });
+    expect(calls).toEqual([
+      { repoPath: "/r/a", remote: undefined, branch: undefined, force: false },
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+      },
+      {
+        repoPath: "/r/a",
+        remote: "origin",
+        branch: "main",
+        force: true,
+        options: { follow_tags: true, atomic: false },
+      },
+    ]);
+    expect("options" in calls[0]).toBe(false);
+  });
+
+  it("preserves push options on the secret-scan override retry", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const detail = { gate: "push", hits_total: 1 };
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          calls.push({ ...(args ?? {}) });
+          if (!args?.shownFindings) {
+            throw new IpcError("secret_scan_blocked", "Push blocked by the secret scan.", detail);
+          }
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push(undefined, undefined, false, undefined, undefined, {
+      follow_tags: true,
+      atomic: true,
+    });
+    expect(outcome).toMatchObject({ ok: false, surfaced: true });
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    expect(toast).toBeDefined();
+    expect(await toast!.action!.onClick()).toBe(true);
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+      },
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+        shownFindings: detail,
+      },
+    ]);
+  });
+});
+
 describe("repoStore.pull options", () => {
   afterEach(() => toastStore.clear());
 
@@ -6796,3 +6959,105 @@ describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => 
     ]);
   });
 });
+
+describe("repoStore index flag controls (assume-unchanged / skip-worktree)", () => {
+  it("listIndexFlaggedFiles invokes cmd_list_index_flagged_files and updates store.flaggedFiles", async () => {
+    const flagged = [
+      { path: "config.local.json", assume_unchanged: true, skip_worktree: false },
+      { path: "env.dev", assume_unchanged: false, skip_worktree: true },
+    ];
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_index_flagged_files: async (_cmd, args) => {
+          calls.push(args);
+          return flagged as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/flags");
+
+    const listed = await store.listIndexFlaggedFiles();
+    expect(listed).toEqual(flagged);
+    expect(calls).toEqual([{ repoPath: "/r/flags" }]);
+    expect(get(store.flaggedFiles)).toEqual(flagged);
+  });
+
+  it("setIndexFlag invokes cmd_set_index_flag and refreshes both working-tree status and flaggedFiles", async () => {
+    let statusReads = 0;
+    let flagReads = 0;
+    let currentFlags = [{ path: "local.env", assume_unchanged: true, skip_worktree: false }];
+    const setCalls: Array<Record<string, unknown> | undefined> = [];
+
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          statusReads += 1;
+          return (
+            currentFlags.length === 0
+              ? [
+                  {
+                    path: "local.env",
+                    status_code: " M",
+                    is_staged: false,
+                    is_conflicted: false,
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ]
+              : []
+          ) as never;
+        },
+        cmd_list_index_flagged_files: async () => {
+          flagReads += 1;
+          return currentFlags as never;
+        },
+        cmd_set_index_flag: async (_cmd, args) => {
+          setCalls.push(args);
+          if (args?.action === "no-assume-unchanged") {
+            currentFlags = [];
+          }
+          return { policy: null, output: 1 } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/flags");
+    await store.listIndexFlaggedFiles();
+    const statusReadsBefore = statusReads;
+    const flagReadsBefore = flagReads;
+
+    const outcome = await store.setIndexFlag(["local.env"], "no-assume-unchanged");
+    expect(outcome.ok).toBe(true);
+    expect(outcome.output).toBe(1);
+    expect(setCalls).toEqual([
+      {
+        repoPath: "/r/flags",
+        filePaths: ["local.env"],
+        action: "no-assume-unchanged",
+      },
+    ]);
+    expect(statusReads).toBeGreaterThan(statusReadsBefore);
+    expect(flagReads).toBeGreaterThan(flagReadsBefore);
+    expect(get(store.flaggedFiles)).toEqual([]);
+    expect(get(store.statuses).map((s) => s.path)).toEqual(["local.env"]);
+  });
+
+  it("setIndexFlag surfaces Git errors on failure and keeps store error state updated", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_index_flagged_files: async () => [] as never,
+        cmd_set_index_flag: async () => {
+          throw new Error("fatal: Unable to mark file untracked.txt");
+        },
+      }),
+    );
+    await store.openRepo("/r/flags");
+
+    const outcome = await store.setIndexFlag(["untracked.txt"], "assume-unchanged");
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error).toContain("Unable to mark file untracked.txt");
+    expect(get(store).error).toContain("Unable to mark file untracked.txt");
+  });
+});
+

@@ -5,7 +5,7 @@
   import { tick, untrack, type Snippet } from "svelte";
   import { densityStore } from "../../stores/densityStore";
   import { rowHeight } from "../../ui/density";
-  import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
+  import { currentRepoPath, repoStore, type FileStatus, type IndexFlagAction } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
@@ -25,6 +25,8 @@
   import Layers from "@lucide/svelte/icons/layers";
   import FileCode from "@lucide/svelte/icons/file-code";
   import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Lock from "@lucide/svelte/icons/lock";
   import Columns from "@lucide/svelte/icons/columns";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import MoreVertical from "@lucide/svelte/icons/more-vertical";
@@ -1462,6 +1464,18 @@
     }
   }
 
+  const flaggedFilesStore = repoStore.flaggedFiles;
+  let flaggedByPath = $derived(
+    new Map($flaggedFilesStore.map((entry) => [entry.path, entry])),
+  );
+
+  async function toggleIndexFlag(path: string, action: IndexFlagAction) {
+    closeContextMenu();
+    if (isOverrideRepo) return;
+    const outcome = await repoStore.setIndexFlag([path], action);
+    reportFailure(outcome, "Couldn't update index flag");
+  }
+
   async function stageFile(path: string) {
     closeContextMenu();
     // The store's index actions run on the repository in front; a worktree
@@ -1474,6 +1488,18 @@
     closeContextMenu();
     if (isOverrideRepo) return;
     return await repoStore.unstageFile(path);
+  }
+
+  async function intentToAddFile(path: string) {
+    closeContextMenu();
+    if (isOverrideRepo) return;
+    return await repoStore.intentToAddFile(path);
+  }
+
+  async function setExecutableMode(path: string, executable: boolean) {
+    closeContextMenu();
+    if (isOverrideRepo) return;
+    return await repoStore.setExecutableMode(path, executable);
   }
 
   async function discardFile(path: string) {
@@ -2545,14 +2571,75 @@
               <Check size={13} />
               <span>Stage file</span>
             </button>
+            {#if isUntrackedStatusCode(status.status_code)}
+              <button type="button" role="menuitem" class="gp-menu-item" onclick={() => intentToAddFile(row.path)}>
+                <FilePlus size={13} class="text-info" />
+                <span>Mark intent to add</span>
+              </button>
+            {/if}
             <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => discardFile(row.path)}>
               <Undo2 size={13} />
               <span>Discard changes…</span>
             </button>
           {/if}
         {/if}
+        {#if !isOverrideRepo && (!status || !isUntrackedStatusCode(status.status_code))}
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => setExecutableMode(row.path, true)}>
+            <SquareTerminal size={13} class="text-textMuted" />
+            <span>Make executable (+x)</span>
+          </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => setExecutableMode(row.path, false)}>
+            <FileCode size={13} class="text-textMuted" />
+            <span>Remove executable (-x)</span>
+          </button>
+        {/if}
 
         {#if !isOverrideRepo}
+          {@const rowFlagged = flaggedByPath.get(row.path)}
+          {@const isUntracked = Boolean(status && isUntrackedStatusCode(status.status_code))}
+          <div class="gp-menu-sep" role="separator"></div>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item"
+            data-testid="file-ctx-assume-unchanged"
+            disabled={isUntracked}
+            title={isUntracked
+              ? "Git index flags apply only to tracked files"
+              : rowFlagged?.assume_unchanged
+                ? "Clear --assume-unchanged on this tracked file"
+                : "Mark this tracked file as --assume-unchanged"}
+            onclick={() =>
+              void toggleIndexFlag(
+                row.path,
+                rowFlagged?.assume_unchanged ? "no-assume-unchanged" : "assume-unchanged",
+              )}
+          >
+            <EyeOff size={13} class="text-textMuted" />
+            <span>{rowFlagged?.assume_unchanged ? "Clear assume-unchanged" : "Assume unchanged"}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item"
+            data-testid="file-ctx-skip-worktree"
+            disabled={isUntracked}
+            title={isUntracked
+              ? "Git index flags apply only to tracked files"
+              : rowFlagged?.skip_worktree
+                ? "Clear --skip-worktree on this tracked file"
+                : "Mark this tracked file as --skip-worktree"}
+            onclick={() =>
+              void toggleIndexFlag(
+                row.path,
+                rowFlagged?.skip_worktree ? "no-skip-worktree" : "skip-worktree",
+              )}
+          >
+            <Lock size={13} class="text-textMuted" />
+            <span>{rowFlagged?.skip_worktree ? "Clear skip-worktree" : "Skip worktree"}</span>
+          </button>
+
           <div class="gp-menu-sep" role="separator"></div>
 
           <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>

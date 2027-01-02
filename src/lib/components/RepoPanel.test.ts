@@ -75,6 +75,95 @@ describe("RepoPanel remotes", () => {
     expect(source).toContain("`remote-seturl-${change.push ? \"push\" : \"fetch\"}-${change.name}`");
     expect(source).toContain("Clear push URL");
   });
+
+  it("resets all remote form state unconditionally on every repository switch", () => {
+    const resetBeforeGuard = source.slice(
+      source.indexOf("function resetForRepository"),
+      source.indexOf("if (!path)"),
+    );
+    for (const line of [
+      'addName = "";',
+      'addUrl = "";',
+      "addError = null;",
+      "editingRemote = null;",
+      'editUrl = "";',
+      "editError = null;",
+      "editPush = false;",
+      "editDropCredentials = false;",
+      "renamingRemote = null;",
+      'renameTo = "";',
+      "renameError = null;",
+    ]) {
+      expect(resetBeforeGuard, `resetForRepository must reset ${line} before if (!path)`).toContain(line);
+    }
+  });
+
+  it("isolates Set URL validation errors in editError and renders them inline", () => {
+    expect(source).toContain("let editError = $state<string | null>(null);");
+    const submitSetUrl = source.slice(
+      source.indexOf("function submitSetUrl"),
+      source.indexOf("function submitRename"),
+    );
+    expect(submitSetUrl).toContain("editError = urlErr;");
+    expect(submitSetUrl).toContain("editError = null;");
+    expect(submitSetUrl).toContain('if (armed?.kind === "remote") armed = null;');
+    expect(submitSetUrl).not.toContain("addError");
+
+    const setUrlSection = source.slice(
+      source.indexOf("{#if editingRemote === remote.name}"),
+      source.indexOf("{#if renamingRemote === remote.name}"),
+    );
+    expect(setUrlSection).toContain('<p role="alert" class="mt-1 text-meta text-danger">{editError}</p>');
+
+    // Opening Set URL, toggling Fetch/Push URL, and switching to Rename all clear editError.
+    const setUrlOpen = source.slice(
+      source.indexOf("editingRemote = remote.name;"),
+      source.indexOf("Set URL"),
+    );
+    expect(setUrlOpen).toContain("editError = null;");
+
+    const fetchToggle = setUrlSection.slice(
+      setUrlSection.indexOf("editPush = false;"),
+      setUrlSection.indexOf("Fetch URL"),
+    );
+    expect(fetchToggle).toContain("editError = null;");
+
+    const pushToggle = setUrlSection.slice(
+      setUrlSection.indexOf("editPush = true;"),
+      setUrlSection.indexOf("Push URL"),
+    );
+    expect(pushToggle).toContain("editError = null;");
+
+    const renameOpen = source.slice(
+      source.indexOf("renamingRemote = remote.name;"),
+      source.indexOf("Rename\n"),
+    );
+    expect(renameOpen).toContain("resetEditRemote()");
+  });
+
+  it("closes the Set URL form on successful save, Cancel button, and Escape key", () => {
+    const activate = source.slice(
+      source.indexOf("function activateRemote"),
+      source.indexOf("function activateSubmodule"),
+    );
+    expect(activate).toContain('if (outcome.ok && change.kind === "seturl" && repoPath === path)');
+    expect(activate).toContain("resetEditRemote()");
+
+    const cancel = source.slice(
+      source.indexOf("function cancelEditRemote"),
+      source.indexOf("function activateRemote"),
+    );
+    expect(cancel).toContain("resetEditRemote()");
+    expect(cancel).toContain('if (armed?.kind === "remote") armed = null;');
+
+    const setUrlSection = source.slice(
+      source.indexOf("{#if editingRemote === remote.name}"),
+      source.indexOf("{#if renamingRemote === remote.name}"),
+    );
+    expect(setUrlSection).toContain("onclick={cancelEditRemote}");
+    expect(setUrlSection).toContain('e.key === "Escape"');
+    expect(setUrlSection).toContain("cancelEditRemote()");
+  });
 });
 
 describe("RepoPanel section headers on a failed read", () => {
@@ -117,6 +206,18 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain("activateSubmodule");
     expect(source).toContain("canDeinit");
     expect(source).toContain("canSync");
+  });
+
+  it("shows tracked branch badge and inline branch/URL editors disabled for orphans", () => {
+    expect(source).toContain("{#if sub.branch}");
+    expect(source).toContain('kind: "setbranch"');
+    expect(source).toContain('kind: "seturl"');
+    expect(source).toContain("Reset to default");
+    expect(source).toContain("Sync submodule URL recursively");
+    expect(source).toContain("disabled={busy !== null || sub.orphaned}");
+    expect(source).toContain("submitSubmoduleBranch");
+    expect(source).toContain("resetSubmoduleBranch");
+    expect(source).toContain("submitSubmoduleUrl");
   });
 
   it("adds a submodule through the store, and forgets the form when the repository changes", () => {
@@ -261,6 +362,31 @@ describe("RepoPanel fetch options bar", () => {
   });
 });
 
+describe("RepoPanel push options bar", () => {
+  it("renders Follow tags, Atomic, and Push controls", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Follow tags");
+    expect(body).toContain("Atomic");
+    expect(body).toContain("Push");
+  });
+
+  it("forwards push options through repoStore.push and disables Push when busy, detached, or missing remotes", () => {
+    expect(source).toContain("follow_tags: pushFollowTags");
+    expect(source).toContain("atomic: pushAtomic");
+    expect(source).toContain("repoStore.push(undefined, undefined, false, undefined, undefined, options)");
+    expect(source).toContain("disabled={busy !== null || !$repoStore.currentBranch || remotes.length === 0}");
+  });
+
+  it("resets both push checkboxes inside resetForRepository", () => {
+    const resetBlock = source.slice(
+      source.indexOf("function resetForRepository("),
+      source.indexOf("void load();", source.indexOf("function resetForRepository(")),
+    );
+    expect(resetBlock).toContain("pushFollowTags = false;");
+    expect(resetBlock).toContain("pushAtomic = false;");
+  });
+});
+
 describe("RepoPanel stash of staged changes only", () => {
   it("offers it once, beside the other stash options", () => {
     const { body } = render(RepoPanel);
@@ -329,5 +455,92 @@ describe("RepoPanel clearing the stash list", () => {
     expect(row).toContain("{removalLine(backup)}");
     expect(row.indexOf("{:else if backup.missing > 0}")).toBeLessThan(row.indexOf("bringBack(backup)"));
     expect(source).toContain("{BACKUPS_STAY}");
+  });
+});
+
+describe("RepoPanel sparse checkout", () => {
+  it("renders the Sparse Checkout heading", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Sparse Checkout");
+  });
+
+  it("loads sparse-checkout status independently and resets state on repository switch", () => {
+    const loadBlock = source.slice(source.indexOf("await Promise.all(["));
+    expect(loadBlock.slice(0, loadBlock.indexOf("]);"))).toContain("repoStore.sparseCheckoutStatus()");
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    expect(reset).toContain("sparseStatus =");
+    expect(reset).toContain("sparseError = null;");
+    expect(reset).toContain("sparseLoaded = false;");
+    expect(reset).toContain('sparsePathInput = "";');
+  });
+
+  it("validates folder paths before calling sparseCheckoutAdd or sparseCheckoutSet", () => {
+    expect(source).toContain("parseSparsePathInput(");
+    expect(source).toContain("repoStore.sparseCheckoutAdd(");
+    expect(source).toContain("repoStore.sparseCheckoutSet(");
+  });
+
+  it("requires two-stage confirmation before disabling sparse checkout", () => {
+    expect(source).toContain('kind: "sparse-disable"');
+    expect(source).toContain("Confirm disable");
+    expect(source).toContain("sparseDisableConsequence(");
+    expect(source).toContain("repoStore.sparseCheckoutDisable()");
+  });
+
+  it("displays non-cone patterns read-only and warns before switching to cone mode", () => {
+    expect(source).toContain("!sparseStatus.cone_mode");
+    expect(source).toContain("sparseSwitchToConeConsequence(");
+    expect(source).toContain('kind: "sparse-cone-switch"');
+  });
+});
+
+describe("RepoPanel Git LFS controls", () => {
+  it("renders the Git LFS heading", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Git LFS");
+  });
+
+  it("loads status independently in load() without stalling on remote locks, and invokes all six LFS store actions", () => {
+    const loadBlock = source.slice(source.indexOf("await Promise.all(["));
+    const parallel = loadBlock.slice(0, loadBlock.indexOf("]);"));
+    expect(parallel).toContain("repoStore.lfsStatus()");
+    expect(parallel).not.toContain("repoStore.lfsListLocks()");
+
+    expect(source).toContain("repoStore.lfsTrack");
+    expect(source).toContain("repoStore.lfsUntrack");
+    expect(source).toContain("repoStore.lfsListLocks");
+    expect(source).toContain("repoStore.lfsLock");
+    expect(source).toContain("repoStore.lfsUnlock");
+  });
+
+  it("renders a non-blocking unavailable state when git-lfs is absent and truncation banners when lists are capped", () => {
+    expect(source).toContain("lfsStatus && !lfsStatus.installed");
+    expect(source).toContain("Git LFS is not installed on this machine.");
+    expect(source).toContain("lfsStatus.files_truncated");
+    expect(source).toContain("Showing {lfsStatus.files.length} of {lfsStatus.total_files} tracked files.");
+    expect(source).toContain("lfsLocks.truncated");
+    expect(source).toContain("Showing {lfsLocks.locks.length} of {lfsLocks.total} locks.");
+  });
+
+  it("gates untrack and force unlock behind the two-stage armed confirmation flow", () => {
+    expect(source).toContain('kind: "lfs-untrack"');
+    expect(source).toContain('kind: "lfs-force-unlock"');
+    expect(source).toContain("Confirm untrack");
+    expect(source).toContain("Confirm force unlock");
+    expect(source).toContain("lfsUntrackConsequence(rule.pattern)");
+    expect(source).toContain("lfsForceUnlockConsequence(lock.path)");
+  });
+
+  it("resets LFS state when switching repositories", () => {
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    for (const line of [
+      "lfsLocksGuard?.cancel();",
+      "lfsStatus = null;",
+      "lfsLoaded = false;",
+      "lfsLocks = null;",
+      "lfsLocksLoaded = false;",
+    ]) {
+      expect(reset).toContain(line);
+    }
   });
 });

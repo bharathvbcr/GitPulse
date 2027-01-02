@@ -6,7 +6,7 @@
 use super::*;
 use crate::diff::IndexEntry;
 use crate::engine::git_writer::{
-    CommitOptions, CommitSessionContext, PatchDirection, SecretPolicy, ShownFindings,
+    CommitOptions, CommitSessionContext, FixupMode, PatchDirection, SecretPolicy, ShownFindings,
 };
 use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
@@ -62,6 +62,81 @@ pub async fn cmd_change_index(
             .into_iter()
             .reduce(strictest_verdict)
             .ok_or("No index commands were evaluated")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Registers an untracked file in the index with `git add -N` so individual
+/// hunks can be staged selectively without staging the whole file.
+#[tauri::command(async)]
+pub async fn cmd_intent_to_add(
+    repo_path: String,
+    file_path: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let (verdicts, _) = GitWriter::change_index_with(
+            &repo_path,
+            &[file_path],
+            IndexAction::IntentToAdd,
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+        )?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index commands were evaluated")?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Sets the executable bit (`100755` / `100644`) a tracked file has in the
+/// index, via `git update-index --cacheinfo`, which leaves its unstaged
+/// changes unstaged.
+#[tauri::command(async)]
+pub async fn cmd_set_executable_mode(
+    repo_path: String,
+    file_path: String,
+    executable: bool,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let (verdicts, _) =
+            GitWriter::set_executable_mode_with(&repo_path, &[file_path], executable, |argv| {
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index commands were evaluated")?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Lists all tracked files currently marked `--assume-unchanged` or `--skip-worktree`.
+#[tauri::command(async)]
+pub async fn cmd_list_index_flagged_files(
+    repo_path: String,
+) -> Result<Vec<IndexFlaggedFile>, IpcError> {
+    off_thread(move || GitReader::list_index_flagged_files(&repo_path)).await
+}
+
+/// Sets or clears `--assume-unchanged` or `--skip-worktree` on tracked paths.
+#[tauri::command(async)]
+pub async fn cmd_set_index_flag(
+    repo_path: String,
+    file_paths: Vec<String>,
+    action: IndexFlagAction,
+) -> Result<Guarded<usize>, IpcError> {
+    off_thread(move || {
+        let (verdicts, output) =
+            GitWriter::set_index_flag_with(&repo_path, &file_paths, action, |argv| {
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No index flag commands were evaluated")?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -178,6 +253,7 @@ pub async fn cmd_commit(
     no_verify: Option<bool>,
     session_context: Option<CommitSessionContext>,
     fixup_target: Option<String>,
+    fixup_mode: Option<String>,
     squash_target: Option<String>,
     signoff: Option<bool>,
     sign: Option<bool>,
@@ -185,12 +261,14 @@ pub async fn cmd_commit(
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
         let fixup = fixup_target.as_deref();
+        let mode = FixupMode::parse(fixup_mode.as_deref())?;
         let squash = squash_target.as_deref();
         let options = CommitOptions {
             signoff: signoff.unwrap_or(false),
             sign,
         };
-        let owned = GitWriter::commit_argv(&message, amend, skip_hooks, fixup, squash, options)?;
+        let owned =
+            GitWriter::commit_argv(&message, amend, skip_hooks, fixup, mode, squash, options)?;
         let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::commit_with_options(
@@ -201,6 +279,7 @@ pub async fn cmd_commit(
             skip_hooks,
             session_context.as_ref(),
             fixup,
+            mode,
             squash,
             options,
         )?;
@@ -239,8 +318,15 @@ pub async fn cmd_quick_commit(
             .chain(GitWriter::QUICK_COMMIT_ADD_ARGV.iter().copied())
             .collect();
         let add_policy = guard(&repo_path, &add_argv)?;
-        let commit_owned =
-            GitWriter::commit_argv(&message, false, skip_hooks, None, None, options)?;
+        let commit_owned = GitWriter::commit_argv(
+            &message,
+            false,
+            skip_hooks,
+            None,
+            FixupMode::Standard,
+            None,
+            options,
+        )?;
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
@@ -417,11 +503,31 @@ pub(super) fn commit_amend_argv(
     fixup_target: Option<&str>,
     squash_target: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
+    commit_amend_argv_with_mode(
+        message,
+        amend,
+        no_verify,
+        fixup_target,
+        FixupMode::Standard,
+        squash_target,
+    )
+}
+
+/// [`commit_amend_argv`] with an explicit [`FixupMode`] (`Standard`, `Amend`, or `Reword`).
+pub(super) fn commit_amend_argv_with_mode(
+    message: &str,
+    amend: bool,
+    no_verify: bool,
+    fixup_target: Option<&str>,
+    fixup_mode: FixupMode,
+    squash_target: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
     GitWriter::commit_argv(
         message,
         amend,
         no_verify,
         fixup_target,
+        fixup_mode,
         squash_target,
         CommitOptions::default(),
     )

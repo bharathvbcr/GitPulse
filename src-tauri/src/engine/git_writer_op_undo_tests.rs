@@ -718,6 +718,7 @@ fn unified_pre_op_snapshot_commit_undo_and_redo() {
         true,
         None,
         None,
+        crate::engine::git_writer::FixupMode::Standard,
         None,
         crate::engine::git_writer::CommitOptions::default(),
     )
@@ -949,6 +950,7 @@ fn unified_pre_op_snapshot_dirty_worktree_refusal_leaves_state_untouched() {
         true,
         None,
         None,
+        crate::engine::git_writer::FixupMode::Standard,
         None,
         crate::engine::git_writer::CommitOptions::default(),
     )
@@ -987,6 +989,7 @@ fn unified_pre_op_snapshot_lock_order_all_ops_and_undo() {
         true,
         None,
         None,
+        crate::engine::git_writer::FixupMode::Standard,
         None,
         crate::engine::git_writer::CommitOptions::default(),
     )

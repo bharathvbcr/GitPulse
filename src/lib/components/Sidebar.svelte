@@ -51,7 +51,7 @@
 </script>
 
 <script lang="ts">
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore, type IndexFlaggedFile } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { currentPullRequests } from "../github/currentPullRequests";
@@ -104,6 +104,7 @@
   import PinOff from "@lucide/svelte/icons/pin-off";
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import ScrollCue from "./ScrollCue.svelte";
   import ScrollThumb from "./ScrollThumb.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -319,6 +320,7 @@
   let fileFilter = $state("");
   let stagedScroll = $state(0);
   let unstagedScroll = $state(0);
+  let flaggedScroll = $state(0);
 
   /* --- Resize drag ---------------------------------------------------------- */
 
@@ -421,8 +423,16 @@
   // Field stores: they notify when their value is replaced, not on every
   // publish, so the file lists below are not rebuilt by a click elsewhere.
   const statusesStore = repoStore.statuses;
+  const flaggedFilesStore = repoStore.flaggedFiles;
   const branchesStore = repoStore.branches;
   let statuses = $derived($statusesStore);
+  let flaggedFiles = $derived($flaggedFilesStore);
+
+  $effect(() => {
+    const path = $currentRepoPath;
+    if (!path) return;
+    void repoStore.listIndexFlaggedFiles(path).catch(() => {});
+  });
   // One pass over the statuses for the counts and the change bar's segments.
   let statusSummary = $derived(summarizeStatuses(statuses));
   let dirtyCount = $derived(statusSummary.dirty);
@@ -482,10 +492,27 @@
       ? unstagedFiles.filter((f) => f.path.toLowerCase().includes(query))
       : unstagedFiles,
   );
+  let filteredFlagged = $derived(
+    isFiltering
+      ? flaggedFiles.filter((f) => f.path.toLowerCase().includes(query))
+      : flaggedFiles,
+  );
   // Row identity for VirtualList's keyed each, unique even if a status source
   // ever reports one path twice in a list (see uniqueRowKeys).
   let stagedKeys = $derived(uniqueRowKeys(filteredStaged.map((f) => f.path)));
   let unstagedKeys = $derived(uniqueRowKeys(filteredUnstaged.map((f) => f.path)));
+  let flaggedKeys = $derived(uniqueRowKeys(filteredFlagged.map((f) => f.path)));
+
+  async function clearFlaggedFile(file: IndexFlaggedFile) {
+    if (file.assume_unchanged) {
+      const outcome = await repoStore.setIndexFlag([file.path], "no-assume-unchanged");
+      if (!reportFailure(outcome, "Couldn't clear assume-unchanged")) return;
+    }
+    if (file.skip_worktree) {
+      const outcome = await repoStore.setIndexFlag([file.path], "no-skip-worktree");
+      reportFailure(outcome, "Couldn't clear skip-worktree");
+    }
+  }
 
   // With a filter on, the lists show part of the files, and only that part is
   // staged or unstaged: the rest is out of sight.
@@ -1118,6 +1145,104 @@
           {/if}
         {/if}
       </div>
+
+      <!-- Index-Flagged Files (assume-unchanged / skip-worktree) -->
+      {#if flaggedFiles.length > 0}
+        <div data-testid="sidebar-flagged-section">
+          <div class="flex items-center justify-between px-2 mb-1">
+            <button
+              type="button"
+              onclick={() => toggleSection("flagged")}
+              aria-expanded={!sections.flagged}
+              title={sections.flagged ? "Expand flagged files" : "Collapse flagged files"}
+              class="flex items-center gap-1 gp-label hover:text-textPrimary transition-colors"
+            >
+              {#if sections.flagged}
+                <ChevronRight size={12} />
+              {:else}
+                <ChevronDown size={12} />
+              {/if}
+              <span>
+                Flagged Files ({isFiltering
+                  ? `${filteredFlagged.length} of ${flaggedFiles.length}`
+                  : flaggedFiles.length})
+              </span>
+            </button>
+          </div>
+          {#if !sections.flagged}
+            {#if filteredFlagged.length === 0}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                No matches for '{fileFilter}'
+              </div>
+            {:else}
+              <div style="height: {listHeight(filteredFlagged.length)}px">
+                <VirtualList
+                  items={filteredFlagged}
+                  rowHeight={CHANGE_ROW_HEIGHT}
+                  bind:scrollTop={flaggedScroll}
+                  key={(_, i) => flaggedKeys[i]}
+                  listRole="list"
+                  listLabel="Flagged files"
+                  class="h-full"
+                >
+                  {#snippet row(f)}
+                    {#if f}
+                      {@const parts = formatPathParts(f.path)}
+                      <div role="listitem" class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                        <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
+                          <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <span
+                            class="flex-1 min-w-0 truncate text-left font-mono text-meta text-textPrimary"
+                            title={f.path}
+                          >
+                            {#if parts.dir}
+                              <span class="text-faint text-micro">{parts.dir}</span>
+                            {/if}
+                            <span class="text-textPrimary font-medium">{parts.name}</span>
+                          </span>
+                          <span class="flex items-center gap-1 shrink-0">
+                            {#if f.assume_unchanged}
+                              <span
+                                class="gp-chip text-micro font-mono"
+                                data-tone="warn"
+                                title="Marked --assume-unchanged"
+                              >
+                                assume-unchanged
+                              </span>
+                            {/if}
+                            {#if f.skip_worktree}
+                              <span
+                                class="gp-chip text-micro font-mono"
+                                data-tone="info"
+                                title="Marked --skip-worktree"
+                              >
+                                skip-worktree
+                              </span>
+                            {/if}
+                          </span>
+                          <button
+                            type="button"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void clearFlaggedFile(f);
+                            }}
+                            title="Clear index flags on {f.path}"
+                            aria-label="Clear index flags on {f.path}"
+                            data-testid="sidebar-flagged-clear"
+                            class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                  {/snippet}
+                </VirtualList>
+              </div>
+            {/if}
+          {/if}
+        </div>
+      {/if}
     </div>
     <ScrollThumb target={bodyScroller} />
     <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />

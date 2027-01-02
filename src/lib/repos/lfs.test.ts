@@ -2,7 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { formatTaskMetrics, formatTransferBytes, nextOperationId, type RepoTaskProgressEvent } from "./lfs";
+import {
+  describeLfsStatus,
+  formatTaskMetrics,
+  formatTransferBytes,
+  lfsForceUnlockConsequence,
+  lfsUntrackConsequence,
+  nextOperationId,
+  parseLfsLocksReport,
+  parseLfsStatusReport,
+  validateLfsPath,
+  validateLfsPattern,
+  type RepoTaskProgressEvent,
+} from "./lfs";
 
 const event = (over: Partial<RepoTaskProgressEvent>): RepoTaskProgressEvent => ({
   operation_id: "op", kind: "lfs", phase: "download", percent: null, bytes_done: null, bytes_total: null,
@@ -41,5 +53,62 @@ describe("LFS progress formatting", () => {
     const first = nextOperationId("lfs-pull");
     expect(first).toMatch(/^lfs-pull-[0-9a-z]+-[0-9a-z]+$/);
     expect(nextOperationId("lfs-pull")).not.toBe(first);
+  });
+});
+
+describe("LFS validators, parsers, and consequence copy", () => {
+  it("validates track patterns and rejects flags, colons, control chars, and traversal", () => {
+    expect(validateLfsPattern("*.psd")).toBeNull();
+    expect(validateLfsPattern("assets/*.bin")).toBeNull();
+    for (const bad of ["", "   ", "--lockable", "-v", ":(top)*.psd", "../x.bin", "/abs.bin", "C:\\a.bin", "a\nb"]) {
+      expect(validateLfsPattern(bad), `expected error for ${JSON.stringify(bad)}`).not.toBeNull();
+    }
+  });
+
+  it("validates repo-relative lock paths and rejects flags and traversal", () => {
+    expect(validateLfsPath("assets/hero.psd")).toBeNull();
+    for (const bad of ["", " ", "--force", ":(literal)a", "../escape.psd", "a\\..\\b.psd", "/etc/passwd"]) {
+      expect(validateLfsPath(bad), `expected error for ${JSON.stringify(bad)}`).not.toBeNull();
+    }
+  });
+
+  it("parses LfsStatusReport and rejects malformed payloads", () => {
+    const parsed = parseLfsStatusReport({
+      installed: true,
+      version: "git-lfs/3.5.1",
+      rules: [{ pattern: "*.psd", source: ".gitattributes", lockable: true }],
+      files: [{ path: "hero.psd", oid: "abc", downloaded: true, size: "1.2 MB" }],
+      files_truncated: false,
+      total_files: 1,
+    });
+    expect(parsed.installed).toBe(true);
+    expect(parsed.rules).toHaveLength(1);
+    expect(parsed.files[0].downloaded).toBe(true);
+    expect(describeLfsStatus(parsed)).toBe("1 pattern · 1 file");
+    expect(describeLfsStatus({ ...parsed, installed: false })).toBe("git-lfs unavailable");
+
+    expect(() => parseLfsStatusReport(null)).toThrow("Git LFS status was not readable.");
+    expect(() => parseLfsStatusReport({ installed: "yes" })).toThrow("Git LFS status was not readable.");
+  });
+
+  it("parses LfsLocksReport and rejects malformed payloads", () => {
+    const parsed = parseLfsLocksReport({
+      installed: true,
+      locks: [{ id: "42", path: "hero.psd", owner: "Alice", locked_at: "2026-01-01T00:00:00Z" }],
+      truncated: true,
+      total: 501,
+    });
+    expect(parsed.locks).toHaveLength(1);
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.total).toBe(501);
+
+    expect(() => parseLfsLocksReport({})).toThrow("Git LFS locks list was not readable.");
+  });
+
+  it("formats destructive consequence messages for untrack and force unlock", () => {
+    expect(lfsUntrackConsequence("*.psd")).toContain("*.psd");
+    expect(lfsUntrackConsequence("*.psd")).toContain(".gitattributes");
+    expect(lfsForceUnlockConsequence("assets/hero.psd")).toContain("assets/hero.psd");
+    expect(lfsForceUnlockConsequence("assets/hero.psd")).toContain("Force-unlocks");
   });
 });

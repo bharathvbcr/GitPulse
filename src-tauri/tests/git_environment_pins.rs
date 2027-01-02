@@ -567,3 +567,63 @@ fn identity_is_incomplete_when_git_refuses_an_empty_author_name() {
         "identity() is complete ({id:?}) where `git var` refuses"
     );
 }
+
+/// A fetch and a clone that OpenSSH refuses say why, in front of what it wrote.
+#[cfg(unix)]
+#[test]
+fn a_fetch_and_a_clone_that_ssh_refuses_say_why() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let serial = common::env::env_serial();
+    let bin_dir = tempfile::tempdir().expect("bin tempdir");
+    let said = bin_dir.path().join("said");
+    let fake_ssh = bin_dir.path().join("ssh");
+    let script = format!("#!/bin/sh\ncat '{}' >&2\nexit 255\n", said.display());
+    waylode_lib::procguard::with_inheritance_lock(|| {
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+    });
+
+    let dir = repo_with_identity();
+    commit_file(dir.path(), "README.md", "hello\n");
+    let url = "git@example.test:org/repo.git";
+    run_git(dir.path(), &["remote", "add", "origin", url]);
+    trust_repo(dir.path());
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let with_fake_ssh = std::env::join_paths(
+        std::iter::once(bin_dir.path().to_path_buf()).chain(std::env::split_paths(&base_path)),
+    )
+    .expect("join PATH");
+    let _env = common::env::bind_env(&serial).set("PATH", with_fake_ssh);
+
+    for (stderr, why) in [
+        (
+            "git@example.test: Permission denied (publickey).\n",
+            "The remote refused your credentials.",
+        ),
+        (
+            "Host key verification failed.\n",
+            "This computer does not trust the remote's SSH host key yet.",
+        ),
+        (
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.\n",
+            "The remote's SSH host key is not the one this computer has on record.",
+        ),
+        (
+            "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. Their offer: ssh-rsa\n",
+            "SSH and the remote share no host key algorithm",
+        ),
+    ] {
+        std::fs::write(&said, stderr).expect("write what ssh says");
+        let fetched = GitWriter::fetch(&dir.path().to_string_lossy(), Some("origin"))
+            .expect_err("the fetch must fail");
+        assert!(fetched.message().starts_with(why), "fetch: {fetched:?}");
+
+        let parent = tempfile::tempdir().expect("clone parent");
+        let cloned = GitWriter::clone_repo(url, &parent.path().join("cloned").to_string_lossy())
+            .expect_err("the clone must fail");
+        assert!(cloned.message().contains(why), "clone: {cloned:?}");
+    }
+}

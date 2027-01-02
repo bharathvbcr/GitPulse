@@ -388,21 +388,34 @@ pub async fn cmd_push(
     force: Option<bool>,
     shown_findings: Option<crate::engine::git_writer::ShownFindings>,
     confirmed: Option<crate::engine::remotes::PushDestination>,
+    options: Option<PushOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let force = force.unwrap_or(false);
+        let options = options.unwrap_or_default();
         // A user action from here on, so the version probe a force push makes
         // while planning is admitted rather than shed under load; the command
         // guard would only mark it after the plan.
         crate::engine::process::mark_user_action(&repo_path);
         let args = match (&confirmed, branch.as_deref()) {
-            (None, branch) => GitWriter::plan_push(&repo_path, remote.as_deref(), branch, force)?,
-            (Some(to), Some(branch)) if !force && remote.as_deref() == Some(to.remote.as_str()) => {
+            (None, branch) => GitWriter::plan_push_with_options(
+                &repo_path,
+                remote.as_deref(),
+                branch,
+                force,
+                options,
+            )?,
+            (Some(to), Some(branch))
+                if !force
+                    && options == PushOptions::default()
+                    && remote.as_deref() == Some(to.remote.as_str()) =>
+            {
                 GitWriter::plan_confirmed_push(&repo_path, branch, to)?
             }
             _ => {
                 return Err(CommandError::from(
-                    "A confirmed push names its remote and branch, and does not force",
+                    "A confirmed push names its remote and branch, takes no options, and does \
+                     not force",
                 ))
             }
         };
@@ -485,17 +498,23 @@ pub async fn cmd_list_submodules(repo_path: String) -> Result<SubmoduleList, Ipc
     off_thread(move || crate::engine::submodules::list(&repo_path)).await
 }
 
-/// Adds, initializes, updates from the remote, syncs, or deinitializes submodules.
+/// Adds, initializes, updates from the remote, syncs, deinitializes, or updates
+/// the tracked branch or URL of submodules.
 #[tauri::command(async)]
 pub async fn cmd_submodule_change(
     repo_path: String,
     change: SubmoduleChange,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        // A URL change that also syncs runs two commands.
+        let fold = VerdictFold::default();
         let (policy, output) =
             crate::engine::submodules::apply_with(&repo_path, &change, |argv| {
-                guard_argv(&repo_path, argv).map_err(CommandError::from)
+                let verdict = guard_argv(&repo_path, argv)?;
+                fold.record(verdict.clone());
+                Ok(verdict)
             })?;
+        let policy = fold.finish().unwrap_or(policy);
         Ok(Guarded { policy, output })
     })
     .await

@@ -552,11 +552,38 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_push_destination")).toBe(true);
     // 658 with cmd_set_auto_resolve_conflicts (settling conflicts by rule, off by default).
     // 659 with cmd_latest_op_snapshot (names the operation that Undo or Redo takes back).
-    // 662 with two added since and cmd_github_manvi_review_branch (pre-open branch review by Manvi).
-    expect(found.size).toBe(662);
-    expect(found.has("cmd_github_manvi_review_branch")).toBe(true);
     expect(found.has("cmd_latest_op_snapshot")).toBe(true);
     expect(found.has("cmd_set_auto_resolve_conflicts")).toBe(true);
+    // 661 with cmd_mavi_steer and cmd_mavi_reconnect.
+    expect(found.has("cmd_mavi_steer")).toBe(true);
+    expect(found.has("cmd_mavi_reconnect")).toBe(true);
+    // 663 with cmd_set_commit_note and cmd_remove_commit_note (plain Git commit notes).
+    expect(found.has("cmd_set_commit_note")).toBe(true);
+    expect(found.has("cmd_remove_commit_note")).toBe(true);
+    // 667 with sparse-checkout management (cmd_sparse_checkout_status,
+    // cmd_sparse_checkout_set, cmd_sparse_checkout_add, cmd_sparse_checkout_disable).
+    expect(found.has("cmd_sparse_checkout_status")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_set")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_add")).toBe(true);
+    expect(found.has("cmd_sparse_checkout_disable")).toBe(true);
+    // 669 with cmd_intent_to_add and cmd_set_executable_mode.
+    expect(found.has("cmd_intent_to_add")).toBe(true);
+    expect(found.has("cmd_set_executable_mode")).toBe(true);
+    // 670 with cmd_export_archive (git archive, to a path the native panel picks).
+    expect(found.has("cmd_export_archive")).toBe(true);
+    // 672 with cmd_list_index_flagged_files and cmd_set_index_flag.
+    // 678 with Git LFS status, tracking and locking.
+    // 679 with cmd_github_manvi_review_branch (pre-open branch review by Manvi).
+    expect(found.size).toBe(679);
+    expect(found.has("cmd_github_manvi_review_branch")).toBe(true);
+    expect(found.has("cmd_lfs_status")).toBe(true);
+    expect(found.has("cmd_lfs_track")).toBe(true);
+    expect(found.has("cmd_lfs_untrack")).toBe(true);
+    expect(found.has("cmd_lfs_list_locks")).toBe(true);
+    expect(found.has("cmd_lfs_lock")).toBe(true);
+    expect(found.has("cmd_lfs_unlock")).toBe(true);
+    expect(found.has("cmd_list_index_flagged_files")).toBe(true);
+    expect(found.has("cmd_set_index_flag")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

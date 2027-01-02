@@ -20,6 +20,9 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::off_thread;
+use crate::engine::git_writer::{
+    sanitize_archive_prefix, validate_oid_or_revision, ArchiveFormat, GitWriter,
+};
 use crate::ipc_error::{CommandError, IpcError};
 
 /// The most text one export may carry. Retained terminal output is the
@@ -186,6 +189,85 @@ pub async fn cmd_save_export(
     Ok(Some(saved_name))
 }
 
+/// Strips a trailing `.tar.gz`, `.tgz`, or `.zip` suffix (ASCII
+/// case-insensitively) from a suggested archive file name.
+fn strip_archive_extension(name: &str) -> &str {
+    for suffix in [".tar.gz", ".tgz", ".zip"] {
+        if let Some(stem) = crate::fs_entry::strip_suffix_ascii_ci(name, suffix) {
+            return stem;
+        }
+    }
+    name
+}
+
+/// Sanitizes a webview-proposed archive name into a safe default `.zip` file
+/// name for the native save panel.
+pub(crate) fn suggested_archive_file_name(suggested: &str) -> String {
+    let cleaned: String = suggested
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let stem = strip_archive_extension(trimmed);
+    let stem = sanitize_archive_prefix(stem);
+    format!("{stem}.zip")
+}
+
+/// Derives the top-level `--prefix=<name>/` folder name from the path the user
+/// picked in the native save panel, falling back to `fallback`.
+pub(crate) fn archive_prefix_from_path(path: &Path, fallback: &str) -> String {
+    let chosen_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = strip_archive_extension(chosen_name.trim());
+    if stem.trim().trim_matches('.').is_empty() {
+        sanitize_archive_prefix(strip_archive_extension(fallback.trim()))
+    } else {
+        sanitize_archive_prefix(stem)
+    }
+}
+
+/// Opens the native save panel and exports a repository revision (`rev`) as a
+/// `.zip` or `.tar.gz` archive via `git archive`.
+///
+/// The webview never supplies an arbitrary filesystem write path: the native
+/// save dialog and the archive write are one command, matching
+/// [`cmd_save_export`]. Returns `Ok(Some(file_name))` on success or `Ok(None)`
+/// when the user cancels the save dialog.
+#[tauri::command(async)]
+pub async fn cmd_export_archive(
+    repo_path: String,
+    rev: String,
+    suggested_name: String,
+) -> Result<Option<String>, IpcError> {
+    validate_oid_or_revision(&rev).map_err(|e| IpcError::from(e.into_message()))?;
+    let initial_file_name = suggested_archive_file_name(&suggested_name);
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title("Export archive")
+        .set_file_name(&initial_file_name)
+        .add_filter("ZIP archive", &["zip"])
+        .add_filter("Gzipped tar archive", &["tar.gz", "tgz"])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = handle.path().to_path_buf();
+    let saved_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| initial_file_name.clone());
+    let format = ArchiveFormat::from_path(&path);
+    let prefix = archive_prefix_from_path(&path, &suggested_name);
+    off_thread(move || GitWriter::export_archive(&repo_path, &rev, &path, format, &prefix)).await?;
+    Ok(Some(saved_name))
+}
+
 #[cfg(test)]
 mod export_tests {
     use super::*;
@@ -325,5 +407,50 @@ mod export_tests {
             ]
         );
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());
+    }
+
+    #[test]
+    fn archive_suggested_name_sanitizes_slashes_and_defaults_to_zip() {
+        assert_eq!(
+            suggested_archive_file_name("my-repo-feat/login"),
+            "my-repo-feat-login.zip"
+        );
+        assert_eq!(
+            suggested_archive_file_name("release-v1.0.tar.gz"),
+            "release-v1.0.zip"
+        );
+        assert_eq!(
+            suggested_archive_file_name("repo-abc1234.ZIP"),
+            "repo-abc1234.zip"
+        );
+        assert_eq!(suggested_archive_file_name("   ...  "), "archive.zip");
+    }
+
+    #[test]
+    fn archive_format_and_prefix_are_derived_from_chosen_path() {
+        let zip_path = Path::new("/tmp/my-repo-abc1234.zip");
+        assert_eq!(ArchiveFormat::from_path(zip_path), ArchiveFormat::Zip);
+        assert_eq!(
+            archive_prefix_from_path(zip_path, "fallback"),
+            "my-repo-abc1234"
+        );
+
+        let tar_path = Path::new("/tmp/my-repo-v1.2.0.tar.gz");
+        assert_eq!(ArchiveFormat::from_path(tar_path), ArchiveFormat::TarGz);
+        assert_eq!(
+            archive_prefix_from_path(tar_path, "fallback"),
+            "my-repo-v1.2.0"
+        );
+
+        let tgz_path = Path::new("/tmp/snapshot.TGZ");
+        assert_eq!(ArchiveFormat::from_path(tgz_path), ArchiveFormat::TarGz);
+        assert_eq!(archive_prefix_from_path(tgz_path, "fallback"), "snapshot");
+
+        let bare_path = Path::new("/tmp/custom-release");
+        assert_eq!(ArchiveFormat::from_path(bare_path), ArchiveFormat::Zip);
+        assert_eq!(
+            archive_prefix_from_path(bare_path, "fallback"),
+            "custom-release"
+        );
     }
 }

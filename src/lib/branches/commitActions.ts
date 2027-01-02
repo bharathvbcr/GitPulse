@@ -26,6 +26,8 @@ import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
 import { RestoreNeedsConfirmation, type RestoreLoss } from "../repos/storeTypes";
+import { notifyCommitNoteChanged } from "../diff/commitHover";
+import type { CommitNote } from "../diff/compareTypes";
 import type { CommitDetails } from "../stores/graphStore";
 import type { ResetPreview } from "./types";
 
@@ -339,4 +341,134 @@ export async function restoreFileFromCommitAction(
       : `Restored ${filePath} from ${shortHash(commitId)}`,
   );
   return true;
+}
+
+/**
+ * Adds, edits, or removes the plain Git commit note on `commitId`.
+ *
+ * Captures the active repository target before any prompt, preloads the
+ * existing note via `cmd_get_commit_notes`, opens a multi-line prompt dialog,
+ * writes via `repoStore.setCommitNote` (or removes via
+ * `repoStore.removeCommitNote` when the submitted text is empty or
+ * whitespace-only), and invalidates the commit hover cache immediately.
+ */
+export async function editCommitNote(commitId: string, label?: string): Promise<boolean> {
+  const repo = get(repoStore).currentPath;
+  if (!repo || !commitId) return false;
+  const target = repoStore.captureTarget();
+  let existingNote: string | null = null;
+  try {
+    const notes = await invoke<CommitNote[]>("cmd_get_commit_notes", {
+      repoPath: repo,
+      commitIds: [commitId],
+    });
+    existingNote = notes[0]?.note ?? null;
+  } catch (err) {
+    toastStore.error(`Couldn't read the commit note: ${formatError(err)}`);
+    return false;
+  }
+  if (repo !== get(repoStore).currentPath) return false;
+  const answer = await askText({
+    title: existingNote ? "Edit Commit Note" : "Add Commit Note",
+    message: `Commit ${shortHash(commitId, 8)}${label ? ` (${label})` : ""}. Leave blank to remove the note.`,
+    placeholder: "Write a Git note for this commit…",
+    initialValue: existingNote ?? "",
+    confirmLabel: "Save Note",
+    multiline: true,
+    rows: 5,
+  });
+  if (answer === null) return false;
+  const targetRepo = target?.path ?? repo;
+  if (answer.trim().length === 0) {
+    const outcome = await repoStore.removeCommitNote(commitId, target);
+    if (!reportFailure(outcome, "Couldn't remove the commit note")) return false;
+    notifyCommitNoteChanged(targetRepo, commitId);
+    toastStore.success(`Removed note from ${shortHash(commitId)}`);
+    return true;
+  }
+  const outcome = await repoStore.setCommitNote(commitId, answer, target);
+  if (!reportFailure(outcome, "Couldn't save the commit note")) return false;
+  notifyCommitNoteChanged(targetRepo, commitId);
+  toastStore.success(`Saved note on ${shortHash(commitId)}`);
+  return true;
+}
+
+/**
+ * Removes the plain Git commit note on `commitId` after confirmation and
+ * invalidates the commit hover cache immediately.
+ */
+export async function removeCommitNote(commitId: string, label?: string): Promise<boolean> {
+  const repo = get(repoStore).currentPath;
+  if (!repo || !commitId) return false;
+  const target = repoStore.captureTarget();
+  const confirmed = await askConfirm({
+    title: "Remove Commit Note?",
+    message: `Remove the Git note on ${shortHash(commitId, 8)}${label ? ` (${label})` : ""}?`,
+    confirmLabel: "Remove Note",
+    destructive: true,
+  });
+  if (!confirmed) return false;
+  const targetRepo = target?.path ?? repo;
+  const outcome = await repoStore.removeCommitNote(commitId, target);
+  if (!reportFailure(outcome, "Couldn't remove the commit note")) return false;
+  notifyCommitNoteChanged(targetRepo, commitId);
+  toastStore.success(`Removed note from ${shortHash(commitId)}`);
+  return true;
+}
+
+/**
+ * Builds a suggested archive stem (`<repo>-<ref>`) with path separators
+ * replaced by `-` so branch names such as `feat/login` produce clean file
+ * names and top-level archive folder prefixes.
+ */
+export function suggestedArchiveName(
+  repoPath: string | null | undefined,
+  refLabel: string,
+): string {
+  const sanitizedRef = refLabel.trim().replace(/[/\\:]+/g, "-");
+  const normalizedPath = repoPath?.replace(/[/\\]+$/, "") ?? "";
+  const repoName = normalizedPath
+    ? normalizedPath.slice(Math.max(normalizedPath.lastIndexOf("/"), normalizedPath.lastIndexOf("\\")) + 1)
+    : "";
+  if (repoName && sanitizedRef) return `${repoName}-${sanitizedRef}`;
+  return sanitizedRef || repoName || "archive";
+}
+
+/**
+ * Exports a commit, branch, or tag as a `.zip` or `.tar.gz` archive via
+ * `cmd_export_archive`.
+ *
+ * Captures the active repository before opening the native save panel so a tab
+ * switch cannot redirect the export, shows progress feedback while `git archive`
+ * runs, and surfaces success or error toasts (treating a cancelled dialog as a
+ * silent no-op).
+ */
+export async function exportArchiveAction(
+  rev: string,
+  suggestedName?: string,
+): Promise<boolean> {
+  const trimmedRev = rev.trim();
+  if (!trimmedRev) return false;
+  const target = repoStore.captureTarget();
+  const repoPath = target?.path ?? get(repoStore).currentPath;
+  if (!repoPath) return false;
+  const cleanSuggested = (
+    suggestedName?.trim() || suggestedArchiveName(repoPath, trimmedRev)
+  ).replace(/[/\\:]+/g, "-");
+  const progressId = toastStore.info("Exporting archive…", undefined, 0);
+  try {
+    const savedName = await invoke<string | null>("cmd_export_archive", {
+      repoPath,
+      rev: trimmedRev,
+      suggestedName: cleanSuggested,
+    });
+    if (savedName === null) return false;
+    toastStore.success(`Exported archive ${savedName}`);
+    return true;
+  } catch (err) {
+    toastStore.error(`Couldn't export archive: ${formatError(err)}`);
+    return false;
+  } finally {
+    toastStore.dismiss(progressId);
+  }
 }

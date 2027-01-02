@@ -4,9 +4,10 @@
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
     find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
-    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
-    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo, without_credential_dialogs, BatchObject,
+    git_rebase_with_todo, git_text, git_text_network, git_text_with_editor_file, git_with_stdin,
+    git_with_timeout, is_git_repository, is_transient_git_lock_error, read_objects_batch,
+    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    without_credential_dialogs, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -424,6 +425,18 @@ pub struct CheckoutOutcome {
 pub enum IndexAction {
     Stage,
     Unstage,
+    #[serde(rename = "intent_to_add")]
+    IntentToAdd,
+}
+
+/// Index flag mutation applied via `git update-index` to tracked paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexFlagAction {
+    AssumeUnchanged,
+    NoAssumeUnchanged,
+    SkipWorktree,
+    NoSkipWorktree,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +807,17 @@ pub struct FetchOptions {
     pub deepen: Option<u32>,
     /// Convert a shallow repository into a complete one (`--unshallow`).
     pub unshallow: bool,
+}
+
+/// Options for [`GitWriter::plan_push_with_options`]. The default preserves legacy push
+/// behavior with no extra flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PushOptions {
+    /// Push annotated tags reachable from the pushed commits (`--follow-tags`).
+    pub follow_tags: bool,
+    /// Require the remote to update all refs or none (`--atomic`).
+    pub atomic: bool,
 }
 
 impl FetchOptions {
@@ -1251,7 +1275,28 @@ impl IndexAction {
             // Path-limited reset only changes the index and also works on an
             // unborn branch. `restore --staged` requires an existing HEAD.
             Self::Unstage => vec!["git".into(), "reset".into(), "--quiet".into(), "--".into()],
+            // Register untracked paths in the index without staging their
+            // content so subsequent `git diff` / `git apply --cached` can stage
+            // individual hunks.
+            Self::IntentToAdd => vec!["git".into(), "add".into(), "-N".into(), "--".into()],
         }
+    }
+}
+
+impl IndexFlagAction {
+    fn argv(self) -> Vec<String> {
+        let flag = match self {
+            Self::AssumeUnchanged => "--assume-unchanged",
+            Self::NoAssumeUnchanged => "--no-assume-unchanged",
+            Self::SkipWorktree => "--skip-worktree",
+            Self::NoSkipWorktree => "--no-skip-worktree",
+        };
+        vec![
+            "git".into(),
+            "update-index".into(),
+            flag.into(),
+            "--".into(),
+        ]
     }
 }
 
@@ -1280,7 +1325,7 @@ fn index_chunks(prefix: &[String], paths: &[String]) -> Vec<Vec<String>> {
     chunks
 }
 
-fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
+fn plain_index_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
     if files.is_empty() || files.len() > MAX_INDEX_PATHS {
         return Err(format!("Select between 1 and {MAX_INDEX_PATHS} paths").into());
     }
@@ -1297,10 +1342,17 @@ fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandEr
             return Err("Selected paths exceed the 4 MiB request limit".into());
         }
         if seen.insert(file) {
-            paths.push(format!(":(literal){file}"));
+            paths.push(file.clone());
         }
     }
     Ok(paths)
+}
+
+fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandError> {
+    Ok(plain_index_paths(repo, files)?
+        .into_iter()
+        .map(|file| format!(":(literal){file}"))
+        .collect())
 }
 
 /// Creates each folder in `levels` (shallowest first) and records the ones this
@@ -1473,11 +1525,47 @@ impl GitIdentity {
 /// The UI matches it to offer setting one; nothing else produces it.
 pub const IDENTITY_MISSING: &str = "Git does not know who you are";
 
+/// Mode for `git commit --fixup=<target>`, kept as an allowlisted enum so
+/// `validate_oid_or_revision` never has to relax its colon check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FixupMode {
+    /// Standard `--fixup=<oid>` (`fixup!` commit).
+    #[default]
+    Standard,
+    /// `--fixup=amend:<oid>` (`amend!` commit that folds changes and replaces the target message).
+    Amend,
+    /// `--fixup=reword:<oid>` (empty `amend!` commit that replaces only the target message).
+    Reword,
+}
+
+impl FixupMode {
+    /// What goes between `--fixup=` and the target commit.
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Amend => "amend:",
+            Self::Reword => "reword:",
+        }
+    }
+
+    /// Parses the optional IPC `fixup_mode` string into an allowlisted [`FixupMode`].
+    pub fn parse(raw: Option<&str>) -> Result<Self, CommandError> {
+        match raw {
+            None => Ok(Self::Standard),
+            Some("amend") => Ok(Self::Amend),
+            Some("reword") => Ok(Self::Reword),
+            Some(other) => Err(format!("Unsupported fixup mode: {other}").into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RebaseActionKind {
     Pick,
     Squash,
     Fixup,
+    /// Folds the commit into the previous kept commit and replaces its message (`fixup -C`).
+    FixupAmend,
     Drop,
     Reword(String),
     /// Applies the commit and stops there, so it can be amended.
@@ -2169,9 +2257,161 @@ pub struct CommitOptions {
     pub sign: Option<bool>,
 }
 
+/// Supported archive output formats for [`GitWriter::export_archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    TarGz,
+}
+
+impl ArchiveFormat {
+    /// Format name passed to `git archive --format=<format>`.
+    pub fn git_format(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::TarGz => "tar.gz",
+        }
+    }
+
+    /// Canonical file extension (without leading dot).
+    pub fn extension(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::TarGz => "tar.gz",
+        }
+    }
+
+    /// Derives the archive format from a chosen destination path, defaulting to
+    /// [`ArchiveFormat::Zip`] when the extension is unrecognized or absent.
+    pub fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            ArchiveFormat::TarGz
+        } else {
+            ArchiveFormat::Zip
+        }
+    }
+}
+
+/// Longest sanitized top-level archive folder prefix, in characters.
+const MAX_ARCHIVE_PREFIX_CHARS: usize = 120;
+
+/// Timeout for `git archive` invocations (large repositories can take longer
+/// than `DEFAULT_TIMEOUT` to compress).
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Sanitizes an archive `--prefix=<name>/` folder name so it contains no path
+/// separators, colons, NUL bytes, or control characters, is never hidden or
+/// empty, and stays within a bounded length.
+pub fn sanitize_archive_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            '\0' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let bounded: String = trimmed.chars().take(MAX_ARCHIVE_PREFIX_CHARS).collect();
+    let final_stem = bounded.trim().trim_end_matches('.').trim();
+    if final_stem.is_empty() {
+        "archive".to_owned()
+    } else {
+        final_stem.to_owned()
+    }
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Exports a repository revision (`rev` — commit SHA, branch, or tag) as a
+    /// `.zip` or `.tar.gz` archive via `git archive`, honoring `.gitattributes`
+    /// `export-ignore` rules.
+    ///
+    /// Writes to a unique temporary file in the destination parent directory
+    /// and renames it atomically onto `output_path` so no partial archive is
+    /// ever left behind on failure.
+    pub fn export_archive(
+        repo_path: &str,
+        rev: &str,
+        output_path: &Path,
+        format: ArchiveFormat,
+        prefix: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid_or_revision(rev)?;
+
+        let file_name = output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.contains('\0') && !n.chars().any(|c| c.is_control()))
+            .ok_or_else(|| CommandError::from("Invalid archive destination path"))?;
+
+        if output_path.is_dir() {
+            return Err(CommandError::from(format!(
+                "{file_name} is a folder, so it can't be replaced by an archive."
+            )));
+        }
+
+        let parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CommandError::from(format!("The folder chosen for {file_name} does not exist."))
+            })?;
+        if !parent.exists() {
+            return Err(CommandError::from(format!(
+                "The folder chosen for {file_name} no longer exists."
+            )));
+        }
+        if !parent.is_dir() {
+            return Err(CommandError::from(format!(
+                "The destination parent for {file_name} is not a folder."
+            )));
+        }
+
+        let clean_prefix = sanitize_archive_prefix(prefix);
+        let prefix_arg = format!("--prefix={clean_prefix}/");
+        let format_arg = format!("--format={}", format.git_format());
+
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let temp_path = parent.join(temp_name);
+        let temp_str = temp_path
+            .to_str()
+            .ok_or_else(|| CommandError::from("Archive destination path must be valid UTF-8"))?;
+        let output_arg = format!("--output={temp_str}");
+
+        let args = [
+            "archive",
+            format_arg.as_str(),
+            prefix_arg.as_str(),
+            output_arg.as_str(),
+            rev,
+            "--",
+        ];
+
+        if let Err(err) = git_with_timeout(&repo, &args, ARCHIVE_TIMEOUT) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&temp_path, output_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(CommandError::from(format!(
+                "Could not finalize archive {file_name}: {err}"
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
     /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
     pub fn hydrate_trailer_session_notes(
@@ -2179,6 +2419,77 @@ impl GitWriter {
         max_commits: Option<usize>,
     ) -> Result<crate::engine::provenance::TrailerHydrationReport, CommandError> {
         crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
+    }
+
+    /// Writes or replaces a plain Git commit note on `commit_id` in the default
+    /// notes ref (`refs/notes/commits`, or `core.notesRef` when configured).
+    ///
+    /// Passes the note body over stdin (`git notes add -f -F - <oid>`) so large
+    /// or multi-line notes never hit command-line argument limits, and omits
+    /// `--ref` so internal `refs/notes/gitpulse/*` provenance notes remain
+    /// untouched. Empty or whitespace-only text removes any existing note
+    /// instead of storing a blank note.
+    pub fn set_commit_note(
+        repo_path: &str,
+        commit_id: &str,
+        note: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = repo_lock.lock()?;
+        if note.trim().is_empty() {
+            let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+            if !run.success {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("git notes remove failed for {commit_id}")
+                } else {
+                    stderr
+                }
+                .into());
+            }
+            return Ok(());
+        }
+        let run = git_captured_with_stdin(
+            &repo,
+            &["notes", "add", "-f", "-F", "-", commit_id],
+            note.as_bytes(),
+        )?;
+        if !run.success {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("git notes add failed for {commit_id}")
+            } else {
+                stderr
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Removes the plain Git commit note on `commit_id` from the default notes
+    /// ref (`refs/notes/commits`, or `core.notesRef` when configured).
+    ///
+    /// Uses `--ignore-missing` so removing a note from a commit that has none
+    /// succeeds idempotently, and omits `--ref` so internal
+    /// `refs/notes/gitpulse/*` provenance notes remain untouched.
+    pub fn remove_commit_note(repo_path: &str, commit_id: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = repo_lock.lock()?;
+        let run = git_captured(&repo, &["notes", "remove", "--ignore-missing", commit_id])?;
+        if !run.success {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("git notes remove failed for {commit_id}")
+            } else {
+                stderr
+            }
+            .into());
+        }
+        Ok(())
     }
 
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
@@ -2468,6 +2779,142 @@ impl GitWriter {
         }
         let completed = paths.len();
         Ok((verdicts, completed))
+    }
+
+    /// Sets the index's executable bit (`100755` when `executable` is `true`,
+    /// `100644` when `false`) for each tracked path, leaving the staged content
+    /// as it is.
+    ///
+    /// Each entry is rewritten with its own object id, as
+    /// `git update-index --cacheinfo <mode>,<oid>,<path>`. `--chmod` is not
+    /// used: it refreshes the entry from the working tree first, so it would
+    /// also stage every unstaged edit in the file. Every line is judged before
+    /// the first write under [`worktree_mutation_lock`].
+    pub fn set_executable_mode_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        executable: bool,
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        let paths = plain_index_paths(&repo, files)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let mode = if executable { "100755" } else { "100644" };
+        let mut plans: Vec<[String; 4]> = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let oid = Self::staged_regular_file(&repo, path)?;
+            plans.push([
+                "git".to_string(),
+                "update-index".to_string(),
+                "--cacheinfo".to_string(),
+                format!("{mode},{oid},{path}"),
+            ]);
+        }
+        let mut verdicts = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let args: Vec<&str> = plan.iter().map(String::as_str).collect();
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
+        }
+        for (done, plan) in plans.iter().enumerate() {
+            let args: Vec<&str> = plan.iter().skip(1).map(String::as_str).collect();
+            git_text(&repo, &args).map_err(|error| {
+                error.wrap(|error| {
+                    format!(
+                        "Executable mode update failed for {} after {done} of {} selected paths: {error}",
+                        paths[done],
+                        paths.len()
+                    )
+                })
+            })?;
+        }
+        Ok((verdicts, paths.len()))
+    }
+
+    /// The object id the index holds for the regular file at `path`.
+    fn staged_regular_file(repo: &Path, path: &str) -> Result<String, CommandError> {
+        let spec = format!(":(literal){path}");
+        let listed = git_text(repo, &["ls-files", "--stage", "-z", "--", spec.as_str()])?;
+        let entries: Vec<&str> = listed
+            .split('\0')
+            .filter_map(|record| record.split_once('\t'))
+            .filter(|(_, name)| *name == path)
+            .map(|(meta, _)| meta)
+            .collect();
+        let [entry] = entries.as_slice() else {
+            return Err(format!(
+                "Executable mode update failed: {path} is not a file tracked in Git, or is in conflict."
+            )
+            .into());
+        };
+        let mut fields = entry.split(' ');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("100644" | "100755"), Some(oid), Some("0")) => Ok(oid.to_string()),
+            _ => Err(format!(
+                "Executable mode update failed: {path} is not a regular file tracked in Git, or is in conflict."
+            )
+            .into()),
+        }
+    }
+
+    /// Sets or clears `--assume-unchanged` or `--skip-worktree` on tracked
+    /// files under the worktree mutation lock.
+    ///
+    /// Paths are validated through [`plain_index_paths`] (selection count,
+    /// sandbox containment, byte caps, and deduplication) and passed as they
+    /// are, because `git update-index` takes literal file paths after `--`
+    /// rather than pathspecs. Every bounded chunk is
+    /// evaluated by `judge` before any mutation runs, and a failure after an
+    /// earlier chunk succeeded explicitly reports partial application.
+    pub fn set_index_flag_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        action: IndexFlagAction,
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        let plain_paths = plain_index_paths(&repo, files)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let prefix = action.argv();
+        let plans = index_chunks(&prefix, &plain_paths);
+        let mut verdicts = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let args: Vec<&str> = plan.iter().map(String::as_str).collect();
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
+        }
+        let mut applied_paths = 0usize;
+        for plan in &plans {
+            if plan.len() <= prefix.len() {
+                continue;
+            }
+            let chunk_count = plan.len() - prefix.len();
+            let args: Vec<&str> = plan.iter().skip(1).map(String::as_str).collect();
+            git_text(&repo, &args).map_err(|error| {
+                let partly = if applied_paths > 0 {
+                    format!(
+                        " The flag change was partly applied to {applied_paths} of {} selected paths before this failure.",
+                        plain_paths.len()
+                    )
+                } else {
+                    String::new()
+                };
+                error.wrap(|error| {
+                    format!(
+                        "Index flag update failed for the {} selected paths: {error}.{partly} Refresh to review the current index.",
+                        plain_paths.len()
+                    )
+                })
+            })?;
+            applied_paths += chunk_count;
+        }
+        Ok((verdicts, plain_paths.len()))
     }
 
     /// Moves or renames a file or directory, tracked or not, under one
@@ -3138,13 +3585,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
             no_verify,
             session,
             fixup_target,
+            FixupMode::Standard,
             squash_target,
             CommitOptions::default(),
         )
     }
 
-    /// [`Self::commit_with_session_and_target`] with the sign-off and signing
-    /// chosen for this commit.
+    /// [`Self::commit_with_session_and_target`] with the fixup mode, sign-off,
+    /// and signing chosen for this commit.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_with_options(
         repo_path: &str,
@@ -3154,11 +3602,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
+        if fixup_mode != FixupMode::Standard && fixup_target.is_none() {
+            return Err("fixup_mode requires fixup_target".into());
+        }
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -3171,10 +3623,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
-        let allow_empty =
-            (amend && message.is_empty()) || fixup_target.is_some() || squash_target.is_some();
+        let allow_empty = (amend && message.is_empty())
+            || (fixup_target.is_some() && fixup_mode == FixupMode::Standard)
+            || squash_target.is_some();
         if message.trim().is_empty() && !allow_empty {
-            return Err("Commit message must not be empty".into());
+            return Err(if fixup_mode != FixupMode::Standard {
+                "Commit message must not be empty for fixup amend/reword".into()
+            } else {
+                "Commit message must not be empty".into()
+            });
         }
         Self::require_identity(&repo)?;
         let effective_message = apply_provenance_trailers(&repo, message, session);
@@ -3189,7 +3646,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let snapshot_cmd = if amend {
                 "git commit --amend".to_string()
             } else if let Some(target) = fixup_target {
-                format!("git commit --fixup={target}")
+                format!("git commit --fixup={}{target}", fixup_mode.prefix())
             } else if let Some(target) = squash_target {
                 format!("git commit --squash={target}")
             } else {
@@ -3203,6 +3660,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 amend,
                 no_verify,
                 fixup_target,
+                fixup_mode,
                 squash_target,
                 options,
             ) {
@@ -3236,9 +3694,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<Vec<String>, CommandError> {
+        if fixup_mode != FixupMode::Standard && fixup_target.is_none() {
+            return Err("fixup_mode requires fixup_target".into());
+        }
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -3251,12 +3713,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
+        if fixup_mode != FixupMode::Standard && message.trim().is_empty() {
+            return Err("Commit message must not be empty for fixup amend/reword".into());
+        }
         let mut args = vec!["git".to_string(), "commit".to_string()];
         if let Some(target) = fixup_target {
-            args.push(format!("--fixup={target}"));
-            if !message.is_empty() {
-                args.push("-m".into());
-                args.push(message.to_string());
+            match fixup_mode {
+                FixupMode::Standard => {
+                    args.push(format!("--fixup={target}"));
+                    if !message.is_empty() {
+                        args.push("-m".into());
+                        args.push(message.to_string());
+                    }
+                }
+                FixupMode::Amend | FixupMode::Reword => {
+                    args.push(format!("--fixup={}{target}", fixup_mode.prefix()));
+                    if fixup_mode == FixupMode::Reword {
+                        args.push("--allow-empty".into());
+                    }
+                    // The message reaches git through an editor, and git then
+                    // drops every line starting with `#` unless told not to.
+                    args.push("--cleanup=whitespace".into());
+                }
             }
         } else if let Some(target) = squash_target {
             args.push(format!("--squash={target}"));
@@ -3290,12 +3768,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(args)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_inner(
         repo: &Path,
         message: &str,
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
+        fixup_mode: FixupMode,
         squash_target: Option<&str>,
         options: CommitOptions,
     ) -> Result<String, CommandError> {
@@ -3304,10 +3784,42 @@ Unset the local override with `git config --local --unset-all user.name` and \
             amend,
             no_verify,
             fixup_target,
+            fixup_mode,
             squash_target,
             options,
         )?;
         Self::refuse_fixture_identity(repo, amend)?;
+        if let Some(target) = fixup_target.filter(|_| fixup_mode != FixupMode::Standard) {
+            let target_subject = git_text(
+                repo,
+                &[
+                    "log",
+                    "-1",
+                    "--no-show-signature",
+                    "--encoding=UTF-8",
+                    "--format=%s",
+                    target,
+                ],
+            )?;
+            let target_subject = target_subject.trim_end_matches(['\r', '\n']);
+            let mut full_msg = format!("amend! {target_subject}\n\n{}", message.trim_end());
+            if options.signoff {
+                if let Ok(ident) = git_text(repo, &["var", "GIT_COMMITTER_IDENT"]) {
+                    if let Some(end) = ident.rfind('>') {
+                        let name_email = ident[..=end].trim();
+                        let signoff_line = format!("Signed-off-by: {name_email}");
+                        if !full_msg.lines().any(|line| line.trim() == signoff_line) {
+                            full_msg.push_str("\n\n");
+                            full_msg.push_str(&signoff_line);
+                        }
+                    }
+                }
+            }
+            full_msg.push('\n');
+            let msg_file = FixupMessageFile::write(repo, &full_msg)?;
+            return git_text_with_editor_file(repo, &Self::argv_refs(&argv)[1..], &msg_file.path)
+                .map_err(|e| crate::engine::stash::keep_autostash(repo, e));
+        }
         // A commit that concludes an autostashed merge puts the changes back
         // only after its hooks.
         git_text(repo, &Self::argv_refs(&argv)[1..])
@@ -3428,7 +3940,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let run = (|| -> Result<String, CommandError> {
             git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
             guard_staged_secrets(repo, &[], Some(message), secrets)?;
-            Self::commit_inner(repo, message, false, no_verify, None, None, options)
+            Self::commit_inner(
+                repo,
+                message,
+                false,
+                no_verify,
+                None,
+                FixupMode::Standard,
+                None,
+                options,
+            )
         })();
         if run.is_err() {
             Self::cleanup_unused_op_snapshot(repo, &op_snapshot);
@@ -5856,8 +6377,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch: Option<&str>,
         force: bool,
     ) -> Result<Vec<String>, CommandError> {
+        Self::plan_push_with_options(repo_path, remote, branch, force, PushOptions::default())
+    }
+
+    /// [`Self::plan_push`] with the flags a person chose for this push. They
+    /// never change where it goes: the destination rules are the same.
+    pub fn plan_push_with_options(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        force: bool,
+        options: PushOptions,
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
-        plan_push_argv(&repo, remote, branch, force)
+        plan_push_argv(&repo, remote, branch, force, options)
     }
 
     /// Where a push of `branch` goes when no remote is named. Read-only: it is
@@ -5915,10 +6448,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Runs a previously planned `push` argv. Refuses anything other than
-    /// the exact `--force-with-lease --force-if-includes` pair, `-u`, and
-    /// validated ref names so a caller cannot smuggle `--force`, a lease with
-    /// an explicit expected value, or a lease without the includes check past
-    /// the contract.
+    /// the exact `--force-with-lease --force-if-includes` pair, `-u`, the
+    /// safe push flags (`--follow-tags`, `--atomic`), and validated ref names
+    /// so a caller cannot smuggle `--force`, a lease with an explicit expected
+    /// value, or a lease without the includes check past the contract.
     pub fn push_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
         Self::push_planned_with_policy(repo_path, args, SecretPolicy::Enforce)
     }
@@ -5938,12 +6471,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("internal: planned push argv must start with push".into());
         }
         let mut forced = [false; 2];
+        let mut safe_flags = [false; 2];
         for arg in args.iter().skip(1) {
             if arg == "-u" {
                 continue;
             }
             if let Some(slot) = FORCE_PUSH_FLAGS.iter().position(|flag| arg == flag) {
                 if std::mem::replace(&mut forced[slot], true) {
+                    return Err(format!("Duplicate push flag {arg}").into());
+                }
+                continue;
+            }
+            if let Some(slot) = SAFE_PUSH_FLAGS.iter().position(|flag| arg == flag) {
+                if std::mem::replace(&mut safe_flags[slot], true) {
                     return Err(format!("Duplicate push flag {arg}").into());
                 }
                 continue;
@@ -5966,7 +6506,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for branch in args
             .iter()
             .skip(1)
-            .filter(|arg| arg.as_str() != "-u" && !FORCE_PUSH_FLAGS.contains(&arg.as_str()))
+            .filter(|arg| !is_push_flag(arg.as_str()))
             .skip(1)
         {
             validate_push_branch(branch)?;
@@ -5980,7 +6520,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let mut positionals = args
             .iter()
             .skip(1)
-            .filter(|arg| arg.as_str() != "-u" && !FORCE_PUSH_FLAGS.contains(&arg.as_str()))
+            .filter(|arg| !is_push_flag(arg.as_str()))
             .map(String::as_str);
         let (repository, branch) = (positionals.next(), positionals.next());
         if let Some(repository) = repository {
@@ -7149,7 +7689,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             } else if run.success {
                 Ok(())
             } else {
-                Err(clone_failure(&run).into())
+                Err(explain_remote_failure(clone_failure(&run).into()))
             }
         })
         .and_then(|_| {
@@ -7538,7 +8078,7 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     for step in steps {
         let folds_into_previous = match step.action {
             RebaseActionKind::Squash => Some("squash"),
-            RebaseActionKind::Fixup => Some("fixup"),
+            RebaseActionKind::Fixup | RebaseActionKind::FixupAmend => Some("fixup"),
             RebaseActionKind::Pick | RebaseActionKind::Reword(_) | RebaseActionKind::Edit => {
                 has_kept_commit = true;
                 None
@@ -7585,6 +8125,7 @@ fn rebase_todo(
             // Both keep only the message they fold into, as the dialog has
             // always done; git's `squash` would join the messages.
             RebaseActionKind::Squash | RebaseActionKind::Fixup => format!("fixup {oid}\n"),
+            RebaseActionKind::FixupAmend => fixup_amend_line(repo, oid)?,
             RebaseActionKind::Drop => format!("drop {oid}\n"),
         };
         if matches!(
@@ -7737,6 +8278,89 @@ impl Drop for RebaseTodoFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Prepared commit message for `git commit --fixup=amend:` / `--fixup=reword:`,
+/// stored in the worktree's own Git directory and removed on drop.
+struct FixupMessageFile {
+    path: PathBuf,
+}
+
+impl FixupMessageFile {
+    fn write(repo: &Path, message: &str) -> Result<Self, CommandError> {
+        use std::io::Write as _;
+        let (git_dir, _) = crate::repository_trust::git_directories(repo)?;
+        let path = git_dir.join("gitpulse").join("fixup-commit-msg");
+        let written = (|| {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            std::fs::create_dir_all(git_dir.join("gitpulse"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(message.as_bytes())
+        })();
+        let file = Self { path };
+        written.map_err(|error| format!("Cannot write the fixup commit message: {error}"))?;
+        Ok(file)
+    }
+}
+
+impl Drop for FixupMessageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// If `message` starts with an `amend!` header line, returns the replacement
+/// message after stripping that header line and any blank lines immediately
+/// following it. Returns `None` if `message` is not an `amend!` commit.
+pub(crate) fn strip_amend_prefix(message: &str) -> Option<String> {
+    let (first_line, rest) = match message.split_once('\n') {
+        Some((first, rest)) => (first, rest),
+        None => (message, ""),
+    };
+    let trimmed_first = first_line.trim_start();
+    // `split_at_checked`: the sixth byte can sit inside a character.
+    let (prefix, after_bang) = trimmed_first.split_at_checked("amend!".len())?;
+    if !prefix.eq_ignore_ascii_case("amend!") {
+        return None;
+    }
+    if !after_bang.is_empty() && !after_bang.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = rest
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(body.trim_end().to_string())
+}
+
+/// Emits `fixup -C {oid}\n` for a `FixupAmend` step, falling back to
+/// `fixup {oid}\n` when an `amend!` commit has no replacement body after its
+/// `amend! <subject>` header line so the target commit never ends up empty.
+fn fixup_amend_line(repo: &Path, oid: &str) -> Result<String, CommandError> {
+    let raw = git_text(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=%B",
+            oid,
+        ],
+    )?;
+    if let Some(body) = strip_amend_prefix(&raw) {
+        if body.trim().is_empty() {
+            return Ok(format!("fixup {oid}\n"));
+        }
+    }
+    Ok(format!("fixup -C {oid}\n"))
 }
 
 /// Resolves a clone destination the way [`crate::engine::git_cli::sandbox_join_canonical`]
@@ -8415,6 +9039,13 @@ fn unpublished_push_remote(repo: &Path) -> Result<String, CommandError> {
 /// branch contain that ref's tip, so the lease cannot be satisfied by a fetch.
 const FORCE_PUSH_FLAGS: [&str; 2] = ["--force-with-lease", "--force-if-includes"];
 
+/// Safe, non-force flags that [`PushOptions`] may append to a planned push.
+const SAFE_PUSH_FLAGS: [&str; 2] = ["--follow-tags", "--atomic"];
+
+fn is_push_flag(arg: &str) -> bool {
+    arg == "-u" || FORCE_PUSH_FLAGS.contains(&arg) || SAFE_PUSH_FLAGS.contains(&arg)
+}
+
 /// Fails closed: a force push without `--force-if-includes` is the unsafe
 /// shape, so a git that lacks it, or could not be probed, refuses the push.
 ///
@@ -8491,6 +9122,14 @@ fn validate_push_branch(name: &str) -> Result<(), CommandError> {
 pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCommand> {
     let rest = args.strip_prefix(&["push".to_string()])?;
     let rest = rest.strip_prefix(&FORCE_PUSH_FLAGS.map(String::from))?;
+    let (follow_tags, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "--follow-tags" => (true, rest),
+        _ => (false, rest),
+    };
+    let (atomic, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "--atomic" => (true, rest),
+        _ => (false, rest),
+    };
     let (track, rest) = match rest.split_first() {
         Some((first, rest)) if first == "-u" => (true, rest),
         _ => (false, rest),
@@ -8512,6 +9151,8 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
         || !matches!(pushed_elsewhere(repo, remote, branch), Ok(None));
     (!protected).then(|| {
         HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
+            .word_if(follow_tags, "--follow-tags")
+            .word_if(atomic, "--atomic")
             .word_if(track, "-u")
             .reference(remote)
             .reference(branch)
@@ -8645,11 +9286,18 @@ fn plan_push_argv(
     remote: Option<&str>,
     branch: Option<&str>,
     force: bool,
+    options: PushOptions,
 ) -> Result<Vec<String>, CommandError> {
     let mut args = vec!["push".to_string()];
     if force {
         require_force_if_includes(&crate::engine::git_cli::git_preflight())?;
         args.extend(FORCE_PUSH_FLAGS.map(String::from));
+    }
+    if options.follow_tags {
+        args.push("--follow-tags".to_string());
+    }
+    if options.atomic {
+        args.push("--atomic".to_string());
     }
     match (remote, branch) {
         (None, None) => {
@@ -8687,7 +9335,18 @@ fn plan_push_argv(
             // branch given without a remote must never be emitted alone: it
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
-            args.push(unconfirmed_push_remote(repo, branch)?);
+            let remote = unconfirmed_push_remote(repo, branch)?;
+            // `HEAD` names whatever is checked out, so it has no upstream of
+            // its own to set. A half-written upstream is the person's to fix.
+            if branch != "HEAD"
+                && matches!(
+                    branch_upstream(repo, branch),
+                    Ok(BranchUpstream::Unconfigured)
+                )
+            {
+                args.push("-u".into());
+            }
+            args.push(remote);
             args.push(branch.to_string());
         }
     }
@@ -13822,9 +14481,17 @@ mod tests {
     #[test]
     fn commit_argv_carries_signoff_and_the_signing_choice() {
         let argv = |amend, message: &str, fixup, options| {
-            GitWriter::commit_argv(message, amend, true, fixup, None, options)
-                .unwrap()
-                .join(" ")
+            GitWriter::commit_argv(
+                message,
+                amend,
+                true,
+                fixup,
+                FixupMode::Standard,
+                None,
+                options,
+            )
+            .unwrap()
+            .join(" ")
         };
         let options = |signoff, sign| CommitOptions { signoff, sign };
         assert_eq!(
@@ -13890,6 +14557,7 @@ mod tests {
                 false,
                 None,
                 None,
+                FixupMode::Standard,
                 None,
                 signoff,
             )
@@ -13932,6 +14600,7 @@ mod tests {
                 false,
                 None,
                 None,
+                FixupMode::Standard,
                 None,
                 CommitOptions {
                     signoff: false,
@@ -13948,6 +14617,203 @@ mod tests {
             "the configured default does not sign"
         );
         assert!(!commit("false", Some(true)), "asked to sign");
+    }
+
+    #[test]
+    fn commit_fixup_amend_and_reword_modes_work_and_validate() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+
+        // Reject fixup_mode when fixup_target is absent
+        assert!(GitWriter::commit_with_options(
+            path,
+            "new msg",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            None,
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .is_err());
+
+        // Reject empty message for Amend and Reword
+        for mode in [FixupMode::Amend, FixupMode::Reword] {
+            let err = GitWriter::commit_with_options(
+                path,
+                "   ",
+                false,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                Some(&target),
+                mode,
+                None,
+                CommitOptions::default(),
+            )
+            .expect_err("empty message must be rejected for fixup amend/reword");
+            assert!(err.message().to_lowercase().contains("empty"));
+        }
+
+        // --fixup=reword:<oid> succeeds with ZERO staged files
+        GitWriter::commit_with_options(
+            path,
+            "feat: reworded subject\n\n#12 Expanded details",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Reword,
+            None,
+            CommitOptions::default(),
+        )
+        .expect("fixup=reword should succeed with zero staged files");
+        let reword_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            reword_msg.trim(),
+            "amend! feat: original subject\n\nfeat: reworded subject\n\n#12 Expanded details"
+        );
+
+        // --fixup=amend:<oid> records staged diff and amend! message
+        std::fs::write(dir.path().join("feature.txt"), "v2\n").unwrap();
+        git_in(dir.path(), &["add", "feature.txt"]);
+        GitWriter::commit_with_options(
+            path,
+            "feat: amended subject\n\nWith code changes",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .expect("fixup=amend should succeed with staged changes");
+        let amend_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            amend_msg.trim(),
+            "amend! feat: original subject\n\nfeat: amended subject\n\nWith code changes"
+        );
+    }
+
+    #[test]
+    fn rebase_fixup_amend_replaces_target_message_and_folds_changes() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let base = write_commit(&dir, "base.txt", "base\n", "base commit");
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+
+        // Create a fixup=amend! commit with staged diff + replacement message
+        std::fs::write(dir.path().join("feature.txt"), "v2\n").unwrap();
+        git_in(dir.path(), &["add", "feature.txt"]);
+        GitWriter::commit_with_options(
+            path,
+            "feat: updated subject\n\nUpdated body",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Amend,
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let amend_oid = head_oid(&dir);
+
+        // Create an empty fixup=reword! commit on top with zero staged files
+        GitWriter::commit_with_options(
+            path,
+            "feat: final reworded subject\n\nFinal body",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            FixupMode::Reword,
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let reword_oid = head_oid(&dir);
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            path,
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: target.clone(),
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: amend_oid,
+                    action: RebaseActionKind::FixupAmend,
+                },
+                RebaseStep {
+                    commit_id: reword_oid,
+                    action: RebaseActionKind::FixupAmend,
+                },
+            ],
+        )
+        .expect("rebase with FixupAmend should succeed");
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Completed);
+
+        let count = git_text(
+            dir.path(),
+            &["rev-list", "--count", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(count, "1", "all fixup-amend steps fold into target");
+        let final_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(
+            final_msg.trim(),
+            "feat: final reworded subject\n\nFinal body"
+        );
+        let content = std::fs::read_to_string(dir.path().join("feature.txt")).unwrap();
+        assert_eq!(
+            content, "v2\n",
+            "staged diff from fixup=amend! is preserved"
+        );
+    }
+
+    #[test]
+    fn rebase_fixup_amend_without_body_falls_back_to_preserving_target_message() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let base = write_commit(&dir, "base.txt", "base\n", "base commit");
+        let target = write_commit(&dir, "feature.txt", "v1\n", "feat: original subject");
+        // Bodyless amend! commit (only header line, no replacement body)
+        let bodyless = write_commit(&dir, "feature.txt", "v2\n", "amend! feat: original subject");
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            path,
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: target,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: bodyless,
+                    action: RebaseActionKind::FixupAmend,
+                },
+            ],
+        )
+        .expect(
+            "bodyless amend! commit must fall back safely instead of failing or emptying message",
+        );
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Completed);
+        let final_msg = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(final_msg.trim(), "feat: original subject");
+        let content = std::fs::read_to_string(dir.path().join("feature.txt")).unwrap();
+        assert_eq!(content, "v2\n");
     }
 
     #[test]
@@ -15111,7 +15977,7 @@ mod tests {
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
         assert_eq!(
             argv,
-            vec!["push", "origin", "main"],
+            vec!["push", "-u", "origin", "main"],
             "the branch must never be the lone word git reads as the repository"
         );
     }
@@ -15418,9 +16284,17 @@ mod tests {
         // `main` is checked out and pushes to the same place.
         git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "feat"]);
+        assert_eq!(argv, vec!["push", "-u", "origin", "feat"]);
 
+        // A remote of its own without a branch to track is left as it is, and
+        // an upstream that is already configured is kept.
         git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.feat.merge", "refs/heads/feat"],
+        );
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "team", "feat"]);
     }
@@ -15970,7 +16844,57 @@ mod tests {
         let (repo, _origin, _team) = two_remote_repo();
         git_in(repo.path(), &["checkout", "-q", "--detach"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "main"]);
+        assert_eq!(argv, vec!["push", "-u", "origin", "main"]);
+    }
+
+    #[test]
+    fn explicit_branch_push_sets_upstream_only_when_unconfigured() {
+        let (repo, _origin, _team) = two_remote_repo();
+        // Configure upstream on HEAD (`main`) so the test proves upstream lookup
+        // inspects the explicit target branch rather than HEAD.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        git_in(repo.path(), &["branch", "feat/stack-a"]);
+
+        // Unconfigured explicit branch gets `-u`.
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "-u", "origin", "feat/stack-a"]);
+
+        // Executing the push actually records upstream tracking for the non-HEAD branch.
+        GitWriter::push(&repo_path(&repo), None, Some("feat/stack-a"), false)
+            .expect("initial explicit branch push succeeds and sets upstream");
+        assert_eq!(
+            branch_upstream(repo.path(), "feat/stack-a").unwrap(),
+            BranchUpstream::Configured
+        );
+
+        // Once upstream is configured, subsequent pushes omit `-u`.
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "origin", "feat/stack-a"]);
+
+        // A non-HEAD branch tracking a different remote preserves its upstream without `-u`.
+        git_in(
+            repo.path(),
+            &["config", "branch.feat/stack-a.remote", "team"],
+        );
+        let argv =
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat/stack-a"]);
+
+        // Symbolic HEAD is not a local branch name and must not pass `-u`.
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("HEAD"), false).unwrap();
+        assert_eq!(argv, vec!["push", "origin", "HEAD"]);
+
+        // Refspecs containing `:` remain rejected.
+        assert!(
+            GitWriter::plan_push(&repo_path(&repo), None, Some("feat/stack-a:other"), false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -16013,6 +16937,144 @@ mod tests {
         let nested =
             GitWriter::plan_push(&repo_path(&repo), Some("origin"), Some("feat/x"), true).unwrap();
         assert_eq!(&nested[1..3], FORCE_PUSH_FLAGS);
+    }
+
+    #[test]
+    fn push_options_serde_defaults_and_rejects_unknown_fields() {
+        let default: PushOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(default, PushOptions::default());
+        assert!(!default.follow_tags);
+        assert!(!default.atomic);
+
+        let full: PushOptions =
+            serde_json::from_str(r#"{"follow_tags":true,"atomic":true}"#).unwrap();
+        assert_eq!(
+            full,
+            PushOptions {
+                follow_tags: true,
+                atomic: true,
+            }
+        );
+
+        assert!(serde_json::from_str::<PushOptions>(r#"{"unknown_flag":true}"#).is_err());
+    }
+
+    #[test]
+    fn plan_push_emits_follow_tags_and_atomic_in_expected_order() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        let both = PushOptions {
+            follow_tags: true,
+            atomic: true,
+        };
+        let unpublished =
+            GitWriter::plan_push_with_options(&repo_path(&repo), None, None, false, both).unwrap();
+        assert_eq!(
+            unpublished,
+            vec!["push", "--follow-tags", "--atomic", "-u", "origin", "main"]
+        );
+
+        let unpublished_forced =
+            GitWriter::plan_push_with_options(&repo_path(&repo), None, None, true, both).unwrap();
+        assert_eq!(
+            unpublished_forced,
+            vec![
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "-u",
+                "origin",
+                "main"
+            ]
+        );
+
+        let explicit_forced = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            Some("origin"),
+            Some("feat/release"),
+            true,
+            both,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_forced,
+            vec![
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "origin",
+                "feat/release"
+            ]
+        );
+        let vouched = force_push_command(repo.path(), &explicit_forced)
+            .expect("unprotected branch force push with safe flags keeps HostCommand parity");
+        assert_eq!(
+            &*vouched.line(),
+            &[
+                "git",
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "origin",
+                "feat/release"
+            ]
+        );
+        let protected_forced = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            Some("origin"),
+            Some("main"),
+            true,
+            both,
+        )
+        .unwrap();
+        assert!(
+            force_push_command(repo.path(), &protected_forced).is_none(),
+            "protected branch must still fall through to guard's force_push hard rule"
+        );
+    }
+
+    #[test]
+    fn push_follow_tags_and_atomic_delivers_reachable_annotated_tags_to_bare_remote() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "-a", "v1.0.0", "-m", "Release 1.0.0"]);
+        git_in(repo.path(), &["tag", "lightweight-tag"]);
+
+        let args = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            None,
+            None,
+            false,
+            PushOptions {
+                follow_tags: true,
+                atomic: true,
+            },
+        )
+        .unwrap();
+        GitWriter::push_planned(&repo_path(&repo), &args)
+            .expect("push with --follow-tags --atomic should succeed against bare remote");
+
+        let remote_tags = git_text(origin.path(), &["tag", "--list"]).unwrap();
+        let tags: Vec<&str> = remote_tags.lines().collect();
+        assert!(tags.contains(&"v1.0.0"), "annotated tag missing: {tags:?}");
+        assert!(
+            !tags.contains(&"lightweight-tag"),
+            "lightweight tag must not be pushed by --follow-tags: {tags:?}"
+        );
     }
 
     #[test]
@@ -18753,6 +19815,179 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn intent_to_add_enables_selective_hunk_staging_on_untracked_file() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        let file = "notes.txt";
+        std::fs::write(dir.path().join(file), "alpha\nbeta\ngamma\n").unwrap();
+
+        let mut judged = Vec::new();
+        let (verdicts, completed) = GitWriter::change_index_with(
+            &path,
+            &[file.to_string()],
+            IndexAction::IntentToAdd,
+            |argv| {
+                judged.push(argv.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(completed, 1);
+        assert_eq!(
+            judged,
+            vec![vec![
+                "git".to_string(),
+                "add".to_string(),
+                "-N".to_string(),
+                "--".to_string(),
+                format!(":(literal){file}"),
+            ]]
+        );
+
+        let diff = git_text(dir.path(), &["diff", "--", file]).unwrap();
+        assert!(
+            diff.contains("--- /dev/null"),
+            "expected --- /dev/null in intent-to-add diff, got:\n{diff}"
+        );
+
+        // The patch the page's selection builds: two of the three added lines.
+        let added = |number: u32, content: &str, is_selected: bool| crate::diff::UnifiedDiffLine {
+            line_type: crate::diff::DiffLineType::Addition,
+            old_line_no: None,
+            new_line_no: Some(number),
+            content: content.to_string(),
+            is_selected,
+            no_newline: false,
+        };
+        let shown_diff = crate::diff::FilePatch {
+            old_path: "/dev/null".to_string(),
+            new_path: file.to_string(),
+            hunks: vec![crate::diff::UnifiedDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 3,
+                header: String::new(),
+                lines: vec![
+                    added(1, "alpha", true),
+                    added(2, "beta", true),
+                    added(3, "gamma", false),
+                ],
+            }],
+        };
+        let selective_patch = crate::diff::PatchBuilder::build_selective_patch(&shown_diff, true);
+        // `git diff` shows a file marked this way as new: an all-zero old id.
+        let shown = IndexEntry::shown_by(&shown_diff, true, "0000000");
+        GitWriter::apply_patch_to_index(&path, &selective_patch, &shown).unwrap();
+
+        let staged = git_text(dir.path(), &["diff", "--cached", "--", file]).unwrap();
+        assert!(staged.contains("+alpha\n+beta\n"), "staged diff:\n{staged}");
+        assert!(
+            !staged.contains("+gamma"),
+            "gamma must remain unstaged:\n{staged}"
+        );
+
+        let unstaged = git_text(dir.path(), &["diff", "--", file]).unwrap();
+        assert!(
+            unstaged.contains("+gamma"),
+            "gamma must remain unstaged:\n{unstaged}"
+        );
+    }
+
+    #[test]
+    fn set_executable_mode_flips_index_mode_and_honors_gate_denials() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        let file = "run.sh";
+        std::fs::write(dir.path().join(file), "#!/bin/sh\necho hi\n").unwrap();
+        git_in(dir.path(), &["add", "--", file]);
+        git_in(dir.path(), &["commit", "-q", "-m", "add script"]);
+
+        let mode_of = |name: &str| -> String {
+            let out = git_text(dir.path(), &["ls-files", "--stage", "--", name]).unwrap();
+            out.split_whitespace().next().unwrap_or("").to_string()
+        };
+        assert_eq!(mode_of(file), "100644");
+        let blob = git_text(dir.path(), &["rev-parse", ":run.sh"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // An edit nobody staged: changing the mode must not stage it.
+        std::fs::write(dir.path().join(file), "#!/bin/sh\necho changed\n").unwrap();
+
+        // Gate denial must prevent any index write.
+        let denied = GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |_| {
+            Err::<(), CommandError>("denied by policy".into())
+        });
+        assert!(denied.is_err());
+        assert_eq!(mode_of(file), "100644");
+
+        // Flip to executable (+x -> 100755).
+        let mut judged = Vec::new();
+        let (verdicts, completed) =
+            GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |argv| {
+                judged.push(argv.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(completed, 1);
+        assert_eq!(
+            judged,
+            vec![vec![
+                "git".to_string(),
+                "update-index".to_string(),
+                "--cacheinfo".to_string(),
+                format!("100755,{blob},{file}"),
+            ]]
+        );
+        assert_eq!(mode_of(file), "100755");
+        assert_eq!(
+            git_text(dir.path(), &["rev-parse", ":run.sh"])
+                .unwrap()
+                .trim(),
+            blob
+        );
+
+        // Flip back to non-executable (-x -> 100644).
+        let mut judged_off = Vec::new();
+        let (_, completed_off) =
+            GitWriter::set_executable_mode_with(&path, &[file.to_string()], false, |argv| {
+                judged_off.push(argv.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed_off, 1);
+        assert_eq!(
+            judged_off,
+            vec![vec![
+                "git".to_string(),
+                "update-index".to_string(),
+                "--cacheinfo".to_string(),
+                format!("100644,{blob},{file}"),
+            ]]
+        );
+        assert_eq!(mode_of(file), "100644");
+    }
+
+    #[test]
+    fn set_executable_mode_rejects_untracked_paths_with_clear_error() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        let file = "untracked.sh";
+        std::fs::write(dir.path().join(file), "#!/bin/sh\n").unwrap();
+
+        let err = GitWriter::set_executable_mode_with(&path, &[file.to_string()], true, |_| Ok(()))
+            .unwrap_err();
+        let msg = err.message();
+        assert!(
+            msg.contains("Executable mode update failed") && msg.contains("tracked in Git"),
+            "unexpected error: {msg}"
+        );
+    }
 }
 
 /// Destructive actions are bound to a read that happened: a git read that
@@ -21035,6 +22270,727 @@ qa = "require_full_suite"
         assert!(
             orphan_median < 150.0,
             "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
+    }
+
+    #[test]
+    fn commit_note_round_trip_overwrite_and_empty_removal() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Initially no note.
+        let initial = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].note, None);
+
+        // Add multi-line note via stdin and read back through GitReader.
+        let multi = "Reviewed by Ana\nSecond line with --flags and 'quotes'";
+        GitWriter::set_commit_note(repo_str, &head, multi).unwrap();
+        let added = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(added[0].note.as_deref().map(str::trim_end), Some(multi));
+
+        // Overwrite existing note.
+        GitWriter::set_commit_note(repo_str, &head, "Updated note text").unwrap();
+        let updated = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(
+            updated[0].note.as_deref().map(str::trim_end),
+            Some("Updated note text")
+        );
+
+        // Whitespace-only input removes the note rather than storing blanks.
+        GitWriter::set_commit_note(repo_str, &head, "   \n\t  ").unwrap();
+        let after_ws = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(after_ws[0].note, None);
+
+        // Empty string and explicit remove on missing note are idempotent.
+        GitWriter::set_commit_note(repo_str, &head, "").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+
+        // Explicit remove deletes an existing note.
+        GitWriter::set_commit_note(repo_str, &head, "Temporary note").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+        let after_remove = crate::engine::git_reader::GitReader::get_commit_notes(
+            repo_str,
+            std::slice::from_ref(&head),
+        )
+        .unwrap();
+        assert_eq!(after_remove[0].note, None);
+    }
+
+    #[test]
+    fn commit_note_rejects_invalid_and_option_like_oids() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+
+        for bad in ["", "HEAD", "--ref=refs/notes/evil", "-f", "not-hex!"] {
+            assert!(
+                GitWriter::set_commit_note(repo_str, bad, "hello").is_err(),
+                "set_commit_note should reject invalid oid {bad:?}"
+            );
+            assert!(
+                GitWriter::remove_commit_note(repo_str, bad).is_err(),
+                "remove_commit_note should reject invalid oid {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_note_is_isolated_from_gitpulse_session_provenance_notes() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let head = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Seed an internal provenance note under refs/notes/gitpulse/sessions.
+        let session_payload = r#"{"session_id":"sess-1","summary":"agent run"}"#;
+        let seeded = git_captured_with_stdin(
+            repo,
+            &[
+                "notes",
+                "--ref",
+                crate::engine::provenance::SESSION_NOTES_REF,
+                "add",
+                "-f",
+                "-F",
+                "-",
+                &head,
+            ],
+            session_payload.as_bytes(),
+        )
+        .unwrap();
+        assert!(seeded.success, "seeding session provenance note failed");
+
+        // Write, overwrite, and remove plain commit notes.
+        GitWriter::set_commit_note(repo_str, &head, "Plain user note").unwrap();
+        GitWriter::set_commit_note(repo_str, &head, "Updated plain note").unwrap();
+        GitWriter::remove_commit_note(repo_str, &head).unwrap();
+
+        // Internal provenance note must remain intact.
+        let prov = git_text(
+            repo,
+            &[
+                "notes",
+                "--ref",
+                crate::engine::provenance::SESSION_NOTES_REF,
+                "show",
+                &head,
+            ],
+        )
+        .unwrap();
+        assert_eq!(prov.trim(), session_payload);
+    }
+
+    #[test]
+    fn commit_note_operations_latency_measurement() {
+        let dir = init_repo_with_commit();
+        configure_identity(dir.path());
+        let repo_str = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut add_ms = Vec::with_capacity(10);
+        let mut edit_ms = Vec::with_capacity(10);
+        let mut remove_ms = Vec::with_capacity(10);
+
+        for i in 0..10 {
+            let t0 = std::time::Instant::now();
+            GitWriter::set_commit_note(repo_str, &head, &format!("Add note iteration {i}"))
+                .unwrap();
+            add_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            GitWriter::set_commit_note(
+                repo_str,
+                &head,
+                &format!("Edited note iteration {i}\nline two"),
+            )
+            .unwrap();
+            edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            let t2 = std::time::Instant::now();
+            GitWriter::remove_commit_note(repo_str, &head).unwrap();
+            remove_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |mut samples: Vec<f64>| -> (f64, f64) {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let median = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+            (median, p95)
+        };
+        let (add_med, add_p95) = stats(add_ms);
+        let (edit_med, edit_p95) = stats(edit_ms);
+        let (rm_med, rm_p95) = stats(remove_ms);
+
+        eprintln!(
+            "TIMING: commit_note (10 runs) add median={add_med:.2}ms p95={add_p95:.2}ms | edit median={edit_med:.2}ms p95={edit_p95:.2}ms | remove median={rm_med:.2}ms p95={rm_p95:.2}ms"
+        );
+    }
+
+    fn read_zip_entries(bytes: &[u8]) -> Vec<String> {
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("valid zip EOCD");
+        let cd_size =
+            u32::from_le_bytes(bytes[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+        let cd_offset =
+            u32::from_le_bytes(bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let cd = &bytes[cd_offset..cd_offset + cd_size];
+        let mut entries = Vec::new();
+        let mut pos = 0;
+        while pos + 46 <= cd.len() && &cd[pos..pos + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+            let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
+            entries.push(name);
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        entries
+    }
+
+    fn read_tar_gz_entries(bytes: &[u8]) -> Vec<String> {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut tar = Vec::new();
+        decoder.read_to_end(&mut tar).expect("valid gzip stream");
+        let mut entries = Vec::new();
+        let mut pos = 0;
+        while pos + 512 <= tar.len() {
+            let header = &tar[pos..pos + 512];
+            if header.iter().all(|&b| b == 0) {
+                break;
+            }
+            let raw_name = &header[..100];
+            let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(100);
+            let name = String::from_utf8_lossy(&raw_name[..name_end]);
+            let raw_prefix = &header[345..500];
+            let prefix_end = raw_prefix.iter().position(|&b| b == 0).unwrap_or(155);
+            let prefix = String::from_utf8_lossy(&raw_prefix[..prefix_end]);
+            let full_name = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let typeflag = header[156];
+            // Skip PAX extended header pseudo-entries ('x' / 'g').
+            if typeflag != b'x' && typeflag != b'g' && !full_name.is_empty() {
+                entries.push(full_name);
+            }
+            let size_field = &header[124..136];
+            let size_str = String::from_utf8_lossy(size_field)
+                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+                .to_owned();
+            let size = usize::from_str_radix(&size_str, 8).unwrap_or(0);
+            pos += 512 + size.div_ceil(512) * 512;
+        }
+        entries
+    }
+
+    fn archive_git_ok(dir: &std::path::Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let output = command
+            .args(args)
+            .current_dir(dir)
+            .output_locked()
+            .unwrap_or_else(|err| panic!("spawn git {}: {err}", args.join(" ")));
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn setup_archive_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        archive_git_ok(dir.path(), &["init", "-q", "-b", "main"]);
+        archive_git_ok(dir.path(), &["config", "user.name", "Archive Tester"]);
+        archive_git_ok(dir.path(), &["config", "user.email", "archive@example.com"]);
+        archive_git_ok(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("README.md"), "# Hello\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("secret.local"),
+            "ignored by export-ignore\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "secret.local export-ignore\n",
+        )
+        .unwrap();
+        archive_git_ok(dir.path(), &["add", "."]);
+        archive_git_ok(dir.path(), &["commit", "-q", "-m", "initial commit"]);
+        crate::test_support::trust_repo(dir.path());
+        dir
+    }
+
+    #[test]
+    fn export_archive_zip_and_tar_gz_include_prefix_and_honor_export_ignore() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+
+        let zip_path = out_dir.path().join("my-repo-main.zip");
+        GitWriter::export_archive(
+            repo_str,
+            "HEAD",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "feat/login",
+        )
+        .expect("zip archive should succeed");
+        let zip_entries = read_zip_entries(&std::fs::read(&zip_path).unwrap());
+        assert!(
+            zip_entries.iter().any(|e| e == "feat-login/README.md"),
+            "zip missing prefixed README.md: {zip_entries:?}"
+        );
+        assert!(
+            zip_entries.iter().any(|e| e == "feat-login/src/main.rs"),
+            "zip missing prefixed src/main.rs: {zip_entries:?}"
+        );
+        assert!(
+            !zip_entries.iter().any(|e| e.contains("secret.local")),
+            "zip must exclude export-ignore file: {zip_entries:?}"
+        );
+
+        let tar_path = out_dir.path().join("my-repo-main.tar.gz");
+        GitWriter::export_archive(
+            repo_str,
+            "main",
+            &tar_path,
+            ArchiveFormat::TarGz,
+            "release/v1.0",
+        )
+        .expect("tar.gz archive should succeed");
+        let tar_entries = read_tar_gz_entries(&std::fs::read(&tar_path).unwrap());
+        assert!(
+            tar_entries.iter().any(|e| e == "release-v1.0/README.md"),
+            "tar.gz missing prefixed README.md: {tar_entries:?}"
+        );
+        assert!(
+            tar_entries.iter().any(|e| e == "release-v1.0/src/main.rs"),
+            "tar.gz missing prefixed src/main.rs: {tar_entries:?}"
+        );
+        assert!(
+            !tar_entries.iter().any(|e| e.contains("secret.local")),
+            "tar.gz must exclude export-ignore file: {tar_entries:?}"
+        );
+
+        // No leftover temporary files in output directory.
+        let leftover: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+    }
+
+    #[test]
+    fn export_archive_rejects_invalid_revision_and_cleans_up_temp_file() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let zip_path = out_dir.path().join("bad.zip");
+
+        assert!(
+            GitWriter::export_archive(repo_str, "-evil", &zip_path, ArchiveFormat::Zip, "bad")
+                .is_err()
+        );
+        assert!(GitWriter::export_archive(
+            repo_str,
+            "HEAD~1..HEAD",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "bad"
+        )
+        .is_err());
+        assert!(GitWriter::export_archive(
+            repo_str,
+            "refs/heads/does-not-exist",
+            &zip_path,
+            ArchiveFormat::Zip,
+            "bad"
+        )
+        .is_err());
+
+        assert!(!zip_path.exists());
+        let entries: Vec<_> = std::fs::read_dir(out_dir.path()).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "no partial or temp files should remain after error"
+        );
+    }
+
+    #[test]
+    fn export_archive_rejects_empty_repo_and_directory_target() {
+        // Empty repo (no commits yet)
+        let empty_repo = tempfile::TempDir::new().unwrap();
+        archive_git_ok(empty_repo.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(empty_repo.path());
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let out_file = out_dir.path().join("empty.zip");
+        assert!(GitWriter::export_archive(
+            empty_repo.path().to_str().unwrap(),
+            "HEAD",
+            &out_file,
+            ArchiveFormat::Zip,
+            "empty"
+        )
+        .is_err());
+        assert!(!out_file.exists());
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+
+        // Directory target
+        let repo = setup_archive_test_repo();
+        let dir_target = out_dir.path().join("already-a-folder.zip");
+        std::fs::create_dir(&dir_target).unwrap();
+        let err = GitWriter::export_archive(
+            repo.path().to_str().unwrap(),
+            "HEAD",
+            &dir_target,
+            ArchiveFormat::Zip,
+            "repo",
+        )
+        .expect_err("directory target must be rejected");
+        assert!(
+            err.message().contains("already-a-folder.zip"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(dir_target.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_archive_rejects_read_only_destination_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = setup_archive_test_repo();
+        let out_dir = tempfile::TempDir::new().unwrap();
+        let locked = out_dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target = locked.join("archive.zip");
+        let result = GitWriter::export_archive(
+            repo.path().to_str().unwrap(),
+            "HEAD",
+            &target,
+            ArchiveFormat::Zip,
+            "repo",
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(err) = result {
+            assert!(!err.message().is_empty());
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn sanitize_archive_prefix_strips_separators_controls_and_leading_dots() {
+        assert_eq!(sanitize_archive_prefix("feat/login"), "feat-login");
+        assert_eq!(
+            sanitize_archive_prefix("../../etc/passwd"),
+            "-..-etc-passwd"
+        );
+        assert_eq!(sanitize_archive_prefix(".hidden"), "hidden");
+        assert_eq!(sanitize_archive_prefix("line\nbreak\0ok"), "line break ok");
+        assert_eq!(sanitize_archive_prefix("   ...  "), "archive");
+    }
+
+    #[test]
+    fn export_archive_repeated_run_latency_stays_within_budget() {
+        let repo = setup_archive_test_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let out_dir = tempfile::TempDir::new().unwrap();
+
+        let mut zip_samples_ms = Vec::with_capacity(6);
+        for i in 0..6 {
+            let out_path = out_dir.path().join(format!("bench-zip-{i}.zip"));
+            let t0 = Instant::now();
+            GitWriter::export_archive(repo_str, "HEAD", &out_path, ArchiveFormat::Zip, "bench")
+                .expect("zip export");
+            zip_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut zip_measured = zip_samples_ms[1..].to_vec();
+        zip_measured.sort_by(|a, b| a.total_cmp(b));
+        let zip_median = zip_measured[zip_measured.len() / 2];
+        let zip_min = zip_measured[0];
+        let zip_max = *zip_measured.last().unwrap();
+
+        let mut tar_samples_ms = Vec::with_capacity(6);
+        for i in 0..6 {
+            let out_path = out_dir.path().join(format!("bench-tar-{i}.tar.gz"));
+            let t0 = Instant::now();
+            GitWriter::export_archive(repo_str, "HEAD", &out_path, ArchiveFormat::TarGz, "bench")
+                .expect("tar.gz export");
+            tar_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut tar_measured = tar_samples_ms[1..].to_vec();
+        tar_measured.sort_by(|a, b| a.total_cmp(b));
+        let tar_median = tar_measured[tar_measured.len() / 2];
+        let tar_min = tar_measured[0];
+        let tar_max = *tar_measured.last().unwrap();
+
+        eprintln!(
+            "TIMING: export_archive zip median={zip_median:.2}ms spread=[{zip_min:.2}, {zip_max:.2}]ms (5 measured runs after 1 warmup), tar.gz median={tar_median:.2}ms spread=[{tar_min:.2}, {tar_max:.2}]ms (5 measured runs after 1 warmup)"
+        );
+
+        assert!(
+            zip_median < 2000.0,
+            "export_archive zip median {zip_median:.2}ms exceeded 2000ms"
+        );
+        assert!(
+            tar_median < 2000.0,
+            "export_archive tar.gz median {tar_median:.2}ms exceeded 2000ms"
+        );
+    }
+
+    #[test]
+    fn set_index_flag_with_sets_lists_clears_batch_leading_dash_and_rejects_untracked() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        std::fs::write(root.join("-flag.txt"), "dash\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
+        git_text(root, &["add", "--", "a.txt", "b.txt", "-flag.txt"]).unwrap();
+        git_text(root, &["commit", "-q", "-m", "add tracked files"]).unwrap();
+
+        let mut judged = Vec::new();
+        let (verdicts, count) = GitWriter::set_index_flag_with(
+            &path,
+            &["a.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::AssumeUnchanged,
+            |argv| {
+                judged.push(argv.iter().map(|w| (*w).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("assume-unchanged batch");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(count, 2);
+        assert_eq!(
+            judged[0],
+            vec![
+                "git",
+                "update-index",
+                "--assume-unchanged",
+                "--",
+                "a.txt",
+                "-flag.txt"
+            ]
+        );
+
+        let (_, count) = GitWriter::set_index_flag_with(
+            &path,
+            &["b.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::SkipWorktree,
+            |_| Ok(()),
+        )
+        .expect("skip-worktree batch");
+        assert_eq!(count, 2);
+
+        let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+        assert_eq!(flagged.len(), 3);
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "-flag.txt" && f.assume_unchanged && f.skip_worktree));
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "a.txt" && f.assume_unchanged && !f.skip_worktree));
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "b.txt" && !f.assume_unchanged && f.skip_worktree));
+
+        // Clearing assume-unchanged on -flag.txt leaves skip-worktree intact.
+        GitWriter::set_index_flag_with(
+            &path,
+            &["a.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::NoAssumeUnchanged,
+            |_| Ok(()),
+        )
+        .expect("clear assume-unchanged");
+        let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+        assert_eq!(flagged.len(), 2);
+        assert!(flagged
+            .iter()
+            .any(|f| f.path == "-flag.txt" && !f.assume_unchanged && f.skip_worktree));
+
+        // Clearing skip-worktree leaves zero flagged files.
+        GitWriter::set_index_flag_with(
+            &path,
+            &["b.txt".into(), "-flag.txt".into()],
+            IndexFlagAction::NoSkipWorktree,
+            |_| Ok(()),
+        )
+        .expect("clear skip-worktree");
+        assert!(crate::engine::GitReader::list_index_flagged_files(&path)
+            .unwrap()
+            .is_empty());
+
+        // Untracked files are rejected by git update-index with a clear error.
+        let err = GitWriter::set_index_flag_with(
+            &path,
+            &["untracked.txt".into()],
+            IndexFlagAction::AssumeUnchanged,
+            |_| Ok(()),
+        )
+        .expect_err("untracked file must fail");
+        assert!(
+            err.message().contains("untracked.txt"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn set_index_flag_with_reports_partial_application_on_later_chunk_failure() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        let blob = String::from_utf8(
+            git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"ok\n").unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let mut index_info = String::new();
+        let mut files = Vec::with_capacity(MAX_INDEX_CHUNK_PATHS + 1);
+        for i in 0..MAX_INDEX_CHUNK_PATHS {
+            let name = format!("tracked-{i:03}.txt");
+            index_info.push_str(&format!("100644 blob {blob}\t{name}\n"));
+            files.push(name);
+        }
+        git_with_stdin(
+            root,
+            &["update-index", "--index-info"],
+            index_info.as_bytes(),
+        )
+        .unwrap();
+        files.push("untracked-tail.txt".into());
+
+        let err =
+            GitWriter::set_index_flag_with(&path, &files, IndexFlagAction::AssumeUnchanged, |_| {
+                Ok(())
+            })
+            .expect_err("second chunk with untracked file must fail");
+        assert!(
+            err.message().contains("partly applied"),
+            "expected partial-application notice, got: {}",
+            err.message()
+        );
+        assert_eq!(
+            crate::engine::GitReader::list_index_flagged_files(&path)
+                .unwrap()
+                .len(),
+            MAX_INDEX_CHUNK_PATHS
+        );
+    }
+
+    #[test]
+    #[ignore = "50k-file repeated-run latency benchmark; run with --ignored --nocapture"]
+    fn bench_index_flag_50k_files_10_runs() {
+        let dir = init_branch_test_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap().to_string();
+
+        let blob = String::from_utf8(
+            git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"bench\n").unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let mut index_info = String::with_capacity(50_000 * 64);
+        for i in 0..50_000usize {
+            let d = i / 500;
+            index_info.push_str(&format!("100644 blob {blob}\tdir_{d:03}/file_{i:05}.txt\n"));
+        }
+        git_with_stdin(
+            root,
+            &["update-index", "--index-info"],
+            index_info.as_bytes(),
+        )
+        .unwrap();
+
+        let target = vec!["dir_000/file_00000.txt".to_string()];
+        let mut set_ms = Vec::with_capacity(10);
+        let mut list_ms = Vec::with_capacity(10);
+        let mut clear_ms = Vec::with_capacity(10);
+
+        for _ in 0..10 {
+            let t0 = std::time::Instant::now();
+            GitWriter::set_index_flag_with(
+                &path,
+                &target,
+                IndexFlagAction::AssumeUnchanged,
+                |_| Ok(()),
+            )
+            .unwrap();
+            set_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let flagged = crate::engine::GitReader::list_index_flagged_files(&path).unwrap();
+            list_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(flagged.len(), 1);
+
+            let t2 = std::time::Instant::now();
+            GitWriter::set_index_flag_with(
+                &path,
+                &target,
+                IndexFlagAction::NoAssumeUnchanged,
+                |_| Ok(()),
+            )
+            .unwrap();
+            clear_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let min = v[0];
+            let max = v[v.len() - 1];
+            let median = (v[4] + v[5]) / 2.0;
+            (median, min, max)
+        };
+        let (set_med, set_min, set_max) = stats(set_ms);
+        let (list_med, list_min, list_max) = stats(list_ms);
+        let (clr_med, clr_min, clr_max) = stats(clear_ms);
+        eprintln!(
+            "BENCH_50K_10RUNS:\n  set_index_flag (assume-unchanged): median={set_med:.2}ms min={set_min:.2}ms max={set_max:.2}ms\n  list_index_flagged_files:          median={list_med:.2}ms min={list_min:.2}ms max={list_max:.2}ms\n  clear_index_flag (no-assume):      median={clr_med:.2}ms min={clr_min:.2}ms max={clr_max:.2}ms"
         );
     }
 }

@@ -266,6 +266,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("cmd_commit with session");
@@ -299,6 +300,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             repo_str.clone(),
             "chore: compat commit without session".to_string(),
             false,
+            None,
             None,
             None,
             None,
