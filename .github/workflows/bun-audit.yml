@@ -8,7 +8,9 @@ name: Dependency audit
 # yanked crates), licences and sources, under src-tauri/deny.toml. The weekly
 # run catches advisories published against an unchanged lockfile.
 on:
+  # A branch with a pull request was audited twice, nine jobs each time.
   push:
+    branches: [main, master, develop, "release/**"]
     paths:
       - "package.json"
       - "bun.lock"
@@ -47,6 +49,10 @@ on:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed: the audit only reads the checkout.
 permissions:
