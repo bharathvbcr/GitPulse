@@ -364,10 +364,30 @@ impl CampaignDag {
         false
     }
 
-    /// What may run agents: one chain, each step after the one before it,
-    /// starting with an author and ending with a verifier. Only then is there
-    /// one commit that holds everything, is checked as a whole and lands by one
-    /// fast-forward.
+    /// Returns the single terminal node (out-degree 0) if the DAG has exactly one.
+    pub fn terminal_node(&self) -> Option<&CampaignNode> {
+        let mut has_dependent: BTreeSet<&str> = BTreeSet::new();
+        for node in &self.nodes {
+            for dep in &node.depends_on {
+                has_dependent.insert(dep.as_str());
+            }
+        }
+        let mut terminals = self
+            .nodes
+            .iter()
+            .filter(|n| !has_dependent.contains(n.id.as_str()));
+        let first = terminals.next()?;
+        if terminals.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// What may run agents: any acyclic DAG passing [`Self::validate`] with 2 to
+    /// [`MAX_CAMPAIGN_STEPS`] steps where at least one `Author` exists, every
+    /// `Author` is transitively gated by a `Verifier`, and the graph ends in
+    /// exactly one terminal `Verifier` node so one converged verified commit
+    /// can land via `LandQueue`.
     pub fn check_runnable(&self) -> Result<(), String> {
         let steps = self.nodes.len();
         if !(2..=MAX_CAMPAIGN_STEPS).contains(&steps) {
@@ -375,23 +395,53 @@ impl CampaignDag {
                 "A campaign runs 2 to {MAX_CAMPAIGN_STEPS} steps, not {steps}."
             ));
         }
-        let chained = self.nodes.iter().enumerate().all(|(i, node)| match i {
-            0 => node.depends_on.is_empty(),
-            _ => node.depends_on.len() == 1 && node.depends_on[0] == self.nodes[i - 1].id,
-        });
-        if !chained {
+        self.validate().map_err(|e| e.to_string())?;
+
+        let authors: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Author)
+            .collect();
+        if authors.is_empty() {
+            return Err("A campaign must include at least one author step.".to_string());
+        }
+
+        let verifiers: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Verifier)
+            .collect();
+        if verifiers.is_empty() {
+            return Err("A campaign must include at least one verifier step.".to_string());
+        }
+
+        let mut has_dependent: BTreeSet<&str> = BTreeSet::new();
+        for node in &self.nodes {
+            for dep in &node.depends_on {
+                has_dependent.insert(dep.as_str());
+            }
+        }
+        let terminals: Vec<&CampaignNode> = self
+            .nodes
+            .iter()
+            .filter(|n| !has_dependent.contains(n.id.as_str()))
+            .collect();
+        if terminals.len() != 1 || terminals[0].role != NodeRole::Verifier {
             return Err(
-                "A campaign's steps run one after the other: each depends on the one before it alone."
-                    .to_string(),
+                "A campaign must converge to exactly one terminal verifier step.".to_string(),
             );
         }
-        if self.nodes[0].role != NodeRole::Author
-            || self.nodes[steps - 1].role != NodeRole::Verifier
-        {
-            return Err(
-                "A campaign starts with an author step and ends with a verifier step.".to_string(),
-            );
+
+        for author in authors {
+            let gated = verifiers.iter().any(|v| self.reaches(&author.id, &v.id));
+            if !gated {
+                return Err(format!(
+                    "Author step '{}' is not gated by any downstream verifier step.",
+                    author.id
+                ));
+            }
         }
+
         Ok(())
     }
 
@@ -475,6 +525,9 @@ pub struct CampaignRunRecord {
     /// The commit each passed step ended at.
     #[serde(default)]
     pub commits: BTreeMap<String, String>,
+    /// Host-created merge commit OIDs for multi-parent fan-in nodes, keyed by node ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merged_inputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -926,6 +979,80 @@ impl CampaignDagSupervisor {
         Ok(entry)
     }
 
+    /// Prepares an interrupted or failed campaign to resume from its last
+    /// passed checkpoint without rerunning `Passed` nodes.
+    ///
+    /// Releases stale write leases on every `Running`, `Failed`, or `Blocked`
+    /// node, resets those nodes to `Pending` (clearing stale error/timestamps
+    /// and worktree/branch metadata), and returns `(reset_node_ids, stale_lanes)`
+    /// where `stale_lanes` lists `(branch, worktree_path)` pairs to clean up
+    /// before scheduling resumes.
+    pub fn prepare_resume(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<(Vec<String>, Vec<(Option<String>, Option<String>)>), CampaignDagError> {
+        if self.landed {
+            return Err(CampaignDagError::Io(format!(
+                "campaign '{}' has already been landed",
+                self.dag.id
+            )));
+        }
+        if self
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::Cancelled)
+        {
+            return Err(CampaignDagError::Io(format!(
+                "campaign '{}' was cancelled and cannot be resumed",
+                self.dag.id
+            )));
+        }
+        if !self.dag.nodes.is_empty()
+            && self
+                .dag
+                .nodes
+                .iter()
+                .all(|n| n.status == NodeStatus::Passed)
+        {
+            return Err(CampaignDagError::Io(format!(
+                "campaign '{}' already passed every step; land it instead of resuming",
+                self.dag.id
+            )));
+        }
+
+        let mut reset_ids = Vec::new();
+        let mut stale_lanes = Vec::new();
+        for node in &mut self.dag.nodes {
+            if matches!(
+                node.status,
+                NodeStatus::Running | NodeStatus::Failed | NodeStatus::Blocked
+            ) {
+                let _ = self.controller.release_lane_leases(&node.id);
+                if node.branch.is_some() || node.worktree_path.is_some() {
+                    stale_lanes.push((node.branch.take(), node.worktree_path.take()));
+                }
+                self.run.merged_inputs.remove(&node.id);
+                node.status = NodeStatus::Pending;
+                node.error = None;
+                node.started_at_ms = None;
+                node.finished_at_ms = None;
+                reset_ids.push(node.id.clone());
+            }
+        }
+        self.run.awaiting_commit = None;
+        self.dag.updated_at_ms = now_ms;
+        let summary = if reset_ids.is_empty() {
+            "resumed remaining pending nodes".to_string()
+        } else {
+            format!("reset nodes for resume: {}", reset_ids.join(", "))
+        };
+        let _ =
+            self.controller
+                .post_bulletin(&self.integrator_lane, "campaign_resumed", &summary)?;
+        Ok((reset_ids, stale_lanes))
+    }
+
     /// Records a heartbeat for a DAG node (Study 008 consolidated watchdog).
     #[cfg(feature = "research-watchdog")]
     pub fn record_node_heartbeat(
@@ -1346,6 +1473,73 @@ pub fn list_supervisors(repo_path: &str) -> Result<Vec<CampaignDagSummary>, Camp
         .into_iter()
         .map(|sup| sup.summary())
         .collect())
+}
+
+/// Cross-process advisory file lock under `<git-common-dir>/gitpulse/` used to
+/// serialize desktop and daemon reads/writes and prevent dual execution of the
+/// same campaign.
+#[derive(Debug)]
+pub(crate) struct CampaignFileLock {
+    _file: std::fs::File,
+}
+
+impl Drop for CampaignFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        crate::daemon_lock::unlock(&self._file);
+    }
+}
+
+/// Acquires a cross-process lock file under `<git-common-dir>/gitpulse/<name>`.
+/// When `non_blocking` is `true`, returns `Ok(None)` if another process holds it.
+pub(crate) fn acquire_campaign_file_lock(
+    repo: &Path,
+    name: &str,
+    non_blocking: bool,
+) -> Result<Option<CampaignFileLock>, CommandError> {
+    let dir = resolve_git_common_dir(repo)?.join("gitpulse");
+    ensure_private_dir(&dir).map_err(CommandError::plain)?;
+    let path = dir.join(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .map_err(|e| CommandError::plain(format!("open campaign lock {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let flags = if non_blocking {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_EX
+        };
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the duration of this call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::WouldBlock if non_blocking => return Ok(None),
+                std::io::ErrorKind::Interrupted => continue,
+                _ => {
+                    return Err(CommandError::plain(format!(
+                        "lock campaign file {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = non_blocking;
+    Ok(Some(CampaignFileLock { _file: file }))
 }
 
 #[cfg(test)]

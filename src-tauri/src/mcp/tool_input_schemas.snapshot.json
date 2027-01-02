@@ -1790,6 +1790,167 @@
     ],
     "type": "object"
   },
+  "waylode_campaign_cancel": {
+    "additionalProperties": false,
+    "properties": {
+      "campaign_id": {
+        "description": "Campaign DAG identifier to cancel",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "node_id": {
+        "description": "Optional single step ID to cancel (omit to cancel the whole campaign)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "reason": {
+        "description": "Optional cancellation reason",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "campaign_id"
+    ],
+    "type": "object"
+  },
+  "waylode_campaign_create": {
+    "additionalProperties": false,
+    "properties": {
+      "max_parallel": {
+        "description": "Maximum parallel steps per wave (1..=16, default 2)",
+        "maximum": 16,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "nodes": {
+        "description": "DAG steps (2..=32 nodes; every author must be gated by a verifier and the DAG must converge to one terminal verifier)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "depends_on": {
+              "description": "Upstream step IDs that must pass before this step runs",
+              "items": {
+                "maxLength": 128,
+                "minLength": 0,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 0,
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique step identifier within the campaign DAG",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "launcher": {
+              "description": "Agent launcher name (e.g. 'claude' or 'codex')",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "role": {
+              "description": "Step role ('author' or 'verifier')",
+              "enum": [
+                "author",
+                "verifier"
+              ],
+              "type": "string"
+            },
+            "task_id": {
+              "description": "Optional task-board task identifier",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": {
+              "description": "Human-readable step title / prompt summary",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "launcher",
+            "role"
+          ],
+          "type": "object"
+        },
+        "maxItems": 32,
+        "minItems": 2,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Human-readable campaign title",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "title",
+      "nodes"
+    ],
+    "type": "object"
+  },
+  "waylode_campaign_list": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_campaign_status": {
+    "additionalProperties": false,
+    "properties": {
+      "campaign_id": {
+        "description": "Campaign DAG identifier",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "campaign_id"
+    ],
+    "type": "object"
+  },
   "waylode_change_context": {
     "additionalProperties": false,
     "properties": {

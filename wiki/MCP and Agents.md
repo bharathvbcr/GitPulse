@@ -123,7 +123,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/WayLo
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tools** on `main` (`100 waylode_*` + `13 devmap_*`, or 100 with `WAYLODE_MCP_NO_DEVMAP=1`); all 100 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **117 tools** on `main` (`104 waylode_*` + `13 devmap_*`, or 104 with `WAYLODE_MCP_NO_DEVMAP=1`); all 104 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -158,6 +158,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **113 tool
 | `waylode_kickoff_agent`, `waylode_agent_register` / `waylode_agent_deregister` / `_peers` / `_send` / `_inbox` / `_wait`, `waylode_session_teardown` | Orchestrate supervised agent sessions (`waylode_kickoff_agent`), manage peer registrations and bounded peer-to-peer A2A messaging across worktrees (including idempotent wrap-up deregistration via `waylode_agent_deregister`), and safely tear down idle/kickoff terminal sessions or managed runs on wrap-up (`waylode_session_teardown`) |
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
 | `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |
+| `waylode_campaign_list`, `waylode_campaign_status`, `waylode_campaign_create`, `waylode_campaign_cancel` | List and inspect Campaign DAGs (read-only), create validated DAGs (`waylode_campaign_create`), or cancel them (`waylode_campaign_cancel`). Starting, resuming, and landing campaigns remain person-only (explicit human consent in Waylode or `waylode campaign start/resume/land --consent-unattended`) |
 
 Prompts: `waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief` (legacy `gitpulse_*` prompt names also resolve).
 

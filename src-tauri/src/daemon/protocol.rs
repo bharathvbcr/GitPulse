@@ -37,6 +37,13 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "ptyd.list_sessions",
     "best_of_n.list",
     "best_of_n.compare",
+    "campaign.create",
+    "campaign.list",
+    "campaign.status",
+    "campaign.start",
+    "campaign.resume",
+    "campaign.cancel",
+    "campaign.land",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -359,6 +366,57 @@ pub struct BestOfNRaceParams {
     #[serde(default)]
     pub repo_path: Option<String>,
     pub race_id: String,
+}
+
+/// Parameters for `campaign.create`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignCreateParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub title: String,
+    pub max_parallel: usize,
+    pub nodes: Vec<crate::campaigns::CampaignNodeSpec>,
+}
+
+/// Parameters for `campaign.status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignStatusParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+}
+
+/// Parameters for `campaign.start` and `campaign.resume`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignStartParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    pub agreed: crate::campaigns::AgreedCampaign,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
+}
+
+/// Parameters for `campaign.cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignCancelParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Parameters for `campaign.land`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignLandParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub campaign_id: String,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

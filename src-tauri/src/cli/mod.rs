@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`, `a2a`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `campaign`, `workspace`, `pr`, `policy`, `update`, `a2a`).
 
 pub mod a2a;
 pub mod best_of_n;
+pub mod campaign;
 pub mod conflict;
 pub mod daemon;
 pub mod doctor;
@@ -44,6 +45,7 @@ pub enum CliCommand {
         repo: Option<String>,
     },
     BestOfN(best_of_n::BestOfNCommand),
+    Campaign(campaign::CampaignCommand),
     Conflict(conflict::ConflictCommand),
     Proposals(proposals::ProposalsCommand),
     Workspace(workspace::WorkspaceCommand),
@@ -126,6 +128,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "campaign" => Some(campaign::parse(rest).map(CliCommand::Campaign)),
         "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
         "conflict" => Some(conflict::parse(rest).map(CliCommand::Conflict)),
         "proposals" => Some(proposals::parse(rest).map(CliCommand::Proposals)),
@@ -314,6 +317,7 @@ fn run(cmd: CliCommand) -> i32 {
             repo,
         } => daemon::run(serve_stdio, listen, socket.as_deref(), repo.as_deref()),
         CliCommand::BestOfN(sub) => best_of_n::run(sub),
+        CliCommand::Campaign(sub) => campaign::run(sub),
         CliCommand::Conflict(sub) => conflict::run(sub),
         CliCommand::Proposals(sub) => proposals::run(sub),
         CliCommand::Workspace(sub) => workspace::run(sub),
