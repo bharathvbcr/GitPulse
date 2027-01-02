@@ -21,6 +21,7 @@ function makeFixture(): string {
   const filesToCopy = [
     "protocols/schema-versions/v1.json",
     "protocols/release-train/v1.json",
+    "src-tauri/Cargo.toml",
     "src-tauri/tauri.conf.json",
     "src-tauri/src/harness/protocol.rs",
     "src-tauri/src/mcp/devmap_parity.rs",
@@ -142,5 +143,64 @@ describe("check-contracts", () => {
     });
     expect(direct.ok).toBe(false);
     expect(direct.errors.some((e) => e.includes("unknown_schema_key"))).toBe(true);
+  });
+
+  it("fails closed when protocols/release-train/v1.json replaces an _aarch64 asset with _universal", async () => {
+    const shared = await import("../packages/shared-contracts/index.mjs");
+    const root = makeFixture();
+    const rtPath = path.join(root, "protocols", "release-train", "v1.json");
+    const pkgRtPath = path.join(root, "packages", "shared-contracts", "release-train", "v1.json");
+    const manifestPath = path.join(root, "packages", "shared-contracts", "manifest.json");
+
+    const doc = JSON.parse(readFileSync(rtPath, "utf8"));
+    doc.repositories.GitPulse.required_assets = doc.repositories.GitPulse.required_assets.map((asset: string) =>
+      asset.replace("_aarch64.dmg", "_universal.dmg"),
+    );
+    const updatedText = `${JSON.stringify(doc, null, 2)}\n`;
+    writeFileSync(rtPath, updatedText);
+    writeFileSync(pkgRtPath, updatedText);
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["release-train/v1.json"] = shared.sha256Hex(updatedText);
+    manifest.digest = shared.computeManifestDigest(manifest);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(
+      res.errors.some(
+        (e) => e.includes("required_assets") && e.includes("Waylode_0.2.0-beta.2_universal.dmg"),
+      ),
+    ).toBe(true);
+  });
+
+  it("fails closed when protocols/release-train/v1.json reverts repositories.GitPulse.repo to bharathvbcr/GitPulse", async () => {
+    const shared = await import("../packages/shared-contracts/index.mjs");
+    const root = makeFixture();
+    const rtPath = path.join(root, "protocols", "release-train", "v1.json");
+    const pkgRtPath = path.join(root, "packages", "shared-contracts", "release-train", "v1.json");
+    const manifestPath = path.join(root, "packages", "shared-contracts", "manifest.json");
+
+    const doc = JSON.parse(readFileSync(rtPath, "utf8"));
+    doc.repositories.GitPulse.repo = "bharathvbcr/GitPulse";
+    const updatedText = `${JSON.stringify(doc, null, 2)}\n`;
+    writeFileSync(rtPath, updatedText);
+    writeFileSync(pkgRtPath, updatedText);
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["release-train/v1.json"] = shared.sha256Hex(updatedText);
+    manifest.digest = shared.computeManifestDigest(manifest);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(
+      res.errors.some(
+        (e) =>
+          e.includes("repositories.GitPulse.repo") &&
+          e.includes("bharathvbcr/GitPulse") &&
+          e.includes("bharathvbcr/WayLode"),
+      ),
+    ).toBe(true);
   });
 });
