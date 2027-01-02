@@ -385,4 +385,5 @@ if [ -n "$TRUST_FOLDER" ]; then
   "$mcp_bin" trust --yes --folder "$TRUST_FOLDER"
 fi
 
+for c in bwrap pasta; do command -v "$c" >/dev/null 2>&1 || printf 'bootstrap.sh: warn: %s missing (install bubblewrap/passt)\n' "$c" >&2; done
 printf 'bootstrap.sh: installed headless toolchain into %s\n' "$BIN_DIR"
