@@ -3703,7 +3703,8 @@ impl Session {
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
         if self.has_backend_ctrl() {
-            {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let next_turn = {
                 let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                 if core.phase == MaviPhase::Ended {
                     return Err("The agent has ended. Resume the thread in the new mode.".into());
@@ -3711,13 +3712,24 @@ impl Session {
                 if core.mode == mavi_mode {
                     return Ok(self.summary_of(&core));
                 }
-            }
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.send_backend(super::codex::BackendControl::SetMode {
-                mode: mavi_mode.clone(),
-                acknowledged,
-                reply: tx,
-            })?;
+                // Codex takes a mode from its next turn on. One that is to hold
+                // the running turn back would be shown while it does not.
+                let next_turn = self.backend == MaviBackend::Codex
+                    && matches!(core.phase, MaviPhase::Working | MaviPhase::Approval);
+                if next_turn && allows_more(DelegateBackend::Codex, &core.mode, &mavi_mode) {
+                    return Err(
+                        "Codex takes a tighter mode only from its next turn on. Stop this turn first."
+                            .into(),
+                    );
+                }
+                // Under the lock, so that a turn that begins now is sent after it.
+                self.send_backend(super::codex::BackendControl::SetMode {
+                    mode: mavi_mode.clone(),
+                    acknowledged,
+                    reply: tx,
+                })?;
+                next_turn
+            };
             match rx.recv_timeout(timeout) {
                 Ok(Ok(confirmed_mode)) => {
                     let now = now_ms();
@@ -3735,7 +3747,11 @@ impl Session {
                         }
                         self.summary_of(&core)
                     };
-                    self.note("mavi_mode", json!({"mode": confirmed_mode, "at": now}));
+                    let mut note = json!({"mode": confirmed_mode, "at": now});
+                    if next_turn {
+                        note["next_turn"] = json!(true);
+                    }
+                    self.note("mavi_mode", note);
                     self.emit_status();
                     return Ok(summary);
                 }

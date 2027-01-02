@@ -1602,10 +1602,17 @@ pub(crate) fn spawn_acp_driver(
             let (available_models, current_model, model_config_id) =
                 extract_acp_models(raw_models.as_ref(), raw_config_options.as_ref());
             let effective_model = model.clone().or(current_model);
+            // The modes a person can pick are Waylode's, so only those the agent
+            // has under the same name can be switched to.
+            let shared_modes: Vec<String> = available_modes
+                .iter()
+                .filter(|mode| crate::delegation::MODES.contains(&mode.as_str()))
+                .cloned()
+                .collect();
             let mavi_caps = super::session::MaviCapabilities {
                 attachments: true,
                 image_attachments: agent_caps.prompt_capabilities.image,
-                live_mode: raw_modes.is_some(),
+                live_mode: !shared_modes.is_empty(),
                 live_model: raw_models.is_some() || model_config_id.is_some(),
                 resume: agent_caps.load_session,
                 available_models,
@@ -1876,6 +1883,15 @@ pub(crate) fn spawn_acp_driver(
                         let _ = taken.send(Err(
                             "ACP agents accept input only between turns.".into(),
                         ));
+                    }
+                    BackendControl::SetMode {
+                        mode,
+                        acknowledged: _,
+                        reply,
+                    } if !shared_modes.contains(&mode) => {
+                        let _ = reply.send(Err(format!(
+                            "This ACP agent does not offer the permission mode {mode}."
+                        )));
                     }
                     BackendControl::SetMode {
                         mode,

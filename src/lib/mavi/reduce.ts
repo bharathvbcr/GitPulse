@@ -1010,7 +1010,8 @@ function onMavi(state: ThreadState, line: Json): void {
         id: `mode:${uid(state)}`,
         turn: state.turn,
         tone: "info",
-        text: `Permission mode changed to ${label}.`,
+        // The backend's running turn keeps the mode it began in.
+        text: line.next_turn === true ? `Permission mode changed to ${label}, from the next turn on.` : `Permission mode changed to ${label}.`,
       });
       break;
     }
