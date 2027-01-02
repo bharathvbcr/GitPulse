@@ -6,8 +6,14 @@
 //! What keys, the mouse, a paste and focus become for the program, byte for byte as xterm.js writes
 //! them (`common/input/Keyboard.ts`, `MouseStateService.ts`, `browser/Clipboard.ts`).
 
-use crate::api::{Mods, Mouse, MouseEvent, MouseKind};
+use crate::api::{KeyEvent, KeyEventType, Mods, Mouse, MouseEvent, MouseKind};
 use crate::screen::{MouseEncoding, Screen};
+
+const KITTY_DISAMBIGUATE: u8 = 1;
+const KITTY_EVENT_TYPES: u8 = 2;
+const KITTY_ALTERNATE_KEYS: u8 = 4;
+const KITTY_REPORT_ALL: u8 = 8;
+const KITTY_ASSOCIATED_TEXT: u8 = 16;
 
 /// US layout characters of the keys that are neither letters nor named, plain and shifted.
 const PUNCTUATION: [(&str, u8, u8); 11] = [
@@ -75,21 +81,265 @@ fn is_character(key: &str) -> bool {
 }
 
 impl Screen {
-    /// Writes what the key sends; false when that is nothing.
-    pub(crate) fn key(
+    /// Writes what a structured key event sends; false when that is nothing.
+    pub(crate) fn key_event(
+        &self,
+        event: KeyEvent<'_>,
+        meta_is_alt: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let from = out.len();
+        self.encode_key(event, meta_is_alt, out);
+        out.len() > from
+    }
+
+    fn encode_key(&self, event: KeyEvent<'_>, meta_is_alt: bool, out: &mut Vec<u8>) {
+        let kitty = self.kitty_flags();
+        if kitty != 0 {
+            self.encode_kitty(event, kitty, meta_is_alt, out);
+            return;
+        }
+        if event.event_type == KeyEventType::Release {
+            return;
+        }
+        if self.flags.modify_other_keys > 0
+            && self.encode_modify_other_keys(event, self.flags.modify_other_keys, meta_is_alt, out)
+        {
+            return;
+        }
+        self.encode_legacy_key(event.key, event.code, event.mods, meta_is_alt, out);
+    }
+
+    fn encode_kitty(&self, event: KeyEvent<'_>, flags: u8, meta_is_alt: bool, out: &mut Vec<u8>) {
+        let KeyEvent {
+            key,
+            code,
+            mods,
+            event_type,
+            shifted_key,
+            base_layout_key,
+            text,
+        } = event;
+
+        let report_events = flags & KITTY_EVENT_TYPES != 0;
+        if event_type == KeyEventType::Release && !report_events {
+            return;
+        }
+        let emit_event = report_events && event_type != KeyEventType::Press;
+        let report_all = flags & KITTY_REPORT_ALL != 0;
+        let disambiguate = flags & KITTY_DISAMBIGUATE != 0;
+        let modifier = mods.0 + 1;
+
+        if let Some(cp) = modifier_key_codepoint(key, code) {
+            if report_all {
+                write_csi_u(cp, 0, 0, mods, event_type, flags, "", out);
+            }
+            return;
+        }
+
+        if let Some(last) = cursor_key(key) {
+            if key.starts_with("Arrow") && mods.meta() && !report_all {
+                return;
+            }
+            if mods.0 == 0 && !emit_event {
+                if self.flags.app_cursor {
+                    out.extend([0x1b, b'O', last]);
+                } else {
+                    out.extend([0x1b, b'[', last]);
+                }
+            } else if emit_event {
+                out.extend(
+                    format!("\x1b[1;{modifier}:{}{}", event_type.as_u8(), last as char).bytes(),
+                );
+            } else {
+                out.extend(format!("\x1b[1;{modifier}{}", last as char).bytes());
+            }
+            return;
+        }
+
+        if let Some(number) = kitty_numbered_key(key) {
+            if mods.0 == 0 && !emit_event {
+                out.extend(format!("\x1b[{number}~").bytes());
+            } else if emit_event {
+                out.extend(format!("\x1b[{number};{modifier}:{}~", event_type.as_u8()).bytes());
+            } else {
+                out.extend(format!("\x1b[{number};{modifier}~").bytes());
+            }
+            return;
+        }
+
+        match key {
+            "F1" | "F2" | "F3" | "F4" => {
+                let last = b'P' + key.as_bytes()[1] - b'1';
+                if mods.0 == 0 && !emit_event {
+                    out.extend([0x1b, b'O', last]);
+                } else if emit_event {
+                    out.extend(
+                        format!("\x1b[1;{modifier}:{}{}", event_type.as_u8(), last as char).bytes(),
+                    );
+                } else {
+                    out.extend(format!("\x1b[1;{modifier}{}", last as char).bytes());
+                }
+                return;
+            }
+            "Escape" => {
+                if disambiguate || report_all || mods.0 != 0 || emit_event {
+                    write_csi_u(27, 0, 0, mods, event_type, flags, "", out);
+                } else {
+                    out.push(0x1b);
+                }
+                return;
+            }
+            "Enter" => {
+                if report_all || mods.0 != 0 || emit_event {
+                    write_csi_u(13, 0, 0, mods, event_type, flags, "", out);
+                } else {
+                    out.push(b'\r');
+                }
+                return;
+            }
+            "Tab" => {
+                if report_all || mods.0 != 0 || emit_event {
+                    write_csi_u(9, 0, 0, mods, event_type, flags, "", out);
+                } else {
+                    out.push(b'\t');
+                }
+                return;
+            }
+            "Backspace" => {
+                if report_all || mods.0 != 0 || emit_event {
+                    write_csi_u(127, 0, 0, mods, event_type, flags, "", out);
+                } else {
+                    out.push(0x7f);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(codepoint) = unshifted_char_codepoint(key, code, mods.shift()) else {
+            return;
+        };
+        let has_non_shift_mod = mods.ctrl() || mods.meta() || (mods.alt() && meta_is_alt);
+        let use_csi_u = report_all || (disambiguate && has_non_shift_mod);
+        if use_csi_u {
+            let shifted = if shifted_key != 0 {
+                shifted_key
+            } else if mods.shift() && is_character(key) {
+                key.chars().next().map_or(0, |ch| ch as u32)
+            } else {
+                0
+            };
+            let base = if base_layout_key != 0 {
+                base_layout_key
+            } else {
+                base_layout_codepoint(code).unwrap_or(0)
+            };
+            let assoc_text = if !text.is_empty() {
+                text
+            } else if !has_non_shift_mod && is_character(key) {
+                key
+            } else {
+                ""
+            };
+            write_csi_u(
+                codepoint, shifted, base, mods, event_type, flags, assoc_text, out,
+            );
+        } else if event_type != KeyEventType::Release && is_character(key) {
+            out.extend(key.bytes());
+        }
+    }
+
+    fn encode_modify_other_keys(
+        &self,
+        event: KeyEvent<'_>,
+        mode: u8,
+        meta_is_alt: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let KeyEvent {
+            key, code, mods, ..
+        } = event;
+        if mods.0 == 0 {
+            return false;
+        }
+        if modifier_key_codepoint(key, code).is_some()
+            || cursor_key(key).is_some()
+            || kitty_numbered_key(key).is_some()
+            || matches!(key, "F1" | "F2" | "F3" | "F4")
+        {
+            return false;
+        }
+        let modifier = mods.0 + 1;
+        let emit = |cp: u32, out: &mut Vec<u8>| {
+            out.extend(format!("\x1b[27;{modifier};{cp}~").bytes());
+            true
+        };
+        match key {
+            "Enter" => {
+                if mode == 2 || mods.shift() || mods.ctrl() || mods.meta() {
+                    return emit(13, out);
+                }
+                return false;
+            }
+            "Tab" => {
+                if mode == 2 || mods.ctrl() || mods.alt() || mods.meta() {
+                    return emit(9, out);
+                }
+                return false;
+            }
+            "Backspace" => {
+                if mode == 2 || mods.shift() {
+                    return emit(127, out);
+                }
+                return false;
+            }
+            "Escape" => {
+                if mode == 2 {
+                    return emit(27, out);
+                }
+                return false;
+            }
+            " " => {
+                if mode == 2 || (mods.shift() && !mods.ctrl() && !mods.alt() && !mods.meta()) {
+                    return emit(32, out);
+                }
+                return false;
+            }
+            _ => {}
+        }
+
+        let has_non_shift_mod = mods.ctrl() || mods.meta() || (mods.alt() && meta_is_alt);
+        if !has_non_shift_mod {
+            return false;
+        }
+        let Some(cp) = (if is_character(key) {
+            key.chars().next().map(|ch| ch as u32)
+        } else {
+            base_layout_codepoint(code)
+        }) else {
+            return false;
+        };
+        if mode == 2 {
+            return emit(cp, out);
+        }
+        // Mode 1: only emit CSI 27;mod;code~ when legacy encoding produces nothing.
+        let mut probe = Vec::new();
+        self.encode_legacy_key(key, code, mods, meta_is_alt, &mut probe);
+        if probe.is_empty() {
+            return emit(cp, out);
+        }
+        false
+    }
+
+    fn encode_legacy_key(
         &self,
         key: &str,
         code: &str,
         mods: Mods,
         meta_is_alt: bool,
         out: &mut Vec<u8>,
-    ) -> bool {
-        let from = out.len();
-        self.encode_key(key, code, mods, meta_is_alt, out);
-        out.len() > from
-    }
-
-    fn encode_key(&self, key: &str, code: &str, mods: Mods, meta_is_alt: bool, out: &mut Vec<u8>) {
+    ) {
         let app = self.flags.app_cursor;
         let modifier = mods.0 + 1;
         let (shift, alt, ctrl, meta) = (mods.shift(), mods.alt(), mods.ctrl(), mods.meta());
@@ -288,4 +538,147 @@ fn encode_alt(key: &str, code: &str, shift: bool, ctrl: bool, out: &mut Vec<u8>)
         return;
     };
     out.extend([0x1b, typed]);
+}
+
+fn kitty_numbered_key(key: &str) -> Option<u8> {
+    numbered_key(key).or(match key {
+        "Insert" => Some(2),
+        "PageUp" => Some(5),
+        "PageDown" => Some(6),
+        _ => None,
+    })
+}
+
+fn modifier_key_codepoint(key: &str, code: &str) -> Option<u32> {
+    Some(match code {
+        "ShiftLeft" => 57441,
+        "ControlLeft" => 57442,
+        "AltLeft" => 57443,
+        "MetaLeft" => 57444,
+        "ShiftRight" => 57447,
+        "ControlRight" => 57448,
+        "AltRight" => 57449,
+        "MetaRight" => 57450,
+        "CapsLock" => 57358,
+        "ScrollLock" => 57359,
+        "NumLock" => 57360,
+        _ => match key {
+            "Shift" => 57441,
+            "Control" => 57442,
+            "Alt" => 57443,
+            "Meta" => 57444,
+            "CapsLock" => 57358,
+            "ScrollLock" => 57359,
+            "NumLock" => 57360,
+            _ => return None,
+        },
+    })
+}
+
+fn base_layout_codepoint(code: &str) -> Option<u32> {
+    if let Some(rest) = code.strip_prefix("Key")
+        && let [byte] = rest.as_bytes()
+        && byte.is_ascii_alphabetic()
+    {
+        return Some(u32::from(byte.to_ascii_lowercase()));
+    }
+    if let Some(d) = digit(code) {
+        return Some(u32::from(b'0' + d));
+    }
+    if code == "Space" {
+        return Some(u32::from(b' '));
+    }
+    PUNCTUATION
+        .iter()
+        .find(|(name, ..)| *name == code)
+        .map(|(_, plain, _)| u32::from(*plain))
+}
+
+fn unshifted_char_codepoint(key: &str, code: &str, shift: bool) -> Option<u32> {
+    if is_character(key) {
+        let ch = key.chars().next()?;
+        if shift {
+            if let Some(lower) = ch.to_lowercase().next()
+                && lower != ch
+            {
+                return Some(lower as u32);
+            }
+            if let Some(d) = digit(code)
+                && ch as u32 == u32::from(SHIFTED_DIGITS[d as usize])
+            {
+                return Some(u32::from(b'0' + d));
+            }
+            if let Some((_, plain, shifted)) = PUNCTUATION.iter().find(|(name, ..)| *name == code)
+                && ch as u32 == u32::from(*shifted)
+            {
+                return Some(u32::from(*plain));
+            }
+        }
+        return Some(ch as u32);
+    }
+    base_layout_codepoint(code)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_csi_u(
+    codepoint: u32,
+    shifted: u32,
+    base: u32,
+    mods: Mods,
+    event_type: KeyEventType,
+    flags: u8,
+    text: &str,
+    out: &mut Vec<u8>,
+) {
+    use std::fmt::Write as _;
+    let mut seq = String::with_capacity(24);
+    let _ = write!(seq, "\x1b[{codepoint}");
+    if flags & KITTY_ALTERNATE_KEYS != 0 {
+        let sh = (shifted != 0 && shifted != codepoint).then_some(shifted);
+        let bs = (base != 0 && base != codepoint).then_some(base);
+        match (sh, bs) {
+            (Some(s), Some(b)) => {
+                let _ = write!(seq, ":{s}:{b}");
+            }
+            (Some(s), None) => {
+                let _ = write!(seq, ":{s}");
+            }
+            (None, Some(b)) => {
+                let _ = write!(seq, "::{b}");
+            }
+            (None, None) => {}
+        }
+    }
+
+    let mod_val = mods.0 + 1;
+    let emit_event = (flags & KITTY_EVENT_TYPES != 0) && event_type != KeyEventType::Press;
+    let text_cps: Vec<u32> = if (flags & KITTY_ASSOCIATED_TEXT != 0)
+        && event_type != KeyEventType::Release
+        && !text.is_empty()
+    {
+        text.chars()
+            .map(|c| c as u32)
+            .filter(|&cp| cp >= 0x20 && cp != 0x7f)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if mod_val > 1 || emit_event || !text_cps.is_empty() {
+        let _ = write!(seq, ";{mod_val}");
+        if emit_event {
+            let _ = write!(seq, ":{}", event_type.as_u8());
+        }
+        if !text_cps.is_empty() {
+            seq.push(';');
+            for (i, cp) in text_cps.iter().enumerate() {
+                if i > 0 {
+                    seq.push(':');
+                }
+                let _ = write!(seq, "{cp}");
+            }
+        }
+    }
+    seq.push('u');
+    out.extend(seq.as_bytes());
 }

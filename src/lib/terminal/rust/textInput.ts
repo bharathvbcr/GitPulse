@@ -20,20 +20,25 @@ export interface TextInputDeps {
   preedit: HTMLElement;
   /** Characters to send as they are. */
   text(text: string): void;
-  /** A key Rust encodes. */
-  key(event: KeyboardEvent): void;
+  /** A key Rust encodes. `eventType` is 1 (press), 2 (repeat), or 3 (release). */
+  key(event: KeyboardEvent, eventType?: 1 | 2 | 3): void;
   /** False: the app took the key. */
   allow(event: KeyboardEvent): boolean;
   /** Shift+PageUp and Shift+PageDown turn pages of history. */
   page(direction: -1 | 1): void;
   selectAll(): void;
   metaIsAlt(): boolean;
+  /** Active Kitty keyboard protocol flags (0 when inactive). */
+  kittyFlags?: () => number;
+  /** Active xterm `modifyOtherKeys` mode (0, 1, or 2). */
+  modifyOtherKeys?: () => number;
   mac: boolean;
 }
 
 const CTRL_SHIFT_CODES = new Set(["Minus", "Digit2", "Digit6"]);
 const NAMED = /^(?:Enter|Tab|Escape|Backspace|Delete|Insert|Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown|F\d{1,2})$/;
-const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph", "Fn"]);
+const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph", "Fn", "NumLock", "ScrollLock"]);
+const KITTY_REPORT_MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"]);
 
 /** Option on a Mac without Option-as-Meta, or AltGr elsewhere: it picks a character, it is not a modifier. */
 export function isThirdLevelShift(event: KeyboardEvent, mac: boolean, metaIsAlt: boolean): boolean {
@@ -45,11 +50,30 @@ export function isThirdLevelShift(event: KeyboardEvent, mac: boolean, metaIsAlt:
 }
 
 /** Whether Rust has bytes for this keydown, so it is sent and cancelled here. */
-export function terminalTakesKeydown(event: KeyboardEvent, mac: boolean, metaIsAlt: boolean): boolean {
-  if (isThirdLevelShift(event, mac, metaIsAlt) || event.key === "AltGraph") return false;
+export function terminalTakesKeydown(
+  event: KeyboardEvent,
+  mac: boolean,
+  metaIsAlt: boolean,
+  kittyFlags = 0,
+  modifyOtherKeys = 0,
+): boolean {
+  if (event.isComposing || event.keyCode === 229 || event.key === "AltGraph") return false;
+  const reportAll = (kittyFlags & 8) !== 0;
+  if (reportAll) {
+    if (event.key === "Dead") return false;
+    if (KITTY_REPORT_MODIFIERS.has(event.key)) return true;
+    if (event.metaKey) return NAMED.test(event.key) && event.key !== "Enter" && event.key !== "Tab";
+    if (NAMED.test(event.key) || event.key.length === 1) return true;
+    return false;
+  }
+  if (isThirdLevelShift(event, mac, metaIsAlt)) return false;
   if (event.metaKey) return NAMED.test(event.key) && event.key !== "Enter" && event.key !== "Tab";
   if (NAMED.test(event.key) || xtermCommitsKeydown(event)) return true;
   if (event.altKey && (!mac || metaIsAlt)) return event.key.length === 1 || (event.key === "Dead" && event.code.startsWith("Key"));
+  if (kittyFlags !== 0 || modifyOtherKeys !== 0) {
+    if (event.ctrlKey && event.key.length === 1) return true;
+    if (modifyOtherKeys === 2 && event.shiftKey && event.key === " ") return true;
+  }
   return event.ctrlKey && event.shiftKey && CTRL_SHIFT_CODES.has(event.code);
 }
 
@@ -130,11 +154,20 @@ export function attachTextInput(deps: TextInputDeps): () => void {
       cancel();
       return;
     }
-    if (!terminalTakesKeydown(event, deps.mac, metaIsAlt)) return;
+    if (!terminalTakesKeydown(event, deps.mac, metaIsAlt, deps.kittyFlags?.() ?? 0, deps.modifyOtherKeys?.() ?? 0)) return;
     if (deadKey && event.key !== "Dead") { deadKey = false; return; }
     if (event.key === "Enter" || (event.ctrlKey && event.key === "c")) textarea.value = "";
-    deps.key(event);
+    deps.key(event, event.repeat ? 2 : 1);
     cancel();
+  }
+
+  function onKeyup(event: KeyboardEvent) {
+    keydownSeen = false;
+    const kittyFlags = deps.kittyFlags?.() ?? 0;
+    if ((kittyFlags & 2) === 0) return;
+    if (composing || sending || event.isComposing || event.keyCode === 229 || deadKey || event.key === "Dead" || event.key === "AltGraph") return;
+    if (!deps.allow(event)) return;
+    deps.key(event, 3);
   }
 
   function onKeypress(event: KeyboardEvent) {
@@ -177,7 +210,7 @@ export function attachTextInput(deps: TextInputDeps): () => void {
 
   const listeners: [string, (event: never) => void][] = [
     ["keydown", onKeydown], ["keypress", onKeypress], ["input", onInput],
-    ["keyup", () => { keydownSeen = false; }],
+    ["keyup", onKeyup],
     ["compositionstart", onStart], ["compositionupdate", onUpdate], ["compositionend", () => finish(false)],
   ];
   // Capture, as xterm binds them: the session's own capture listener on the host still runs first.

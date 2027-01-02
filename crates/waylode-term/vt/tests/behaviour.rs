@@ -1004,3 +1004,302 @@ fn mode_2027_pack_unpack_and_serialize_round_trip() {
         vec!["\x1b[?2027;2$y".to_owned()]
     );
 }
+
+/* ------------------------------------------- kitty keyboard & modifyOtherKeys */
+
+fn encode_key(t: &Terminal, key: &str, code: &str, mods: u8) -> String {
+    let mut out = Vec::new();
+    t.key(key, code, waylode_term_vt::Mods(mods), true, &mut out);
+    String::from_utf8(out).expect("utf-8 key sequence")
+}
+
+#[test]
+fn kitty_keyboard_stack_query_push_pop_set_alt_and_resets() {
+    let mut t = term(80, 24, "\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    // Push, query, push again, pop.
+    t.feed(b"\x1b[>1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?1u"]);
+
+    t.feed(b"\x1b[>31u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?31u"]);
+
+    t.feed(b"\x1b[<1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?1u"]);
+
+    // Set modes: 1=replace, 2=or, 3=clear.
+    t.feed(b"\x1b[=4;2u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?5u"]);
+
+    t.feed(b"\x1b[=1;3u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?4u"]);
+
+    t.feed(b"\x1b[=9;1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?9u"]);
+
+    // Alternate screen has an independent stack.
+    t.feed(b"\x1b[?1049h\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    t.feed(b"\x1b[>7u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?7u"]);
+
+    t.feed(b"\x1b[?1049l\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?9u"]);
+
+    // Stack cap at 16 entries evicts oldest.
+    t.feed(b"\x1b[<99u");
+    for i in 1..=20u8 {
+        t.feed(format!("\x1b[>{}u", i & 0x1f).as_bytes());
+    }
+    t.feed(b"\x1b[<15u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?5u"]);
+
+    // DECSTR clears Kitty stack.
+    t.feed(b"\x1b[!p\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    // RIS clears Kitty stack.
+    t.feed(b"\x1b[>3u\x1bc\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+}
+
+#[test]
+fn kitty_flag_1_disambiguates_keys_without_breaking_plain_text() {
+    use waylode_term_vt::Mods;
+    let t = term(80, 24, "\x1b[>1u");
+
+    assert_eq!(encode_key(&t, "Escape", "Escape", 0), "\x1b[27u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\x1b[13;2u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::CTRL), "\x1b[13;5u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[105;5u");
+    assert_eq!(encode_key(&t, "m", "KeyM", Mods::CTRL), "\x1b[109;5u");
+    assert_eq!(encode_key(&t, "[", "BracketLeft", Mods::CTRL), "\x1b[91;5u");
+    assert_eq!(
+        encode_key(&t, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[97;6u"
+    );
+    assert_eq!(encode_key(&t, ";", "Semicolon", Mods::CTRL), "\x1b[59;5u");
+    assert_eq!(encode_key(&t, "Tab", "Tab", Mods::SHIFT), "\x1b[9;2u");
+    assert_eq!(encode_key(&t, "Tab", "Tab", Mods::CTRL), "\x1b[9;5u");
+
+    // Plain keys remain legacy under flag 1 alone.
+    assert_eq!(encode_key(&t, "Enter", "Enter", 0), "\r");
+    assert_eq!(encode_key(&t, "Tab", "Tab", 0), "\t");
+    assert_eq!(encode_key(&t, "Backspace", "Backspace", 0), "\x7f");
+    assert_eq!(encode_key(&t, "a", "KeyA", 0), "a");
+    assert_eq!(encode_key(&t, "A", "KeyA", Mods::SHIFT), "A");
+}
+
+#[test]
+fn kitty_flags_4_8_and_16_encode_alternates_all_keys_modifiers_and_text() {
+    use waylode_term_vt::Mods;
+
+    // Flag 4: shifted alternate key.
+    let t4 = term(80, 24, "\x1b[>5u"); // 1 | 4
+    assert_eq!(
+        encode_key(&t4, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[97:65;6u"
+    );
+
+    // Flag 8: report all keys including plain characters and standalone modifiers.
+    let t8 = term(80, 24, "\x1b[>8u");
+    assert_eq!(encode_key(&t8, "a", "KeyA", 0), "\x1b[97u");
+    assert_eq!(encode_key(&t8, "Enter", "Enter", 0), "\x1b[13u");
+    assert_eq!(
+        encode_key(&t8, "Shift", "ShiftLeft", Mods::SHIFT),
+        "\x1b[57441;2u"
+    );
+    assert_eq!(
+        encode_key(&t8, "Control", "ControlLeft", Mods::CTRL),
+        "\x1b[57442;5u"
+    );
+
+    // Flag 16: associated text with flag 8 (+ flag 4).
+    let t_all = term(80, 24, "\x1b[>29u"); // 1 | 4 | 8 | 16
+    assert_eq!(encode_key(&t_all, "a", "KeyA", 0), "\x1b[97;1;97u");
+    assert_eq!(
+        encode_key(&t_all, "A", "KeyA", Mods::SHIFT),
+        "\x1b[97:65;2;65u"
+    );
+    // Ctrl+a produces no printable associated text.
+    assert_eq!(encode_key(&t_all, "a", "KeyA", Mods::CTRL), "\x1b[97;5u");
+}
+
+#[test]
+fn modify_other_keys_modes_query_and_kitty_precedence() {
+    use waylode_term_vt::Mods;
+    let mut t = term(80, 24, "\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;0m"]);
+
+    // Mode 1: disambiguates keys without standard legacy encoding.
+    t.feed(b"\x1b[>4;1m\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;1m"]);
+    assert_eq!(
+        encode_key(&t, "Enter", "Enter", Mods::SHIFT),
+        "\x1b[27;2;13~"
+    );
+    assert_eq!(
+        encode_key(&t, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[27;6;65~"
+    );
+    assert_eq!(
+        encode_key(&t, ";", "Semicolon", Mods::CTRL),
+        "\x1b[27;5;59~"
+    );
+    // Ctrl+I stays legacy in mode 1.
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\t");
+
+    // Mode 2: encodes Shift+Enter and Ctrl+I as CSI 27 ; mod ; code ~.
+    t.feed(b"\x1b[>4;2m\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;2m"]);
+    assert_eq!(
+        encode_key(&t, "Enter", "Enter", Mods::SHIFT),
+        "\x1b[27;2;13~"
+    );
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[27;5;105~");
+
+    // Kitty flags take precedence over modifyOtherKeys.
+    t.feed(b"\x1b[>1u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\x1b[13;2u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[105;5u");
+
+    // Popping Kitty restores modifyOtherKeys; DECSTR/RIS resets modifyOtherKeys to 0.
+    t.feed(b"\x1b[<1u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[27;5;105~");
+    t.feed(b"\x1b[!p\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;0m"]);
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\r");
+}
+
+#[test]
+fn kitty_flag_2_event_types_and_flag_4_base_layout_codepoints() {
+    use waylode_term_vt::{KeyEvent, KeyEventType, Mods};
+
+    let encode_ev = |t: &Terminal, ev: KeyEvent<'_>| -> String {
+        let mut out = Vec::new();
+        t.key_event(ev, true, &mut out);
+        String::from_utf8(out).expect("utf-8")
+    };
+
+    // Without flag 2, release events emit nothing.
+    let t1 = term(80, 24, "\x1b[>1u");
+    assert_eq!(
+        encode_ev(
+            &t1,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        ""
+    );
+
+    // With all 5 flags (31), press/repeat/release, shifted, base-layout, and associated text work.
+    let t31 = term(80, 24, "\x1b[>31u");
+    // Press, repeat, release on plain 'a'.
+    assert_eq!(
+        encode_ev(&t31, KeyEvent::press("a", "KeyA", Mods(0))),
+        "\x1b[97;1;97u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(0),
+                event_type: KeyEventType::Repeat,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "a",
+            }
+        ),
+        "\x1b[97;1:2;97u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(0),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "a",
+            }
+        ),
+        "\x1b[97;1:3u"
+    );
+
+    // Non-US layout (Cyrillic 'с' U+0441 = 1089 on KeyC -> base 'c' = 99).
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "с",
+                code: "KeyC",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Press,
+                shifted_key: 0,
+                base_layout_key: b'c' as u32,
+                text: "",
+            }
+        ),
+        "\x1b[1089::99;5u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "С",
+                code: "KeyC",
+                mods: Mods(Mods::CTRL | Mods::SHIFT),
+                event_type: KeyEventType::Press,
+                shifted_key: 'С' as u32,
+                base_layout_key: b'c' as u32,
+                text: "",
+            }
+        ),
+        "\x1b[1089:1057:99;6u"
+    );
+
+    // Arrow key repeat & release with flag 2.
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "ArrowUp",
+                code: "ArrowUp",
+                mods: Mods(0),
+                event_type: KeyEventType::Repeat,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        "\x1b[1;1:2A"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "ArrowUp",
+                code: "ArrowUp",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        "\x1b[1;5:3A"
+    );
+}

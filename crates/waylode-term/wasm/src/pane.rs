@@ -10,7 +10,9 @@ use waylode_term_core::frame::{CursorLook, FrameBuilder, FrameStatus, Mark, Mark
 use waylode_term_core::grid::{RgbColor, TermGrid};
 use waylode_term_core::theme::{Rgba, Theme};
 use waylode_term_core::view::View;
-use waylode_term_vt::{Event, Found, Mods, Mouse, MouseEvent, MouseKind, Terminal, Unit};
+use waylode_term_vt::{
+    Event, Found, KeyEvent, KeyEventType, Mods, Mouse, MouseEvent, MouseKind, Terminal, Unit,
+};
 
 /// Half a blink, as xterm.js blinks.
 const BLINK_MS: f64 = 600.0;
@@ -461,12 +463,18 @@ impl Pane {
     }
 
     pub fn key(&mut self, key: &str, code: &str, mods: Mods, now: f64) -> bool {
+        self.key_event(KeyEvent::press(key, code, mods), now)
+    }
+
+    pub fn key_event(&mut self, event: KeyEvent<'_>, now: f64) -> bool {
         self.out.clear();
         let taken = self
             .term
-            .key(key, code, mods, self.options.meta_is_alt, &mut self.out);
+            .key_event(event, self.options.meta_is_alt, &mut self.out);
         if taken {
-            self.typed(now);
+            if event.event_type != KeyEventType::Release {
+                self.typed(now);
+            }
             self.send();
         }
         taken
@@ -965,7 +973,9 @@ impl Pane {
         };
         let flags = i32::from(self.term.alt_screen())
             | i32::from(modes.bracketed_paste) << 1
-            | i32::from(modes.app_cursor) << 2;
+            | i32::from(modes.app_cursor) << 2
+            | i32::from(modes.kitty_keyboard & 0x1f) << 3
+            | i32::from(modes.modify_other_keys & 0x03) << 8;
         State([
             self.term.columns() as i32,
             self.term.screen_rows() as i32,

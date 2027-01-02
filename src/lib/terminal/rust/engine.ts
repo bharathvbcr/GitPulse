@@ -30,7 +30,7 @@ export interface EngineExports {
   /** Bits: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac. */
   pane_options(p: Pane, flags: number, history: number): void;
   pane_focus(p: Pane, focused: number, now: number): void;
-  pane_key(p: Pane, len: number, keyLen: number, mods: number, now: number): number;
+  pane_key(p: Pane, len: number, keyLen: number, codeLen: number, mods: number, shiftedKey: number, baseLayoutKey: number, now: number): number;
   pane_input(p: Pane, len: number, typed: number, now: number): void;
   /** 0 when the program takes pastes the other way than `bracketed` says; then nothing was pasted. */
   pane_paste(p: Pane, len: number, bracketed: number, now: number): number;
@@ -121,6 +121,7 @@ export class Engine {
     return {
       cols: w[0], rows: w[1], baseY: w[2], viewportY: w[3], cursorX: w[4], cursorY: w[5],
       alternate: (w[6] & 1) !== 0, bracketedPaste: (w[6] & 2) !== 0, applicationCursor: (w[6] & 4) !== 0,
+      kittyKeyboard: (w[6] >> 3) & 0x1f, modifyOtherKeys: (w[6] >> 8) & 0x03,
       mouse: w[7], lines: w[8], evicted: w[9], offset: w[10],
     };
   }
