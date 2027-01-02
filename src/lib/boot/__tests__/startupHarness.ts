@@ -113,6 +113,7 @@ function buildFourTabBootFixture(ipcLatencyMs: number) {
     workspace: emptyWorkspace(),
     sessions: {},
     workspaceError: null,
+    errorNotice: null,
   };
   const sessionBook = createSessionBook((a, b) => sameRepo(a, b, OPTIONS));
   let openEpoch = 0;

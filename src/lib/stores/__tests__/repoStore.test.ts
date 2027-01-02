@@ -624,22 +624,24 @@ describe("repository content revisions", () => {
 describe("repoStore.setError", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("setError(null) clears the active session; a second identical call does not republish", async () => {
+  it("routes to errorNotice without touching persistent state.error; a second setError(null) does not republish", async () => {
     const { store } = makeStore();
     await store.openRepo("/r/alpha");
     store.setError("boom");
-    expect(get(store).error).toBe("boom");
+    expect(get(store).errorNotice?.message).toBe("boom");
+    expect(get(store).error).toBeNull();
     let publishes = 0;
     const unsub = store.subscribe(() => {
       publishes += 1;
     });
     publishes = 0;
     store.setError(null);
+    expect(get(store).errorNotice).toBeNull();
     expect(get(store).error).toBeNull();
     expect(publishes).toBe(1);
     publishes = 0;
     store.setError(null);
-    expect(get(store).error).toBeNull();
+    expect(get(store).errorNotice).toBeNull();
     expect(publishes).toBe(0);
     unsub();
   });
@@ -649,23 +651,28 @@ describe("repoStore.setError", () => {
     await store.openRepo("/r/alpha");
     const spy = vi.spyOn(diagnostics, "error");
     store.setError("boom");
+    const firstId = get(store).errorNotice?.id;
     store.setError("boom");
+    const secondId = get(store).errorNotice?.id;
     expect(spy).toHaveBeenCalledTimes(2);
     expect(spy).toHaveBeenNthCalledWith(1, "repo", "boom");
     expect(spy).toHaveBeenNthCalledWith(2, "repo", "boom");
-    expect(get(store).error).toBe("boom");
+    expect(get(store).errorNotice?.message).toBe("boom");
+    expect(secondId).toBeGreaterThan(firstId ?? 0);
+    expect(get(store).error).toBeNull();
   });
 });
 
 describe("repoStore.setError and the internal-error sentence", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("shows the internal-error sentence but does not log it as a fault of its own", async () => {
+  it("shows the internal-error sentence as a transient notice without logging it as a fault of its own", async () => {
     const { store } = makeStore();
     await store.openRepo("/r/alpha");
     const spy = vi.spyOn(diagnostics, "error");
     store.setError(INTERNAL_ERROR_COPY);
-    expect(get(store).error).toBe(INTERNAL_ERROR_COPY);
+    expect(get(store).errorNotice?.message).toBe(INTERNAL_ERROR_COPY);
+    expect(get(store).error).toBeNull();
     expect(spy).not.toHaveBeenCalled();
   });
 });
@@ -2729,7 +2736,8 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({ "/r/batch": ["stage-all"] });
     refreshed.resolve(undefined);
     expect(await work).toMatchObject({ ok: false, error: expect.stringContaining("128 of 129") });
-    expect(get(store).error).toContain("128 of 129");
+    expect(get(store).errorNotice?.message).toContain("128 of 129");
+    expect(get(store).error).toBeNull();
     expect(get(store.mutationActivity)).toEqual({});
   });
 
@@ -2906,7 +2914,8 @@ describe("repoStore diff selection", () => {
     const outcome = await store.quickCommit("feat: nope");
     expect(outcome.ok).toBe(false);
     expect(outcome.error).toContain("conflict");
-    expect(get(store).error).toContain("conflict");
+    expect(get(store).errorNotice?.message).toContain("conflict");
+    expect(get(store).error).toBeNull();
   });
 
   it("commit and quickCommit forward optional sessionContext when provided", async () => {
@@ -6084,7 +6093,8 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     expect(action).toHaveBeenCalledWith(expect.objectContaining({ kind: "worktree", ok: false }));
     const unhandled = await store.addWorktree(request, store.captureTarget());
     expect(unhandled.ok).toBe(false);
-    expect(get(store).error).toContain("add refused");
+    expect(get(store).errorNotice?.message).toContain("add refused");
+    expect(get(store).error).toBeNull();
   });
 
   it("targetForPath names an open tab, opens a missing one without taking the screen, and is null when it cannot open", async () => {
@@ -6214,7 +6224,8 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     await store.openRepo("/r/a");
     const outcome = await store.createFile("a.ts", store.captureTarget());
     expect(outcome.ok).toBe(false);
-    expect(get(store).error).toContain("other.ts");
+    expect(get(store).errorNotice?.message).toContain("other.ts");
+    expect(get(store).error).toBeNull();
   });
 
   it("a refused or changed_on_disk create is filed, not treated as the name prompt's retry", async () => {
@@ -6225,7 +6236,8 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
       const { store } = makeStore(makeInvoke({ cmd_create_file: async () => { throw refusal; } }));
       await store.openRepo("/r/a");
       await store.createFile("a.ts", store.captureTarget());
-      expect(get(store).error, refusal.code).toContain(refusal.message);
+      expect(get(store).errorNotice?.message, refusal.code).toContain(refusal.message);
+      expect(get(store).error, refusal.code).toBeNull();
     }
   });
 
@@ -6272,7 +6284,8 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     await store.openRepo("/r/a");
     const outcome = await store.createFile("a.ts", store.captureTarget());
     expect(outcome.ok).toBe(false);
-    expect(get(store).error).toContain("disk full");
+    expect(get(store).errorNotice?.message).toContain("disk full");
+    expect(get(store).error).toBeNull();
   });
 
   it("deadbranch clean and restore send what the dialog had and unwrap the guarded result", async () => {
@@ -6661,7 +6674,8 @@ describe("a fetch, pull or push the person stopped", () => {
     );
     await store.openRepo("/r/a");
     expect((await store.fetch()).ok).toBe(false);
-    expect(get(store).error).toBe("git fetch was cancelled.");
+    expect(get(store).errorNotice?.message).toBe("git fetch was cancelled.");
+    expect(get(store).error).toBeNull();
     expect(get(toastStore)).toEqual([]);
   });
 

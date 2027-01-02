@@ -183,6 +183,7 @@ import type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RepoErrorNotice,
   RestoreLoss,
   RepoStatusViewState,
   InternalState,
@@ -204,6 +205,7 @@ export type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RepoErrorNotice,
   RepoStatusViewState,
   RepoStoreDeps,
 };
@@ -290,7 +292,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     workspace: emptyWorkspace(),
     sessions: {},
     workspaceError: null,
+    errorNotice: null,
   };
+  let errorNoticeSeq = 0;
+
+  function nextErrorNotice(message: string): RepoErrorNotice {
+    errorNoticeSeq += 1;
+    return { id: errorNoticeSeq, message };
+  }
 
   const { subscribe, set: setPublished } = writable<RepoState>(emptyProjected());
   // The projection as the sessions say it, before features are subtracted:
@@ -461,7 +470,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function putSession(session: RepoSession) {
+    const previous = internal.sessions[session.id];
     internal.sessions[session.id] = session;
+    if (
+      internal.workspace.activeId === session.id &&
+      session.error !== null &&
+      session.error !== (previous?.error ?? null)
+    ) {
+      internal = { ...internal, errorNotice: nextErrorNotice(session.error) };
+    }
   }
 
   function activeSession(): RepoSession | undefined {
@@ -573,20 +590,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     publish();
   });
 
+  function clearErrorNotice(id?: number): void {
+    const current = internal.errorNotice;
+    if (!current) return;
+    if (id !== undefined && current.id !== id) return;
+    internal = { ...internal, errorNotice: null };
+    publish();
+  }
+
+  function emitErrorNotice(message: string): void {
+    mirrorUserFacingError("repo", message);
+    internal = { ...internal, errorNotice: nextErrorNotice(message) };
+    publish();
+  }
+
   function setError(error: string | null): void {
-    if (error) mirrorUserFacingError("repo", error);
-    const session = activeSession();
-    if (
-      internal.workspaceError === error &&
-      (session === undefined || session.error === error)
-    ) {
+    if (error === null) {
+      clearErrorNotice();
       return;
     }
-    if (session) {
-      putSession({ ...session, error });
-    }
-    internal = { ...internal, workspaceError: error };
-    publish();
+    emitErrorNotice(error);
   }
 
   const publishContentRevision = (path: string, revision: string) => {
@@ -714,7 +737,22 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     getInternal: () => internal,
     setWorkspaceError: (workspaceError) => {
-      internal = { ...internal, workspaceError };
+      if (workspaceError !== null) {
+        mirrorUserFacingError("repo", workspaceError);
+        internal = {
+          ...internal,
+          workspaceError,
+          errorNotice: nextErrorNotice(workspaceError),
+        };
+        return;
+      }
+      internal = {
+        ...internal,
+        workspaceError: null,
+        ...(internal.errorNotice?.message === internal.workspaceError
+          ? { errorNotice: null }
+          : {}),
+      };
     },
     setSessions: (sessions) => {
       internal = { ...internal, sessions };
@@ -769,6 +807,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     activeId: () => internal.workspace.activeId,
     resolveTarget,
     applyToSession,
+    notifyError: emitErrorNotice,
     refresh,
     selectFileDiff: viewNav.selectFileDiff,
     markEchoSuccess: watchCoordinator.markEchoSuccess,
@@ -922,9 +961,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         announcePolite(`${verb} ${files.length} ${files.length === 1 ? "file" : "files"}`);
       } else {
         await refresh(session.path, "status");
-        applyToSession(session.id, session.generation, {
-          error: outcome.error ?? "Index update failed",
-        });
+        if (!outcome.surfaced && internal.workspace.activeId === session.id) {
+          emitErrorNotice(outcome.error ?? "Index update failed");
+        }
       }
       return outcome;
     } finally {
@@ -958,6 +997,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       return Boolean(target && session && resolveTarget(target) === session);
     },
     contentRevisions: { subscribe: contentRevisions.subscribe },
+    errorNotice: field((state) => state.errorNotice),
+    clearErrorNotice,
     setError,
     trustRepo: (path: string) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
     retainedSessionRecords: (): number => sessionBook.size(),

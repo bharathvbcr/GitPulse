@@ -95,6 +95,7 @@ export interface MutationRunnerDeps {
     generation: number,
     patch: Partial<RepoSession>,
   ): boolean;
+  notifyError?(message: string): void;
   refresh(repoPath?: string, facet?: HydrationFacet): Promise<void>;
   selectFileDiff(filePath: string, isStaged: boolean): Promise<void>;
   markEchoSuccess(path: string): void;
@@ -287,14 +288,17 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         return { ok: false, error, cause: err, surfaced: false };
       }
       if (!session) return { ok: false, error, cause: err, surfaced: false };
-      deps.applyToSession(session.id, generation, { error });
+      const live = deps.sessionById(session.id);
+      const surfaced =
+        deps.activeId() === session.id && live?.generation === generation;
+      if (surfaced) {
+        deps.notifyError?.(error);
+      }
       return {
         ok: false,
         error,
         cause: err,
-        surfaced:
-          deps.activeId() === session.id &&
-          deps.sessionById(session.id)?.error === error,
+        surfaced,
       };
     } finally {
       release();

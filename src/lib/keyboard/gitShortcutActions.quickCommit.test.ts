@@ -25,13 +25,17 @@ describe("the quick commit shortcut without a prompt of its own", () => {
       openCommandPalette: vi.fn(),
     });
     expect(taken).toBe(true);
-    await vi.waitFor(() => expect(get(repoStore).error).toBe(QUICK_COMMIT_NO_REPO));
+    await vi.waitFor(() =>
+      expect(get(repoStore).errorNotice?.message).toBe(QUICK_COMMIT_NO_REPO),
+    );
+    expect(get(repoStore).error).toBeNull();
   });
 
   it("leaves the key alone when no repository is open", () => {
     const deps = { getRepoState: () => state(null), openCommandPalette: vi.fn() };
     expect(dispatchGitShortcutAction("git.quick_commit", false, deps)).toBe(false);
     expect(dispatchGitShortcutAction("git.quick_commit", true, deps)).toBe(true);
+    expect(get(repoStore).errorNotice).toBeNull();
     expect(get(repoStore).error).toBeNull();
   });
 });
